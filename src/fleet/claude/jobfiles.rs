@@ -98,6 +98,18 @@ pub fn rename(config_dir: &Path, job_id: &str, name: &str) -> Result<()> {
     })
 }
 
+/// Make the stopped job forget the worktree Claude Code made for it (`worktreePath` and
+/// `worktreeBranch`), so that `claude rm` removes the job alone: it would delete the folder too,
+/// git-ignored files and all.
+pub fn forget_worktree(config_dir: &Path, job_id: &str) -> Result<()> {
+    patch_state_if(config_dir, job_id, |obj| {
+        let path = obj.remove("worktreePath");
+        let branch = obj.remove("worktreeBranch");
+        path.is_some() || branch.is_some()
+    })
+    .map(drop)
+}
+
 /// Give the session the colour `/color NAME` would (`color` in `state.json`, which the agent
 /// view tints the name with and the session's prompt bar uses), unless it already has one: a
 /// colour the user picked is never replaced. Whether it was written.
@@ -127,6 +139,63 @@ pub fn queue_prompt(config_dir: &Path, job_id: &str, text: &str) -> Result<()> {
     })
 }
 
+/// Set the session's restart flags (`respawnFlags`) for `--model` and `--effort`: `Some(v)` puts
+/// `--flag v` in place of every form of the flag already there, `None` leaves it. `Some("default")`
+/// removes `--effort` (the profile's setting applies again), but writes the profile's model, or
+/// `default` for Claude Code's: a session without a `--model` starts on the model of its last
+/// answer. Every other flag is kept in order.
+pub fn set_flags(
+    config_dir: &Path,
+    job_id: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<()> {
+    let settings = config_dir.join("settings.json");
+    let model = model.map(|m| match m {
+        "default" => crate::fleet::agent::profiles::default_model(&settings)
+            .filter(|m| super::actions::valid_model(m))
+            .unwrap_or_else(|| m.to_owned()),
+        m => m.to_owned(),
+    });
+    patch_state(config_dir, job_id, |obj| {
+        let mut flags: Vec<Value> = obj
+            .get("respawnFlags")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(m) = &model {
+            // What an earlier `default` was written out from: it would win.
+            flags = super::model::with_flag(flags, "--launch-model-request", None);
+            flags = super::model::with_flag(flags, "--model", Some(m));
+        }
+        if let Some(e) = effort {
+            flags = super::model::with_flag(flags, "--effort", (e != "default").then_some(e));
+        }
+        obj.insert("respawnFlags".into(), Value::Array(flags));
+    })
+}
+
+/// Add [`super::actions::APPROVE_PROJECT_MCP`] to the session's restart flags, unless they have a
+/// `--settings` of their own already (it stays as given). Whether it was written.
+pub fn approve_project_mcp(config_dir: &Path, job_id: &str) -> Result<bool> {
+    patch_state_if(config_dir, job_id, |obj| {
+        let mut flags = obj
+            .get("respawnFlags")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let has = flags
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|f| f == "--settings" || f.starts_with("--settings="));
+        if !has {
+            flags.push(super::actions::APPROVE_PROJECT_MCP.into());
+            obj.insert("respawnFlags".into(), Value::Array(flags));
+        }
+        !has
+    })
+}
+
 /// Write `stateOrder`, the millisecond stamp Claude Code sorts a session by (highest first).
 pub fn set_order(config_dir: &Path, job_id: &str, order: u64) -> Result<()> {
     let file = job_dir(config_dir, job_id)?.join("stateOrder");
@@ -134,6 +203,32 @@ pub fn set_order(config_dir: &Path, job_id: &str, order: u64) -> Result<()> {
         Ok(Patch::Write(order.to_string().into_bytes()))
     })?;
     finish(outcome, &file)
+}
+
+/// pooltime's file in a moved session's `jobs/<id>/`: the ids its conversation had on the
+/// machines it left ([`set_former_ids`]). It goes with the job.
+const FORMER_IDS: &str = "pooltime-former-ids.json";
+/// The most of them kept (the latest).
+const FORMER_MAX: usize = 50;
+
+/// Keep `ids`, other ids job `job_id`'s session went by before it moved here, so whoever still
+/// has one (the session itself, a view, another session) finds it.
+pub fn set_former_ids(config_dir: &Path, job_id: &str, ids: &[String]) -> Result<()> {
+    let file = job_dir(config_dir, job_id)?.join(FORMER_IDS);
+    let ids = &ids[ids.len().saturating_sub(FORMER_MAX)..];
+    crate::fsutil::atomic_write(&file, &serde_json::to_vec(ids)?, 0o600)
+        .context("keeping the session's former ids")
+}
+
+/// The ids [`set_former_ids`] kept in the job folder `job` (none when there are none).
+pub(super) fn former_ids(job: &Path) -> Vec<String> {
+    std::fs::read(job.join(FORMER_IDS))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| valid_job_id(i))
+        .collect()
 }
 
 #[cfg(test)]
@@ -212,6 +307,27 @@ mod tests {
     }
 
     #[test]
+    fn restart_flags_approve_the_projects_mcp_servers_once() {
+        let approve = super::super::actions::APPROVE_PROJECT_MCP;
+        let dir = config_with_state(r#"{"name":"a","respawnFlags":["--name=a","--model","opus"]}"#);
+        assert!(approve_project_mcp(dir.path(), "abc").unwrap());
+        assert_eq!(
+            state(dir.path()),
+            json!({"name": "a", "respawnFlags": ["--name=a", "--model", "opus", approve]})
+        );
+        assert!(!approve_project_mcp(dir.path(), "abc").unwrap());
+        for own in [json!(["--settings", "/x.json"]), json!(["--settings={}"])] {
+            let body = json!({"respawnFlags": own});
+            let dir = config_with_state(&body.to_string());
+            assert!(!approve_project_mcp(dir.path(), "abc").unwrap());
+            assert_eq!(state(dir.path()), body);
+        }
+        let dir = config_with_state("{}");
+        assert!(approve_project_mcp(dir.path(), "abc").unwrap());
+        assert_eq!(state(dir.path()), json!({"respawnFlags": [approve]}));
+    }
+
+    #[test]
     fn set_order_writes_a_plain_integer() {
         let dir = config_with_state("{}");
         let file = dir.path().join("jobs/abc/stateOrder");
@@ -267,5 +383,27 @@ mod tests {
         queue_prompt(dir.path(), "abc", "second").unwrap();
         assert_eq!(state(dir.path())["queuedPrompt"], "first\nsecond");
         assert_eq!(state(dir.path())["name"], "a");
+    }
+
+    #[test]
+    fn a_job_forgets_its_worktree_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = dir.path().join("jobs/abc");
+        std::fs::create_dir_all(&job).unwrap();
+        let file = job.join("state.json");
+        std::fs::write(
+            &file,
+            r#"{"cwd":"/r/wt","worktreePath":"/r/wt","worktreeBranch":"feat"}"#,
+        )
+        .unwrap();
+        forget_worktree(dir.path(), "abc").unwrap();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&after).unwrap(),
+            serde_json::json!({"cwd": "/r/wt"})
+        );
+        // Nothing to forget: not written.
+        forget_worktree(dir.path(), "abc").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
     }
 }

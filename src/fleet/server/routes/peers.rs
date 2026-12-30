@@ -12,7 +12,7 @@ use serde_json::json;
 use super::{authorize, json_body, ApiError, Shared};
 use crate::fleet::server::auth::Role;
 use crate::fleet::server::peers::{
-    scrub, sender_name, validate_send, SendBody, SendRefusal, SEND_LIMIT, SEND_WAIT,
+    deliver_failure, route_send, scrub, sender_name, SendBody, SendRefusal, SEND_LIMIT, SEND_WAIT,
 };
 use crate::fleet::server::registry::EnqueueError;
 use crate::fleet::server::CallError;
@@ -54,7 +54,7 @@ async fn send(
         .peer_sends
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .take(&p.name, now);
+        .take(&p.name, state.peer_clock(now));
     if let Err(wait) = taken {
         let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
         let mut resp = ApiError::new(
@@ -70,14 +70,30 @@ async fn send(
     let body = axum::body::to_bytes(body, SEND_LIMIT)
         .await
         .map_err(|_| refused(SendRefusal::TooBig))?;
-    let req: SendBody = json_body(
+    let mut req: SendBody = json_body(
         &body,
         r#"{"profile":…,"to_machine":…,"to_session":…,"from_session":…,"line":…}"#,
     )?;
-    let from_name = {
+    let (to_machine, from_name) = {
         let reg = state.registry();
-        validate_send(&reg, reg.recent(), &p.name, &req, now).map_err(refused)?;
-        sender_name(&reg, &p.name, &req)
+        // The target's machine, or the one it moved to.
+        let to = route_send(&reg, reg.recent(), &p.name, &req, now).or_else(|e| {
+            // Sent to the conversation the session ran before it moved: it runs under its first
+            // id now.
+            let now_id = reg
+                .session_named(&req.to_session, now)
+                .map(|s| s.info.session_id)
+                .filter(|id| *id != req.to_session);
+            match (e, now_id) {
+                (SendRefusal::UnknownTarget, Some(id)) => {
+                    req.to_session = id;
+                    route_send(&reg, reg.recent(), &p.name, &req, now)
+                }
+                (e, _) => Err(e),
+            }
+        });
+        let to = to.map_err(refused)?;
+        (to, sender_name(&reg, &p.name, &req))
     };
     let command = crate::fleet::proto::Command::PeerDeliver {
         profile: req.profile,
@@ -87,17 +103,16 @@ async fn send(
         from_name,
         hop: 1,
         line: req.line,
+        wakes: false,
     };
-    match state.call(&req.to_machine, command, SEND_WAIT).await {
+    match state.call(&to_machine, command, SEND_WAIT).await {
         Ok(r) if r.ok => Ok(Json(json!({ "ok": true })).into_response()),
-        Ok(r) => Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            r.error
-                .as_deref()
-                .map(scrub)
-                .filter(|e| !e.trim().is_empty())
-                .unwrap_or_else(|| "the target machine could not deliver the message".into()),
-        )),
+        Ok(r) => {
+            let (status, text) =
+                deliver_failure(&r.error.as_deref().map(scrub).unwrap_or_default());
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            Err(ApiError::new(status, text))
+        }
         Err(e) => Err(call_error(e)),
     }
 }
@@ -288,31 +303,78 @@ mod tests {
                 from_name: "api".into(),
                 hop: 1,
                 line: LINE.into(),
+                wakes: false,
             }]
         );
     }
 
     #[tokio::test]
-    async fn a_failed_delivery_is_a_502_with_the_agents_error() {
+    async fn a_send_to_the_conversation_a_session_ran_before_it_moved_reaches_it() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path());
-        let (laptop, _) = two(&state).await;
-        let failed = CommandResult {
-            ok: false,
-            error: Some("session is not running".into()),
+        let (laptop, mini) = two(&state).await;
+        // The session on mini-1 ran `s-before` on the machine it came from.
+        let mut r = report("mini-1", "s-mini", "web");
+        r["sessions"] = json!([{"session_id": "s-mini", "other_ids": ["s-before"], "name": "web"}]);
+        let (s, _, v) = post(&state, "/fleet/v1/report", &mini, r).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let ok = CommandResult {
+            ok: true,
             ..CommandResult::default()
         };
-        let (task, _) = answer_deliveries(&state, failed);
-        let (s, _, v) = post(
-            &state,
-            "/fleet/v1/peers/send",
-            &laptop,
-            body("s-mini", "s-laptop"),
-        )
-        .await;
+        let (task, seen) = answer_deliveries(&state, ok);
+        let mut b = body("s-before", "s-laptop");
+        b["to_machine"] = json!("mini-9");
+        let (s, _, v) = post(&state, "/fleet/v1/peers/send", &laptop, b).await;
         task.abort();
-        assert_eq!(s, StatusCode::BAD_GATEWAY);
-        assert_eq!(v["error"], "session is not running");
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let seen = seen.lock().unwrap();
+        assert!(
+            matches!(seen.as_slice(), [Command::PeerDeliver { to_session, .. }] if to_session == "s-mini"),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_answers_by_kind_of_failure() {
+        for (error, status, text) in [
+            (
+                "session is not running",
+                StatusCode::NOT_FOUND,
+                SendRefusal::UnknownTarget.to_string(),
+            ),
+            (
+                "delivery unconfirmed: the stand-in did not answer; it may still arrive",
+                StatusCode::GATEWAY_TIMEOUT,
+                "the target machine could not confirm the delivery; the message may still arrive"
+                    .to_string(),
+            ),
+            (
+                "refused: unknown format",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refused: unknown format".to_string(),
+            ),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path());
+            let (laptop, _) = two(&state).await;
+            let failed = CommandResult {
+                ok: false,
+                error: Some(error.into()),
+                ..CommandResult::default()
+            };
+            let (task, _) = answer_deliveries(&state, failed);
+            let (s, _, v) = post(
+                &state,
+                "/fleet/v1/peers/send",
+                &laptop,
+                body("s-mini", "s-laptop"),
+            )
+            .await;
+            task.abort();
+            assert_eq!(s, status, "{error}");
+            assert_eq!(v["error"], text.as_str());
+        }
     }
 
     #[tokio::test]
@@ -350,10 +412,18 @@ mod tests {
         assert_eq!(s, StatusCode::FORBIDDEN, "machines only");
     }
 
+    /// A fleet whose limiter never refills: the clock it reads stands still, so a burst that takes
+    /// long on a busy machine gets no token back.
+    fn fleet_with_held_clock(dir: &std::path::Path) -> Arc<FleetState> {
+        let state = fleet(dir);
+        *state.peer_clock.lock().unwrap() = Some(Instant::now());
+        state
+    }
+
     #[tokio::test]
     async fn rate_limit_429_after_burst() {
         let d = tempfile::tempdir().unwrap();
-        let state = fleet(d.path());
+        let state = fleet_with_held_clock(d.path());
         let (laptop, _) = two(&state).await;
         let ok = CommandResult {
             ok: true,
@@ -437,7 +507,7 @@ mod tests {
     #[tokio::test]
     async fn refusals_cost_rate_limit_tokens() {
         let d = tempfile::tempdir().unwrap();
-        let state = fleet(d.path());
+        let state = fleet_with_held_clock(d.path());
         let (laptop, _) = two(&state).await;
         for _ in 0..crate::fleet::server::peers::SEND_BURST {
             let (s, _, _) = post(

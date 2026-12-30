@@ -3,6 +3,7 @@ package dev.pooltime.core.proto
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
@@ -143,7 +144,31 @@ data class Resources(
     @SerialName("disk_total_bytes") val diskTotalBytes: Long? = null,
     @SerialName("mem_total_bytes") val memTotalBytes: Long? = null,
     val worktrees: List<WorktreeInfo> = emptyList(),
+    /** What was cleaned up, most recent first, at most 20. */
+    val cleaned: List<Cleanup> = emptyList(),
+    /** What takes the disk's space, largest first; empty until measured, and from older agents. */
+    @SerialName("disk_use") val diskUse: List<DiskUse> = emptyList(),
     val commands: List<CommandInfo> = emptyList(),
+)
+
+/** Something the agent's cleanup removed. */
+@Serializable
+data class Cleanup(
+    /** Unix ms. */
+    val at: Long = 0,
+    val path: String = "",
+    val bytes: Long = 0,
+    val reason: String = "",
+)
+
+/** The space one tool's files take. */
+@Serializable
+data class DiskUse(
+    /** `Gradle`, `Android emulators`, `Worktrees`, ... */
+    val name: String = "",
+    val bytes: Long = 0,
+    /** The cleanup removes old ones by itself. */
+    val trimmed: Boolean = false,
 )
 
 @Serializable
@@ -161,12 +186,98 @@ data class PrInfo(
     @SerialName("checks_pending") val checksPending: Int = 0,
 )
 
+/** An automated session's tag ([FleetSession.automated]). */
+@Serializable
+data class Automated(
+    /** Where the answer it waits for comes from (`Slack`): kept until the session clears it. */
+    @SerialName("waiting_on") val waitingOn: String? = null,
+    /** Why it couldn't be removed once finished. */
+    val kept: String? = null,
+)
+
+/** Who says a session needs its owner ([NeedsYou.source]). */
+@Serializable(with = FlagSourceSerializer::class)
+enum class FlagSource(val wire: String) {
+    /** The session's agent said so. */
+    Agent("agent"),
+    /** A background shell of the session waits on the owner: pooltime's reading of its script. */
+    Shell("shell"),
+    /** One a newer server has that this build doesn't know: taken as the agent's. */
+    Unknown("unknown"),
+}
+
+object FlagSourceSerializer : KSerializer<FlagSource> {
+    override val descriptor = PrimitiveSerialDescriptor("FlagSource", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: FlagSource) = encoder.encodeString(value.wire)
+    override fun deserialize(decoder: Decoder): FlagSource {
+        val s = decoder.decodeString()
+        return FlagSource.entries.firstOrNull { it.wire == s } ?: FlagSource.Unknown
+    }
+}
+
+/** What a session needs its owner to do, which it may while it works ([FleetSession.needsYou]). */
+@Serializable
+data class NeedsYou(
+    /** One line that starts with a verb (`Plug in your iPhone`), at most 120 characters. */
+    val what: String = "",
+    /** The session has nothing else to do meanwhile. */
+    val blocked: Boolean = false,
+    val source: FlagSource = FlagSource.Unknown,
+    /** The shell that waits, when [source] is one. */
+    @SerialName("shell_id") val shellId: String? = null,
+    /** Unix ms. */
+    val since: Long = 0,
+)
+
+/** What a session last told its owner, until it has something newer ([FleetSession.news]). */
+@Serializable
+data class SessionNews(
+    /** One line: all the owner has not seen yet, the newest first (` · ` between them); once seen, the last. */
+    val text: String = "",
+    /** Unix microseconds: when the newest was told. What names it when it was seen. */
+    val at: Long = 0,
+    val seen: Boolean = false,
+)
+
+/** The session whose board has what another one waits for: the server's to say. */
+@Serializable
+data class With(
+    val name: String = "",
+    val session: String = "",
+    /** Not on its board yet: a question that just came up in a session it looks after. */
+    val pending: Boolean = false,
+)
+
+/** A question dialog as the session's machine knows it (`OpenQuestion`), when its conversation doesn't show it. */
+@Serializable
+data class OpenQuestion(
+    /** One of pooltime's own, as nobody knows its call's id. */
+    @SerialName("tool_use_id") val toolUseId: String = "",
+    val questions: List<AskedQuestion> = emptyList(),
+    /** When it came up (Unix ms). */
+    val at: Long? = null,
+)
+
+@Serializable
+data class AskedQuestion(
+    val question: String = "",
+    val header: String? = null,
+    /** Whether it takes several; false also where nobody knows. */
+    @SerialName("multi_select") val multiSelect: Boolean = false,
+    val options: List<AskedOption> = emptyList(),
+)
+
+@Serializable
+data class AskedOption(val label: String = "", val description: String? = null)
+
 /** A session as the server lists it: the machine holding it plus `SessionInfo` (flattened). */
 @Serializable
 data class FleetSession(
     val machine: String = "",
     @SerialName("session_id") val sessionId: String = "",
     @SerialName("job_id") val jobId: String = "",
+    /** Other ids it goes by: the transcript it runs now, and those before a move. */
+    @SerialName("other_ids") val otherIds: List<String> = emptyList(),
     val name: String = "",
     val cwd: String = "",
     @SerialName("project_dir") val projectDir: String = "",
@@ -175,6 +286,20 @@ data class FleetSession(
     val state: SessionState = SessionState.Unknown,
     val status: SessionStatus? = null,
     @SerialName("waiting_for") val waitingFor: String? = null,
+    /** The question dialog open in it that takes an answer from here (its call's id); null from older agents. */
+    @SerialName("dialog_hook") val dialogHook: String? = null,
+    /** The question dialog it waits at (its call's id), where its transcript shows exactly one; null from older agents. */
+    val dialog: String? = null,
+    /** Several question dialogs of it are open: nobody knows which of them it waits at. */
+    val dialogs: Boolean = false,
+    /** That dialog in full, only where the conversation doesn't have it; null from older agents. */
+    val question: OpenQuestion? = null,
+    /** The permission prompts of it that can be answered from here, the oldest first: their ids alone. */
+    @SerialName("prompt_hooks") val promptHooks: List<String> = emptyList(),
+    /** Only Claude Code's reading of its text says that it waits, while it keeps a live board; the server's to say. */
+    val guessed: Boolean = false,
+    /** Another session has what this one waits for on its board; null from older servers. */
+    val with: With? = null,
     @SerialName("started_at") val startedAt: Long? = null,
     val detail: String? = null,
     val needs: String? = null,
@@ -208,7 +333,76 @@ data class FleetSession(
      * Null for live sessions and from older servers.
      */
     @SerialName("offline_since") val offlineSince: Long? = null,
+    /** Set on a session tagged automated: started by a schedule or another session, not by the owner. */
+    val automated: Automated? = null,
+    /**
+     * Bytes on disk of the folder of its own a session with no project runs in, once measured;
+     * null for sessions in a repo and from older agents.
+     */
+    @SerialName("folder_bytes") val folderBytes: Long? = null,
+    /** What the agent's cleanup did to its folder after it finished (`worktree removed (PR #42 merged)`). */
+    val cleaned: String? = null,
+    /** Its model and effort, and a change waiting or failed (agents with [Capability.SESSION_MODEL]); null from older agents. */
+    @SerialName("model_info") val modelInfo: ModelInfo? = null,
+    /** What it needs its owner to do; null when nothing, and from older servers. */
+    @SerialName("needs_you") val needsYou: NeedsYou? = null,
+    /** What it last told its owner; null when it has something newer, and from older servers. */
+    val news: SessionNews? = null,
+    /** The questions it keeps for its owner; null when it publishes no board, and from older agents. */
+    val board: dev.pooltime.core.board.BoardInfo? = null,
+    /** The flag taken off [needsYou] because it was dismissed here, while the server still lists it. */
+    @Transient val dismissed: NeedsYou? = null,
+    /** What Claude Code read in its text, taken off [needs] as it is only a guess ([guessed]). */
+    @Transient val guess: String? = null,
+    /** It shows a reply just sent from here as taken up, before its agent says what became of that. */
+    @Transient val unsettled: Boolean = false,
 )
+
+/**
+ * A session's model and effort (`proto::ModelInfo`). Every field is optional: [model] and [effort]
+ * are the last answer's, [modelFlag] and [effortFlag] what the session (re)starts with (Claude
+ * Code's `respawnFlags`, where a pick made anywhere lands).
+ */
+@Serializable
+data class ModelInfo(
+    /** The last answer's model id (`claude-opus-5-5`, or a pool route such as `gpt-6-sol`). */
+    val model: String? = null,
+    /** The last answer's effort (`high`). */
+    val effort: String? = null,
+    /** `--model` it (re)starts with (`opus`, or a full id). */
+    @SerialName("model_flag") val modelFlag: String? = null,
+    /** `--effort` it (re)starts with; null when the profile's settings or the model decide. */
+    @SerialName("effort_flag") val effortFlag: String? = null,
+    /** Set (`CLAUDE_CODE_EFFORT_LEVEL`) when the environment fixes the effort, so a pick does nothing. */
+    @SerialName("effort_fixed_by") val effortFixedBy: String? = null,
+    /** A change waiting for the current turn to end, or (with [PendingModel.error]) the last one that failed. */
+    val pending: PendingModel? = null,
+)
+
+/** A model or effort change the agent holds until the session's turn ends (`proto::PendingModel`). */
+@Serializable
+data class PendingModel(
+    /** The asked-for model (`sonnet`, `default`); null keeps it. */
+    val model: String? = null,
+    /** The asked-for effort (`low`, `default`); null keeps it. */
+    val effort: String? = null,
+    /** Unix ms it was asked for. */
+    val since: Long = 0,
+    /** Why applying it failed; null while it waits. */
+    val error: String? = null,
+)
+
+/** What [CommandResult.modelChange] says about a model change. */
+object ModelChange {
+    /** The session restarted on it now. */
+    const val APPLIED = "applied"
+
+    /** It was stopped: it starts on it with the next message. */
+    const val NEXT_START = "next_start"
+
+    /** It was mid-turn: it switches when the turn ends ([ModelInfo.pending] until then). */
+    const val AFTER_TURN = "after_turn"
+}
 
 /** Where a move of a session between machines is (`proto::MoveStep`). */
 @Serializable(with = MoveStepSerializer::class)
@@ -349,6 +543,8 @@ data class ProfileInfo(
     val missing: Boolean = false,
     @SerialName("claude_version") val claudeVersion: String? = null,
     val commands: List<CommandInfo> = emptyList(),
+    /** Its settings' `model` (`opus`), when set; null otherwise and from older agents. */
+    @SerialName("default_model") val defaultModel: String? = null,
 )
 
 /** A TCP port a session's processes listen on, reachable on its machine's loopback. */
@@ -388,12 +584,43 @@ data class MachineInfo(
     @SerialName("pooltime_version") val pooltimeVersion: String? = null,
     /** The profiles its agent serves, the default first; empty from older agents and servers. */
     val profiles: List<ProfileInfo> = emptyList(),
-    /** `heavy` or `light` (placement keeps heavy projects off light machines); null from older agents. */
+    /** `heavy` or `light` (placement keeps sessions that build off light machines); null from older agents. */
     val role: String? = null,
     /** How many weighted sessions it takes before it counts as busy; null from older agents. */
     val capacity: Int? = null,
     /** `local` (where the owner works) or `remote`; null from older agents and machines that never set it. */
     val location: String? = null,
+    /** What came of its last restart, while that is worth a look; null from older agents. */
+    val restart: RestartResult? = null,
+)
+
+/** What a machine's last restart came to for the sessions it cut off. */
+@Serializable
+data class RestartResult(
+    /** When the machine was back (Unix ms). */
+    val at: Long = 0,
+    /** The machine itself went down; false: only its sessions' processes ended. */
+    val rebooted: Boolean = false,
+    /** For how long it was down, where that is known. */
+    @SerialName("down_ms") val downMs: Long? = null,
+    val resumed: Int = 0,
+    @SerialName("to_come") val toCome: Int = 0,
+    /** Those with nothing to go on with: idle, finished or stopped. */
+    val others: Int = 0,
+    val failed: List<NotResumed> = emptyList(),
+)
+
+/** A session that did not resume after a restart. */
+@Serializable
+data class NotResumed(
+    @SerialName("session_id") val sessionId: String = "",
+    val name: String = "",
+    /** What it was at: `in a turn`. */
+    val was: String = "",
+    /** `its folder is gone` */
+    val why: String = "",
+    /** What its user can do: `remove it`; null: nothing here, and it doesn't open. */
+    val next: String? = null,
 )
 
 /** Where a machine is ([MachineInfo.location]); `@remote` and `@local` in a request name one. */
@@ -421,10 +648,30 @@ data class Snapshot(
      * moves to [sessions] once its machine lists it again. Empty from older servers.
      */
     @SerialName("offline_sessions") val offlineSessions: List<FleetSession> = emptyList(),
+    /** The owner is active at a pooltime view (it reported input lately): the app posts no local notification. */
+    @SerialName("owner_active") val ownerActive: Boolean = false,
+    /** Where a session that names no machine starts: `remote`, `local` or `any`; null from older servers (any machine). */
+    @SerialName("start_on") val startOn: String? = null,
+    /** The update that failed, while it holds the other machines back; null from older servers. */
+    @SerialName("update_problem") val updateProblem: UpdateProblem? = null,
+)
+
+/** An update that failed on a machine (`proto::UpdateProblem`), in the server's words. */
+@Serializable
+data class UpdateProblem(
+    val machine: String = "",
+    val version: String = "",
+    /** It went away in its update and has not been back. */
+    val offline: Boolean = false,
+    val title: String = "",
+    val body: String = "",
 )
 
 /** Capability names a server lists in [Snapshot.serverCapabilities] (`proto::server_capability`). */
 object ServerCapability {
+    /** Keeps sessions' automated tags (`/fleet/v1/sessions/{id}/automated`). */
+    const val AUTOMATED = "automated"
+
     /** Pairs port tunnels (`/fleet/v1/tunnels`). */
     const val TUNNEL = "tunnel"
 
@@ -433,6 +680,15 @@ object ServerCapability {
 
     /** Moves sessions between machines (`/fleet/v1/sessions/{id}/move`, `/fleet/v1/moves`). */
     const val MOVE = "move"
+
+    /** Starts sessions with no project (a dispatch's `folder`); an older server fails to place them. */
+    const val HOME_FOLDER = "home_folder"
+
+    /** Changes a session's model and effort (`/fleet/v1/sessions/{id}/model`) and forwards a dispatch's `effort`. */
+    const val SESSION_MODEL = "session_model"
+
+    /** Has views allow or deny a session's permission prompt ([Capability.PROMPT_ANSWERS]). */
+    const val PROMPT_ANSWERS = Capability.PROMPT_ANSWERS
 }
 
 /** An image sent with a new session's prompt or a reply; `[Image #id]` in the text refers to it. */
@@ -447,6 +703,8 @@ data class CommandResult(
     @SerialName("session_id") val sessionId: String? = null,
     /** A rewind's answer ([RewindOutcome]). */
     val rewind: RewindOutcome? = null,
+    /** A model change's answer: `applied`, `next_start` or `after_turn` ([ModelChange]). */
+    @SerialName("model_change") val modelChange: String? = null,
 )
 
 @Serializable
@@ -461,7 +719,7 @@ data class CommandOutcome(
 data class JoinResponse(val token: String, val role: String, val name: String)
 
 @Serializable
-data class ErrorBody(val error: String? = null)
+data class ErrorBody(val error: String? = null, val code: String? = null)
 
 /** Capability names an agent lists (`proto::capability`). */
 object Capability {
@@ -471,6 +729,12 @@ object Capability {
     const val PIN = "pin"
     const val RENAME = "rename"
     const val REPLY = "reply"
+
+    /**
+     * Delivers a reply once, however often it is sent with the same `send_id`. Only when the server
+     * lists it too ([Snapshot.serverCapabilities]).
+     */
+    const val REPLY_ONCE = "reply_once"
     const val IMAGES = "images"
     const val REWIND = "rewind"
     /** Opens tunnels to the ports its sessions listen on. */
@@ -489,6 +753,25 @@ object Capability {
 
     /** Moves its sessions to other machines and takes sessions moved to it. */
     const val MOVE = "move"
+
+    /**
+     * Starts a session with no project, in a new folder of its own (deleted a week after the
+     * session finishes): a dispatch with `folder`.
+     */
+    const val HOME_FOLDER = "home_folder"
+
+    /**
+     * Reports a session's model and effort ([FleetSession.modelInfo]), changes them, and takes a
+     * dispatch's `effort`. A view offers the control only when the server lists it too.
+     */
+    const val SESSION_MODEL = "session_model"
+
+    /**
+     * Shows a view a permission prompt with everything that has to be marked in it, and takes its
+     * Allow or Deny ([FleetSession.promptHooks]). Only where the server lists it too: with less, a
+     * view offers no buttons.
+     */
+    const val PROMPT_ANSWERS = "prompt_answers_2"
 }
 
 /** Where an upload stands on the server (`/fleet/v1/uploads/{id}`). */

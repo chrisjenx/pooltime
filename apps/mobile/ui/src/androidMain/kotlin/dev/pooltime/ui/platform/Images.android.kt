@@ -25,24 +25,21 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
-/** Above this many pixels an image is decoded smaller (a canvas refuses bitmaps past ~100 MB). */
-private const val MAX_PIXELS = 16_000_000
-
 /**
  * Android 9+: `ImageDecoder`, which animates GIFs and animated WebPs (and HEIF sequences) as an
  * [AnimatedImageDrawable]; earlier, `BitmapFactory`'s first frame.
  */
-internal actual fun decodePainter(bytes: ByteArray): Painter {
+internal actual fun decodePainter(bytes: ByteArray, maxPixels: Int): Painter {
     if (Build.VERSION.SDK_INT < 28) {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-        val sample = sampleFor(opts.outWidth.toLong() * opts.outHeight)
+        val sample = sampleFor(opts.outWidth.toLong() * opts.outHeight, maxPixels)
         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
             ?: error("not an image")
         return BitmapPainter(bmp.asImageBitmap())
     }
     val drawable = ImageDecoder.decodeDrawable(ImageDecoder.createSource(ByteBuffer.wrap(bytes))) { decoder, info, _ ->
-        decoder.setTargetSampleSize(sampleFor(info.size.width.toLong() * info.size.height))
+        decoder.setTargetSampleSize(sampleFor(info.size.width.toLong() * info.size.height, maxPixels))
     }
     return when (drawable) {
         is AnimatedImageDrawable -> AnimatedDrawablePainter(drawable)
@@ -51,7 +48,7 @@ internal actual fun decodePainter(bytes: ByteArray): Painter {
     }
 }
 
-private fun sampleFor(pixels: Long): Int = if (pixels <= MAX_PIXELS) 1 else ceil(sqrt(pixels.toDouble() / MAX_PIXELS)).toInt()
+private fun sampleFor(pixels: Long, max: Int): Int = if (pixels <= max) 1 else ceil(sqrt(pixels.toDouble() / max)).toInt()
 
 /**
  * A drawable drawn by Compose, redrawn when it invalidates itself (each frame of an animation),

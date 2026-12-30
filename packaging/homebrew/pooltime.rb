@@ -11,15 +11,15 @@ class Pooltime < Formula
   homepage "https://github.com/chrisjenx/pooltime"
   license "MIT"
 
+  # macOS: Apple silicon only; there is no Intel Mac build. On an Intel Mac the requirement stops
+  # `brew install` with "The arm64 architecture is required for this software." The url is not
+  # wrapped in on_arm: without a url the formula wouldn't load there, and the requirement couldn't
+  # say so.
   on_macos do
-    on_arm do
-      url "https://github.com/chrisjenx/pooltime/releases/download/v1.0.0/pooltime-1.0.0-aarch64-apple-darwin.tar.gz"
-      sha256 "5256635b9f89067387b8ac85022e56435aa79b1bbc4a2c21168680193d9cf364" # sha256 filled by release
-    end
-    on_intel do
-      url "https://github.com/chrisjenx/pooltime/releases/download/v1.0.0/pooltime-1.0.0-x86_64-apple-darwin.tar.gz"
-      sha256 "5179be31c00f9eb0d23f3a3941cdb7d5925937f06891be5f8f77fb90a412091c" # sha256 filled by release
-    end
+    url "https://github.com/chrisjenx/pooltime/releases/download/v1.0.0/pooltime-1.0.0-aarch64-apple-darwin.tar.gz"
+    sha256 "5256635b9f89067387b8ac85022e56435aa79b1bbc4a2c21168680193d9cf364" # sha256 filled by release
+
+    depends_on arch: :arm64
   end
 
   on_linux do

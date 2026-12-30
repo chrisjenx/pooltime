@@ -1,6 +1,8 @@
 //! A view's connection to the fleet server: `view.toml`, requests, and the live event stream.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -86,7 +88,7 @@ impl ViewConfig {
 
     pub fn load(fleet_dir: &Path) -> anyhow::Result<ViewConfig> {
         let path = Self::path(fleet_dir);
-        let text = std::fs::read_to_string(&path).with_context(|| {
+        let text = crate::fsutil::read_own_file(&path).with_context(|| {
             format!(
                 "read {} (run `pooltime view join CODE` first)",
                 path.display()
@@ -147,6 +149,12 @@ fn dispatch_body(new: &NewSession<'_>, model: Option<&str>) -> Value {
     }
     if let Some(p) = new.profile {
         body["profile"] = json!(p);
+    }
+    // `@home`: no project, a new folder of the session's own.
+    if new.repo == crate::fleet::server::placement::FOLDER {
+        body["repo"] = json!("");
+        body["folder"] = json!(true);
+        body["subdir"] = Value::Null;
     }
     body
 }
@@ -228,19 +236,24 @@ pub struct MoveAccepted {
     pub to: String,
 }
 
-/// A field of a level or care change: leave it, clear it (back to the default), or set it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Field<T> {
-    Keep,
-    Clear,
-    Set(T),
-}
-
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     server: String,
     token: String,
+    /// See [`Client::unreadable`]; one for all clones.
+    unreadable: Arc<AtomicBool>,
+}
+
+/// A file, or part of one, from a machine ([`Client::file_part`]).
+#[derive(Clone, Debug)]
+pub struct FilePart {
+    pub bytes: bytes::Bytes,
+    /// The file really read, when the agent found it elsewhere than asked.
+    pub at: Option<String>,
+    /// The whole file's size, when only a part was asked for and sent; `None` means `bytes` is
+    /// the whole file.
+    pub size: Option<u64>,
 }
 
 impl Client {
@@ -249,6 +262,7 @@ impl Client {
             http: tls::client_for(cfg.trust, &cfg.cert)?,
             server: cfg.server.trim_end_matches('/').to_owned(),
             token: cfg.token.clone(),
+            unreadable: Default::default(),
         })
     }
 
@@ -270,13 +284,11 @@ impl Client {
             return Err(crate::fleet::retry::Refused::of(&resp, busy).into());
         }
         let mut refused = crate::fleet::retry::Refused::of(&resp, String::new());
-        refused.message = resp
-            .bytes()
-            .await
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v["error"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| status.to_string());
+        let body = resp.bytes().await.ok();
+        let body = body.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let said = |k: &str| body.as_ref()?[k].as_str().map(str::to_owned);
+        refused.message = said("error").unwrap_or_else(|| status.to_string());
+        refused.code = said("code");
         Err(refused.into())
     }
 
@@ -288,6 +300,17 @@ impl Client {
     pub async fn snapshot(&self) -> anyhow::Result<Snapshot> {
         let resp = self
             .request(reqwest::Method::GET, "/sessions")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Self::decode(resp).await
+    }
+
+    /// `GET /prompts/counts`: how often each kind of permission prompt came up.
+    pub async fn prompt_counts(&self) -> anyhow::Result<crate::fleet::proto::PromptCounts> {
+        let resp = self
+            .request(reqwest::Method::GET, "/prompts/counts")
             .timeout(Duration::from_secs(15))
             .send()
             .await
@@ -350,6 +373,24 @@ impl Client {
             .await
             .context("reach the fleet server")?;
         Self::decode(resp).await
+    }
+
+    /// `POST /presence`: whether the owner is here (see [`super::presence`]). `false` when the
+    /// server is older than the route (404): it is not asked again.
+    pub async fn presence(&self, r: &super::presence::Report) -> anyhow::Result<bool> {
+        let resp = self
+            .request(reqwest::Method::POST, "/presence")
+            .timeout(Duration::from_secs(10))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(r)?)
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        Self::check(resp).await?;
+        Ok(true)
     }
 
     async fn command(&self, path: &str, body: Option<Value>) -> anyhow::Result<Outcome> {
@@ -461,6 +502,19 @@ impl Client {
         path: &str,
         session: Option<&str>,
     ) -> anyhow::Result<(bytes::Bytes, Option<String>)> {
+        let got = self.file_part(machine, path, session, None).await?;
+        Ok((got.bytes, got.at))
+    }
+
+    /// [`Self::file`], or with `part` (offset, most bytes) only that part of it, with the whole
+    /// file's size. An older server or agent sends the whole file instead, without its size.
+    pub async fn file_part(
+        &self,
+        machine: &str,
+        path: &str,
+        session: Option<&str>,
+        part: Option<(u64, u64)>,
+    ) -> anyhow::Result<FilePart> {
         let mut path = format!(
             "/files/{}?path={}",
             crate::cli::client::seg(machine),
@@ -468,6 +522,9 @@ impl Client {
         );
         if let Some(s) = session.filter(|s| !s.is_empty()) {
             path += &format!("&session={}", crate::cli::client::seg(s));
+        }
+        if let Some((offset, len)) = part {
+            path += &format!("&offset={offset}&len={len}");
         }
         retry_rate_limited(|| async {
             let resp = self
@@ -477,12 +534,22 @@ impl Client {
                 .await
                 .context("reach the fleet server")?;
             let resp = Self::check(resp).await?;
-            let at = resp
-                .headers()
-                .get(crate::fleet::server::routes::FILE_PATH_HEADER)
-                .and_then(|v| v.to_str().ok())
+            let header = |name: &str| {
+                resp.headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let at = header(crate::fleet::server::routes::FILE_PATH_HEADER)
+                .as_deref()
                 .and_then(percent_decoded);
-            Ok((resp.bytes().await?, at))
+            let size =
+                header(crate::fleet::server::routes::FILE_SIZE_HEADER).and_then(|v| v.parse().ok());
+            Ok(FilePart {
+                bytes: resp.bytes().await?,
+                at,
+                size,
+            })
         })
         .await
     }
@@ -615,6 +682,45 @@ impl Client {
         Ok((o.machine, o.result))
     }
 
+    /// Tag a session automated, or untag it.
+    pub async fn set_automated(
+        &self,
+        session_id: &str,
+        automated: bool,
+    ) -> anyhow::Result<(String, CommandResult)> {
+        let o = self
+            .command(
+                &format!("/sessions/{session_id}/automated"),
+                Some(json!({ "automated": automated })),
+            )
+            .await?;
+        Ok((o.machine, o.result))
+    }
+
+    /// Dismiss the flag of a session that began at `since`, if it still shows that one
+    /// ([`crate::fleet::proto::SessionInfo::needs_you`]).
+    pub async fn dismiss_flag(
+        &self,
+        session_id: &str,
+        since: Option<u64>,
+    ) -> anyhow::Result<(String, CommandResult)> {
+        let path = format!("/sessions/{session_id}/needs-you");
+        let mut body = json!({ "dismiss": true });
+        if let Some(since) = since {
+            body["since"] = json!(since);
+        }
+        let o = self.command(&path, Some(body)).await?;
+        Ok((o.machine, o.result))
+    }
+
+    /// The owner saw the news of a session up to the one told at `at`
+    /// ([`crate::fleet::proto::SessionInfo::news`]).
+    pub async fn news_seen(&self, session_id: &str, at: u64) -> anyhow::Result<()> {
+        let body = json!(crate::fleet::proto::NewsSeen { seen: at });
+        let path = format!("/sessions/{session_id}/news");
+        self.command(&path, Some(body)).await.map(|_| ())
+    }
+
     /// Rename a session on the machine that holds it.
     pub async fn rename(
         &self,
@@ -633,7 +739,7 @@ impl Client {
         Ok((o.machine, o.result))
     }
 
-    /// Move a pinned session to position `to` of its machine's pin list.
+    /// Move a pinned session to position `to` among the pins.
     pub async fn move_pin(
         &self,
         session_id: &str,
@@ -682,27 +788,63 @@ impl Client {
         Ok((o.machine, o.result))
     }
 
-    // ---- the assistant (`/fleet/v1/assistant/…`; Role::View). Each answer is the route's own
-    // JSON, so `pooltime view assistant --json` can pass it through. ----
-
-    async fn assistant_get(&self, path: &str) -> anyhow::Result<Value> {
+    /// What the session's permission prompts ask that can be answered from here.
+    pub async fn prompts(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<crate::fleet::proto::PermissionPrompt>> {
+        #[derive(Deserialize)]
+        struct Prompts {
+            prompts: Vec<crate::fleet::proto::PermissionPrompt>,
+        }
         let resp = self
-            .request(reqwest::Method::GET, path)
-            .timeout(Duration::from_secs(15))
+            .request(
+                reqwest::Method::GET,
+                &format!("/sessions/{session_id}/prompt"),
+            )
+            .timeout(Duration::from_secs(30))
             .send()
             .await
             .context("reach the fleet server")?;
-        Self::decode(resp).await
+        Ok(Self::decode::<Prompts>(resp).await?.prompts)
     }
 
-    /// A write: sent again when a proxy rate limits it (it never reached the server then).
-    async fn assistant_write(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> anyhow::Result<Value> {
-        self.write(method, path, body).await
+    /// Allow or deny a permission prompt, and what came of it. Without a word from the server about
+    /// that, nobody can say.
+    pub async fn answer_prompt(&self, a: &super::allow::Answer) -> super::allow::Outcome {
+        use super::allow::Outcome;
+        let mut body = json!({
+            "id": a.id,
+            "digest": a.digest,
+            "decision": if a.allow { "allow" } else { "deny" },
+        });
+        if let Some(w) = &a.words {
+            body["words"] = json!(w);
+        }
+        let path = format!("/sessions/{}/prompt", a.session);
+        let sent = self.write::<Value>(reqwest::Method::POST, &path, Some(body));
+        let Err(e) = sent.await else {
+            return Outcome::Taken;
+        };
+        let Some(r) = crate::fleet::retry::refused(&e) else {
+            let never = |e: &reqwest::Error| e.is_connect() || e.is_builder();
+            let never = (e.chain()).any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(never));
+            return match never {
+                true => Outcome::NotSent("the fleet server can't be reached.".into()),
+                false => Outcome::Unsure,
+            };
+        };
+        match (r.code.as_deref(), r.status.as_u16()) {
+            (Some("answered_first"), _) => Outcome::Late,
+            (Some("moved_on"), _) => Outcome::Gone,
+            (Some("no_hook"), _) => Outcome::NoHook,
+            (Some("moving"), _) => Outcome::Moving,
+            (Some("unsupported"), _) => Outcome::Unsupported,
+            (Some("not_whole"), _) => Outcome::NotWhole,
+            (Some("offline"), _) => Outcome::Offline,
+            (_, 400 | 401 | 403 | 404 | 429) => Outcome::NotSent(format!("{}.", r.message)),
+            _ => Outcome::Unsure,
+        }
     }
 
     /// A write, its answer decoded as `T`: sent again when a proxy rate limits it.
@@ -726,182 +868,29 @@ impl Client {
         .await
     }
 
-    /// `GET /assistant`: open items, handled ones since `since` (ms), budgets. `profile` limits
-    /// it to one profile.
-    pub async fn assistant_overview(
-        &self,
-        since: Option<u64>,
-        profile: Option<&str>,
-    ) -> anyhow::Result<Value> {
-        let mut query = Vec::new();
-        if let Some(s) = since {
-            query.push(format!("since={s}"));
+    /// `POST /machines/{machine}/rename` (an admin view): what is left to do by hand.
+    pub async fn rename_machine(&self, machine: &str, to: &str) -> anyhow::Result<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct Renamed {
+            left: Vec<String>,
         }
-        if let Some(p) = profile {
-            query.push(format!("profile={}", crate::cli::client::seg(p)));
-        }
-        self.assistant_get(&with_query("/assistant", &query)).await
+        let path = format!("/machines/{}/rename", crate::cli::client::seg(machine));
+        let r: Renamed = self
+            .write(reqwest::Method::POST, &path, Some(json!({ "to": to })))
+            .await?;
+        Ok(r.left)
     }
 
-    /// `GET /assistant/items/{id}`.
-    pub async fn assistant_item(&self, id: i64) -> anyhow::Result<Value> {
-        self.assistant_get(&format!("/assistant/items/{id}")).await
-    }
-
-    /// `GET /assistant/projects`.
-    pub async fn assistant_projects(&self, profile: Option<&str>) -> anyhow::Result<Value> {
-        let query: Vec<String> = profile
-            .map(|p| format!("profile={}", crate::cli::client::seg(p)))
-            .into_iter()
-            .collect();
-        self.assistant_get(&with_query("/assistant/projects", &query))
-            .await
-    }
-
-    /// `GET /assistant/activity`, newest first.
-    pub async fn assistant_activity(
-        &self,
-        limit: Option<usize>,
-        session: Option<&str>,
-        profile: Option<&str>,
-    ) -> anyhow::Result<Value> {
-        let mut query = Vec::new();
-        if let Some(n) = limit {
-            query.push(format!("limit={n}"));
-        }
-        if let Some(s) = session {
-            query.push(format!("session={}", crate::cli::client::seg(s)));
-        }
-        if let Some(p) = profile {
-            query.push(format!("profile={}", crate::cli::client::seg(p)));
-        }
-        self.assistant_get(&with_query("/assistant/activity", &query))
-            .await
-    }
-
-    /// `PUT /assistant/settings`: a project's or a session's level and care. `Clear` sends
-    /// `null` (back to the default).
-    pub async fn assistant_set(
-        &self,
-        scope: &super::assistant::Scope,
-        level: Field<crate::config::Level>,
-        care: Field<crate::config::Care>,
-    ) -> anyhow::Result<Value> {
-        use super::assistant::Scope;
-        let mut body = match scope {
-            Scope::Project { profile, project } => {
-                json!({ "profile": profile, "project": project })
-            }
-            Scope::Session(id) => json!({ "session_id": id }),
-        };
-        match level {
-            Field::Keep => {}
-            Field::Clear => body["level"] = Value::Null,
-            Field::Set(l) => body["level"] = json!(l.as_str()),
-        }
-        match care {
-            Field::Keep => {}
-            Field::Clear => body["care"] = Value::Null,
-            Field::Set(c) => body["care"] = json!(c.as_str()),
-        }
-        self.assistant_write(reqwest::Method::PUT, "/assistant/settings", Some(body))
-            .await
-    }
-
-    /// `POST /assistant/pause`.
-    pub async fn assistant_pause(&self, paused: bool) -> anyhow::Result<Value> {
-        self.assistant_write(
-            reqwest::Method::POST,
-            "/assistant/pause",
-            Some(json!({ "paused": paused })),
-        )
-        .await
-    }
-
-    /// `POST /assistant/items/{id}/answer`: the owner's own words. A 409 (the session moved on,
-    /// or could not be checked) is refused until `force` is set.
-    pub async fn assistant_answer(
-        &self,
-        id: i64,
-        text: &str,
-        force: bool,
-    ) -> anyhow::Result<Value> {
-        self.assistant_write(
-            reqwest::Method::POST,
-            &format!("/assistant/items/{id}/answer"),
-            Some(json!({ "text": text, "force": force })),
-        )
-        .await
-    }
-
-    pub async fn assistant_undo(&self, id: i64) -> anyhow::Result<Value> {
-        self.assistant_write(
-            reqwest::Method::POST,
-            &format!("/assistant/items/{id}/undo"),
-            None,
-        )
-        .await
-    }
-
-    /// `POST /assistant/items/{id}/wrong`, with an optional note.
-    pub async fn assistant_wrong(&self, id: i64, text: Option<&str>) -> anyhow::Result<Value> {
-        self.assistant_write(
-            reqwest::Method::POST,
-            &format!("/assistant/items/{id}/wrong"),
-            Some(json!({ "text": text })),
-        )
-        .await
-    }
-
-    /// `POST /assistant/items/{id}/confirm`: keep a sent reply, or call a would-reply right.
-    pub async fn assistant_confirm(&self, id: i64) -> anyhow::Result<Value> {
-        self.assistant_write(
-            reqwest::Method::POST,
-            &format!("/assistant/items/{id}/confirm"),
-            None,
-        )
-        .await
-    }
-
-    /// `POST /assistant/projects/suggestion/dismiss`: hide a project's level suggestion until
-    /// its figures change.
-    pub async fn assistant_dismiss_suggestion(
-        &self,
-        profile: &str,
-        project: &str,
-    ) -> anyhow::Result<Value> {
-        self.assistant_write(
-            reqwest::Method::POST,
-            "/assistant/projects/suggestion/dismiss",
-            Some(json!({ "profile": profile, "project": project })),
-        )
-        .await
-    }
-
-    pub async fn assistant_dismiss(&self, id: i64) -> anyhow::Result<Value> {
-        self.assistant_write(
-            reqwest::Method::POST,
-            &format!("/assistant/items/{id}/dismiss"),
-            None,
-        )
-        .await
-    }
-
-    /// `POST /sessions/{id}/driving`: take a session over or hand it back.
-    pub async fn assistant_driving(
-        &self,
-        session_id: &str,
-        driving: bool,
-    ) -> anyhow::Result<Value> {
-        self.assistant_write(
-            reqwest::Method::POST,
-            &format!(
-                "/assistant/sessions/{}/driving",
-                crate::cli::client::seg(session_id)
-            ),
-            Some(json!({ "driving": driving })),
-        )
-        .await
+    /// `POST /start-on`: where sessions that name no machine start from now on.
+    pub async fn set_start_on(&self, on: crate::fleet::proto::StartOn) -> anyhow::Result<()> {
+        let _: Value = self
+            .write(
+                reqwest::Method::POST,
+                "/start-on",
+                Some(json!({ "start_on": on })),
+            )
+            .await?;
+        Ok(())
     }
 
     /// `POST /sessions/{id}/move`: ask for the session to move to `to` (a machine, `@remote` or
@@ -920,6 +909,30 @@ impl Client {
             Some(json!({ "to": to, "force": force })),
         )
         .await
+    }
+
+    /// `POST /sessions/{id}/move` with `"check": true`: only check whether the session can
+    /// move to `to`; the check's record once it has ended (`done`: it could go ahead; its
+    /// `findings`). Only for a server listing
+    /// [`crate::fleet::proto::server_capability::MOVE_CHECK`] (an older one would move it).
+    pub async fn check_move(
+        &self,
+        session_id: &str,
+        to: &str,
+        force: bool,
+    ) -> anyhow::Result<MoveRecord> {
+        let body = serde_json::to_vec(&json!({ "to": to, "force": force, "check": true }))?;
+        let path = format!("/sessions/{}/move", crate::cli::client::seg(session_id));
+        let resp = self
+            .request(reqwest::Method::POST, &path)
+            // The server waits for each machine's answer, a minute at most.
+            .timeout(2 * crate::fleet::server::moves::CHECK_TIMEOUT + Duration::from_secs(30))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Self::decode(resp).await
     }
 
     /// `GET /moves/{id}`: where the move is.
@@ -947,31 +960,87 @@ impl Client {
         .await
     }
 
+    /// `POST /moves/{id}/cancel-check`: give the move up only if it is still checking (a passed
+    /// check's move goes on); the record as it then is. An older server answers `404`.
+    pub async fn cancel_check(&self, move_id: &str) -> anyhow::Result<MoveRecord> {
+        self.write(
+            reqwest::Method::POST,
+            &format!("/moves/{}/cancel-check", crate::cli::client::seg(move_id)),
+            None,
+        )
+        .await
+    }
+
+    /// Whether the server's latest list was one that this version can't read.
+    pub(super) fn unreadable(&self) -> bool {
+        self.unreadable.load(Ordering::Relaxed)
+    }
+
     /// Follow `/events` forever, calling `on_event(Some(snapshot))` for each snapshot and
     /// `on_event(None)` whenever the stream is down; reconnects with backoff.
     pub async fn follow(&self, mut on_event: impl FnMut(Option<Snapshot>)) {
         let mut wait = Duration::from_secs(1);
+        let mut compressed = true;
         loop {
-            let _ = self.follow_once(&mut on_event, &mut wait).await;
+            let ended = self.follow_once(&mut on_event, &mut wait, compressed).await;
+            if ended.is_err_and(|e| e.is::<Unreadable>()) {
+                compressed = false;
+            }
             on_event(None);
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(BACKOFF_MAX);
         }
     }
 
+    /// Lists are large and mostly the same as the one before, so they are asked for `compressed`;
+    /// an older server sends them plain all the same. [`Unreadable`] when something on the way
+    /// (a proxy) spoils that before the first list.
     async fn follow_once(
         &self,
         on_event: &mut impl FnMut(Option<Snapshot>),
         wait: &mut Duration,
+        compressed: bool,
     ) -> anyhow::Result<()> {
-        let resp = self.request(reqwest::Method::GET, "/events").send().await?;
-        let mut stream = Self::check(resp).await?.bytes_stream();
+        let req = if compressed {
+            self.request(reqwest::Method::GET, "/events?encoding=zstd")
+                .header("accept-encoding", "zstd")
+        } else {
+            self.request(reqwest::Method::GET, "/events")
+        };
+        let resp = Self::check(req.send().await?).await?;
+        let encoding = resp.headers().get("content-encoding");
+        let mut zstd = match encoding.map(|v| v.as_bytes()) {
+            None | Some(b"identity") => None,
+            Some(b"zstd") => Some(crate::compress::StreamDecoder::new()?),
+            Some(_) => return Err(Unreadable.into()),
+        };
+        let mut stream = resp.bytes_stream();
         let mut parser = SseParser::new(crate::sse::DEFAULT_MAX_LINE);
+        let (mut begun, mut listed) = (false, false);
         while let Some(chunk) = stream.next().await {
-            for ev in parser.push(&chunk?)? {
+            let chunk = chunk?;
+            if chunk.is_empty() {
+                continue;
+            }
+            let first = !std::mem::replace(&mut begun, true);
+            let events = match &mut zstd {
+                Some(z) => match z.push(&chunk) {
+                    Ok(text) => parser.push(&text)?,
+                    Err(_) if !listed => return Err(Unreadable.into()),
+                    Err(e) => return Err(e.into()),
+                },
+                // Compressed, and nothing says so: no event starts like this. (A later piece of a
+                // plain one may.)
+                None if first && chunk.starts_with(&[ZSTD_FIRST]) => return Err(Unreadable.into()),
+                None => parser.push(&chunk)?,
+            };
+            for ev in events {
                 if ev.event.as_deref() == Some("snapshot") {
-                    if let Ok(snap) = serde_json::from_str(&ev.data) {
+                    let snap = serde_json::from_str(&ev.data);
+                    self.unreadable.store(snap.is_err(), Ordering::Relaxed);
+                    if let Ok(snap) = snap {
                         *wait = Duration::from_secs(1);
+                        listed = true;
                         on_event(Some(snap));
                     }
                 }
@@ -981,14 +1050,13 @@ impl Client {
     }
 }
 
-/// `path` with `query` (`name=value` items) after a `?`, when there are any.
-fn with_query(path: &str, query: &[String]) -> String {
-    if query.is_empty() {
-        path.to_owned()
-    } else {
-        format!("{path}?{}", query.join("&"))
-    }
-}
+/// The first byte of every zstd frame.
+const ZSTD_FIRST: u8 = 0x28;
+
+/// The compressed event stream didn't arrive as the server sent it: ask for the plain one.
+#[derive(Debug, thiserror::Error)]
+#[error("the compressed event stream can't be read")]
+struct Unreadable;
 
 /// `s` with its `%XX` escapes decoded; `None` when one is broken or the result is not UTF-8.
 fn percent_decoded(s: &str) -> Option<String> {
@@ -1009,7 +1077,60 @@ fn percent_decoded(s: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+
+    #[test]
+    fn view_toml_is_never_read_through_a_link() {
+        use super::ViewConfig;
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        ViewConfig {
+            server: "https://fleet.example.com".into(),
+            token: "FAKE-TOKEN".into(),
+            name: "laptop".into(),
+            cert: "/c".into(),
+            trust: Default::default(),
+        }
+        .save(&real)
+        .unwrap();
+        assert_eq!(ViewConfig::load(&real).unwrap().name, "laptop");
+        let other = d.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(real.join("view.toml"), other.join("view.toml")).unwrap();
+        let e = format!("{:#}", ViewConfig::load(&other).unwrap_err());
+        assert!(e.contains("symlink"), "{e}");
+        std::fs::remove_file(other.join("view.toml")).unwrap();
+        std::fs::hard_link(real.join("view.toml"), other.join("view.toml")).unwrap();
+        let e = format!("{:#}", ViewConfig::load(&other).unwrap_err());
+        assert!(e.contains("hard links") && !e.contains("FAKE"), "{e}");
+        assert!(
+            ViewConfig::load(&real).is_err(),
+            "the original has two names too"
+        );
+    }
+
+    #[test]
+    fn a_home_start_sends_folder_and_no_repo() {
+        let new = |repo| NewSession {
+            repo,
+            subdir: Some("sub"),
+            name: "n",
+            prompt: "p",
+            machine: Some("mini"),
+            attach: false,
+            images: &[],
+            client_ref: None,
+            profile: None,
+        };
+        let b = dispatch_body(&new("@home"), None);
+        assert_eq!(b["folder"], true);
+        assert_eq!(b["repo"], "");
+        assert!(b["subdir"].is_null());
+        let b = dispatch_body(&new("app"), None);
+        assert!(b.get("folder").is_none());
+        assert_eq!(b["repo"], "app");
+    }
     use super::*;
 
     #[test]
@@ -1050,6 +1171,7 @@ mod tests {
             http: reqwest::Client::new(),
             server: format!("http://127.0.0.1:{port}"),
             token: "t".into(),
+            unreadable: Default::default(),
         };
         (client, seen)
     }
@@ -1080,6 +1202,78 @@ mod tests {
         assert_eq!(seen.load(Ordering::SeqCst), 2);
     }
 
+    /// What came of an answer to a prompt is only what the server said. Where it said nothing of it,
+    /// nobody knows, and only one that never left is known not to have been sent.
+    #[tokio::test]
+    async fn an_answer_to_a_prompt_is_said_to_be_what_the_server_says() {
+        use super::super::allow::{Answer, Outcome};
+        let answer = Answer {
+            session: "s1".into(),
+            id: "p1".into(),
+            digest: "d1".into(),
+            allow: false,
+            words: Some("no".into()),
+        };
+        let not = |why: &str| Outcome::NotSent(format!("{why}."));
+        for (status, code, want) in [
+            (200, None, Outcome::Taken),
+            (409, Some("answered_first"), Outcome::Late),
+            (409, Some("moved_on"), Outcome::Gone),
+            (409, Some("no_hook"), Outcome::NoHook),
+            (409, Some("moving"), Outcome::Moving),
+            (409, Some("unsupported"), Outcome::Unsupported),
+            (409, Some("not_whole"), Outcome::NotWhole),
+            (409, Some("offline"), Outcome::Offline),
+            (404, Some("offline"), Outcome::Offline),
+            (504, Some("unsure"), Outcome::Unsure),
+            (404, None, not("why")),
+            (403, None, not("why")),
+            (409, Some("a new one"), Outcome::Unsure),
+            (500, None, Outcome::Unsure),
+            (502, None, Outcome::Unsure),
+        ] {
+            let heard = Arc::new(std::sync::Mutex::new(Value::Null));
+            let at = heard.clone();
+            let app = axum::Router::new().fallback(move |body: axum::Json<Value>| {
+                *at.lock().unwrap() = body.0;
+                let mut said = json!({"ok": status == 200, "error": "why"});
+                if let Some(c) = code {
+                    said["code"] = json!(c);
+                }
+                async move {
+                    (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        axum::Json(said),
+                    )
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let c = at_port(port);
+            assert_eq!(c.answer_prompt(&answer).await, want, "{status} {code:?}");
+            let sent = json!({"id": "p1", "digest": "d1", "decision": "deny", "words": "no"});
+            assert_eq!(*heard.lock().unwrap(), sent);
+        }
+        // It hangs up without a word: the session may have it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hangs_up = tokio::spawn(async move {
+            let (mut c, _) = listener.accept().await.unwrap();
+            let _ = tokio::io::AsyncReadExt::read(&mut c, &mut [0; 64]).await;
+        });
+        let c = at_port(port);
+        assert_eq!(c.answer_prompt(&answer).await, Outcome::Unsure);
+        hangs_up.await.unwrap();
+        // Nobody is there.
+        let none = matches!(c.answer_prompt(&answer).await, Outcome::NotSent(_));
+        assert!(none, "nothing left this machine");
+    }
+
+    fn at_port(port: u16) -> Client {
+        at(format!("http://127.0.0.1:{port}"), "t".into())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_429_without_retry_after_waits_a_second() {
         let start = tokio::time::Instant::now();
@@ -1102,9 +1296,20 @@ mod tests {
         assert_eq!(tries.lock().unwrap().len(), 1);
     }
 
+    /// A client of the server at `server` (`http://host:port`) with `token`, as the view has one.
+    pub(crate) fn at(server: String, token: String) -> Client {
+        Client {
+            // Loopback: never through a proxy the environment names.
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            server,
+            token,
+            unreadable: Default::default(),
+        }
+    }
+
     /// A server on loopback answering every request with `status` and `body`, remembering the
     /// last request's method, path and body.
-    async fn echo(
+    pub(crate) async fn echo(
         status: u16,
         body: Value,
     ) -> (Client, Arc<std::sync::Mutex<Vec<(String, String, String)>>>) {
@@ -1131,77 +1336,18 @@ mod tests {
             http: reqwest::Client::new(),
             server: format!("http://127.0.0.1:{port}"),
             token: "t".into(),
+            unreadable: Default::default(),
         };
         (client, seen)
-    }
-
-    #[tokio::test]
-    async fn the_assistant_methods_call_the_routes_with_their_shapes() {
-        use crate::config::{Care, Level};
-        use crate::fleet::view::assistant::Scope;
-        let (c, seen) = echo(200, json!({"ok": true})).await;
-        c.assistant_overview(Some(5), Some("claude work"))
-            .await
-            .unwrap();
-        c.assistant_projects(None).await.unwrap();
-        c.assistant_answer(3, "use B", true).await.unwrap();
-        c.assistant_set(
-            &Scope::Project {
-                profile: "default".into(),
-                project: "me/app".into(),
-            },
-            Field::Clear,
-            Field::Set(Care::Strict),
-        )
-        .await
-        .unwrap();
-        c.assistant_set(
-            &Scope::Session("s1".into()),
-            Field::Set(Level::Safe),
-            Field::Keep,
-        )
-        .await
-        .unwrap();
-        c.assistant_pause(true).await.unwrap();
-        c.assistant_driving("s 1", false).await.unwrap();
-        c.assistant_wrong(3, None).await.unwrap();
-        let got = seen.lock().unwrap().clone();
-        let body = |i: usize| serde_json::from_str::<Value>(&got[i].2).unwrap();
-        assert_eq!(got[0].0, "GET");
-        assert_eq!(
-            got[0].1,
-            "/fleet/v1/assistant?since=5&profile=claude%20work"
-        );
-        assert_eq!(got[1].1, "/fleet/v1/assistant/projects");
-        assert_eq!(got[2].1, "/fleet/v1/assistant/items/3/answer");
-        assert_eq!(body(2), json!({"text": "use B", "force": true}));
-        assert_eq!(
-            (got[3].0.as_str(), got[3].1.as_str()),
-            ("PUT", "/fleet/v1/assistant/settings")
-        );
-        // `default` is a null, an absent field is left out.
-        assert_eq!(
-            body(3),
-            json!({"profile": "default", "project": "me/app", "level": null, "care": "strict"})
-        );
-        assert_eq!(body(4), json!({"session_id": "s1", "level": "safe"}));
-        assert_eq!(body(5), json!({"paused": true}));
-        assert_eq!(got[6].1, "/fleet/v1/assistant/sessions/s%201/driving");
-        assert_eq!(body(6), json!({"driving": false}));
-        assert_eq!(body(7), json!({"text": null}));
     }
 
     #[tokio::test]
     async fn a_conflict_carries_the_servers_words_and_status() {
         let msg = "the session has moved on: send with \"force\": true to answer anyway";
         let (c, _) = echo(409, json!({ "error": msg })).await;
-        let e = c.assistant_answer(1, "x", false).await.unwrap_err();
+        let e = c.move_session("s", "@remote", false).await.unwrap_err();
         let refused = e.downcast_ref::<crate::fleet::retry::Refused>().unwrap();
         assert_eq!(refused.status, reqwest::StatusCode::CONFLICT);
         assert_eq!(refused.message, msg);
-        assert_eq!(
-            crate::fleet::view::assistant::force_reason(&refused.message).as_deref(),
-            Some("the session has moved on")
-        );
     }
 }

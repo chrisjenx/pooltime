@@ -14,6 +14,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import dev.pooltime.ui.components.rememberHaptics
+import dev.pooltime.core.repo.NewsReader
+import dev.pooltime.ui.components.Cue
+import dev.pooltime.ui.components.CueVisuals
+import dev.pooltime.ui.components.LocalNewsReader
+import dev.pooltime.ui.components.LocalPromptGuard
+import dev.pooltime.ui.components.PromptGuard
+import dev.pooltime.ui.components.floats
+import dev.pooltime.core.sessions.Group
+import dev.pooltime.core.sessions.stateGroup
+import androidx.compose.material3.SnackbarVisuals
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.buffer
+import dev.pooltime.ui.components.NewsVisuals
+import dev.pooltime.ui.components.readsNews
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import dev.pooltime.ui.theme.Spacing
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
@@ -38,6 +55,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.runtime.NavEntry
@@ -49,7 +68,8 @@ import dev.pooltime.core.Shared
 import dev.pooltime.core.chat.ChatRepository
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.withShared
-import dev.pooltime.core.sessions.counts
+import dev.pooltime.core.board.boardOf
+import dev.pooltime.core.board.waitingSessions
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.nav.NavState
 import dev.pooltime.core.nav.Route
@@ -109,10 +129,14 @@ private fun Main() {
     // killed in the background.
     val sessions = koinInject<SessionsRepository>()
     val drafts = koinInject<DraftStore>()
-    LifecycleStartEffect(sessions) {
-        sessions.start()
+    // Answers on boards go, or don't, whatever screen is open. What was just sent when the app is
+    // left still goes: the stream stays until then.
+    val presence = koinInject<dev.pooltime.core.repo.Presence>()
+    val remade = dev.pooltime.ui.platform.rememberBeingRemade()
+    LifecycleStartEffect(presence) {
+        presence.opened()
         onStopOrDispose {
-            sessions.stop()
+            presence.left(returning = remade())
             drafts.flush()
         }
     }
@@ -121,17 +145,55 @@ private fun Main() {
     val settings by koinInject<SettingsRepository>().settings.collectAsStateWithLifecycle()
     val askPermission = rememberNotificationPermission()
     LaunchedEffect(waiting) { waiting.start() }
+    // Whether the owner has seen a session's news: while the app is in front, by what they touch.
+    val reader = koinInject<NewsReader>()
+    LifecycleResumeEffect(reader) {
+        reader.front(true)
+        onPauseOrDispose { reader.front(false) }
+    }
     // In the foreground a session that starts waiting gets no system notification: a tick and a
     // short banner over the screen instead (none for the session on screen).
     val cue = remember { SnackbarHostState() }
     val haptics = rememberHaptics()
+    // Over a permission prompt none may stand: they wait until it is gone.
+    val guard = remember { PromptGuard() }
+    /** Shows [visuals] until its time is up or it is [over]; whether Open was tapped. */
+    suspend fun banner(visuals: SnackbarVisuals, over: (dev.pooltime.core.repo.SessionsState) -> Boolean): Boolean = coroutineScope {
+        val goes = launch {
+            val shown = snapshotFlow { cue.currentSnackbarData }.first { it?.visuals === visuals }
+            sessions.state.first(over)
+            shown?.dismiss()
+        }
+        val r = cue.showSnackbar(visuals)
+        goes.cancel()
+        r == SnackbarResult.ActionPerformed
+    }
     LaunchedEffect(waiting) {
         waiting.inApp.collect { alert ->
             haptics.confirm()
-            cue.currentSnackbarData?.dismiss()
+            // One that waits for a prompt to go keeps its turn.
+            if (!guard.open) cue.currentSnackbarData?.dismiss()
             launch {
-                val r = cue.showSnackbar("${alert.title} needs you", actionLabel = "Open", withDismissAction = true, duration = SnackbarDuration.Short)
-                if (r == SnackbarResult.ActionPerformed) nav = nav.openSession(alert.sessionId)
+                snapshotFlow { guard.open }.first { !it }
+                // Answered, or opened, meanwhile: it goes.
+                fun over(st: dev.pooltime.core.repo.SessionsState) =
+                    waiting.viewing == alert.sessionId || st.snapshot?.sessions?.firstOrNull { it.sessionId == alert.sessionId }?.let { stateGroup(it) != Group.NeedsInput } == true
+                if (!over(sessions.state.value) && banner(CueVisuals(alert.cue), ::over)) nav = nav.openSession(alert.sessionId)
+            }
+        }
+    }
+    // News of another session, unless its row is on screen: the same banner, after any other.
+    LaunchedEffect(waiting) {
+        waiting.news.buffer(Channel.UNLIMITED).collect { news ->
+            snapshotFlow { !guard.open && cue.currentSnackbarData == null }.first { it }
+            fun unseen(st: dev.pooltime.core.repo.SessionsState) =
+                st.snapshot?.let { it.sessions + it.offlineSessions }?.firstOrNull { it.sessionId == news.sessionId }?.news?.let { !it.seen && it.at == news.at } == true
+            if (!unseen(sessions.state.value) || waiting.viewing == news.sessionId || news.sessionId in reader.listed) return@collect
+            haptics.confirm()
+            // Seen in another view meanwhile: it goes.
+            if (banner(NewsVisuals(news)) { !unseen(it) }) {
+                reader.saw(news.sessionId, news.at)
+                nav = nav.openSession(news.sessionId)
             }
         }
     }
@@ -139,7 +201,7 @@ private fun Main() {
     // every machine was short, for longer).
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     fun showStarted(started: dev.pooltime.core.vm.Started) {
-        cue.currentSnackbarData?.dismiss()
+        if (!guard.open) cue.currentSnackbarData?.dismiss()
         scope.launch {
             val text = listOfNotNull(started.headline, started.warning).joinToString("\n")
             val r = cue.showSnackbar(
@@ -221,7 +283,15 @@ private fun Main() {
 
     // The switcher's badge: how many sessions wait for you.
     val sessionsState by sessions.state.collectAsStateWithLifecycle()
-    val needsInput = remember(sessionsState.snapshot) { sessionsState.snapshot?.let(::counts)?.blocked ?: 0 }
+    val needsInput = remember(sessionsState.snapshot) { sessionsState.snapshot?.let(::waitingSessions) ?: 0 }
+    // Sessions with a board have the whole window: their list and question stand side by side there.
+    // One a snapshot doesn't have (its machine is away) stays as it was.
+    val lastBoards = remember { arrayOf(emptySet<String>()) }
+    val boards = remember(sessionsState.snapshot) {
+        val all = sessionsState.snapshot?.let { it.sessions + it.offlineSessions }.orEmpty()
+        val ids = all.mapTo(HashSet()) { it.sessionId }
+        (lastBoards[0].filter { it !in ids } + all.filter { boardOf(it) != null }.map { it.sessionId }).toSet().also { lastBoards[0] = it }
+    }
     fun select(t: Tab) {
         nav = nav.select(t)
     }
@@ -237,18 +307,19 @@ private fun Main() {
                 )
             }
         }
-        entry<Route.Session>(metadata = Panes.session) { r ->
+        entry<Route.Session>(metadata = { r -> if (r.id in boards) emptyMap() else Panes.session }) { r ->
             SessionDetailScreen(
                 r.id,
                 onBack = ::back,
-                onOpenFile = { machine, path -> go(Route.File(machine, path, r.id)) },
+                onOpenFile = { machine, path, session -> go(Route.File(machine, path, session, over = if (session == r.id) "" else r.id)) },
                 onOpenPort = { machine, port -> go(Route.Browser(machine, r.id, port)) },
+                onOpenSession = { nav = nav.openSessionFrom(it) },
             )
         }
         // Full screen: a page wants the whole width.
         entry<Route.Browser> { r -> BrowserScreen(r.machine, r.session, r.port, onBack = ::back) }
-        entry<Route.File>(metadata = Panes.file) { r ->
-            FileViewerScreen(r.machine, r.path, r.session, onBack = ::back, onOpenFile = { go(Route.File(r.machine, it, r.session)) })
+        entry<Route.File>(metadata = { r -> if (r.from in boards) emptyMap() else Panes.file }) { r ->
+            FileViewerScreen(r.machine, r.path, r.session, onBack = ::back, onOpenFile = { go(r.copy(path = it)) })
         }
         entry<Route.NewSession> {
             NewSessionScreen(onClose = ::back, onStarted = { started ->
@@ -276,9 +347,12 @@ private fun Main() {
     // screen carries the switcher under it (TabFrame), on a phone and beside a session alike.
     // The list and the detail side by side get a handle between them to drag (and double tap).
     val split = rememberResizableSplit()
-    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        AppNavDisplay(nav, onBack = ::back, split = split, provider = provider)
-        SnackbarHost(cue, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp).testTag(WAITING_CUE))
+    CompositionLocalProvider(LocalNewsReader provides reader, LocalPromptGuard provides guard) {
+        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).readsNews(reader)) {
+            AppNavDisplay(nav, onBack = ::back, split = split, provider = provider)
+            // Without its host a banner's time stands still: it is back, all of it, once the prompt is gone.
+            if (!guard.open) SnackbarHost(cue, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp).testTag(WAITING_CUE).floats()) { Cue(it) }
+        }
     }
 }
 

@@ -5,6 +5,7 @@ import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.ProfileInfo
 import dev.pooltime.core.proto.Repo
 import dev.pooltime.core.repo.ProfileFilterStore
+import dev.pooltime.core.repo.UpdateNoticeStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.FleetJson
@@ -28,7 +29,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import org.koin.core.module.Module
-import org.koin.core.module.dsl.viewModelOf
+import org.koin.core.module.dsl.viewModel
 import org.koin.dsl.module
 
 /**
@@ -135,12 +136,13 @@ object FakeFleet {
         single { prefs }
         single { SettingsRepository(prefs) }
         single { PaneWidthStore(prefs) }
+        single { UpdateNoticeStore(prefs) }
         single { ProfileFilterStore(prefs, MutableStateFlow(null)) }
         single {
             val cache = MemoryFileCache().apply { write("snapshot.json", FleetJson.encodeToString(Snapshot.serializer(), snapshot)) }
             val connection = ConnectionRepository(CredentialStore(store), FleetApiFactory { _, _, _ -> error("no network in tests") })
             SessionsRepository(connection, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined), cache = cache)
         }
-        viewModelOf(::SessionsViewModel)
+        viewModel { SessionsViewModel(get(), get(), get()) }
     }
 }

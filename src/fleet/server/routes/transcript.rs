@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{authorize, run_command, ApiError, Shared};
-use crate::fleet::proto::{Command, CommandResult};
+use crate::fleet::proto::{Command, CommandResult, FleetSession};
 use crate::fleet::server::auth::Role;
 use crate::fleet::transcript::{TranscriptPage, TranscriptPush};
 
@@ -40,18 +40,23 @@ struct After {
 pub struct TranscriptQuery {
     before: Option<u64>,
     after: Option<u64>,
+    /// `transcript_page`: from the first entry of this time (Unix ms) or later.
+    at: Option<u64>,
     limit: Option<u32>,
     agent: Option<String>,
+    /// The machine the caller saw the session on: its row is preferred when the session shows
+    /// on more than one (a move in flight).
+    machine: Option<String>,
     #[serde(default)]
     q: String,
 }
 
-fn holder(state: &Shared, session_id: &str) -> Result<(String, String), ApiError> {
-    state
-        .snapshot()
-        .sessions
-        .into_iter()
-        .find(|s| s.info.session_id == session_id)
+fn holder(
+    state: &Shared,
+    session_id: &str,
+    machine: Option<&str>,
+) -> Result<(String, String), ApiError> {
+    pick(state.snapshot().sessions, session_id, machine)
         .map(|s| {
             let dir = if s.info.cwd.is_empty() {
                 s.info.project_dir.clone()
@@ -64,6 +69,22 @@ fn holder(state: &Shared, session_id: &str) -> Result<(String, String), ApiError
             let now = std::time::Instant::now();
             super::no_holder(&state.registry(), session_id, now)
         })
+}
+
+/// The row of session `session_id`: the one on `machine` when it is there, else the first.
+fn pick(
+    sessions: Vec<FleetSession>,
+    session_id: &str,
+    machine: Option<&str>,
+) -> Option<FleetSession> {
+    let mut rows = sessions
+        .into_iter()
+        .filter(|s| s.info.session_id == session_id);
+    let first = rows.next()?;
+    match machine.filter(|m| *m != first.machine) {
+        Some(m) => Some(rows.find(|s| s.machine == m).unwrap_or(first)),
+        None => Some(first),
+    }
 }
 
 fn ok_result(result: CommandResult) -> Result<CommandResult, ApiError> {
@@ -90,7 +111,7 @@ pub async fn session_get(
     Query(q): Query<TranscriptQuery>,
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers, Role::View)?;
-    let (machine, dir) = holder(&state, &session_id)?;
+    let (machine, dir) = holder(&state, &session_id, q.machine.as_deref())?;
     match action.as_str() {
         "transcript" => stream(state, session_id, machine, q).await,
         "transcript_page" => {
@@ -98,9 +119,10 @@ pub async fn session_get(
                 &state,
                 &machine,
                 Command::Transcript {
-                    session_id,
+                    session_id: session_id.clone(),
                     before: q.before,
                     after: q.after,
+                    at: q.at,
                     limit: q.limit,
                     agent_id: q.agent.filter(|a| !a.is_empty()),
                 },
@@ -166,6 +188,7 @@ async fn stream(
             session_id: session_id.clone(),
             before: None,
             after: q.after,
+            at: None,
             limit: q.limit,
             agent_id: None,
         },
@@ -193,6 +216,7 @@ async fn stream(
                 session_id: session_id.clone(),
                 before: None,
                 after: Some(after),
+                at: None,
                 limit: None,
                 agent_id: None,
             };
@@ -279,7 +303,7 @@ pub async fn push(
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
-    let (machine, _) = holder(&state, &session_id)?;
+    let (machine, _) = holder(&state, &session_id, Some(&p.name))?;
     if machine != p.name {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -291,4 +315,34 @@ pub async fn push(
     let text: Arc<str> = Arc::from(serde_json::to_string(&push).unwrap_or_default());
     state.transcripts.publish(&session_id, text);
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::proto::SessionInfo;
+
+    fn row(machine: &str, id: &str) -> FleetSession {
+        FleetSession {
+            machine: machine.into(),
+            info: SessionInfo {
+                session_id: id.into(),
+                ..Default::default()
+            },
+            placement: None,
+            offline_since: None,
+        }
+    }
+
+    #[test]
+    fn the_row_on_the_machine_asked_for_is_preferred() {
+        let rows = || vec![row("laptop", "a"), row("mini-1", "b"), row("mini-1", "a")];
+        let on = |m: Option<&str>| pick(rows(), "a", m).map(|s| s.machine);
+        assert_eq!(on(None).as_deref(), Some("laptop"));
+        assert_eq!(on(Some("mini-1")).as_deref(), Some("mini-1"));
+        assert_eq!(on(Some("laptop")).as_deref(), Some("laptop"));
+        // A machine without the session: the first row still answers.
+        assert_eq!(on(Some("mini-2")).as_deref(), Some("laptop"));
+        assert!(pick(rows(), "c", None).is_none());
+    }
 }

@@ -63,6 +63,11 @@ impl Agent {
         self.fake.path().canonicalize().unwrap()
     }
 
+    /// Its fleet folder (`agent.toml`, the pinned certificate, the SSH host key).
+    pub fn fleet_dir(&self) -> &std::path::Path {
+        self._fleet_dir.path()
+    }
+
     /// Stop it as its process ending would: everything it runs ends, its websockets close.
     pub async fn stop(&mut self) {
         if let Some(r) = self.running.take() {
@@ -103,6 +108,17 @@ pub async fn agent(
     sessions: Value,
     tweak: impl FnOnce(&mut AgentConfig),
 ) -> Agent {
+    agent_named(f, "laptop", script, sessions, tweak).await
+}
+
+/// [`agent`], joined as `name`.
+pub async fn agent_named(
+    f: &Fleet,
+    name: &str,
+    script: &str,
+    sessions: Value,
+    tweak: impl FnOnce(&mut AgentConfig),
+) -> Agent {
     let (fake, fleet_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let p = fake.path();
     std::fs::write(p.join("claude.sh"), script).unwrap();
@@ -113,7 +129,7 @@ pub async fn agent(
         .auth
         .create_join_code(
             Role::Machine,
-            "laptop",
+            name,
             JOIN_TTL,
             &f.base,
             CodeTrust::Pinned(&f.fingerprint),

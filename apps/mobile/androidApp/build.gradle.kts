@@ -48,4 +48,8 @@ dependencies {
     implementation(libs.koin.android)
     implementation(project.dependencies.platform(libs.firebase.bom))
     implementation(libs.firebase.messaging)
+    constraints {
+        // Libraries bring an older Guava with a security advisory (GHSA-xxph-c9ww-hj94).
+        implementation(libs.guava)
+    }
 }

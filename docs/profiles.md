@@ -39,11 +39,12 @@ What `connect` writes, in the `env` block of `<profile>/settings.json`:
 |---|---|
 | `ANTHROPIC_BASE_URL` | `http://127.0.0.1:<port>` |
 | `ANTHROPIC_AUTH_TOKEN` | the pool's proxy key (random, generated once) |
-| `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL` (+ `_NAME`, `_DESCRIPTION`) | the newest Sonnet (1M context) and Haiku in the live Claude catalog |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` | the smallest Codex context window, when Codex routes are served |
 | `POOLTIME_MANAGED_MAX_CONTEXT_TOKENS` | marker written next to it, so pooltime can tell its own context value from one you set (bro's `BRO_POOL_MANAGED_MAX_CONTEXT_TOKENS` is recognised and cleaned up too) |
 
-Pins an earlier bro wrote (including Opus/Fable ones) are recognised and removed; pins you set yourself are left alone.
+No model is pinned: `opus`, `sonnet` and `haiku` are Claude Code's own aliases, so they move to a new
+Claude release with Claude Code. Pins that bro or pooltime up to 1.48 wrote are recognised and removed
+(on the next sync, or by the machine's fleet agent); pins you set yourself are left alone.
 
 It also refreshes Claude Code's cached Fable model rows in `.claude.json`. The values it replaces are
 saved first in a per-profile snapshot (`~/.pooltime/run/profiles/<id>.json`) and the profile is
@@ -84,9 +85,8 @@ pooltime connect --remote http://pool-host:3460 --dry-run --all
   command-line argument), else the key the profile already sends (enough when the remote pool
   took over this machine's `proxy_key`, see `accounts import --replace-network-settings`);
 - writes `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` with the same snapshot rules as a local
-  connect, with Sonnet/Haiku pins from the remote pool's catalog (kept as they are when it has
-  none); run it again to refresh them, since the remote pool does not sync profiles on this
-  machine;
+  connect, and the context fallback from the remote pool's catalog (kept as it is when it has
+  none);
 - takes the profile off this machine's pool: it leaves `config.toml`'s `[[profiles]]` (so a local
   daemon never pulls it back, and `service uninstall` does not touch it) and loses its MCP entry
   (the MCP server is loopback-only). A status line wrapper stays and reports the remote pool;
@@ -104,9 +104,11 @@ when it is not set up yet.
 
 `--local` is a plain `connect` (it needs the pool here). It does not bring the MCP entry back
 unless you add `--mcp` (it says so). A plain `connect` or `disconnect` of a remote-pointed profile
-also forgets its remote record (`disconnect` restores the profile's own settings, like
-`--direct`), so the status line never reports a pool the profile no longer uses: it shows the
-remote segment only while the profile still points at the recorded URL.
+also forgets its remote record once the profile no longer points at that pool (`disconnect`
+restores the profile's own settings, like `--direct`), also when another profile of the same command
+fails; so does the pool's regular sync when it points a connected profile back at itself. The status
+line never reports a pool the profile no longer uses: it shows the remote segment only while the
+profile still points at the recorded URL.
 
 `--all` with `--local`, `--remote` or `--direct` skips `~/.claude-work` (a profile with its own
 owner); name it to include it.
@@ -126,17 +128,19 @@ points now, and change nothing.
 `pooltime doctor` checks each remote pool the profiles use (answers, accounts ready, takes each
 profile's key) and prints the commands back. On a machine whose profiles all use a remote pool
 (no accounts and no pool service here) it skips the local pool checks. The status line segment of
-a remote-pointed profile reads `pool 5/6 · remote`, `⚠ remote pool unreachable`, `remote pool
+a remote-pointed profile reads `pool 3/4 · remote`, `⚠ remote pool unreachable`, `remote pool
 restarting`, or `remote pool ?` (not checked in the last two minutes). The status line itself
 still makes no network call: every 30 seconds at most it starts a background
 `pooltime statusline --probe-remote` that checks the pool's `/health` and updates
-`~/.pooltime/run/remote-health.json`.
+`~/.pooltime/run/remote-health.json`. The pool it reports is the one in the profile's own
+`settings.json` (`ANTHROPIC_BASE_URL`), the address Claude Code uses, so it follows any change of
+address by itself.
 
 ## Keeping profiles in sync
 
-While the pool runs it re-derives the pins of every connected profile every minute, so a new Claude
-model or a changed port reaches all of them without reconnecting. When the catalog cannot be read
-(no usable Claude account, upstream down) the existing pins are kept; only the base URL and key
+While the pool runs it re-applies these settings to every connected profile every minute, so a new
+Fable or a changed port reaches all of them without reconnecting. When the catalog cannot be read
+(no usable Claude account, upstream down) the context fallback and Fable rows are kept; only the base URL and key
 follow the pool. Force a catalog refresh with:
 
 ```sh
@@ -168,14 +172,14 @@ with `POOLTIME_HOME=<dir>` when your data dir is not the default `~/.pooltime`),
 status line command (with Claude Code's stdin), then appends the pool segment:
 
 ```text
-pool 6/8 · wk 3.7 used · 5.0 left · ⚠ 2 need login
+pool 3/4 · wk 2.4 used · 2.6 left · ⚠ 1 need login
 ```
 
-`6/8` is accounts ready of all. `wk 3.7 used` is what the pool consumed since the week began, in
-subscriptions (it never drops within a week), and `5.0 left` the rolling headroom: the accounts'
+`3/4` is accounts ready of all. `wk 2.4 used` is what the pool consumed since the week began, in
+subscriptions (it never drops within a week), and `2.6 left` the rolling headroom: the accounts'
 7-day windows added up, which jumps up when an account's window resets. These are the figures of
 the pool line of `pooltime status`. When the usage history can't be read the segment shows the
-rolling share instead, `7d 59% used` (the accounts' 7-day usage added up, over the number of
+rolling share instead, `7d 35% used` (the accounts' 7-day usage added up, over the number of
 accounts).
 While the [runway forecast](relogin.md#runway-forecast) is at risk it adds `⚠ 7d out ~14h early`
 (`⚠ 7d out for ~20h` when the pool is already out); otherwise nothing.
@@ -213,19 +217,7 @@ time, the repo's line is shown alone.
 - **Undone:** when the repo drops its line, and by `disconnect` (for the profile's repos); a file
   that held only the wrapper is removed.
 
-With the fleet assistant on, the line also gets a short clause after the pool segment:
-
-```text
-pool 6/8 · wk 3.7 used · 5.0 left │ ✻ 3 need you · shadow · strict
-```
-
-`✻ 3 need you` is the number of items waiting on you in this profile (`--wrap <profile-id>`; a bare
-`pooltime statusline` speaks for `default`), so a `claude-work` line counts only `claude-work`
-items. `shadow · strict` is this session's level (from `shadow` up) and care (left out when
-`normal`), and `paused` appears while the assistant is paused. The agent keeps the numbers in
-`~/.pooltime/fleet/assistant-status.json` from the server's answers to its reports (counts, session
-ids, levels and care only, never text), and the line makes no network call. With nothing to say, the
-assistant off, or no fresh file (older than 150 s), there is no clause. To print the segment alone:
+To print the segment alone:
 
 ```sh run
 pooltime statusline

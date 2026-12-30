@@ -72,6 +72,17 @@ pub enum UploadKind {
     Session,
     /// A machine's pack of a session it moves, for the target machine.
     MovePack,
+    /// A file for `fleet_fetch` or an app for `fleet_show_app`, both removed now that
+    /// `pooltime ssh` does them: one an older version left in `index.json` is dropped on start.
+    #[serde(alias = "action", alias = "app")]
+    Retired,
+}
+
+impl UploadKind {
+    /// Uploaded by a machine, and served to the one machine it is for once it is complete.
+    fn for_machine(self) -> bool {
+        matches!(self, UploadKind::MovePack | UploadKind::Retired)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -145,8 +156,8 @@ impl Upload {
     }
 
     fn expired(&self, cfg: &UploadSettings, now: Instant) -> bool {
-        match (self.kind, self.completed) {
-            (UploadKind::MovePack, Some(done)) => {
+        match self.completed {
+            Some(done) if self.kind.for_machine() => {
                 now.saturating_duration_since(done) >= cfg.pack_ttl
             }
             _ => now.saturating_duration_since(self.touched) >= cfg.ttl,
@@ -303,14 +314,14 @@ impl Uploads {
     }
 
     fn restore(cfg: &UploadSettings, id: &str, s: Saved, now: Instant) -> Option<Upload> {
-        if !valid_id(id) {
+        if !valid_id(id) || s.kind == UploadKind::Retired {
             return None;
         }
         let state = match (s.state, s.kind) {
             (UploadState::Unknown, _) => return None,
             // The fetch was under way when the server stopped; its answer is lost.
             (UploadState::Fetching, UploadKind::Session) => UploadState::Receiving,
-            (UploadState::Fetching, UploadKind::MovePack) => UploadState::Complete,
+            (UploadState::Fetching, kind) if kind.for_machine() => UploadState::Complete,
             (state, _) => state,
         };
         let data = std::fs::metadata(cfg.dir.join(format!("{id}.part"))).ok();
@@ -324,8 +335,8 @@ impl Uploads {
             .map_or(0, |d| d.as_millis() as u64);
         let touched = age(s.touched_at.max(written));
         let completed = s.completed_at.map(age);
-        let expired = match (s.kind, completed) {
-            (UploadKind::MovePack, Some(done)) => done >= cfg.pack_ttl,
+        let expired = match completed {
+            Some(done) if s.kind.for_machine() => done >= cfg.pack_ttl,
             _ => touched >= cfg.ttl,
         };
         if expired {
@@ -423,6 +434,20 @@ impl Uploads {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Machine `old` is `new` now: it still gets what was uploaded for it.
+    pub fn rename_machine(&self, old: &str, new: &str) {
+        let mut map = self.lock();
+        for u in map.values_mut() {
+            if u.machine == old {
+                u.machine = new.to_owned();
+            }
+            if u.owner == format!("machine:{old}") {
+                u.owner = format!("machine:{new}");
+            }
+        }
+        self.save(&map, Instant::now());
+    }
+
     fn file(&self, id: &str) -> PathBuf {
         self.cfg.dir.join(format!("{id}.part"))
     }
@@ -500,7 +525,9 @@ impl Uploads {
         if u.owner != owner {
             return Err(UploadError::Forbidden(match u.kind {
                 UploadKind::Session => "this upload belongs to another view".into(),
-                UploadKind::MovePack => "this upload belongs to another machine".into(),
+                UploadKind::MovePack | UploadKind::Retired => {
+                    "this upload belongs to another machine".into()
+                }
             }));
         }
         f(u)
@@ -573,6 +600,7 @@ impl Uploads {
         let max_file = match kind {
             UploadKind::Session => self.cfg.max_file,
             UploadKind::MovePack => self.cfg.pack_max_file,
+            UploadKind::Retired => return bad("fleet_fetch and fleet_show_app were removed"),
         };
         if req.size > max_file {
             return Err(UploadError::TooBig(format!(
@@ -741,7 +769,7 @@ impl Uploads {
         let mut completed = false;
         let complete = self.with_owned(owner, id, now, |u| {
             u.touched = now;
-            if u.kind == UploadKind::MovePack && u.state == UploadState::Receiving {
+            if u.kind.for_machine() && u.state == UploadState::Receiving {
                 u.state = UploadState::Complete;
                 u.completed = Some(now);
                 completed = true;
@@ -770,9 +798,7 @@ impl Uploads {
         if matches!(u.state, UploadState::Fetching | UploadState::Done) {
             return false;
         }
-        if u.kind == UploadKind::MovePack
-            && (u.machine != machine || u.state != UploadState::Complete)
-        {
+        if u.kind.for_machine() && (u.machine != machine || u.state != UploadState::Complete) {
             return false;
         }
         u.state = UploadState::Fetching;
@@ -854,7 +880,7 @@ impl Uploads {
             }
             let ready = match u.kind {
                 UploadKind::Session => u.state == UploadState::Fetching,
-                UploadKind::MovePack => {
+                UploadKind::MovePack | UploadKind::Retired => {
                     u.completed.is_some()
                         && matches!(u.state, UploadState::Complete | UploadState::Fetching)
                 }
@@ -1496,6 +1522,52 @@ mod tests {
         assert!(!u.exists(&id));
         assert_eq!(u.status(SOURCE, &id, min(120)), Err(UploadError::NotFound));
         assert_eq!(u.held(), 0);
+    }
+
+    #[test]
+    fn a_fetch_or_show_app_upload_left_by_an_older_version_is_dropped_on_start() {
+        use serde_json::{json, Value};
+        let d = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let data: Vec<u8> = (0..40u8).collect();
+        // A move pack to keep, written by this version.
+        let pack = {
+            let u = Uploads::new(small(d.path())).unwrap();
+            let id = u
+                .create_pack(SOURCE, "mv1", "mini-1", &req(&data), now)
+                .unwrap()
+                .upload_id;
+            send_pack(&u, &id, &data, now);
+            u.check(SOURCE, &id, now).unwrap();
+            id
+        };
+        // Next to it, what an older version kept for fleet_fetch and fleet_show_app.
+        let dir = small(d.path()).dir;
+        let path = dir.join(INDEX);
+        let mut index: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let saved = index["uploads"][&pack].clone();
+        for (id, kind) in [("a".repeat(32), "action"), ("b".repeat(32), "app")] {
+            let mut old = saved.clone();
+            old["kind"] = json!(kind);
+            old["action_id"] = json!("ac1");
+            index["uploads"][&id] = old;
+            std::fs::copy(
+                dir.join(format!("{pack}.part")),
+                dir.join(format!("{id}.part")),
+            )
+            .unwrap();
+        }
+        std::fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
+        let u = Uploads::new(small(d.path())).unwrap();
+        let now = Instant::now();
+        assert_eq!(
+            u.status(SOURCE, &pack, now).unwrap().state,
+            UploadState::Complete
+        );
+        for id in ["a".repeat(32), "b".repeat(32)] {
+            assert_eq!(u.status(SOURCE, &id, now), Err(UploadError::NotFound));
+            assert!(!dir.join(format!("{id}.part")).exists(), "{id}");
+        }
     }
 
     #[test]

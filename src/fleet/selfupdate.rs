@@ -4,7 +4,8 @@
 //! macOS, every 6 hours).
 //!
 //! Careful, because the pool must never be left down:
-//! 1. the release tarball is checked against `SHA256SUMS` and the new binary must run and name
+//! 1. the release tarball is checked against `SHA256SUMS` (itself signed with pooltime's
+//!    Ed25519 and ML-DSA-65 release keys, [`crate::release::ReleaseKeys`]) and the new binary must run and name
 //!    the release (`--version`) before it replaces the old one, which is kept as
 //!    `pooltime.previous` ([`crate::release`]);
 //! 2. the pool service moves onto it without closing its port (the supervisor re-executes in
@@ -106,7 +107,8 @@ pub fn cannot_update(method: &Method) -> Option<String> {
 /// sudo).
 fn needs_root(dir: &Path) -> String {
     let restart = if cfg!(target_os = "macos") {
-        "launchctl kickstart -k gui/$(id -u)/dev.pooltime.fleet-server"
+        "launchctl bootout gui/$(id -u)/dev.pooltime.fleet-server; sleep 3; launchctl bootstrap \
+         gui/$(id -u) ~/Library/LaunchAgents/dev.pooltime.fleet-server.plist"
     } else {
         "systemctl --user restart pooltime-fleet-server"
     };
@@ -350,6 +352,7 @@ impl SelfSys for RealSys {
         crate::release::install_release(
             &fetch,
             &crate::release::release_base(),
+            &crate::release::ReleaseKeys::official(),
             dir,
             version,
             &crate::release::probe_version,

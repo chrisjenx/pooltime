@@ -52,6 +52,19 @@ pub struct TranscriptEntry {
     pub compact: Option<Compaction>,
 }
 
+impl TranscriptEntry {
+    /// Whether it is a message to the session itself that Claude Code does not mark as its own:
+    /// no subagent's, no meta row, no summary of a compaction, nothing with another origin.
+    pub fn is_prompt(&self) -> bool {
+        self.role == "user"
+            && self.agent_id.is_none()
+            && !self.meta
+            && !self.compact_summary
+            && self.origin.as_deref().is_none_or(|o| o == "human")
+            && self.blocks.iter().any(|b| matches!(b, Block::Text { .. }))
+    }
+}
+
 /// What Claude Code recorded about a compaction.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

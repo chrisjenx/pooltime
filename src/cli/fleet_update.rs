@@ -6,13 +6,17 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::fleet::proto::{MachineInfo, ServerUpdate, UpdateState};
+use crate::fleet::proto::{
+    MachineInfo, RolloutStatus, SelfUpdateAttempt, ServerUpdate, Snapshot, UpdateProblem,
+    UpdateState,
+};
 use crate::version::Version;
 
 /// A machine missing from the server's list this long (it restarted and the machine hasn't
 /// reported since) counts as offline.
 pub const MISSING_FOR: Duration = Duration::from_secs(2 * 60);
-/// How long the whole update may take before the stragglers are listed.
+/// How long nothing may get on ([`Progress`]) before the stragglers are listed: machines go one at
+/// a time, so the whole takes as long as there are machines.
 pub const GIVE_UP: Duration = Duration::from_secs(20 * 60);
 /// The server unreachable this long in a row (it should be back within seconds of a restart).
 pub const UNREACHABLE_FOR: Duration = Duration::from_secs(2 * 60);
@@ -43,6 +47,20 @@ impl Machine {
     }
 }
 
+/// What counts as getting on: a line that was not there before. One that comes back doesn't: a
+/// machine that is tried again and again would keep the command waiting for ever.
+#[derive(Default)]
+pub struct Progress(std::collections::BTreeSet<String>);
+
+impl Progress {
+    /// Whether any of these is new.
+    pub fn seen<'a>(&mut self, lines: impl Iterator<Item = &'a str>) -> bool {
+        let before = self.0.len();
+        self.0.extend(lines.map(str::to_owned));
+        self.0.len() > before
+    }
+}
+
 /// Where the server stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Server {
@@ -58,6 +76,8 @@ pub struct Watch {
     pub since_ms: u64,
     /// The server was asked to update itself (`updating`/`restarting`).
     pub server_moves: bool,
+    /// The machines that were online when it began.
+    pub online: std::collections::BTreeSet<String>,
     missing: BTreeMap<String, Instant>,
 }
 
@@ -67,6 +87,7 @@ impl Watch {
             machines,
             since_ms,
             server_moves,
+            online: Default::default(),
             missing: BTreeMap::new(),
         }
     }
@@ -90,27 +111,34 @@ impl Watch {
                 Server::Done(format!("server {} ✓", st.running))
             };
         }
-        if let Some(a) = st
-            .attempt
-            .as_ref()
-            .filter(|a| a.at_ms >= self.since_ms && !a.ok)
-        {
+        // On the target is done, even after a failed attempt (restarted by hand meanwhile).
+        if !behind && st.target.as_deref().and_then(at).is_some() && at(&st.running).is_some() {
+            return Server::Done(format!("server {} ✓", st.running));
+        }
+        if let Some(a) = self.failed_attempt(st) {
             return Server::Failed(format!("server: self-update failed: {}", a.result));
         }
-        match (at(&st.running), st.target.as_deref().and_then(at)) {
-            (Some(r), Some(t)) if r >= t => Server::Done(format!("server {} ✓", st.running)),
-            _ => Server::Waiting(format!("server {} → {target}: updating…", st.running)),
-        }
+        Server::Waiting(format!("server {} → {target}: updating…", st.running))
+    }
+
+    /// This update's self-update of the server, when it failed.
+    fn failed_attempt<'a>(&self, st: &'a ServerUpdate) -> Option<&'a SelfUpdateAttempt> {
+        st.attempt
+            .as_ref()
+            .filter(|a| a.at_ms >= self.since_ms && !a.ok)
     }
 
     /// The version machines go to: the pin; under `latest` the newest release; under `server`
     /// the server's new version when it is moving (agents are told its old one until it
-    /// restarts), else its own.
+    /// restarts), else its own. A server whose self-update failed keeps running, and telling
+    /// agents, its old version: they stay there, so that is what they are waited for.
     pub fn agents_target(&self, st: &ServerUpdate) -> Option<Version> {
         use crate::fleet::proto::TargetPolicy;
         let v = match st.policy {
             TargetPolicy::Pinned => st.agents_target.as_deref(),
-            TargetPolicy::Server if !self.server_moves => st.agents_target.as_deref(),
+            TargetPolicy::Server if !self.server_moves || self.failed_attempt(st).is_some() => {
+                st.agents_target.as_deref()
+            }
             _ => st.target.as_deref(),
         };
         v.and_then(Version::parse)
@@ -121,6 +149,7 @@ impl Watch {
         &mut self,
         target: Option<&Version>,
         list: &[MachineInfo],
+        rollout: Option<&RolloutStatus>,
         now: Instant,
     ) -> Vec<(String, Machine)> {
         let mut out = Vec::new();
@@ -135,14 +164,64 @@ impl Watch {
                         Machine::Waiting(format!("{name}: not reported since the server restarted"))
                     }
                 }
+                // A restarted server lists a machine as offline until it reports.
+                Some(m)
+                    if !m.online
+                        && self.online.contains(&name)
+                        && now.duration_since(*self.missing.entry(name.clone()).or_insert(now))
+                            < MISSING_FOR =>
+                {
+                    let waits = Machine::Waiting(format!("{name}: not connected just now"));
+                    in_turn(waits, m, target, rollout)
+                }
                 Some(m) => {
-                    self.missing.remove(&name);
-                    self.machine(m, target)
+                    if m.online {
+                        self.missing.remove(&name);
+                    }
+                    in_turn(self.machine(m, target), m, target, rollout)
                 }
             };
             out.push((name, state));
         }
         out
+    }
+
+    /// How many open `pooltime ssh` connections this update ends, for the owner: all of them
+    /// when the server restarts and can't keep them, else those to the machines whose agents
+    /// restart. `None` when there are none.
+    pub fn ssh_cut(&self, st: &ServerUpdate, snap: &Snapshot) -> Option<String> {
+        let relayed = snap.ssh_sessions.len();
+        if self.server_moves && !st.keeps_ssh {
+            return (relayed > 0).then(|| {
+                format!(
+                    "this ends every open `pooltime ssh` connection ({relayed}), copies included: \
+                     the fleet server's restart cuts them"
+                )
+            });
+        }
+        let target = self.agents_target(st);
+        let cut: Vec<(&str, usize)> = snap
+            .machines
+            .iter()
+            .filter(|m| matches!(self.machine(m, target.as_ref()), Machine::Waiting(_)))
+            .map(|m| {
+                // The agent's count is some seconds old (none from an older one), and the server
+                // sees only what it relays itself: the larger of the two.
+                let seen = snap.ssh_sessions.iter().filter(|s| s.machine == m.name);
+                let said = m.ssh_open.unwrap_or(0) as usize;
+                (m.name.as_str(), seen.count().max(said))
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        let total: usize = cut.iter().map(|(_, n)| n).sum();
+        (total > 0).then(|| {
+            let each: Vec<String> = cut.iter().map(|(m, n)| format!("{n} to {m}")).collect();
+            format!(
+                "this ends {total} open `pooltime ssh` connection{}, copies included: {}",
+                if total == 1 { "" } else { "s" },
+                each.join(", ")
+            )
+        })
     }
 
     fn machine(&self, m: &MachineInfo, target: Option<&Version>) -> Machine {
@@ -185,6 +264,76 @@ impl Watch {
     }
 }
 
+/// What an update that stopped waits for.
+pub fn what_next(r: &RolloutStatus) -> Option<String> {
+    let release = match r.pinned {
+        true => "or another version is pinned",
+        false => "or a newer release comes out",
+    };
+    r.stopped.as_ref().map(|m| {
+        format!(
+            "nothing more happens until {m} runs {} after all, you run pooltime fleet update \
+             again, {release}",
+            r.target
+        )
+    })
+}
+
+/// The whole of what went wrong, on one line.
+fn problem_line(p: &UpdateProblem) -> String {
+    let mut s = p.title();
+    if let Some(still) = p.still() {
+        s.push_str(&format!(", {still}"));
+    }
+    if let Some(why) = &p.reason {
+        s.push_str(&format!(": {why}"));
+    }
+    if p.offline {
+        s.push_str(&format!("; check that it is on, then {}", p.todo()));
+    }
+    s
+}
+
+/// What `m`'s line says given whose turn it is: one still on its way waits for its turn, or stays
+/// where it is because the update stopped.
+fn in_turn(
+    said: Machine,
+    m: &MachineInfo,
+    target: Option<&Version>,
+    rollout: Option<&RolloutStatus>,
+) -> Machine {
+    // (The server may not have moved on to this target yet.)
+    let about = |r: &&RolloutStatus| target.is_some_and(|t| r.target == t.to_string());
+    let Some(r) = rollout.filter(about) else {
+        return said;
+    };
+    let (name, on) = (&m.name, m.pooltime_version.as_deref().unwrap_or("?"));
+    // Also one that is offline now: that is how it failed.
+    if r.stopped.as_ref() == Some(name) && !matches!(said, Machine::Done(_)) {
+        if let Some(p) = UpdateProblem::of(r, std::slice::from_ref(m), Vec::new()) {
+            return Machine::Failed(problem_line(&p));
+        }
+    }
+    // Away in its turn: it restarts, or the server will say that it failed.
+    if !m.online && r.turn.as_ref() == Some(name) {
+        return Machine::Waiting(format!("{name}: offline in its turn, waiting for it"));
+    }
+    if !matches!(said, Machine::Waiting(_)) {
+        return said;
+    }
+    if let Some(s) = &r.stopped {
+        return Machine::Skipped(format!("{name}: stays on {on}, waits for {s}"));
+    }
+    if let Some(why) = r.passed.get(name) {
+        return Machine::Waiting(format!("{name}: {on}, tried again later: {why}"));
+    }
+    match &r.turn {
+        Some(t) if t == name => said,
+        Some(t) => Machine::Waiting(format!("{name}: {on}, waits for its turn (now {t})")),
+        None => Machine::Waiting(format!("{name}: {on}, waits for its turn")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,11 +361,11 @@ mod tests {
     fn an_empty_list_after_the_restart_is_not_done() {
         let mut w = Watch::new(vec!["a".into(), "b".into()], 100, true);
         let t0 = Instant::now();
-        let got = w.machines(Some(&v("1.24.0")), &[], t0);
+        let got = w.machines(Some(&v("1.24.0")), &[], None, t0);
         assert!(got.iter().all(|(_, s)| !s.finished()), "{got:?}");
         // One comes back updated, the other never does: offline after a while.
         let list = [m("a", "1.24.0", UpdateState::Updated)];
-        let got = w.machines(Some(&v("1.24.0")), &list, t0 + MISSING_FOR);
+        let got = w.machines(Some(&v("1.24.0")), &list, None, t0 + MISSING_FOR);
         assert!(matches!(got[0].1, Machine::Done(_)));
         assert!(matches!(&got[1].1, Machine::Skipped(s) if s.contains("offline")));
     }
@@ -235,6 +384,17 @@ mod tests {
             st(&m("a", "1.23.0", UpdateState::Behind)),
             Machine::Waiting(_)
         ));
+        // An install in progress says which step runs.
+        let mut installing = m("a", "1.23.0", UpdateState::Behind);
+        installing.update.as_mut().unwrap().detail =
+            Some("running `brew upgrade` (up to 30 min)".into());
+        match st(&installing) {
+            Machine::Waiting(line) => assert_eq!(
+                line,
+                "a: 1.23.0 → 1.24.0: running `brew upgrade` (up to 30 min)"
+            ),
+            _ => panic!("an install in progress is waited for"),
+        }
         let mut off = m("a", "1.23.0", UpdateState::Off);
         assert!(matches!(st(&off), Machine::Skipped(_)));
         off.update.as_mut().unwrap().state = UpdateState::Current;
@@ -256,6 +416,158 @@ mod tests {
         let mut gone = m("a", "1.23.0", UpdateState::Behind);
         gone.online = false;
         assert!(matches!(st(&gone), Machine::Skipped(_)));
+    }
+
+    #[test]
+    fn machines_wait_for_their_turn_and_stay_when_it_stopped() {
+        let mut w = Watch::new(vec!["a".into(), "b".into()], 100, true);
+        let list = [
+            m("a", "1.23.0", UpdateState::Behind),
+            m("b", "1.23.0", UpdateState::Current),
+        ];
+        let mut r = RolloutStatus {
+            target: "1.24.0".into(),
+            turn: Some("a".into()),
+            ..Default::default()
+        };
+        let t = v("1.24.0");
+        let mut lines = |r: &RolloutStatus| -> Vec<Machine> {
+            w.machines(Some(&t), &list, Some(r), Instant::now())
+                .into_iter()
+                .map(|x| x.1)
+                .collect()
+        };
+        let got = lines(&r);
+        assert_eq!(got[0].line(), "a: 1.23.0 → 1.24.0: updating…");
+        assert_eq!(got[1].line(), "b: 1.23.0, waits for its turn (now a)");
+        assert!(!got[1].finished());
+        r.turn = None;
+        r.stopped = Some("a".into());
+        r.why = Some("no".into());
+        let got = lines(&r);
+        assert_eq!(
+            got,
+            [
+                Machine::Failed("a: update to 1.24.0 failed, still on 1.23.0: no".into()),
+                Machine::Skipped("b: stays on 1.23.0, waits for a".into()),
+            ]
+        );
+        // Passed over before it stopped: nobody tries it again now.
+        r.passed.insert("b".into(), "no".into());
+        assert!(matches!(&lines(&r)[1], Machine::Skipped(l) if l.contains("waits for a")));
+        r.passed.clear();
+        // About the version before: it says nothing about this one yet.
+        r.target = "1.23.0".into();
+        assert!(!lines(&r)[1].finished());
+        r.target = "1.24.0".into();
+        // It failed by going offline: still a failure, not a machine nobody waits for.
+        let mut away = list[0].clone();
+        away.online = false;
+        let said = w.machines(Some(&t), &[away], Some(&r), Instant::now());
+        let line = "a: update to 1.24.0 failed, still on 1.23.0: no";
+        assert_eq!(said[0].1, Machine::Failed(line.into()));
+        r.away = true;
+        r.why = Some(crate::fleet::proto::OFFLINE_SINCE_UPDATE.into());
+        let mut away = list[0].clone();
+        away.online = false;
+        // As an older server says it.
+        r.away = false;
+        let said = w.machines(Some(&t), &[away], Some(&r), Instant::now());
+        assert_eq!(
+            what_next(&r).unwrap(),
+            "nothing more happens until a runs 1.24.0 after all, you run pooltime fleet update \
+             again, or a newer release comes out"
+        );
+        let line = "a: offline since its update to 1.24.0; check that it is on, then run \
+                    pooltime agent doctor on it";
+        assert_eq!(said[0].1, Machine::Failed(line.into()));
+    }
+
+    #[test]
+    fn a_machine_tried_again_and_again_is_no_progress() {
+        let mut p = Progress::default();
+        assert!(p.seen(["server", "a: updating"].into_iter()));
+        assert!(p.seen(["server", "a: later"].into_iter()));
+        for l in ["a: updating", "a: later", "a: updating"] {
+            assert!(!p.seen(["server", l].into_iter()));
+        }
+        assert!(p.seen(["server", "a: done"].into_iter()));
+    }
+
+    #[test]
+    fn machines_that_were_online_are_waited_for_when_the_restarted_server_lists_them_offline() {
+        let mut w = Watch::new(vec!["a".into(), "b".into()], 100, true);
+        w.online = ["a".to_owned()].into();
+        let mut list = [
+            m("a", "1.23.0", UpdateState::Current),
+            m("b", "1.23.0", UpdateState::Current),
+        ];
+        list.iter_mut().for_each(|m| m.online = false);
+        let (t, t0) = (v("1.24.0"), Instant::now());
+        let got = w.machines(Some(&t), &list, None, t0);
+        assert!(!got[0].1.finished() && got[1].1.finished(), "{got:?}");
+        let mut r = RolloutStatus {
+            target: "1.24.0".into(),
+            turn: Some("a".into()),
+            ..Default::default()
+        };
+        // Away in its own turn: the server says when that is a failure.
+        let later = t0 + MISSING_FOR;
+        assert!(!w.machines(Some(&t), &list, Some(&r), later)[0].1.finished());
+        r.turn = None;
+        assert!(w.machines(Some(&t), &list, Some(&r), later)[0].1.finished());
+    }
+
+    #[test]
+    fn it_says_which_ssh_connections_it_ends() {
+        use crate::fleet::proto::SshSessionInfo;
+        let ssh = |machine: &str| SshSessionInfo {
+            machine: machine.into(),
+            from: "machine laptop".into(),
+            since_ms: 1,
+        };
+        let mut st = ServerUpdate {
+            running: "1.23.0".into(),
+            target: Some("1.24.0".into()),
+            keeps_ssh: true,
+            ..Default::default()
+        };
+        let mut snap = Snapshot {
+            machines: vec![
+                // Two the server that serves now relays none of (an earlier one carries them).
+                m("a", "1.23.0", UpdateState::Current),
+                // An older agent doesn't say.
+                m("b", "1.23.0", UpdateState::Current),
+                // On the target already: its agent doesn't restart.
+                m("c", "1.24.0", UpdateState::Current),
+                m("off", "1.23.0", UpdateState::Off),
+            ],
+            ..Default::default()
+        };
+        let w = Watch::new(vec![], 0, true);
+        assert_eq!(w.ssh_cut(&st, &snap), None);
+        snap.machines[0].ssh_open = Some(2);
+        snap.machines[2].ssh_open = Some(5);
+        snap.machines[3].ssh_open = Some(1);
+        snap.ssh_sessions = vec![ssh("b"), ssh("c")];
+        assert_eq!(
+            w.ssh_cut(&st, &snap).unwrap(),
+            "this ends 3 open `pooltime ssh` connections, copies included: 2 to a, 1 to b"
+        );
+        // One opened since the agent's last report counts.
+        snap.machines[0].ssh_open = Some(0);
+        snap.ssh_sessions.push(ssh("a"));
+        assert!(w.ssh_cut(&st, &snap).unwrap().ends_with("1 to a, 1 to b"));
+        snap.ssh_sessions.pop();
+        snap.machines[0].ssh_open = Some(2);
+        // A server that can't keep them cuts all it relays when it restarts, and only then.
+        st.keeps_ssh = false;
+        let all = w.ssh_cut(&st, &snap).unwrap();
+        assert!(all.contains("every open") && all.contains("(2)"), "{all}");
+        st.running = "1.24.0".into();
+        st.agents_target = Some("1.24.0".into());
+        let w = Watch::new(vec![], 0, false);
+        assert!(w.ssh_cut(&st, &snap).unwrap().contains("ends 3 open"));
     }
 
     #[test]
@@ -300,5 +612,50 @@ mod tests {
         assert!(matches!(w.server(&st), Server::Done(_)));
         st.running = "1.24.0".into();
         assert!(matches!(w.server(&st), Server::Failed(_)));
+    }
+
+    #[test]
+    fn a_failed_server_self_update_keeps_agents_on_its_old_version() {
+        // Under `server`, agents are told the version the server runs. Its self-update installed
+        // 1.25.0 but it never restarted: agents stay on 1.24.0, so they aren't waited for past it.
+        let w = Watch::new(vec![], 100, true);
+        let mut st = ServerUpdate {
+            running: "1.24.0".into(),
+            target: Some("1.25.0".into()),
+            agents_target: Some("1.24.0".into()),
+            policy: crate::fleet::proto::TargetPolicy::Server,
+            attempt: Some(SelfUpdateAttempt {
+                at_ms: 150,
+                ok: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(w.server(&st), Server::Failed(_)));
+        assert_eq!(w.agents_target(&st), Some(v("1.24.0")));
+        let on_old = m("a", "1.24.0", UpdateState::Current);
+        assert!(matches!(
+            w.machine(&on_old, w.agents_target(&st).as_ref()),
+            Machine::Done(_)
+        ));
+        // An earlier failure isn't this update's: agents still head for the new version.
+        st.attempt.as_mut().unwrap().at_ms = 50;
+        assert_eq!(w.agents_target(&st), Some(v("1.25.0")));
+        // Restarted onto the new version by hand during the watch: done, and agents are told it.
+        st.running = "1.25.0".into();
+        st.agents_target = Some("1.25.0".into());
+        assert!(matches!(w.server(&st), Server::Done(_)));
+        assert_eq!(w.agents_target(&st), Some(v("1.25.0")));
+        st.running = "1.24.0".into();
+        st.agents_target = Some("1.24.0".into());
+        // A pin is what agents go to, failed self-update or not.
+        st.policy = crate::fleet::proto::TargetPolicy::Pinned;
+        st.agents_target = Some("1.25.0".into());
+        assert_eq!(w.agents_target(&st), Some(v("1.25.0")));
+        // `latest` doesn't follow the server: agents go to the newest release regardless.
+        st.attempt.as_mut().unwrap().at_ms = 150;
+        st.policy = crate::fleet::proto::TargetPolicy::Latest;
+        st.agents_target = None;
+        assert_eq!(w.agents_target(&st), Some(v("1.25.0")));
     }
 }

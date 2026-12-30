@@ -64,6 +64,10 @@ pub struct ResumedWorker {
     pub version: Option<String>,
     /// Seconds since it entered its phase (the drain backstop keeps counting).
     pub age_secs: u64,
+    /// It stays only for the connections its fleet server carries
+    /// ([`super::proto::FromWorker::Lingering`]).
+    #[serde(default)]
+    pub lingering: bool,
 }
 
 impl Resume {
@@ -244,6 +248,7 @@ mod tests {
                     active: true,
                     version: Some("1.3.0".into()),
                     age_secs: 120,
+                    lingering: true,
                 },
                 ResumedWorker {
                     gen: 2,
@@ -252,6 +257,7 @@ mod tests {
                     active: false,
                     version: None,
                     age_secs: 5,
+                    lingering: false,
                 },
             ],
         }

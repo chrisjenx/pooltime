@@ -5,9 +5,14 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 
+use super::at_prompt::Guard;
 use super::jobfiles::valid_job_id;
-use super::reply::Delivery;
+use super::reply::{Delivery, ForDialog, Target, Words};
 use super::ClaudeCli;
+
+/// How the error of a reply begins that is with the session, which did not start: it goes when that
+/// next does.
+pub const REPLY_QUEUED: &str = "the reply is queued";
 
 /// How long a quick reply waits for a stopped session to restart before answering.
 pub(super) const RESTART_WAIT: std::time::Duration = if cfg!(test) {
@@ -21,6 +26,52 @@ pub(super) const RESTART_WAIT: std::time::Duration = if cfg!(test) {
 /// (`fleet::server::Settings::command_wait`, a minute), so a view never times out on a reply
 /// that is still being delivered (and sends it twice when it tries again).
 pub const REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(50);
+
+/// How long a message to a sleeping session waits for a rewind or reply that has the session.
+const WAKE_LOCK_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(300)
+} else {
+    std::time::Duration::from_secs(15)
+};
+
+/// A session a message is about to be written to ([`ClaudeCli::wake_session`]). While this is
+/// kept the session counts as restarting, so nothing stops, moves or removes it between its start
+/// and the message; when it is dropped it counts as just replied to, for the same reason, until
+/// its turn shows.
+pub struct Woken {
+    pub job_id: String,
+    /// Its start, when this began one: done once `claude respawn` answered, a moment before the
+    /// session is up.
+    pub restart: Option<tokio::task::JoinHandle<Result<()>>>,
+    key: String,
+    _marked: super::lock::Restarting,
+}
+
+impl Woken {
+    /// Whether it is still being started, by this wake or by something else (a reply's restart,
+    /// a respawn, a rewind).
+    pub fn starting(&self) -> bool {
+        self.restart.is_some() || super::lock::busy_with_another(&self.key)
+    }
+}
+
+impl Woken {
+    pub(crate) fn new(job_id: &str, key: &str) -> Woken {
+        super::model::note_reply(key);
+        Woken {
+            job_id: job_id.to_owned(),
+            restart: None,
+            key: key.to_owned(),
+            _marked: super::lock::restarting(key),
+        }
+    }
+}
+
+impl Drop for Woken {
+    fn drop(&mut self) {
+        super::model::note_reply(&self.key);
+    }
+}
 
 /// What a reply's log line says about it.
 #[derive(Default)]
@@ -48,6 +99,14 @@ const LIST_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 const STATE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 const STATE_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// Approves the servers of the repo's `.mcp.json` for a session the agent starts. Without it a
+/// server nobody approved in that checkout blocks the new session on a dialog before it reads its
+/// prompt, on a machine where nobody sees it. Only a trusted folder's session starts at all, and
+/// trust already lets the repo's hooks run. A server declined for the repo
+/// (`disabledMcpjsonServers`) stays off, and Claude Code keeps the flag when it restarts the
+/// session. One started without it gets it at its next restart ([`ClaudeCli::respawn`]).
+pub(super) const APPROVE_PROJECT_MCP: &str = r#"--settings={"enableAllProjectMcpServers":true}"#;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dispatched {
     pub job_id: String,
@@ -59,16 +118,19 @@ pub struct Dispatched {
 impl ClaudeCli {
     /// Start a background session in `repo_dir` and resolve its session id.
     pub async fn dispatch(&self, repo_dir: &Path, name: &str, prompt: &str) -> Result<Dispatched> {
-        self.dispatch_with_model(repo_dir, name, prompt, None).await
+        self.dispatch_with_model(repo_dir, name, prompt, None, None)
+            .await
     }
 
-    /// [`Self::dispatch`] on `model` (`opus`, `sonnet`, `haiku` or a model id) when given.
+    /// [`Self::dispatch`] on `model` (`opus`, `sonnet`, `haiku` or a model id) and at `effort`
+    /// (`low` … `max`) when given.
     pub async fn dispatch_with_model(
         &self,
         repo_dir: &Path,
         name: &str,
         prompt: &str,
         model: Option<&str>,
+        effort: Option<&str>,
     ) -> Result<Dispatched> {
         let name = format!("--name={}", dispatch_name(name));
         if prompt.trim().is_empty() {
@@ -84,7 +146,16 @@ impl ClaudeCli {
             }
             args.push(m);
         }
-        args.extend(["--", prompt]);
+        let effort = effort
+            .filter(|e| !e.is_empty() && *e != "default")
+            .map(|e| format!("--effort={e}"));
+        if let Some(e) = &effort {
+            if !crate::fleet::proto::valid_effort(&e["--effort=".len()..]) {
+                bail!("invalid effort {:?}", &e["--effort=".len()..]);
+            }
+            args.push(e);
+        }
+        args.extend([APPROVE_PROJECT_MCP, "--", prompt]);
         let out = self.run(&args, Some(repo_dir)).await?;
         let Some(job_id) = parse_backgrounded(&out) else {
             bail!("could not find the job id in claude --bg output");
@@ -146,10 +217,13 @@ impl ClaudeCli {
             }
             args.push(e);
         }
-        args.extend(["--", prompt]);
+        args.extend([APPROVE_PROJECT_MCP, "--", prompt]);
         let out = self.run(&args, Some(dir)).await?;
         let Some(job_id) = parse_backgrounded(&out) else {
-            bail!("could not find the job id in claude --bg output");
+            bail!(
+                "could not find the job id in claude --bg output: {}",
+                crate::fleet::agent::moves::said("", &out)
+            );
         };
         if job_id != session_id[..8] {
             let stopped = self.stop(&job_id).await.and(self.remove(&job_id).await);
@@ -191,10 +265,14 @@ impl ClaudeCli {
                 .run(&["rm", job_id, "--discard-unpushed", &v], None)
                 .await
                 .map(drop),
+            // Its refusal may be on stdout (`kept <id> — …`): the first line said, either way.
             None => bail!(
                 "claude rm failed ({}): {}",
                 first.status,
-                first.stderr.lines().next().unwrap_or("").trim()
+                said.lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("")
             ),
         }
     }
@@ -224,7 +302,27 @@ impl ClaudeCli {
         }
     }
 
+    /// `claude respawn <job>`, for up to [`RESTART_TIMEOUT`]. A session started without
+    /// [`APPROVE_PROJECT_MCP`] (by hand, or by an older pooltime) gets it first: a server its
+    /// repo's `.mcp.json` gained since would hold the restarted session on Claude Code's dialog.
+    pub(super) async fn respawn(&self, job_id: &str) -> Result<()> {
+        let (dir, job) = (self.resolved_config_dir(), job_id.to_owned());
+        let patched = tokio::task::spawn_blocking(move || {
+            super::jobfiles::approve_project_mcp(&dir, &job).map(drop)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+        if let Err(e) = patched {
+            tracing::debug!(job = %job_id, "restart flags not changed: {e:#}");
+        }
+        self.run_for(&["respawn", job_id], None, RESTART_TIMEOUT)
+            .await
+            .map(drop)
+    }
+
     pub async fn stop(&self, job_id: &str) -> Result<()> {
+        super::refresh::stopping(&self.resolved_config_dir(), job_id);
         self.job_command("stop", job_id).await
     }
 
@@ -260,6 +358,46 @@ impl ClaudeCli {
         self.remove(&job_id).await
     }
 
+    /// [`ClaudeCli::remove_session`], only if the session is finished now and has been since
+    /// `finished_at`: one woken up, or sent a message, since whoever asked last looked stays.
+    /// `Some`: why Claude Code itself refused.
+    pub async fn remove_finished_session(
+        &self,
+        session_id: &str,
+        finished_at: u64,
+    ) -> Result<Option<String>> {
+        let not_finished = || anyhow::anyhow!(crate::fleet::proto::NOT_FINISHED);
+        let canonical = self.canonical_id(session_id).await;
+        super::lock::refuse_if_moving(&[session_id, &canonical])?;
+        let _turn = super::lock::wait(&canonical).await?;
+        // A move may have begun while this waited.
+        super::lock::refuse_if_moving(&[session_id, &canonical])?;
+        // A reply's restart outlives its hold on the lock, and the turn a message starts takes a
+        // moment to show.
+        if super::lock::is_restarting(&canonical) || super::model::replied_lately(&[&canonical]) {
+            return Err(not_finished());
+        }
+        let rows = self.list_without_prs().await?;
+        let row = rows
+            .iter()
+            .find(|r| r.session_id == canonical || r.session_id == session_id)
+            .filter(|r| r.finished() && !r.pinned && r.finished_at == Some(finished_at))
+            .ok_or_else(not_finished)?;
+        if !valid_job_id(&row.job_id) {
+            bail!("invalid job id");
+        }
+        let (dir, job_id) = (self.resolved_config_dir(), row.job_id.clone());
+        let job = tokio::task::spawn_blocking(move || super::state::read(&dir, &job_id)).await?;
+        if job.is_some_and(|j| j.queued_prompt) {
+            return Err(not_finished());
+        }
+        let out = self
+            .run_capture(&["rm", &row.job_id], None, super::CLI_TIMEOUT)
+            .await?;
+        let said = || crate::fleet::agent::moves::said(&out.stderr, &out.stdout);
+        Ok((!out.status.success()).then(said))
+    }
+
     /// Pin or unpin the session's job in Claude Code's `jobs/pins.json`.
     pub async fn pin_session(&self, session_id: &str, pinned: bool) -> Result<()> {
         let job_id = self.job_id_for_session(session_id).await?;
@@ -267,7 +405,8 @@ impl ClaudeCli {
             bail!("invalid job id");
         }
         let dir = self.resolved_config_dir();
-        tokio::task::spawn_blocking(move || super::pins::set(&dir, &job_id, pinned)).await??;
+        tokio::task::spawn_blocking(move || super::keep::set_by_user(&dir, &job_id, pinned))
+            .await??;
         Ok(())
     }
 
@@ -297,7 +436,7 @@ impl ClaudeCli {
             bail!("invalid job id");
         }
         let dir = self.resolved_config_dir();
-        tokio::task::spawn_blocking(move || super::pins::move_to(&dir, &job_id, to as usize))
+        tokio::task::spawn_blocking(move || super::keep::move_to(&dir, &job_id, to as usize))
             .await??;
         Ok(())
     }
@@ -306,7 +445,40 @@ impl ClaudeCli {
     /// service like the agents view's peek reply. A session that is not running (or a service
     /// that is down) gets the text queued as its next prompt and is restarted to deliver it.
     pub async fn reply_session(&self, session_id: &str, text: &str) -> Result<()> {
-        self.reply_session_within(session_id, text, REPLY_DEADLINE)
+        self.reply_session_within(session_id, text, None, false, REPLY_DEADLINE)
+            .await
+    }
+
+    /// [`Self::reply_session`], for the open dialog with this id alone (empty: for none). With
+    /// another one open right before it is sent, or one at all, it is refused with
+    /// [`MOVED_ON`](crate::fleet::proto::MOVED_ON).
+    pub async fn reply_to_dialog(
+        &self,
+        session_id: &str,
+        text: &str,
+        dialog: Option<&str>,
+    ) -> Result<()> {
+        self.reply_session_within(
+            session_id,
+            text,
+            dialog.map(Into::into),
+            false,
+            REPLY_DEADLINE,
+        )
+        .await
+    }
+
+    /// The owner's words, of whose [`REPLY_DEADLINE`] some is gone already: as
+    /// [`Self::reply_to_dialog`], and refused with [`AT_PROMPT`](crate::fleet::proto::AT_PROMPT) while
+    /// a permission prompt is open there.
+    pub(crate) async fn reply_with(
+        &self,
+        session_id: &str,
+        text: &str,
+        dialog: Option<Target<'_>>,
+        left: std::time::Duration,
+    ) -> Result<()> {
+        self.reply_session_within(session_id, text, dialog, true, left)
             .await
     }
 
@@ -317,6 +489,8 @@ impl ClaudeCli {
         &self,
         session_id: &str,
         text: &str,
+        dialog: Option<Target<'_>>,
+        guarded: bool,
         budget: std::time::Duration,
     ) -> Result<()> {
         if text.trim().is_empty() {
@@ -325,7 +499,12 @@ impl ClaudeCli {
         let started = tokio::time::Instant::now();
         let mut timing = ReplyTiming::default();
         let res = self
-            .reply_timed(session_id, text, started + budget, &mut timing)
+            .reply_timed(
+                session_id,
+                (text, dialog, guarded),
+                started + budget,
+                &mut timing,
+            )
             .await;
         let ms = |d: Option<std::time::Duration>| {
             d.map_or_else(|| "-".to_owned(), |d| d.as_millis().to_string())
@@ -347,7 +526,7 @@ impl ClaudeCli {
     async fn reply_timed(
         &self,
         session_id: &str,
-        text: &str,
+        (text, dialog, guarded): (&str, Option<Target<'_>>, bool),
         deadline: tokio::time::Instant,
         timing: &mut ReplyTiming,
     ) -> Result<()> {
@@ -386,8 +565,31 @@ impl ClaudeCli {
             bail!("invalid job id");
         }
         let step = tokio::time::Instant::now();
+        let mut only = dialog.map(|to| ForDialog {
+            config_dir: dir.clone(),
+            session_id: session_id.to_owned(),
+            job_id: job_id.clone(),
+            id: to.id.to_owned(),
+            or_nowhere: to.or_nowhere,
+        });
+        let mut guard = guarded.then(|| Guard {
+            config_dir: dir.clone(),
+            session_id: session_id.to_owned(),
+            job_id: job_id.clone(),
+            dialog: dialog.map(|to| to.id.to_owned()),
+        });
         let mut delivery = self
-            .deliver(&dir, &job_id, text, deadline, &mut timing.trace)
+            .deliver(
+                &dir,
+                &job_id,
+                Words {
+                    text,
+                    only: only.as_ref(),
+                    guard: guard.as_ref(),
+                },
+                deadline,
+                &mut timing.trace,
+            )
             .await;
         // Not running per the job files: make sure of the job with the listing before queueing
         // and restarting (a leftover job folder could name the session too).
@@ -396,8 +598,24 @@ impl ClaudeCli {
             if listed != job_id && valid_job_id(&listed) {
                 timing.lookup_via = "files, then listing";
                 job_id = listed;
+                if let Some(d) = &mut only {
+                    d.job_id.clone_from(&job_id);
+                }
+                if let Some(g) = &mut guard {
+                    g.job_id.clone_from(&job_id);
+                }
                 delivery = self
-                    .deliver(&dir, &job_id, text, deadline, &mut timing.trace)
+                    .deliver(
+                        &dir,
+                        &job_id,
+                        Words {
+                            text,
+                            only: only.as_ref(),
+                            guard: guard.as_ref(),
+                        },
+                        deadline,
+                        &mut timing.trace,
+                    )
                     .await;
             }
         }
@@ -405,11 +623,31 @@ impl ClaudeCli {
         match delivery {
             Delivery::Sent => {
                 timing.path = "sent";
+                super::model::note_reply(&key);
                 Ok(())
             }
             Delivery::Failed(e) => bail!("could not send the reply: {e}"),
+            Delivery::MovedOn => bail!(crate::fleet::proto::MOVED_ON),
+            Delivery::AtPrompt => bail!(crate::fleet::proto::AT_PROMPT),
+            Delivery::NotRunning | Delivery::Unreachable(_)
+                if dialog.is_some_and(|to| to.or_nowhere) =>
+            {
+                bail!("the session does not run")
+            }
             missed @ (Delivery::NotRunning | Delivery::Unreachable(_)) => {
+                if let Some(d) = &only {
+                    if !d.open().await {
+                        bail!(crate::fleet::proto::MOVED_ON);
+                    }
+                }
+                // It may have started meanwhile.
+                if let Some(g) = &guard {
+                    if !self.guard_clear(g).await {
+                        bail!(crate::fleet::proto::AT_PROMPT);
+                    }
+                }
                 timing.path = "restart";
+                super::model::note_reply(&key);
                 let (d, j, t) = (dir.clone(), job_id.clone(), text.to_owned());
                 tokio::task::spawn_blocking(move || super::jobfiles::queue_prompt(&d, &j, &t))
                     .await??;
@@ -452,10 +690,7 @@ impl ClaudeCli {
         let marked = super::lock::restarting(key);
         let restart = tokio::spawn(async move {
             let _marked = marked;
-            let res = cli
-                .run_for(&["respawn", &job], None, RESTART_TIMEOUT)
-                .await
-                .map(drop);
+            let res = cli.respawn(&job).await;
             match &res {
                 Ok(()) => {
                     tracing::info!(job = %job, reason = %why, took = ?started.elapsed(), "restarted a session to deliver a reply")
@@ -467,15 +702,71 @@ impl ClaudeCli {
             res
         });
         match tokio::time::timeout(wait, restart).await {
-            Ok(done) => done?.map_err(|e| {
+            Ok(done) => done.map_err(Into::into).flatten().map_err(|e| {
                 anyhow::anyhow!(
-                    "the reply is queued but the session did not restart ({e:#}); it is sent \
-                     when the session next starts"
+                    "{REPLY_QUEUED} but the session did not restart ({e:#}); it is sent when the \
+                     session next starts"
                 )
             }),
             // Still restarting; it delivers the reply when it is up.
             Err(_) => Ok(()),
         }
+    }
+
+    /// Make sure the background session `session_id` (any id it goes by) has a process, starting it
+    /// again with its conversation when it sleeps, for a message about to be written to it. Nothing
+    /// is queued: the caller delivers, and keeps the answer until it has ([`Woken`]). A session
+    /// that runs, or is being restarted already, is left alone. `None` when there is none to wake:
+    /// no job here is that session, or a move has it stopped (waking it would leave two copies).
+    pub async fn wake_session(&self, session_id: &str) -> Result<Option<Woken>> {
+        let key = self.canonical_id(session_id).await;
+        let moved = || super::lock::refuse_reply_if_stopped(&[session_id, &key]).is_err();
+        if moved() {
+            return Ok(None);
+        }
+        let (dir, sid) = (self.resolved_config_dir(), session_id.to_owned());
+        let found = tokio::task::spawn_blocking(move || super::peek::job_for_session(&dir, &sid));
+        let Some(job_id) = found.await?.filter(|j| valid_job_id(j)) else {
+            return Ok(None);
+        };
+        // Held that long by a rewind or a respawn: it is on its way back ([`Woken::starting`]).
+        let turn = super::lock::wait_for(&key, WAKE_LOCK_WAIT).await;
+        // A move may have stopped it while this waited.
+        if moved() {
+            return Ok(None);
+        }
+        let busy = turn.is_err() || super::lock::is_restarting(&key);
+        // Marked before the lock goes.
+        let mut woken = Woken::new(&job_id, &key);
+        if busy {
+            return Ok(Some(woken));
+        }
+        let running = match self.job_present(&job_id).await {
+            Some(p) => p,
+            // The service is down (it stops with its last session) or can't say.
+            None => self.session_row(session_id).await?.1,
+        };
+        if running {
+            return Ok(Some(woken));
+        }
+        let (cli, job) = (self.clone(), job_id);
+        let started = std::time::Instant::now();
+        // It carries on if the caller gives up, marked by itself.
+        let marked = super::lock::restarting(&key);
+        woken.restart = Some(tokio::spawn(async move {
+            let _marked = marked;
+            let res = cli.respawn(&job).await;
+            match &res {
+                Ok(()) => {
+                    tracing::info!(job = %job, took = ?started.elapsed(), "woke a session for a message")
+                }
+                Err(e) => {
+                    tracing::warn!(job = %job, took = ?started.elapsed(), error = %format!("{e:#}"), "a sleeping session did not start for a message")
+                }
+            }
+            res
+        }));
+        Ok(Some(woken))
     }
 
     async fn job_command(&self, verb: &str, job_id: &str) -> Result<()> {
@@ -660,7 +951,7 @@ mod tests {
 case "$1" in
   agents) if [ -f "$FAKE_DIR/hidden" ]; then n=$(cat "$FAKE_DIR/hidden"); if [ "$n" -gt 0 ]; then echo $((n-1)) > "$FAKE_DIR/hidden"; echo '[]'; exit 0; fi; fi; cat "$FAKE_DIR/agents.json" ;;
   --bg) printf 'backgrounded · e32fa35d · placed-by-server\n  claude agents ...\n' ;;
-  stop|rm) [ "$2" = "boom" ] && { echo "no such job" >&2; exit 3; }; true ;;
+  stop|rm) [ -f "$FAKE_DIR/refuse" ] && { echo "kept: 1 unpushed commit"; exit 1; }; [ "$2" = "boom" ] && { echo "no such job" >&2; exit 3; }; true ;;
   respawn) [ -n "$SLOW_RESPAWN" ] && sleep "$SLOW_RESPAWN"; echo "$2" >> "$FAKE_DIR/respawned" ;;
 esac
 "#,
@@ -722,7 +1013,33 @@ esac
             repo.path().canonicalize().unwrap()
         );
         // `--` keeps a prompt that starts with a dash from being read as a claude flag.
-        assert_eq!(args, "--bg --name=my-task -- -p do the thing");
+        assert_eq!(
+            args,
+            format!("--bg --name=my-task {APPROVE_PROJECT_MCP} -- -p do the thing")
+        );
+    }
+
+    /// Nobody is there to answer Claude Code's "New MCP server found in this project": a session
+    /// started or resumed (a move) here is told the answer, or it never reads its prompt.
+    #[tokio::test]
+    async fn starts_and_resumes_approve_the_projects_mcp_servers() {
+        let v = APPROVE_PROJECT_MCP.strip_prefix("--settings=").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(v).unwrap(),
+            serde_json::json!({"enableAllProjectMcpServers": true})
+        );
+        let fake = Fake::new();
+        let repo = tempfile::tempdir().unwrap();
+        let sid = "e32fa35d-1111-2222-3333-444444444444";
+        fake.cli()
+            .resume_bg(repo.path(), sid, "n", Some("opus"), None, "go on")
+            .await
+            .unwrap();
+        let first = fake.calls()[0].clone();
+        assert_eq!(
+            first.split_once('|').unwrap().1,
+            format!("--bg --resume {sid} --name=n --model=opus {APPROVE_PROJECT_MCP} -- go on")
+        );
     }
 
     #[tokio::test]
@@ -817,6 +1134,114 @@ esac
         )
         .unwrap();
         fake
+    }
+
+    /// A fake whose only session finished at 1000.
+    fn fake_done(sid: &str) -> Fake {
+        let fake = fake_with_session(sid);
+        let agents = fake.dir.path().join("agents.json");
+        let done = std::fs::read_to_string(&agents).unwrap();
+        std::fs::write(&agents, done.replace("working", "done")).unwrap();
+        write_job(&fake, r#"{"updatedAt":"1970-01-01T00:00:01Z"}"#);
+        fake
+    }
+
+    fn write_job(fake: &Fake, state: &str) {
+        let dir = fake.cli().resolved_config_dir().join("jobs/e32fa35d");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state.json"), state).unwrap();
+    }
+
+    async fn not_finished(fake: &Fake, sid: &str) {
+        let e = fake
+            .cli()
+            .remove_finished_session(sid, 1000)
+            .await
+            .unwrap_err();
+        assert_eq!(e.to_string(), crate::fleet::proto::NOT_FINISHED);
+        assert!(!fake.calls().iter().any(|c| c.contains("|rm ")));
+    }
+
+    #[tokio::test]
+    async fn remove_finished_removes_one_as_the_server_saw_it() {
+        let sid = "e32fa35d-7777-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        let r = fake.cli().remove_finished_session(sid, 1000).await.unwrap();
+        assert_eq!(r, None);
+        assert!(fake.calls().last().unwrap().ends_with("|rm e32fa35d"));
+    }
+
+    #[tokio::test]
+    async fn remove_finished_leaves_one_at_work_or_not_listed() {
+        let sid = "e32fa35d-7778-2222-3333-444444444444";
+        not_finished(&fake_with_session(sid), sid).await;
+        not_finished(&fake_done(sid), "e32fa35d-8888-2222-3333-444444444444").await;
+    }
+
+    #[tokio::test]
+    async fn remove_finished_leaves_one_that_finished_again() {
+        let sid = "e32fa35d-7781-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        write_job(&fake, r#"{"updatedAt":"1970-01-01T00:00:02Z"}"#);
+        not_finished(&fake, sid).await;
+    }
+
+    #[tokio::test]
+    async fn remove_finished_leaves_one_with_a_message_queued() {
+        let sid = "e32fa35d-7782-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        write_job(
+            &fake,
+            r#"{"updatedAt":"1970-01-01T00:00:01Z","queuedPrompt":"wrap up"}"#,
+        );
+        not_finished(&fake, sid).await;
+    }
+
+    #[tokio::test]
+    async fn remove_finished_leaves_one_being_restarted() {
+        let sid = "e32fa35d-7783-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        let _restart = super::super::lock::restarting(sid);
+        not_finished(&fake, sid).await;
+    }
+
+    #[tokio::test]
+    async fn remove_finished_leaves_one_woken_for_a_message() {
+        let sid = "e32fa35d-7793-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        // Up, its message not written yet; then written, its turn not showing yet.
+        let woken = Woken::new("e32fa35d", sid);
+        not_finished(&fake, sid).await;
+        drop(woken);
+        assert!(!super::super::lock::is_restarting(sid));
+        not_finished(&fake, sid).await;
+    }
+
+    #[tokio::test]
+    async fn remove_finished_leaves_one_whose_move_began_while_it_waited() {
+        let sid = "e32fa35d-7779-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        let cli = fake.cli();
+        let turn = super::super::lock::wait(sid).await.unwrap();
+        let task = tokio::spawn(async move { cli.remove_finished_session(sid, 1000).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        super::super::lock::set_moving(sid, "mini-1");
+        drop(turn);
+        let r = task.await.unwrap();
+        super::super::lock::clear_moving(sid);
+        assert!(r.unwrap_err().to_string().contains("being moved"));
+        assert!(!fake.calls().iter().any(|c| c.contains("|rm ")));
+    }
+
+    #[tokio::test]
+    async fn remove_finished_tells_a_refusal_from_a_failure() {
+        let sid = "e32fa35d-7780-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        std::fs::write(fake.dir.path().join("refuse"), "").unwrap();
+        let r = fake.cli().remove_finished_session(sid, 1000).await.unwrap();
+        assert_eq!(r.as_deref(), Some("kept: 1 unpushed commit"));
+        std::fs::remove_file(fake.dir.path().join("agents.json")).unwrap();
+        assert!(fake.cli().remove_finished_session(sid, 1000).await.is_err());
     }
 
     #[tokio::test]
@@ -938,6 +1363,190 @@ esac
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(respawned.exists(), "the restart was cut short");
+    }
+
+    /// However a session ended, a reply is its next prompt and starts it again.
+    #[tokio::test]
+    async fn a_reply_wakes_a_session_however_it_ended() {
+        let fake = Fake::new();
+        let cli = fake.cli();
+        // Its own id: restarts are marked for the whole process.
+        let sid = "e32fa35d-5151-2222-3333-444444444444";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        for state in ["done", "failed", "stopped", "blocked", "working"] {
+            let was = fake.calls().len();
+            let json = format!(r#"{{"sessionId":"{sid}","state":"{state}"}}"#);
+            std::fs::write(job.join("state.json"), json).unwrap();
+            cli.reply_session(sid, "carry on").await.unwrap();
+            let now = std::fs::read_to_string(job.join("state.json")).unwrap();
+            let now: serde_json::Value = serde_json::from_str(&now).unwrap();
+            assert_eq!(now["queuedPrompt"], "carry on", "{state}");
+            // On a loaded machine the reply can answer before the restart is recorded.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let woken =
+                || (fake.calls().iter().skip(was)).any(|c| c.ends_with("|respawn e32fa35d"));
+            while !woken() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(woken(), "{state}");
+        }
+    }
+
+    /// A session file with a dialog open per id, the last without a result.
+    fn dialogs(ids: &[&str], done: usize) -> String {
+        let row = |v: serde_json::Value| format!("{v}\n");
+        let ask = |id: &&str| {
+            row(
+                serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": id, "name": "AskUserQuestion",
+                 "input": {"questions": [{"question": "Continue?", "options": []}]}}]}}),
+            )
+        };
+        let end = |id: &&str| {
+            row(serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id, "content": "The user answered"}]}}))
+        };
+        let ended = ids[..done].iter().flat_map(|id| [ask(id), end(id)]);
+        ended.chain(ids[done..].iter().map(ask)).collect()
+    }
+
+    /// Words for one dialog never reach another, nor a session that has to be started for them.
+    #[tokio::test]
+    async fn a_reply_for_a_dialog_goes_only_there() {
+        use crate::fleet::proto::MOVED_ON;
+        let fake = Fake::new();
+        let cli = fake.cli();
+        let sid = "e32fa35d-1111-2222-3333-444444444444";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        let transcript = fake.dir.path().join("t.jsonl");
+        let write = |text: String, needs: &str| {
+            std::fs::write(&transcript, text).unwrap();
+            let state = serde_json::json!({"sessionId": sid, "linkScanPath": transcript,
+                "state": if needs.is_empty() { "working" } else { "blocked" }, "needs": needs});
+            std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+        };
+        let queued = || {
+            let text = std::fs::read_to_string(job.join("state.json")).unwrap();
+            text.contains("queuedPrompt")
+        };
+        let running = serde_json::json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "b", "name": "Bash", "input": {"command": "ls"}}]}})
+        .to_string();
+        for (text, needs, dialog, goes) in [
+            (
+                dialogs(&["t1", "t2"], 1),
+                "answer: Continue?",
+                Some("t1"),
+                false,
+            ),
+            (
+                dialogs(&["t1", "t2"], 1),
+                "answer: Continue?",
+                Some("t2"),
+                true,
+            ),
+            // For a question in its text, with a dialog open since, here or in the transcript soon.
+            (dialogs(&["t1"], 0), "", Some(""), false),
+            (dialogs(&["t1"], 1), "answer: Drop it?", Some(""), false),
+            (dialogs(&["t1"], 1), "", Some(""), true),
+            // The dialog was answered and none is open.
+            (dialogs(&["t1"], 1), "", Some("t1"), false),
+            // A permission prompt takes any words too.
+            (
+                dialogs(&["t1"], 1),
+                "approve Bash: rm -rf build",
+                Some(""),
+                false,
+            ),
+            (dialogs(&["t1"], 1) + &running, "Bash", Some(""), false),
+            (dialogs(&["t1"], 1) + &running, "", None, true),
+            // Forced, or from an older server.
+            (dialogs(&["t1"], 0), "", None, true),
+        ] {
+            write(text, needs);
+            let got = cli.reply_to_dialog(sid, "Yes.", dialog).await;
+            assert_eq!(got.is_ok(), goes, "{dialog:?} {needs}: {got:?}");
+            if let Err(e) = got {
+                assert_eq!(e.to_string(), MOVED_ON);
+            }
+            assert_eq!(queued(), goes, "{dialog:?} {needs}");
+        }
+        // No transcript to go by: in doubt, no.
+        write(String::new(), "");
+        std::fs::remove_file(&transcript).unwrap();
+        assert!(cli.reply_to_dialog(sid, "Yes.", Some("t1")).await.is_err());
+        assert!(!queued());
+    }
+
+    #[tokio::test]
+    async fn waking_a_session_starts_it_once_and_queues_nothing() {
+        let fake = Fake::new();
+        // Its own id: restarts are marked for the whole process.
+        let sid = "e32fa35d-7792-2222-3333-444444444444";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        let state = format!(r#"{{"sessionId":"{sid}","resumeSessionId":"later-id"}}"#);
+        std::fs::write(job.join("state.json"), &state).unwrap();
+        let respawns = |fake: &Fake| {
+            let calls = fake.calls();
+            calls.iter().filter(|c| c.contains("|respawn ")).count()
+        };
+        let mut slow = fake.cli();
+        slow.env.insert("SLOW_RESPAWN".into(), "1".into());
+        // By any id it goes by; a second message while it starts doesn't start it again.
+        let mut first = slow.wake_session("later-id").await.unwrap().unwrap();
+        assert_eq!(first.job_id, "e32fa35d");
+        let second = slow.wake_session(sid).await.unwrap().unwrap();
+        assert_eq!(second.job_id, "e32fa35d");
+        assert!(second.restart.is_none() && second.starting(), "the first's");
+        first.restart.take().unwrap().await.unwrap().unwrap();
+        let after = std::fs::read_to_string(job.join("state.json")).unwrap();
+        assert!(!after.contains("queuedPrompt"), "{after}");
+
+        // One that runs is left alone.
+        assert!(super::super::lock::is_restarting(sid), "until delivered");
+        drop((first, second));
+        assert!(!super::super::lock::is_restarting(sid));
+        assert_eq!(respawns(&fake), 1);
+        let listed = format!(
+            r#"[{{"id":"e32fa35d","sessionId":"{sid}","pid":{},"kind":"background"}}]"#,
+            std::process::id()
+        );
+        std::fs::write(fake.dir.path().join("agents.json"), listed).unwrap();
+        let up = fake.cli().wake_session(sid).await.unwrap().unwrap();
+        assert!(!up.starting());
+        drop(up);
+        // One a respawn or a rewind holds is on its way back: not an error.
+        let turn = super::super::lock::wait(sid).await.unwrap();
+        let held = fake.cli().wake_session(sid).await.unwrap().unwrap();
+        assert!(held.starting());
+        drop(turn);
+        assert!(!held.starting());
+        assert_eq!(respawns(&fake), 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_a_move_stopped_or_that_is_not_here_is_not_woken() {
+        let fake = Fake::new();
+        let sid = "e32fa35d-7791-2222-3333-444444444444";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        let state = format!(r#"{{"sessionId":"{sid}"}}"#);
+        std::fs::write(job.join("state.json"), state).unwrap();
+        assert!(fake
+            .cli()
+            .wake_session("elsewhere")
+            .await
+            .unwrap()
+            .is_none());
+        super::super::lock::set_moving(sid, "mini-1");
+        super::super::lock::set_move_stopped(sid);
+        let got = fake.cli().wake_session(sid).await.unwrap();
+        super::super::lock::clear_moving(sid);
+        assert!(got.is_none());
+        assert!(!fake.calls().iter().any(|c| c.contains("|respawn ")));
     }
 
     #[tokio::test]

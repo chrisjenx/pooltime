@@ -16,6 +16,19 @@ impl Input {
         self.text.is_empty()
     }
 
+    /// What [`Self::yank`] puts back.
+    pub fn killed(&self) -> &str {
+        &self.killed
+    }
+
+    /// Nothing typed, with `killed` to put back.
+    pub fn after(killed: String) -> Input {
+        Input {
+            killed,
+            ..Input::default()
+        }
+    }
+
     /// Replace the text; the cursor goes to the end.
     pub fn set(&mut self, text: &str) {
         self.text = text.to_owned();
@@ -52,6 +65,37 @@ impl Input {
         let at = self.byte(self.cursor);
         self.text.insert(at, c);
         self.cursor += 1;
+    }
+
+    /// Put in pasted `text`. Pasted terminal output can carry tabs and escapes that don't draw: tabs
+    /// become spaces, other control characters are dropped.
+    pub fn paste(&mut self, text: &str, single_line: bool) {
+        for c in text.chars() {
+            match c {
+                '\t' => self.insert(' '),
+                '\n' if single_line => self.insert(' '),
+                '\n' => self.insert('\n'),
+                c if c.is_control() => {}
+                c => self.insert(c),
+            }
+        }
+    }
+
+    /// Put `text` on lines of its own at byte `at`, which is the start or the end of what was put there
+    /// before. The cursor stays where it is in what was typed.
+    pub fn put_line(&mut self, at: usize, text: &str) {
+        let rest = &self.text[at..];
+        let lead = if at > 0 { "\n" } else { "" };
+        let tail = match rest.is_empty() || rest.starts_with('\n') {
+            true => "",
+            false => "\n",
+        };
+        let new = format!("{lead}{text}{tail}");
+        let before = self.text[..at].chars().count();
+        self.text.insert_str(at, &new);
+        if self.cursor >= before {
+            self.cursor += new.chars().count();
+        }
     }
 
     /// Remove characters `from..to`, remembering them (unless there were none).

@@ -8,9 +8,8 @@ Status: design, not built. Builds on [fleet.md, Safe worktree auto-clean](../../
 Agent sessions fill disks and memory faster than anyone tidies them: worktrees per task, build output
 per worktree, per-worktree tool homes, JVM daemons per build home, temp leaks from test runs, orphaned
 session trees. Today the agent removes merged idle worktrees, their `target/`/`build/`, and trims four
-caches every 30 minutes. Everything else is done on the owner's laptop by two launchd scripts that
-grew from incidents: a disk sweep (about 2,900 lines) and a process reaper (about 1,100 lines). The
-minis have neither.
+caches every 30 minutes. Everything else needs scripts of one's own, such as a disk sweep and a
+process reaper run by launchd, and a new machine has neither.
 
 The owner's decisions:
 
@@ -25,7 +24,7 @@ The owner's decisions:
 3. **Port the generic parts of both laptop scripts** into the agent, keeping their fail-closed
    liveness rules and lessons. Owner-specific parts become per-machine config or stay in a small
    residual script on the laptop (the laptop also cleans for work that has nothing to do with
-   pooltime). The owner-specific classification lives in a private file, not in this repo.
+   pooltime). Classification specific to one owner lives in a private file, not in this repo.
 
 ## Goals, non-goals, anti-goals
 
@@ -44,9 +43,9 @@ Anti-goals (each one is a test):
 - **Never delete work that exists nowhere else.** Uncommitted changes, untracked non-ignored files,
   commits no ref or remote holds, machine-local setup files. A no-project folder's files are the one
   owner-approved exception, and even they go through a trash with a grace period.
-- **Re-check right before the irreversible step.** Sizing or `gh` calls take seconds to minutes;
-  the 2026-08-01 incident (a sweep stripped build output from a session working mid-task) came
-  through exactly that window, with a liveness sample taken once per run.
+- **Re-check right before the irreversible step.** Sizing or `gh` calls take seconds to minutes; a
+  sweep that samples liveness once per run can strip build output from a session working mid-task
+  through exactly that window.
 - No `SIGKILL` except for a GC-thrashing JVM after a grace (see Process reaping).
 
 ## Architecture
@@ -119,7 +118,7 @@ are `[[cleanup.caches]]` / `[[cleanup.paths]]` entries or opt-in **presets** (`p
 ### Log and visibility
 
 - Every candidate, kept or removed, gets a `Decision {at, cleaner, path, bytes, action, why}`;
-  removals and failures go to `<POOLTIME_HOME>/fleet/cleanup-log.json` (bounded: 2,000 entries or
+  removals and failures go to `<POOLTIME_HOME>/fleet/cleanup-log.json` (bounded: 1,000 entries of a cleaner or
   30 days, rewritten atomically after each pass), kept decisions only to the dry-run output.
 - `pooltime agent cleanup [--dry-run] [--json] [--log]`: run now, preview, or print the log.
 - `Resources` gains `cleanup: CleanupStatus {mode, tier, last_pass_at, freed_24h, freed_7d,
@@ -161,13 +160,18 @@ judge nothing):
 |------|------|---------------------|
 | merged | HEAD in the default branch, or a merged PR whose `headRefOid` equals HEAD (squash merges have no ancestry; match the SHA, not the branch name, which may be reused) | 24 h; event: at once |
 | upstream gone | upstream deleted, nothing unpushed (today's rule) | 24 h |
-| on a remote | HEAD in some remote branch (an open PR may still be worked here) | 30 d |
+| on a remote | HEAD in some remote branch (an open PR may still be worked here) | 30 d, backup ref first |
 | subagent | named `agent-<17 hex>`, never pushed; reflog idle | 2 d, backup ref first |
 | local with a branch | branch ref exists, no session touched it in 31 d | 30 d, backup ref first |
 | detached, no ref | never | — |
 
 Backup refs are `refs/pooltime/kept/<branch>` (invisible to `git branch`, so `[gone]`-branch
-cleaners don't drop them); failing to write one keeps the worktree. Default branch: `gh repo view`,
+cleaners don't drop them), written for every tier except merged and upstream gone: "on a remote"
+may rest on a stale remote-tracking ref (the remote branch deleted, never pruned) that the next
+`fetch --prune` drops with its commits. Failing to write one keeps the worktree. Ignored folders
+are searched (symlinks not followed) for a `.git` or a machine-local file such as `.env*`, since
+`git worktree remove` deletes ignored content; one found, or a folder that can't be searched,
+keeps the worktree. Default branch: `gh repo view`,
 then `origin/HEAD`, then `main`/`master`. A stale lock (no live pid, nothing live) is unlocked only
 by a pass that then removes the worktree. A stub (unregistered, no `.git`, no regular files) is
 removed; a leftover dir after `git worktree remove` is removed only if it is such a stub.
@@ -307,14 +311,12 @@ Paths are compared after resolving (`/var` vs `/private/var`, `/System/Volumes/D
 
 1. **Report mode on the laptop.** Ship each phase with `mode = "report"` there and `on` on the minis
    (which have no scripts). Both scripts keep running.
-2. **Parity check, two weeks per phase.** `pooltime agent cleanup --dry-run --json` produces
-   candidate sets; a private helper diffs them against the scripts' own dry-run logs
-   (`WT_DRYRUN=1`, `PROC_DRYRUN=1`). Every item only the script would delete is either ported, made
-   config, or written down as residual; every item only pooltime would delete is reviewed.
+2. **Parity check, two weeks per phase.** `pooltime agent cleanup --dry-run --json` produces candidate
+   sets; a private helper diffs them against the scripts' own dry-run logs. Every item only the script
+   would delete is either ported, made config, or written down as residual; every item only pooltime
+   would delete is reviewed.
 3. **Switch over per section.** Set the agent's cleaner `on`, turn the matching script section off
-   with its existing switches (`WORKTREES=0`, `MAIN_BUILD=0`, `MAIN_STALE=0`, `REAP_GRADLE=0`,
-   `REAP_KOTLIN=0`, `REAP_CLAUDE=0`, `REAP_MCP=0`, `REAP_AGENT=0`, `REAP_STDIN=0`,
-   `REAP_GC_THRASH=0`), watch a week of the cleanup log and free-space trend.
+   with its own switch, watch a week of the cleanup log and free-space trend.
 4. **Retire.** Replace both scripts with a residual one (owner-specific targets, APFS dedupe) on a
    daily launchd job; delete the old state dirs once their contents are no longer read.
 
@@ -387,15 +389,72 @@ real `$HOME`, `~/.claude*` or a real process other than its own children.
 - **Killing a process that holds unrecoverable output** (session hosts): strictest guards, report
   mode first, listed sessions never candidates.
 
-## Open questions (recommended default in brackets)
+## Decisions (owner, 2026-12-19)
 
-1. Token for a no-project session: `@home`? [`@home`, alias `@~`; a repo or machine named `home` wins]
-2. Where folders live? [`~/pooltime-sessions`, visible to a person at the machine; not in `~/.pooltime`]
-3. Does a Completed (not removed) session lose its worktree when its PR merges? [yes after 30 min
-   quiet unless pinned; never auto-`claude rm` the session]
-4. Finished limit and trash grace for folders? [7 d / 2 d at Normal, shorter by tier, as above]
-5. Port the unmerged removal tiers (on a remote 30 d, local with branch 30 d, subagent 2 d)? [yes,
-   with backup refs; today's agent removes only merged work]
-6. Process reaping default on the minis? [report for one release, then on]
-7. Critical push notifications? [on, at most every 6 h per machine; Low shows only in view/app]
-8. `roots` default? [the agent's repos and repo roots; the laptop config adds its whole code folder]
+1. **Token for a no-project session:** `@home`, alias `@~`; a repo or machine named `home` wins.
+   It replaces the view's `add @repo: …` refusal when a named machine gets a prompt with no repo;
+   `fleet_start` takes `folder: true`; the app's new-session picker gets a "No project" entry.
+2. **Where folders live:** `~/pooltime-sessions/<yyyy-mm-dd>-<slug>-<id8>` (the id suffix keeps two
+   sessions started the same day with the same name apart), visible to a person at the machine,
+   not in `~/.pooltime`.
+3. **A Completed (not removed) session whose PR merged loses its worktree** after 30 min quiet,
+   unless pinned. The session stays listed (never an automatic `claude rm`). Automated sessions are the exception:
+   see `2026-12-21-automated-sessions-design.md`.
+4. **Folder limits:** deleted 7 days after the session finishes (shorter by tier later), then 2 days
+   in `<sessions_root>/.trash/` before the final delete.
+5. **Unmerged removal tiers:** yes. Pushed branch (on a remote) 30 d, local-only branch 30 d,
+   subagent worktrees 2 d; a backup ref `refs/pooltime/kept/*` is ALWAYS written first, and failing
+   to write it keeps the worktree.
+6. **Process reaping:** on straight away (not report-only), but every pass reports what it reaped
+   and what it spared and why, so over- and under-killing show (Part 4). Part 1 fixes the log
+   format it writes into (see "Log format" below).
+7. **Critical push notifications:** as recommended (on, at most every 6 h per machine; Low only in
+   view/app). Part 2.
+8. **`roots` default:** as recommended (the agent's repos and repo roots). Later part.
+
+## Log format (fixed in Part 1, used by every later part)
+
+`<POOLTIME_HOME>/fleet/cleanup-log.json`, rewritten atomically after each pass, bounded to 1,000
+decisions of each cleaner and 30 days (oldest dropped first):
+
+```json
+{
+  "version": 1,
+  "decisions": [
+    {"at": 1796073776760, "cleaner": "worktrees", "target": "/path/wt", "bytes": 1048576,
+     "action": "removed", "why": ["merged (PR #12)", "clean", "idle 31m"]}
+  ],
+  "passes": [
+    {"at": 1796073776760, "tier": "normal", "dry_run": false, "event": "pr-merged",
+     "cleaners": {"worktrees": {"removed": 1, "kept": 4, "failed": 0, "skipped": 0,
+                                "bytes": 1048576, "kept_why": {"in use": 3, "unpushed commits": 1}}}}
+  ]
+}
+```
+
+`action` is one of `removed`, `trashed`, `backed-up`, `unlocked`, `failed`, and for the process
+reaper `reaped` and `spared`; `target` is a path, or `pid <n> <argv0>` for a process. Kept items are
+counted per reason in the pass summary (`kept_why`, which the reaper fills with its spared reasons),
+not listed one by one, so over- and under-killing show without filling the log.
+
+## Status
+
+Part 1 is built: the cleaner modes (`[cleanup] mode`, `off`, `report_only`) and the `Cleaner`
+trait with plan/apply (`src/fleet/agent/cleanup/registry.rs`; the no-project folder cleaner uses
+it, while the worktree, build-output and cache code keeps its own loop in `run_pass` and honours the
+same modes, to be moved onto the trait with Part 3); the shared fail-closed liveness check
+(`cleanup/live.rs`: process cwds with the agent's own cwd as the probe's self-check, argv mentions,
+listed sessions with the owner discounted on events, transcripts by project folder or `"cwd"` field,
+stale worktree locks by pid); merge detection through `gh pr list` `headRefOid` (`cleanup/prs.rs`);
+the removal tiers with backup refs, nested worktrees deepest first, no-`.git` husks kept
+(`worktrees.rs`); event-driven removal on PR merge (after `merged_settle_minutes`), stop and
+removal (`cleanup/events.rs`, `run_event_pass`); no-project folders with marker, trash and grace
+(`cleanup/folders.rs`) and `@home` / `@~` in the view, `pooltime view start @home`, the server
+(`folder`, capability `home_folder`), `fleet_start` (`folder: true`) and the app ("No project");
+the cleanup log in the format above (`cleanup/log.rs`, `pooltime agent cleanup --log`/`--json`);
+folder sizes and cleanup notes on session rows (`SessionInfo::folder_bytes`, `cleaned`).
+
+Not yet: `roots` and repo-root worktrees, stubs, `gh repo view` for the default branch, Gradle-home
+liveness, the parked discount, `CleanupStatus` in `Resources` (Part 2), tiers, alerts, build output
+v2, caches, process reaping (Parts 2 to 5). Trust entries the agent added for a deleted folder stay
+in the profile's `.claude.json`.

@@ -6,21 +6,28 @@
 //! Answers are remembered per url and asked again when they may have changed (an open PR soon,
 //! a merged one rarely). When `gh` fails, rounds pause for a while and the reason
 //! ([`PrStatus::failure`]) is shown in place of the unknown titles.
+//!
+//! `gh` runs with this machine's own sign-in; where that is missing or refused, with the one the
+//! sessions of the profile are given ([`profile_signin`]), if any.
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::secrets::Secret;
+
 /// PR numbers asked per `gh api graphql` call.
 pub const PER_QUERY: usize = 50;
 /// Calls per background round; the rest wait for the next round.
 const QUERIES_PER_ROUND: usize = 4;
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
+/// Why a call failed that another sign-in may answer.
+const NOT_SIGNED_IN: &str = "gh not signed in";
 
 const RECHECK_OPEN: Duration = Duration::from_secs(120);
 const RECHECK_CLOSED: Duration = Duration::from_secs(600);
@@ -52,6 +59,31 @@ impl Known {
     }
 }
 
+/// The GitHub sign-in the sessions of the profile in `config_dir` are given: `GH_TOKEN` in its
+/// settings' `env`, where the fleet delivers it. Read anew each time, so a changed or removed one
+/// counts at once.
+pub fn profile_signin(config_dir: &Path) -> Option<Secret> {
+    let env = crate::claude_code::read_top_key(&config_dir.join("settings.json"), "env")?;
+    let token = env.get("GH_TOKEN")?.as_str()?.trim();
+    (!token.is_empty()).then(|| Secret::new(token))
+}
+
+/// Run `gh args` with this machine's own sign-in, and again with `signin` when it has none that
+/// works. `read` makes the answer of what it printed (stdout, stderr), or says why it failed. The
+/// sign-in goes into the child's environment only.
+pub(super) fn ask_gh<T>(
+    gh: &Path,
+    args: &[&str],
+    signin: Option<&Secret>,
+    read: impl Fn(&str, &str) -> Result<T, String>,
+) -> Result<T, String> {
+    let ask = |with: Option<&Secret>| run_gh(gh, args, with).and_then(|(o, e)| read(&o, &e));
+    match (ask(None), signin) {
+        (Err(why), Some(s)) if why == NOT_SIGNED_IN => ask(Some(s)),
+        (own, _) => own,
+    }
+}
+
 /// Why a round failed, and when the next may start.
 #[derive(Clone, Debug, PartialEq)]
 struct Failure {
@@ -64,6 +96,8 @@ struct Shared {
     known: HashMap<String, Known>,
     busy: bool,
     failure: Option<Failure>,
+    /// The profile's sign-in as the last round had it.
+    signin: Option<Secret>,
 }
 
 /// The PR status lookups of one agent.
@@ -113,11 +147,21 @@ impl PrStatus {
 
     /// Ask GitHub, in the background, about the urls of `wanted` (most wanted first) it was
     /// never asked about or whose answer may be out of date. Urls not in `wanted` are
-    /// forgotten. One round at a time; none while a failure's pause lasts.
-    pub fn want(&self, wanted: &[String]) {
+    /// forgotten. One round at a time; none while a failure's pause lasts. `signin` is the
+    /// profile's ([`profile_signin`]): another one than before ends the pause, and what was not
+    /// found without it is asked again.
+    pub fn want(&self, wanted: &[String], signin: Option<Secret>) {
         let now = Instant::now();
         let mut held = self.lock();
         held.known.retain(|url, _| wanted.contains(url));
+        // A round under way ends with the sign-in it began with: seen after it.
+        if !held.busy && held.signin != signin {
+            held.signin.clone_from(&signin);
+            held.failure = None;
+            for k in held.known.values_mut().filter(|k| k.state.is_empty()) {
+                k.checked = None;
+            }
+        }
         if held.busy || held.failure.as_ref().is_some_and(|f| now < f.retry_at) {
             return;
         }
@@ -139,7 +183,7 @@ impl PrStatus {
             let mut answers = Vec::new();
             let mut failure = None;
             for (repo, numbers) in batches {
-                match query(&gh, &repo, &numbers) {
+                match query(&gh, &repo, &numbers, signin.as_ref()) {
                     Ok(found) => answers.push((repo, numbers, found)),
                     Err(reason) => {
                         failure = Some(reason);
@@ -170,7 +214,7 @@ impl PrStatus {
 fn pause_after(reason: &str) -> Duration {
     match reason {
         "rate limited" => Duration::from_secs(600),
-        "gh not signed in" | "gh not installed" => Duration::from_secs(300),
+        NOT_SIGNED_IN | "gh not installed" => Duration::from_secs(300),
         _ => Duration::from_secs(60),
     }
 }
@@ -225,14 +269,27 @@ fn graphql(repo: &str, numbers: &[u64]) -> String {
 
 /// One `gh api graphql` call: what GitHub said of each number it knows (one it does not is
 /// left out), or why the call failed.
-fn query(gh: &std::path::Path, repo: &str, numbers: &[u64]) -> Result<HashMap<u64, Known>, String> {
-    let q = graphql(repo, numbers);
+fn query(
+    gh: &Path,
+    repo: &str,
+    numbers: &[u64],
+    signin: Option<&Secret>,
+) -> Result<HashMap<u64, Known>, String> {
+    let q = format!("query={}", graphql(repo, numbers));
+    ask_gh(gh, &["api", "graphql", "-f", &q], signin, parse_answer)
+}
+
+/// What `gh args` printed (stdout, stderr), signed in as `signin` when given, or why it did not
+/// run to its end.
+fn run_gh(gh: &Path, args: &[&str], signin: Option<&Secret>) -> Result<(String, String), String> {
     let mut cmd = Command::new(gh);
-    cmd.args(["api", "graphql", "-f"])
-        .arg(format!("query={q}"))
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(s) = signin {
+        cmd.env("GH_TOKEN", s.expose());
+    }
     let mut child = match crate::util::spawn_retrying(&mut cmd) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("gh not installed".into()),
@@ -256,11 +313,10 @@ fn query(gh: &std::path::Path, repo: &str, numbers: &[u64]) -> Result<HashMap<u6
         err.join().unwrap_or_default(),
     );
     match waited {
-        Ok(Some(_)) => {}
-        Ok(None) => return Err("gh timed out".into()),
-        Err(_) => return Err("PR lookup failed".into()),
+        Ok(Some(_)) => Ok((out, err)),
+        Ok(None) => Err("gh timed out".into()),
+        Err(_) => Err("PR lookup failed".into()),
     }
-    parse_answer(&out, &err)
 }
 
 /// `gh api graphql`'s output: `data` even when some numbers are unknown (gh then exits 1, with
@@ -305,7 +361,7 @@ pub fn parse_answer(stdout: &str, stderr: &str) -> Result<HashMap<u64, Known>, S
 }
 
 /// A short reason for a failed call from what `gh` printed.
-fn failure_reason(text: &str) -> String {
+pub(super) fn failure_reason(text: &str) -> String {
     let t = text.to_ascii_lowercase();
     if t.contains("rate limit") {
         "rate limited"
@@ -315,7 +371,7 @@ fn failure_reason(text: &str) -> String {
         || t.contains("bad credentials")
         || t.contains("http 401")
     {
-        "gh not signed in"
+        NOT_SIGNED_IN
     } else {
         "PR lookup failed"
     }
@@ -370,7 +426,7 @@ pub(crate) mod tests {
         let s = PrStatus::with_gh(gh);
         let missing = "https://github.com/acme/app/pull/99".to_owned();
         let wanted = vec![B.to_owned(), A.to_owned(), missing.clone()];
-        s.want(&wanted);
+        s.want(&wanted, None);
         settle(&s);
         let got = |u: &str| s.get(u).map(|k| (k.title, k.state));
         assert_eq!(got(A), Some(("Fix the view".into(), "merged".into())));
@@ -383,11 +439,11 @@ pub(crate) mod tests {
         assert!(c[0].contains(r#"repository(owner:"acme",name:"app")"#));
         assert!(c[0].contains("p55:pullRequest(number:55)") && c[0].contains("p99:"));
         // Answered and not yet due: no second call.
-        s.want(&wanted);
+        s.want(&wanted, None);
         settle(&s);
         assert_eq!(calls(dir.path()).len(), 1);
         // Urls no longer wanted are forgotten.
-        s.want(&[A.to_owned()]);
+        s.want(&[A.to_owned()], None);
         assert!(s.get(B).is_none());
     }
 
@@ -445,19 +501,119 @@ pub(crate) mod tests {
             "echo 'To get started with GitHub CLI, please run:  gh auth login' >&2\nexit 4",
         );
         let s = PrStatus::with_gh(gh);
-        s.want(&[A.to_owned()]);
+        s.want(&[A.to_owned()], None);
         settle(&s);
         assert_eq!(s.failure(), "gh not signed in");
         assert!(s.get(A).is_none());
         // Paused: no new call until the pause ends.
-        s.want(&[A.to_owned()]);
+        s.want(&[A.to_owned()], None);
         settle(&s);
         assert_eq!(calls(dir.path()).len(), 1);
 
         let s = PrStatus::with_gh(dir.path().join("no-such-gh"));
-        s.want(&[A.to_owned()]);
+        s.want(&[A.to_owned()], None);
         settle(&s);
         assert_eq!(s.failure(), "gh not installed");
+    }
+
+    /// A `gh` without a sign-in of its own that takes the token in `dir/good`, and logs how it
+    /// was signed in (never the token) to `dir/as`. A token of the machine the tests run on is none.
+    pub(crate) fn gh_without_signin(dir: &Path, answer: &str) -> PathBuf {
+        let d = dir.display();
+        let body = format!(
+            "case \"$GH_TOKEN\" in made-up*) ;; *) echo none >> '{d}/as'; \
+             echo 'please run:  gh auth login' >&2; exit 4;; esac\n\
+             if [ \"$GH_TOKEN\" != \"$(cat '{d}/good')\" ]; then echo refused >> '{d}/as'; \
+             echo 'HTTP 401: Bad credentials' >&2; exit 1; fi\n\
+             echo given >> '{d}/as'\necho '{answer}'"
+        );
+        fake_gh(dir, &body)
+    }
+
+    pub(crate) fn signed_in_as(dir: &Path) -> Vec<String> {
+        let log = std::fs::read_to_string(dir.join("as")).unwrap_or_default();
+        let _ = std::fs::remove_file(dir.join("as"));
+        log.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn the_profiles_signin_is_used_where_the_machine_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("good"), "made-up-1").unwrap();
+        let s = PrStatus::with_gh(gh_without_signin(dir.path(), ANSWER));
+        let missing = "https://github.com/acme/app/pull/99".to_owned();
+        let wanted = [A.to_owned(), missing.clone()];
+        let ask = |token: Option<&str>| {
+            s.want(&wanted, token.map(Secret::new));
+            settle(&s);
+            signed_in_as(dir.path())
+        };
+        // None yet: the lookups pause.
+        assert_eq!(ask(None), ["none"]);
+        assert_eq!(s.failure(), "gh not signed in");
+        assert!(ask(None).is_empty());
+        // One arrives, and is used at once; a wrong one pauses again.
+        assert_eq!(ask(Some("made-up-0")), ["none", "refused"]);
+        assert_eq!(s.failure(), "gh not signed in");
+        assert!(ask(Some("made-up-0")).is_empty());
+        assert_eq!(ask(Some("made-up-1")), ["none", "given"]);
+        assert_eq!(s.failure(), "");
+        assert_eq!(s.get(A).unwrap().state, "merged");
+        assert!(ask(Some("made-up-1")).is_empty(), "nothing is due");
+        // Another may see what this one could not; one taken away is not used any more.
+        std::fs::write(dir.path().join("good"), "made-up-2").unwrap();
+        assert_eq!(ask(Some("made-up-2")), ["none", "given"]);
+        assert_eq!(ask(None), ["none"]);
+        // Only in the environment.
+        let args = calls(dir.path()).join("\n");
+        assert!(!args.contains("made-up"), "{args}");
+        assert!(!format!("{:?}", s.lock().signin).contains("made-up"));
+    }
+
+    #[test]
+    fn the_machines_own_signin_goes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            "case \"$GH_TOKEN\" in made-up*) echo given;; *) echo own;; esac >> '{}/as'\necho '{ANSWER}'",
+            dir.path().display()
+        );
+        let s = PrStatus::with_gh(fake_gh(dir.path(), &body));
+        s.want(&[A.to_owned()], Some(Secret::new("made-up-1")));
+        settle(&s);
+        assert_eq!(signed_in_as(dir.path()), ["own"]);
+        assert_eq!(s.get(A).unwrap().state, "merged");
+        // A failure that is not about the sign-in is not tried with another.
+        let dir = tempfile::tempdir().unwrap();
+        let s = PrStatus::with_gh(fake_gh(
+            dir.path(),
+            "echo 'API rate limit exceeded' >&2; exit 1",
+        ));
+        s.want(&[A.to_owned()], Some(Secret::new("made-up-1")));
+        settle(&s);
+        assert_eq!(calls(dir.path()).len(), 1);
+        assert_eq!(s.failure(), "rate limited");
+    }
+
+    #[test]
+    fn a_profiles_signin_is_read_from_its_own_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |text: &str| {
+            std::fs::write(dir.path().join("settings.json"), text).unwrap();
+            profile_signin(dir.path()).map(Secret::into_inner)
+        };
+        assert_eq!(profile_signin(dir.path()), None);
+        assert_eq!(
+            of(r#"{"env": {"GH_TOKEN": "made-up-1"}}"#).as_deref(),
+            Some("made-up-1")
+        );
+        for none in [
+            r#"{"env": {}}"#,
+            r#"{"env": {"GH_TOKEN": " "}}"#,
+            r#"{}"#,
+            "{",
+        ] {
+            assert_eq!(of(none), None, "{none}");
+        }
     }
 
     #[test]

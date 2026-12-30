@@ -92,6 +92,8 @@ impl FakeApi {
 fn machine(name: &str, online: bool, repos: &[&str], profiles: &[&str]) -> MachineInfo {
     MachineInfo {
         update: None,
+        ssh_open: None,
+        restart: None,
         name: name.into(),
         host: format!("{name}.example.lan"),
         user: "me".into(),
@@ -124,6 +126,7 @@ fn machine(name: &str, online: bool, repos: &[&str], profiles: &[&str]) -> Machi
                 missing: false,
                 claude_version: None,
                 commands: Vec::new(),
+                default_model: None,
             })
             .collect(),
     }

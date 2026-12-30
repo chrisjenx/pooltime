@@ -1,27 +1,12 @@
-//! Free ports and child processes. All integration tests share one binary (`tests/it`), so some
-//! test is always spawning children while another wants a free port.
-//!
-//! Finding a free port means binding a listener on `127.0.0.1:0` and closing it. A child spawned
-//! by another test thread meanwhile gets a copy of that listening socket (its fds are only closed
-//! at exec), so the port keeps accepting connections and then resets them: a probe sees an
-//! `Unresponsive` listener instead of a free port, and a daemon cannot bind it. The gate
-//! makes the two exclusive: [`free_port`] waits until no spawn is in progress, and every spawn
-//! goes through [`spawn`] (which returns only after the child has exec'd).
-//!
-//! Use these instead of `Command::spawn`/`output`/`status`, `assert_cmd`'s `assert()`, or a bare
-//! `TcpListener::bind("127.0.0.1:0")` that is closed.
+//! Free ports ([`free_port`]) and child processes. Use these instead of `Command::spawn` /
+//! `output`, `assert_cmd`'s `assert()`, or a `TcpListener::bind("127.0.0.1:0")` that is closed.
 
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::RwLock;
 
-static SPAWN_GATE: RwLock<()> = RwLock::new(());
-
-/// A loopback port nothing listens on (and no child of this process holds open).
+/// A loopback port nothing listens on, this test's own until its process ends.
 pub fn free_port() -> u16 {
-    let _g = SPAWN_GATE.write().unwrap_or_else(|e| e.into_inner());
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    super::ports::reserve()
 }
 
 /// [`free_port`] as a loopback address (a connect to it is refused).
@@ -29,17 +14,9 @@ pub fn free_addr() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], free_port()))
 }
 
-/// `c.spawn()`, never concurrently with [`free_port`].
+/// `c.spawn()`, which must work.
 pub fn spawn(c: &mut Command) -> Child {
-    let _g = SPAWN_GATE.read().unwrap_or_else(|e| e.into_inner());
     c.spawn().unwrap()
-}
-
-/// Run `f` (which spawns a child some other way) as [`spawn`] would: never concurrently with
-/// [`free_port`].
-pub fn gated<T>(f: impl FnOnce() -> T) -> T {
-    let _g = SPAWN_GATE.read().unwrap_or_else(|e| e.into_inner());
-    f()
 }
 
 /// `c.output()` through [`spawn`]: stdout and stderr captured (set stdin yourself).
@@ -53,4 +30,34 @@ pub fn output(c: &mut Command) -> Output {
 pub fn assert(c: &mut Command) -> assert_cmd::assert::Assert {
     use assert_cmd::assert::OutputAssertExt;
     output(c.stdin(Stdio::null())).assert()
+}
+
+/// The command Claude Code runs beside an open question dialog, as the pooltime plugin has it.
+pub fn question_hook() -> String {
+    permission_hook("AskUserQuestion")
+}
+
+/// The one beside a permission prompt.
+pub fn prompt_hook() -> String {
+    permission_hook("^(?!AskUserQuestion$|ExitPlanMode$)")
+}
+
+fn permission_hook(matcher: &str) -> String {
+    let file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/plugins/pooltime/hooks/hooks.json"
+    );
+    let hooks: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let all = hooks["hooks"]["PermissionRequest"].as_array().unwrap();
+    let its = |h: &&serde_json::Value| h["matcher"] == matcher;
+    let command = &all.iter().find(its).unwrap()["hooks"][0]["command"];
+    command.as_str().unwrap().to_owned()
+}
+
+/// A folder made at `dir` that has this build as `pooltime`, for the front of a `PATH`.
+pub fn with_pooltime(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_pooltime"), dir.join("pooltime")).unwrap();
+    dir.to_owned()
 }

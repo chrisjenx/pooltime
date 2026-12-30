@@ -1,0 +1,44 @@
+-- Messages sent to a session, from the tap on Send until the session's conversation shows them.
+CREATE TABLE outbox (
+    id TEXT NOT NULL PRIMARY KEY,
+    session TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    -- JSON (`OutMessage`), without its images.
+    message TEXT NOT NULL
+);
+
+-- An image a row: a row may be as large as Android's cursor window, no larger.
+CREATE TABLE outbox_image (
+    message TEXT NOT NULL,
+    id INTEGER NOT NULL,
+    ext TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (message, id)
+);
+
+messages:
+SELECT id, session, message FROM outbox ORDER BY created_at, rowid;
+
+saveMessage:
+INSERT INTO outbox(id, session, created_at, message) VALUES (?, ?, ?, ?);
+
+updateMessage:
+UPDATE outbox SET session = ?, message = ? WHERE id = ?;
+
+deleteMessage:
+DELETE FROM outbox WHERE id = ?;
+
+deleteAllMessages:
+DELETE FROM outbox;
+
+images:
+SELECT id, ext, data FROM outbox_image WHERE message = ? ORDER BY id;
+
+saveImage:
+INSERT INTO outbox_image(message, id, ext, data) VALUES (?, ?, ?, ?);
+
+deleteImages:
+DELETE FROM outbox_image WHERE message = ?;
+
+deleteAllImages:
+DELETE FROM outbox_image;

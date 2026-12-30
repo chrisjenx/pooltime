@@ -2,13 +2,24 @@
 //! what its transcript tells the mover (the files it wrote, the commands it left running).
 //!
 //! Carried: `projects/<slug>/<sid>.jsonl` (the transcript), `projects/<slug>/<sid>/**`
-//! (subagent transcripts, large tool results), `tasks/<sid>/**` (no `.lock`),
-//! `file-history/<sid>/**` and `session-env/<sid>/**`. In the pack they are named without the
+//! (subagent transcripts, large tool results), `tasks/<sid>/**` (no `.lock`) and
+//! `file-history/<sid>/**`. In the pack they are named without the
 //! slug (`projects/<sid>.jsonl`, `projects/<sid>/…`), as the target files them under its own
 //! folder's slug. `jobs/<job>/` is rebuilt by the resume and never carried, nor are
-//! `sessions/`, `daemon/`, `shell-snapshots/` or `backups/`.
+//! `sessions/`, `daemon/`, `shell-snapshots/` or `backups/`, nor `session-env/<sid>/` (what the
+//! session's hooks exported, often credentials: its start hooks run again on the resume).
+//!
+//! A session has two ids ([`Ids`]), and `<sid>` above is not the same one on both ends. On the
+//! source these files are named by the conversation the session runs *now*; in the pack and on
+//! the target, always by the session's *first* id. So the target resumes the first id, whichever
+//! conversation it holds, and the session keeps its job and its id; and a target of any version
+//! takes it.
+//!
+//! Secrets stay: an earlier copy of a file (`file-history`) and a tool's output that hold one
+//! ([`super::secrets::loose_secret`]) are listed, not carried. A transcript goes as it is,
+//! with whatever the conversation showed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::BufRead;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -16,12 +27,16 @@ use std::time::SystemTime;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
+use super::looked::{How, Looked};
 use super::pack::InFlightCmd;
-use super::{clean_rel, create_dirs};
-use crate::fleet::claude::jobfiles::valid_job_id;
+use super::{clean_rel, create_dirs, secrets};
+use crate::fleet::claude::jobfiles::{job_path, valid_job_id};
+use crate::fleet::proto::Skipped;
 
 /// The folders under the config folder holding a session's files in `<folder>/<sid>/`.
-const SESSION_DIRS: [&str; 3] = ["tasks", "file-history", "session-env"];
+const SESSION_DIRS: [&str; 2] = ["tasks", "file-history"];
+/// One an older source still sends: never installed.
+const DROPPED_DIR: &str = "session-env";
 
 /// Claude Code's folder name under `projects/` for a project path: every character but ASCII
 /// letters and digits becomes `-` (one per UTF-16 unit, as Claude Code counts them).
@@ -37,8 +52,105 @@ pub fn slug(path: &Path) -> String {
     s
 }
 
-/// The session's transcript: `projects/*/<sid>.jsonl`, the newest when several folders have
-/// one (a session that entered a worktree writes under the worktree's slug).
+/// The ids of a session as this machine's job file has them. Which one to use:
+///
+/// - `session` (`sessionId`) never changes: what the fleet calls the session. It keys everything
+///   about the *session*: the commands and records of a move, the moving marks and locks, home
+///   records, the refs kept in the repo, the job (named by its first 8 characters), and the
+///   conversation's name in the pack and on the target.
+/// - `now` (`resumeSessionId`) is the conversation the job runs, which a `/clear`, a resume or a
+///   compaction changes, also while the session winds down: read again at each step, never kept
+///   in the move's record. It names the *files* on the source: the transcript and what Claude
+///   Code keeps beside it.
+/// - Either may be on what the session made (its durable crons), or be what someone has for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ids {
+    pub session: String,
+    pub now: String,
+    /// Ids it went by on machines it moved from.
+    pub former: Vec<String>,
+}
+
+/// How often a job file that can't be read is tried again (Claude Code may be writing it).
+const JOB_TRIES: usize = 5;
+
+impl Ids {
+    /// The ids of `session_id`, whose job is `job` (a blocking call). A job file that is there
+    /// but can't be read is an error: taking the first id then could move an old conversation.
+    pub fn of(config_dir: &Path, job: Option<&str>, session_id: &str) -> Result<Ids> {
+        let mut ids = Ids {
+            session: session_id.to_owned(),
+            now: session_id.to_owned(),
+            former: Vec::new(),
+        };
+        let Some(job) = job else { return Ok(ids) };
+        let Some(dir) = job_path(config_dir, job) else {
+            return Ok(ids);
+        };
+        for t in 0..JOB_TRIES {
+            if let Some(state) = crate::fleet::claude::state::read(config_dir, job) {
+                if let Some(now) = state.resume_session_id {
+                    if !valid_job_id(&now) {
+                        bail!("the session's job file names no usable conversation");
+                    }
+                    ids.now = now;
+                }
+                ids.former = state.former_ids;
+                return Ok(ids);
+            }
+            if std::fs::symlink_metadata(dir.join("state.json"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(ids);
+            }
+            if t + 1 < JOB_TRIES {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        bail!("the session's job file can't be read, so which conversation it runs is not known")
+    }
+
+    /// The transcript of the conversation the session runs now.
+    pub fn transcript(&self, config_dir: &Path) -> Option<PathBuf> {
+        find(config_dir, &self.now)
+    }
+
+    /// [`Ids::transcript`], else why the session can't move. An older transcript under its first
+    /// id is never taken instead: it is another conversation.
+    pub fn transcript_or_why(&self, config_dir: &Path) -> Result<PathBuf> {
+        self.transcript(config_dir).with_context(|| {
+            if self.now == self.session {
+                "the session's transcript is not on this machine".to_owned()
+            } else {
+                format!(
+                    "the transcript of the conversation the session runs now ({}) is not on this \
+                     machine; send it a message, then move it",
+                    self.now.get(..8).unwrap_or(&self.now)
+                )
+            }
+        })
+    }
+
+    /// Every id the session goes by but its first, the latest last.
+    pub fn others(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for id in self.former.iter().chain([&self.now]) {
+            if *id != self.session {
+                out.retain(|o| o != id);
+                out.push(id.clone());
+            }
+        }
+        out
+    }
+
+    /// Whether `id` is one of the session's.
+    pub fn has(&self, id: &str) -> bool {
+        self.session == id || self.now == id || self.former.iter().any(|f| f == id)
+    }
+}
+
+/// The transcript of conversation `session_id`: `projects/*/<sid>.jsonl`, the newest when several
+/// folders have one (a session that entered a worktree writes under the worktree's slug).
 pub fn find(config_dir: &Path, session_id: &str) -> Option<PathBuf> {
     if !valid_job_id(session_id) {
         return None;
@@ -64,51 +176,176 @@ pub fn find(config_dir: &Path, session_id: &str) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// The regular files under `dir` (no symlink followed), relative to it, sorted.
-fn walk(dir: &Path) -> Vec<PathBuf> {
-    fn go(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(root.join(rel)) else {
-            return;
-        };
-        for e in rd.flatten() {
-            let Ok(t) = e.file_type() else { continue };
-            let r = rel.join(e.file_name());
-            if t.is_dir() {
-                go(root, &r, out);
-            } else if t.is_file() {
-                out.push(r);
+/// The regular files under `dir` (no symlink followed), relative to it, sorted; and the folders
+/// in it (or itself: an empty path) that can't be read.
+fn walk_all(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut files, mut unread) = (Vec::new(), Vec::new());
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let entries = std::fs::read_dir(dir.join(&rel)).and_then(|rd| {
+            rd.map(|e| e.and_then(|e| Ok((e.file_name(), e.file_type()?))))
+                .collect::<std::io::Result<Vec<_>>>()
+        });
+        match entries {
+            Ok(list) => {
+                for (name, t) in list {
+                    let r = rel.join(name);
+                    if t.is_dir() {
+                        stack.push(r);
+                    } else if t.is_file() {
+                        files.push(r);
+                    }
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => unread.push(rel),
         }
     }
-    let mut out = Vec::new();
-    go(dir, Path::new(""), &mut out);
-    out.sort();
+    files.sort();
+    (files, unread)
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    walk_all(dir).0
+}
+
+/// A session's conversation, as a move takes it.
+#[derive(Debug, Default)]
+pub struct Conversation {
+    /// Where each file to carry is, and its name in the pack.
+    pub files: Vec<(PathBuf, PathBuf)>,
+    /// What stays, and why.
+    pub left: Vec<Skipped>,
+    /// The carried files that were looked through.
+    pub looked: Vec<Looked>,
+}
+
+/// The files the session's earlier copies are of, by the copy's name in `file-history/<sid>/`,
+/// from the transcript's file-history rows.
+fn copies_of(transcript: &Path) -> HashMap<String, PathBuf> {
+    let mut out = HashMap::new();
+    let mut note = |path: &str, backup: &Value| {
+        if let Some(name) = str_of(backup, "backupFileName") {
+            out.insert(name.to_owned(), PathBuf::from(path));
+        }
+    };
+    for row in rows(transcript) {
+        match str_of(&row, "type") {
+            Some("file-history-snapshot") => {
+                let files = row.pointer("/snapshot/trackedFileBackups");
+                for (p, b) in files.and_then(Value::as_object).into_iter().flatten() {
+                    note(p, b);
+                }
+            }
+            Some("file-history-delta") => {
+                if let (Some(p), Some(b)) = (str_of(&row, "trackingPath"), row.get("backup")) {
+                    note(p, b);
+                }
+            }
+            _ => {}
+        }
+    }
     out
 }
 
-/// The session's files to carry: (where they are, their name in the pack).
-pub fn files(config_dir: &Path, session_id: &str) -> Vec<(PathBuf, PathBuf)> {
-    let Some(transcript) = find(config_dir, session_id) else {
-        return Vec::new();
+/// The session's files to carry, and those that stay (a blocking call: it reads the earlier
+/// copies and tool results, looking for secrets). The transcript is the one the session runs
+/// now, named by its first id in the pack ([`Ids`]), with what Claude Code keeps beside it; and
+/// what it keeps under the first id too, where the two don't clash. The first id's transcript
+/// is another conversation, which the session left: it stays.
+pub fn files(config_dir: &Path, ids: &Ids) -> Conversation {
+    let Some(transcript) = ids.transcript(config_dir) else {
+        return Conversation::default();
     };
+    let session_id = ids.session.as_str();
     let projects = Path::new("projects");
-    let mut out = vec![(
-        transcript.clone(),
-        projects.join(format!("{session_id}.jsonl")),
-    )];
-    if let Some(slug_dir) = transcript.parent() {
-        let side = slug_dir.join(session_id);
-        for rel in walk(&side) {
-            out.push((side.join(&rel), projects.join(session_id).join(rel)));
-        }
+    let mut out = Conversation {
+        files: vec![(
+            transcript.clone(),
+            projects.join(format!("{session_id}.jsonl")),
+        )],
+        ..Conversation::default()
+    };
+    // Each folder with its name in the pack and the transcript its files are of.
+    let mut dirs = vec![(transcript.clone(), ids.now.as_str())];
+    if ids.now != ids.session {
+        let first = find(config_dir, session_id).unwrap_or_else(|| {
+            // Its transcript gone, its folder would be beside the other's.
+            transcript.with_file_name(format!("{session_id}.jsonl"))
+        });
+        dirs.push((first, session_id));
     }
-    for d in SESSION_DIRS {
-        let dir = config_dir.join(d).join(session_id);
-        for rel in walk(&dir) {
-            if d == "tasks" && rel.extension().is_some_and(|e| e == "lock") {
+    let dirs = dirs.into_iter().flat_map(|(t, id)| {
+        let beside = t.parent().map(|p| (p.join(id), projects.join(session_id)));
+        let own = SESSION_DIRS.map(|d| {
+            let d = Path::new(d);
+            (config_dir.join(d).join(id), d.join(session_id))
+        });
+        let all: Vec<_> = beside.into_iter().chain(own).collect();
+        all.into_iter()
+            .map(move |(dir, name)| (t.clone(), dir, name))
+    });
+    let mut copies: HashMap<PathBuf, HashMap<String, PathBuf>> = HashMap::new();
+    // What the current conversation has already, by its name in the pack: it wins.
+    let mut taken: BTreeSet<PathBuf> = BTreeSet::new();
+    for (transcript, dir, name) in dirs {
+        // The tasks are one list: the current one, never old tasks mixed into it.
+        if name.starts_with("tasks") && taken.iter().any(|t| t.starts_with(&name)) {
+            continue;
+        }
+        let history = name.starts_with("file-history");
+        let (found, unread) = walk_all(&dir);
+        for rel in unread {
+            out.left.push(Skipped {
+                path: name.join(rel).to_string_lossy().into_owned(),
+                bytes: 0,
+                why: "could not be read: not moved".to_owned(),
+            });
+        }
+        for rel in found {
+            if name.starts_with("tasks") && rel.extension().is_some_and(|e| e == "lock") {
                 continue;
             }
-            out.push((dir.join(&rel), Path::new(d).join(session_id).join(rel)));
+            let at = dir.join(&rel);
+            if !taken.insert(name.join(&rel)) {
+                continue;
+            }
+            let was = if history {
+                let copies = copies
+                    .entry(transcript.clone())
+                    .or_insert_with(|| copies_of(&transcript));
+                rel.to_str().and_then(|n| copies.get(n)).cloned()
+            } else {
+                None
+            };
+            let looked_at = history || rel.starts_with("tool-results");
+            let before = std::fs::symlink_metadata(&at).ok();
+            if looked_at && secrets::loose_secret(&at, was.as_deref()) {
+                out.left.push(Skipped {
+                    path: match &was {
+                        // Named without a folder of this machine.
+                        Some(w) if w.is_absolute() => w
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        Some(w) => w.to_string_lossy().into_owned(),
+                        None => name.join(&rel).to_string_lossy().into_owned(),
+                    },
+                    bytes: std::fs::metadata(&at).map_or(0, |m| m.len()),
+                    why: if history {
+                        "an earlier copy of it for rewinds holds a secret: never copied"
+                    } else {
+                        "a tool's output that holds a secret: never copied"
+                    }
+                    .to_owned(),
+                });
+                continue;
+            }
+            if let Some(m) = before.filter(|_| looked_at) {
+                out.looked.push(Looked::new(&at, &m, How::Loose(was)));
+            }
+            out.files.push((at, name.join(rel)));
         }
     }
     out
@@ -117,8 +354,9 @@ pub fn files(config_dir: &Path, session_id: &str) -> Vec<(PathBuf, PathBuf)> {
 /// Put the conversation unpacked in `pack_dir` (the folder [`super::pack::read`] unpacked into:
 /// its `conversation/` folder) into `config_dir`: the transcript and its folder under
 /// `projects/<slug(new_cwd)>/`, the others at their names. Files are written 0600, atomically;
-/// an existing copy (from an earlier move away from here) is replaced. Returns the files written,
-/// relative to `config_dir` (also those written before a failure).
+/// an existing copy (from an earlier move away from here) is replaced (another conversation under
+/// the session's id was set aside first: [`Aside`]). Returns the files written, relative to
+/// `config_dir`; none is left after a failure.
 pub fn install(
     config_dir: &Path,
     session_id: &str,
@@ -152,6 +390,7 @@ pub fn install(
                 project.join(rest)
             }
             Some(d) if SESSION_DIRS.contains(&d) && rest.starts_with(session_id) => rel.clone(),
+            Some(DROPPED_DIR) if rest.starts_with(session_id) => continue,
             _ => bail!("the pack has a conversation file of another session or kind"),
         };
         plan.push((rel, dest));
@@ -184,6 +423,121 @@ pub fn install(
             Err(e)
         }
     }
+}
+
+/// Another conversation that was here under the moved session's id (the one it began with here,
+/// before a `/clear`), and isn't in the one that came: kept under a new id, with everything
+/// Claude Code keeps beside it, so it can still be resumed and nothing of it is written over
+/// or mixed into the session's. Planned ([`Aside::plan`]) and kept in the move's record before
+/// anything is renamed, so a restart in between neither loses track of it nor makes another.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Aside {
+    /// Its new id.
+    pub id: String,
+    /// What is renamed, from and to, relative to the profile's folder.
+    pub renames: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Aside {
+    /// What must be set aside before the conversation unpacked in `pack_dir` is installed as
+    /// `session_id`'s, whichever project folder it is in (a blocking call; nothing changes).
+    pub fn plan(config_dir: &Path, session_id: &str, pack_dir: &Path) -> Result<Option<Aside>> {
+        if !valid_job_id(session_id) {
+            bail!("not a session id");
+        }
+        let name = format!("{session_id}.jsonl");
+        let coming = pack_dir.join("conversation/projects").join(&name);
+        let id = new_id();
+        let mut renames = Vec::new();
+        for e in std::fs::read_dir(config_dir.join("projects"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let slug = Path::new("projects").join(e.file_name());
+            let old = slug.join(&name);
+            let is_file =
+                std::fs::symlink_metadata(config_dir.join(&old)).is_ok_and(|m| m.is_file());
+            if is_file && !holds(&coming, &config_dir.join(&old))? {
+                renames.push((old, slug.join(format!("{id}.jsonl"))));
+                renames.push((slug.join(session_id), slug.join(&id)));
+            }
+        }
+        if renames.is_empty() {
+            return Ok(None);
+        }
+        renames.extend(SESSION_DIRS.map(|d| {
+            let d = Path::new(d);
+            (d.join(session_id), d.join(&id))
+        }));
+        renames.retain(|(was, _)| std::fs::symlink_metadata(config_dir.join(was)).is_ok());
+        Ok(Some(Aside { id, renames }))
+    }
+
+    /// The renames that are safe to make: plain names in the profile's folder.
+    fn clean(&self) -> impl Iterator<Item = &(PathBuf, PathBuf)> {
+        self.renames
+            .iter()
+            .filter(|(was, now)| clean_rel(was) && clean_rel(now))
+    }
+
+    /// Set it aside (what an earlier try did already is left).
+    pub fn apply(&self, config_dir: &Path) -> Result<()> {
+        for (was, now) in self.clean() {
+            let (was, now) = (config_dir.join(was), config_dir.join(now));
+            if std::fs::symlink_metadata(&now).is_err() && std::fs::symlink_metadata(&was).is_ok() {
+                std::fs::rename(&was, &now)
+                    .context("keeping the conversation that was here under the session's id")?;
+            }
+        }
+        tracing::info!(kept = %self.id, "another conversation was here under the moved session's id: kept under a new one");
+        Ok(())
+    }
+
+    /// Give it all back its names (the move did not happen). What is at them now came with the
+    /// move: it was set aside before anything was written there.
+    pub fn put_back(&self, config_dir: &Path) {
+        for (was, now) in self.clean() {
+            let (was, now) = (config_dir.join(was), config_dir.join(now));
+            if std::fs::symlink_metadata(&now).is_err() {
+                continue;
+            }
+            let _ = match was.is_dir() {
+                true => std::fs::remove_dir_all(&was),
+                false => std::fs::remove_file(&was),
+            };
+            if let Err(e) = std::fs::rename(&now, &was) {
+                tracing::warn!(kept = %self.id, "putting a conversation back under its name: {e}");
+            }
+        }
+    }
+}
+
+/// A random UUID (version 4), as Claude Code names conversations.
+fn new_id() -> String {
+    let mut b: [u8; 16] = rand::random();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = hex::encode(b);
+    [&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]].join("-")
+}
+
+/// Whether every message of the transcript `old` is in `new` (with no messages: whether `new`
+/// begins with it). Its last one isn't enough: a compaction can begin a conversation with a copy
+/// of only the latest.
+fn holds(new: &Path, old: &Path) -> Result<bool> {
+    let read = |p: &Path| std::fs::read(p).context("reading a transcript");
+    let ids = |p: &Path| -> BTreeSet<String> {
+        rows(p)
+            .filter_map(|r| str_of(&r, "uuid").map(str::to_owned))
+            .collect()
+    };
+    let had = ids(old);
+    if had.is_empty() {
+        let old = read(old)?;
+        return Ok(old.is_empty() || read(new)?.starts_with(&old));
+    }
+    Ok(had.is_subset(&ids(new)))
 }
 
 /// The transcript's rows, parsed (unreadable lines skipped).
@@ -463,6 +817,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn only(sid: &str) -> Ids {
+        Ids::of(Path::new("/nowhere"), None, sid).unwrap()
+    }
+
     #[test]
     fn last_model_is_the_last_main_answer() {
         let tmp = tempfile::tempdir().unwrap();
@@ -552,7 +910,7 @@ mod tests {
 
         assert_eq!(find(&cfg, SID), Some(wt_dir.join(format!("{SID}.jsonl"))));
         assert_eq!(find(&cfg, "../x"), None);
-        let got = files(&cfg, SID);
+        let got = files(&cfg, &only(SID)).files;
         let names: Vec<String> = got
             .iter()
             .map(|(_, n)| n.to_string_lossy().into_owned())
@@ -791,5 +1149,105 @@ mod tests {
         assert_eq!(got.len(), 20);
         assert!(got[0].what.starts_with("5 "));
         assert!(got.iter().all(|c| c.what.chars().count() == 300));
+    }
+
+    #[test]
+    fn secrets_in_the_file_history_and_tool_results_stay_and_session_env_is_not_carried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let dir = cfg.join("projects/-r");
+        let copy = |path: &str, name: &str| {
+            json!({"type": "file-history-delta", "trackingPath": path,
+                   "backup": {"backupFileName": name, "version": 1}})
+        };
+        write(
+            &dir.join(format!("{SID}.jsonl")),
+            &lines(&[
+                copy("conf/api.yml", "cc@v1"),
+                copy("/Users/me/app/.npmrc", "dd@v1"),
+                copy("src/plain.rs", "ee@v1"),
+            ]),
+        );
+        let key = ["Zq8Rt2Lm", "9Xw3Vb7N", "k1Ps5Yc6"].concat();
+        let hist = cfg.join("file-history").join(SID);
+        // Known by its content alone; then by the file it was; then nothing secret.
+        write(&hist.join("aa@v1"), "PORT=1\nNAME=x\n");
+        write(&hist.join("bb@v1"), "type P = { password: string };\n");
+        write(&hist.join("cc@v1"), "api:\n  password: hunter2\n");
+        write(&hist.join("dd@v1"), "registry=https://example.com/\nx\n");
+        write(&hist.join("ee@v1"), "fn main() {}\n");
+        let results = dir.join(SID).join("tool-results");
+        write(&results.join("r1.txt"), &format!("ok\nAPI_TOKEN={key}\n"));
+        write(&results.join("r2.txt"), "ok\n");
+        write(
+            &cfg.join("session-env").join(SID).join("hook.sh"),
+            "export A=1\n",
+        );
+        let got = files(&cfg, &only(SID));
+        let names: Vec<String> = got
+            .files
+            .iter()
+            .map(|(_, n)| n.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                format!("projects/{SID}.jsonl"),
+                format!("projects/{SID}/tool-results/r2.txt"),
+                format!("file-history/{SID}/bb@v1"),
+                format!("file-history/{SID}/ee@v1"),
+            ]
+        );
+        let left: Vec<&str> = got.left.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(
+            left,
+            [
+                format!("projects/{SID}/tool-results/r1.txt").as_str(),
+                format!("file-history/{SID}/aa@v1").as_str(),
+                "conf/api.yml",
+                ".npmrc",
+            ]
+        );
+        assert!(got.left.iter().all(|s| s.why.contains("holds a secret")));
+
+        // An older source's session-env is taken without a word, and dropped.
+        let pack = tmp.path().join("unpacked/conversation");
+        write(&pack.join(format!("projects/{SID}.jsonl")), "{}\n");
+        write(&pack.join("session-env").join(SID).join("hook.sh"), "x");
+        let target = tmp.path().join("target");
+        let written = install(&target, SID, tmp.path(), &tmp.path().join("unpacked")).unwrap();
+        assert_eq!(written.len(), 1);
+        assert!(!target.join("session-env").exists());
+    }
+
+    #[test]
+    fn a_conversation_only_partly_in_the_one_that_comes_is_set_aside_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, pack) = (tmp.path().join("cfg"), tmp.path().join("pack"));
+        let row = |id: &str| format!("{}\n", json!({"type": "user", "uuid": id}));
+        // In another project folder than the session comes back to; its tasks are per id.
+        let old = cfg.join("projects/-old").join(format!("{SID}.jsonl"));
+        write(&old, &(row("f1") + &row("f2") + &row("f3")));
+        write(&cfg.join("tasks").join(SID).join("2.json"), "first's");
+        let coming = pack.join(format!("conversation/projects/{SID}.jsonl"));
+        // All of it is there: the same conversation, further on.
+        write(&coming, &(row("f1") + &row("f2") + &row("f3") + &row("n1")));
+        assert_eq!(Aside::plan(&cfg, SID, &pack).unwrap(), None);
+        // Only its latest message (a compaction's copy): another one.
+        write(&coming, &(row("summary") + &row("f3") + &row("n1")));
+        let a = Aside::plan(&cfg, SID, &pack).unwrap().unwrap();
+        a.apply(&cfg).unwrap();
+        // Again, after a restart: nothing more happens.
+        a.apply(&cfg).unwrap();
+        assert!(!old.exists() && !cfg.join("tasks").join(SID).exists());
+        let kept = cfg.join("projects/-old").join(format!("{}.jsonl", a.id));
+        assert!(std::fs::read_to_string(kept).unwrap().contains("f1"));
+        // Put back over what a cut-off install wrote.
+        write(&cfg.join("tasks").join(SID).join("1.json"), "now's");
+        a.put_back(&cfg);
+        a.put_back(&cfg);
+        assert!(std::fs::read_to_string(&old).unwrap().contains("f1"));
+        let tasks = cfg.join("tasks").join(SID);
+        assert!(tasks.join("2.json").exists() && !tasks.join("1.json").exists());
     }
 }

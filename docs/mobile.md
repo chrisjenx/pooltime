@@ -6,7 +6,7 @@ decisions: [the spec](specs/2026-12-11-mobile-app.md).
 
 | Tab | What | Needs |
 |---|---|---|
-| Sessions | every Claude Code session on every machine, live; start, stop, remove, pin, rename | a view token |
+| Sessions | every Claude Code session on every machine, live; start, stop, remove, pin, rename, mark automated (those list in a folded group of their own) | a view token |
 | Session | its whole conversation, streamed live: tool calls as cards (commands and output, edit diffs, todos, subagents), questions and plans answered with taps, a composer with `/` commands, `@` files and photos, linked files opened in place | a view token; the session's machine on pooltime with transcripts (older ones show the peek) |
 | Chat | Claude-app style chat through your pool: answers stream in as markdown with code blocks, a model picker, stop, photos, copy and share, regenerate, edit and resend; conversations stay on the phone | an admin token (`add-view --admin`); the fleet server running inside `pooltime serve` |
 | Pool | the pool at a glance: will it last the week, what needs you, each account's 5-hour and 7-day use | an admin token; the fleet server running inside `pooltime serve` |
@@ -118,16 +118,25 @@ Sessions tab's badge counts the sessions waiting in every profile, whatever the 
 New session has a **Claude profile** picker. It defaults to the chosen profile, or with All to the
 machine's default. It shows only when the server and the machine's agent both serve profiles; an
 older server would drop the choice, so the app never sends one there. With the machine left on
-Automatic, a profile only one machine serves sends the session to that machine. A session's header
+its default, a profile only one machine serves sends the session to that machine. A session's header
 shows its profile beside its machine ("laptop · Work").
+
+### Machines
+
+A tap on the title (`Live · 3/3 machines`) lists the machines with how full each disk is. With less
+than half free, a card also says what takes the space: what pooltime clears by itself, and what it
+keeps and only you can delete. Under a tenth free, the title says so without a tap
+(`mini-1 disk low`).
 
 ### Where a session goes
 
 In New session, `@machine`, `@repo` and `@repo/sub/folder` in the prompt pick where it runs;
 `@remote` and `@local` pick any machine at that location, and the server chooses the least loaded
-one (cloning the repo there when none has it). A machine counts as `remote` unless its agent was set
-with `pooltime agent set --location local` (do that on the laptop). The Machine picker lists
-"Any remote machine" and "Any local machine" while the online machines sit at both locations. A
+one (it clones the repo first when it has no copy). A machine counts as `remote` unless its agent was set
+with `pooltime agent set --location local` (do that on the laptop). The Machine picker starts
+on the fleet's default, "Any remote machine (default)" unless `pooltime view start-on` changed it
+([fleet.md](fleet.md#where-new-sessions-start)), then lists the other location while the online
+machines sit at both, and each machine. With an older server it starts on "Any machine". A
 machine named `remote` or `local` is meant by the word only while no machine is tagged with that
 location. The words need a server that knows locations; an older one answers "no machine named
 @remote".
@@ -139,10 +148,16 @@ A path in a session (markdown, a tool call, command output, a question) is a lin
 from the session's machine (`GET /fleet/v1/files/{machine}?session=…`, at most 25 MiB, from a
 registered repo, the session's own git work tree, or anywhere in the machine's home outside its
 hidden folders and `~/Library` when the session's transcript names it; see
-[fleet.md](fleet.md#files-from-remote-sessions)). Keys, credentials and `.env` files
+[fleet.md](fleet.md#files-from-remote-sessions)), or from the machine that has it when the path is
+another session's; the subtitle says which. One that is nowhere shows **File not found** and the
+machines it was looked for on. Keys, credentials and `.env` files
 are refused ("refused: sensitive file"), by the agent and by the app before it asks. HTML opens as
-a page with its stylesheets, images and fonts inlined, but only files inside the page's own folder
-(not dotfiles, not secrets, not absolute paths elsewhere), and nothing loaded from the network.
+a page with its stylesheets, images (`srcset` ones too) and fonts inlined, but only files inside
+the page's own folder, or stylesheets, scripts, pictures, fonts and media in a folder up to three
+above it that is at least three deep (a sibling folder in its project, `../assets/logo.svg`; for a
+page outside the machine's repos the agent sends those only from the page's git work tree, and
+under a repo it sends any file there that isn't a secret), never through a dotfile or hidden
+folder, not secrets, not absolute paths elsewhere, and nothing loaded from the network.
 Scripts stay off by default. A page that has scripts (a `<script>`, an `on…=` handler or a
 `javascript:` link) shows a small **Scripts off · Run** pill over the top of the page; it fades
 after about 4 seconds and takes no room, and tapping it runs that page's scripts. The ⋮ menu has
@@ -259,6 +274,28 @@ the app is killed stops: its tag turns red and you pick the file again.
 |---|---|---|---|
 | ![](img/mobile/android-composer-slash.png) | ![](img/mobile/android-composer-mention.png) | ![](img/mobile/android-composer-typing.png) | ![](img/mobile/android-composer-expanded.png) |
 
+## Model and effort
+
+The composer's row shows what the session runs on, beside `+`: `Opus 5.5 · high ▾` (the effort only
+when it was set for this session). Tap it for **Model and effort**: pick an effort (Low to Max, or
+**Use the profile's default effort**) and a model (Opus, Sonnet, Haiku, Fable or Default), then
+**Switch**. It changes this session only, never the profile's defaults.
+
+- An idle session is restarted on the new choice at once (`Now on Sonnet · low`); its next request
+  rereads the conversation without its cache.
+- Mid-turn, or while subagents or background shells it started still run, the change waits for
+  them to end (`Switches when this turn ends`); the button shows a spinner until then. A session
+  running a `/loop` or another scheduled wake-up refuses the change (a restart would lose it).
+- A stopped session starts on it with your next message.
+- A failed change puts an error icon on the button and says why once; open the sheet to see the
+  agent's message and **Try again**.
+
+The Details sheet lists the model and effort of the last answer and what the session restarts with,
+the session list shows a model pill when it differs from the profile's default, and **New session**
+has **Model** and **Effort** pickers. All of it needs the `session_model` capability on both the
+server and the session's machine; otherwise the button is not shown. How the agent does it:
+[fleet.md](fleet.md#model-and-effort).
+
 ## Rewinding a session
 
 As Claude Code's Esc Esc (`/rewind`): put the conversation, the code or both back to just before one
@@ -324,7 +361,7 @@ pool picks the account exactly as it does for Claude Code. Two things must hold:
 - the phone joined with an admin code (`pooltime server add-view phone --admin`); a view code
   cannot spend pool quota on free-form requests, and the Chat tab says so;
 - the fleet server runs inside the pool (`pooltime serve` with `[fleet] enabled = true`). A
-  standalone `pooltime server run` has no pool, and the app shows "this fleet server is standalone".
+  standalone `pooltime server run` has no pool, and the app says "This fleet server runs without a pool".
 
 Conversations are kept in SQLite on the phone only; long press one to pin it to the top, rename or
 delete it, and search finds titles and message text. Long press a message to copy, select text, share
@@ -340,35 +377,191 @@ stops following it and a button jumps back to the latest.
 |---|---|---|
 | ![](img/mobile/android-chat-list.png) | ![](img/mobile/android-chat-search.png) | ![](img/mobile/android-chat.png) |
 
+## Questions a session keeps for you
+
+A session can publish a board: a `board.json` with the questions it keeps for you, each with its
+options, pictures, detail and what you said before. Its row then says "3 questions" before
+what it is doing (the Sessions badge counts the session once), and it opens on **For you**;
+**Chat**, one tap away, is the session as always. A session without a board looks as before.
+
+- One question at a time, with **‹ ›** for its neighbours and **1 of 7** for the whole list, where
+  each question says what there is to look at ("6 pictures", "12 tickets"). Questions another
+  session asks by itself come last and say so.
+- A question's text is markdown, as in the chat, with only the sentence that asks in bold. A tap on a link in
+  it or in its detail opens the page or the file. A file is looked for on the machine of the session
+  that asks, or on the one of the session that keeps the board when it is in that one's own folder.
+- The answers stand where the message field is: the session's pick as the filled button with its
+  reason, the other options, and **In my own words**, whose text is kept per question. An option that
+  sends anything but its label or number says what it sends.
+- One tap answers. The next question shows at once, and for 5 seconds a bar says "“Yes” goes to shop
+  in 4 s" with **Undo**. Answering the next one, or leaving the questions, sends it at once; leaving the
+  app too, which stays connected for up to 9 seconds for that. What can't go by then goes when you
+  open the app again, and the questions say so. For half a second after a question came to stand
+  there by itself, taps on its answers don't count: they were meant for what stood there before.
+- An answer is a message to the session and goes [as every message
+  does](#messages-the-session-doesnt-show-yet): kept on the phone until the session has it. Then its
+  question says "shop has “Yes” since 17:00" until a newer list comes without the question, and
+  "reads it at its next step" while the session is in a turn (or after its own question, or an
+  approval) and hasn't read it. What its machine keeps until the session runs says so. The session
+  has read an answer once the app saw it quiet for 15 seconds since (in no turn, with no question of
+  its own). When it has read it, has had it for 5 minutes and its newest list still asks, the
+  question is shown again with what you answered, and stays, whatever the session does then.
+  **Send again** is there only for an answer that may not have arrived, and one that didn't go
+  brings its question back with the reason, **Try again** and your words. Both have their 5 seconds
+  to take back. When the app is closed in those, an answer given before that may have arrived stands
+  there again, and a line says that the new one wasn't sent.
+- An answer goes only to the question you read: the app holds it until the newest list is read (also
+  after a lost connection, and with the screen closed) and still has that question, word for word, with
+  that answer. Otherwise nothing is sent, and a line says so until you close it. When only the
+  detail or the pictures have changed, the question comes back with what you chose, to look again.
+  When the session takes its whole list back, the answer stays in the chat as not delivered.
+- Words typed for a question that is no longer asked, or that changed, stay in the list as "Not sent",
+  to put in the chat or discard.
+- A question the app can't read is counted under the list ("1 question can't be shown here"), with
+  **Open chat**.
+- Pictures open full screen, to swipe and zoom, with the answers under them. One that can't be opened
+  (its session ended, say) says so in its place and offers the session it comes from.
+- When nothing waits, the message field is back under "Nothing waits for you".
+- Offline, the last list shows with its time, the answers are off and what you type is kept. Pictures
+  need the connection.
+
+On a wide window the list stands beside the question (or the chat), over the whole window; a picture
+takes the list's place, so the answers stay beside it. While the session has a question or plan of
+its own open, that comes first; a tap on a question of the list opens it all the same.
+
+A session with open questions on its board is listed under **Needs input**, once, while someone keeps
+the board. A session whose own question stands on another one's board isn't: it is under Idle, isn't
+counted and gives no alert, and its row says `→ shop lead` before the question (`shop lead first` while
+that is on its way there). It can still be answered in its own chat; a tap on it in the session's
+details opens the session that has it. The fleet server decides which those are.
+
+The app tells of a board as the server's pushes do: once when its questions go from none to some
+(`3 questions`), not for each one more, nor when a board comes back that nobody kept for less than five
+minutes, or that is unchanged. A flag has an alert of its own, but one that comes within two minutes
+of the board's first question shares that one's. The notification stays while questions stand on the
+board. A question you were told of is no news when it comes back from another session's board, or
+when its session was away for less than an hour.
+
+While someone keeps its board, a session is there only for the questions on it, an open question
+dialog or permission prompt of its own, or a [flag](#sessions-that-need-you). What Claude Code reads as
+a question in its text doesn't count then: it is listed by what it is doing.
+
+The app fetches the file when the version on the session changes, and never polls. What you typed and
+answered belongs to the session's job, so it stays when the session gets another id.
+
+## Allow and Deny
+
+When Claude Code asks for a permission, its session stands still until somebody answers. Where the session's
+machine and the fleet server both offer it ([Allow and Deny from a
+view](fleet.md#allow-and-deny-from-a-view)), you can answer on the phone. The panel takes the message field's
+place in the session, under "Stands still 12m":
+
+- It shows the call whole: every field, with its lines numbered, and what the session says it is for. Its folder
+  is left out only where it is the one in the bar and the session is still in it; `~` stands for the session's own
+  home alone. "Same as you allowed 4m ago" shows where that is so. Asked for more often than once in the last 10
+  minutes, it may have been denied since. The server doesn't say, so the app says nothing.
+- What is easily overlooked is marked: characters that may be look-alikes, long blanks and many empty lines (said
+  in words, such as `⟨212 spaces⟩`), and characters that show as nothing or melt into the one before them
+  (`<U+0338>`). The server names the first 200 odd characters of a text; past that it says "and more, not marked".
+  Lines that seem to delete something are red, a long text says at its top which they are, and Allow names them.
+  That is a help for the eye: a line that isn't red may delete too, and the app never calls a command safe.
+- **Hold to allow once** is held for half a second, while a bar fills it. A tap does nothing. It is there only
+  once all of it was on screen. What a message covers was not, and while one covers the call Allow is off. The
+  banners over the app (another session's news, or that it needs you) wait until no prompt is open.
+- Of a call that can't be shown whole (too long, say) only the first lines show, with why, and what else there is:
+  "Lines 1–8 of 60" ("at least 60" where the server cut it), which lines seem to delete something, the names of the
+  other fields, the subagent and the folder. The server looks for such lines only in the part it sends, so of a cut
+  call it says "At least 1 line deletes". It can be denied, or allowed at a terminal.
+- **Deny** is a tap. **Deny with a few words…** opens a field for up to 2000 characters, and while that is
+  open there is no Allow. The words are kept until the session has them.
+- With a screen reader Allow takes two steps: the first says what it lets through (the tool, what deletes, the
+  start of the call, and the subagent and the folder where they are on screen), and a second one within 20 seconds allows it.
+- Both are off for half a second after a prompt appears or changes, and while the phone or the machine is
+  offline. An answer goes at once or not at all: none is kept for later.
+- An answer is for exactly the prompt on screen, and goes once. "Allowed, it runs" means that the session took it
+  and goes on, not that the command worked. When no reply comes, the app asks what waits there now, and says
+  "Allow sent, not confirmed" or "It was answered already, maybe by you". It keeps in mind that such an answer
+  went out, and which, also when you leave the screen or the app is stopped.
+- Of a prompt that was answered elsewhere one line stays until you close it, so that the next one never takes its
+  place under your finger.
+
+A session that looks after others (`manages` in its board) has their prompts first on its **For you**, the
+oldest first, one per session, and they count there. The app answers them itself, as you, and not through that
+session. A session listed there is one of the same profile, whether the board is still kept or not.
+
+Where the window is low or the text large, the flag, the news and the tabs over a prompt give way, so that some of the
+command always shows. On **For you** a pull down brings them back; over a session's own prompt they scroll, and **Hide** folds the prompt.
+
+Where a prompt can't be answered from the phone, the same place says so, with the way to the session.
+
+What a call says is only in the app's memory, while a screen that shows it is open (also with the app in the
+background) and for a second after. The list of sessions also has the first characters of some, as every view
+gets them. It is in no log, no notification and no file on the phone; a notification and the list kept on the
+phone name the tool alone. Android's picture of the app among the recent ones does show the screen as you left
+it.
+
+## Sessions that need you
+
+A session can need something only you can do while it works on
+([Sessions that need you while they work](fleet.md#sessions-that-need-you-while-they-work)). It lists under
+Needs input with what you have to do, and ` · still working` while it has other work.
+
+Its screen has a bar under the title: `Needs you: Plug in your iPhone`, for how long, `read from a waiting script`
+when nobody but a script says so, and **Dismiss**. The bar hides while you type. Do what it says and the bar goes by
+itself. Dismiss takes it down when it stays or was wrong, also from the list (long-press the session). It asks
+nothing: **Undo** shows for 5 seconds, and leaving the screen or the app sends it at once.
+
+## News
+
+What a session last told you ([news](push.md#flags-and-news)) is its row's line: bright, on up to two lines, until you
+have seen it, then grey on one. A question, a permission prompt, a flag, a move or an offline machine keeps its own line, with unseen news under it. The counts
+over the list say how many sessions have news you have not seen (`2 news`).
+
+With another screen open, news shows as a banner: the session's name, what it told and **Open**; none while the
+session's row is listed beside it. On the session's own screen it is a strip under the bar, left out while the
+conversation in view says it, and low while a permission prompt is open: long news scrolls there. What the prompt's
+panel covers doesn't count as seen.
+
+News counts as seen when you open its session (also with the banner's Open), or when all of it was on screen and you
+touch the app 5 seconds or more later. Text that is cut doesn't count, nor does a banner that goes by itself. Once seen
+it goes to no phone, and it is grey in every view. A new prompt, or something newer from the session, takes its place.
+
 ## Pool and notifications
 
 The Pool tab is fetched when you open it and on pull to refresh (the pool does not push its
 status). With **Notifications** on (Settings), a session that starts asking a
-question is announced without getting in the way: while the app is in the foreground (any screen,
+question or puts a [flag](#sessions-that-need-you) up is announced without getting in the way: while the app is in the foreground (any screen,
 split screen too) there is no system notification, only a haptic tick and a short "… needs you"
-banner with Open (nothing for the session on screen). The live list only runs while the app is
+banner (with what for, when it is a flag) with Open (nothing for the session on screen). The live list only runs while the app is
 open, so notifications on a closed app or a locked phone come from remote push
 ([push.md](push.md)): the fleet server notifies the phone, a push that arrives while the app is
-open is not shown, and coming back to the app clears the notifications of sessions that no longer
+open is not shown (an agent's [news](#news) is a banner then), and coming back to the app clears the notifications of sessions that no longer
 wait. Settings shows whether push is registered.
 
 **Settings > Notifications** (under the main Notifications switch) chooses what reaches the phone,
 and the fleet server keeps the choice with the phone's push registration, so it only sends that:
 
-- **Needs you** (a question or an approval) and **Finished** on or off. Finished is quiet: no
+- **Needs you** (a question, an approval, something only you can do, or an agent's news) and **Finished** on or off. Finished is quiet: no
   sound, no banner, in the notification shade only.
 - **Reminders**: while a session still waits, a reminder every Off / 5 / 10 / 15 (default) / 30 /
-  60 minutes, at most three per wait; answering stops them. The server sends them, so they come
+  60 minutes, at most three per wait; answering stops them. A session that needs you but still has other work
+  gets none until it has nothing else to do, and no more than three though it works now and then. The server sends them, so they come
   with the app closed. They remind of what Needs you announces, so the row is off while Needs you
   is.
 - **Sound & priority…** opens the system's notification settings for the app, where each category
   (Needs you, Reminders, Finished, System) is its own channel (Android) with its own sound,
   vibration and importance.
 
-Notifications stack per category: the app's own under a summary ("3 sessions need you") on
-Android, and in one thread per category on iOS. A session's newer notification still replaces its
-older one. A fleet server from before these settings ignores them and keeps sending everything to
-the Needs you channel.
+Each session has one notification, whatever its kind: a reminder or its finish replaces the
+question before it, and it is removed from the phone once the session no longer waits (answered, settled
+or dismissed anywhere; on iOS best effort, as iOS throttles background pushes). Notifications stack per profile
+when the fleet spans two or more (the profile label shown under the title), otherwise in one
+`pooltime` stack, under a summary ("3 sessions need you") on Android and in one thread on iOS. The
+Android app draws the server's pushes itself (it registers as one that does), so the app's own
+notifications and the server's share one entry per session and one stack. While you are at a
+pooltime view on a computer, the phone stays quiet: the server holds its pushes and the app posts
+none of its own ([push.md](push.md)). A fleet server from before these settings ignores them and
+keeps sending everything to the Needs you channel.
 
 | Pool (iOS) | Accounts (iOS) | Pool (Android) | A session starts waiting (Android) | The notification |
 |---|---|---|---|---|
@@ -380,20 +573,54 @@ Settings (dark), with the push line (the fleet server card is cut from the shot)
 
 A question Claude asks with `AskUserQuestion` is answered on a card like Claude Code's own dialog:
 radio buttons (one choice) or checkboxes (several), an "Other" choice with its own text, then
-**Submit**; several questions in one call go one at a time behind tabs. The answer goes to the
-session as its next message (the chosen labels; with several questions one `Header: answer` line
-each), the only input path the phone has. When Claude instead lists a few options in plain text
+**Submit**; several questions in one call go one at a time behind tabs. The answer goes to that
+question, choice by choice, where the session's machine can put it in the dialog; otherwise as the
+session's next message (the chosen labels; with several questions one `Header: answer` line each).
+A question that isn't in the conversation yet has its card too, from what the session's machine knows of it. Several
+such questions at once that nothing there can answer are only shown, and the card says to answer them in the session,
+on a computer. A message you write while a card with several such questions is there is no answer: it is kept on the
+phone until they are answered.
+When Claude instead lists a few options in plain text
 and ends by asking which, they show as chips over the composer; a tap puts the option in the reply
 to send as it is or with more words. Code blocks, diffs and command output keep their lines whole
 and scroll sideways.
 
 A message sent while Claude works is queued by Claude Code and handed over mid-turn, usually with
 the next tool result, not as a turn of its own. The phone shows it as your message where Claude
-got it, with a small "queued" under it (the same for a message typed in the terminal). A reply sent
-from the phone shows at once at the end of the conversation, lighter and outlined, "queued ·
-waiting for Claude" while the session works ("sending…" otherwise), and becomes the normal bubble
-once the transcript has it. A failed send takes it back and keeps the draft. A queued message is
-not a rewind point.
+got it, with a small "queued" under it (the same for a message typed in the terminal). A queued
+message is not a rewind point.
+
+### Messages the session doesn't show yet
+
+The app keeps every message and answer you send, on the device, until the session's conversation
+shows it, also across an app restart. Until then it stands at the end of the conversation, lighter
+and outlined, and the line under it says where it is; what it says first is whether it arrived:
+
+| Line | Meaning |
+| --- | --- |
+| Sending… | on its way |
+| Not sent yet · … | no connection, the session's machine is offline or can't be reached, or an earlier message goes first: it goes by itself |
+| Not sent yet · sends once this conversation shows its question is still open | an answer that waited, where the machine can't say itself which question or plan is open: open the session and it goes, or says that it is too late |
+| Not confirmed yet · … | it may have arrived; the app asks again by itself, which delivers it only once |
+| Not sent yet · sends after you answer Claude's question | a question opened before it went, which it would have answered: it goes after your answer |
+| Sent · … | the session has it (or its machine, until the session starts), and reads it at its next step, or after you answered its question or an approval in a terminal |
+| Not delivered · … | it can't be delivered, and why: **Send again**, **Edit** or **Delete** (**Copy** where the session is gone) |
+| Can't tell if it arrived · … | the connection broke while it was sent, or the machine reported an error, and nothing can say whether it got there: **Send again** or **Delete** |
+| Sent, but it never showed up here · … | the session took it 30 seconds ago, does nothing else and doesn't show it: **Send again** or **Delete**. A slash command may leave nothing to show |
+| Sent · this session was removed before it showed up here | **Delete** or **Copy** |
+
+A long press offers what else can be done, such as **Send now** or **Edit** for one that waits;
+Edit puts it back in the composer, and a deletion can be undone (one the session has only goes from the app). Messages to one session go one at a
+time, in order. Each carries an id, so one that is tried again is delivered once; where the server
+or the machine is too old to know the id (`reply_once`), one that may have arrived is not tried
+again by itself. Nothing goes before the server has said how the session is doing now: an answer whose
+question is over, or whose session asks something else by then, is not sent and says so, and a message
+is held while a question is open that it wasn't written for. (On a machine whose pooltime plugin
+doesn't report open questions the app goes by the session's state, which can miss one.) The app
+sends only while it runs: what still waits when it is closed goes when you
+open it again. A message its session took is forgotten a week after the app saw that session gone. You can write to a session whose machine is offline, too. The session list marks the
+rows of sessions with such messages, and a bar on top says when one needs you, also for a session
+that was removed; should that session come back, its messages go after all.
 
 A compaction (`/compact` or automatic) is one row like a tool call, as in the terminal: "Conversation
 compacted", auto or manual and the tokens before and after (`auto · 167.8k → 12.4k`). Tap it for

@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::{activity, pins, state, ClaudeCli};
-use crate::fleet::proto::{SessionInfo, SessionState, SessionStatus};
+use super::{activity, keep, state, ClaudeCli};
+use crate::fleet::proto::{
+    Activity, ActivityKind, SessionInfo, SessionState, SessionStatus, ASKED_MAX,
+};
+use crate::fleet::server::covers;
 
 impl ClaudeCli {
     /// Every session Claude Code knows about, newest information first-class: documented fields
@@ -15,19 +18,32 @@ impl ClaudeCli {
         let out = self.run(&["agents", "--json", "--all"], None).await?;
         let config_dir = self.resolved_config_dir();
         let scanner = self.prs.clone();
+        let boards = self.boards.clone();
+        let dialogs = self.dialogs.clone();
+        let kept = self.kept.clone();
+        *self.everyone.lock().unwrap_or_else(|e| e.into_inner()) = everyone(&out);
         // Job files are read per session and a transcript's first scan can read tens of MB:
         // keep both off the async workers.
         let rows = tokio::task::spawn_blocking(move || {
-            let mut rows: Vec<_> = parse_rows(&out, &config_dir)?
-                .into_iter()
-                .map(|r| (r.info, r.transcript))
-                .collect();
+            let mut rows = parse_rows(&out, &config_dir)?;
+            boards.apply(&config_dir, rows.iter_mut().map(|r| &mut r.info));
+            let mut rows: Vec<_> = rows.into_iter().map(Row::by_its_board).collect();
             scanner.apply(&config_dir, &mut rows);
+            dialogs.apply(&config_dir, &mut rows);
+            kept.look(&config_dir, rows.iter().map(|(s, _)| s), now_ms());
             anyhow::Ok(rows)
         })
         .await
         .context("scanning transcripts")??;
         Ok(rows.into_iter().map(|(info, _)| info).collect())
+    }
+
+    /// Every session of the last [`ClaudeCli::list`], those tied to a terminal too.
+    pub fn listed(&self) -> Vec<Listed> {
+        self.everyone
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Every session `claude agents` lists on this machine, as [`ClaudeCli::list`] but without
@@ -107,7 +123,7 @@ pub fn started_row(config_dir: &Path, job_id: &str) -> Option<SessionInfo> {
         "status": "busy",
         "startedAt": job.created_at,
     });
-    entry(&item, config_dir, &pins::read(config_dir)).map(|r| r.info)
+    entry(&item, config_dir, &keep::pinned_by_user(config_dir)).map(|r| r.info)
 }
 
 /// Entries without a session id are skipped (they cannot be keyed), and so are interactive
@@ -132,18 +148,55 @@ struct Row {
     running: bool,
     /// The id `claude agents` listed it under.
     listed: String,
+    /// What it does while it is blocked, if that is only a guess.
+    otherwise: Option<Activity>,
 }
 
 impl Row {
+    /// The session and its transcript, once its board is known: blocked only by a guess, it says
+    /// what it does otherwise ([`covers::guessed`]).
+    fn by_its_board(mut self) -> (SessionInfo, Option<PathBuf>) {
+        if covers::guessed(&self.info) {
+            self.info.activity = self.otherwise;
+        }
+        (self.info, self.transcript)
+    }
+
     /// Whether `id` is this session's id or one of its aliases.
     fn is(&self, id: &str) -> bool {
         self.info.session_id == id || self.aliases.iter().any(|a| a == id)
     }
 }
 
+/// A session as `claude agents` lists it, whatever kind it is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listed {
+    /// Empty when the listing gave none.
+    pub id: String,
+    pub cwd: String,
+    /// Tied to a terminal: `claude` in a shell, or a `claude -p` run.
+    pub terminal: bool,
+}
+
+fn everyone(json: &str) -> Vec<Listed> {
+    let v: Value = serde_json::from_str(json).unwrap_or_default();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|i| {
+            let text = |k: &str| i.get(k).and_then(Value::as_str);
+            Listed {
+                id: text("sessionId").unwrap_or_default().to_owned(),
+                cwd: text("cwd").unwrap_or_default().to_owned(),
+                terminal: text("kind") == Some("interactive"),
+            }
+        })
+        .collect()
+}
+
 /// Each session of `claude agents --json` output.
 fn parse_rows(json: &str, config_dir: &Path) -> Result<Vec<Row>> {
-    let pinned = pins::read(config_dir);
+    let pinned = keep::pinned_by_user(config_dir);
     let v: Value = serde_json::from_str(json).context("claude agents output is not JSON")?;
     let items = v
         .as_array()
@@ -177,6 +230,7 @@ fn one_row_per_id(rows: &mut [Row]) {
             }
             r.info.session_id = r.listed.clone();
             r.aliases.retain(|a| *a != sid && *a != r.listed);
+            r.info.other_ids = r.aliases.clone();
         }
     }
 }
@@ -200,12 +254,14 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         .as_ref()
         .and_then(|j| j.session_id.clone())
         .unwrap_or_else(|| listed_id.clone());
+    let former = job.iter().flat_map(|j| j.former_ids.iter().cloned());
     let aliases: Vec<String> = [
         Some(listed_id.clone()),
         job.as_ref().and_then(|j| j.resume_session_id.clone()),
     ]
     .into_iter()
     .flatten()
+    .chain(former)
     .filter(|a| *a != session_id)
     .fold(Vec::new(), |mut v, a| {
         if !v.contains(&a) {
@@ -239,16 +295,78 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         .or_else(|| text("name"))
         .unwrap_or_default();
     let started_at = obj.get("startedAt").and_then(Value::as_u64);
-    let activity = activity::derive(activity::Signals {
-        state: Some(state),
-        status,
-        job: job.as_ref(),
-        transcript_ms: transcript.as_deref().and_then(modified_ms),
-        started_ms: started_at,
-        now_ms: now_ms(),
+    let transcript_ms = transcript.as_deref().and_then(modified_ms);
+    let derive = |state| {
+        activity::derive(activity::Signals {
+            state: Some(state),
+            status,
+            job: job.as_ref(),
+            transcript_ms,
+            started_ms: started_at,
+            now_ms: now_ms(),
+        })
+    };
+    let activity = derive(state);
+    let otherwise = (state == SessionState::Blocked).then(|| match status {
+        Some(SessionStatus::Busy) => activity::plain(ActivityKind::Active, "working", None),
+        // Its turn is over.
+        _ => derive(SessionState::Done)
+            .unwrap_or_else(|| activity::plain(ActivityKind::Idle, "idle", transcript_ms)),
     });
+    // A pooltime peer stand-in for the session (moved to another machine, its job not yet
+    // removed here) shares its ids, so Claude Code may list the stand-in's pid on the job:
+    // that is not the session running here.
+    let pid = obj
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|p| !crate::fleet::peers::entry::is_standin(&config_dir.join("sessions"), *p));
+    let model_info = Some(super::model::info(
+        &session_id,
+        job.as_ref(),
+        transcript.as_deref(),
+        super::tune::current(
+            config_dir,
+            &job_id,
+            job.as_ref()
+                .map(|j| j.respawn_flags.as_slice())
+                .unwrap_or_default(),
+            pid,
+        ),
+    ));
+    // A process that has ended leaves its shells in the job file.
+    let background = job
+        .as_ref()
+        .zip(status)
+        .map(|(j, s)| j.background(s))
+        .unwrap_or_default();
     let info = SessionInfo {
+        background,
+        claude: super::refresh::info(config_dir, pid, &job_id),
+        automated: None,
+        dialog_hook: None,
+        question: None,
+        prompt_hooks: Vec::new(),
+        board: None,
+        dialog: None,
+        dialog_ended: false,
+        dialogs: false,
+        asked: None,
+        result: (job.as_ref().and_then(|j| j.result.as_deref()))
+            .filter(|_| matches!(state, SessionState::Done | SessionState::Failed))
+            .map(|r| r.chars().take(ASKED_MAX).collect()),
+        guessed: false,
+        with: None,
+        needs_you: None,
+        news: None,
+        shell_waits: Vec::new(),
+        only_shell: false,
+        // Whether it has none, its transcript says ([`super::prs::PrScanner::apply`]).
+        scheduled: (job.as_ref().and_then(|j| j.in_flight.as_ref()))
+            .is_some_and(|f| f.kinds.iter().any(|k| activity::is_wake_kind(k)))
+            .then_some(true),
         session_id,
+        other_ids: Vec::new(),
         pinned: pin_order.is_some(),
         pin_order: pin_order.map(|i| i as u32),
         order: state::read_order(config_dir, &job_id),
@@ -282,11 +400,15 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         moving: None,
         moved_from: None,
         turn_origin: None,
-        pid: obj
-            .get("pid")
-            .and_then(Value::as_u64)
-            .and_then(|p| u32::try_from(p).ok()),
+        folder_bytes: None,
+        cleaned: None,
+        model_info,
+        pid,
         extra: serde_json::Map::new(),
+    };
+    let info = SessionInfo {
+        other_ids: aliases.clone(),
+        ..info
     };
     Some(Row {
         running: info.pid.is_some(),
@@ -294,6 +416,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         transcript,
         aliases,
         listed: listed_id,
+        otherwise,
     })
 }
 
@@ -320,7 +443,6 @@ fn status_of(s: &str) -> SessionStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::proto::ActivityKind;
 
     const REAL: &str = r#"[
       {"pid":65667,"id":"37278fab","cwd":"/Users/x/repo","kind":"background","startedAt":1796073776760,
@@ -336,6 +458,42 @@ mod tests {
         std::fs::create_dir_all(&job).unwrap();
         std::fs::write(job.join("state.json"), body).unwrap();
         dir
+    }
+
+    #[test]
+    fn only_a_running_session_has_shells() {
+        let dir = config_with_job(
+            "aaaa1111",
+            r#"{"fan":[{"id":"b1","kind":"shell","label":"./wait.sh","startedAt":1}]}"#,
+        );
+        let shells = |more: &str| {
+            let json = format!(r#"[{{"id":"aaaa1111","sessionId":"s1"{more}}}]"#);
+            let rows = parse_agents(&json, dir.path()).unwrap();
+            rows[0].background.shells.len()
+        };
+        assert_eq!(shells(r#","status":"idle""#), 1);
+        assert_eq!(shells(""), 0, "its process has ended");
+    }
+
+    /// Terminal sessions aren't rows, but they are there: what they started isn't left behind.
+    #[test]
+    fn everyone_holds_terminal_sessions_too() {
+        let json = r#"[{"sessionId":"a","kind":"interactive","cwd":"/w"},{"sessionId":"b","id":"j"},{"id":"k"}]"#;
+        let got = everyone(json);
+        assert_eq!(
+            got.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b", ""]
+        );
+        assert!(got[0].terminal && got[0].cwd == "/w" && !got[1].terminal);
+        assert!(everyone("nothing").is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let rows = parse_agents(json, dir.path()).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
     }
 
     #[test]
@@ -459,6 +617,42 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_stand_in_is_not_the_jobs_process() {
+        // After a move the source keeps the job until cleanup, and its peer manager may stand
+        // in for the session (now on the target) with the same session and job ids: Claude
+        // Code then lists the stand-in's pid on the job. It is not the session running here.
+        let json = r#"[
+          {"pid":4242,"id":"moved001","cwd":"/Users/me/a","kind":"background","startedAt":1,
+           "sessionId":"s-moved","name":"moved","status":"idle","state":"working"},
+          {"pid":4343,"id":"real0001","cwd":"/Users/me/b","kind":"background","startedAt":2,
+           "sessionId":"s-real","name":"real","status":"idle","state":"working"}
+        ]"#;
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("4242.json"),
+            r#"{"pid":4242,"sessionId":"s-moved","jobId":"moved001","pooltimePeer":{"machine":"mini-2","v":1}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sessions.join("4343.json"),
+            r#"{"pid":4343,"sessionId":"s-real","jobId":"real0001"}"#,
+        )
+        .unwrap();
+        let rows = parse_rows(json, dir.path()).unwrap();
+        let moved = rows
+            .iter()
+            .find(|r| r.info.session_id == "s-moved")
+            .unwrap();
+        assert!(!moved.running);
+        assert_eq!(moved.info.pid, None);
+        let real = rows.iter().find(|r| r.info.session_id == "s-real").unwrap();
+        assert!(real.running);
+        assert_eq!(real.info.pid, Some(4343));
+    }
+
+    #[test]
     fn activity_comes_from_status_tempo_in_flight_and_the_transcript() {
         // Shapes of real `claude agents --json` rows and `state.json` files (sanitised).
         let json = r#"[
@@ -578,6 +772,37 @@ mod tests {
         let asks = &list[1];
         assert_eq!(asks.state, SessionState::Blocked);
         assert_eq!(asks.activity, None);
+    }
+
+    #[test]
+    fn a_wait_guessed_beside_a_live_board_says_what_it_does() {
+        use crate::fleet::proto::SessionBoard;
+        let of = |status: &str, kinds: &str, live: bool| {
+            let json = format!(
+                r#"[{{"pid":1,"id":"lead0001","cwd":"/Users/me/a","kind":"background","startedAt":1,
+                    "sessionId":"s-lead","name":"lead","status":"{status}","state":"blocked"}}]"#
+            );
+            let dir = config_with_job(
+                "lead0001",
+                &format!(
+                    r#"{{"state":"blocked","tempo":"blocked","needs":"answer the question there",
+                        "inFlight":{{"tasks":1,"queued":0,"kinds":[{kinds}],"drainableMonitors":0}}}}"#
+                ),
+            );
+            let mut row = parse_rows(&json, dir.path()).unwrap().remove(0);
+            row.info.board = Some(SessionBoard {
+                live,
+                ..Default::default()
+            });
+            let (s, _) = row.by_its_board();
+            assert_eq!(s.state, SessionState::Blocked);
+            s.activity.map(|a| a.kind)
+        };
+        let both = r#""session_cron","shell""#;
+        assert_eq!(of("busy", "", true), Some(ActivityKind::Active));
+        assert_eq!(of("idle", both, true), Some(ActivityKind::Background));
+        assert_eq!(of("idle", both, false), None);
+        assert_eq!(of("waiting", both, true), None);
     }
 
     #[test]

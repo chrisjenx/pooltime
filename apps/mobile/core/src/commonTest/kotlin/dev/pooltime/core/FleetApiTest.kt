@@ -139,6 +139,19 @@ class FleetApiTest {
     }
 
     @Test
+    fun dispatchWithNoProjectSendsFolderAndAnEmptyRepo() = runTest {
+        val a = api { respond("""{"machine":"mini-1","result":{"ok":true,"job_id":"a1b2c3d4"}}""", HttpStatusCode.OK, json) }
+        a.dispatch("", "sketch", "sketch a script", folder = true)
+        val o = Json.parseToJsonElement(seen.single().second).jsonObject
+        assertEquals("true", o["folder"]!!.jsonPrimitive.content)
+        assertEquals("", o["repo"]!!.jsonPrimitive.content)
+        assertTrue("subdir" !in o)
+        // Left out when false: older servers never see it.
+        a.dispatch("example/app", "fix it", "fix it")
+        assertTrue("folder" !in Json.parseToJsonElement(seen.last().second).jsonObject)
+    }
+
+    @Test
     fun sessionActionsUseTheirPathsAndAFailedResultIsAnError() = runTest {
         val a = api { req ->
             if (req.url.encodedPath.endsWith("/stop")) {
@@ -160,6 +173,14 @@ class FleetApiTest {
         assertEquals("""{"pinned":true}""", seen[0].second)
         assertEquals("""{"name":"new name"}""", seen[1].second)
         assertFailsWith<IllegalArgumentException> { a.reply("s1", "  ") }
+    }
+
+    @Test
+    fun setAutomatedPostsToTheSession() = runTest {
+        val a = api { respond("""{"machine":"mini-1","result":{"ok":true}}""", HttpStatusCode.OK, json) }
+        a.setAutomated("s1", true)
+        assertEquals("/fleet/v1/sessions/s1/automated", seen[0].first.url.encodedPath)
+        assertEquals("""{"automated":true}""", seen[0].second)
     }
 
     @Test

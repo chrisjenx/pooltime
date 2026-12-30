@@ -54,6 +54,7 @@ fn question(sid: &str, qs: Vec<Question>) -> Peek {
         machine: "mini-1".into(),
         question: Some(OpenQuestion {
             tool_use_id: "tu1".into(),
+            at: None,
             questions: qs,
         }),
         said: vec!["Here are the options.".into()],
@@ -72,6 +73,7 @@ fn q(text: &str, labels: &[&str]) -> Question {
             .map(|l| QuestionOption {
                 label: l.to_string(),
                 description: None,
+                preview: None,
             })
             .collect(),
     }

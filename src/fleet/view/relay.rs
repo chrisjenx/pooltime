@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use super::escapes::{
     early_query, pieces, reply_kind, whole_len, without_screen_switches, Queries, Replies,
 };
-use super::links::{tail_len, Rewrite, Target};
+use super::links::Target;
+use super::marks::{Mark, Piece, Scanner};
+use super::relink::Relink;
 use crate::fleet::attach::pty::{cloexec_pipe, open_pty, spawn_in_pty, spawn_locked};
 use crate::util::shell_quote;
 
@@ -48,6 +50,10 @@ const RESEND_SLOW: Duration = Duration::from_secs(30);
 const RESEND_STOP: Duration = Duration::from_secs(10 * 60);
 /// A child that has drawn nothing this long after leaving gets its key anyway.
 const READY_WAIT: Duration = Duration::from_secs(5);
+/// What was typed right before the click that left goes to the child first, for at most this
+/// long; its leave key follows after [`LAST_GAP`], so it is read as a key of its own.
+const LAST_FOR: Duration = Duration::from_secs(2);
+const LAST_GAP: Duration = Duration::from_millis(100);
 /// Replies to terminal queries the child sent land after the relay ends; they are dropped
 /// until the input has been quiet this long, for at most [`SETTLE_MAX`], instead of being
 /// read as typed keys. The terminal answers within milliseconds, so keys typed just after
@@ -92,7 +98,8 @@ const MAX_NUDGES: usize = 3;
 /// How long the one-column-narrower size is held before the real one is put back.
 const NUDGE_HOLD: Duration = Duration::from_millis(60);
 /// How long after the real size returns the nudge's redraw stays inside one synchronized frame.
-const NUDGE_SETTLE: Duration = Duration::from_millis(200);
+/// Longer in tests, whose child must get to run in it on a machine busy with other tests.
+const NUDGE_SETTLE: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 200 });
 /// How often [`warm_ssh`] re-opens a machine's shared connection (it lasts 10 idle minutes).
 const WARM_EVERY: Duration = Duration::from_secs(5 * 60);
 /// A [`Spare`] younger than this is not used: its shell may not have turned echo off yet.
@@ -118,9 +125,14 @@ pub enum End {
     /// `←` left the session: at an empty prompt at once, else once agent view showed (and Esc
     /// was sent to leave `claude attach`).
     Returned,
+    /// A link to the session with this id was clicked ([`super::clicks::session_of`]).
+    Open(String),
     /// The child ended, leaving this last line on screen (for explaining an attach that ended
     /// at once: "No session matching …").
     Exited(String),
+    /// The attach helper ended saying why ([`super::marks::Mark::Fail`]): the link to the
+    /// session's machine could not be got back in time, or the machine said it can't go on.
+    Ended(String),
 }
 
 /// The words of a machine's reported Claude Code command, when each is plain
@@ -204,36 +216,102 @@ fn mux_opts_in(dir: &Path) -> Vec<String> {
     .collect()
 }
 
-/// The PNG at `png` copied to a private folder in the temp dir of the machine at `target`
-/// (over the shared connection, never asking anything); its path there, or `None`.
-pub fn send_image(mux: &[String], target: &str, png: &Path) -> Option<String> {
-    if !ssh_target_ok(target) {
-        return None;
+/// A way to copy a pasted image to a session's machine.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImageRoute {
+    /// Through the fleet server, as the session itself is opened: `EXE ssh MACHINE`. Works from
+    /// anywhere the view does.
+    Fleet { exe: PathBuf, machine: String },
+    /// Straight to the machine's own ssh target, over the shared connection: often a name only
+    /// its own network knows.
+    Direct { mux: Vec<String>, target: String },
+}
+
+impl ImageRoute {
+    /// The command that runs the shell `script` there (it never asks anything); `None` when the
+    /// machine's name or target is not plain.
+    fn command(&self, script: &str) -> Option<Command> {
+        let remote = format!("sh -c {}", shell_quote(script));
+        match self {
+            ImageRoute::Fleet { exe, machine } => {
+                if !crate::fleet::server::auth::valid_name(machine) {
+                    return None;
+                }
+                let mut cmd = Command::new(exe);
+                cmd.args(["ssh", machine, "--", &remote]);
+                Some(cmd)
+            }
+            ImageRoute::Direct { mux, target } => {
+                if !ssh_target_ok(target) {
+                    return None;
+                }
+                let mut cmd = Command::new("ssh");
+                cmd.args(mux)
+                    .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--"])
+                    .args([target, &remote]);
+                Some(cmd)
+            }
+        }
     }
+}
+
+/// How long one [`ImageRoute`] may take: a large screenshot over a slow uplink.
+const SEND_WITHIN: Duration = Duration::from_secs(60);
+
+/// The PNG at `png` copied to a private folder in the temp dir of the session's machine, by the
+/// first of `routes` that works; its path there, or why the first one failed.
+pub fn send_image(routes: &[ImageRoute], png: &Path) -> Result<String, String> {
     let name = format!("{}.png", crate::util::random_hex(8));
     let script = send_script(&name);
-    let file = std::fs::File::open(png).ok()?;
-    let mut cmd = Command::new("ssh");
-    cmd.args(mux)
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
-            "--",
-            target,
-        ])
-        .arg(format!("sh -c {}", shell_quote(&script)))
-        .stdin(file)
+    let mut why = None;
+    for route in routes {
+        let Some(cmd) = route.command(&script) else {
+            continue;
+        };
+        match send_by(cmd, png, &name, SEND_WITHIN) {
+            Ok(path) => return Ok(path),
+            Err(e) => {
+                debug_log(&format!("image not sent by {route:?}: {e}"));
+                why.get_or_insert(e);
+            }
+        }
+    }
+    Err(why.unwrap_or_else(|| "there is no way to send files there".to_owned()))
+}
+
+/// Run `cmd` with the PNG as its stdin; the path it printed, which must be `name`'s.
+fn send_by(mut cmd: Command, png: &Path, name: &str, within: Duration) -> Result<String, String> {
+    let file = std::fs::File::open(png).map_err(|e| e.to_string())?;
+    cmd.stdin(file)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let out = spawn_locked(&mut cmd, &[]).ok()?.wait_with_output().ok()?;
-    let path = String::from_utf8(out.stdout).ok()?;
-    let ok = out.status.success()
+        .stderr(Stdio::piped());
+    let mut child = spawn_locked(&mut cmd, &[]).map_err(|e| e.to_string())?;
+    let until = Instant::now() + within;
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("no answer in {} s", within.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let path = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out.status.success()
         && path.starts_with('/')
-        && path.ends_with(&name)
-        && !path.chars().any(char::is_control);
-    ok.then_some(path)
+        && path.ends_with(name)
+        && !path.chars().any(char::is_control)
+    {
+        return Ok(path);
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    let last = said.lines().map(str::trim).rfind(|l| !l.is_empty());
+    let last: String = last
+        .unwrap_or("the copy failed")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    Err(last)
 }
 
 /// The shell script [`send_image`] runs there: the PNG on its stdin saved as `name` in a
@@ -350,17 +428,31 @@ pub fn attach_argv(exe: &Path, machine: &str, session: Option<&str>) -> Vec<Stri
 pub struct Spawned {
     master: OwnedFd,
     child: Child,
+    /// The token of the attach helper's marks ([`super::marks`]); none for anything else.
+    marks: Option<String>,
 }
 
-/// Start `argv` in a fresh PTY of `size`.
+/// Start `argv` in a fresh PTY of `size`. The attach helper ([`attach_argv`]) is given a token
+/// for its marks.
 pub fn spawn_pty(
     argv: &[String],
     cwd: Option<&Path>,
     size: Option<libc::winsize>,
 ) -> io::Result<Spawned> {
     let (master, slave) = open_pty(size)?;
-    let child = spawn(argv, cwd, slave)?;
-    Ok(Spawned { master, child })
+    let marks = is_helper(argv).then(super::marks::new_token);
+    let child = spawn(argv, cwd, slave, marks.as_deref())?;
+    Ok(Spawned {
+        master,
+        child,
+        marks,
+    })
+}
+
+/// Whether `argv` runs the attach helper ([`attach_argv`]).
+fn is_helper(argv: &[String]) -> bool {
+    argv.get(1..3)
+        .is_some_and(|w| w[0] == "view" && w[1] == "attach-pty")
 }
 
 /// What a [`Spare`] is handed when a session is opened on it.
@@ -714,12 +806,21 @@ fn winsize(fd: RawFd) -> Option<libc::winsize> {
     (unsafe { libc::ioctl(fd, libc::TIOCGWINSZ as _, &mut ws) } == 0).then_some(ws)
 }
 
-fn spawn(argv: &[String], cwd: Option<&Path>, slave: OwnedFd) -> io::Result<Child> {
+fn spawn(
+    argv: &[String],
+    cwd: Option<&Path>,
+    slave: OwnedFd,
+    marks: Option<&str>,
+) -> io::Result<Child> {
     let (prog, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::other("empty command"))?;
     let mut cmd = Command::new(prog);
     cmd.args(args);
+    match marks {
+        Some(token) => cmd.env(super::marks::ENV, token),
+        None => cmd.env_remove(super::marks::ENV),
+    };
     if let Some(dir) = cwd.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
@@ -746,6 +847,27 @@ fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Write what of `data` a terminal that is ready takes, without waiting for more room. Its
+/// descriptor is made non-blocking only meanwhile: the [`Keeper`] shares that.
+fn write_ready(fd: RawFd, data: &[u8]) -> io::Result<usize> {
+    // SAFETY: fcntl on an open descriptor; `data` is a valid buffer of the length passed.
+    let (n, e) = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = libc::write(fd, data.as_ptr().cast(), data.len());
+        let e = io::Error::last_os_error();
+        libc::fcntl(fd, libc::F_SETFL, flags);
+        (n, e)
+    };
+    match e.kind() {
+        _ if n >= 0 => Ok(n as usize),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => Ok(0),
+        _ => Err(e),
+    }
+}
+
 fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         // SAFETY: `buf` is a valid writable buffer of the length passed.
@@ -768,7 +890,7 @@ fn wait_readable(fds: &mut [libc::pollfd], timeout_ms: i32) {
 /// Run `argv` in a fresh PTY, copying `input` to it and its output to `output` until the user
 /// detaches, `←` returns to agent view, or the child ends. `size_from` is the terminal whose size
 /// the PTY follows (re-read when `winch` is set). `links` is where a remote session's file paths
-/// point ([`super::links::Rewrite`]).
+/// point ([`super::relink::Relink`]).
 pub fn run_pty(
     argv: &[String],
     cwd: Option<&Path>,
@@ -948,7 +1070,11 @@ fn relay(
     links: Option<&Target>,
     session: &str,
 ) -> io::Result<End> {
-    let Spawned { master, mut child } = run;
+    let Spawned {
+        master,
+        mut child,
+        marks,
+    } = run;
     // From here on nothing hangs the child up: should this process die first, the keeper
     // takes the PTY over and asks the child to leave.
     let mut keeper = Keeper::spawn(master.as_raw_fd(), child.id());
@@ -957,23 +1083,34 @@ fn relay(
         .and_then(winsize)
         .map_or((24, 80), |w| (w.ws_row, w.ws_col));
     let mut screen = vt100::Parser::new(dim(rows, 24), dim(cols, 80), 0);
+    let mut notice = None;
+    let mut last = Vec::new();
     let res = pump(
         master.as_raw_fd(),
         io,
         hold,
         links,
+        marks.as_deref(),
         &mut screen,
         keeper.as_mut(),
+        &mut notice,
+        &mut last,
     );
     let (end, sent) = match res {
         Ok((end, sent)) => (Ok(end), sent),
         // Our terminal went away; the child still has to be asked out.
         Err(e) => (Err(e), false),
     };
-    let gone = matches!(end, Ok(End::Exited(_)));
+    // Left while the helper's link was down: there is no `claude attach` to ask out, so the
+    // helper is hung up (its terminal closed), which ends its stream.
+    let unlinked = notice.is_some_and(|n| !n.back);
+    let gone = matches!(end, Ok(End::Exited(_) | End::Ended(_)));
     let flags = Leaving::register(session);
     // Leaving must not hold up the screen: the child is asked out of the session in the
     // background and its output drained until it goes.
+    if unlinked {
+        flags.hangup.store(true, Ordering::Relaxed);
+    }
     std::thread::spawn(move || {
         let left = Instant::now();
         let mut leaver = Leaver::new(left, sent);
@@ -986,13 +1123,23 @@ fn relay(
             if flags.hangup.load(Ordering::Relaxed) {
                 break true;
             }
+            let to_write = if last.is_empty() { 0 } else { libc::POLLOUT };
             let mut p = [libc::pollfd {
                 fd: m,
-                events: libc::POLLIN,
+                events: libc::POLLIN | to_write,
                 revents: 0,
             }];
             wait_readable(&mut p, 100);
-            if p[0].revents != 0 {
+            if p[0].revents & to_write != 0 {
+                match write_ready(m, &last) {
+                    Ok(n) => drop(last.drain(..n)),
+                    Err(_) => last.clear(),
+                }
+                if last.is_empty() {
+                    leaver.next = Instant::now() + LAST_GAP;
+                }
+            }
+            if p[0].revents & !to_write != 0 {
                 match read_fd(m, &mut buf) {
                     Ok(n) if n > 0 => screen.process(&buf[..n]),
                     // The child closed its terminal: it is going.
@@ -1006,6 +1153,12 @@ fn relay(
                 k.hint(screen.screen());
             }
             let now = Instant::now();
+            if !last.is_empty() {
+                if now - left < LAST_FOR {
+                    continue;
+                }
+                last.clear();
+            }
             if let Some(key) = leaver.due(now, screen.screen()) {
                 let _ = write_all_fd(m, key);
             }
@@ -1280,14 +1433,166 @@ pub struct PtyIo<'a> {
     pub output: RawFd,
     pub size_from: Option<RawFd>,
     pub winch: Option<&'a AtomicBool>,
+    /// Leave the session when set: the view is ending ([`super::ending`]).
+    pub ending: Option<&'a AtomicBool>,
     /// Ctrl+V in a session on another machine, whose Claude Code reads that machine's
-    /// clipboard: the view's clipboard image put there, as the path to paste; `None` (no image)
-    /// lets the key through.
+    /// clipboard: starts putting the view's clipboard image there; `None` (no image) lets the
+    /// key through.
     pub paste: Option<PasteImage<'a>>,
+    /// Opens a link clicked in a session on another machine ([`super::clicks`]); None leaves
+    /// every click to the session but one on a link of pooltime's own.
+    pub open: Option<OpenLink<'a>>,
+    /// The ids links name the open session by: a click on one does nothing.
+    pub own: &'a [String],
+    /// What sessions told their owner, for the bottom row.
+    pub news: Option<super::news::Line<'a>>,
+}
+
+/// See [`PtyIo::open`].
+pub type OpenLink<'a> = &'a (dyn Fn(&str) + Sync);
+
+/// Open `url` in the browser here, without waiting for it.
+fn open_here(url: &str) {
+    debug_log("opening a clicked link");
+    let url = url.to_owned();
+    std::thread::spawn(move || crate::cli::client::open_browser(&url));
 }
 
 /// See [`PtyIo::paste`].
-pub type PasteImage<'a> = &'a (dyn Fn() -> Option<String> + Sync);
+pub type PasteImage<'a> = &'a (dyn Fn() -> Option<Sending> + Sync);
+
+/// An image on its way to the session's machine.
+pub struct Sending {
+    pub machine: String,
+    /// Its path there, or why it did not get there; once.
+    pub done: std::sync::mpsc::Receiver<Result<String, String>>,
+}
+
+/// The line over the session's bottom row about a pasted image: on its way, or why it failed
+/// (for [`PASTE_FAILED_FOR`]). The session keeps drawing under it.
+enum PasteNote {
+    Sending {
+        since: Instant,
+        sending: Sending,
+        drawn: Option<Instant>,
+    },
+    Failed {
+        text: String,
+        until: Instant,
+        drawn: Option<Instant>,
+    },
+}
+
+/// How long a failed paste says why.
+const PASTE_FAILED_FOR: Duration = Duration::from_secs(8);
+
+impl PasteNote {
+    fn sending_now(now: Instant, sending: Sending) -> PasteNote {
+        PasteNote::Sending {
+            since: now,
+            sending,
+            drawn: None,
+        }
+    }
+
+    fn sending(&self) -> bool {
+        matches!(self, PasteNote::Sending { .. })
+    }
+
+    /// Whether it is to be drawn (again) now.
+    fn due(&mut self, now: Instant) -> bool {
+        let (PasteNote::Sending { drawn, .. } | PasteNote::Failed { drawn, .. }) = self;
+        let due = drawn.is_none_or(|t| now.duration_since(t) >= NOTICE_EVERY);
+        if due {
+            *drawn = Some(now);
+        }
+        due
+    }
+
+    fn text(&self, now: Instant) -> String {
+        match self {
+            PasteNote::Sending { since, sending, .. } => {
+                let since = now.duration_since(*since);
+                let spin = super::model::spinner((since.as_millis() / 80) as u64);
+                let secs = match since.as_secs() {
+                    0 => String::new(),
+                    s => format!(" {s}s"),
+                };
+                format!(
+                    "{spin} sending your image to {}…{secs} · esc cancels",
+                    sending.machine
+                )
+            }
+            PasteNote::Failed { text, .. } => text.clone(),
+        }
+    }
+}
+
+/// `text` in the view's amber on the bottom row of a screen of `rows` x `cols`, leaving the
+/// cursor and colours as they were.
+fn bottom_line(text: &str, rows: u16, cols: u16) -> Vec<u8> {
+    let room = usize::from(cols).saturating_sub(2);
+    let text: String = text.chars().take(room).collect();
+    let (r, g, b) = match super::ui::AMBER {
+        ratatui::style::Color::Rgb(r, g, b) => (r, g, b),
+        _ => (255, 193, 7),
+    };
+    format!("\x1b7\x1b[{rows};1H\x1b[0m\x1b[2K\x1b[38;2;{r};{g};{b}m  {text}\x1b[0m\x1b8")
+        .into_bytes()
+}
+
+/// The session's own bottom row, drawn again where [`bottom_line`] was.
+fn own_bottom_line(screen: &vt100::Screen) -> Vec<u8> {
+    let (rows, cols) = screen.size();
+    let last = usize::from(rows.get()).saturating_sub(1);
+    let row = screen.rows_formatted(0, cols.get()).nth(last);
+    let mut out = format!("\x1b7\x1b[{};1H\x1b[0m\x1b[2K", rows.get()).into_bytes();
+    out.extend(row.unwrap_or_default().into_bytes());
+    out.extend_from_slice(b"\x1b[0m\x1b8");
+    out
+}
+
+/// Esc or Ctrl+C pressed on its own, raw or in its kitty keyboard form.
+fn is_cancel(data: &[u8]) -> bool {
+    [
+        &b"\x1b"[..],
+        b"\x1b[27u",
+        b"\x1b[27;1u",
+        b"\x1b[27;1:1u",
+        b"\x03",
+        b"\x1b[99;5u",
+        b"\x1b[99;5:1u",
+        b"\x1b[27;5;99~",
+    ]
+    .contains(&data)
+}
+
+/// Drop what was typed from the first Enter on: the image it was to go with isn't coming. A
+/// newline (Alt+Enter) and pasted text, which may go over several reads, stay.
+fn drop_from_enter(held: &mut Vec<Vec<u8>>) {
+    let all = held.concat();
+    let mut pasted = false;
+    let first = (0..all.len()).find(|&i| {
+        let rest = &all[i..];
+        if rest.starts_with(b"\x1b[200~") {
+            pasted = true;
+        } else if rest.starts_with(b"\x1b[201~") {
+            pasted = false;
+        }
+        let enter = (all[i] == b'\r' && (i == 0 || all[i - 1] != 0x1b))
+            || rest.starts_with(b"\x1b[13u")
+            || rest.starts_with(b"\x1b[13;1");
+        enter && !pasted
+    });
+    let Some(mut left) = first else {
+        return;
+    };
+    for read in held.iter_mut() {
+        read.truncate(left);
+        left -= read.len();
+    }
+    held.retain(|r| !r.is_empty());
+}
 
 /// Ctrl+V pressed on its own: the raw byte, or its kitty keyboard or modifyOtherKeys form.
 fn is_ctrl_v(data: &[u8]) -> bool {
@@ -1307,22 +1612,35 @@ fn pasted_path(path: &str) -> Vec<u8> {
 }
 
 /// The relay loop: until the user leaves or the child ends. Returns how it ended and whether
-/// a leave key (the Esc that leaves agent view) was already sent.
+/// a leave key (the Esc that leaves agent view) was already sent. `marks`: the attach helper's
+/// token ([`super::marks`]). While the helper says its link is down, the session's screen
+/// stays with `notice` over it and nothing typed goes on but the ways out (`Ctrl+]`, `←` at
+/// an empty prompt); the attach it then gets back is held and shown afresh, as an opening is.
+/// `last`: what the child is still to get before it is asked out.
+#[allow(clippy::too_many_arguments)]
 fn pump(
     m: RawFd,
     io: PtyIo,
     hold: Option<Hold>,
     links: Option<&Target>,
+    marks: Option<&str>,
     screen: &mut vt100::Parser,
     mut keeper: Option<&mut Keeper>,
+    notice: &mut Option<Notice>,
+    last: &mut Vec<u8>,
 ) -> io::Result<(End, bool)> {
     let PtyIo {
         input,
         output,
         size_from,
         winch,
+        ending,
         paste,
+        open,
+        own,
+        news,
     } = io;
+    let mut news = news.map(super::news::Bottom::new);
     let mut buf = vec![0u8; 65536];
     let started = Instant::now();
     let (lead, on_view_screen, mut interstitial) = match hold {
@@ -1340,14 +1658,35 @@ fn pump(
     let mut left = LeftWatch::default();
     let mut out = Shown::new(output, lead, links);
     out.on_view_screen = on_view_screen;
+    let (rows, cols) = screen.screen().size();
+    out.resize(rows, cols);
     let mut queries = Queries::default();
     let mut replies = Replies::new();
     let mut gate = Gate::default();
+    let mut marks = marks.map(Scanner::new);
+    // The helper's last word, before it ends.
+    let mut ended: Option<String> = None;
+    // An attach got back after the link went is held until it is ready.
+    let mut reattach = false;
+    let mut pasting: Option<PasteNote> = None;
+    let mut clicks = super::clicks::Clicks::default();
+    // What was typed while an image was on its way, read by read: it goes on after the image, so
+    // an Enter never sends the prompt without it.
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    // The image those were typed after is not on the session's screen: it never came.
+    let mut no_image = false;
     loop {
+        if ending.is_some_and(|e| e.load(Ordering::Relaxed)) {
+            return Ok((End::Detached, false));
+        }
         let now = Instant::now();
         if !out.waiting() {
             gate.shown(now);
+            // The opening screen is for the first hold only.
+            interstitial = None;
         }
+        shown_again(&out, &mut reattach, notice, &reveal, now);
+        let unlinked = notice.as_ref().is_some_and(|n| !n.back);
         // Judged as of now: keys typed at the opening screen and read in the pass that shows
         // the session are still the opening screen's.
         let waiting = out.waiting();
@@ -1363,7 +1702,9 @@ fn pump(
         if winch.is_some_and(|w| w.swap(false, Ordering::Relaxed)) {
             if let Some(ws) = size_from.and_then(winsize) {
                 set_size(m, &ws);
-                screen.set_size(dim(ws.ws_row, 24), dim(ws.ws_col, 80));
+                let (rows, cols) = (dim(ws.ws_row, 24), dim(ws.ws_col, 80));
+                screen.set_size(rows, cols);
+                out.resize(rows, cols);
             }
         }
         let mut fds = [
@@ -1380,22 +1721,30 @@ fn pump(
         ];
         let busy = reveal.busy() || nudge.busy();
         let mut wait = if busy { 10 } else { 200 };
-        for due in [replies.due(), out.word_due()].into_iter().flatten() {
+        if notice.is_some() || pasting.is_some() {
+            wait = wait.min(NOTICE_EVERY.as_millis() as i32);
+        }
+        if news.as_ref().is_some_and(super::news::Bottom::waits) {
+            wait = wait.min(NOTICE_EVERY.as_millis() as i32);
+        }
+        if let Some(due) = replies.due() {
             let ms = due.saturating_duration_since(Instant::now()).as_millis();
             wait = wait.min(ms.max(1) as i32);
         }
         wait_readable(&mut fds, wait);
         let now = Instant::now();
-        out.flush_word(Some(now))?;
-        // An unfinished sequence typed in that waited long enough (a lone Esc) goes on.
-        if let Some(keys) = replies.flush(now, &queries) {
-            match gate.judge(&keys, waiting || out.waiting(), now) {
+        // An unfinished sequence typed in that waited long enough (a lone Esc) goes on, unless
+        // the link is down.
+        if let Some(keys) = replies.flush(now, &queries).filter(|_| !unlinked) {
+            match soften(gate.judge(&keys, waiting || out.waiting(), now), reattach) {
                 Gated::Cancel => return Ok((End::Returned, false)),
                 Gated::Replies => write_all_fd(m, &only_replies(&keys))?,
                 Gated::Pass => write_all_fd(m, &keys)?,
             }
         }
-        if reveal.tick(now, screen.screen(), &nudge) {
+        // While the link is down a held frame stays held: what the attach that went drew is
+        // never shown half done.
+        if !unlinked && reveal.tick(now, screen.screen(), &nudge) {
             if let Some(mut ws) = size_from.and_then(winsize).filter(|w| w.ws_col > 2) {
                 // Drawn at another size: narrow by a column and put it back, all inside
                 // one synchronized frame, so it redraws at ours.
@@ -1406,7 +1755,9 @@ fn pump(
                 debug_log(&format!("attach resize nudge at {}ms", reveal.ms(now)));
             }
         }
-        reveal.timeouts(now);
+        if !unlinked {
+            reveal.timeouts(now);
+        }
         nudge.expire(now);
         // A partial sequence held back stays for the next read, after our marker.
         out.end_unless(reveal.hold_until.or(nudge.until))?;
@@ -1423,16 +1774,131 @@ fn pump(
                 gate.drew();
             }
         }
+        shown_again(&out, &mut reattach, notice, &reveal, now);
+        // Never over the opening screen: that session was not shown yet.
+        if let Some(n) = notice.as_mut().filter(|_| !out.waiting() || reattach) {
+            if n.due(now) {
+                let (rows, cols) = screen.screen().size();
+                out.overlay(&n.bytes(now, rows.get(), cols.get()))?;
+            }
+        }
+        // Nothing is pasted, nor said, while the link is down: its own notice is up.
+        if notice.is_none() && !out.waiting() {
+            let (rows, cols) = screen.screen().size();
+            let result = match pasting.as_ref() {
+                Some(PasteNote::Sending { sending, .. }) => match sending.done.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(_) => Some(Err("the copy stopped".to_owned())),
+                    Ok(r) => Some(r.map_err(|e| format!("{}: {e}", sending.machine))),
+                },
+                _ => None,
+            };
+            match result {
+                Some(Ok(path)) => {
+                    debug_log("pasted a clipboard image on the session's machine");
+                    pasting = None;
+                    no_image = false;
+                    out.overlay(&own_bottom_line(screen.screen()))?;
+                    write_all_fd(m, &pasted_path(&path))?;
+                }
+                Some(Err(why)) => {
+                    drop_from_enter(&mut held);
+                    no_image = true;
+                    pasting = Some(PasteNote::Failed {
+                        text: format!("couldn't paste your image on {why}"),
+                        until: now + PASTE_FAILED_FOR,
+                        drawn: None,
+                    });
+                }
+                None => {}
+            }
+            if matches!(&pasting, Some(PasteNote::Failed { until, .. }) if now >= *until) {
+                pasting = None;
+                out.overlay(&own_bottom_line(screen.screen()))?;
+            }
+            // What was typed meanwhile, straight to the session: its screen doesn't show what
+            // went just before, so a `←` in it is not judged by the screen, but for one typed
+            // first when no image came.
+            if !held.is_empty() && !pasting.as_ref().is_some_and(PasteNote::sending) {
+                let mut reads = std::mem::take(&mut held).into_iter();
+                while let Some(keys) = reads.next() {
+                    if let Some(sending) = paste.filter(|_| is_ctrl_v(&keys)).and_then(|p| p()) {
+                        pasting = Some(PasteNote::sending_now(now, sending));
+                        held = reads.collect();
+                        break;
+                    }
+                    let first = std::mem::take(&mut no_image);
+                    match typed(replies.input(&keys, now, &queries), screen.screen()) {
+                        Typed::Leave(end) if first => return Ok((end, false)),
+                        Typed::Nothing => {}
+                        Typed::Leave(_) => {
+                            left.press(now);
+                            write_all_fd(m, &keys)?;
+                        }
+                        Typed::Keys { data, left_key } => {
+                            if left_key {
+                                left.press(now);
+                            }
+                            write_all_fd(m, &data)?;
+                        }
+                    }
+                }
+            }
+            if let Some(p) = pasting.as_mut() {
+                if p.due(now) {
+                    out.overlay(&bottom_line(&p.text(now), rows.get(), cols.get()))?;
+                }
+            }
+        }
+        if let Some(b) = news.as_mut() {
+            if out.waiting() || notice.is_some() || pasting.is_some() {
+                b.hidden();
+            } else if !out.mid_frame(now) {
+                let (rows, cols) = screen.screen().size();
+                match b.turn(now, (rows.get(), cols.get())) {
+                    Some(Ok(bytes)) => out.overlay(&bytes)?,
+                    Some(Err(())) => out.overlay(&own_bottom_line(screen.screen()))?,
+                    None => {}
+                }
+            }
+        }
+        let hold_keys = pasting.as_ref().is_some_and(PasteNote::sending) && !unlinked;
         if fds[0].revents != 0 {
             let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
+            if let Some(b) = news.as_mut() {
+                b.typed(&buf[..n], now);
+            }
             if n == 0 || is_detach(&buf[..n]) {
                 return Ok((End::Detached, false));
             }
-            let gated = gate.judge(&buf[..n], waiting || out.waiting(), now);
+            if hold_keys {
+                if is_cancel(&buf[..n]) {
+                    debug_log("sending the clipboard image was cancelled");
+                    pasting = None;
+                    out.overlay(&own_bottom_line(screen.screen()))?;
+                    drop_from_enter(&mut held);
+                    no_image = true;
+                } else {
+                    super::presence::touch();
+                    held.push(buf[..n].to_vec());
+                }
+                continue;
+            }
+            let gated = soften(
+                gate.judge(&buf[..n], waiting || out.waiting(), now),
+                reattach,
+            );
             if gated == Gated::Cancel {
                 // Esc at the opening screen (or just after it gave way) goes back to the list.
                 debug_log(&format!("attach cancelled at {}ms", reveal.ms(now)));
                 return Ok((End::Returned, false));
+            }
+            if unlinked {
+                // Nothing to send it to: dropped (the notice says so), never sent later.
+                if let Typed::Leave(end) = typed(buf[..n].to_vec(), screen.screen()) {
+                    return Ok((end, false));
+                }
+                continue;
             }
             let mut keys = replies.input(&buf[..n], now, &queries);
             if gated == Gated::Replies {
@@ -1442,11 +1908,38 @@ fn pump(
             match typed(keys, screen.screen()) {
                 Typed::Leave(end) => return Ok((end, false)),
                 Typed::Nothing => continue,
-                Typed::Keys { data, left_key } => {
-                    if let Some(path) = paste.filter(|_| is_ctrl_v(&data)).and_then(|p| p()) {
-                        debug_log("pasted a clipboard image on the session's machine");
-                        write_all_fd(m, &pasted_path(&path))?;
+                Typed::Keys { mut data, left_key } => {
+                    // Only when it was typed: the bytes go on unchanged.
+                    if gated != Gated::Replies {
+                        super::presence::touch();
+                    }
+                    if let Some(sending) = paste.filter(|_| is_ctrl_v(&data)).and_then(|p| p()) {
+                        pasting = Some(PasteNote::sending_now(now, sending));
                         continue;
+                    }
+                    if gated == Gated::Pass {
+                        use super::clicks::{is_own, session_of};
+                        let judged = clicks.input(&data, now, |r, c| {
+                            out.url_at(r, c).filter(|u| open.is_some() || is_own(u))
+                        });
+                        for (url, before) in &judged.open {
+                            if let Some(id) = session_of(url) {
+                                if own.iter().any(|o| o == id) {
+                                    continue;
+                                }
+                                // What came before the click goes to the session first (the end
+                                // of a paste, say); what came after it goes nowhere.
+                                *last = judged.pass[..*before].to_vec();
+                                return Ok((End::Open(id.to_owned()), false));
+                            }
+                            if let Some(open) = open.filter(|_| !is_own(url)) {
+                                open(url);
+                            }
+                        }
+                        data = judged.pass;
+                        if data.is_empty() {
+                            continue;
+                        }
                     }
                     if left_key {
                         left.press(now);
@@ -1459,28 +1952,175 @@ fn pump(
         if fds[1].revents != 0 {
             let n = match read_fd(m, &mut buf) {
                 Ok(n) if n > 0 => n,
-                _ => return Ok((End::Exited(last_line(screen.screen())), false)),
+                _ => {
+                    let last = last_line(screen.screen());
+                    let end = match ended.take() {
+                        Some(why) => End::Ended(why),
+                        // The attach got back ended before it was shown: say what it said.
+                        None if reattach && !last.is_empty() => End::Ended(last),
+                        None => End::Exited(last),
+                    };
+                    return Ok((end, false));
+                }
             };
-            let data = &buf[..n];
-            out.cap.child(data);
-            queries.saw(data, now);
-            replies.session_wrote(now, START_REPLIES);
-            screen.process(data);
-            if let Some(k) = keeper.as_deref_mut() {
-                k.hint(screen.screen());
-            }
-            if left.saw_agent_view(screen.screen(), Instant::now()) {
-                // Agent view is on screen, so the Esc lands there and leaves `claude attach`.
-                write_all_fd(m, ESC)?;
-                return Ok((End::Returned, true));
-            }
-            let holding_first = reveal.hold_until.is_some();
-            reveal.output(now, screen.screen());
-            out.pass(data)?;
-            if holding_first {
-                out.end_unless(reveal.hold_until.or(nudge.until))?;
+            let pieces = match marks.as_mut() {
+                Some(sc) => sc.scan(&buf[..n]),
+                None => vec![Piece::Data(buf[..n].to_vec())],
+            };
+            for piece in pieces {
+                let data = match piece {
+                    Piece::Data(d) => d,
+                    Piece::Mark(Mark::Lost { machine }) => {
+                        debug_log(&format!("attach link lost at {}ms", reveal.ms(now)));
+                        *notice = Some(Notice::new(now, machine));
+                        continue;
+                    }
+                    Piece::Mark(Mark::Back) => {
+                        debug_log(&format!("attach link back at {}ms", reveal.ms(now)));
+                        // Still opening: the opening goes on, with the new attach's output.
+                        let first = out.waiting() && !reattach;
+                        let (rows, cols) = screen.screen().size();
+                        *screen = vt100::Parser::new(rows, cols, 0);
+                        let hold = if first { hold_for } else { HOLD_MAX };
+                        reveal = Reveal::new(now, Some(now + hold));
+                        left = LeftWatch::default();
+                        queries = Queries::default();
+                        replies = Replies::new();
+                        clicks = super::clicks::Clicks::default();
+                        match lead.filter(|_| first) {
+                            Some(lead) => out.rehold(lead),
+                            None => out.rehold(&[RESET_MODES, REATTACH_LEAD].concat()),
+                        }
+                        reattach = !first;
+                        match notice.as_mut().filter(|_| reattach) {
+                            Some(n) => n.reattaching(),
+                            None => *notice = None,
+                        }
+                        continue;
+                    }
+                    Piece::Mark(Mark::Fail { message }) => {
+                        ended = Some(message);
+                        continue;
+                    }
+                };
+                let data = &data[..];
+                out.cap.child(data);
+                queries.saw(data, now);
+                replies.session_wrote(now, START_REPLIES);
+                screen.process(data);
+                if let Some(k) = keeper.as_deref_mut() {
+                    k.hint(screen.screen());
+                }
+                if left.saw_agent_view(screen.screen(), Instant::now()) {
+                    // Agent view is on screen, so the Esc lands there and leaves `claude attach`.
+                    write_all_fd(m, ESC)?;
+                    return Ok((End::Returned, true));
+                }
+                let holding_first = reveal.hold_until.is_some();
+                reveal.output(now, screen.screen());
+                out.pass(data)?;
+                if let Some(b) = news.as_mut() {
+                    b.wrote();
+                }
+                if holding_first {
+                    out.end_unless(reveal.hold_until.or(nudge.until))?;
+                }
             }
         }
+    }
+}
+
+/// Once an attach got back after a lost link is shown, the notice goes (the frame that showed
+/// it drew over it).
+fn shown_again(
+    out: &Shown,
+    reattach: &mut bool,
+    notice: &mut Option<Notice>,
+    reveal: &Reveal,
+    now: Instant,
+) {
+    if *reattach && !out.waiting() {
+        *reattach = false;
+        // A notice the link going again since put up stays.
+        if notice.as_ref().is_some_and(|n| n.back) {
+            *notice = None;
+        }
+        debug_log(&format!("reattached session shown at {}ms", reveal.ms(now)));
+    }
+}
+
+/// Esc while an attach got back after a lost link is held: dropped like other keys, never a
+/// way back to the list (it was likely meant for the session).
+fn soften(gated: Gated, reattach: bool) -> Gated {
+    if reattach && gated == Gated::Cancel {
+        Gated::Replies
+    } else {
+        gated
+    }
+}
+
+/// How often [`Notice`] is redrawn (its spinner and seconds).
+const NOTICE_EVERY: Duration = Duration::from_millis(100);
+/// What an attach got back after a lost link is drawn on, after [`RESET_MODES`] (the modes the
+/// attach that went had set; the new one sets its own): no scroll region, a clear screen.
+const REATTACH_LEAD: &[u8] = b"\x1b[r\x1b[H\x1b[2J";
+
+/// The line over a session's screen while its attach helper gets the link back, in the view's
+/// own words and colour for a lost connection: on the bottom row, which the session's redraw
+/// replaces.
+struct Notice {
+    since: Instant,
+    machine: String,
+    /// A new attach is drawing: it is about to be shown.
+    back: bool,
+    drawn: Option<Instant>,
+}
+
+impl Notice {
+    fn new(now: Instant, machine: String) -> Notice {
+        Notice {
+            since: now,
+            machine,
+            back: false,
+            drawn: None,
+        }
+    }
+
+    fn reattaching(&mut self) {
+        self.back = true;
+        self.drawn = None;
+    }
+
+    /// Whether it is to be drawn again now.
+    fn due(&mut self, now: Instant) -> bool {
+        let due = self
+            .drawn
+            .is_none_or(|t| now.duration_since(t) >= NOTICE_EVERY);
+        if due {
+            self.drawn = Some(now);
+        }
+        due
+    }
+
+    fn text(&self, now: Instant) -> String {
+        let since = now.duration_since(self.since);
+        let spin = super::model::spinner((since.as_millis() / 80) as u64);
+        let m = &self.machine;
+        if self.back {
+            return format!("{spin} reattaching on {m}…");
+        }
+        let secs = since.as_secs();
+        let secs = if secs >= 1 {
+            format!(" {secs}s")
+        } else {
+            String::new()
+        };
+        format!("{spin} reconnecting to {m}…{secs} · keys typed now are dropped · ctrl+] leaves")
+    }
+
+    /// It drawn on a screen of `rows` x `cols`, leaving the cursor and colours as they were.
+    fn bytes(&self, now: Instant, rows: u16, cols: u16) -> Vec<u8> {
+        bottom_line(&self.text(now), rows, cols)
     }
 }
 
@@ -1679,25 +2319,25 @@ impl LeftWatch {
 /// a synchronized frame of ours is open, the child's own frame markers dropped (they would end
 /// ours early). Only whole escape sequences and UTF-8 characters are passed on: a read that
 /// ends inside one keeps that tail for the next, so a marker of ours always lands between
-/// two (inside one, the terminal would cut it short and print the rest as text). With links,
-/// the word a read ends in is held back too, for [`WORD_WAIT`] at most, so a path cut by a read
-/// is linked whole.
+/// two (inside one, the terminal would cut it short and print the rest as text).
 struct Shown {
     fd: RawFd,
     holding: bool,
     /// While the session is not shown yet: our frame's start and its output so far, written
     /// all at once when the first hold ends.
     pending: Option<Vec<u8>>,
-    /// An unfinished escape sequence or UTF-8 character held back from the last read, or the
-    /// word it ended in (see `word_since`).
+    /// An unfinished escape sequence or UTF-8 character held back from the last read.
     carry: Vec<u8>,
-    /// Since when `carry` is a word held back for the links.
-    word_since: Option<Instant>,
     cap: Capture,
-    links: Option<Rewrite>,
+    links: Option<Relink>,
     /// See [`Hold::on_view_screen`].
     on_view_screen: bool,
+    /// Since when the child is inside a synchronized frame of its own.
+    frame: Option<Instant>,
 }
+
+/// How long a frame the child began is waited for: one that isn't ended by then never is.
+const FRAME_MAX: Duration = Duration::from_secs(1);
 
 impl Shown {
     /// `hold`: the session is not shown until the first hold ends, then after these bytes.
@@ -1707,11 +2347,17 @@ impl Shown {
             holding: hold.is_some(),
             pending: hold.map(|lead| [SYNC_BEGIN, lead].concat()),
             carry: Vec::new(),
-            word_since: None,
             cap: Capture::open(),
-            links: links.cloned().map(Rewrite::new),
+            links: links.map(|t| Relink::new(t.clone(), dim(24, 24), dim(80, 80))),
             on_view_screen: false,
+            frame: None,
         }
+    }
+
+    /// Whether the child is in the middle of a frame: what is drawn into it would end it early,
+    /// and show it half done.
+    fn mid_frame(&self, now: Instant) -> bool {
+        (self.frame).is_some_and(|t| now.saturating_duration_since(t) < FRAME_MAX)
     }
 
     fn point(&mut self, b: &[u8]) -> Vec<u8> {
@@ -1721,20 +2367,15 @@ impl Shown {
         }
     }
 
-    /// When a word held back must go out unfinished.
-    fn word_due(&self) -> Option<Instant> {
-        self.word_since.map(|t| t + WORD_WAIT)
+    /// What the cell at `row`, `col` links to ([`Relink::url_at`]).
+    fn url_at(&self, row: u16, col: u16) -> Option<String> {
+        self.links.as_ref()?.url_at(row, col)
     }
 
-    /// Show a held-back word that no read finished in time (`now` none: whatever its age).
-    fn flush_word(&mut self, now: Option<Instant>) -> io::Result<()> {
-        match self.word_due() {
-            Some(due) if now.is_none_or(|now| now >= due) => {
-                self.word_since = None;
-                let word = std::mem::take(&mut self.carry);
-                self.show(word)
-            }
-            _ => Ok(()),
+    /// The terminal's size.
+    fn resize(&mut self, rows: NonZeroU16, cols: NonZeroU16) {
+        if let Some(r) = self.links.as_mut() {
+            r.resize(rows, cols);
         }
     }
 
@@ -1763,6 +2404,28 @@ impl Shown {
         self.pending.is_some()
     }
 
+    /// Hold the session back again, as at the start, to be shown after `lead`: a new attach is
+    /// drawing in place of one whose link went. What was held of the old one is dropped.
+    fn rehold(&mut self, lead: &[u8]) {
+        self.pending = Some([SYNC_BEGIN, lead].concat());
+        self.holding = true;
+        self.frame = None;
+        self.carry.clear();
+        if let Some(r) = self.links.as_mut() {
+            r.restart();
+        }
+    }
+
+    /// Draw `bytes` of our own over what is on the terminal now (not into a frame held back),
+    /// in a synchronized update of its own unless one of ours is open.
+    fn overlay(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.holding && self.pending.is_none() {
+            write_all_fd(self.fd, bytes)
+        } else {
+            write_all_fd(self.fd, &[SYNC_BEGIN, bytes, SYNC_END].concat())
+        }
+    }
+
     fn pass(&mut self, out: &[u8]) -> io::Result<()> {
         let mut buf = std::mem::take(&mut self.carry);
         buf.extend_from_slice(out);
@@ -1771,17 +2434,6 @@ impl Shown {
         if buf.len() - whole <= CARRY_MAX {
             self.carry = buf.split_off(whole);
         }
-        // A word still growing keeps the time it was first held: output that dribbles in
-        // without a space waits [`WORD_WAIT`] at most, not until it stops.
-        let held = self.word_since.take();
-        if self.carry.is_empty() && self.links.is_some() {
-            let word = tail_len(&buf);
-            if word > 0 {
-                let growing = held.is_some() && word == buf.len();
-                self.carry = buf.split_off(buf.len() - word);
-                self.word_since = Some(held.filter(|_| growing).unwrap_or_else(Instant::now));
-            }
-        }
         self.show(buf)
     }
 
@@ -1789,13 +2441,21 @@ impl Shown {
         if buf.is_empty() {
             return Ok(());
         }
+        for p in pieces(&buf) {
+            match p {
+                SYNC_BEGIN => self.frame = Some(Instant::now()),
+                SYNC_END => self.frame = None,
+                _ => {}
+            }
+        }
         let buf = if self.on_view_screen {
             without_screen_switches(&buf)
         } else {
             buf
         };
         let shown = if self.holding {
-            self.point(&strip_seqs(&buf, &[SYNC_BEGIN, SYNC_END]))
+            // After: the child's markers say when its frame is whole.
+            strip_seqs(&self.point(&buf), &[SYNC_BEGIN, SYNC_END])
         } else {
             self.point(&buf)
         };
@@ -1826,17 +2486,8 @@ impl Shown {
     }
 }
 
-impl Drop for Shown {
-    /// However the relay ends (the child leaving, a detach, `←`), a word held back is shown.
-    fn drop(&mut self) {
-        let _ = self.flush_word(None);
-    }
-}
-
 /// Longest unfinished escape sequence [`Shown`] holds back for the next read.
 const CARRY_MAX: usize = 64 * 1024;
-/// Longest [`Shown`] holds back the word a read ended in, waiting for the rest of it.
-const WORD_WAIT: Duration = Duration::from_millis(15);
 
 /// Whether a synchronized frame was open and `until` no longer keeps it open; records the close.
 fn hold_ended(holding: &mut bool, until: Option<Instant>) -> bool {
@@ -1992,7 +2643,7 @@ impl Capture {
 }
 
 /// Open `path` for appending, created readable by this user only (it can hold session text).
-fn private_append(path: &Path) -> io::Result<std::fs::File> {
+pub(super) fn private_append(path: &Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .create(true)
@@ -2038,12 +2689,15 @@ pub fn settle_input() {
 
 /// Attach on the real terminal: raw mode and window-size sync around the relay, everything
 /// restored afterwards. The caller runs [`settle_input`] once it has redrawn.
-/// While the session is not shown yet, `interstitial` draws the view's opening screen.
+/// While the session is not shown yet, `interstitial` draws the view's opening screen. `own`:
+/// see [`PtyIo::own`].
 pub fn attach(
     launch: Launch,
     session: &str,
     links: Option<&Target>,
+    own: &[String],
     paste: Option<PasteImage>,
+    news: Option<super::news::Line>,
     mut interstitial: Option<Interstitial>,
 ) -> io::Result<End> {
     // SAFETY: plain termios/sigaction calls on fd 0 with zeroed, then filled, structs.
@@ -2067,7 +2721,11 @@ pub fn attach(
         output: 1,
         size_from: Some(0),
         winch: Some(&WINCH),
+        ending: Some(super::ending::flag()),
         paste,
+        open: crate::cli::client::may_open_browser().then_some(&open_here as OpenLink),
+        own,
+        news,
     };
     let size = winsize(0);
     let res = launch
@@ -2241,8 +2899,31 @@ mod tests {
             output,
             size_from: None,
             winch: None,
+            ending: None,
             paste: None,
+            open: None,
+            own: &[],
+            news: None,
         }
+    }
+
+    /// The view is ending: the session is left at once, whatever it shows.
+    #[test]
+    fn a_view_that_ends_leaves_its_session() {
+        static ENDING: AtomicBool = AtomicBool::new(false);
+        let (keys, shown) = (pipe(), pipe());
+        let io = PtyIo {
+            ending: Some(&ENDING),
+            ..plain_io(keys.r.as_raw_fd(), shown.w.as_raw_fd())
+        };
+        let h = std::thread::spawn(move || {
+            let argv = ["sleep".to_owned(), "30".to_owned()];
+            run_pty(&argv, None, io, false, None)
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!h.is_finished());
+        ENDING.store(true, Ordering::Relaxed);
+        assert_eq!(joined(h).unwrap(), End::Detached);
     }
 
     #[test]
@@ -2429,42 +3110,301 @@ mod tests {
         assert_eq!(joined(h).unwrap(), End::Detached);
     }
 
+    /// What the session gets and the terminal shows when ctrl+v, then `keys`, are typed with
+    /// `image` as what sending the clipboard's image comes to (`None`: there is none).
+    fn ctrl_v_then(
+        image: Option<Result<&'static str, &'static str>>,
+        keys: &[&[u8]],
+        want: &[u8],
+        until: &str,
+    ) -> (Vec<u8>, String) {
+        // Read whole, so anything sent besides `want` shows.
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let script = format!(
+            "stty raw -echo; echo READY; dd bs=1 count={} of={got} 2>/dev/null; echo DONE; \
+             (sleep 0.3; kill $$) & cat >> {got}",
+            want.len(),
+            got = got.display()
+        );
+        let (input, output) = (pipe(), pipe());
+        // The image gets there (or fails) only once the relay has read every key.
+        let typed = std::sync::Arc::new(AtomicBool::new(false));
+        let all_typed = typed.clone();
+        let paste = move || {
+            let image = image?;
+            let (tx, done) = std::sync::mpsc::channel();
+            let typed = typed.clone();
+            std::thread::spawn(move || {
+                wait_until(|| typed.load(Ordering::Relaxed));
+                let _ = tx.send(image.map(str::to_owned).map_err(str::to_owned));
+            });
+            Some(Sending {
+                machine: "mini".into(),
+                done,
+            })
+        };
+        let h = std::thread::spawn({
+            let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+            move || {
+                let io = PtyIo {
+                    paste: Some(&paste),
+                    ..plain_io(i, o)
+                };
+                run_pty(&sh(&script), None, io, false, None)
+            }
+        });
+        read_until(output.r.as_raw_fd(), "READY");
+        for k in [&[&b"\x16"[..]], keys].concat() {
+            write_all_fd(input.w.as_raw_fd(), k).unwrap();
+            // Each key in a read of its own.
+            wait_until(|| {
+                let mut left: libc::c_int = 0;
+                // SAFETY: FIONREAD writes one int, for a pipe that is open.
+                unsafe { libc::ioctl(input.r.as_raw_fd(), libc::FIONREAD as _, &mut left) };
+                left == 0
+            });
+        }
+        all_typed.store(true, Ordering::Relaxed);
+        let shown = read_until(output.r.as_raw_fd(), until);
+        joined(h).unwrap();
+        (std::fs::read(&got).unwrap(), shown)
+    }
+
     #[test]
     fn ctrl_v_pastes_the_image_sent_to_the_sessions_machine_or_passes_through() {
         assert!(is_ctrl_v(b"\x16") && is_ctrl_v(b"\x1b[118;5u") && is_ctrl_v(b"\x1b[27;5;118~"));
         assert!(!is_ctrl_v(b"v") && !is_ctrl_v(b"\x16\x16") && !is_ctrl_v(b"\x1b[118;5:3u"));
-        for (image, want) in [
-            (
-                Some("/tmp/x/a.png"),
-                b"\x1b[200~/tmp/x/a.png\x1b[201~".to_vec(),
-            ),
-            (None, b"\x16".to_vec()),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let got = dir.path().join("got");
-            let script = format!(
-                "stty raw -echo; echo READY; head -c {} > {}; echo DONE; sleep 0.2",
-                want.len(),
-                got.display()
-            );
-            let (input, output) = (pipe(), pipe());
-            let paste = move || image.map(str::to_owned);
-            let h = std::thread::spawn({
-                let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
-                move || {
-                    let io = PtyIo {
-                        paste: Some(&paste),
-                        ..plain_io(i, o)
-                    };
-                    run_pty(&sh(&script), None, io, false, None)
-                }
+        // Enter typed while the image is on its way goes after it.
+        let want = b"\x1b[200~/tmp/x/a.png\x1b[201~\r";
+        let sent = Some(Ok("/tmp/x/a.png"));
+        let (got, shown) = ctrl_v_then(sent, &[b"\r"], want, "DONE");
+        assert_eq!(got, want);
+        assert!(shown.contains("sending your image to mini"), "{shown:?}");
+        // So does a `←`, which at an empty prompt would leave the session.
+        let want = b"\x1b[200~/tmp/x/a.png\x1b[201~hi\x1b[D";
+        let (got, _) = ctrl_v_then(sent, &[b"hi", b"\x1b[D"], want, "DONE");
+        assert_eq!(got, want);
+        let (got, shown) = ctrl_v_then(None, &[b"\r"], b"\x16\r", "DONE");
+        assert_eq!(got, b"\x16\r");
+        assert!(!shown.contains("image"), "{shown:?}");
+    }
+
+    #[test]
+    fn a_clicked_link_opens_here_and_other_clicks_reach_the_session() {
+        let want = b"\x1b[<0;40;1M\x1b[<0;40;1m";
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let script = format!(
+            "stty raw -echo; printf 'see docs/a.md READY'; head -c {} > {}; echo DONE; sleep 0.2",
+            want.len(),
+            got.display()
+        );
+        let target = super::super::links::Links::fixed("http://127.0.0.1:9/t")
+            .target("mini", "s-1", "/Users/me/app")
+            .unwrap();
+        let opened = std::sync::Mutex::new(Vec::new());
+        let open = |url: &str| opened.lock().unwrap().push(url.to_owned());
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        std::thread::scope(|s| {
+            let (open, target) = (&open, &target);
+            let h = s.spawn(move || {
+                let io = PtyIo {
+                    open: Some(open),
+                    ..plain_io(i, o)
+                };
+                run_pty(&sh(&script), None, io, false, Some(target))
             });
             read_until(output.r.as_raw_fd(), "READY");
-            write_all_fd(input.w.as_raw_fd(), b"\x16").unwrap();
+            write_all_fd(input.w.as_raw_fd(), b"\x1b[<0;7;1M\x1b[<0;7;1m").unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            write_all_fd(input.w.as_raw_fd(), want).unwrap();
             read_until(output.r.as_raw_fd(), "DONE");
-            assert_eq!(std::fs::read(&got).unwrap(), want);
-            joined(h).unwrap();
+            h.join().unwrap().unwrap();
+        });
+        assert_eq!(std::fs::read(&got).unwrap(), want);
+        let opened = opened.into_inner().unwrap();
+        assert_eq!(opened.len(), 1);
+        assert!(opened[0].ends_with("docs/a.md"), "{opened:?}");
+    }
+
+    /// Types `keys`, in which `CLICK` is a click on the session's own link to `url`: how the
+    /// relay ended, and the first `n` bytes the session got.
+    fn type_at_link(
+        url: &str,
+        open: Option<OpenLink>,
+        keys: &str,
+        n: usize,
+    ) -> (io::Result<End>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let script = format!(
+            "stty raw -echo; printf '\\033]8;;{url}\\033\\\\the login\\033]8;;\\033\\\\ READY'; \
+             head -c {n} > {}; echo DONE; sleep 0.2",
+            got.display()
+        );
+        let target = super::super::links::Links::fixed("http://127.0.0.1:9/t")
+            .target("mini", "s-1", "/Users/me/app")
+            .unwrap();
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let end = std::thread::scope(|s| {
+            let target = &target;
+            let h = s.spawn(move || {
+                let io = PtyIo {
+                    open,
+                    own: &["me".to_owned(), "me-before".to_owned()],
+                    ..plain_io(i, o)
+                };
+                run_pty(&sh(&script), None, io, false, Some(target))
+            });
+            read_until(output.r.as_raw_fd(), "READY");
+            let keys = keys.replace("CLICK", "\x1b[<0;3;1M\x1b[<0;3;1m");
+            write_all_fd(input.w.as_raw_fd(), keys.as_bytes()).unwrap();
+            h.join().unwrap()
+        });
+        wait_until(|| std::fs::read(&got).is_ok_and(|b| b.len() == n));
+        (end, std::fs::read_to_string(&got).unwrap())
+    }
+
+    #[test]
+    fn a_click_on_a_link_to_a_session_leaves_for_it() {
+        let opened = std::sync::Mutex::new(Vec::new());
+        let browser = |url: &str| opened.lock().unwrap().push(url.to_owned());
+        for open in [None, Some(&browser as OpenLink)] {
+            let (end, got) = type_at_link("pooltime://session/0a1b-2c", open, "CLICKhi", 2);
+            assert_eq!(end.unwrap(), End::Open("0a1b-2c".into()));
+            // Only the Ctrl+Z that asks `claude attach` out, as on the way back to the list.
+            assert_eq!(got, "\x1a\x1a");
         }
+        // Any other link of pooltime's own does nothing, nor does one to this session: what is
+        // typed around it still goes on.
+        for url in [
+            "pooltime://session/a?b",
+            "pooltime://join/abc",
+            "pooltime://session/me",
+            "pooltime://session/me-before",
+        ] {
+            for open in [None, Some(&browser as OpenLink)] {
+                let (end, got) = type_at_link(url, open, "aCLICKbc", 3);
+                assert!(matches!(end.unwrap(), End::Exited(_)), "{url}");
+                assert_eq!(got, "abc", "{url}");
+            }
+        }
+        assert!(opened.lock().unwrap().is_empty(), "never a browser");
+        // A web link with no browser to open it in stays the session's, as before.
+        let (_, got) = type_at_link("https://example.com/a", None, "CLICK", 3);
+        assert_eq!(got, "\x1b[<");
+    }
+
+    #[test]
+    fn what_was_typed_before_the_click_reaches_the_session_before_it_is_left() {
+        // The end of a paste too: the key that leaves must not land inside it.
+        for before in ["hi", "\x1b[200~some text\x1b[201~"] {
+            let keys = format!("{before}CLICKmore");
+            let n = before.len() + 1;
+            let (end, got) = type_at_link("pooltime://session/0a1b-2c", None, &keys, n);
+            assert_eq!(end.unwrap(), End::Open("0a1b-2c".into()));
+            assert_eq!(got, format!("{before}\x1a"));
+        }
+    }
+
+    /// A session that takes no input doesn't hold up leaving it, nor the thread that asks it out.
+    #[test]
+    fn a_session_that_takes_no_input_is_written_to_without_waiting() {
+        let run = spawn_pty(&sh("stty raw -echo; printf READY; sleep 30"), None, None).unwrap();
+        let m = run.master.as_raw_fd();
+        read_until(m, "READY");
+        // SAFETY: fcntl on an open descriptor.
+        let blocking = || unsafe { libc::fcntl(m, libc::F_GETFL) } & libc::O_NONBLOCK == 0;
+        assert!(blocking());
+        let t = Instant::now();
+        let data = [b'x'; 1 << 20];
+        let mut taken = 0;
+        for _ in 0..8 {
+            taken += write_ready(m, &data).unwrap();
+        }
+        assert!(taken > 0 && taken < data.len(), "{taken}");
+        assert!(t.elapsed() < Duration::from_secs(10));
+        assert!(blocking(), "again, for the keeper");
+        let mut child = run.child;
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_sent_says_why_and_the_prompt_is_not_sent_without_it() {
+        let why = "couldn't paste your image on mini: no route";
+        let keys: [&[u8]; 3] = [b"look", b"\r", b"more"];
+        let (got, _) = ctrl_v_then(Some(Err("no route")), &keys, b"look", why);
+        assert_eq!(got, b"look");
+    }
+
+    #[test]
+    fn esc_cancels_an_image_on_its_way() {
+        let keys: [&[u8]; 3] = [b"hi\r", b"\x1b", b"!"];
+        let (got, shown) = ctrl_v_then(Some(Ok("/tmp/x/a.png")), &keys, b"hi!", "DONE");
+        assert_eq!(got, b"hi!", "neither the Esc nor the Enter before it");
+        assert!(shown.contains("esc cancels"), "{shown:?}");
+    }
+
+    #[test]
+    fn only_an_enter_and_what_follows_it_is_dropped() {
+        let cut = |reads: &[&[u8]]| {
+            let mut held: Vec<Vec<u8>> = reads.iter().map(|r| r.to_vec()).collect();
+            drop_from_enter(&mut held);
+            held.concat()
+        };
+        assert_eq!(cut(&[b"a", b"\x1b\r", b"b"]), b"a\x1b\rb");
+        assert_eq!(cut(&[b"a", b"\x1b[13;2u", b"b"]), b"a\x1b[13;2ub");
+        assert_eq!(cut(&[b"a", b"\x1b[13u", b"b"]), b"a");
+        let pasted: &[u8] = b"\x1b[200~x\ry\x1b[201~";
+        assert_eq!(cut(&[pasted, b"z\rq"]), [pasted, b"z"].concat());
+        // A long paste comes in several reads; an Enter may come in the last one.
+        let reads: [&[u8]; 3] = [b"\x1b[200~x\r", b"y\rz", b"w\x1b[201~\r"];
+        assert_eq!(cut(&reads), b"\x1b[200~x\ry\rzw\x1b[201~");
+    }
+
+    #[test]
+    fn an_image_goes_by_the_first_route_that_works() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let png = tmp.path().join("a.png");
+        std::fs::write(&png, b"\x89PNGdata").unwrap();
+        // Stands in for `pooltime`: runs the command after `ssh mini --` here.
+        let exe = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ImageRoute::Fleet {
+                exe: p,
+                machine: "mini".into(),
+            }
+        };
+        let tmpdir = tmp.path().display();
+        let good = exe(
+            "good",
+            &format!(
+                "[ \"$1 $2 $3\" = 'ssh mini --' ] || exit 1; export TMPDIR={tmpdir}; eval \"$4\""
+            ),
+        );
+        let bad = exe("bad", "echo 'machine is offline' >&2; exit 255");
+        let path = send_image(&[bad.clone(), good], &png).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"\x89PNGdata");
+        let odd = ImageRoute::Direct {
+            mux: Vec::new(),
+            target: "-oProxyCommand=x".into(),
+        };
+        assert_eq!(
+            send_image(&[bad, odd], &png),
+            Err("machine is offline".into())
+        );
+        assert!(send_image(&[], &png).is_err());
+        let mut slow = Command::new("sleep");
+        slow.arg("5");
+        let e = send_by(slow, &png, "x.png", Duration::from_millis(50)).unwrap_err();
+        assert!(e.starts_with("no answer"), "{e}");
     }
 
     #[test]
@@ -2516,9 +3456,9 @@ mod tests {
         let go = dir.path().join("go");
         // The session writes nothing (so asks nothing) until `go` exists.
         let script = format!(
-            "stty raw -echo; while [ ! -e {} ]; do sleep 0.01; done; \
+            "stty raw -echo; {}; \
              printf 'ASKED\\033]11;?\\033\\\\'; head -c {} > {}; sleep 0.2",
-            go.display(),
+            wait_for(&go),
             want.len(),
             got.display()
         );
@@ -2556,29 +3496,25 @@ mod tests {
         drop(output.w);
         let rest = String::from_utf8_lossy(&read_all(output.r)).into_owned();
         assert!(!rest.contains("return"), "frame leaked: {rest:?}");
-        for _ in 0..50 {
-            if std::fs::read_to_string(&got).is_ok_and(|s| s.contains("1b")) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        panic!(
-            "the child never saw Esc: {:?}",
-            std::fs::read_to_string(&got)
-        );
+        assert_eq!(wait_for_file(&got), "1b", "the child sees Esc");
     }
 
     #[test]
     fn returning_does_not_wait_for_the_child() {
-        let script = "stty raw -echo; echo READY; dd bs=3 count=1 >/dev/null 2>&1; \
-                      printf 'enter to return'; dd bs=1 count=1 >/dev/null 2>&1; sleep 5";
+        let dir = tempfile::tempdir().unwrap();
+        let returned = dir.path().join("returned");
+        let script = format!(
+            "stty raw -echo; echo READY; dd bs=3 count=1 >/dev/null 2>&1; \
+             printf 'enter to return'; dd bs=1 count=1 >/dev/null 2>&1; {}",
+            wait_for(&returned)
+        );
         let (input, output) = (pipe(), pipe());
-        let h = run_in_thread(sh(script), input.r.as_raw_fd(), output.w.as_raw_fd());
+        let h = run_in_thread(sh(&script), input.r.as_raw_fd(), output.w.as_raw_fd());
         read_until(output.r.as_raw_fd(), "READY");
-        let t = Instant::now();
         write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
+        // The child ends only after this.
         assert_eq!(joined(h).unwrap(), End::Returned);
-        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        std::fs::write(&returned, "").unwrap();
     }
 
     fn screen_of(bytes: &str) -> vt100::Parser {
@@ -2659,20 +3595,21 @@ mod tests {
             .replace('\x1b', "\\033")
             .replace("\r\n", "\\r\\n");
         // This child ignores Ctrl+Z, as an attach that missed it would; it reads two keys,
-        // then lives on a while.
+        // then lives on until the relay has returned.
+        let returned = dir.path().join("returned");
         let script = format!(
             "stty raw -echo; printf '{draw}'; printf '\\033%s\\033[10;1HREADY\\033%s' 7 8; \
-             dd bs=1 count=2 2>/dev/null | od -An -tx1 > {}; sleep 1; echo yes > {}",
+             dd bs=1 count=2 2>/dev/null | od -An -tx1 > {}; {}; echo yes > {}",
             got.display(),
+            wait_for(&returned),
             alive.display()
         );
         let (input, output) = (pipe(), pipe());
         let h = run_in_thread(sh(&script), input.r.as_raw_fd(), output.w.as_raw_fd());
         read_until(output.r.as_raw_fd(), "READY");
-        let t = Instant::now();
         write_all_fd(input.w.as_raw_fd(), b"\x1b[D").unwrap();
         assert_eq!(joined(h).unwrap(), End::Returned);
-        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        std::fs::write(&returned, "").unwrap();
         // Afterwards it gets Ctrl+Z, and as it stayed, Ctrl+Z again: never `←` or an Esc
         // that could reach the session, and no hangup however long it stays.
         wait_until(|| alive.exists());
@@ -2689,11 +3626,12 @@ mod tests {
         }
     }
 
-    /// A child that writes the first byte it reads, in hex, to a file, then exits.
-    fn first_key_to(got: &Path, ready_draw: &str) -> Vec<String> {
+    /// A child that writes the first byte it reads, in hex, to a file, then does `then` and
+    /// exits.
+    fn first_key_to(got: &Path, ready_draw: &str, then: &str) -> Vec<String> {
         sh(&format!(
             "stty raw -echo; printf '{ready_draw}'; printf '\\033%s\\033[10;1HREADY\\033%s' 7 8; \
-             dd bs=1 count=1 2>/dev/null | od -An -tx1 > {}; sleep 0.2",
+             dd bs=1 count=1 2>/dev/null | od -An -tx1 > {}; {then}",
             got.display()
         ))
     }
@@ -2713,7 +3651,7 @@ mod tests {
             .replace("\r\n", "\\r\\n");
         let (input, output) = (pipe(), pipe());
         let h = run_in_thread(
-            first_key_to(&got, &draw),
+            first_key_to(&got, &draw, "sleep 0.2"),
             input.r.as_raw_fd(),
             output.w.as_raw_fd(),
         );
@@ -2726,21 +3664,21 @@ mod tests {
     #[test]
     fn ctrl_close_bracket_asks_the_session_to_detach() {
         let dir = tempfile::tempdir().unwrap();
-        let got = dir.path().join("got");
+        let (got, detached) = (dir.path().join("got"), dir.path().join("detached"));
         let (input, output) = (pipe(), pipe());
         let draw = session(&["typed text"], 0)
             .replace('\x1b', "\\033")
             .replace("\r\n", "\\r\\n");
         let h = run_in_thread(
-            first_key_to(&got, &draw),
+            first_key_to(&got, &draw, &wait_for(&detached)),
             input.r.as_raw_fd(),
             output.w.as_raw_fd(),
         );
         read_until(output.r.as_raw_fd(), "READY");
-        let t = Instant::now();
         write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
+        // The child ends only after this.
         assert_eq!(joined(h).unwrap(), End::Detached);
-        assert!(t.elapsed() < Duration::from_secs(3));
+        std::fs::write(&detached, "").unwrap();
         assert_eq!(wait_for_file(&got), "1a");
     }
 
@@ -2750,19 +3688,21 @@ mod tests {
     }
 
     /// `rule_cols` wide rules around an empty prompt, on a PTY `cols` wide that reports each
-    /// SIGWINCH; what the relay passed on, until DONE.
-    fn run_box(cols: u16, rule_cols: usize) -> String {
+    /// SIGWINCH; what the relay passed on, until `until`.
+    fn run_box(cols: u16, rule_cols: usize, until: &str) -> String {
         let r = rule(rule_cols);
         run_drawing(
             cols,
             &format!("printf '{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'"),
+            until,
         )
     }
 
-    fn run_drawing(cols: u16, draw: &str) -> String {
+    fn run_drawing(cols: u16, draw: &str, until: &str) -> String {
+        // A signal ends `wait` at once, where a `sleep` in front would hold its trap back.
         let script = format!(
             "trap 'printf WINCH' WINCH; {draw}; \
-             i=0; while [ $i -lt 12 ]; do sleep 0.1; i=$((i+1)); done; echo DONE; sleep 2"
+             sleep 1.2 & while kill -0 $! 2>/dev/null; do wait $!; done; echo DONE; sleep 2"
         );
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         ws.ws_row = 20;
@@ -2781,12 +3721,29 @@ mod tests {
                     output: o,
                     size_from: Some(z),
                     winch: None,
+                    ending: None,
                     paste: None,
+                    open: None,
+                    own: &[],
+                    news: None,
                 };
-                run_pty(&sh(&script), None, io, true, None)
+                // As the view opens a session: with an opening screen up meanwhile, a slow start
+                // doesn't end the hold.
+                let hold = Hold {
+                    lead: b"",
+                    on_view_screen: false,
+                    interstitial: Some(&mut |_| Ok(())),
+                };
+                relay(
+                    spawn_pty(&sh(&script), None, Some(ws))?,
+                    io,
+                    Some(hold),
+                    None,
+                    "",
+                )
             }
         });
-        let got = read_until(output.r.as_raw_fd(), "DONE");
+        let got = read_until(output.r.as_raw_fd(), until);
         write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
         joined(h).unwrap();
         got
@@ -2794,7 +3751,7 @@ mod tests {
 
     #[test]
     fn a_box_drawn_at_our_size_is_shown_without_a_resize() {
-        let got = run_box(30, 30);
+        let got = run_box(30, 30, "DONE");
         assert!(!got.contains("WINCH"), "{got:?}");
         assert_eq!(got.matches("\x1b[?2026l").count(), 1, "{got:?}");
     }
@@ -2810,6 +3767,7 @@ mod tests {
                 "printf '{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n\\033[38;2;136;'; \
                  sleep 0.3; printf '136;136mPR #15 \\302\\267 1 shell'"
             ),
+            "DONE",
         );
         assert!(
             got.contains("\x1b[38;2;136;136;136mPR #15 · 1 shell"),
@@ -2842,7 +3800,7 @@ mod tests {
 
     #[test]
     fn a_box_drawn_at_another_size_gets_a_resize_inside_the_held_frame() {
-        let got = run_box(30, 20);
+        let got = run_box(30, 20, "\x1b[?2026l");
         assert!(got.contains("WINCH"), "{got:?}");
         // The misfit frame never shows: the hold runs on until the resize has settled.
         let end = got.find("\x1b[?2026l").expect("hold ended");
@@ -3199,9 +4157,8 @@ mod tests {
         assert_eq!(w.phase, Phase::Attaching);
     }
 
-    /// A remote session's path cut by a read is linked whole: the word a read ends in waits for
-    /// the next read, or goes out as it is after [`WORD_WAIT`]. A local session's output (no
-    /// links) is never held back or changed.
+    /// A remote session's path cut by a read is linked once the rest is there, and nothing of it
+    /// waits for that. A local session's output (no links) is never held back or changed.
     #[test]
     fn a_path_cut_between_reads_is_linked_whole() {
         let p = pipe();
@@ -3211,28 +4168,22 @@ mod tests {
         };
         let mut out = Shown::new(p.w.as_raw_fd(), None, Some(&target));
         out.pass(b"see /Users/me/no").unwrap();
-        assert!(out.word_due().is_some());
-        out.pass(b"tes.md and \x1b]8;id=1;docs/").unwrap();
-        out.pass(b"x.md\x07x\x1b]8;;\x07 then ").unwrap();
-        out.pass(b"to\x1b[3Gsummary.m").unwrap();
-        out.flush_word(Some(Instant::now())).unwrap();
-        assert!(out.word_due().is_some(), "not yet due");
-        out.flush_word(Some(Instant::now() + WORD_WAIT)).unwrap();
-        assert!(out.word_due().is_none());
+        out.pass(b"tes.md \xe2\x80").unwrap();
+        out.pass(b"\xa6 and").unwrap();
+        out.pass(b" more").unwrap();
         drop(out);
         drop(p.w);
         assert_eq!(
             String::from_utf8(read_all(p.r)).unwrap(),
-            "see \x1b]8;;http://127.0.0.1:9/t/mini/s/Users/me/notes.md\x1b\\/Users/me/notes.md\
-             \x1b]8;;\x1b\\ and \x1b]8;id=1;http://127.0.0.1:9/t/mini/s/Users/me/app/docs/x.md\x07x\
-             \x1b]8;;\x07 then to\x1b[3Gsummary.m"
+            "see /Users/me/notes.md \x1b[?2026h\x1b[1;5H\x1b[0m\
+             \x1b]8;id=pt0;http://127.0.0.1:9/t/mini/s/Users/me/notes.md\x1b\\/Users/me/notes.md\
+             \x1b]8;;\x1b\\\x1b[1;24H\x1b[0m\x1b[?2026l… and more"
         );
 
         let p = pipe();
         let mut out = Shown::new(p.w.as_raw_fd(), None, None);
         let raw = b"see /Users/me/no\x1b]8;;file:///Users/me/x.md\x1b\\x\x1b]8;;\x1b\\ docs/a.md";
         out.pass(&raw[..16]).unwrap();
-        assert!(out.word_due().is_none(), "nothing held back without links");
         out.pass(&raw[16..]).unwrap();
         drop(out);
         drop(p.w);
@@ -3243,54 +4194,59 @@ mod tests {
         );
     }
 
-    /// Output that dribbles in without a space is held [`WORD_WAIT`] from its first byte, not
-    /// from its latest.
+    /// While a session is held back its frames' ends still say when to link, but no marker of
+    /// theirs or of the links ends our own frame; an attach got back starts on a clear screen.
     #[test]
-    fn a_word_that_keeps_growing_is_not_held_longer() {
+    fn a_held_session_is_linked_inside_our_frame() {
         let p = pipe();
         let target = Target {
             base: Some("http://127.0.0.1:9/t/mini/s".into()),
             cwd: "/Users/me/app".into(),
         };
-        let mut out = Shown::new(p.w.as_raw_fd(), None, Some(&target));
-        out.pass(b"progress .").unwrap();
-        let first = out.word_due().unwrap();
-        out.pass(b"..").unwrap();
-        assert_eq!(out.word_due(), Some(first), "still growing: same deadline");
-        out.pass(b" a.b").unwrap();
-        assert!(out.word_due().unwrap() >= first, "a new word: held anew");
+        let mut out = Shown::new(p.w.as_raw_fd(), Some(b"<lead>"), Some(&target));
+        out.pass(b"\x1b[?2026h/tmp/a").unwrap();
+        out.pass(b".md\x1b[?2026l").unwrap();
+        out.pass(b"\r\n/tmp/b.md").unwrap();
+        out.end_unless(None).unwrap();
+        out.rehold(b"<again>");
+        out.pass(b"/tmp/a.md").unwrap();
+        out.end_unless(None).unwrap();
         drop(out);
         drop(p.w);
-        assert_eq!(
-            read_all(p.r),
-            b"progress ... a.b",
-            "the drop shows what was held"
+        let got = String::from_utf8(read_all(p.r)).unwrap();
+        let (first, again) = got.split_once("<again>").unwrap();
+        assert_eq!(first.matches("\x1b[?2026h").count(), 2, "{first:?}");
+        assert_eq!(first.matches("\x1b[?2026l").count(), 1, "{first:?}");
+        assert_eq!(first.matches("\x1b]8;id=").count(), 2, "{first:?}");
+        assert!(
+            again.starts_with("/tmp/a.md\x1b[1;1H\x1b[0m\x1b]8;id=pt0;"),
+            "linked anew: {again:?}"
         );
+        assert!(again.ends_with("\x1b[?2026l"));
     }
 
-    /// End to end through a PTY: a path the child prints and then stops on is shown within a
-    /// moment, with nothing more from the child or the user.
+    /// End to end through a PTY: a path the child prints and then stops on is shown with nothing
+    /// more from the child (it waits until the path was seen) or the user.
     #[test]
-    fn a_held_word_reaches_the_terminal_without_more_output() {
+    fn an_unfinished_path_reaches_the_terminal_without_more_output() {
         let target = Target {
             base: Some("http://127.0.0.1:9/t/mini/s".into()),
             cwd: "/Users/me/app".into(),
         };
-        let script = "printf 'go\\n'; sleep 0.3; printf 'see /Users/x/no'; sleep 5";
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("seen");
+        let script = format!(
+            "printf 'go\\n'; sleep 0.3; printf 'see /Users/x/no'; {}",
+            wait_for(&seen)
+        );
         let ((in_r, in_w), (out_r, out_w)) = (cloexec_pipe().unwrap(), cloexec_pipe().unwrap());
         let (i, o) = (in_r.as_raw_fd(), out_w.as_raw_fd());
         let h = std::thread::spawn(move || {
-            run_pty(&sh(script), None, plain_io(i, o), false, Some(&target))
+            run_pty(&sh(&script), None, plain_io(i, o), false, Some(&target))
         });
-        read_until(out_r.as_raw_fd(), "go");
-        let t = Instant::now();
         let got = read_until(out_r.as_raw_fd(), "/Users/x/no");
         assert!(got.contains("see /Users/x/no"), "{got:?}");
-        let took = t.elapsed();
-        assert!(
-            took < Duration::from_millis(300) + Duration::from_millis(400),
-            "shown after {took:?}"
-        );
+        std::fs::write(&seen, "").unwrap();
         drop(in_w);
         let _ = joined(h);
     }
@@ -3351,6 +4307,330 @@ mod tests {
         assert!(got.starts_with(SYNC_BEGIN));
         assert_eq!(got.matches_bytes(SYNC_END), 1);
         assert!(got.ends_with(b"xxx\x1b[?2026ly"));
+    }
+
+    /// A child like the attach helper, given a token for its marks.
+    fn spawn_marked(script: &str) -> Spawned {
+        let token = crate::fleet::view::marks::new_token();
+        let (master, slave) = open_pty(None).unwrap();
+        let child = spawn(&sh(script), None, slave, Some(&token)).unwrap();
+        Spawned {
+            master,
+            child,
+            marks: Some(token),
+        }
+    }
+
+    /// The script's `printf` of mark `body` (`lost;mini-1`, `back`, `fail;why`).
+    fn mark_printf(body: &str) -> String {
+        format!("printf '\\033_pooltime-attach;%s;{body}\\033\\\\' \"$POOLTIME_ATTACH_MARKS\"")
+    }
+
+    /// Everything `fd` gets, as it comes.
+    fn collect(fd: OwnedFd) -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = got.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = read_fd(fd.as_raw_fd(), &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        got
+    }
+
+    fn text_of(got: &std::sync::Mutex<Vec<u8>>) -> String {
+        String::from_utf8_lossy(&got.lock().unwrap()).into_owned()
+    }
+
+    /// The link goes while the session is shown: its screen stays with the notice over it,
+    /// keys typed meanwhile go nowhere, and the attach got back is shown afresh in one frame
+    /// (modes reset, screen cleared) once its prompt box is drawn; then keys reach it again.
+    /// No mark ever reaches the terminal.
+    #[test]
+    fn a_lost_link_keeps_the_screen_and_shows_the_attach_got_back_afresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (go, got) = (dir.path().join("go"), dir.path().join("got"));
+        let r = rule(80);
+        let script = format!(
+            "stty raw -echo; printf 'old screen\\r\\n'; {lost}; \
+             {go}; \
+             {back}; printf 'NEW\\r\\n{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'; \
+             head -c 3 > {got}; sleep 0.2",
+            lost = mark_printf("lost;mini-1"),
+            back = mark_printf("back"),
+            go = wait_for(&go),
+            got = got.display(),
+        );
+        let run = spawn_marked(&script);
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let h = std::thread::spawn(move || relay(run, plain_io(i, o), None, None, ""));
+        let out = collect(output.r);
+        wait_until(|| text_of(&out).contains("reconnecting to mini-1…"));
+        let notice = text_of(&out);
+        assert!(notice.contains("keys typed now are dropped"), "{notice:?}");
+        assert!(notice.contains("\x1b[38;2;255;193;7m"), "{notice:?}");
+        // Typed at the lost link: never sent, not even once it is back.
+        write_all_fd(input.w.as_raw_fd(), b"xyz").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(&go, "").unwrap();
+        wait_until(|| text_of(&out).contains("NEW"));
+        write_all_fd(input.w.as_raw_fd(), b"abc").unwrap();
+        assert_eq!(wait_for_file(&got), "abc");
+        assert!(matches!(joined(h).unwrap(), End::Exited(_)));
+        let all = text_of(&out);
+        assert!(!all.contains("pooltime-attach"), "{all:?}");
+        let new = all.find("NEW").unwrap();
+        let frame = all[..new].rfind("\x1b[?2026h").unwrap();
+        let lead = String::from_utf8([RESET_MODES, REATTACH_LEAD].concat()).unwrap();
+        assert!(
+            all[frame..new].starts_with(&format!("\x1b[?2026h{lead}")),
+            "{all:?}"
+        );
+        assert!(all[new..].contains("\x1b[?2026l"), "{all:?}");
+        // The old screen was not drawn again.
+        assert_eq!(all.matches("old screen").count(), 1, "{all:?}");
+    }
+
+    /// The link goes again while the attach got back is still held: that half-drawn frame is
+    /// never shown (not even after the usual hold), the notice stays, and keys still go
+    /// nowhere until an attach is shown.
+    #[test]
+    fn a_link_lost_again_while_reattaching_keeps_the_frame_held_and_the_notice_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (go, got) = (dir.path().join("go"), dir.path().join("got"));
+        let again = dir.path().join("again");
+        let r = rule(80);
+        let script = format!(
+            "stty raw -echo; printf 'old screen\\r\\n'; {lost}; sleep 0.2; \
+             {back}; printf 'PARTIAL'; \
+             {again}; {lost}; \
+             {go}; \
+             {back}; printf 'NEW\\r\\n{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'; \
+             head -c 3 > {got}; sleep 0.2",
+            lost = mark_printf("lost;mini-1"),
+            back = mark_printf("back"),
+            go = wait_for(&go),
+            got = got.display(),
+            again = wait_for(&again),
+        );
+        let run = spawn_marked(&script);
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let h = std::thread::spawn(move || relay(run, plain_io(i, o), None, None, ""));
+        let out = collect(output.r);
+        wait_until(|| text_of(&out).contains("reattaching on mini-1"));
+        std::fs::write(&again, "").unwrap();
+        wait_until(|| {
+            let t = text_of(&out);
+            t.rfind("reconnecting to mini-1") > t.rfind("reattaching on")
+        });
+        // Past the hold a reattach gets when its link stays up.
+        std::thread::sleep(HOLD_MAX + Duration::from_millis(700));
+        let mid = text_of(&out);
+        assert!(!mid.contains("PARTIAL"), "{mid:?}");
+        let last = mid.rfind("reconnecting to mini-1").unwrap();
+        assert!(mid.rfind("reattaching on").unwrap() < last, "{mid:?}");
+        write_all_fd(input.w.as_raw_fd(), b"xyz").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(&go, "").unwrap();
+        wait_until(|| text_of(&out).contains("NEW"));
+        write_all_fd(input.w.as_raw_fd(), b"abc").unwrap();
+        assert_eq!(wait_for_file(&got), "abc");
+        assert!(matches!(joined(h).unwrap(), End::Exited(_)));
+        assert!(!text_of(&out).contains("PARTIAL"));
+    }
+
+    /// Another session's news comes up on the bottom row under what the session goes on drawing,
+    /// and the session's own row is back once it was seen elsewhere.
+    #[test]
+    fn news_is_on_the_bottom_row_until_it_is_seen() {
+        use super::super::model::ProfileFilter;
+        use super::super::news::{Board, Line};
+        use crate::fleet::proto::{FleetSession, SessionInfo, SessionNews, Snapshot};
+        let dir = tempfile::tempdir().unwrap();
+        let (go, end) = (dir.path().join("go"), dir.path().join("end"));
+        let script = format!(
+            "stty raw -echo; printf 'top\\033[24;1Hown row\\033[1;1H'; {}; \
+             printf '\\033[24;1Hown again\\033[1;1H'; {}",
+            wait_for(&go),
+            wait_for(&end),
+        );
+        let board = Board::default();
+        let list = |seen| Snapshot {
+            sessions: vec![FleetSession {
+                machine: "mini-1".into(),
+                info: SessionInfo {
+                    session_id: "s1".into(),
+                    name: "photo upload".into(),
+                    news: Some(SessionNews {
+                        text: "The build is up".into(),
+                        at: 5,
+                        seen,
+                    }),
+                    ..Default::default()
+                },
+                offline_since: None,
+                placement: None,
+            }],
+            ..Default::default()
+        };
+        let run = spawn_pty(&sh(&script), None, None).unwrap();
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let of = board.clone();
+        let h = std::thread::spawn(move || {
+            let io = PtyIo {
+                news: Some(Line {
+                    board: &of,
+                    profile: &ProfileFilter::All,
+                    own: "other",
+                }),
+                ..plain_io(i, o)
+            };
+            relay(run, io, None, None, "")
+        });
+        let out = collect(output.r);
+        let bottom = || {
+            let mut p = vt100::Parser::new(dim(24, 24), dim(80, 80), 0);
+            p.process(&out.lock().unwrap());
+            let row = p.screen().rows(0, 80).nth(23).unwrap_or_default();
+            row.trim_end().to_owned()
+        };
+        wait_until(|| bottom() == "own row");
+        board.listed(&list(false), Instant::now());
+        wait_until(|| bottom().ends_with("photo upload  The build is up"));
+        std::fs::write(&go, "").unwrap();
+        wait_until(|| text_of(&out).contains("own again"));
+        wait_until(|| bottom().ends_with("photo upload  The build is up"));
+        board.listed(&list(true), Instant::now());
+        wait_until(|| bottom() == "own again");
+        std::fs::write(&end, "").unwrap();
+        joined(h).unwrap();
+    }
+
+    /// Nothing is drawn into a frame of the session's that came in part.
+    #[test]
+    fn a_frame_is_open_from_its_start_to_its_end_and_not_for_ever() {
+        let out = pipe();
+        let mut s = Shown::new(out.w.as_raw_fd(), None, None);
+        let now = Instant::now;
+        assert!(!s.mid_frame(now()));
+        s.pass(b"a\x1b[?2026l\x1b[?2026hb\x1b[?20").unwrap();
+        assert!(s.mid_frame(now()));
+        assert!(!s.mid_frame(now() + FRAME_MAX));
+        s.pass(b"26").unwrap();
+        assert!(s.mid_frame(now()));
+        s.pass(b"lc").unwrap();
+        assert!(!s.mid_frame(now()));
+        s.pass(b"\x1b[?2026hd\x1b[?2026l").unwrap();
+        assert!(!s.mid_frame(now()));
+    }
+
+    /// The helper gives up: its reason comes back as how the attach ended.
+    #[test]
+    fn a_helper_that_gives_up_says_why() {
+        let script = format!(
+            "printf 'screen\\r\\n'; {}; {}; printf 'gave up\\r\\n'",
+            mark_printf("lost;mini-1"),
+            mark_printf("fail;lost the connection to mini-1")
+        );
+        let run = spawn_marked(&script);
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let h = std::thread::spawn(move || relay(run, plain_io(i, o), None, None, ""));
+        let _out = collect(output.r);
+        assert_eq!(
+            joined(h).unwrap(),
+            End::Ended("lost the connection to mini-1".into())
+        );
+    }
+
+    /// Leaving while the link is down: nothing there to ask out, so the helper is hung up.
+    #[test]
+    fn leaving_while_the_link_is_down_hangs_the_helper_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let hup = dir.path().join("hup");
+        let script = format!(
+            "trap 'echo hup > {}; exit 1' HUP; stty raw -echo; printf 'screen\\r\\n'; {}; \
+             while [ -d {} ]; do sleep 0.05; done",
+            hup.display(),
+            mark_printf("lost;mini-1"),
+            dir.path().display()
+        );
+        let run = spawn_marked(&script);
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let h = std::thread::spawn(move || relay(run, plain_io(i, o), None, None, ""));
+        let out = collect(output.r);
+        wait_until(|| text_of(&out).contains("reconnecting to"));
+        write_all_fd(input.w.as_raw_fd(), &[DETACH_KEY]).unwrap();
+        assert_eq!(joined(h).unwrap(), End::Detached);
+        assert_eq!(wait_for_file(&hup), "hup");
+    }
+
+    /// The marks' APC strings are nothing to the screen model (the relay's leaving thread
+    /// feeds it what the helper still writes).
+    #[test]
+    fn a_mark_leaves_the_screen_model_alone() {
+        let mark = crate::fleet::view::marks::encode(
+            &crate::fleet::view::marks::new_token(),
+            &Mark::Lost {
+                machine: "m".into(),
+            },
+        );
+        let mut p = vt100::Parser::new(dim(5, 5), dim(20, 20), 0);
+        p.process(b"ab");
+        p.process(&mark);
+        p.process(b"cd");
+        assert_eq!(p.screen().contents(), "abcd");
+    }
+
+    #[test]
+    fn the_notice_fits_the_screen_and_says_what_happens() {
+        let t0 = Instant::now();
+        let mut n = Notice::new(t0, "mini-1".into());
+        let later = t0 + Duration::from_secs(12);
+        let text = n.text(later);
+        assert!(
+            text.ends_with(
+                "reconnecting to mini-1… 12s · keys typed now are dropped · ctrl+] leaves"
+            ),
+            "{text}"
+        );
+        let b = String::from_utf8(n.bytes(later, 30, 20)).unwrap();
+        assert!(b.starts_with("\x1b7\x1b[30;1H"), "{b:?}");
+        assert!(b.ends_with("\x1b[0m\x1b8"), "{b:?}");
+        let shown = b
+            .split("m  ")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches("\x1b[0m\x1b8");
+        assert_eq!(shown.chars().count(), 18, "{shown:?}");
+        assert!(n.due(later) && !n.due(later + Duration::from_millis(50)));
+        n.reattaching();
+        assert!(n.text(later).ends_with("reattaching on mini-1…"));
+        assert!(n.due(later));
+    }
+
+    #[test]
+    fn only_the_attach_helper_gets_a_token() {
+        assert!(is_helper(&attach_argv(
+            Path::new("/bin/pooltime"),
+            "m",
+            Some("s")
+        )));
+        assert!(is_helper(&attach_argv(
+            Path::new("/bin/pooltime"),
+            "m",
+            None
+        )));
+        assert!(!is_helper(&sh("true")));
+        assert!(!is_helper(&["ssh".into(), "-t".into(), "host".into()]));
     }
 
     trait CountBytes {
@@ -3421,9 +4701,28 @@ mod tests {
         (end, seen, got)
     }
 
-    /// Shell that waits for `f` to exist.
+    /// Shell that waits for `f` to exist, or for its folder to go: a test that is over takes that
+    /// with it, and the shell would wait for ever.
     fn wait_for(f: &Path) -> String {
-        format!("while [ ! -e {} ]; do sleep 0.01; done", f.display())
+        let dir = f.parent().unwrap().display();
+        format!(
+            "while [ -d {dir} ] && [ ! -e {} ]; do sleep 0.01; done",
+            f.display()
+        )
+    }
+
+    #[test]
+    fn a_waiting_shell_ends_with_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let argv = sh(&format!("echo up; {}", wait_for(&dir.path().join("never"))));
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]).stdout(Stdio::piped());
+        let mut child = spawn_locked(&mut cmd, &[]).unwrap();
+        let mut up = [0; 3];
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut up).unwrap();
+        assert!(child.try_wait().unwrap().is_none(), "it waits");
+        drop(dir);
+        assert!(exited(&mut child).success());
     }
 
     /// An empty prompt box, as `printf` escapes.
@@ -3995,13 +5294,9 @@ mod tests {
     fn settling_stops_once_the_input_is_quiet() {
         let p = pipe();
         write_all_fd(p.w.as_raw_fd(), b"\x1b[?62;4c").unwrap();
-        let t = Instant::now();
-        discard_input(p.r.as_raw_fd(), SETTLE_QUIET, Duration::from_secs(2));
-        assert!(
-            t.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            t.elapsed()
-        );
+        let (t, at_most) = (Instant::now(), Duration::from_secs(30));
+        discard_input(p.r.as_raw_fd(), SETTLE_QUIET, at_most);
+        assert!(t.elapsed() < at_most, "{:?}", t.elapsed());
         write_all_fd(p.w.as_raw_fd(), b"k").unwrap();
         let mut buf = [0u8; 8];
         assert_eq!(

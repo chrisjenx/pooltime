@@ -64,7 +64,7 @@ class AskOrReplyTest {
         rule.setContent {
             PooltimeTheme(theme) {
                 Box(Modifier.width(411.dp)) {
-                    AskOrReply(question, plan, busy = false, onLink = {}, onAnswer = {}, startFolded = startFolded, onReplyInChat = { replied++ }) { showField, top ->
+                    AskOrReply(question, plan, busy = false, onLink = {}, onAnswer = { _, _ -> }, startFolded = startFolded, onReplyInChat = { replied++ }) { showField, top ->
                         composer(showField, top)
                     }
                 }
@@ -128,11 +128,11 @@ class AskOrReplyTest {
                     // Another session's screen replaces this one, as opening it from the list does.
                     if (session == "s1") {
                         AskOrReply(
-                            ask(), null, busy = false, onLink = {}, onAnswer = {},
+                            ask(), null, busy = false, onLink = {}, onAnswer = { _, _ -> },
                             savedPicks = { saved[it] }, onPicks = { saved[it.callId] = it },
                         ) { showField, top -> composer(showField, top) }
                     } else {
-                        AskOrReply(null, null, busy = false, onLink = {}, onAnswer = {}) { showField, top -> composer(showField, top) }
+                        AskOrReply(null, null, busy = false, onLink = {}, onAnswer = { _, _ -> }) { showField, top -> composer(showField, top) }
                     }
                 }
             }

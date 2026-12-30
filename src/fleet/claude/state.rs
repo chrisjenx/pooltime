@@ -5,10 +5,15 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::activity::is_wake_kind;
+use crate::fleet::proto::SessionStatus;
+
 #[derive(Debug, Default, PartialEq)]
 pub struct JobState {
     pub detail: Option<String>,
     pub needs: Option<String>,
+    /// `output.result`: what a finished turn came to, in a line.
+    pub result: Option<String>,
     pub color: Option<String>,
     pub worktree_branch: Option<String>,
     pub cli_version: Option<String>,
@@ -30,8 +35,22 @@ pub struct JobState {
     /// `resumeSessionId`: the transcript the job runs now, which a resume or compaction moves to
     /// a new id (and which `claude agents` reports while the job runs).
     pub resume_session_id: Option<String>,
+    /// Ids the session's conversation had before a move brought it here under its first id
+    /// ([`super::jobfiles::set_former_ids`]; pooltime's own file, not in `state.json`).
+    pub former_ids: Vec<String>,
     /// `inFlight`: what the session started that is still pending.
     pub in_flight: Option<InFlight>,
+    /// The shells `fan` lists as running.
+    pub shells: Vec<Shell>,
+    /// `fan` lists something running that is no shell (a subagent, say).
+    pub others_run: bool,
+    /// `respawnFlags`: the flags a restart of the job runs with (`--model`, `--effort`, …;
+    /// Claude Code keeps the session's own model and effort picks there).
+    pub respawn_flags: Vec<String>,
+    /// `providerEnv.CLAUDE_CODE_EFFORT_LEVEL`: an effort the environment fixes.
+    pub effort_env: Option<String>,
+    /// `queuedPrompt` is set: a message the session gets when it next starts.
+    pub queued_prompt: bool,
 }
 
 /// `inFlight` of `state.json`: background work and wake-ups a session has pending.
@@ -45,6 +64,52 @@ pub struct InFlight {
     pub monitors: u32,
     /// Kinds of the pending tasks (`local_agent`, `local_bash`, `mcp_task`, `session_cron`…).
     pub kinds: Vec<String>,
+}
+
+/// A running shell of a session, from `fan` in `state.json`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shell {
+    pub id: String,
+    /// Its command on one line, cut with `…` when it is long.
+    pub label: String,
+    /// Unix milliseconds the command started.
+    pub started_at: u64,
+}
+
+/// The shells of a session whose process runs, for the agent
+/// ([`crate::fleet::agent::shell_waits`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Background {
+    pub shells: Vec<Shell>,
+    /// No turn runs, and nothing is pending but these shells (one at least) and wake-ups.
+    pub only_shells: bool,
+}
+
+/// The running shells of `fan`, and whether anything else in it runs. Its to-dos are plans, not
+/// work that runs.
+fn fan(v: Option<&Value>) -> (Vec<Shell>, bool) {
+    let (mut shells, mut others) = (Vec::new(), false);
+    for e in v.and_then(Value::as_array).into_iter().flatten() {
+        let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or_default();
+        if !e.is_object() || e.get("doneAt").is_some_and(|d| !d.is_null()) {
+            continue;
+        }
+        match text("kind") {
+            "todo" => {}
+            "shell" => {
+                let started_at = e.get("startedAt").and_then(Value::as_u64);
+                if let (false, Some(started_at)) = (text("id").is_empty(), started_at) {
+                    shells.push(Shell {
+                        id: text("id").to_owned(),
+                        label: text("label").to_owned(),
+                        started_at,
+                    });
+                }
+            }
+            _ => others = true,
+        }
+    }
+    (shells, others)
 }
 
 fn in_flight(v: &Value) -> Option<InFlight> {
@@ -88,9 +153,15 @@ pub fn parse(text: &str) -> Option<JobState> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    let (shells, others_run) = fan(obj.get("fan"));
     Some(JobState {
+        shells,
+        others_run,
         detail: s("detail"),
         needs: s("needs"),
+        result: (obj.get("output").and_then(|o| o.get("result")?.as_str()))
+            .filter(|r| !r.trim().is_empty())
+            .map(str::to_owned),
         color: s("color"),
         worktree_branch: s("worktreeBranch"),
         cli_version: s("cliVersion"),
@@ -105,16 +176,59 @@ pub fn parse(text: &str) -> Option<JobState> {
             .filter(|p| p.is_absolute()),
         session_id: s("sessionId"),
         resume_session_id: s("resumeSessionId"),
+        former_ids: Vec::new(),
         in_flight: obj.get("inFlight").and_then(in_flight),
+        respawn_flags: obj
+            .get("respawnFlags")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        effort_env: obj
+            .get("providerEnv")
+            .and_then(|e| e.get("CLAUDE_CODE_EFFORT_LEVEL"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        queued_prompt: s("queuedPrompt").is_some(),
     })
 }
 
 impl JobState {
-    /// Whether `id` is this job's session: its stable `sessionId` or the transcript it runs now.
+    /// Its shells, while a process of the session runs with `status`.
+    pub fn background(&self, status: SessionStatus) -> Background {
+        // Claude Code calls a session busy while only its shells run, too: `tempo` tells them
+        // apart.
+        let turn = match self.tempo.as_deref() {
+            Some(tempo) => tempo == "active",
+            None => status == SessionStatus::Busy,
+        };
+        let pending = self.in_flight.as_ref().is_some_and(|f| {
+            let is_shell = |k: &str| k.contains("bash") || k.contains("shell");
+            let wakes = f.kinds.iter().any(|k| is_wake_kind(k));
+            f.queued > 0
+                || f.monitors > 0
+                // `tasks` counts the wake-ups too.
+                || (f.tasks as usize > self.shells.len().max(1) && !wakes)
+                || f.kinds.iter().any(|k| !is_wake_kind(k) && !is_shell(k))
+        });
+        Background {
+            only_shells: !self.shells.is_empty() && !turn && !pending && !self.others_run,
+            shells: self.shells.clone(),
+        }
+    }
+
+    /// Whether `id` is this job's session: its stable `sessionId`, the transcript it runs now,
+    /// or one it ran before a move.
     pub fn names(&self, id: &str) -> bool {
         !id.is_empty()
             && (self.session_id.as_deref() == Some(id)
-                || self.resume_session_id.as_deref() == Some(id))
+                || self.resume_session_id.as_deref() == Some(id)
+                || self.former_ids.iter().any(|f| f == id))
     }
 }
 
@@ -134,7 +248,9 @@ pub fn owner<'a>(session_id: &str, jobs: impl Iterator<Item = &'a str>) -> Optio
 pub fn read(config_dir: &Path, job_id: &str) -> Option<JobState> {
     let job = super::jobfiles::job_path(config_dir, job_id)?;
     let text = std::fs::read_to_string(job.join("state.json")).ok()?;
-    parse(&text)
+    let mut state = parse(&text)?;
+    state.former_ids = super::jobfiles::former_ids(&job);
+    Some(state)
 }
 
 /// `jobs/<id>/stateOrder`: the millisecond stamp Claude Code lists a session by inside its group.
@@ -189,6 +305,9 @@ mod tests {
         .unwrap();
         assert_eq!(s.detail.as_deref(), Some("Editing foo.rs"));
         assert_eq!(s.needs.as_deref(), Some("Which branch?"));
+        assert_eq!(s.result, None);
+        let done = parse(r#"{"output":{"result":"Merged."}}"#).unwrap();
+        assert_eq!(done.result.as_deref(), Some("Merged."));
         assert_eq!(s.color.as_deref(), Some("green"));
         assert_eq!(s.worktree_branch.as_deref(), Some("feat/x"));
         assert_eq!(s.cli_version.as_deref(), Some("2.1.33"));
@@ -223,6 +342,81 @@ mod tests {
         );
         assert_eq!(parse(r#"{"inFlight":null}"#).unwrap().in_flight, None);
         assert_eq!(parse(r#"{"inFlight":[1]}"#).unwrap().in_flight, None);
+    }
+
+    #[test]
+    fn running_shells_come_from_fan() {
+        let s = parse(
+            r#"{"fan":[
+                {"id":"b1","kind":"shell","label":"./wait.sh","startedAt":1000},
+                {"id":"b2","kind":"shell","label":"make","startedAt":1000,"doneAt":2000},
+                {"id":"t1","kind":"todo","label":"Write it","startedAt":1000}]}"#,
+        )
+        .unwrap();
+        let shell = Shell {
+            id: "b1".into(),
+            label: "./wait.sh".into(),
+            started_at: 1000,
+        };
+        assert_eq!((s.shells, s.others_run), (vec![shell], false));
+        let s = parse(r#"{"fan":[{"id":"a1","kind":"agent","label":"x","startedAt":1}]}"#);
+        assert!(s.unwrap().others_run);
+    }
+
+    #[test]
+    fn a_missing_or_odd_fan_is_no_shells() {
+        for fan in [
+            "null",
+            "3",
+            "{}",
+            r#"[4,null,"x",{"kind":"shell","label":"no id","startedAt":1}]"#,
+            r#"[{"id":"b1","kind":"shell","label":"no start"}]"#,
+            r#"[{"id":7,"kind":"shell","startedAt":"soon"}]"#,
+        ] {
+            let s = parse(&format!(r#"{{"detail":"d","fan":{fan}}}"#)).unwrap();
+            assert_eq!(s.shells, [], "{fan}");
+            assert_eq!(s.detail.as_deref(), Some("d"), "{fan}");
+        }
+        assert_eq!(parse("{}").unwrap().shells, []);
+    }
+
+    #[test]
+    fn only_shells_run_when_no_turn_does_and_nothing_else_is_pending() {
+        const SHELL: &str = r#"{"id":"b1","kind":"shell","label":"x","startedAt":1}"#;
+        let only = |status, tempo: &str, fan: &str, in_flight: &str| {
+            let text = format!(r#"{{"tempo":"{tempo}","fan":[{fan}],"inFlight":{in_flight}}}"#);
+            parse(&text).unwrap().background(status).only_shells
+        };
+        use SessionStatus::{Busy, Idle};
+        let one = r#"{"tasks":1,"queued":0,"kinds":["local_bash"],"drainableMonitors":0}"#;
+        assert!(only(Idle, "idle", SHELL, one));
+        assert!(only(Idle, "idle", SHELL, "null"));
+        // A wake-up is no work, and neither is a to-do.
+        let cron = r#"{"tasks":2,"kinds":["local_bash","session_cron"]}"#;
+        assert!(only(Idle, "idle", SHELL, cron));
+        let todo = format!(r#"{SHELL},{{"id":"t","kind":"todo","label":"x","startedAt":1}}"#);
+        assert!(only(Idle, "idle", &todo, one));
+
+        // Claude Code 2.1.358 lists a session as busy while only its shell runs; `tempo` tells.
+        assert!(only(Busy, "idle", SHELL, one));
+        assert!(!only(Busy, "active", SHELL, one));
+        assert!(!only(Busy, "", SHELL, one));
+        assert!(!only(Idle, "active", SHELL, one));
+        assert!(!only(Idle, "idle", "", one));
+        let two = format!("{SHELL},{}", SHELL.replace("b1", "b2"));
+        let both = r#"{"tasks":2,"kinds":["local_bash"]}"#;
+        assert!(only(Idle, "idle", &two, both));
+        assert!(!only(Idle, "idle", &two, &both.replace('2', "3")));
+        let agent = format!(r#"{SHELL},{{"id":"a","kind":"agent","label":"x","startedAt":1}}"#);
+        assert!(!only(Idle, "idle", &agent, one));
+        for other in [
+            r#"{"tasks":2,"kinds":["local_bash"]}"#,
+            r#"{"tasks":2,"kinds":["local_bash","local_agent"]}"#,
+            r#"{"tasks":1,"queued":1,"kinds":["local_bash"]}"#,
+            r#"{"tasks":1,"kinds":["local_bash"],"drainableMonitors":1}"#,
+        ] {
+            assert!(!only(Idle, "idle", SHELL, other), "{other}");
+        }
     }
 
     #[test]

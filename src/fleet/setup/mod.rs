@@ -13,6 +13,7 @@
 //! (`pooltime agent share --server --join`) and has the fleet server's secrets delivered into
 //! the profile it serves (`--secrets-profile <its id>`), so a new machine comes up with the
 //! fleet's Claude settings, memory, MCP servers (and the broker's sign-ins) and secrets.
+//! On every Mac, a `light` one too, it first asks whether the machine may use the fleet's secrets.
 //! `--no-share` / `--no-secrets` (or `POOLTIME_SETUP_NO_SHARE=1` / `POOLTIME_SETUP_NO_SECRETS=1`
 //! before `sh`) leave either off.
 //!
@@ -155,7 +156,7 @@ impl SetupOptions {
         if self.no_share && !self.light() {
             off.push("share");
         }
-        if self.no_secrets && !self.light() {
+        if self.no_secrets {
             off.push("secrets");
         }
         off.join(" ")
@@ -173,7 +174,12 @@ impl SetupOptions {
             Some(id) => format!("has the fleet server's secrets delivered into {id}"),
             None => "leaves secrets delivery off".to_owned(),
         };
-        format!("{share} and {secrets}")
+        let login = if self.no_secrets {
+            ""
+        } else {
+            "; on a Mac it asks first whether it may use the fleet's secrets"
+        };
+        format!("{share} and {secrets}{login}")
     }
 }
 

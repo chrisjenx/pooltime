@@ -2,18 +2,37 @@ name: Claude Code compat
 
 # The latest Claude Code release against what fleet mode depends on (tests/it/claude_compat.rs): the
 # internals the agent reads, `claude attach` and `claude agents` through the view's relay, and the
-# slash command list the view ships. Daily, on demand, and on PRs that touch those parts.
+# slash command list the view ships; and real sessions moved between two agents
+# and replied to, and going on after a power cut (tests/it/move_e2e.rs). Daily, on demand, and on PRs that touch those parts: Linux on every push,
+# macOS once the PR is ready for review (macOS runners are few), so mark it ready when the work is
+# done and merge when this is green. Going from draft to ready starts it.
 on:
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "src/fleet/claude/**"
       - "src/fleet/view/relay.rs"
       - "src/fleet/view/cc_commands.json"
+      - "src/fleet/agent/moves/**"
+      - "src/fleet/agent/resume.rs"
+      - "src/fleet/agent/resume/**"
+      - "src/fleet/agent/dialogs.rs"
+      - "src/fleet/agent/replies.rs"
+      - "src/cli/dialog_hook.rs"
+      - "src/fleet/server/moves.rs"
       - "tests/it/claude_compat.rs"
+      - "tests/it/move_e2e.rs"
+      - "tests/it/move_e2e/**"
       - ".github/workflows/claude-compat.yml"
+
+# A newer push to the same pull request cancels its older run (see ci.yml); scheduled and manual
+# runs are each their own group.
+concurrency:
+  group: compat-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -26,15 +45,17 @@ jobs:
   compat:
     name: compat (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-latest]
+        os: ${{ fromJSON(github.event.pull_request.draft && '["ubuntu-latest"]' || '["macos-latest","ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: install Claude Code
         run: |
           curl -fsSL https://claude.ai/install.sh | bash
@@ -43,25 +64,45 @@ jobs:
         id: version
         run: echo "claude=$(claude --version | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: compat test
+        id: compat
         run: cargo test --test it claude_compat -- --nocapture
         env:
           POOLTIME_CLAUDE_COMPAT: "1"
           POOLTIME_CC_COMMANDS_OUT: ${{ runner.temp }}/cc_commands.json
+      - name: move end-to-end tests
+        id: move_e2e
+        if: ${{ !cancelled() }}
+        run: cargo test --test it move_e2e -- --nocapture --test-threads 4
+        env:
+          POOLTIME_MOVE_E2E: "1"
       - name: upload the slash commands found
-        if: failure()
+        if: failure() && steps.compat.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cc_commands-${{ matrix.os }}
           path: ${{ runner.temp }}/cc_commands.json
           if-no-files-found: ignore
-      - name: open an issue
-        if: failure() && github.event_name == 'schedule'
+      # One issue per failing step (each deduped by its own title). The compat one also covers a
+      # job that failed before its tests ran.
+      - name: open an issue for the compat test
+        if: failure() && github.event_name == 'schedule' && steps.compat.outcome != 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           CLAUDE_VERSION: ${{ steps.version.outputs.claude }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          title="Claude Code ${CLAUDE_VERSION:-latest} breaks fleet mode (${{ matrix.os }})"
+          title="Claude Code ${CLAUDE_VERSION:-latest} breaks fleet mode: compat test (${{ matrix.os }})"
           if ! gh issue list --state open --search "in:title \"$title\"" --json number -q '.[0].number' | grep -q .; then
-            gh issue create --title "$title" --body "The compat test failed: $RUN_URL. When only the slash commands changed, the run's cc_commands artifact is the new src/fleet/view/cc_commands.json."
+            gh issue create --title "$title" --body "The compat test step (tests/it/claude_compat.rs) failed, or the job failed before it ran: $RUN_URL. When only the slash commands changed, the run's cc_commands artifact is the new src/fleet/view/cc_commands.json."
+          fi
+      - name: open an issue for the move end-to-end tests
+        if: failure() && github.event_name == 'schedule' && steps.move_e2e.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLAUDE_VERSION: ${{ steps.version.outputs.claude }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Claude Code ${CLAUDE_VERSION:-latest} breaks session moves: move end-to-end tests (${{ matrix.os }})"
+          if ! gh issue list --state open --search "in:title \"$title\"" --json number -q '.[0].number' | grep -q .; then
+            gh issue create --title "$title" --body "The move end-to-end tests step (tests/it/move_e2e.rs) failed: $RUN_URL. A failing test prints the server's moves and both agents' state and logs. A Claude Code outside the range moving is tested on fails at the move's check, which names the range."
           fi

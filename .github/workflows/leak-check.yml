@@ -1,0 +1,82 @@
+name: Leak check
+
+# This repository is public: stop secrets and private information before they land.
+# - gitleaks: credentials in any commit a PR adds (or a push to main brings), with the default
+#   rules plus `.gitleaks.toml` (pooltime keys, allowlisted test fixtures).
+# - leak check: the lines a PR adds, checked by `scripts/check-private-info.sh` for private
+#   addresses, home paths, emails, MAC addresses, JWTs, random-looking strings and the owner's
+#   private terms (the `PRIVATE_TERMS` secret, one term per line). Run it locally with
+#   `scripts/check-private-info.sh --staged`.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: install gitleaks
+        run: |
+          cd "$RUNNER_TEMP"
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSLo "$tarball" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball"
+          echo "$GITLEAKS_SHA256  $tarball" | sha256sum -c -
+          tar -xzf "$tarball" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: scan new commits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # A new branch or a force push has no usable `before`: scan the pushed commit alone.
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE="$HEAD~1"
+          fi
+          gitleaks git --config .gitleaks.toml --redact --no-banner --verbose \
+            --log-opts="$BASE..$HEAD" .
+
+  leak-check:
+    name: leak check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: check tests
+        run: sh scripts/tests/check-private-info-test.sh
+      - name: shellcheck
+        run: shellcheck scripts/check-private-info.sh scripts/tests/check-private-info-test.sh
+      - name: private information in added lines
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Secrets reach pushes and same-repository PRs, so a missing PRIVATE_TERMS fails there.
+          # Fork and Dependabot PRs get no secrets: they warn and run the generic checks only.
+          REQUIRE_TERMS: ${{ github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
+        run: |
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE="$HEAD~1"
+          fi
+          set -- --base "$BASE"
+          if [ "$REQUIRE_TERMS" = true ]; then
+            set -- "$@" --require-terms
+          fi
+          scripts/check-private-info.sh "$@"

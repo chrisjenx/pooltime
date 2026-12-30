@@ -66,6 +66,8 @@ class BrowserViewModelTest {
 
                 override suspend fun write(bytes: ByteArray) {}
 
+                override suspend fun finish() {}
+
                 override fun close() {}
             })
         }
