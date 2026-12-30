@@ -18,6 +18,7 @@ mod allow;
 mod flags;
 mod lists;
 mod news;
+mod plans;
 mod replies;
 mod upgrade;
 
@@ -1850,7 +1851,7 @@ fn nothing_is_sent_to_a_session_whose_machine_is_offline() {
     let why = super::refuse_offline(&Action::Stop(s.clone()), &a).unwrap();
     assert!(why.starts_with("mini-04 is offline"), "{why}");
     a = App::new(Some("mini-04".into()));
-    let why = super::refuse_offline(&Action::Reply(s, "hi".into(), vec![]), &a).unwrap();
+    let why = super::refuse_offline(&Action::Reply(s, "hi".into(), vec![], None), &a).unwrap();
     assert!(why.starts_with("this machine's agent is not"), "{why}");
 }
 

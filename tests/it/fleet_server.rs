@@ -3796,7 +3796,7 @@ fn dialog_hook() -> String {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks/hooks.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let hook = &v["hooks"]["PermissionRequest"][0];
-    assert_eq!(hook["matcher"], "AskUserQuestion");
+    assert_eq!(hook["matcher"], "AskUserQuestion|ExitPlanMode");
     hook["hooks"][0]["command"].as_str().unwrap().to_owned()
 }
 
@@ -4008,7 +4008,7 @@ fn the_hook_beside_any_prompt_is_one_that_an_older_pooltime_refuses() {
     }
     let of = |m: &str, said: &str| (m.to_owned(), said.to_owned());
     let want = [
-        of("AskUserQuestion", "yes\n"),
+        of("AskUserQuestion|ExitPlanMode", "yes\n"),
         of("EnterWorktree", "yes\n"),
         // Every tool but the two whose prompt takes more than a yes.
         of("^(?!AskUserQuestion$|ExitPlanMode$)", ""),
@@ -4093,7 +4093,7 @@ fn the_plugin_makes_claude_code_write_an_open_dialog_down() {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks/hooks.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let hook = &v["hooks"]["PreToolUse"][0];
-    assert_eq!(hook["matcher"], "AskUserQuestion");
+    assert_eq!(hook["matcher"], "AskUserQuestion|ExitPlanMode");
     let command = hook["hooks"][0]["command"].as_str().unwrap();
     let out = procs::output(Command::new("/bin/sh").args(["-c", command]).env_clear());
     let said = (out.status.code(), out.stdout.len(), out.stderr.len());

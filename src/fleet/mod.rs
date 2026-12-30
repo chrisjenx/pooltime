@@ -15,6 +15,7 @@ pub mod launcher;
 pub mod looks;
 pub mod onboard;
 pub mod peers;
+pub mod plan;
 pub mod prompt;
 pub mod prompt_kind;
 pub mod proto;

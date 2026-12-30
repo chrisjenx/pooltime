@@ -576,7 +576,6 @@ impl ClaudeCli {
             config_dir: dir.clone(),
             session_id: session_id.to_owned(),
             job_id: job_id.clone(),
-            dialog: dialog.map(|to| to.id.to_owned()),
         });
         let mut delivery = self
             .deliver(

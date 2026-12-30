@@ -640,7 +640,6 @@ mod tests {
             config_dir: cfg.path().to_path_buf(),
             session_id: "s-1".into(),
             job_id: "aacb3435".into(),
-            dialog: None,
         };
         let words = Words {
             text: "Yes.",

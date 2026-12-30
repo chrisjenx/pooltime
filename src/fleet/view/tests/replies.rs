@@ -100,7 +100,7 @@ fn a_reply_does_not_go_along_to_a_session_at_a_prompt() {
     key(&mut a, KeyCode::Char(' '));
     assert_eq!((a.peek, a.reply.text.as_str()), (true, "yes"));
     match key(&mut a, KeyCode::Enter) {
-        Action::Reply(s, text, _) => {
+        Action::Reply(s, text, _, _) => {
             assert_eq!((on(&a), &*s.info.name, &*text), ("cards", "Cards", "yes"))
         }
         x => panic!("{x:?}"),
@@ -119,7 +119,7 @@ fn each_session_has_its_own_reply_with_its_images() {
     a.add_image("/two.png".into(), Instant::now());
     go(&mut a, "cards");
     let sent = |a: &mut App| match key(a, KeyCode::Enter) {
-        Action::Reply(s, text, images) => (s.info.session_id, text, images),
+        Action::Reply(s, text, images, _) => (s.info.session_id, text, images),
         x => panic!("{x:?}"),
     };
     let want = |id: &str, n: &str| {
@@ -484,7 +484,7 @@ fn a_reply_is_not_replaced_by_that_of_another_id() {
 /// What the view's loop does with a reply: it is on its way, under this number.
 fn sends(a: &mut App) -> u64 {
     match key(a, KeyCode::Enter) {
-        Action::Reply(s, text, images) => {
+        Action::Reply(s, text, images, _) => {
             assert!(a.reply.is_empty());
             a.reply_sent(&s, &text, &images)
         }
@@ -521,7 +521,7 @@ fn a_reply_that_was_not_delivered_is_back_with_its_images_and_why() {
     assert!(seen_in(&a, 60).contains(why));
     // Sent again, with its image.
     match key(&mut a, KeyCode::Enter) {
-        Action::Reply(s, text, images) => {
+        Action::Reply(s, text, images, _) => {
             assert_eq!((&*s.info.name, &*text), ("Cards", "look [Image #1]!"));
             assert_eq!(images, [(1, "/one.png".into())]);
             let n = a.reply_sent(&s, &text, &images);

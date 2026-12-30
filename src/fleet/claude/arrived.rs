@@ -30,7 +30,7 @@ const OTHERS_FOR: u64 = 24 * 60 * 60 * 1000;
 pub(crate) const PLAN: &str = "ExitPlanMode";
 /// How the result of an approved plan begins, and what comes before the owner's own words in that
 /// of a refused call (Claude Code 2.1.358).
-const APPROVED: &str = "User has approved";
+pub(crate) const APPROVED: &str = "User has approved";
 const REFUSED: &str = "the user said:";
 
 /// Another reply the session has.
@@ -387,6 +387,11 @@ pub(crate) fn letters(text: &str) -> String {
     }
 }
 
+/// Whether `text` says yes to a plan and nothing else, by its words alone.
+pub(crate) fn says_yes(text: &str) -> bool {
+    Words::of(text).approve()
+}
+
 /// Whether a message is a person's: Claude Code says so, or says nothing.
 fn theirs(origin: &Value) -> bool {
     let kind = origin.get("kind").and_then(Value::as_str);
@@ -394,7 +399,7 @@ fn theirs(origin: &Value) -> bool {
 }
 
 /// The text of a message's content, or of its blocks.
-fn said(content: &Value) -> String {
+pub(super) fn said(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(parts) => {

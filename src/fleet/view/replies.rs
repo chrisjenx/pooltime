@@ -1,6 +1,7 @@
 //! The reply in the peek box belongs to the session it was begun for. When the cursor goes to another
 //! one it is put away, and it is there again once the cursor is back.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,16 @@ pub(super) struct Replies {
     back: HashMap<String, Back>,
     /// How many were sent.
     count: u64,
+    /// What the peek box showed last, and what it showed when the open reply was begun.
+    pub(super) drawn: RefCell<Option<Shown>>,
+    begun: Option<Shown>,
+}
+
+/// A session in the peek box, and the plan of it that could be read there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Shown {
+    pub session: String,
+    pub plan: Option<String>,
 }
 
 /// A reply on its way.
@@ -296,6 +307,44 @@ impl App {
         self.replies.away = all.collect();
     }
 
+    /// The plan of `s` that the open reply is for, if any. `Err`: why it isn't sent, for the owner to look
+    /// again: a yes to one plan must not go to another one that came up meanwhile, nor to one that
+    /// was not on the screen, and none of them is a message.
+    pub(super) fn reply_plan(&mut self, s: &FleetSession) -> Result<Option<String>, String> {
+        let now = Shown {
+            session: s.info.session_id.clone(),
+            plan: s.info.plan.as_ref().map(|p| p.id.clone()),
+        };
+        let name = &s.info.name;
+        if now.plan.is_some() && *self.replies.drawn.borrow() != Some(now.clone()) {
+            return Err(format!(
+                "not sent: the plan of {name} isn't on the screen; open the session to answer it"
+            ));
+        }
+        let begun = (self.replies.begun.as_ref()).filter(|b| b.session == now.session);
+        let begun = begun.and_then(|b| b.plan.clone());
+        if begun == now.plan {
+            return Ok(now.plan);
+        }
+        let why = match now.plan {
+            Some(_) => {
+                format!("not sent: {name} shows another plan than before; enter again to answer it")
+            }
+            None => format!(
+                "not sent: that plan of {name} is over; enter again to send it as a message"
+            ),
+        };
+        self.replies.begun = Some(now);
+        Err(why)
+    }
+
+    /// After a key or a paste: with a reply that was `empty` before, one is begun.
+    pub(super) fn reply_begins(&mut self, empty: bool) {
+        if empty && !self.reply.is_empty() {
+            self.replies.begun = self.replies.drawn.borrow().clone();
+        }
+    }
+
     /// `text` goes to `s` now. The number to say with what became of it ([`Self::reply_ended`]).
     pub(super) fn reply_sent(&mut self, s: &FleetSession, text: &str, images: &Images) -> u64 {
         let r = &mut self.replies;
@@ -360,7 +409,7 @@ impl App {
     /// `action` can't be done, and why.
     pub(super) fn refused(&mut self, action: Action, why: String, now: Instant) {
         match action {
-            Action::Reply(s, text, images) => {
+            Action::Reply(s, text, images, _) => {
                 let n = self.reply_sent(&s, &text, &images);
                 self.reply_ended(n, Ended::Back(why), now);
             }

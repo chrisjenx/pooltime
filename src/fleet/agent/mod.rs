@@ -25,6 +25,7 @@ pub mod moves;
 pub mod own_worktree;
 pub mod peer_settings;
 pub mod peers;
+pub mod plans;
 pub mod profiles;
 pub mod prompts;
 pub mod rename;

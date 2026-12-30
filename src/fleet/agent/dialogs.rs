@@ -201,6 +201,8 @@ pub struct Dialogs {
     held: Mutex<HashMap<String, Held>>,
     handed: Mutex<HashMap<String, Handed>>,
     hooks: AtomicU64,
+    /// Those beside a plan.
+    pub plans: super::plans::Plans,
     listening: AtomicBool,
 }
 
@@ -286,6 +288,7 @@ impl Dialogs {
     /// Say on each session which dialog of it a hook waits beside: one of them where hooks wait
     /// beside several, and that there are several.
     pub fn mark(&self, sessions: &mut [SessionInfo]) {
+        self.plans.mark(sessions);
         let held = self.held();
         for (id, h) in held.iter().filter(|(_, h)| h.give.is_some()) {
             if let Some(s) = sessions.iter_mut().find(|s| s.is(&h.session)) {
@@ -466,7 +469,7 @@ pub(super) async fn read(path: &Path) -> Option<DialogRows> {
 /// Which hooks are served: the others are let go at once.
 #[derive(Clone, Default)]
 pub struct Serves {
-    /// Those beside question dialogs (`[dialogs] answers`).
+    /// Those beside question dialogs and plans (`[dialogs] answers`).
     pub dialogs: bool,
     /// Those beside permission prompts (`[prompts] answers`, [`super::prompts`]), with the way to ask
     /// the fleet server for them.
@@ -609,13 +612,19 @@ async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &No
         }
         return;
     }
-    let hook = Hook {
-        hook,
-        again,
-        dialog,
-    };
     let its = (profiles, dirs, changed);
-    let answered = on.dialogs && beside(hook, &mut read, &mut write, its).await;
+    let answered = if !on.dialogs {
+        false
+    } else if crate::fleet::plan::text(&hook).is_some() {
+        super::plans::beside((hook, dialog), &mut read, &mut write, its).await
+    } else {
+        let hook = Hook {
+            hook,
+            again,
+            dialog,
+        };
+        beside(hook, &mut read, &mut write, its).await
+    };
     // Never said where this task is dropped, as the agent stops.
     if again && !answered {
         let _ = say(&mut write, &Word::LetGo).await;
@@ -824,7 +833,7 @@ impl Asks {
 
 /// Which session of the fleet a hook's input is from: `None` for one of a profile this agent doesn't
 /// serve, and for one no job runs. Blocking.
-fn whose(hook: &Value, dirs: Vec<PathBuf>) -> Option<Asked> {
+pub(super) fn whose(hook: &Value, dirs: Vec<PathBuf>) -> Option<Asked> {
     let text = |k: &str| hook.get(k).and_then(Value::as_str);
     let transcript = Path::new(text("transcript_path")?).canonicalize().ok()?;
     let (dir, projects) = dirs.into_iter().find_map(|d| {
@@ -1122,7 +1131,7 @@ pub(super) mod tests {
         }
 
         /// A hook that comes back when the agent stops, beside `dialog` if it says so.
-        async fn again(&self, input: &Value, dialog: Option<&str>) -> UnixStream {
+        pub async fn again(&self, input: &Value, dialog: Option<&str>) -> UnixStream {
             let hello = Hello {
                 hook: input.clone(),
                 says: false,
@@ -1144,7 +1153,7 @@ pub(super) mod tests {
         }
 
         /// The session as it is reported.
-        fn reported(&self) -> SessionInfo {
+        pub fn reported(&self) -> SessionInfo {
             let mut all = [SessionInfo {
                 session_id: self.sid.clone(),
                 ..SessionInfo::default()

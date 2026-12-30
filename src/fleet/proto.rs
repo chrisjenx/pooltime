@@ -710,6 +710,19 @@ pub struct PrInfo {
     pub lookup_error: String,
 }
 
+/// A plan that waits to be approved.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenPlan {
+    /// The id of its call.
+    pub id: String,
+    /// What it says, with credentials masked.
+    pub text: String,
+    /// `text` is only its start.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+}
+
 /// One Claude Code session on one machine. `session_id` is the identity; `job_id` is only valid
 /// on the machine that reports it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -818,6 +831,11 @@ pub struct SessionInfo {
     /// told, when it asks ([`Command::Prompts`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prompt_hooks: Vec<String>,
+    /// The plan it waits to have approved, where a hook waits beside that: a [`Command::Reply`] that
+    /// names it approves it with a plain yes, and sends it back with anything else. `None` where only
+    /// the session itself takes an answer, and from an older agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<OpenPlan>,
     /// The board of questions the session published for its owner. `None`: it has none, or an
     /// older agent.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -958,6 +976,7 @@ impl Default for SessionInfo {
             automated: None,
             dialog_hook: None,
             prompt_hooks: Vec::new(),
+            plan: None,
             board: None,
             dialog: None,
             dialog_ended: false,
@@ -2897,6 +2916,10 @@ pub const IMAGE_REFUSED: &str = "an image can't be taken";
 /// text would close it with only the first of its questions answered, and no hook waits beside it that
 /// takes each answer. Nothing was sent.
 pub const ONLY_THERE: &str = "these questions can only be answered in the session now";
+
+/// An agent's refusal of a [`Command::Reply`] for a plan that no hook waits beside: Claude Code would
+/// queue the words behind it. Nothing was sent.
+pub const PLAN_ONLY_THERE: &str = "this plan can only be answered in the session now";
 
 /// How an agent's answer begins to a command it was running when it stopped: it may have run.
 pub const INTERRUPTED: &str = "it was interrupted";

@@ -122,7 +122,7 @@ impl Source for FleetSource {
     }
 
     async fn reply(&self, session_id: &str, text: &str) -> anyhow::Result<String> {
-        done(self.client.reply(session_id, text, &[]).await?)
+        done(self.client.reply(session_id, text, &[], None).await?)
     }
 
     async fn stop(&self, session_id: &str) -> anyhow::Result<String> {

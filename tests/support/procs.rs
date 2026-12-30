@@ -32,9 +32,9 @@ pub fn assert(c: &mut Command) -> assert_cmd::assert::Assert {
     output(c.stdin(Stdio::null())).assert()
 }
 
-/// The command Claude Code runs beside an open question dialog, as the pooltime plugin has it.
+/// The command Claude Code runs beside an open question dialog and a plan, as the pooltime plugin has it.
 pub fn question_hook() -> String {
-    permission_hook("AskUserQuestion")
+    permission_hook("AskUserQuestion|ExitPlanMode")
 }
 
 /// The one beside a permission prompt.

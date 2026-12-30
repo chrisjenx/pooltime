@@ -1445,9 +1445,14 @@ pub fn at_a_prompt(info: &SessionInfo) -> bool {
     waits || !info.prompt_hooks.is_empty()
 }
 
+/// Whether it is at a plan that a reply can answer ([`SessionInfo::plan`]), with nothing in front.
+pub fn at_a_plan(info: &SessionInfo) -> bool {
+    info.plan.is_some() && info.prompt_hooks.is_empty()
+}
+
 /// Whether it is at one that nothing here can answer.
 pub fn only_there(info: &SessionInfo) -> bool {
-    info.prompt_hooks.is_empty() && at_a_prompt(info)
+    info.prompt_hooks.is_empty() && at_a_prompt(info) && !at_a_plan(info)
 }
 
 impl App {

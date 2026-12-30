@@ -771,7 +771,15 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         let keys = if app.reply.is_empty() {
             "enter to open · space to close"
         } else {
-            "enter to send · esc to close"
+            match app.selected_session() {
+                Some(s) if super::allow::at_a_plan(&s.info) => {
+                    match crate::fleet::plan::approves(&app.reply.text) {
+                        true => "enter to approve the plan · esc to close",
+                        false => "enter to send the plan back with this · esc to close",
+                    }
+                }
+                _ => "enter to send · esc to close",
+            }
         };
         let flag = flag.map(|f| format!(" · {f}")).unwrap_or_default();
         return format!("{keys}{flag} · ctrl+x to remove");
@@ -1103,6 +1111,39 @@ fn peek_body(
     (lines, unseen)
 }
 
+/// The plan that a reply answers, in at most `room` lines, and what it lacks then. `None` where nothing
+/// of it fits.
+fn plan_lines(
+    plan: &crate::fleet::proto::OpenPlan,
+    width: usize,
+    room: usize,
+) -> Option<Vec<Line<'static>>> {
+    let mut all = Vec::new();
+    for line in plan.text.lines() {
+        let line = line.replace(crate::fleet::looks::unseen, "");
+        let indent = line.chars().take_while(|c| c.is_whitespace()).count();
+        let indent = " ".repeat(indent.min(width / 3));
+        let said = super::model::wrap(&super::model::plain(&line), width - indent.len());
+        if said.is_empty() {
+            all.push(Line::default());
+        }
+        all.extend((said.into_iter()).map(|l| Line::from(format!("{indent}{l}"))));
+    }
+    let title = Line::styled("Plan to approve:", Style::new().fg(AMBER));
+    let room = room.checked_sub(1).filter(|r| *r >= 2)?;
+    if all.len() > room || plan.cut {
+        let left = all.len().saturating_sub(room - 1);
+        all.truncate(room - 1);
+        let more = match plan.cut {
+            true => "… it goes on: open the session to read all of it".to_owned(),
+            false => format!("… {left} more lines: open the session to read them"),
+        };
+        all.push(Line::styled(truncate(&more, width), Style::new().fg(AMBER)));
+    }
+    all.insert(0, title);
+    Some(all)
+}
+
 fn peek_block() -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
@@ -1110,12 +1151,15 @@ fn peek_block() -> Block<'static> {
         .padding(Padding::horizontal(1))
 }
 
-/// The peek box's reply line, wrapped like the bottom input.
-fn reply_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
+/// In the empty reply line under a plan.
+const PLAN_REPLY: &str = "yes approves it, anything else says what to change";
+
+/// The peek box's reply line, wrapped like the bottom input. `plan`: it answers a plan.
+fn reply_lines(app: &App, plan: bool, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
     if app.reply.is_empty() {
         let line = Line::from(vec![
             Span::styled("❯ ", grey()),
-            Span::styled("reply", grey()),
+            Span::styled(if plan { PLAN_REPLY } else { "reply" }, grey()),
         ]);
         return (vec![line], (0, 2));
     }
@@ -1388,6 +1432,7 @@ fn layout(
 
 /// The peek box's parts: its text above, the reply line below.
 struct Peek {
+    of: super::replies::Shown,
     body: Vec<Line<'static>>,
     text: Rect,
     reply: (Vec<Line<'static>>, (usize, usize)),
@@ -1471,9 +1516,10 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let peeking = app
         .selected_session()
         .filter(|_| app.peek && app.ask.is_none());
-    let peek_parts = peeking.map(|s| {
+    let mut peek_parts = peeking.map(|s| {
         let body = peek_body(s, app.dismissed(s).is_some(), inner_w as usize);
-        (body, reply_lines(app, inner_w))
+        let plan = super::allow::at_a_plan(&s.info);
+        (body, reply_lines(app, plan, inner_w))
     });
     let input = input_lines(app, area.width);
     // The ctrl+g and ctrl+o pickers list where it goes in the completions' place.
@@ -1522,6 +1568,18 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         .saturating_sub(reply.0.len() as u16 + 4)
     });
     let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
+    // Its plan takes what is left.
+    let mut shown_plan = None;
+    if let (Some(s), Some(((body, _), reply))) = (peeking, peek_parts.as_mut()) {
+        let plan = (s.info.plan.as_ref()).filter(|_| super::allow::at_a_plan(&s.info));
+        let used = body.len() + reply.0.len() + usize::from(reply_rows) + 3;
+        let room = usize::from(peek_room(area, head, foot)).saturating_sub(used);
+        let lines = plan.and_then(|p| Some((p, plan_lines(p, inner_w as usize, room)?)));
+        if let Some((plan, lines)) = lines {
+            body.extend(lines);
+            shown_plan = Some(plan.id.clone());
+        }
+    }
     let wanted = peek_parts
         .as_ref()
         .map(|((body, _), reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3)
@@ -1627,6 +1685,10 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             }
         }
         Peek {
+            of: super::replies::Shown {
+                session: s.info.session_id.clone(),
+                plan: shown_plan.clone(),
+            },
             body,
             text,
             reply,
@@ -1732,6 +1794,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
             Some(p) => {
                 frame.render_widget(peek_block(), a.peek);
                 frame.render_widget(Paragraph::new(p.body), p.text);
+                app.replies.drawn.replace(Some(p.of));
                 let (lines, (line, col)) = p.reply;
                 frame.render_widget(Paragraph::new(lines), p.reply_area);
                 if !p.suggestions.is_empty() && p.window > 0 {
