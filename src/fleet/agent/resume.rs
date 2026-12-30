@@ -115,6 +115,8 @@ pub enum Reason {
     Later,
     /// Something else had started it again.
     Already,
+    /// Resuming was turned off before its turn came.
+    Off,
     #[serde(other)]
     Other,
 }
@@ -137,6 +139,7 @@ impl Reason {
             Reason::Moving => "on its way to another machine",
             Reason::Later => "looked at again soon",
             Reason::Already => "started again by something else",
+            Reason::Off => "not started: resuming was turned off",
             Reason::Other => "left",
         }
     }
@@ -172,6 +175,10 @@ pub struct Resume {
     /// It got the message of this restart, so that finding it there says nothing of a later try.
     #[serde(default, skip_serializing_if = "no")]
     pub heard: bool,
+    /// Its schedules ran by themselves until then (Unix ms): when it was last started, or its process was
+    /// seen to be gone after that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armed: Option<u64>,
     /// It was listed with a process since its last start.
     #[serde(default, skip_serializing_if = "no")]
     pub seen: bool,
@@ -298,6 +305,8 @@ struct Found {
     served: bool,
     /// That profile's folder was not there to be read.
     unread: bool,
+    /// An earlier restart had given it up, and it hasn't run since.
+    gave_up: Option<Reason>,
     /// It was stopped on purpose.
     stopped: bool,
     /// Its job is still here, and Claude Code's file of it can be read.
@@ -327,6 +336,8 @@ struct Inner {
     rows: HashMap<String, (Option<u32>, SessionState)>,
     /// Since when a resumed session has no process.
     gone: HashMap<String, Instant>,
+    /// The profiles that could not be listed last time.
+    away: Vec<String>,
 }
 
 pub struct Resumer {
@@ -407,10 +418,10 @@ impl Resumer {
         let before: Option<Running> = read(&state_dir.join(RUNNING));
         if let Some(before) = before.filter(|_| on) {
             inner.rebooted = before.boot != boot;
+            // A boot before the last record: the clock was wrong then, or is now.
             up = booted
-                .filter(|_| inner.rebooted)
-                .unwrap_or(up)
-                .max(before.at);
+                .filter(|at| inner.rebooted && *at >= before.at)
+                .unwrap_or(up);
             let now = Now {
                 boot: &boot,
                 machine,
@@ -429,6 +440,16 @@ impl Resumer {
             let _ = std::fs::remove_file(state_dir.join(RUNNING));
         }
         inner.restart = restart;
+        if let Some(r) = inner.restart.as_mut().filter(|_| !on) {
+            // So is what was still to be done.
+            for r in &mut r.sessions {
+                match r.open() {
+                    true => r.end(Step::Left, Reason::Off),
+                    false => r.settled |= r.fresh(),
+                }
+            }
+            write(&state_dir.join(RESUMES), r);
+        }
         Arc::new(Resumer {
             dir: state_dir.to_owned(),
             machine: machine.to_owned(),
@@ -470,6 +491,7 @@ impl Resumer {
         let mut failed = failed.to_vec();
         failed.extend(away.map(|p| p.id.clone()));
         let mut inner = self.inner();
+        inner.away.clone_from(&failed);
         inner.rows = (sessions.iter())
             .map(|s| (s.session_id.clone(), (s.pid, s.state)))
             .collect();
@@ -656,6 +678,7 @@ impl Resumer {
                     gone.remove(&r.session);
                     changed = true;
                     if let Some(w) = running.sessions.get(&r.session) {
+                        r.armed = w.gone.or(Some(now));
                         r.was = Was {
                             gone: None,
                             ..w.clone()
@@ -751,6 +774,13 @@ impl Resumer {
         if lock::moving_to(&r.session).is_some() {
             return later(r, Reason::Moving, None);
         }
+        if !p.dir.is_dir() {
+            // A disk that isn't there yet, say.
+            return later(r, Reason::ProfileGone, None);
+        }
+        if lock::is_restarting(&r.session) {
+            return later(r, Reason::Later, None);
+        }
         let (dir, job) = (p.dir.clone(), r.was.job.clone());
         let file = tokio::task::spawn_blocking(move || {
             let there = dir.join("jobs").join(&job).is_dir();
@@ -769,7 +799,15 @@ impl Resumer {
         }
         let (row, running) = match p.cli.session_row(&r.session).await {
             Ok(found) => found,
-            Err(e) => return later(r, Reason::Later, Some(format!("{e:#}"))),
+            Err(e) => {
+                let inner = self.inner();
+                let listed = inner.rows.contains_key(&r.session);
+                if !listed && !inner.away.contains(&p.id) {
+                    // Its folder is here still, and Claude Code doesn't know it any more.
+                    return left(r, Reason::Removed);
+                }
+                return later(r, Reason::Later, Some(format!("{e:#}")));
+            }
         };
         // Whether a process that runs now can only be from after the restart, and still lacks the message.
         let came = r.rebooted || !r.tries.is_empty();
@@ -799,6 +837,10 @@ impl Resumer {
             (r.why, r.heard) = (None, true);
             return Some(r);
         }
+        if !running && seen.ended {
+            // Somebody started it meanwhile, and it came to its end.
+            return left(r, Reason::Finished);
+        }
         if r.tries.len() >= TRIES {
             let detail = r.detail.take();
             r.end(Step::GaveUp, Reason::NotStarted);
@@ -826,6 +868,7 @@ impl Resumer {
         };
         let Err(e) = done else {
             r.heard |= !silent || seen.told;
+            r.armed = Some(now_ms());
             r.end(
                 match r.heard {
                     true => Step::Resumed,
@@ -856,16 +899,22 @@ impl Resumer {
     async fn look_at(&self, p: &ProfileCli, r: &Resume, to: u64) -> Option<Seen> {
         let (dir, r, machine) = (p.dir.clone(), r.clone(), self.machine.clone());
         let looked = tokio::task::spawn_blocking(move || {
+            let transcript = transcript_of(&dir, &r.was.job, &r.session);
+            let talk = transcript.as_deref().map(|t| talk(t, r.down, r.up));
+            let talk = talk.unwrap_or_default();
+            // It ran until the last thing it said, if that was after the last look.
+            let last = match r.rebooted {
+                true => talk.before,
+                false => talk.last.min(to),
+            };
             let missed = due::missed(
                 &dir,
                 &r.was.job,
                 &r.session,
                 Path::new(&r.was.cwd),
-                // What it was told of once is in its conversation.
-                r.tries.last().filter(|_| r.heard).map_or(r.down, |t| *t),
+                r.down.max(last).max(r.armed.unwrap_or(0)),
                 to,
             );
-            let transcript = transcript_of(&dir, &r.was.job, &r.session);
             let lost: Vec<String> = match (&transcript, r.was.what) {
                 (Some(t), What::Turn | What::Work) => super::moves::conversation::in_flight(t)
                     .into_iter()
@@ -873,12 +922,21 @@ impl Resumer {
                     .collect(),
                 _ => Vec::new(),
             };
-            let since = transcript.as_deref().map(|t| tail_since(t, r.down));
-            let since = since.unwrap_or_default();
             let first = note::first_line(&machine, r.down, r.up, r.rebooted);
+            // Waits for its next start, whether or not a start was thought to have brought it.
+            let waits = queued(&dir, &r.was.job, &first);
+            let job = state::read(&dir, &r.was.job);
+            let over = (transcript.as_deref()).is_some_and(|t| was::end_of(t).0 == was::End::Over);
+            // With these its turn is over while there is more to come.
+            let more = match r.was.what {
+                What::Schedule => true,
+                What::Work => r.seen,
+                _ => false,
+            };
             Seen {
-                told: !r.heard && (since.contains(&first) || queued(&dir, &r.was.job, &first)),
-                brought_back: since.contains(RESTARTED),
+                told: waits || (!r.heard && talk.said.contains(&first)),
+                brought_back: talk.said.contains(RESTARTED),
+                ended: talk.worked && over && !waits && !more,
                 missed: !missed.is_empty(),
                 text: note::text(&note::About {
                     machine: &machine,
@@ -886,6 +944,7 @@ impl Resumer {
                     up: r.up,
                     rebooted: r.rebooted,
                     again: r.heard,
+                    spoken: talk.spoken || job.is_some_and(|j| j.queued_prompt),
                     what: r.was.what,
                     needs: r.was.needs.as_deref(),
                     lost: &lost,
@@ -905,6 +964,8 @@ struct Seen {
     told: bool,
     /// Claude Code started it again, with a turn.
     brought_back: bool,
+    /// It has worked since its machine is back, and that is over.
+    ended: bool,
     missed: bool,
     text: String,
 }
@@ -915,10 +976,24 @@ fn queued(dir: &Path, job: &str, first: &str) -> bool {
     std::fs::read_to_string(file).is_ok_and(|q| q.contains(first))
 }
 
-/// What was said to the session after `from`: the rows of its user, as they are in the file.
-fn tail_since(transcript: &Path, from: u64) -> String {
+/// What a conversation says of the time around a restart.
+#[derive(Default)]
+struct Talk {
+    /// pooltime's and Claude Code's own messages since the machine went down, as they are in the file.
+    said: String,
+    /// Somebody else has written to the session since it was back.
+    spoken: bool,
+    /// The model has answered since then.
+    worked: bool,
+    /// The last row from before that, and the last of all (Unix ms).
+    before: u64,
+    last: u64,
+}
+
+fn talk(transcript: &Path, down: u64, up: u64) -> Talk {
     use std::io::{Read, Seek, SeekFrom};
     const TAIL: u64 = 8 << 20;
+    let mut talk = Talk::default();
     let mut bytes = Vec::new();
     let read = std::fs::File::open(transcript).and_then(|mut f| {
         let len = f.metadata()?.len();
@@ -926,19 +1001,44 @@ fn tail_since(transcript: &Path, from: u64) -> String {
         f.take(TAIL).read_to_end(&mut bytes)
     });
     if read.is_err() {
-        return String::new();
+        return talk;
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let said = text
-        .lines()
-        .filter(|l| l.contains("[pooltime]") || l.contains(RESTARTED));
-    let after = said.filter(|l| {
-        let row: serde_json::Value = serde_json::from_str(l).unwrap_or_default();
-        let at = row.get("timestamp").and_then(|t| t.as_str());
-        row.get("type").and_then(|t| t.as_str()) != Some("assistant")
-            && at.and_then(state::parse_iso_ms).is_some_and(|t| t >= from)
-    });
-    after.collect::<Vec<_>>().join("\n")
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+        let text = |k: &str| row.get(k).and_then(|t| t.as_str());
+        let flag = |k: &str| row.get(k).and_then(|t| t.as_bool()) == Some(true);
+        let Some(at) = text("timestamp").and_then(state::parse_iso_ms) else {
+            continue;
+        };
+        let kind = text("type").unwrap_or_default();
+        let ours = line.contains("[pooltime]") || line.contains(RESTARTED);
+        if at >= down && ours && kind != "assistant" {
+            talk.said.push_str(line);
+            talk.said.push('\n');
+        }
+        if !matches!(kind, "user" | "assistant") || flag("isSidechain") {
+            continue;
+        }
+        talk.last = talk.last.max(at);
+        if at < up {
+            talk.before = talk.before.max(at);
+            continue;
+        }
+        if kind == "assistant" {
+            // Claude Code writes rows of its own, too.
+            let model = row.pointer("/message/model").and_then(|m| m.as_str());
+            talk.worked |= model != Some("<synthetic>");
+        } else if !ours && !flag("isMeta") {
+            talk.spoken |= match row.pointer("/message/content") {
+                Some(serde_json::Value::Array(all)) => all
+                    .iter()
+                    .any(|b| b["type"] == "text" || b["type"] == "image"),
+                Some(c) => c.is_string(),
+                None => false,
+            };
+        }
+    }
+    talk
 }
 
 /// Start a session with its conversation and nothing to do.
@@ -1004,6 +1104,7 @@ fn find(
             was: was.clone(),
             served: false,
             unread: false,
+            gave_up: None,
             stopped: false,
             there: false,
             readable: false,
@@ -1019,7 +1120,9 @@ fn find(
     let mut all = Vec::new();
     for (id, was) in &before.sessions {
         let earlier = old.iter().find(|r| r.session == *id);
-        if earlier.is_some_and(|r| r.open() || (r.fresh() && (same || !r.seen)) || just) {
+        if earlier.is_some_and(|r| {
+            r.open() || r.step == Step::GaveUp || (r.fresh() && (same || !r.seen)) || just
+        }) {
             continue;
         }
         match was.gone {
@@ -1041,19 +1144,22 @@ fn find(
     if same {
         return all;
     }
-    // Not resumed yet when the machine went down again, or so late that no look had seen it.
+    // Not resumed yet when the machine went down again, or so late that no look had seen it. One that was
+    // given up stays that.
     for r in old {
-        if !(r.open() || (r.fresh() && !r.seen)) {
+        let gave_up = r.why.filter(|_| r.step == Step::GaveUp);
+        if !(gave_up.is_some() || r.open() || (r.fresh() && !r.seen)) {
             continue;
         }
         let mut f = found(&r.session, &r.was, r.down, r.tries.clone());
         // What it was at when it was cut off, not what a start without its message made of it.
         f.was.what = r.was.what;
+        f.gave_up = gave_up;
         let dir = profiles.get(&r.was.profile).map(|p| p.dir.as_path());
         let first = note::first_line(now.machine, r.down, r.up, r.rebooted);
         let arrived = |d: &Path| {
             let said = transcript_of(d, &r.was.job, &r.session);
-            said.is_some_and(|t| tail_since(&t, r.down).contains(&first))
+            said.is_some_and(|t| talk(&t, r.down, r.up).said.contains(&first))
                 || queued(d, &r.was.job, &first)
         };
         if dir.is_some_and(arrived) {
@@ -1106,6 +1212,7 @@ fn judge(f: Found, listed: bool) -> Resume {
         detail: None,
         tries: f.tries,
         heard: false,
+        armed: None,
         seen: false,
         settled: false,
         later: None,
@@ -1117,13 +1224,17 @@ fn judge(f: Found, listed: bool) -> Resume {
         _ if f.kept => Some(Reason::Kept),
         What::Idle => Some(Reason::Idle),
         What::Finished => Some(Reason::Finished),
-        _ if !f.served || f.unread => Some(Reason::ProfileGone),
+        _ if !f.served => Some(Reason::ProfileGone),
+        // It waits for that folder.
+        _ if f.unread => None,
         _ if !f.readable => Some(Reason::Damaged),
         _ if !listed => Some(Reason::Removed),
         _ => None,
     };
     if let Some(why) = left {
         r.end(Step::Left, why);
+    } else if let Some(why) = f.gave_up {
+        r.end(Step::GaveUp, why);
     } else if r.tries.len() >= TRIES {
         r.end(Step::GaveUp, Reason::WentDown);
     }

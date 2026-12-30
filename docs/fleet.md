@@ -794,11 +794,14 @@ answered. After an update of the agent the processes are all there, and nothing 
 questions, then schedules.
 
 **Never twice.** A message goes the way of a reply. A session that somebody's message started
-meanwhile gets it into the process it has, and one that Claude Code brought back by itself is left alone. When
+meanwhile gets it into the process it has, and is told that what was written to it since counts more; one
+that has come to its end by then, or that Claude Code brought back by itself, is left alone. When
 the agent ends while it sends, the conversation tells the next one whether the message arrived.
 
 **Giving up.** A session that goes down again within 15 minutes of its start, with the machine or alone, is
 started 3 times in all, and then left. A message still starts it.
+
+**Turned off** while some are still to come: they stay asleep, also when it is turned on again later.
 
 `pooltime agent doctor` on the machine says what came of the last restart (how many went on, how many were
 left and why) and names each session that should have gone on and did not, and `logs/fleet-agent.log` has a line for each session.

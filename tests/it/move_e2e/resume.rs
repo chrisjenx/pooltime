@@ -233,16 +233,16 @@ fn daily(mins: u64) -> String {
     format!("{} {} * * *", f[0], f[1])
 }
 
-/// The schedule of `sid`, as one it made `mins` ago.
-fn made_before(m: &Machine, sid: &str, mins: u64) {
+/// The conversation of `sid` so far, as one of `mins` ago.
+fn talked_before(m: &Machine, sid: &str, mins: u64) {
     let file = m.transcript(sid).unwrap();
+    let at = date(mins, &["-u", "+%Y-%m-%dT%H:%M:%S"]);
     let rows = read(&file);
-    let rows = rows.lines().map(|l| {
+    let rows = rows.lines().enumerate().map(|(n, l)| {
         let mut row: Value = serde_json::from_str(l).unwrap();
-        if row["toolUseResult"]["nextFireAt"].is_null() {
-            return format!("{l}\n");
+        if row["timestamp"].is_string() {
+            row["timestamp"] = json!(format!("{at}.{n:03}Z"));
         }
-        row["timestamp"] = json!(date(mins, &["-u", "+%Y-%m-%dT%H:%M:%S.000Z"]));
         format!("{row}\n")
     });
     write(&file, &rows.collect::<String>());
@@ -281,7 +281,7 @@ async fn e2e_after_a_power_cut_each_session_does_the_right_thing() {
     rig.laptop.stop();
     rig.laptop.power_cut(false);
     rebooted(&rig.laptop, 10);
-    made_before(&rig.laptop, &cron, 20);
+    talked_before(&rig.laptop, &cron, 20);
     let before = rig.asked_so_far();
     rig.laptop.start();
     let all = [&turn, &silent, &work, &ask, &prompt, &cron, &done];

@@ -53,12 +53,12 @@ impl What {
     pub fn words(self) -> &'static str {
         match self {
             What::Turn => "in a turn",
-            What::Work => "background work",
+            What::Work => "at work in the background",
             What::Question => "at a question",
             What::Plan => "at a plan",
             What::Prompt => "at a permission prompt",
             What::Asked => "waiting for an answer",
-            What::Schedule => "a schedule",
+            What::Schedule => "on a schedule",
             What::Idle => "idle",
             What::Finished => "finished",
         }

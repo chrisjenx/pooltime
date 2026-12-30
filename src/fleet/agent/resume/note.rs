@@ -16,6 +16,8 @@ pub struct About<'a> {
     pub rebooted: bool,
     /// It had this message before, and its process ended again since.
     pub again: bool,
+    /// Somebody has written to it since.
+    pub spoken: bool,
     pub what: What,
     /// What the session needed from its user, in Claude Code's words.
     pub needs: Option<&'a str>,
@@ -79,6 +81,13 @@ pub fn text(a: &About) -> String {
     let needs = a.needs.map(|n| line(n, 300)).filter(|n| !n.is_empty());
     let needs = needs.map(|n| format!(" (`{n}`)")).unwrap_or_default();
     match a.what {
+        // Whatever it was at: they may have answered it, or want something else.
+        _ if a.spoken => s.push_str(&format!(
+            "\n\nWhen your process ended you were {}{needs}. You have been written to since: that is \
+             newer than this message, so go by it. Only what it leaves open is still to be done or \
+             asked.",
+            a.what.words()
+        )),
         What::Turn => s.push_str("\n\nYou were in the middle of a turn."),
         What::Work => s.push_str(
             "\n\nYour turn was over, but something you had started in the background was still \
@@ -123,17 +132,21 @@ pub fn text(a: &About) -> String {
         ));
     }
     s.push_str(CHECK);
-    if !asks && !matches!(a.what, What::Schedule) {
+    if !a.spoken && !asks && !matches!(a.what, What::Schedule) {
         s.push_str(
             " Then go on with what you were doing, and start again only what you still need. If \
              nothing is left to do, say so and stop.",
         );
     }
     if !a.missed.is_empty() {
-        s.push_str(
-            "\n\nThis was due while the machine was down and did not run. Do each once now, however \
-             often it was missed; don't schedule it again for that:",
-        );
+        s.push_str(&format!(
+            "\n\nThis was due while {} and did not run. Do each once now, however often it was \
+             missed; don't schedule it again for that:",
+            match a.rebooted {
+                true => "the machine was down",
+                false => "your process was gone",
+            }
+        ));
         for m in a.missed.iter().take(MAX_NAMED) {
             let kind = match &m.cron {
                 Some(c) => format!("schedule `{}`", line(c, 100)),
@@ -169,6 +182,7 @@ mod tests {
             up: 1_798_614_786_000,
             rebooted: true,
             again: false,
+            spoken: false,
             what,
             needs: Some("answer: Which `one`?\n(A / B)"),
             lost: &[],
@@ -209,6 +223,26 @@ mod tests {
             ..about(What::Turn)
         });
         assert!(!t.contains("went down") && t.contains("stayed up"), "{t}");
+    }
+
+    #[test]
+    fn what_was_written_since_counts_more() {
+        for what in [
+            What::Question,
+            What::Plan,
+            What::Prompt,
+            What::Asked,
+            What::Turn,
+        ] {
+            let t = text(&About {
+                spoken: true,
+                ..about(what)
+            });
+            assert!(t.contains("go by it"), "{t}");
+            for no in ["not answered", "Ask the same", "Then go on", "not approved"] {
+                assert!(!t.contains(no), "{t}");
+            }
+        }
     }
 
     #[test]

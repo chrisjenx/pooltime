@@ -140,6 +140,29 @@ impl Machine {
         write(&self.dir().join(RESUMES), &all);
     }
 
+    /// The conversation of `job`: each row's time (Unix ms) and the row.
+    fn talked(&self, job: &str, rows: &[(u64, Value)]) {
+        let dir = self.f.dir(0).join("projects/p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |(at, v): &(u64, Value)| {
+            let at = time::OffsetDateTime::from_unix_timestamp_nanos(*at as i128 * 1_000_000);
+            let mut v = v.clone();
+            let form = &time::format_description::well_known::Rfc3339;
+            v["timestamp"] = json!(at.unwrap().format(form).unwrap());
+            format!("{v}\n")
+        };
+        let text: String = rows.iter().map(row).collect();
+        let file = dir.join(format!("{}.jsonl", sid(job)));
+        std::fs::write(&file, text).unwrap();
+        self.job(job, json!({"state": "failed", "linkScanPath": file}));
+    }
+
+    /// What the agent makes of `r` now.
+    async fn seen(&self, a: &Agent, r: &Resume) -> Seen {
+        let p = self.set.get(&r.was.profile).unwrap();
+        a.r.look_at(p, r, now_ms()).await.unwrap()
+    }
+
     /// The server answers, and `job` comes to `step`: why.
     async fn until(&self, a: &Agent, job: &str, step: Step) -> Option<Reason> {
         a.r.reached();
@@ -533,6 +556,166 @@ async fn a_board_alone_keeps_no_session_down() {
     crate::config::set_thread_home(None);
     m.look(&r).await;
     m.until(&r, "aa000019", Step::Resumed).await;
+}
+
+fn asked(text: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": text}})
+}
+
+fn answered(text: &str) -> Value {
+    json!({"type": "assistant", "message": {"role": "assistant", "model": "m",
+        "content": [{"type": "text", "text": text}]}})
+}
+
+/// `job` as it waits after a reboot that ended ten minutes ago, half an hour after it began.
+async fn waiting(m: &mut Machine, job: &str) -> (Agent, Resume, u64) {
+    m.look(&m.agent()).await;
+    m.reboot();
+    let a = m.agent();
+    m.look(&a).await;
+    let mut r = m.of(job).unwrap();
+    assert_eq!(r.step, Step::Waiting);
+    let up = now_ms() / 1000 * 1000 - 10 * 60_000;
+    (r.up, r.down) = (up, up - 30 * 60_000);
+    (a, r, up)
+}
+
+#[tokio::test]
+async fn what_happened_since_is_looked_at_right_before() {
+    let mut m = Machine::new(&["aa000020"]);
+    let (a, mut r, up) = waiting(&mut m, "aa000020").await;
+    r.was.what = What::Question;
+    let before = (r.down - 5_000, asked("go"));
+    m.talked("aa000020", std::slice::from_ref(&before));
+    let seen = m.seen(&a, &r).await;
+    assert!(seen.text.contains("they have not"), "{}", seen.text);
+    assert!(!seen.ended && !seen.told);
+
+    // Its user has answered, and it is on that.
+    let theirs = (up + 60_000, asked("Blue, go ahead"));
+    m.talked("aa000020", &[before.clone(), theirs.clone()]);
+    let seen = m.seen(&a, &r).await;
+    assert!(!seen.text.contains("they have not"), "{}", seen.text);
+    assert!(seen.text.contains("go by it") && !seen.ended);
+
+    // And is done with it.
+    m.talked(
+        "aa000020",
+        &[before.clone(), theirs, (up + 90_000, answered("done"))],
+    );
+    assert!(m.seen(&a, &r).await.ended);
+
+    // A message that waits for its next start is not sent again, whatever was thought of it.
+    m.talked("aa000020", &[before]);
+    let first = note::first_line("mini-1", r.down, r.up, true);
+    m.job(
+        "aa000020",
+        json!({"state": "failed", "queuedPrompt": first}),
+    );
+    r.heard = true;
+    assert!(m.seen(&a, &r).await.told);
+}
+
+#[tokio::test]
+async fn a_schedule_that_ran_is_not_missed() {
+    let mut m = Machine::new(&["aa000021"]);
+    let (a, mut r, _) = waiting(&mut m, "aa000021").await;
+    r.was.what = What::Schedule;
+    let made = json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+        "toolUseResult": {"id": "c1", "recurring": true, "durable": false}});
+    let call = json!({"type": "assistant", "message": {"role": "assistant", "model": "m", "content": [
+        {"type": "tool_use", "id": "t1", "name": "CronCreate",
+         "input": {"cron": "*/10 * * * *", "prompt": "deploy it", "recurring": true}}]}});
+    let old = r.down - 3_600_000;
+    let rows = vec![(old, call), (old, made), (old, answered("made"))];
+    m.talked("aa000021", &rows);
+    let seen = m.seen(&a, &r).await;
+    assert!(
+        seen.missed && seen.text.contains("machine was down"),
+        "{}",
+        seen.text
+    );
+    // Started for it, and it ran until just now.
+    r.armed = Some(now_ms());
+    assert!(!m.seen(&a, &r).await.missed);
+    // Only the agent was away: the session ran on until the last thing it said.
+    (r.armed, r.rebooted) = (None, false);
+    let seen = m.seen(&a, &r).await;
+    assert!(
+        seen.missed && !seen.text.contains("machine was down"),
+        "{}",
+        seen.text
+    );
+    let mut rows = rows;
+    rows.push((now_ms() - 1_000, asked("deploy it")));
+    m.talked("aa000021", &rows);
+    let missed = m.seen(&a, &r).await.missed;
+    // Unless ten minutes were just over.
+    assert!(!missed || now_ms() / 1000 % 600 < 3);
+}
+
+#[tokio::test]
+async fn turned_off_and_on_again_nothing_old_is_started() {
+    let mut m = Machine::new(&["aa000022", "aa000023"]);
+    m.look(&m.agent()).await;
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    m.until(&r, "aa000022", Step::Resumed).await;
+    m.until(&r, "aa000023", Step::Resumed).await;
+    m.started("aa000022", 1).await;
+    m.started("aa000023", 1).await;
+    drop(r);
+    m.edit("aa000023", |r| r.step = Step::Waiting);
+    drop(m.agent_that_is(false));
+    let r = m.agent();
+    m.look(&r).await;
+    r.r.reached();
+    m.wait().await;
+    m.look(&r).await;
+    m.wait().await;
+    assert_eq!((m.starts("aa000022"), m.starts("aa000023")), (1, 1));
+    assert_eq!(m.step("aa000023"), Some((Step::Left, Some(Reason::Off))));
+}
+
+#[tokio::test]
+async fn one_given_up_stays_that_over_the_next_power_cut() {
+    let mut m = Machine::new(&["aa000024"]);
+    m.look(&m.agent()).await;
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    m.until(&r, "aa000024", Step::Resumed).await;
+    m.started("aa000024", 1).await;
+    drop(r);
+    m.edit("aa000024", |r| r.end(Step::GaveUp, Reason::WentDown));
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    r.r.reached();
+    m.wait().await;
+    assert_eq!(m.starts("aa000024"), 1);
+    assert_eq!(
+        m.step("aa000024"),
+        Some((Step::GaveUp, Some(Reason::WentDown)))
+    );
+}
+
+#[tokio::test]
+async fn one_that_is_listed_no_more_is_not_waited_for() {
+    let mut m = Machine::new(&["aa000025"]);
+    m.look(&m.agent()).await;
+    m.reboot();
+    let r = m.agent();
+    m.look(&r).await;
+    m.rows.clear();
+    m.list();
+    m.look(&r).await;
+    assert_eq!(
+        m.until(&r, "aa000025", Step::Left).await,
+        Some(Reason::Removed)
+    );
 }
 
 #[test]
