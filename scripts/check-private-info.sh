@@ -11,7 +11,7 @@
 #   mac       MAC addresses (RFC 7042's 00:00:5e:00:53:xx documentation range is fine).
 #   jwt       JSON Web Tokens.
 #   entropy   long random-looking strings outside tests: mixed-case base64-ish strings, pooltime
-#             keys (`ptk_`/`ptf_` + hex) and long hex strings next to a secret-ish word.
+#             keys (`ptk_`/`ptf_`/`ptc_` + hex) and long hex strings next to a secret-ish word.
 #   term      the owner's private terms (machine, host, project and account names, domains): a
 #             newline-separated, case-insensitive list from $PRIVATE_TERMS (the `PRIVATE_TERMS`
 #             Actions secret in CI) or, locally, the file $POOLTIME_PRIVATE_TERMS_FILE

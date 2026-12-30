@@ -587,7 +587,7 @@ async fn retention_prunes_journal() {
     let rep = prune(&store, &cfg, now).await.unwrap();
     assert_eq!(rep.journal_requests_by_size, 2);
     let left: Vec<String> = store
-        .read(|c| journal::list(c, false, 50))
+        .read(|c| journal::list(c, false, None, 50))
         .unwrap()
         .into_iter()
         .map(|r| r.request.id)

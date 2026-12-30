@@ -105,6 +105,8 @@ See [docs/architecture.md](docs/architecture.md) for the module map and request 
   alerts, account choice, model table.
 - `src/claude_code/`: Claude Code profile connect/disconnect, pins, status line, MCP registration.
 - `src/store/`: SQLite journal, timeline, usage history, retention.
+- `src/client_keys.rs`: named, inference-only keys for programs outside the fleet (`pooltime keys`,
+  the dashboard's Keys view), taken by `/v1/*` and by the fleet server's inference relay.
 - `src/fleet/launcher/`: what the agent's service starts; two versions side by side, a trial, and
   going back. `state.rs` decides (pure), its lines (`proto.rs`) must stay compatible: a launcher
   outlives many releases.

@@ -58,7 +58,7 @@
     msgs: {}, // per-form result messages
     view: "overview",
     // Debugging views (Requests / Events): fetched only while one of them is shown, key holders only.
-    journal: { requests: null, stats: null, events: null, errorsOnly: false, open: {}, details: {}, error: null },
+    journal: { requests: null, stats: null, events: null, errorsOnly: false, client: "", open: {}, details: {}, error: null },
     // Weekly burn (Overview, key holders only): refetched at most every BURN_MS.
     burn: null, burnAt: 0, burnError: null,
     // Routing preview (Routing view, key holders only): refetched on every poll while shown.
@@ -72,6 +72,10 @@
     // server's order (estimated quota, then tokens).
     usage: { doc: null, range: "24h", at: 0, error: null,
       sort: { projects: { key: "usage", desc: true }, sessions: { key: "usage", desc: true } } },
+    // Client keys (Keys view, key holders only): refetched at most every KEYS_MS. `created` is the
+    // key just added, kept in memory only until it is put away; `confirm` is the key whose
+    // removal is being confirmed.
+    keys: { doc: null, at: 0, error: null, created: null, copied: false, confirm: null },
     // Account order (Overview, Accounts, Routing), remembered in localStorage; filters are not.
     sort: { key: "reset7", reversed: false },
     filter: { q: "", state: "all", provider: "all" },
@@ -323,7 +327,8 @@
     return h("div", { class: "chain" },
       h("p", { class: "dim" },
         h("span", { class: "mono", text: r.id }), " · ", r.provider || "—", " · tokens " + tokens,
-        r.session_hash ? h("span", null, " · session ", h("span", { class: "mono", text: r.session_hash })) : null),
+        r.session_hash ? h("span", null, " · session ", h("span", { class: "mono", text: r.session_hash })) : null,
+        r.client ? h("span", null, " · client ", h("span", { class: "mono", text: r.client })) : null),
       attempts.length
         ? h("ol", null, attempts.map((a, i) => h("li", null,
             i > 0 && a.provider !== attempts[i - 1].provider ? h("span", { class: "pill badge warn", text: "cross-provider" }) : null,
@@ -696,7 +701,8 @@
     try {
       if (ui.view === "requests") {
         const [reqs, stats] = await Promise.all([
-          api("GET", "/api/v1/requests?limit=100" + (j.errorsOnly ? "&errors_only=true" : "")),
+          api("GET", "/api/v1/requests?limit=100" + (j.errorsOnly ? "&errors_only=true" : "") +
+            (j.client ? "&client=" + encodeURIComponent(j.client) : "")),
           api("GET", "/api/v1/stats"),
         ]);
         j.requests = reqs.requests || [];
@@ -744,6 +750,21 @@
     render();
   }
 
+  const KEYS_MS = 15000;
+  // Also for the Requests view: its client filter offers the keys.
+  async function loadKeys(force) {
+    const k = ui.keys;
+    if (!manage || (ui.view !== "keys" && ui.view !== "requests")) return;
+    if (!force && k.doc && Date.now() - k.at < KEYS_MS) return;
+    try {
+      k.doc = await api("GET", "/api/v1/keys");
+      k.error = null;
+    } catch (e) {
+      k.error = e.message;
+    }
+    k.at = Date.now();
+  }
+
   const MODELS_MS = 300000;
   async function loadRouting() {
     if (!manage || ui.view !== "routing") return;
@@ -783,6 +804,15 @@
     render();
   }
 
+  async function setClient(client, errorsOnly) {
+    ui.journal.client = client;
+    if (errorsOnly !== undefined) ui.journal.errorsOnly = errorsOnly;
+    ui.journal.requests = null;
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    await loadJournal();
+    render();
+  }
+
   async function poll() {
     try {
       const data = await api("GET", "/api/v1/status");
@@ -794,6 +824,7 @@
       await loadBurn();
       await loadRouting();
       await loadUsage();
+      await loadKeys();
       render();
     } catch (e) {
       ui.error = e.message;
@@ -1149,6 +1180,7 @@
           h("label", { class: "inline" },
             h("input", { type: "checkbox", checked: j.errorsOnly, onchange: (ev) => setErrorsOnly(ev.target.checked) }),
             "Errors only"),
+          clientPicker(j),
           j.error ? h("span", { class: "msg err", text: j.error }) : null),
         rows.length
           ? h("table", null,
@@ -1186,6 +1218,31 @@
           : h("p", { class: "empty", text: j.events ? "No events recorded." : "Loading…" }));
     },
 
+    keys() {
+      if (!manage) return lockedPanel("Client keys");
+      const k = ui.keys;
+      const draft = "keys:new";
+      const top = h("div", { class: "panel" },
+        h("h2", { text: "Client keys" }),
+        h("p", { class: "section-note", text: "A client key lets something outside the fleet (a CI job, a script) send requests through this pool. " +
+          "It can only run requests: it cannot manage the pool or see accounts. A key is shown once, when it is added. Lost it? Remove it and add a new one." }),
+        h("form", { class: "inline", onsubmit: (ev) => { ev.preventDefault(); addKey(); } },
+          h("input", { placeholder: "name, e.g. ci-app", value: ui.drafts[draft] ?? "", "aria-label": "name of the new key",
+            autocomplete: "off", spellcheck: "false", maxlength: 64, oninput: (ev) => { ui.drafts[draft] = ev.target.value; } }),
+          h("button", { type: "submit", class: "small" }, "Add key"),
+          msgEl(draft)),
+        k.error ? h("p", { class: "msg err", text: k.error }) : null);
+      const errs = (x) => (x.last_24h || {}).errors || 0;
+      const used = (x) => x.last_used ? Date.parse(x.last_used) : 0;
+      const list = ((k.doc && k.doc.keys) || []).slice()
+        .sort((a, b) => (errs(b) > 0) - (errs(a) > 0) || used(b) - used(a) || a.name.localeCompare(b.name));
+      const body = list.length ? h("div", { class: "cards" }, list.map(keyCard))
+        : k.doc ? h("div", { class: "panel" }, h("p", { class: "empty", text: "No client keys. Add one for each place that uses the pool (one per repository), " +
+          "so each can be watched and removed by itself." }))
+        : k.error ? null : h("div", { class: "panel" }, h("p", { class: "empty", text: "Loading…" }));
+      return [top, k.created ? createdKey(k.created) : null, body].filter(Boolean);
+    },
+
     settings(d) {
       // Absent without a session (local paths are for the key holder); null = config unreadable.
       const profiles = d.profiles || [];
@@ -1221,6 +1278,77 @@
       return [prof, about];
     },
   };
+
+  // The Requests view's client filter: every key, and the one filtered by even if it is gone.
+  function clientPicker(j) {
+    const clients = ((ui.keys.doc && ui.keys.doc.keys) || []).map((k) => k.client);
+    if (j.client && !clients.includes(j.client)) clients.push(j.client);
+    if (!clients.length) return null;
+    return h("select", { "aria-label": "Client", onchange: (ev) => setClient(ev.target.value) },
+      h("option", { value: "", selected: !j.client, text: "All clients" }),
+      clients.map((c) => h("option", { value: c, selected: j.client === c, text: c })));
+  }
+
+  function keyCard(k) {
+    const kv = (t, v) => [h("dt", { text: t }), h("dd", null, v)];
+    const day = k.last_24h || {};
+    const week = k.last_7d || {};
+    const recent = k.last_used && now() - Date.parse(k.last_used) < 24 * 3600 * 1000;
+    const state = day.errors ? ["erroring", day.errors + (day.errors === 1 ? " error" : " errors")]
+      : recent ? ["ready", "in use"]
+      : ["badge", k.last_used ? "idle" : "never used"];
+    const totals = (w, link) => !w.requests ? "—" : [
+      num(w.requests) + (w.requests === 1 ? " request" : " requests") + " · " + compact(w.tokens) + " tokens",
+      w.errors ? h("div", { class: "bad-text" }, num(w.errors) + (w.errors === 1 ? " error" : " errors"),
+        link ? [" · ", h("a", { href: "#requests", onclick: () => setClient(k.client, true) }, "show")] : null) : null];
+    const asking = ui.keys.confirm === k.name;
+    const ask = (name) => { ui.keys.confirm = name; delete ui.msgs["keys:" + k.name]; paintView(); };
+    return h("div", { class: "card" + (day.errors ? " sev-erroring" : recent ? " sev-ready" : "") },
+      h("div", { class: "card-head" }, h("h3", { text: k.name }), h("span", { class: "pill " + state[0], text: state[1] })),
+      h("dl", { class: "kv" },
+        kv("Last used", k.last_used ? rel(k.last_used) + " (" + clock(k.last_used) + ")" : "never"),
+        kv("24 hours", totals(day, true)),
+        kv("7 days", totals(week, false)),
+        kv("Created", rel(k.created_at) + " (" + clock(k.created_at) + ")")),
+      k.last_used ? null : h("p", { class: "dim small", text: "If the client already ran, check its base URL and that its secret holds the whole key." }),
+      asking ? h("p", { class: "bad-text", text: "Remove " + k.name + "? " + (k.last_used
+        ? "It was last used " + rel(k.last_used) + ". Whatever uses it stops working at once, and this cannot be undone."
+        : "No use of it is recorded. This cannot be undone.") }) : null,
+      h("div", { class: "card-actions" },
+        asking
+          ? [h("button", { type: "button", class: "small danger", onclick: () => removeKey(k) }, "Remove key"),
+             h("button", { type: "button", class: "small ghost", onclick: () => ask(null) }, "Cancel")]
+          : h("button", { type: "button", class: "small ghost", onclick: () => ask(k.name) }, "Remove"),
+        msgEl("keys:" + k.name)));
+  }
+
+  // The key just added: the one time it can be copied. It sits in a read-only field, which holds
+  // repaints off while focused, so selecting it by hand works too.
+  function createdKey(c) {
+    const copied = ui.keys.copied;
+    const field = (label, value) => h("input", { class: "mono grow", readonly: true, value, "aria-label": label,
+      onfocus: (ev) => ev.target.select() });
+    const keyField = field("the new key", c.key);
+    const urlField = c.base_url ? field("base URL", c.base_url) : null;
+    return h("div", { class: "panel" },
+      h("h2", { text: "Copy the key for " + c.name + " now" }),
+      h("p", { class: "warn-text", text: "It is shown only this once: pooltime keeps a hash, not the key." }),
+      h("div", { class: "inline" }, h("label", { class: "field", text: "Key" }), keyField,
+        h("button", { type: "button", class: "small", onclick: async () => {
+          if (await copyFrom(keyField, "keys:copy")) ui.keys.copied = true;
+          paintView();
+        } }, "Copy key"), msgEl("keys:copy")),
+      h("div", { class: "inline" }, h("label", { class: "field", text: "Base URL" }),
+        urlField || h("span", { class: "dim", text: "This pool knows no public address with a trusted certificate (see pooltime server join-url). On its own machine, use its own URL." }),
+        urlField ? h("button", { type: "button", class: "small ghost", onclick: async () => { await copyFrom(urlField, "keys:copyurl"); paintView(); } }, "Copy") : null,
+        msgEl("keys:copyurl")),
+      h("p", { class: "section-note" }, "Give the client both: ", h("code", { text: "ANTHROPIC_BASE_URL" }), " (the base URL) and ",
+        h("code", { text: "ANTHROPIC_API_KEY" }), " (the key). In GitHub Actions, save the key as a secret and pass it to claude-code-action as ",
+        h("code", { text: "anthropic_api_key" }), "."),
+      h("div", { class: "card-actions" },
+        h("button", { type: "button", class: copied ? "small" : "small ghost",
+          onclick: () => { ui.keys.created = null; ui.keys.copied = false; paintView(); } }, copied ? "Done" : "Hide without copying")));
+  }
 
   function statusDetail(a) {
     const bits = [];
@@ -1447,6 +1575,52 @@
     if (await mutate("profiles", "POST", "/api/v1/profiles/" + kind, body)) delete ui.drafts.profiles;
     render();
   }
+  async function copyFrom(input, msg) {
+    let done = false;
+    try {
+      await navigator.clipboard.writeText(input.value);
+      done = true;
+    } catch (_) {
+      input.focus();
+      input.select();
+      try { done = document.execCommand("copy"); } catch (_) { /* said below */ }
+      if (done) input.blur();
+    }
+    setMsg(msg, done, done ? "Copied" : "Could not copy: select it and copy it by hand");
+    return done;
+  }
+  async function addKey() {
+    const at = "keys:new";
+    const name = (ui.drafts[at] || "").trim();
+    const refuse = (text) => { setMsg(at, false, text); paintView(); };
+    if (!name) return refuse("enter a name");
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(name)) return refuse("Use 1 to 64 letters, digits, - _ or .");
+    if (ui.keys.created && !ui.keys.copied) return refuse("Copy the key for " + ui.keys.created.name + " first, or hide it");
+    try {
+      const made = await api("POST", "/api/v1/keys", { name });
+      ui.keys.created = made;
+      ui.keys.copied = false;
+      delete ui.drafts[at];
+      delete ui.msgs[at];
+    } catch (e) {
+      return refuse(e.status === 409 ? "A key named " + name + " exists. Pick another name, or remove it first." : e.message);
+    }
+    await loadKeys(true);
+    await refresh();
+  }
+  async function removeKey(k) {
+    try {
+      await api("DELETE", "/api/v1/keys/" + encodeURIComponent(k.name));
+    } catch (e) {
+      // Gone already: removed elsewhere, which is what was asked for.
+      if (e.status !== 404) { setMsg("keys:" + k.name, false, e.message); render(); return; }
+    }
+    ui.keys.confirm = null;
+    if (ui.keys.created && ui.keys.created.name === k.name) ui.keys.created = null;
+    setMsg("keys:new", true, "Removed " + k.name + ". Its past requests stay in Requests as " + k.client + ".");
+    await loadKeys(true);
+    await refresh();
+  }
   function recheck(id) { mutate("acct:" + id, "POST", "/api/v1/accounts/" + encodeURIComponent(id) + "/recheck", {}); }
 
   // ---- re-login flow ------------------------------------------------------------------------
@@ -1581,6 +1755,7 @@
     loadJournal().then(render);
     loadRouting().then(render);
     loadUsage().then(render);
+    loadKeys().then(render);
   }
 
   function init() {
