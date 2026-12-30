@@ -40,6 +40,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -115,9 +117,9 @@ internal class Reading(val pane: Pane, seen: Boolean, private val onSeen: () -> 
     }
 }
 
-/** [o]'s label without the number its session wrote before it, when that is the one shown beside it. */
+/** [o]'s label without the number its session wrote before it, when that is the one shown beside it; a number that says something ("2-3 days") stays. */
 internal fun labelOf(o: BoardOption, number: Int): String =
-    Regex("""^\s*$number\s*[·.):–-]\s*(?=\S)""").replaceFirst(o.label, "").ifBlank { o.label }
+    Regex("""^\s*$number\s*[·.)]\s+(?=\S)""").replaceFirst(o.label, "").ifBlank { o.label }
 
 /**
  * The choices of a question as slim rows, in the board's order and by its numbers; a tap answers. It
@@ -130,7 +132,7 @@ internal fun Choices(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: An
     val room = with(LocalDensity.current) { Spacing.m.toPx() }
     Column(modifier.fillMaxWidth().testTag(CHOICES)) {
         q.options.forEachIndexed { i, o ->
-            val seen = remember { Seen() }
+            val seen = remember(o) { Seen() }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Choice(ui, item, q, o, i + 1, pane, seen) {
                 when {
@@ -156,12 +158,12 @@ private fun Choice(ui: BoardUi, item: BoardItem, q: BoardQuestion, o: BoardOptio
     val small = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 19.sp, letterSpacing = 0.2.sp)
     val side = with(LocalDensity.current) { 24.sp.toDp() }
     val tag = if (!pick) null else if (q.prepared) "${ui.name}’s pick" else "Suggested"
-    // One line alone gets a finger's height.
-    val pad = if (tag == null && o.description.isBlank() && q.sends(o) == null) 14.dp else 9.dp
+    // One line alone gets a finger's height, also over the reason's own target.
+    val pad = if (o.description.isBlank() && q.sends(o) == null) 14.dp else 9.dp
     Column(Modifier.fillMaxWidth().background(mark?.copy(alpha = 0.1f) ?: Color.Transparent)) {
         Row(
-            Modifier.fillMaxWidth().clickable(enabled = on, role = Role.Button, onClick = onClick).alpha(if (on) 1f else 0.5f)
-                .heightIn(min = 48.dp.takeIf { tag == null } ?: 0.dp).padding(horizontal = Spacing.edge).padding(top = pad, bottom = if (tag == null) pad else 0.dp),
+            Modifier.fillMaxWidth().clickable(enabled = on, role = Role.Button, onClick = onClick).semantics { if (tag != null) stateDescription = tag }.alpha(if (on) 1f else 0.5f)
+                .heightIn(min = 48.dp.takeIf { tag == null } ?: 0.dp).padding(horizontal = Spacing.edge).padding(top = pad, bottom = if (tag == null) pad else 6.dp),
             horizontalArrangement = Arrangement.spacedBy(Spacing.m),
         ) {
             Box(
@@ -181,12 +183,12 @@ private fun Choice(ui: BoardUi, item: BoardItem, q: BoardQuestion, o: BoardOptio
             val label = MaterialTheme.typography.labelMedium
             val inset = Modifier.fillMaxWidth().padding(start = Spacing.edge + side + Spacing.m, end = Spacing.edge)
             if (q.why.isBlank()) {
-                Text(tag, inset.padding(bottom = 9.dp), style = label, color = c.primary)
+                Text(tag, inset.padding(bottom = 9.dp), style = label, color = c.onSurfaceVariant)
             } else {
                 var open by rememberSaveable { mutableStateOf(false) }
                 // Its own target over the whole width: a finger that misses the words must not answer.
                 Column(Modifier.fillMaxWidth().clickable(onClickLabel = if (open) "Hide the reason" else "Show the reason", role = Role.Button) { open = !open }.testTag(WHY)) {
-                    Row(inset.heightIn(min = if (open) 0.dp else 40.dp).padding(top = Spacing.xs, bottom = if (open) Spacing.xxs else Spacing.s).wrapContentHeight(Alignment.Top), verticalAlignment = Alignment.CenterVertically) {
+                    Row(inset.heightIn(min = if (open) 0.dp else 40.dp).padding(bottom = if (open) Spacing.xxs else Spacing.s).wrapContentHeight(Alignment.Top), verticalAlignment = Alignment.CenterVertically) {
                         Text("$tag · why", style = label, color = c.primary)
                         Icon(Icons.Default.ArrowDropDown, null, Modifier.size(side * 0.75f).rotate(if (open) 180f else 0f), tint = c.primary)
                     }

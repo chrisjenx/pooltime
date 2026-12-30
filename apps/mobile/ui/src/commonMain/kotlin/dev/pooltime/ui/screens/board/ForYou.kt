@@ -266,7 +266,7 @@ fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkH
 /** The question shown with its choices; [now] where the line that says who asks leads it. */
 @Composable
 private fun Question(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, item: BoardItem, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, typing: Boolean, answers: AnswerActions?, now: Long?, modifier: Modifier) = QuestionBody(
-    ui, item, links, vm::picture, { forYou.viewing = it }, onOpenFile, forYou.reading, modifier,
+    ui, item, links, vm::picture, { forYou.viewing = it }, onOpenFile, forYou.reading, typing, modifier,
     lead = now?.let { { AskerLine(ui, item, it, onOpenSession, room = 6.dp) } },
     answers = answers?.let { a -> { q -> Choices(ui, item, q, a, forYou.focus, typing, forYou.reading, forYou.reading.pane) } },
 )

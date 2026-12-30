@@ -243,6 +243,14 @@ class QuestionLayoutTest {
     @Test @Config(fontScale = 1f) fun stepsLight() { show(steps, ThemeMode.Light); shot("steps-light") }
 
     @Test
+    fun onlyANumberThatCountsTheChoicesIsLeftOut() {
+        fun shows(label: String, number: Int) = dev.pooltime.ui.screens.board.labelOf(dev.pooltime.core.board.BoardOption(label), number)
+        koin = koinApplication { }
+        for (l in listOf("1 · Big picture", "1. Big picture", "1) Big picture")) org.junit.Assert.assertEquals("Big picture", shows(l, 1))
+        for ((l, n) in listOf("2-3 days" to 2, "1.5x faster" to 1, "3:1 split" to 3, "4 – 6 weeks" to 4, "2 · Swipe" to 1, "1. " to 1, "10 minutes" to 1)) org.junit.Assert.assertEquals(l, shows(l, n))
+    }
+
+    @Test
     fun aTapThatLandsAsTheChoicesMovedIsNoAnswer() {
         show(pictured)
         rule.onNodeWithTag(QUESTION).performTouchInput { swipeUp() }

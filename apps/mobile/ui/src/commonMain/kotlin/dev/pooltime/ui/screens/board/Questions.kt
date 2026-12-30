@@ -43,6 +43,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -247,6 +248,7 @@ internal fun QuestionBody(
     onPicture: (Int) -> Unit,
     onOpenFile: (String) -> Unit,
     reading: Reading,
+    typing: Boolean,
     modifier: Modifier = Modifier,
     lead: (@Composable () -> Unit)? = null,
     answers: (@Composable (BoardQuestion) -> Unit)? = null,
@@ -255,11 +257,16 @@ internal fun QuestionBody(
     key(questionKey(item)) {
         val q = item.question
         val scroll = reading.pane.scroll
-        // The keyboard takes from the end of what shows: what stood over it still does.
+        // The keyboard takes from the end of what shows: what stood over it still does, and is back
+        // where it was with it gone. Nothing else that takes room (a line, a turned phone) moves the text.
+        val types by rememberUpdatedState(typing)
         LaunchedEffect(scroll) {
             var was = 0
+            var given = 0f
             snapshotFlow { scroll.viewportSize }.collect { now ->
-                if (was != 0 && now != 0) scroll.scrollBy((was - now).toFloat())
+                val less = (was - now).toFloat()
+                if (was != 0 && less > 0 && types) given += scroll.scrollBy(less)
+                else if (less < 0 && given > 0) given += scroll.scrollBy(less.coerceAtLeast(-given))
                 was = now
             }
         }
