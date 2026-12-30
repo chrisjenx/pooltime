@@ -24,6 +24,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,18 +46,21 @@ const val MACHINES_SHEET = "machines-sheet"
 /** Each machine's disk: how much is free, and under half free what takes the space. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MachinesSheet(machines: List<MachineInfo>, now: Long, onDismiss: () -> Unit) {
+fun MachinesSheet(machines: List<MachineInfo>, now: Long, sessions: List<dev.pooltime.core.proto.FleetSession> = emptyList(), onDismiss: () -> Unit) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         modifier = Modifier.testTag(MACHINES_SHEET),
     ) {
+        var at by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
         Column(
-            Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(horizontal = Spacing.m).padding(bottom = Spacing.l),
+            Modifier.verticalScroll(androidx.compose.runtime.key(at) { rememberScrollState() }).navigationBarsPadding().padding(horizontal = Spacing.m).padding(bottom = Spacing.l),
             verticalArrangement = Arrangement.spacedBy(Spacing.s),
         ) {
+            val detail = machines.find { it.name == at }
+            if (detail != null) { DraftDetail(detail, sessions, now) { at = null }; return@Column }
             Text("Machines", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = Spacing.xs))
-            byNeed(machines).forEach { MachineCard(it, now) }
+            byNeed(machines).sortedBy { if (!it.online) 2 else if (diskView(it)?.low == true || dev.pooltime.core.machines.cpuMeter(it)?.high == true || dev.pooltime.core.machines.memoryMeter(it)?.high == true) 0 else 1 }.forEach { if (draft == "") MachineCard(it, now) else DraftCard(it, sessions, now) { at = it.name } }
         }
     }
 }

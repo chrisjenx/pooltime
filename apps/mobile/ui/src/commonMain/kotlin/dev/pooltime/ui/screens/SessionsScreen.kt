@@ -242,7 +242,7 @@ fun SessionsScreen(
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { pad ->
-        if (machinesSheet) MachinesSheet(ui.machines, now) { machinesSheet = false }
+        if (machinesSheet) MachinesSheet(ui.machines, now, ui.sections.flatMap { it.sessions }) { machinesSheet = false }
         if (profileSheet && ui.showSwitcher) {
             ProfileSheet(ui, onPick = {
                 haptics.tap()
