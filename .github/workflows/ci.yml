@@ -119,9 +119,6 @@ jobs:
         run: |
           sh scripts/tests/ci-needs-macos-test.sh
           python3 scripts/check-macos-skips.py
-      - name: assistant backtest scripts
-        if: runner.os == 'Linux'
-        run: python3 -m unittest discover -s scripts/assistant-backtest
       - name: shellcheck
         if: runner.os == 'Linux'
         run: shellcheck scripts/ci-needs-macos.sh scripts/tests/ci-needs-macos-test.sh scripts/check-docs.sh scripts/linux-systemd-e2e.sh scripts/check-slow-tests.sh scripts/name-failed-tests.sh packaging/homebrew/make-bottle.sh packaging/homebrew/update-formula.sh scripts/tests/homebrew-formula-test.sh

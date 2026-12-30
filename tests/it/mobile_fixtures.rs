@@ -464,7 +464,6 @@ fn snapshot() -> Snapshot {
         ],
         // As an older server sends it: the fixture predates server capabilities.
         server_capabilities: vec![],
-        assistant: None,
         // A session of a machine that went offline: listed, not live, until it is back.
         offline_sessions: vec![offline],
         // Left out while false, as servers send it.

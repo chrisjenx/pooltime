@@ -625,6 +625,143 @@ async fn a_change_to_a_sessions_files_is_reported_at_once() {
     agent.stop().await;
 }
 
+/// A server from before the Assistant was removed: it says things of it in its answers to reports,
+/// and still sends its jobs. Those are refused at once and run nothing; everything else goes on.
+#[tokio::test]
+async fn an_older_servers_assistant_jobs_are_refused_and_the_rest_goes_on() {
+    use axum::extract::{Path as Id, State};
+    use axum::routing::{get, post};
+    use axum::Json;
+    use std::sync::Mutex;
+
+    const SID: &str = "aaaa1111-0000-0000-0000-000000000001";
+    #[derive(Default)]
+    struct Old {
+        queued: Mutex<Vec<Value>>,
+        results: Mutex<std::collections::BTreeMap<String, Value>>,
+        reports: Mutex<Vec<Value>>,
+    }
+    let queue = [
+        json!({"kind": "judge", "session_id": SID, "stall": "question", "rules": "- Merge.",
+            "care": "normal", "timeout_secs": 600, "named": true, "model": "sonnet",
+            "examples": [{"question": "Merge?", "reply": "Yes"}]}),
+        json!({"kind": "compare", "session_id": SID, "question": "Which?", "owner_text": "A",
+            "would_text": "B"}),
+        json!({"kind": "summarise", "profile": "default", "project": "acme/app", "input": {}}),
+        json!({"kind": "peek", "session_id": SID, "shown": true, "salt": "0a1b"}),
+        json!({"kind": "stop", "session_id": SID}),
+    ];
+    let queue = queue.into_iter().enumerate();
+    let old = Arc::new(Old {
+        queued: Mutex::new(
+            queue
+                .map(|(i, c)| json!({"id": format!("c{i}"), "command": c}))
+                .collect(),
+        ),
+        ..Old::default()
+    });
+    let router = axum::Router::new()
+        .route(
+            "/fleet/v1/report",
+            post(async |State(o): State<Arc<Old>>, Json(r): Json<Value>| {
+                o.reports.lock().unwrap().push(r);
+                Json(
+                    json!({"assistant": {"needs_you": {"default": 2}, "paused": false,
+                    "sessions": {SID: {"level": "safe", "care": "normal"}}}}),
+                )
+            }),
+        )
+        .route(
+            "/fleet/v1/commands",
+            get(async |State(o): State<Arc<Old>>| {
+                let now = std::mem::take(&mut *o.queued.lock().unwrap());
+                if now.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Json(now)
+            }),
+        )
+        .route(
+            "/fleet/v1/commands/{id}/result",
+            post(
+                async |State(o): State<Arc<Old>>, Id(id): Id<String>, Json(r): Json<Value>| {
+                    o.results.lock().unwrap().insert(id, r);
+                },
+            ),
+        )
+        .with_state(old.clone());
+
+    let joined = Server::new();
+    let (fleet, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fake = Fake::new();
+    let job = fake.dir.path().join("config/jobs/aaaa1111");
+    std::fs::create_dir_all(&job).unwrap();
+    let transcript = fake.dir.path().join("t.jsonl");
+    let typed = json!({"type": "user", "uuid": "u1", "timestamp": "2026-12-01T10:00:00Z",
+        "origin": {"kind": "human"}, "message": {"content": "Use region B"}});
+    std::fs::write(&transcript, format!("{typed}\n")).unwrap();
+    let state = json!({"sessionId": SID, "state": "working", "linkScanPath": transcript});
+    std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+    let mut cfg = join_and_configure(&joined, "mini", &fake, fleet.path(), repo.path()).await;
+    cfg.report_every = Duration::from_millis(200);
+    let material = tls::load_or_create(&joined.dir.path().join("tls"), None).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.server = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let tls = tls::server_config(&material).unwrap();
+    let serving = tokio::spawn(async move {
+        let _ = server::serve(listener, tls, router).await;
+    });
+    // What an agent from then kept of it.
+    let status = fleet.path().join("assistant-status.json");
+    std::fs::write(&status, "{}").unwrap();
+
+    let agent = spawn_agent(cfg, &fake);
+    eventually("every answer", || async {
+        old.results.lock().unwrap().len() == 5
+    })
+    .await;
+    let results = old.results.lock().unwrap().clone();
+    for id in ["c0", "c1", "c2"] {
+        assert_eq!(results[id]["ok"], false, "{results:?}");
+        let why = results[id]["error"].as_str().unwrap();
+        assert!(why.contains("Assistant was removed"), "{why}");
+    }
+    assert_eq!(results["c3"]["ok"], true, "{results:?}");
+    let said = &results["c3"]["peek"]["owner_said"];
+    assert_eq!(said["text"], "Use region B");
+    assert!(said.get("lines").is_none(), "{said}");
+    assert_eq!(results["c4"]["ok"], true, "{results:?}");
+    let calls = fake.calls();
+    assert!(calls.contains("|stop aaaa1111"), "{calls}");
+    assert!(!calls.contains("|-p "), "no model run: {calls}");
+    // It goes on reporting, and offers none of those jobs.
+    let before = old.reports.lock().unwrap().len();
+    eventually("more reports", || async {
+        old.reports.lock().unwrap().len() > before
+    })
+    .await;
+    let caps = old.reports.lock().unwrap()[0]["capabilities"].clone();
+    let caps: Vec<&str> = caps
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(caps.contains(&"peek"));
+    assert!(
+        !caps
+            .iter()
+            .any(|c| c.starts_with("judge") || *c == "summarise"),
+        "{caps:?}"
+    );
+    assert!(!status.exists(), "nothing keeps that file");
+    agent.stop().await;
+    serving.abort();
+}
+
 /// The agent checks a shell that has run for ten minutes and reports it by itself; not one of a
 /// session tagged automated.
 #[tokio::test]

@@ -2441,6 +2441,16 @@ async fn peek_routes_to_the_holder_needs_the_capability_and_returns_the_peek() {
     f.report(&old, &machine("old", &["app"], 1)).await;
     let mut m = machine("new", &["app"], 1);
     m.capabilities.push("peek".into());
+    // As an agent does that still has the removed Assistant's model runs.
+    for old in [
+        "judge",
+        "judge_facts",
+        "judge_dialog",
+        "judge_earlier",
+        "summarise",
+    ] {
+        m.capabilities.push(old.into());
+    }
     f.report(&new, &m).await;
     // An agent that predates peek is refused up front.
     let r = f
@@ -2479,15 +2489,18 @@ async fn peek_routes_to_the_holder_needs_the_capability_and_returns_the_peek() {
             session_id: "new-s0".into(),
             tools: Some(50),
             shown: false,
-            salt: None,
         }
     );
     let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
-    let result = json!({"ok": true, "peek": {"last_text": "done?", "transcript": true}});
+    let result = json!({"ok": true, "peek": {"last_text": "done?", "transcript": true,
+        "owner_said": {"text": "go on", "at": 5, "lines": ["0a1b"]},
+        "typed_before": [{"text": "", "at": 4, "lines": ["1a1b"]}]}});
     f.req("POST", &path, Some(&new), Some(result)).await;
     let out = peek.await.unwrap();
     assert_eq!(out["machine"], "new");
     assert_eq!(out["result"]["peek"]["last_text"], "done?");
+    let said = json!({"text": "go on", "at": 5});
+    assert_eq!(out["result"]["peek"]["owner_said"], said);
 }
 
 /// The phone app's chat: an admin's `POST /fleet/v1/pool/v1/messages` reaches the pool's real

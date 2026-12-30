@@ -7,11 +7,18 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 
 use crate::fleet::agent::config::CleanupConfig;
-use crate::fleet::proto::CleanupTimes;
+use crate::fleet::proto::{CleanupTimes, ReportAnswer};
 
 /// The file in the agent's state folder.
 pub fn path(state_dir: &Path) -> PathBuf {
     state_dir.join("cleanup-times.json")
+}
+
+/// The cleanup times a report's answer sets for this machine; `None`, which changes nothing, for
+/// one that names none or can't be read.
+pub fn answer_times(body: &[u8]) -> Option<CleanupTimes> {
+    let answer = serde_json::from_slice::<ReportAnswer>(body).ok()?;
+    Some(answer.cleanup?.valid())
 }
 
 /// What was last heard; none when nothing was, or the file can't be read.

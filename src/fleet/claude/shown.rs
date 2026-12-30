@@ -4,14 +4,18 @@
 //! messages earlier. Whether each opens is looked up on this machine ([`check`]).
 
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Component, Path};
 
 use pooltime_plugin::Shown;
 use serde_json::Value;
 
 use super::peek::{redact, written_at};
 use super::refs::paths_in_text;
+use super::transcript;
+use crate::fleet::ask::is_pooltimes;
+use crate::fleet::git::git_out;
 use crate::fleet::looks::{self, is_file, Look};
+use crate::fleet::transcript::{Block, TranscriptEntry};
 
 /// The most kept of what messages and dialogs link to, and of what tools made.
 const MAX_LINKED: usize = 48;
@@ -164,13 +168,36 @@ fn shown(
 
 /// The issues' pages that the owner typed the address of, where the transcript row `row` is theirs.
 fn issues_typed(row: &str) -> Vec<(Look, String)> {
-    let text = crate::fleet::agent::grounds::typed(row).unwrap_or_default();
+    let text = typed(row).unwrap_or_default();
     // Quoted: the session's words.
     let own = |l: &&str| !l.trim_start().starts_with('>') && !l.starts_with("You asked: \"");
     let all = text.lines().filter(own).flat_map(|l| links(l, ""));
     // Only the address: what they called it and the line are their own words.
     let all = all.map(|(l, _)| (Look::new(String::new(), l.target), String::new()));
     all.filter(|(l, _)| looks::is_issue(&l.target)).collect()
+}
+
+/// What the owner typed, where the transcript row `row` is that; not what pooltime wrote for them,
+/// nor a suggested reply they accepted.
+fn typed(row: &str) -> Option<String> {
+    let e = transcript::entry(row, 0, None).filter(TranscriptEntry::is_prompt)?;
+    let source = matches!(e.prompt_source.as_deref(), Some("typed" | "queued"));
+    if e.origin.as_deref() != Some("human") || !(e.queued || source) {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for b in &e.blocks {
+        match b {
+            // Not all of it is here.
+            Block::Text {
+                truncated: true, ..
+            } => return None,
+            Block::Text { text, .. } => lines.push(text.as_str()),
+            _ => {}
+        }
+    }
+    let text = lines.join("\n");
+    (!is_pooltimes(&text)).then_some(text)
 }
 
 /// The links of a message, and the files it names by a path from the session's folder, each with
@@ -603,10 +630,30 @@ pub fn else_on_github(shown: &mut [Shown], cwd: &Path, repo: &str) {
         if guarded(cwd, home.as_deref()) {
             return;
         }
-        if let Some((link, _)) = super::named::on_github(cwd, rel, repo) {
+        if let Some(link) = on_github(cwd, rel, repo) {
             (s.target, s.wont) = (link, None);
         }
     }
+}
+
+/// Where `rel` (from `cwd`, else from the top of its repository) is on GitHub, when the default
+/// branch of `repo` has it as far as this checkout knows.
+fn on_github(cwd: &Path, rel: &Path, repo: &str) -> Option<String> {
+    if repo.is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let head = git_out(cwd, &["rev-parse", "--abbrev-ref", "origin/HEAD"])?;
+    let branch = head.trim().strip_prefix("origin/")?.to_owned();
+    let inside = git_out(cwd, &["rev-parse", "--show-prefix"])?;
+    let rel = rel.to_string_lossy();
+    let has = |p: &String| git_out(cwd, &["cat-file", "-e", &format!("origin/HEAD:{p}")]).is_some();
+    let either = [format!("{}{rel}", inside.trim()), rel.into_owned()];
+    let path = either.into_iter().find(has)?;
+    let parts: Vec<String> = path.split('/').map(crate::cli::client::seg).collect();
+    Some(format!(
+        "https://github.com/{repo}/blob/{branch}/{}",
+        parts.join("/")
+    ))
 }
 
 /// The files to look at in the folder `dir` a message names: the page made to show them, else
@@ -700,6 +747,8 @@ mod tests {
             with("isSidechain", json!(true)),
             with("uuid", json!("gone")),
             typed(&format!("[pooltime] {text}")).to_string(),
+            // Too long to be here whole.
+            typed(&format!("{text}\n{}", "and more ".repeat(5000))).to_string(),
             typed(&format!("> {text}\n\nNo")).to_string(),
             typed(&format!("You asked: \"{text}\"\n\nYes")).to_string(),
             says("2026-01-01T10:00:00Z", &text),
@@ -740,6 +789,8 @@ mod tests {
         };
         git(&["init", "-q", "-b", "main"]);
         std::fs::write(dir.join("a.md"), "x").unwrap();
+        std::fs::create_dir(dir.join("web")).unwrap();
+        std::fs::write(dir.join("web/c.md"), "x").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "x"]);
         git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -754,6 +805,12 @@ mod tests {
         else_on_github(&mut all, &dir, "o/shop");
         assert_eq!(all[0].target, "https://github.com/o/shop/blob/main/a.md");
         assert_eq!((&all[0].wont, all[1].wont.is_some()), (&None, true));
+        // From a folder of the repository: a path from there, else from its top.
+        let link = |rel: &str| on_github(&dir.join("web"), Path::new(rel), "o/shop");
+        let to = |path: &str| Some(format!("https://github.com/o/shop/blob/main/{path}"));
+        assert_eq!(link("c.md"), to("web/c.md"));
+        assert_eq!(link("a.md"), to("a.md"));
+        assert_eq!(link("../a.md"), None);
     }
 
     #[test]
