@@ -1,5 +1,7 @@
 package dev.pooltime.ui
 
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.SemanticsMatcher
 import dev.pooltime.ui.screens.prompt.CALL_LEAST
 import androidx.compose.ui.test.performScrollTo
 import androidx.core.view.WindowInsetsCompat
@@ -1250,6 +1252,67 @@ class PromptTest {
         until("read") { "shop" !in reader.held.value }
         rule.onNodeWithText("Dismiss").performClick()
         shown("Dismissed: $asked")
+    }
+
+    /** Back to its start in one flick the call keeps its room; pulled over it, the bars go before it moves. */
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi")
+    fun aFlickBackToTheStartLeavesTheCallItsRoom() {
+        assistantsFlag = NeedsYou(asked, since = now - 60_000)
+        assistantsNews = SessionNews(told, (now - 120_000) * 1000)
+        standing = prompt("p1", (1..30).joinToString("\n") { "echo step $it" })
+        show("shop")
+        tagged(PROMPT_TEXT)
+        val text = rule.onNodeWithTag(PROMPT_TEXT)
+        fun top() = text.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+        text.performTouchInput { swipeUp(durationMillis = 600) }
+        rule.waitForIdle()
+        assertTrue(top() > 0f)
+        repeat(3) { text.performTouchInput { swipeDown(startY = top, endY = bottom, durationMillis = 60) } }
+        rule.waitForIdle()
+        assertEquals(0f, top())
+        text.performTouchInput { down(center); repeat(40) { moveBy(Offset(0f, 10f)) }; up() }
+        rule.waitForIdle()
+        assertFalse(away(NEEDS_YOU_BAR))
+        // From the bottom edge, where the call was.
+        val place = rule.onNodeWithTag(PROMPT_ANSWERS).fetchSemanticsNode().boundsInRoot
+        rule.onRoot().performTouchInput { down(Offset(center.x, place.top - 45)); repeat(45) { moveBy(Offset(0f, -10f)) }; repeat(10) { advanceEventTime(50); move() }; up() }
+        rule.waitForIdle()
+        assertEquals(CALL_LEAST.value, dp(PROMPT_TEXT), 1f)
+        assertTrue("the start is still there: ${top()}", top() < 45f)
+    }
+
+    /** A screen reader scrolls to what slid away. */
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi")
+    fun whatSlidAwayIsAScrollAwayForAScreenReader() {
+        assistantsFlag = NeedsYou(asked, since = now - 60_000)
+        show("shop")
+        tagged(PROMPT_TEXT)
+        assertTrue(away(NEEDS_YOU_BAR))
+        val over = rule.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollBy) and hasAnyDescendant(hasTestTag(NEEDS_YOU_BAR)) and hasAnyDescendant(hasTestTag(PROMPT_TEXT)))
+        over.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, -1_000f) }
+        rule.waitForIdle()
+        assertFalse(away(NEEDS_YOU_BAR))
+        rule.onNodeWithText("Dismiss").assertIsDisplayed()
+    }
+
+    /** What became of the first answer stands over the next prompt, and takes nothing from its command. */
+    @Test
+    @Config(qualifiers = "w740dp-h360dp-xxhdpi")
+    fun theNextCommandHasRoomUnderTheAnswerJustTaken() {
+        flag = NeedsYou(asked, since = now - 60_000)
+        news = news6
+        show()
+        stands("p1" to standing, "p2" to prompt("p2", long))
+        shown("1 of 2")
+        read()
+        hold()
+        until("sent") { answers.size == 1 }
+        stands("p2" to prompt("p2", long))
+        tagged(PROMPT_TAKEN)
+        shown("echo step 1")
+        assertTrue("${dp(PROMPT_TEXT)} dp", dp(PROMPT_TEXT) >= 50)
     }
 
     /** The assistant's own prompt: its panel takes what it needs, the bars over it scroll in the rest. */

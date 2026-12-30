@@ -19,6 +19,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -291,6 +292,7 @@ fun SessionDetailScreen(
     val promptFold = rememberSaveable(standing.first?.id) { mutableStateOf(focus.focused) }
     // What its panel needs of the window: the bars over it share the rest.
     var promptNeeds by remember { mutableStateOf(PROMPT_LEAST) }
+    var takenHeight by remember { mutableIntStateOf(0) }
     val promptOpen = standing.first?.let { it.step != PromptStep.Over } == true && !promptFold.value
     val forYou = rememberForYou(board, boardVm, focus, dialog = standing.first?.id ?: transcript.question?.id ?: transcript.plan?.id)
     val hasBoard = board.info != null
@@ -408,7 +410,7 @@ fun SessionDetailScreen(
                 prompt = {
                     // The answer just taken stands over whatever comes next.
                     Column(Modifier.heightIn(max = LocalBarRoom.current)) {
-                        TakenBar(s, standing, named = false)
+                        Box(Modifier.onSizeChanged { takenHeight = it.height }) { TakenBar(s, standing, named = false) }
                         if (desk != null) PromptPanel(desk, promptFocus, rememberNow(false), promptFold) { promptNeeds = it }
                     }
                 },
@@ -505,7 +507,7 @@ fun SessionDetailScreen(
     // A prompt is open under these bars, and needs the room.
     val overPrompt = promptOpen || (questions && boardDesk != null)
     // On For you they are over what it asks and give way there; over the panel of the session's own they scroll.
-    val givesWay = questions && !forYou.wide && boardDesk != null && s != null && board.loaded && !dialog && !forYou.calm
+    val givesWay = questions && !forYou.wide && boardDesk?.ui?.first?.let { it.step != PromptStep.Over } == true && s != null && board.loaded && !dialog && !forYou.calm
     val overPanel = promptOpen && withComposer && (part == SessionPart.Whole || (questions && !forYou.wide && dialog))
     val density = LocalDensity.current
     // How far down the bars at the top go, and where what is at the bottom begins (in the window).
@@ -515,7 +517,7 @@ fun SessionDetailScreen(
     var under by remember { mutableFloatStateOf(0f) }
     val nav = WindowInsets.navigationBars.getBottom(density)
     val room = (windowShare(1f, max = Dp.Infinity) - with(density) { (top + nav).toDp() }).coerceAtLeast(PROMPT_LEAST)
-    val barsMost = if (overPanel) (windowShare(1f, max = Dp.Infinity) - with(density) { (title + nav).toDp() } - promptNeeds).coerceAtLeast(0.dp) else Dp.Infinity
+    val barsMost = if (overPanel) (windowShare(1f, max = Dp.Infinity) - with(density) { (title + nav + takenHeight).toDp() } - promptNeeds).coerceAtLeast(0.dp) else Dp.Infinity
     // Under the title: what there is to know, and the tabs.
     val bars: @Composable () -> Unit = {
         // What it needs you to do: also while it works, or its machine is away.
