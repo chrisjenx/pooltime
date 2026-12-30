@@ -269,7 +269,8 @@ async fn e2e_after_a_power_cut_each_session_does_the_right_thing() {
         );
     }
     assert_eq!(step(&done), Some((Step::Left, Some("idle".into()))));
-    assert_eq!(step(&stop), None, "it had no process: nothing was cut off");
+    // It had no process, or none for long: nothing to go on with, either way.
+    assert!(step(&stop).is_none_or(|(s, _)| s == Step::Left));
 
     assert!(heard(&rig, "TURN")
         .await

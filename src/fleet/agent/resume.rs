@@ -471,6 +471,11 @@ impl Resumer {
             if !r.runs() || r.settled {
                 continue;
             }
+            // A long conversation may take a while to come up.
+            if lock::is_restarting(&r.session) {
+                gone.remove(&r.session);
+                continue;
+            }
             let last = r.tries.last().copied().unwrap_or(now);
             let over = match rows.get(&r.session) {
                 None | Some((_, SessionState::Stopped | SessionState::Done)) => true,

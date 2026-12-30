@@ -13,6 +13,18 @@ const QUICK: Timing = Timing {
     again: Duration::from_millis(30),
 };
 
+/// A running agent, as far as this goes. It ends when dropped.
+struct Agent {
+    r: Arc<Resumer>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct Machine {
     f: FakeProfiles,
     set: Arc<ProfileSet>,
@@ -77,14 +89,21 @@ impl Machine {
         self.list();
     }
 
-    fn agent(&self) -> Arc<Resumer> {
-        Resumer::start(&self.dir(), "mini-1", true, &self.set, QUICK)
+    fn agent(&self) -> Agent {
+        self.agent_that_is(true)
     }
 
-    async fn look(&self, r: &Resumer) {
+    fn agent_that_is(&self, on: bool) -> Agent {
+        let r = Resumer::start(&self.dir(), "mini-1", on, &self.set, QUICK);
+        let (it, set) = (r.clone(), self.set.clone());
+        let task = tokio::spawn(async move { it.drive(&set).await });
+        Agent { r, task }
+    }
+
+    async fn look(&self, a: &Agent) {
         let l = self.set.list().await;
         assert!(l.failed.is_empty());
-        r.look(&self.set, &l.sessions, &l.failed);
+        a.r.look(&self.set, &l.sessions, &l.failed);
     }
 
     /// The machine goes down as it is, and comes back with nothing running.
@@ -96,10 +115,9 @@ impl Machine {
         self.all_run(None);
     }
 
-    /// Let `r` do what is due for `ms`.
-    async fn drive(&self, r: &Resumer, ms: u64) {
-        r.reached();
-        let _ = tokio::time::timeout(Duration::from_millis(ms), r.drive(&self.set)).await;
+    /// Time in which something could happen that must not.
+    async fn wait(&self) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
     fn step(&self, job: &str) -> Option<(Step, String)> {
@@ -108,14 +126,27 @@ impl Machine {
         Some((r.step, r.why.unwrap_or_default()))
     }
 
-    async fn until(&self, r: &Resumer, job: &str, step: Step) -> String {
-        for _ in 0..100 {
-            self.drive(r, 100).await;
+    /// The server answers, and `job` comes to `step`: why.
+    async fn until(&self, a: &Agent, job: &str, step: Step) -> String {
+        a.r.reached();
+        for _ in 0..3000 {
             if let Some((_, why)) = self.step(job).filter(|(s, _)| *s == step) {
                 return why;
             }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("{job} is {:?}, not {step:?}", self.step(job));
+    }
+
+    /// `job` was started `n` times, and no start is under way.
+    async fn started(&self, job: &str, n: usize) {
+        for _ in 0..3000 {
+            if self.starts(job) >= n && !lock::is_restarting(&sid(job)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(self.starts(job), n);
     }
 
     fn queued(&self, job: &str) -> String {
@@ -135,15 +166,17 @@ async fn it_waits_for_the_server_and_starts_each_once() {
     m.look(&m.agent()).await;
     m.reboot();
     let r = m.agent();
-    let _ = tokio::time::timeout(Duration::from_millis(100), r.drive(&m.set)).await;
     m.look(&r).await;
-    let _ = tokio::time::timeout(Duration::from_millis(100), r.drive(&m.set)).await;
+    m.wait().await;
     assert_eq!(m.starts("aa000001"), 0, "the server hasn't answered yet");
     m.until(&r, "aa000001", Step::Resumed).await;
     m.until(&r, "aa000002", Step::Resumed).await;
+    m.started("aa000001", 1).await;
+    m.started("aa000002", 1).await;
     m.all_run(Some(8));
     m.look(&r).await;
-    m.drive(&r, 100).await;
+    r.r.reached();
+    m.wait().await;
     for j in ["aa000001", "aa000002"] {
         assert_eq!(m.starts(j), 1);
         assert_eq!(
@@ -154,9 +187,11 @@ async fn it_waits_for_the_server_and_starts_each_once() {
         );
     }
     // The agent alone starts again.
+    drop(r);
     let r = m.agent();
     m.look(&r).await;
-    m.drive(&r, 100).await;
+    r.r.reached();
+    m.wait().await;
     assert_eq!((m.starts("aa000001"), m.starts("aa000002")), (1, 1));
 }
 
@@ -164,11 +199,12 @@ async fn it_waits_for_the_server_and_starts_each_once() {
 async fn one_that_goes_down_again_each_time_is_given_up() {
     let mut m = Machine::new(&["aa000003"]);
     m.look(&m.agent()).await;
-    for _ in 0..TRIES {
+    for n in 1..=TRIES {
         m.reboot();
         let r = m.agent();
         m.look(&r).await;
         m.until(&r, "aa000003", Step::Resumed).await;
+        m.started("aa000003", n).await;
         m.all_run(Some(9));
         m.look(&r).await;
     }
@@ -184,10 +220,12 @@ async fn one_that_goes_down_again_each_time_is_given_up() {
     old.sessions[0].step = Step::Resumed;
     old.sessions[0].tries = vec![now_ms() - 3_600_000; TRIES];
     write(&m.dir().join(RESUMES), &old);
+    drop(r);
     let r = m.agent();
     m.all_run(Some(9));
     m.look(&r).await;
     m.reboot();
+    drop(r);
     let r = m.agent();
     m.look(&r).await;
     m.until(&r, "aa000003", Step::Resumed).await;
@@ -202,10 +240,9 @@ async fn one_whose_own_process_keeps_ending_is_given_up() {
     m.look(&r).await;
     for n in 1..=TRIES {
         m.until(&r, "aa000004", Step::Resumed).await;
-        assert_eq!(m.starts("aa000004"), n);
+        m.started("aa000004", n).await;
         // The message was read, and its process is gone again.
         m.job("aa000004", json!({"state": "failed", "tempo": "idle"}));
-        m.look(&r).await;
         m.look(&r).await;
     }
     let (step, why) = m.step("aa000004").unwrap();
@@ -236,7 +273,8 @@ async fn what_is_left_and_why() {
     let r = m.agent();
     m.look(&r).await;
     lock::set_moving(&sid(moving), "mini-2");
-    m.drive(&r, 100).await;
+    r.r.reached();
+    m.wait().await;
     for (job, why) in [
         (stopped, "stopped"),
         (removed, "removed, or moved to another machine"),
@@ -273,6 +311,7 @@ async fn an_agent_that_ended_while_it_sent_sends_nothing_twice() {
     let mut old = Restart::load(&m.dir()).unwrap();
     old.sessions[0].step = Step::Sending;
     write(&m.dir().join(RESUMES), &old);
+    drop(r);
     let r = m.agent();
     m.look(&r).await;
     m.until(&r, "aa00000a", Step::Resumed).await;
@@ -288,13 +327,16 @@ async fn with_only_the_agent_away_what_runs_is_left_alone() {
     m.list();
     let r = m.agent();
     m.look(&r).await;
-    m.drive(&r, 100).await;
+    r.r.reached();
+    m.wait().await;
     assert_eq!(Restart::load(&m.dir()), None);
     // A listing that failed says nothing, and nothing is written over.
     m.reboot();
+    drop(r);
     let r = m.agent();
-    r.look(&m.set, &[], &["claude-a".into()]);
-    m.drive(&r, 50).await;
+    r.r.look(&m.set, &[], &["claude-a".into()]);
+    r.r.reached();
+    m.wait().await;
     assert_eq!(Restart::load(&m.dir()), None);
     m.look(&r).await;
     m.until(&r, "aa00000b", Step::Resumed).await;
@@ -305,9 +347,10 @@ async fn off_it_writes_nothing_down_and_starts_nothing() {
     let mut m = Machine::new(&["aa00000d"]);
     m.look(&m.agent()).await;
     m.reboot();
-    let r = Resumer::start(&m.dir(), "mini-1", false, &m.set, QUICK);
+    let r = m.agent_that_is(false);
     m.look(&r).await;
-    m.drive(&r, 100).await;
+    r.r.reached();
+    m.wait().await;
     assert_eq!(m.starts("aa00000d"), 0);
     assert!(!m.dir().join(RUNNING).exists());
     assert_eq!(Restart::load(&m.dir()), None);
