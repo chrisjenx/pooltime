@@ -70,6 +70,10 @@ set)
     grep -v '^# set' "$cfg" > "$cfg.new"
     printf '# set %s\n' "$*" >> "$cfg.new"
     mv "$cfg.new" "$cfg"
+    if [ -f "$F/drops-secrets" ]; then
+        grep -v -e '^\[secrets\]' -e '^fleet_login' "$cfg" > "$cfg.new"
+        mv "$cfg.new" "$cfg"
+    fi
     ;;
 share)
     if [ "${1:-}" = --help ]; then
@@ -1493,6 +1497,32 @@ fn a_mac_gets_the_fleets_secrets_only_when_the_user_says_so() {
         let (status, out) = sb.run_env(&opts(), &yes);
         assert_eq!((status, login(&sb)), (1, Some(on)), "{out}");
     }
+    // A pooltime that doesn't know the setting drops it when it saves: written again.
+    for (answer, want) in [(Some("y"), true), (Some("n"), false), (None, false)] {
+        let sb = new("Darwin");
+        sb.flag("drops-secrets");
+        match answer {
+            Some(a) => sb.answer(a),
+            None => sb.without_tty(),
+        }
+        let (_, out) = sb.run_env(&opts(), &yes);
+        assert_eq!(login(&sb), Some(want), "{answer:?}: {out}");
+        let left = std::fs::read_dir(sb.home.join(".pooltime/fleet")).unwrap();
+        let tmp = |e: std::fs::DirEntry| e.file_name().to_string_lossy().contains(".tmp-");
+        assert!(
+            !left.flatten().any(tmp),
+            "no second copy of the token stays"
+        );
+    }
+    // Couldn't ask, then left off with the code: not asked any more.
+    let sb = new("Darwin");
+    sb.without_tty();
+    sb.run(&opts());
+    sb.answer("y");
+    sb.run_env(&opts(), &[("POOLTIME_SETUP_NO_SECRETS", "1")]);
+    let (_, out) = sb.run(&opts());
+    assert!(!out.contains("use the fleet's secrets?"), "{out}");
+    assert_eq!(login(&sb), Some(false), "{out}");
     // Turned on by hand after a run that couldn't ask: left on.
     let sb = new("Darwin");
     sb.without_tty();

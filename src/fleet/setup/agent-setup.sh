@@ -123,17 +123,23 @@ ask_secrets() {
 }
 
 # Write `fleet_login = $1` under [secrets] in agent.toml. Not with `agent set`: an older pooltime
-# has no --fleet-login. Through a variable: no second copy of the token on disk.
+# has no --fleet-login. The new file, which holds the token too, is the user's alone and has the
+# name pooltime gives its own (the guard rules keep sessions from it).
 write_login() {
-    if grep -q '^fleet_login' "$cfg"; then
-        toml=$(sed "s/^fleet_login.*/fleet_login = $1/" "$cfg")
-        printf '%s\n' "$toml" >"$cfg"
-    elif grep -q '^\[secrets\]' "$cfg"; then
-        toml=$(awk -v v="$1" '{ print } /^\[secrets\]/ { print "fleet_login = " v }' "$cfg")
-        printf '%s\n' "$toml" >"$cfg"
-    else
-        printf '\n[secrets]\nfleet_login = %s\n' "$1" >>"$cfg"
-    fi
+    new="$(dirname "$cfg")/.agent.toml.tmp-$$"
+    (
+        umask 077
+        if grep -q '^fleet_login' "$cfg"; then
+            sed "s/^fleet_login.*/fleet_login = $1/" "$cfg"
+        elif grep -q '^\[secrets\]' "$cfg"; then
+            awk -v v="$1" '{ print } /^\[secrets\]/ { print "fleet_login = " v }' "$cfg"
+        else
+            cat "$cfg" && printf '\n[secrets]\nfleet_login = %s\n' "$1"
+        fi >"$new"
+    ) && mv "$new" "$cfg" || {
+        rm -f "$new"
+        blocker "couldn't save the answer about the fleet's secrets in $cfg"
+    }
 }
 
 # Save what ask_secrets heard, as soon as the machine has joined: a later step may stop the
@@ -263,6 +269,7 @@ config_sync() {
                 note "this machine keeps its own Bitwarden login: fleet_login = false under [secrets] in $cfg"
         fi
         : >"$marks/setup-secrets.done" 2>/dev/null || true
+        rm -f "$ask_mark"
     elif [ -z "$P_SECRETS" ]; then
         :
     elif share_cfg | grep -q "^secrets_profile = \"$P_SECRETS\""; then
@@ -504,6 +511,13 @@ main() {
         esac
     fi
     "$pt" agent set "$@" </dev/null >/dev/null || blocker "saving the agent settings failed (above): $pt agent set $*"
+    # A pooltime from before the setting drops it when it saves.
+    if ! grep -q '^fleet_login' "$cfg"; then
+        case "$login" in
+        on) write_login true ;;
+        off | unasked) write_login false ;;
+        esac
+    fi
     ok "settings saved: profile $P_PROFILE, ssh $ssh_target, repos:${repo_names:- none}"
     if [ -n "$P_SSH" ]; then
         note "views attach to sessions here with ssh $ssh_target; to change it: $pt agent set --ssh USER@HOST"

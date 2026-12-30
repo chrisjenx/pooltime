@@ -2146,7 +2146,7 @@ pub(crate) mod tests {
                     .filter(|r| r.since == g)
                     .count()
         };
-        // 1.33.0, 1.36.0, 1.41.0, 1.43.0, 1.46.0, 1.82.0 or 1.83.0.
+        // 1.33.0, 1.36.0, 1.41.0, 1.43.0, 1.46.0, 1.83.0.
         assert_eq!(
             (1..=GENERATION).map(count).collect::<Vec<_>>(),
             [6, 4, 20, 1, 1, 1]
