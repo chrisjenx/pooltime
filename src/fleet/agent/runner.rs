@@ -1749,8 +1749,9 @@ async fn share_loop(
     let mut adopted_seen = super::adopt::adopted(&state_dir, &profile);
     let claude_json = crate::claude_code::Profile::from_dir(&default.dir, &home).claude_json;
     let mut reported: Option<(usize, usize, bool)> = None;
+    let mut sync_failing: Option<Instant> = None;
     let mut tried: std::collections::HashMap<String, Instant> = Default::default();
-    let mut plugin_notes: std::collections::BTreeMap<String, String> = Default::default();
+    let mut plugin_notes = PluginNotes::default();
     let mut next_peer_settings = Instant::now();
     let mut peer_settings_on: Option<bool> = None;
     let mut peer_settings_said: Option<String> = None;
@@ -2172,9 +2173,11 @@ async fn share_loop(
                 };
                 install_missing_plugins(cli, &place, folders, &mut tried, &mut plugin_notes).await;
                 keep_own_plugin(cli, &mut tried).await;
-                st.problems.extend(plugin_notes.values().cloned());
+                st.problems.extend(unknown_markets(&plugin_notes));
             }
-            lock(tracker).set_share(st);
+            if let Some(st) = share_to_report(st, &cfg.machine, &mut sync_failing, Instant::now()) {
+                lock(tracker).set_share(st);
+            }
         }
         tokio::time::sleep(SHARE_EVERY).await;
     }
@@ -2260,7 +2263,7 @@ async fn sync_pass(
     };
     let fail = |engine: &Arc<Mutex<super::sync::Engine>>, e: &anyhow::Error| {
         let why = if retry::refused(e).is_some_and(|r| r.status == reqwest::StatusCode::NOT_FOUND) {
-            "the fleet server keeps no config: update pooltime on it".to_owned()
+            NO_CONFIG.to_owned()
         } else {
             format!("fleet server: {e:#}")
         };
@@ -2879,6 +2882,64 @@ struct PluginPlace<'a> {
     synced: Vec<PathBuf>,
 }
 
+/// The plugins no machine knows the marketplace of: `plugin@marketplace` and the repo that turns
+/// it on (`None`: the profile), by [`install_missing_plugins`]' own tag.
+type PluginNotes = std::collections::BTreeMap<String, (String, Option<String>)>;
+
+/// What the machines screen says of them, each plugin once. First the same words on every
+/// machine (the view says them once), then what to do.
+fn unknown_markets(notes: &PluginNotes) -> Vec<String> {
+    let mut plugins: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> =
+        Default::default();
+    for (id, repo) in notes.values() {
+        plugins.entry(id).or_default().extend(repo.as_deref());
+    }
+    plugins
+        .into_iter()
+        .map(|(id, repos)| {
+            let (plugin, market) = id.split_once('@').unwrap_or((id, ""));
+            let repos: Vec<&str> = repos.into_iter().collect();
+            let off = match repos.is_empty() {
+                true => String::new(),
+                false => format!(" in the .claude settings of {}", repos.join(", ")),
+            };
+            format!(
+                "the plugin {plugin} can't be installed: no machine knows its marketplace \
+                 {market} · add that to extraKnownMarketplaces in the profile's settings.json, \
+                 or turn the plugin off{off}"
+            )
+        })
+        .collect()
+}
+
+/// How long config sync may fail before the machines screen says so.
+const SYNC_TROUBLE_AFTER: Duration = Duration::from_secs(600);
+const NO_CONFIG: &str = "the fleet server keeps no config: update pooltime on it";
+
+/// What to report after a pass: `None` leaves the last status as it is. A pass that couldn't
+/// reach the server is over with the next one, 15 seconds later; `failing` keeps since when none
+/// got through. The error itself goes to the log.
+fn share_to_report(
+    mut st: crate::fleet::proto::ShareStatus,
+    machine: &str,
+    failing: &mut Option<Instant>,
+    now: Instant,
+) -> Option<crate::fleet::proto::ShareStatus> {
+    if st.online || !st.server || st.error.as_deref() == Some(NO_CONFIG) {
+        *failing = None;
+        return Some(st);
+    }
+    let since = *failing.get_or_insert(now);
+    if now.saturating_duration_since(since) < SYNC_TROUBLE_AFTER {
+        return None;
+    }
+    st.error = Some(format!(
+        "not in step with the other machines, every try failed for over 10 minutes · find out \
+         why: pooltime ssh {machine} -- pooltime agent doctor"
+    ));
+    Some(st)
+}
+
 /// Install plugins this machine lacks, each at most hourly: those the shared settings enable
 /// (for the user), and those the `.claude/settings.json` or `.claude/settings.local.json` of a
 /// repo the owner trusted enables (`--scope project` or `--scope local`, run in the repo). A
@@ -2892,7 +2953,7 @@ async fn install_missing_plugins(
     place: &PluginPlace<'_>,
     folders: Vec<PathBuf>,
     tried: &mut std::collections::HashMap<String, Instant>,
-    notes: &mut std::collections::BTreeMap<String, String>,
+    notes: &mut PluginNotes,
 ) {
     let dir = cli.resolved_config_dir();
     let (d, cj) = (dir.clone(), place.claude_json.to_path_buf());
@@ -2963,11 +3024,10 @@ async fn install_missing_plugins(
                 // Tried anyway (Claude Code may know it without a list entry), and reported
                 // while it stays missing.
                 None => {
-                    let note = format!(
-                        "plugin {tag}: no machine knows its marketplace {market}; add it to the profile's extraKnownMarketplaces"
-                    );
-                    if notes.insert(tag.clone(), note.clone()).is_none() {
-                        tracing::warn!("share: {note}");
+                    let name = repo.and_then(Path::file_name);
+                    let note = (id.clone(), name.map(|n| n.to_string_lossy().into_owned()));
+                    if notes.insert(tag.clone(), note).is_none() {
+                        tracing::warn!("share: plugin {tag}: no machine knows its marketplace");
                     }
                 }
             }
@@ -4974,6 +5034,58 @@ async fn hostname(fallback: &str) -> String {
 mod tests {
     use super::*;
     use super::{parse_version, start_dir};
+
+    #[test]
+    fn a_config_sync_pass_that_fails_is_said_only_when_it_lasts() {
+        use crate::fleet::proto::ShareStatus;
+        let failed = |why: &str| ShareStatus {
+            server: true,
+            error: Some(why.into()),
+            ..Default::default()
+        };
+        let fine = ShareStatus {
+            server: true,
+            online: true,
+            ..Default::default()
+        };
+        let (t0, mut failing) = (Instant::now(), None);
+        let raw = "fleet server: error sending request for url (https://fleet.example.com/x)";
+        let mut at = |st: &ShareStatus, secs| {
+            let now = t0 + Duration::from_secs(secs);
+            share_to_report(st.clone(), "mini-1", &mut failing, now)
+        };
+        assert_eq!(at(&failed(raw), 0), None);
+        assert_eq!(at(&failed(raw), 599), None);
+        let told = at(&failed(raw), 600).unwrap().error.unwrap();
+        assert!(told.contains("pooltime ssh mini-1 -- pooltime agent doctor"));
+        assert!(!told.contains("http"), "{told}");
+        // One that gets through starts the count again.
+        assert_eq!(at(&fine, 615), Some(fine.clone()));
+        assert_eq!(at(&failed(raw), 630), None);
+        // Trying again doesn't help here.
+        assert_eq!(at(&failed(NO_CONFIG), 645), Some(failed(NO_CONFIG)));
+        // Nor with a folder that isn't mounted.
+        let mounted = ShareStatus {
+            server: false,
+            ..failed("share not mounted")
+        };
+        assert_eq!(at(&mounted, 660), Some(mounted.clone()));
+    }
+
+    #[test]
+    fn a_plugin_nobody_can_find_is_said_once_and_alike_on_every_machine() {
+        let notes = |repos: &[Option<&str>]| -> PluginNotes {
+            let note = |r: &Option<&str>| ("voice@acme".to_owned(), r.map(str::to_owned));
+            repos.iter().map(|r| (format!("{r:?}"), note(r))).collect()
+        };
+        let two = unknown_markets(&notes(&[Some("web"), Some("app"), None]));
+        assert_eq!(two.len(), 1, "{two:?}");
+        assert!(two[0].ends_with("turn the plugin off in the .claude settings of app, web"));
+        let one = unknown_markets(&notes(&[None]));
+        assert!(one[0].ends_with("turn the plugin off"), "{one:?}");
+        let what = |s: &str| s.split_once(" · ").unwrap().0.to_owned();
+        assert_eq!(what(&one[0]), what(&two[0]));
+    }
 
     #[test]
     fn the_servers_cleanup_times_are_used_and_kept_until_it_takes_them_back() {

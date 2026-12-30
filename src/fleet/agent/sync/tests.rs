@@ -965,11 +965,11 @@ fn a_file_that_holds_a_token_is_refused_and_reported_by_path_only() {
         "an ordinary file still syncs"
     );
     for path in [
-        "config/CLAUDE.md",
-        "config/hooks/notify.sh",
-        "config/rules/db.md",
-        "config/rules/key.md",
-        "config/rules/env.md",
+        "CLAUDE.md",
+        "hooks/notify.sh",
+        "rules/db.md",
+        "rules/key.md",
+        "rules/env.md",
     ] {
         assert!(
             problems.iter().any(|p| p.starts_with(path)),
@@ -1011,10 +1011,10 @@ fn a_missing_or_unreadable_folder_never_reads_as_deleted() {
     p.set_mode(0o755);
     std::fs::set_permissions(c0.join("rules"), p).unwrap();
     assert_eq!(f.store.since("claude-personal", 0, 0).unwrap().seq, seq);
+    // The one that can't be read is said; about a missing one there is nothing to do.
     assert!(
-        problems
-            .iter()
-            .any(|p| p.contains("memory/git__h__acme__app")),
+        problems.iter().any(|p| p.contains("/rules: "))
+            && !problems.iter().any(|p| p.contains("app memory")),
         "{problems:?}"
     );
     // An unreadable single file isn't taken for deleted either.
@@ -1057,6 +1057,37 @@ fn an_empty_newer_memory_folder_does_not_hide_the_older_ones_files() {
 }
 
 #[test]
+fn a_bundle_path_is_shown_as_a_person_knows_it() {
+    for (path, shown) in [
+        ("config/CLAUDE.md", "CLAUDE.md"),
+        ("config/skills", "skills"),
+        ("config", ""),
+        ("mcp/servers.json", "MCP servers"),
+        ("memory/git__example.com__acme__my%5Fapp", "my_app memory"),
+        (
+            "memory/git__example.com__acme__app/a/notes.md",
+            "app memory a/notes.md",
+        ),
+        ("memory/path__caf%C3%A9", "café memory"),
+        ("memory/path__50%é", "50%é memory"),
+        (
+            "repos/git__example.com__acme__app/.claude/settings.local.json",
+            "app .claude/settings.local.json",
+        ),
+        (
+            "machines/mini-1/marketplaces.json",
+            "machines/mini-1/marketplaces.json",
+        ),
+    ] {
+        assert_eq!(shown_path(path), shown, "{path}");
+    }
+    let trust = format!("repos/git__example.com__acme__app/{TRUST_FILE}");
+    assert_eq!(shown_path(&trust), "app trust");
+    let project = project_path("git__example.com__acme__app");
+    assert_eq!(shown_path(&project), "app MCP servers");
+}
+
+#[test]
 fn many_deletions_or_an_emptied_folder_wait_for_a_confirmation() {
     let f = fx();
     let c0 = f.homes[0].join(".claude-personal");
@@ -1090,7 +1121,9 @@ fn many_deletions_or_an_emptied_folder_wait_for_a_confirmation() {
     let problems = pass_loose(&f, &mut a);
     assert_eq!(live(&f), before);
     assert!(
-        problems.iter().any(|p| p.contains("6 deletions held back")),
+        problems.iter().any(|p| p
+            == "6 files deleted on laptop are still on the other machines (skills) · delete them \
+                there too: pooltime ssh laptop -- pooltime agent share --confirm-deletes"),
         "{problems:?}"
     );
     // Confirmed: spread, and the confirmation is used up.
@@ -1168,10 +1201,13 @@ fn settings_or_mcp_servers_that_lost_most_keys_are_held_back() {
     let problems = pass_loose(&f, &mut a);
     assert_eq!(f.store.since("claude-personal", 0, 0).unwrap().seq, seq);
     assert!(
-        problems.iter().any(|p| p.starts_with(SETTINGS)),
+        problems.iter().any(|p| p.starts_with("settings.json")),
         "{problems:?}"
     );
-    assert!(problems.iter().any(|p| p.starts_with(MCP)), "{problems:?}");
+    assert!(
+        problems.iter().any(|p| p.starts_with("MCP servers")),
+        "{problems:?}"
+    );
     std::fs::write(a.ctx.state_dir.join(CONFIRM_FILE), "").unwrap();
     pass(&f, &mut a);
     assert!(f.store.since("claude-personal", 0, 0).unwrap().seq > seq);
@@ -1504,7 +1540,9 @@ fn a_wiped_and_recreated_config_dir_gets_its_files_back() {
     std::fs::remove_dir_all(c0.join("rules")).unwrap();
     let problems = pass_loose(&f, &mut a);
     assert!(
-        problems.iter().any(|p| p.contains("held back")),
+        problems
+            .iter()
+            .any(|p| p.contains("still on the other machines")),
         "{problems:?}"
     );
     pass_loose(&f, &mut a);
@@ -1769,7 +1807,7 @@ fn a_repos_local_scope_mcp_servers_follow_it_to_each_machines_main_checkout_only
     pass(&f, &mut a);
     let problems = pass_loose(&f, &mut b);
     assert!(
-        problems.iter().any(|p| p.contains(PROJECT_FILE)),
+        problems.iter().any(|p| p.starts_with("app MCP servers: ")),
         "{problems:?}"
     );
     assert_eq!(read(&cj(1)), "{not json");
@@ -1970,7 +2008,7 @@ fn the_status_line_prior_and_the_scripts_it_and_hooks_run_reach_every_machine() 
     assert!(
         problems.len() == 1
             && problems[0]
-                .starts_with("config/leaky.sh: hook points at a script that couldn't sync"),
+                .starts_with("leaky.sh is only on laptop, so a hook or the status line fails"),
         "{problems:?}"
     );
     let on_server = server_text(&f);

@@ -83,6 +83,14 @@ class DiskTest {
     }
 
     @Test
+    fun aCleanedFolderWhoseNameSaysNothingComesWithTheOneAbove() {
+        fun line(path: String) = cleanedLine(listOf(Cleanup(HOUR, path, GB, "old")), 3 * HOUR)
+        assertEquals("Cleaned daemon/9.9.2 2h ago (1 GB, old)", line("~/.gradle/daemon/9.9.2"))
+        assertEquals("Cleaned .gradle/.tmp 2h ago (1 GB, old)", line("~/.gradle/.tmp"))
+        assertEquals("Cleaned .tmp 2h ago (1 GB, old)", line(".tmp"))
+    }
+
+    @Test
     fun sizesAreShort() {
         assertEquals("129 GB", diskSize(129 * GB))
         assertEquals("3.1 GB", diskSize(31 * GB / 10))

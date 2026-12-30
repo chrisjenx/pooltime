@@ -4373,7 +4373,7 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   installed with `claude plugin install <id> --scope project` (or `--scope local`), run in the repo.
   A marketplace only the repo's own settings name is never added: a cloned repo can't bring one in.
   Each is tried at most hourly. A plugin whose marketplace no machine knows is still tried (Claude
-  Code may know it), and named on the machines screen until it installs. pooltime's own plugin,
+  Code may know it), and named on the machines screen, under the first machine that lacks it, until it installs. pooltime's own plugin,
   where it is installed for the user in the synced profile, is also brought up to date
   (`claude plugin update`) when the agent starts and once a day: Claude Code doesn't do that by itself for a plugin from here, and
   its skills and hook go with the agent.
@@ -4388,8 +4388,9 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
     problem) never counts as deleted, and neither does a file that can't be read.
   - A pass spreads at most 5 deletions, and no more than a quarter of one folder's files (two or
     more, so emptying a folder of 2 or more files counts): past that, the deletions wait and the
-    machines screen says `held back: run pooltime agent share --confirm-deletes`. If they are
-    meant, run that on the machine; the next pass spreads them. Deleting a single file, such as the
+    machines screen says how many files deleted there are still on the other machines, with the
+    command that deletes them there too (`pooltime agent share --confirm-deletes`, run on that
+    machine). If they are meant, run it; the next pass spreads them. Deleting a single file, such as the
     only `CLAUDE.md` or the only skill, spreads as usual.
   - A folder that was missing at the previous pass and is back (a wiped and recreated config dir,
     a memory folder moved back) gets the server's copies of the files it lacks, unless the deletion
@@ -4430,6 +4431,8 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   change, the last 10 and none older than 30 days.
 - Files over 1 MiB, symlinks to files, symlinks to folders outside the profile and `.DS_Store` are
   left out.
+- A pass that can't reach the fleet server is tried again 15 seconds later; the machines screen says
+  so only once every try has failed for 10 minutes. The errors are in the agent's log.
 - An older fleet server has no config sync: the machines screen says `the fleet server keeps no
   config: update pooltime on it` and nothing is touched.
 

@@ -2075,6 +2075,125 @@ fn the_machines_screen_shows_open_shells() {
     assert_eq!(s.matches("ssh from").count(), 1, "{s}");
 }
 
+/// Three machines whose shared files have `problems`, each with those of its place in the list.
+fn with_share_problems(problems: [&[&str]; 3]) -> App {
+    use crate::fleet::proto::ShareStatus;
+    let mut a = app();
+    let mut snap = a.snap.clone();
+    snap.machines = ["laptop", "mini-1", "mini-2"]
+        .iter()
+        .zip(problems)
+        .map(|(name, problems)| {
+            let mut m = machine(name, "x.local", true);
+            m.resources = Default::default();
+            m.resources.share = Some(ShareStatus {
+                online: true,
+                server: true,
+                files: 551,
+                problems: problems.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            });
+            m
+        })
+        .collect();
+    a.set_snapshot(snap);
+    a
+}
+
+#[test]
+fn a_problem_with_shared_files_is_said_whole_and_once() {
+    let gone = "53 files deleted on mini-1 are still on the other machines (app memory) · delete \
+                them there too: pooltime ssh mini-1 -- pooltime agent share --confirm-deletes";
+    let (a_, b_) = (
+        "the plugin voice can't be installed: no machine knows its marketplace acme · turn it off in app",
+        "the plugin voice can't be installed: no machine knows its marketplace acme · turn it off in web",
+    );
+    let a = with_share_problems([&[a_], &[gone, b_], &[b_]]);
+    for width in [80, 100, 120, 200] {
+        let page = machines_page(&a, width);
+        let text = page.join("\n");
+        assert!(!text.contains('…'), "{width}: {text}");
+        assert_eq!(text.matches("the plugin voice").count(), 1, "{text}");
+        assert_eq!(text.matches("53 files deleted").count(), 1, "{text}");
+        // The command is not cut or broken over two lines.
+        let command = "pooltime ssh mini-1 -- pooltime agent share --confirm-deletes";
+        assert!(page.iter().any(|l| l.contains(command)), "{text}");
+    }
+    // The heading says only what is so on every machine, and isn't amber for it.
+    let page = machines_page(&a, 120);
+    let heads = page.iter().filter(|l| l.contains("claude files"));
+    for h in heads {
+        assert_eq!(
+            h,
+            "    claude files shared via the fleet server · 551 files"
+        );
+    }
+    // Many are counted.
+    let many = ["a", "b", "c", "d", "e", "f"];
+    let text = machines_page(&with_share_problems([&many, &[], &[]]), 100).join("\n");
+    assert!(text.contains("      d\n      + 2 more"), "{text}");
+}
+
+#[test]
+fn an_update_that_comes_by_itself_is_no_warning() {
+    use crate::fleet::proto::{MachineUpdate, UpdateState};
+    let line = |state, detail: &str, auto_update| {
+        let mut a = app();
+        let mut snap = a.snap.clone();
+        snap.machines.truncate(1);
+        snap.machines[0].online = true;
+        snap.machines[0].update = Some(MachineUpdate {
+            auto_update,
+            state,
+            target: Some("1.84.0".into()),
+            detail: Some(detail.into()),
+            ..Default::default()
+        });
+        a.set_snapshot(snap);
+        machines_page(&a, 200)[0].clone()
+    };
+    for state in [UpdateState::Behind, UpdateState::Deferred] {
+        let l = line(
+            state,
+            "3 session turns running; it updates once they finish",
+            true,
+        );
+        assert!(l.contains(" · update to 1.84.0 on its way"), "{l}");
+        assert!(!l.contains("turns"), "{l}");
+        assert!(!line(state, "x", false).contains("update"));
+    }
+    let l = line(
+        UpdateState::Behind,
+        "Homebrew still offers 1.83.0 (HOMEBREW_NO_AUTO_UPDATE is set)",
+        true,
+    );
+    assert!(l.contains("HOMEBREW_NO_AUTO_UPDATE is set"), "{l}");
+    let l = line(UpdateState::Failed, "no space left", true);
+    assert!(
+        l.contains("update failed (to 1.84.0): no space left"),
+        "{l}"
+    );
+}
+
+#[test]
+fn a_cleaned_folder_whose_name_says_nothing_comes_with_the_one_above() {
+    for (path, name) in [
+        ("~/.gradle/daemon/9.9.2", "daemon/9.9.2"),
+        ("~/.gradle/.tmp", ".gradle/.tmp"),
+        ("~/.gradle/caches/build-cache-1", "build-cache-1"),
+        (".tmp", ".tmp"),
+        ("/.tmp", "/.tmp"),
+    ] {
+        let mut a = with_disk(900);
+        let mut snap = a.snap.clone();
+        snap.machines[0].resources.cleaned.truncate(1);
+        snap.machines[0].resources.cleaned[0].path = path.into();
+        a.set_snapshot(snap);
+        let text = machines_page(&a, 130).join("\n");
+        assert!(text.contains(&format!("cleaned {name} 2h ago")), "{text}");
+    }
+}
+
 /// One machine with `free` of its 1000 GB disk free, and what takes the rest.
 fn with_disk(free: u64) -> App {
     use crate::fleet::proto::{Cleanup, DiskUse};

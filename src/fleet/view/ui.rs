@@ -1897,11 +1897,11 @@ mod tests {
         assert!(warn);
         // The server having none is information, not amber.
         let mut none = st("none", true, None);
-        none.note = Some("the fleet server has no Bitwarden login".into());
+        none.note = Some("to give it one: x".into());
         assert_eq!(
             secrets_login_text(&none),
             (
-                "deploy keys: no Bitwarden login · the fleet server has no Bitwarden login".into(),
+                "deploy keys: no Bitwarden login · to give it one: x".into(),
                 false
             )
         );

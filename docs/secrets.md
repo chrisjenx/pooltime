@@ -384,8 +384,8 @@ login it says the agent saves it once the server has one, and a missing `bw` is 
 the fix (`brew install bitwarden-cli`). `pooltime view` shows each Mac's login on a
 `deploy keys:` line (`the fleet's Bitwarden login`, `a Bitwarden login typed here`, `its own`,
 or `no Bitwarden login`), in amber with what is wrong when something is (bw missing, a file the
-agent refused, the server refusing the machine's token). A fleet server with no login yet is
-said in grey, for information. On a machine with the
+agent refused, the server refusing the machine's token). A machine with no login, when the
+fleet server has none to give it either, says in grey how to give it one. On a machine with the
 login saved, it also says for each profile the agent serves whether the [guard rules](#guard-rules)
 are `present`, `missing` or `partly` there, and warns about an allow rule that lets
 `pooltime secrets run` skip auto mode's check. `pooltime agent doctor --fix` then offers to add
