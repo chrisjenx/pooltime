@@ -786,19 +786,21 @@ impl FleetState {
     /// The cleanup times `config.toml` sets for `machine`, as it is now; `None` when that can't be
     /// told.
     pub fn cleanup_times(&self, machine: &str) -> Option<crate::fleet::proto::CleanupTimes> {
+        // Before the file: a rename that ends in between has moved them there.
+        let renames = self.auth.unfinished_renames().ok()?;
         self.refresh_weights();
-        let set = {
-            let f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
-            f.machines()?.get(machine).map(|m| m.cleanup.valid())
-        };
-        if set.is_none() {
-            // They may still stand under the name it had.
-            let renames = self.auth.unfinished_renames().ok()?;
-            if renames.iter().any(|(_, new)| new == machine) {
-                return None;
-            }
+        let f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
+        let all = f.machines()?;
+        // They still stand under the name it had.
+        let under_old = |(old, new): &(String, String)| new == machine && all.contains_key(old);
+        if renames.iter().any(under_old) {
+            return None;
         }
-        Some(set.unwrap_or_default())
+        Some(
+            all.get(machine)
+                .map(|m| m.cleanup.valid())
+                .unwrap_or_default(),
+        )
     }
 
     /// Start sending push notifications for session changes, when `[fleet.push]` is on and its

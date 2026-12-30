@@ -199,14 +199,13 @@ pub fn rename_machine(paths: &crate::config::Paths, old: &str, new: &str) -> any
 }
 
 /// `text` with `old`'s table under `[fleet.machines]` called `new`; `None` when it has none.
-/// One already written for `new` stays as it is.
+/// It replaces what a machine that had the name `new` before left there.
 fn edit_rename(text: &str, old: &str, new: &str) -> anyhow::Result<Option<String>> {
     let mut doc: toml_edit::DocumentMut = text.parse()?;
     let Some(machines) = doc
         .get_mut("fleet")
         .and_then(|f| f.get_mut("machines"))
         .and_then(|m| m.as_table_like_mut())
-        .filter(|m| !m.contains_key(new))
     else {
         return Ok(None);
     };

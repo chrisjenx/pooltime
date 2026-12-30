@@ -343,12 +343,28 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (st, token) = known(d.path());
         let says = |m: &str| st.cleanup_times(m).map(|t| t.to_string());
+        // Left by a machine that had the new name before.
+        let paths = Paths::under(d.path());
+        let left = [("unclaimed_hours".to_owned(), Some(7))];
+        super::super::machines::write_cleanup(&paths, "mac-1", &left).unwrap();
         st.reread_config();
         assert_eq!(says("mini-1").as_deref(), Some("old_days=1"));
         st.auth.rename_machine("mini-1", "mac-1").unwrap();
         // The file still has the old name: the machine keeps what it last heard.
         assert_eq!(says("mac-1"), None);
         assert_eq!(says("other").as_deref(), Some(""));
+        // Moved, but something else still has to follow: they can be cleared all the same.
+        assert!(weights::rename_machine(&paths, "mini-1", "mac-1").unwrap());
+        st.reread_config();
+        assert_eq!(says("mac-1").as_deref(), Some("old_days=1"));
+        let set = |v| {
+            let change = [("old_days".to_owned(), v)];
+            super::super::machines::write_cleanup(&paths, "mac-1", &change).unwrap();
+            st.reread_config();
+        };
+        set(None);
+        assert_eq!(says("mac-1").as_deref(), Some(""));
+        set(Some(1));
         assert!(st.follow_rename("mini-1", "mac-1").is_empty());
         assert_eq!(says("mac-1").as_deref(), Some("old_days=1"));
         assert_eq!(says("mini-11").as_deref(), Some("old_days=9"));

@@ -584,7 +584,8 @@ pooltime fleet rename-machine mini-1 studio-1
 
 - **What stays:** its sessions with their conversations, pins, order, tags, flags and schedules, its
   token and pool key, and the settings in its `agent.toml`, the [secrets](#secrets-for-mcp-servers) meant for it and what it may adopt,
-  and the [cleanup times the server sets for it](#cleanup-times-from-the-fleet-server).
+  and the [cleanup times the server sets for it](#cleanup-times-from-the-fleet-server)
+  (if it has none, any already set for the new name count).
 - **What happens:** the server uses the new name at once. The agent reads it in the answer to its next
   report, writes it into `agent.toml` and restarts when no command, move or SSH connection would be
   cut off (6 hours later at the latest). Until then it goes by the old name, which the server still
