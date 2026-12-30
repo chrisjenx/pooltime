@@ -519,6 +519,7 @@ merged_settle_minutes = 30        # a finished session whose PR merged loses its
 gh = true                         # ask gh whether a PR merged at exactly the worktree's HEAD
 interval_minutes = 30             # how often the cleanup runs
 build_output = true               # delete target/ and build/ of merged, clean, idle worktrees
+build_output_hours = 0            # ... of the others too, once nothing wrote to them this long (0: off)
 builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Safe worktree auto-clean)
 keep_free_percent = 50            # with less of the disk free, old builds and caches go (0: off)
 old_days = 3                      # ... once nothing wrote to them this long (at least 1)
@@ -2472,18 +2473,21 @@ record on each agent, so a restart of either carries on or aborts cleanly.
 
    A cleanup that fails (a busy background service, a file in use) is tried three times, about a
    minute in all (after 20 seconds, then 40), each try checking again that the worktree still
-   holds only what the move carried. Meanwhile the row says `cleaning up here failed (try 1 of 3;
-   trying again in 20 s): <why>`. Then the move is done, the old copy (its stopped job, its
-   worktree) stays, and the row says "the session's old copy here is kept: <why>; remove it by
-   hand (claude rm <job> on <machine>)". Its work is in the moved ref either way. The session
+   holds only what the move carried. Meanwhile the row says `cleaning up on <machine> failed (try 1
+   of 3; trying again in 20 s): <why>`. Then the move is done, the old copy (its stopped job, its
+   worktree) stays, and the row says "old copy kept on <machine>: <why>; remove it by
+   hand (claude rm <job> on <machine>)". Its work is in the moved ref either way. The lock Claude
+   Code leaves on a stopped session's worktree (it names a process that is gone) is lifted; one for
+   a process that still runs, or set by hand, fails the cleanup. The session
    stays marked as moved on the source, so nothing there restarts the old copy (a reply, a stop,
    pooltime's remove) or claims its row back; the owner gets one "Old copy kept" push (held like
    the others while you are at a view); and the server keeps the move's record for as long as the
    copy is there, with the session's newest move (which names the machine holding it, so a later
    move on keeps its place). The old copy never shows as the session: once that has run on its new
-   machine, it leaves the list when it is removed there. A move back to that machine is refused until it is gone. Once the job
-   is removed by hand, the source's next report says so ("the session's old copy here was
-   removed"), the marker goes, and the record is forgotten a week later like any other. The server
+   machine, it leaves the list when it is removed there. A move back to that machine is refused
+   until it is gone. Once the job is removed by hand, the source's next report says so ("old copy
+   removed from <machine>"), the marker goes, and the record is forgotten a week later like any
+   other. The server
    also lets go of the copy when the source reports without that move any more (its agent's state
    was wiped) or leaves the fleet (its token revoked).
 
@@ -5221,6 +5225,19 @@ no git checkout anywhere inside, and nothing written in the last hour. Just befo
 the agent lists sessions and processes again and re-reads git; any doubt keeps the folders. Its
 sources stay until the worktree's own rule removes it.
 
+With `build_output_hours` set (0, the default, leaves this off), such folders also go from a worktree whose
+work hasn't landed, or that has changes, once nothing wrote to anything in them for that many hours. As that work
+isn't finished, only what is sure to be build output goes: `target/` beside a `Cargo.toml`, `pom.xml` or
+`build.sbt`, `build/` beside a Gradle build or settings file, a `CMakeLists.txt` or a `package.json`, with nothing in it that would
+keep a worktree (a repo with work of its own or a `.env`, at any depth, as above). A session
+that only sits there doesn't keep them, even one that waits for you, as Claude Code's own processes stay in a
+worktree for days: it builds again when it goes on. A key or a note someone put into such a folder goes with it, as a
+`gradle clean` would take it. They stay while any other program works in the worktree or
+names it, a file in them is open, a session that works there wrote to its conversation in the last 3 hours, the
+worktree is locked by hand, or by a move that left something there which didn't go along (a lock that names no
+process), or any of that can't be told. The folder is first
+renamed into the worktree's own git folder, so a session that goes on meanwhile finds all of its build or none.
+
 **Caches:** the entries of a cache folder that were written to least recently (by the newest time
 inside each, a few levels deep) go while it is over its cap (never `/`, the home folder or a parent
 of it, never through a symlink). A cache is left alone for the pass while the tool that fills it
@@ -5280,7 +5297,31 @@ simulators, worktrees, conversations, ...), including what it never deletes, and
 fleet server (`disk_use` in the machine's resources). The machines screen and the phone app show it
 while less than half of the disk is free.
 
+#### Cleanup times from the fleet server
+
+A machine that needs its disk back sooner than others, as it also runs CI, say, can get shorter times from the
+fleet server, without touching its `agent.toml`:
+
+```sh
+# on the fleet server's host
+pooltime server cleanup mini-a --set unclaimed_hours=1,worktree_idle_hours=4,build_output_hours=12,old_days=1
+pooltime server cleanup                      # every machine that has times set here
+pooltime server cleanup mini-a --clear all   # back to its agent.toml
+```
+
+They are `[fleet.machines."mini-a".cleanup]` in the server's `config.toml`, which a running server reads again.
+The agent takes them from the answer to its next report, within seconds, and its next pass uses them. They stand
+for the keys of the same name in its own `[cleanup]`, and hold while the server is away and over the agent's
+restarts (`~/.pooltime/fleet/cleanup-times.json`), or can't read its config. Only these four can be set there, from 1 to
+8760 (a year in hours). `build_output_hours` is a rule that is off unless set, so setting it here turns it on, and 0 turns it
+off, whatever `agent.toml` has. Whether cleanup runs at all, in which mode and which cleaners (`enabled`, `mode`, `off`,
+`report_only`, `build_output`) stays the machine's own setting. An agent older than this ignores them, and one keeps the
+times it last heard from a server that goes back to an older version: clear them first, or delete that file and restart the
+agent.
+`pooltime agent cleanup --dry-run` on the machine says which times the server set and what would go.
+
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
+2 minutes after a session moved to the machine or away from it (with 10 minutes between two passes),
 and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of
 the volume). `[cleanup] enabled = false` turns it off. To see what it would do, or to run it once
 now:
@@ -6865,8 +6906,10 @@ A session that runs on a schedule and the sessions it starts can be tagged autom
 apart from yours. Nothing is guessed: a session nobody tagged is yours. A session is tagged by:
 
 - `fleet_tag { session, automated, waiting_on }`: tags any session in the same profile, the caller
-  included (`automated: false` untags it). `session` is its id, job id or exact name; one just
-  started with `claude --bg` is waited for, up to 15 seconds, until its machine lists it.
+  included (`automated: false` untags it, except in a call that also has `waiting_on`, where it is
+  ignored). The answer says whether it was tagged before. `session` is its id, job id or exact
+  name; one just started with `claude --bg` is waited for, up to 15 seconds, until its machine
+  lists it.
   `waiting_on` alone tags nothing: it only changes a session that is tagged already.
 - `fleet_start` with `automated: true`, or with `started_by` naming a session that is tagged.
 - a view: `POST /fleet/v1/sessions/{id}/automated` with `{"automated": true}`.
@@ -6880,7 +6923,8 @@ session tagged only after it started (with `claude --bg`, say) stays where it is
 A session you untag from a view stays yours: `fleet_tag` can't tag it again, only a view can.
 
 `waiting_on` says where the answer a session ended its turn to wait for comes from (`Slack`). The
-session sets it before it waits and clears it (`""`) once answered.
+session sets it before it waits and clears it (`""`) once answered, leaving `automated` out of both
+calls.
 
 The server removes a tagged session (`claude rm`) once it has been done or stopped for 30 minutes
 with nothing keeping it. The 30 minutes start again when something did (a hold cleared, a pin taken

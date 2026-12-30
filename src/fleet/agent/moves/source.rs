@@ -1556,7 +1556,8 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
         }
         tracing::info!(move_id = %id, try_n = tried, "a moved session's cleanup is tried again: {why}");
         rec.detail = Some(super::server_note(&format!(
-            "cleaning up here failed (try {tried} of {tries}; trying again in {} s): {why}",
+            "cleaning up on {} failed (try {tried} of {tries}; trying again in {} s): {why}",
+            ctx.machine,
             wait.as_secs()
         )));
         if let Err(e) = ctx.save(&mut rec) {
@@ -1599,10 +1600,7 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
             None
         }
         Ok(Cleaned::Kept(why)) => Some(why),
-        Err(e) => Some(format!(
-            "cleaning up failed {tries} time{} ({e:#})",
-            if tries == 1 { "" } else { "s" }
-        )),
+        Err(e) => Some(gave_up(&e, tries)),
     };
     rec.step = MoveStep::Done;
     rec.error = None;
@@ -1636,7 +1634,8 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
             (None, None) => "remove what is left by hand".into(),
         };
         rec.detail = Some(super::server_note(&format!(
-            "the session's old copy here is kept: {why}; {how}"
+            "old copy kept on {}: {why}; {how}",
+            ctx.machine
         )));
         rec.kept = job.is_some();
         rec.kept_job = job.map(|(_, p)| p);
@@ -1655,6 +1654,19 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
     if let Err(e) = ctx.save(&mut rec) {
         tracing::warn!(move_id = %id, "{e:#}");
     }
+}
+
+/// Why a cleanup gave up after `tries`: what went wrong first (a row cuts the end off), then
+/// what it was doing.
+fn gave_up(e: &anyhow::Error, tries: u32) -> String {
+    let mut doing: Vec<String> = e.chain().map(ToString::to_string).collect();
+    let cause = doing.pop().unwrap_or_default();
+    let times = match tries {
+        1 => "tried once".to_owned(),
+        n => format!("tried {n} times"),
+    };
+    doing.push(times);
+    format!("{cause} ({})", doing.join(", "))
 }
 
 /// Why the session's worktree stays here when its job goes: removing it would lose something.
@@ -1779,7 +1791,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     }
     if !kept_ref(rec) {
         return Ok(Cleaned::Kept(
-            "the moved work could not be kept in a ref here (its folder is gone)".into(),
+            "the moved work could not be kept in a ref (its folder is gone)".into(),
         ));
     }
     // Looked at before anything here changes it. `None`: the folder is gone (nothing in it to
@@ -1847,8 +1859,9 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 if let Removable::Changed(why) = removable_worktree(&top, &code, &unsent) {
                     return Ok(Some(Stays::Changed(why)));
                 }
-                // The lock of an earlier move away, had the return not let go of it.
-                git::unlock_left(&top)?;
+                // The lock Claude Code left for the stopped session, or that of an earlier move
+                // away, had the return not let go of it.
+                git::unlock_to_remove(&top)?;
                 let t = top.to_string_lossy().into_owned();
                 super::git_out(&main, &["worktree", "remove", "--force", &t])?;
                 Ok(None)

@@ -12,12 +12,6 @@ pub struct Input {
 }
 
 impl Input {
-    pub const EMPTY: Input = Input {
-        text: String::new(),
-        cursor: 0,
-        killed: String::new(),
-    };
-
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -31,7 +25,7 @@ impl Input {
     pub fn after(killed: String) -> Input {
         Input {
             killed,
-            ..Input::EMPTY
+            ..Input::default()
         }
     }
 
@@ -221,11 +215,6 @@ impl Input {
         };
         self.cursor = (a + col).min(last);
         true
-    }
-
-    /// What [`Self::yank`] would insert, once.
-    pub fn take_killed(&mut self) -> String {
-        std::mem::take(&mut self.killed)
     }
 
     /// Insert what was last deleted or cleared at the cursor.

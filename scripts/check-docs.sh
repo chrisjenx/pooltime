@@ -311,6 +311,8 @@ while read -r struct key; do
     OpenAiCfg) heading='## `[anthropic]` and `[openai]`' prefix=openai. ;;
     # The removed Assistant (#482): its keys load and do nothing.
     AssistantCfg | ProfileCfg) continue ;;
+    # Its one key is a table, named with `machines` under [fleet].
+    MachineCfg) continue ;;
     *)
         echo "check-docs: src/config.rs: $struct: say in scripts/check-docs.sh which section of docs/configuration.md names its keys" >&2
         failed=1

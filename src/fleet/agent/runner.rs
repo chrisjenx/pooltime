@@ -64,6 +64,8 @@ const DISK_USE_EVERY: Duration = Duration::from_secs(3 * 3600);
 /// First automatic cleanup after the agent starts, so restarts don't postpone it forever.
 const FIRST_CLEANUP_AFTER: Duration = Duration::from_secs(120);
 const RESOURCE_TICK: Duration = Duration::from_secs(15);
+/// A cleanup pass runs this long after a session moved here or away.
+const CLEANUP_AFTER_MOVE: Duration = Duration::from_secs(120);
 /// With free disk under the low-disk floor, a cleanup pass runs at once, but no more often
 /// than this.
 const LOW_DISK_CLEANUP_GAP: Duration = Duration::from_secs(10 * 60);
@@ -537,7 +539,7 @@ pub async fn run_launched(
         RELAY_REBIND,
     );
     let resend = Arc::new(Notify::new());
-    let tracker = Mutex::new(Tracker::default());
+    let tracker = new_tracker(&state_dir(&cfg));
     let refs = Arc::new(ClientRefs::default());
     let ports = Arc::new(PortWatch::default());
     let ledger = Arc::new(Ledger::new(&state_dir(&cfg)));
@@ -621,7 +623,7 @@ pub async fn run_launched(
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
         _ = super::dialogs::listen(profiles.clone(), state_dir(&cfg), hooks, resend.clone()) => {}
-        _ = resource_loop(&cfg, &profiles, &tracker, &updates) => {}
+        _ = resource_loop(&cfg, &profiles, &tracker, &updates, &moves) => {}
         // Writes only ever go to the default profile.
         _ = share_loop(&cfg, &profiles, Some(&link), &tracker, peers.as_ref()) => {}
         _ = super::update::keep_command(state_dir(&cfg)) => {}
@@ -1197,7 +1199,7 @@ async fn report_loop(
                         Duration::from_secs(cfg.cleanup.merged_settle_minutes.saturating_mul(60));
                     t.observe(&sessions, complete, SystemTime::now(), settle);
                     t.decorate(&mut sessions);
-                    let r = t.resources(&sessions, &cfg.cleanup, SystemTime::now());
+                    let r = t.resources(&sessions, &t.policy(&cfg.cleanup), SystemTime::now());
                     (r, t.profile_commands().clone())
                 };
                 let mut report = report::build(
@@ -1212,7 +1214,7 @@ async fn report_loop(
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
                 report.ssh_open = u32::try_from(updates.shells().open_count()).ok();
-                moves.sweep_kept();
+                moves.sweep_kept(&cfg.machine);
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
                 let hooks = profiles.dialogs().listening();
                 report::add_dialogs(&mut report, hooks && cfg.dialogs.answers);
@@ -1292,7 +1294,10 @@ async fn report_loop(
                     let answer = post_report(link, &report).await;
                     updates.reported(answer.as_ref().map(|_| ()));
                     match answer {
-                        Ok((assistant, update, relays, automated)) => {
+                        Ok((assistant, update, relays, automated, times)) => {
+                            if let Some(times) = times {
+                                take_times(tracker, &state_dir(cfg), times);
+                            }
                             if let Some(ids) = automated {
                                 shell_checks.automated(ids);
                             }
@@ -1340,6 +1345,32 @@ async fn report_loop(
             }
         }
     }
+}
+
+/// Use the cleanup times the server sets for this machine, and keep them for when it is away.
+fn take_times(tracker: &Mutex<Tracker>, dir: &Path, times: crate::fleet::proto::CleanupTimes) {
+    let other = lock(tracker).set_times(times);
+    if other {
+        match times.is_empty() {
+            true => tracing::info!("cleanup times: this machine's own"),
+            false => tracing::info!("cleanup times set by the fleet server: {times}"),
+        }
+    }
+    // Compared with the file, so one that couldn't be written is tried again.
+    if cleanup::times::load(dir) != times {
+        match cleanup::times::save(dir, &times) {
+            Err(e) if other => tracing::warn!("cleanup times: {e:#}"),
+            Err(e) => tracing::debug!("cleanup times: {e:#}"),
+            Ok(()) => {}
+        }
+    }
+}
+
+/// A tracker with the cleanup times the fleet server last set.
+fn new_tracker(state_dir: &Path) -> Mutex<Tracker> {
+    let mut t = Tracker::default();
+    t.set_times(cleanup::times::load(state_dir));
+    Mutex::new(t)
 }
 
 /// Asks the server which prompts of this machine it lists for the owner's views.
@@ -2965,6 +2996,13 @@ fn lock(tracker: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {
     tracker.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// When the next cleanup pass runs after a move ended at `now`: [`CLEANUP_AFTER_MOVE`] later, but
+/// with at least [`LOW_DISK_CLEANUP_GAP`] since the last, and never later than it was due.
+fn after_move(due: Instant, last: Option<Instant>, now: Instant) -> Instant {
+    let soon = now + CLEANUP_AFTER_MOVE;
+    due.min(last.map_or(soon, |l| soon.max(l + LOW_DISK_CLEANUP_GAP)))
+}
+
 /// Keep the tracker's worktree list and sizes current and run the automatic cleanup. Scans run
 /// on blocking threads so a slow disk never delays a report.
 async fn resource_loop(
@@ -2972,6 +3010,7 @@ async fn resource_loop(
     profiles: &ProfileSet,
     tracker: &Mutex<Tracker>,
     updates: &super::update::Shared,
+    moves: &super::moves::Moves,
 ) {
     let start = Instant::now();
     let mut next_scan = start;
@@ -2980,6 +3019,7 @@ async fn resource_loop(
     let mut next_clean = start + FIRST_CLEANUP_AFTER;
     let clean_every = Duration::from_secs(cfg.cleanup.interval_minutes.max(1) * 60);
     let mut last_clean: Option<Instant> = None;
+    let mut moved = moves.finished();
     let home = crate::config::home_dir();
     let sessions_root = cfg.cleanup.sessions_root_in(home.as_deref());
     lock(tracker).set_sessions_root(sessions_root.clone());
@@ -3022,14 +3062,9 @@ async fn resource_loop(
             if let Some(g) = &gh {
                 g.new_pass();
             }
-            let pass = cleanup::run_events(
-                cfg.repos.clone(),
-                cfg.cleanup.clone(),
-                &clis(),
-                evs,
-                opts.clone(),
-            )
-            .await;
+            let policy = lock(tracker).policy(&cfg.cleanup);
+            let pass =
+                cleanup::run_events(cfg.repos.clone(), policy, &clis(), evs, opts.clone()).await;
             for e in &pass.errors {
                 tracing::warn!("cleanup: {e}");
             }
@@ -3044,6 +3079,12 @@ async fn resource_loop(
                 next_scan = Instant::now();
             }
         }
+        // A session moved here or away: what it left or brought is looked at soon.
+        let over = moves.finished();
+        if !over.is_subset(&moved) {
+            next_clean = after_move(next_clean, last_clean, Instant::now());
+        }
+        moved = over;
         // Short of disk: clean now rather than at the next interval.
         let low = crate::config::home_dir()
             .and_then(|h| super::resources::disk_usage(&h))
@@ -3069,7 +3110,7 @@ async fn resource_loop(
                     .collect::<Vec<_>>(),
                 cfg.all_repos(),
             );
-            let (repos, policy) = (cfg.repos.clone(), cfg.cleanup.clone());
+            let (repos, policy) = (cfg.repos.clone(), lock(tracker).policy(&cfg.cleanup));
             let (roots, mut at) = (opts.roots.clone(), lock(tracker).session_folders());
             let served: Vec<PathBuf> = clis().iter().map(|c| c.resolved_config_dir()).collect();
             let home = home.clone();
@@ -3175,7 +3216,7 @@ async fn resource_loop(
                     .collect();
                 repos.sort();
                 repos.dedup();
-                let policy = cfg.cleanup.clone();
+                let policy = lock(tracker).policy(&cfg.cleanup);
                 let (tx, rx) = std::sync::mpsc::channel();
                 let started =
                     std::thread::Builder::new()
@@ -3203,9 +3244,10 @@ async fn resource_loop(
             if let Some(g) = &gh {
                 g.new_pass();
             }
+            let policy = lock(tracker).policy(&cfg.cleanup);
             let pass = cleanup::run_once(
                 cfg.repos.clone(),
-                cfg.cleanup.clone(),
+                policy,
                 &clis(),
                 sizes,
                 false,
@@ -3235,7 +3277,7 @@ async fn resource_loop(
 /// Post the report. The answer's assistant summary, when the server sends one (an older server,
 /// or the assistant being off, answers without a body, and a body that is not a summary counts as
 /// that too), the fleet's version target (none from an older server), whether the server relays
-/// inference, and the sessions it has tagged automated.
+/// inference, the sessions it has tagged automated, and this machine's cleanup times.
 async fn post_report(
     link: &Link,
     report: &MachineReport,
@@ -3244,6 +3286,7 @@ async fn post_report(
     super::update::Heard,
     Option<super::inference::Heard>,
     Option<Vec<String>>,
+    Option<crate::fleet::proto::CleanupTimes>,
 )> {
     let resp = link
         .send(
@@ -3261,6 +3304,7 @@ async fn post_report(
             super::update::Heard::Older,
             super::inference::answer_relays(status, &[]),
             Some(Vec::new()),
+            None,
         ));
     }
     // The report itself went through: a body that cannot be read is only "no summary", and says
@@ -3273,9 +3317,10 @@ async fn post_report(
                 heard,
                 super::inference::answer_relays(status, &body),
                 super::shell_waits::answer_automated(&body),
+                super::status_cache::answer_cleanup(&body),
             ))
         }
-        Err(_) => Ok((None, super::update::Heard::Unreadable, None, None)),
+        Err(_) => Ok((None, super::update::Heard::Unreadable, None, None, None)),
     }
 }
 
@@ -5020,6 +5065,41 @@ async fn hostname(fallback: &str) -> String {
 mod tests {
     use super::*;
     use super::{parse_version, start_dir};
+
+    #[test]
+    fn the_servers_cleanup_times_are_used_and_kept_until_it_takes_them_back() {
+        let d = tempfile::tempdir().unwrap();
+        let tracker = new_tracker(d.path());
+        let own = crate::fleet::agent::config::CleanupConfig::default();
+        let hears = |body: &[u8]| {
+            if let Some(times) = crate::fleet::agent::status_cache::answer_cleanup(body) {
+                take_times(&tracker, d.path(), times);
+            }
+            let policy = lock(&tracker).policy(&own);
+            let restarted = lock(&new_tracker(d.path())).policy(&own);
+            assert_eq!(policy, restarted, "after a restart too");
+            (policy.unclaimed_hours, policy.old_days)
+        };
+        assert_eq!(hears(b"{}"), (3, 3));
+        assert_eq!(hears(br#"{"cleanup": {"unclaimed_hours": 1}}"#), (1, 3));
+        assert_eq!(hears(b"<html>"), (1, 3), "not an answer: nothing changes");
+        assert_eq!(hears(b"{}"), (1, 3), "the server can't tell");
+        let zero = br#"{"cleanup": {"unclaimed_hours": 0, "old_days": 1}}"#;
+        assert_eq!(hears(zero), (3, 1), "0 is no time");
+        assert_eq!(hears(br#"{"cleanup": {}}"#), (3, 3));
+    }
+
+    #[test]
+    fn a_move_brings_the_next_cleanup_forward() {
+        let min = |n: u64| Duration::from_secs(60 * n);
+        let t = Instant::now();
+        let now = t + min(60);
+        assert_eq!(after_move(now + min(25), Some(t), now), now + min(2));
+        assert_eq!(after_move(now + min(25), None, now), now + min(2));
+        assert_eq!(after_move(now + min(1), Some(t), now), now + min(1));
+        let last = now - min(4);
+        assert_eq!(after_move(now + min(26), Some(last), now), now + min(6));
+    }
 
     /// What the process cleaner and the machines screen go by: a terminal session is there though
     /// it isn't reported, every id a session had counts, and only a finished one is over.

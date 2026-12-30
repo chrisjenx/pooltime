@@ -248,11 +248,6 @@ fn ascii_host(raw: &str) -> Option<String> {
     Some(raw.replacen(host, url.host_str()?, 1))
 }
 
-/// The web address `raw` as it is opened and shown ([`ascii_host`]).
-pub fn as_opened(raw: &str) -> String {
-    ascii_host(raw).unwrap_or_else(|| raw.to_owned())
-}
-
 /// The links of `text` that `to` has a target for, which gets what each says and whether a link
 /// names it.
 fn links_of(text: &str, to: impl Fn(&str, bool) -> Option<String>) -> Vec<Look> {
@@ -600,13 +595,6 @@ impl Numbered {
             n: n.parse().ok()?,
         })
     }
-}
-
-/// The `#12` or `owner/repo#12` that `word` starts with, and how long that is.
-pub fn number_at(word: &str, repo: &str) -> Option<(Numbered, usize)> {
-    let (of, n, len) = number(word, repo)?;
-    let of = of.to_owned();
-    Some((Numbered { of, n }, len))
 }
 
 /// Words that may stand before `#12`, or before "PR #12", and name no other project. After any

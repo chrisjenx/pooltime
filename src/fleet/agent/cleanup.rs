@@ -16,6 +16,7 @@ pub mod conversations;
 pub mod events;
 pub mod folders;
 pub mod headroom;
+pub mod idle_builds;
 /// What ended builds left behind.
 pub mod leftovers;
 pub mod live;
@@ -28,6 +29,7 @@ pub mod projects;
 pub mod prs;
 pub mod registry;
 pub mod temp;
+pub mod times;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -70,9 +72,20 @@ pub struct Tracker {
     events: events::Events,
     pending: Vec<events::Event>,
     disk_use: Vec<DiskUse>,
+    times: crate::fleet::proto::CleanupTimes,
 }
 
 impl Tracker {
+    /// The cleanup times the fleet server sets ([`times`]); whether they are other ones now.
+    pub fn set_times(&mut self, times: crate::fleet::proto::CleanupTimes) -> bool {
+        std::mem::replace(&mut self.times, times) != times
+    }
+
+    /// `own` with the times the fleet server sets.
+    pub fn policy(&self, own: &CleanupConfig) -> CleanupConfig {
+        times::apply(own, &self.times)
+    }
+
     /// Where no-project folders are, for [`Tracker::decorate`].
     pub fn set_sessions_root(&mut self, root: Option<PathBuf>) {
         self.sessions_root = root;
@@ -331,7 +344,13 @@ pub fn process_cwds() -> anyhow::Result<Vec<PathBuf>> {
 }
 
 fn list_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
-    let cwds = platform_process_cwds()?;
+    Ok(list_processes_at()?.into_iter().map(|(_, c)| c).collect())
+}
+
+/// This user's processes and where each works.
+fn list_processes_at() -> anyhow::Result<Vec<(u32, PathBuf)>> {
+    let found = platform_process_cwds()?;
+    let cwds: Vec<PathBuf> = found.iter().map(|(_, c)| c.clone()).collect();
     let own = std::env::current_dir()?;
     if !probe_ok(&cwds, &own) {
         bail!(
@@ -339,7 +358,52 @@ fn list_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
             own.display()
         );
     }
-    Ok(cwds)
+    Ok(found)
+}
+
+/// What uses the machine besides the served profiles' sessions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Others {
+    /// Where each program works, but for Claude Code itself.
+    pub cwds: Vec<PathBuf>,
+    /// Their command lines.
+    pub commands: Vec<String>,
+    /// The conversations of the profiles the agent doesn't serve, written in the activity window.
+    pub transcripts: Vec<live::TranscriptHit>,
+}
+
+/// [`Others`] now. A process that started between the two looks counts as another program.
+fn other_processes() -> anyhow::Result<Others> {
+    static STUCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let all = processes_by_id()?;
+    let at = open_files::timed(&STUCK, Duration::from_secs(40), list_processes_at)?;
+    Ok(others_of(all, at))
+}
+
+/// `all` (process ids and command lines) and `at` (process ids and where each works) without
+/// Claude Code's own.
+fn others_of(all: Vec<(u32, String)>, at: Vec<(u32, PathBuf)>) -> Others {
+    let (claude, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, c)| is_claude(c));
+    let claude: std::collections::HashSet<u32> = claude.into_iter().map(|(p, _)| p).collect();
+    Others {
+        cwds: at
+            .into_iter()
+            .filter(|(p, _)| !claude.contains(p))
+            .map(|(_, c)| c)
+            .collect(),
+        commands: others.into_iter().map(|(_, c)| c).collect(),
+        transcripts: Vec::new(),
+    }
+}
+
+/// `cmd` runs Claude Code itself: `claude`, or its versioned program
+/// (`~/.local/share/claude/versions/2.1.0`).
+fn is_claude(cmd: &str) -> bool {
+    let program = Path::new(argv0(cmd));
+    program.file_name().is_some_and(|n| n == "claude")
+        || program
+            .parent()
+            .is_some_and(|d| d.ends_with("claude/versions"))
 }
 
 /// The probe works: it lists `own`, the agent's own working directory (as given or resolved).
@@ -362,18 +426,14 @@ pub fn probe_ok(cwds: &[PathBuf], own: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
+fn platform_process_cwds() -> anyhow::Result<Vec<(u32, PathBuf)>> {
     let mut out = Vec::new();
     for e in std::fs::read_dir("/proc")?.flatten() {
-        if e.file_name()
-            .to_string_lossy()
-            .bytes()
-            .all(|b| b.is_ascii_digit())
-        {
+        if let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() {
             // Other users' processes are unreadable, and are not ours to protect.
             if let Ok(cwd) = std::fs::read_link(e.path().join("cwd")) {
                 if !open_files::only_started_there(&e.path()) {
-                    out.push(cwd);
+                    out.push((pid, cwd));
                 }
             }
         }
@@ -385,7 +445,7 @@ fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
+fn platform_process_cwds() -> anyhow::Result<Vec<(u32, PathBuf)>> {
     let uid = crate::fsutil::uid();
     let out = std::process::Command::new("lsof")
         .args(["-w", "-a", "-u", &uid.to_string(), "-d", "cwd", "-Fpcn"])
@@ -404,14 +464,15 @@ fn platform_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
 
 /// The working folders in `lsof -Fpcn` output, but for those of the processes `elsewhere`.
 #[cfg(not(target_os = "linux"))]
-fn cwds_in(text: &str, elsewhere: &std::collections::HashSet<u32>) -> Vec<PathBuf> {
+fn cwds_in(text: &str, elsewhere: &std::collections::HashSet<u32>) -> Vec<(u32, PathBuf)> {
     let mut cwds = Vec::new();
-    let mut counts = true;
+    // No process has the id 0: one that can't be read counts as just any.
+    let mut pid = 0;
     for l in text.lines() {
-        if let Some(pid) = l.strip_prefix('p') {
-            counts = !pid.parse().is_ok_and(|p| elsewhere.contains(&p));
-        } else if let (Some(cwd), true) = (l.strip_prefix('n'), counts) {
-            cwds.push(PathBuf::from(cwd));
+        if let Some(p) = l.strip_prefix('p') {
+            pid = p.parse().unwrap_or(0);
+        } else if let Some(cwd) = l.strip_prefix('n').filter(|_| !elsewhere.contains(&pid)) {
+            cwds.push((pid, PathBuf::from(cwd)));
         }
     }
     cwds
@@ -506,6 +567,10 @@ pub trait Live {
     /// The same for the last look just before a delete: nothing reused from earlier samples.
     fn last_look(&self) -> live::Snapshot {
         self.snapshot()
+    }
+    /// What uses the machine besides the served profiles' sessions; `None` when unknown.
+    fn others(&self) -> Option<Others> {
+        None
     }
     /// What the running processes hold open; `None` when unknown.
     fn open(&self) -> Option<open_files::OpenFiles> {
@@ -1010,6 +1075,19 @@ pub fn run_pass_with(
                 });
             }
         }
+    }
+    if build_mode == CleanupMode::On && !dry_run {
+        idle_builds::finish_left(&staying, &mut report);
+    }
+    if policy.build_output && policy.build_output_hours > 0 && build_mode != CleanupMode::Off {
+        let cx = idle_builds::Setup {
+            worktrees: &staying,
+            live,
+            now,
+            dry_run: dry_run || build_mode == CleanupMode::Report,
+            age: Duration::from_secs(policy.build_output_hours.saturating_mul(3600)),
+        };
+        idle_builds::run(&cx, &mut report);
     }
     if cache_mode != CleanupMode::Off {
         let dry = dry_run || cache_mode == CleanupMode::Report;
@@ -1680,6 +1758,21 @@ impl Live for Fresh {
         process_commands().ok()
     }
 
+    fn others(&self) -> Option<Others> {
+        let served: Vec<PathBuf> = self.clis.iter().map(|c| c.resolved_config_dir()).collect();
+        let unserved = claims::unserved(self.home.as_deref()?, &served)?;
+        let transcripts =
+            live::scan_transcripts(&unserved, SystemTime::now(), live::ACTIVITY_WINDOW)?;
+        // Last, as it says what runs right now.
+        let programs = other_processes()
+            .map_err(|e| tracing::debug!("cleanup: other programs unknown: {e:#}"))
+            .ok()?;
+        Some(Others {
+            transcripts,
+            ..programs
+        })
+    }
+
     fn snapshot(&self) -> live::Snapshot {
         self.sample(false)
     }
@@ -2088,16 +2181,24 @@ pub fn cache_tool(dir: &Path) -> Option<CacheTool> {
 
 /// Command lines of the running processes. Blocking.
 pub fn process_commands() -> anyhow::Result<Vec<String>> {
+    Ok(processes_by_id()?.into_iter().map(|(_, c)| c).collect())
+}
+
+/// The running processes' ids and command lines.
+fn processes_by_id() -> anyhow::Result<Vec<(u32, String)>> {
     let out = std::process::Command::new("ps")
-        .args(["-axww", "-o", "args="])
+        .args(["-axww", "-o", "pid=,args="])
         .output()?;
     if !out.status.success() {
         bail!("ps failed");
     }
-    let cmds: Vec<String> = String::from_utf8_lossy(&out.stdout)
+    let cmds: Vec<(u32, String)> = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(|l| l.trim().to_owned())
-        .filter(|l| !l.is_empty())
+        .filter_map(|l| {
+            let (pid, cmd) = l.trim().split_once(char::is_whitespace)?;
+            Some((pid.parse().ok()?, cmd.trim().to_owned()))
+        })
+        .filter(|(_, c)| !c.is_empty())
         .collect();
     if cmds.is_empty() {
         bail!("ps listed no processes");
@@ -5302,8 +5403,37 @@ mod tests {
     fn a_working_folder_that_says_nothing_is_not_listed() {
         let text = "p12\ncadb\nfcwd\nn/w/a\np13\nczsh\nfcwd\nn/w/b\n";
         let of = |elsewhere: &[u32]| cwds_in(text, &elsewhere.iter().copied().collect());
-        assert_eq!(of(&[12]), [PathBuf::from("/w/b")]);
+        assert_eq!(of(&[12]), [(13, PathBuf::from("/w/b"))]);
         assert_eq!(of(&[]).len(), 2);
+    }
+
+    #[test]
+    fn claude_codes_own_processes_are_told_from_what_it_runs() {
+        let own = [
+            "claude bg-spare --bg-spare /tmp/cc-daemon-501/a/spare/b.sock",
+            "/home/user/.local/bin/claude --resume",
+            "/home/user/.local/share/claude/versions/2.1.0 --bg-pty-host x",
+        ];
+        let others = [
+            "/bin/zsh -c source /home/user/.claude/shell-snapshots/snapshot-zsh-1.sh",
+            "node /home/user/claude/server.js",
+            "vim claude",
+            "claude-helper",
+        ];
+        let all = own.iter().chain(&others).enumerate();
+        let all: Vec<(u32, String)> = all.map(|(i, c)| (i as u32 + 1, c.to_string())).collect();
+        let at = |pid: u32| (pid, PathBuf::from(format!("/w/{pid}")));
+        // 99 started after the command lines were read.
+        let left = others_of(all, vec![at(1), at(4), at(99)]);
+        assert_eq!(left.commands, others);
+        assert_eq!(left.cwds, [PathBuf::from("/w/4"), PathBuf::from("/w/99")]);
+    }
+
+    #[test]
+    fn the_programs_that_run_now_can_be_listed() {
+        let now = other_processes().unwrap();
+        let own = std::env::current_dir().unwrap();
+        assert!(probe_ok(&now.cwds, &own) && !now.commands.is_empty());
     }
 
     #[test]

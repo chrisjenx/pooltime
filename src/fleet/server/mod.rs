@@ -6,6 +6,7 @@ pub mod auth;
 pub mod automated;
 pub mod covers;
 pub mod local_pool;
+pub mod machines;
 pub mod mcp;
 pub mod moves;
 pub mod needs_you;
@@ -78,6 +79,8 @@ pub struct Settings {
     pub weights: placement::Weights,
     /// `[fleet] start_on` as the server started.
     pub start_on: crate::fleet::proto::StartOn,
+    /// `[fleet.machines]` as the server started; `None`: it can't be read.
+    pub machines: Option<weights::Machines>,
     /// `fleet.db`, where what projects cost is sampled for weight suggestions. `None`: none.
     pub fleet_db: Option<PathBuf>,
     /// The pool's paths, whose `config.toml` holds `[fleet.weights]` (re-read when it changes,
@@ -257,6 +260,7 @@ impl Default for Settings {
             uploads: None,
             weights: placement::Weights::new(),
             start_on: Default::default(),
+            machines: Some(Default::default()),
             fleet_db: None,
             config: None,
             join: None,
@@ -574,7 +578,8 @@ impl FleetState {
             settings.config.as_ref().map(|p| p.config.clone()),
             settings.weights.clone(),
         )
-        .starting_on(settings.start_on);
+        .starting_on(settings.start_on)
+        .with_machines(settings.machines.clone());
         if uploads.is_some() {
             registry.advertise(crate::fleet::proto::server_capability::UPLOADS);
         }
@@ -764,12 +769,24 @@ impl FleetState {
         let mut f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
         let (w, changed) = f.current();
         if changed {
-            tracing::info!(projects = w.len(), "fleet weights and start_on reloaded");
+            tracing::info!(
+                projects = w.len(),
+                "fleet weights, start_on and machines reloaded"
+            );
             let w = w.clone();
             let mut reg = self.registry();
             reg.set_weights(w);
             reg.set_start_on(f.start_on());
         }
+    }
+
+    /// The cleanup times `config.toml` sets for `machine`, as it is now; `None` when that can't be
+    /// told.
+    pub fn cleanup_times(&self, machine: &str) -> Option<crate::fleet::proto::CleanupTimes> {
+        self.refresh_weights();
+        let f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
+        let one = f.machines()?.get(machine);
+        Some(one.map(|m| m.cleanup.valid()).unwrap_or_default())
     }
 
     /// Start sending push notifications for session changes, when `[fleet.push]` is on and its
@@ -1627,6 +1644,7 @@ impl Hosted {
                 ))),
                 weights: crate::config::weight_map(&cfg.weights),
                 start_on: cfg.start_on,
+                machines: Some(cfg.machines.clone()),
                 fleet_db: Some(fleet_dir.join("fleet.db")),
                 sync_dir: Some(fleet_dir.to_path_buf()),
                 mcp_dir: Some(fleet_dir.to_path_buf()),
@@ -1662,6 +1680,12 @@ impl Hosted {
     /// Applies there.
     pub fn with_config(mut self, paths: &crate::config::Paths) -> Hosted {
         self.settings.config = Some(paths.clone());
+        self
+    }
+
+    /// The config file couldn't be read: until it can, machines keep the settings they last heard.
+    pub fn with_machines_unknown(mut self) -> Hosted {
+        self.settings.machines = None;
         self
     }
 
@@ -1857,6 +1881,26 @@ async fn serve_until_ended(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_that_starts_again_still_sets_a_machines_cleanup_times() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::under(d.path());
+        machines::write_cleanup(&paths, "mini", &[("old_days".into(), Some(1))]).unwrap();
+        let open = || {
+            let cfg = crate::config::Config::load_file(&paths).unwrap().fleet;
+            Hosted::open(&paths.fleet_dir(), &cfg)
+                .unwrap()
+                .with_config(&paths)
+        };
+        let says = |h: &Hosted| {
+            let state = FleetState::new(h.auth.clone(), h.settings.clone());
+            state.cleanup_times("mini").map(|t| t.to_string())
+        };
+        assert_eq!(says(&open()).as_deref(), Some("old_days=1"));
+        // Started with a file it couldn't read: it says nothing, not that there are none.
+        assert_eq!(says(&open().with_machines_unknown()), None);
+    }
 
     #[tokio::test]
     async fn accept_tuned_sets_nodelay() {

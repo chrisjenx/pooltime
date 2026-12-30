@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.82.0](https://github.com/chrisjenx/pooltime/compare/v1.81.1...v1.82.0) (2026-12-30)
+
+
+### Features
+
+* **fleet:** automated sessions and assistants start on a light machine, builds stay off it ([#582](https://github.com/chrisjenx/pooltime/issues/582)) ([1f42a2a](https://github.com/chrisjenx/pooltime/commit/1f42a2aef846ecbdc1d8d0bb8c52f2c8a74b0c10))
+* **fleet:** build output nothing wrote to for some hours goes, merged or not (build_output_hours) ([#584](https://github.com/chrisjenx/pooltime/issues/584)) ([b0c4d47](https://github.com/chrisjenx/pooltime/commit/b0c4d47317bde93da44e7a78db19c776e94b0f71))
+* **fleet:** cleanup times for one machine, set on the fleet server (pooltime server cleanup) ([#591](https://github.com/chrisjenx/pooltime/issues/591)) ([9cae352](https://github.com/chrisjenx/pooltime/commit/9cae3524c75ac4f27d0f2e97c634a869feadd19b))
+* **fleet:** pooltime fleet prompts counts which permission prompts come up in each project ([#577](https://github.com/chrisjenx/pooltime/issues/577)) ([13f6e05](https://github.com/chrisjenx/pooltime/commit/13f6e050da721717a7f9f2c567a2ac535998e64e))
+
+
+### Bug Fixes
+
+* **fleet:** a fleet_tag call with waiting_on never untags ([#590](https://github.com/chrisjenx/pooltime/issues/590)) ([d151e3b](https://github.com/chrisjenx/pooltime/commit/d151e3b51cdad7b96020026fabae0c663f931acd))
+* **fleet:** a move's cleanup no longer fails on the lock of the stopped session ([#579](https://github.com/chrisjenx/pooltime/issues/579)) ([2917a95](https://github.com/chrisjenx/pooltime/commit/2917a9536e19e61368498efd4a320b31f3e2b7ab))
+* **fleet:** a removed session no longer comes back as a row that can't be opened or removed ([#586](https://github.com/chrisjenx/pooltime/issues/586)) ([ab07e09](https://github.com/chrisjenx/pooltime/commit/ab07e0955575476ce752487e762a44f119c44552))
+
 ## [1.81.1](https://github.com/chrisjenx/pooltime/compare/v1.81.0...v1.81.1) (2026-12-29)
 
 
