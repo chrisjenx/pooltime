@@ -1831,18 +1831,33 @@ and those with no hook to take them go through the background service, as before
 permission prompt. So the machine looks right before every try (Claude Code's `sessions/<pid>.json`, the
 job's file, and the hooks that [wait beside prompts](#allow-and-deny-from-a-view)), and sends nothing while
 one is open, or when it can't tell: `409`, `code: "try_again"` for a reply with a `send_id`, else `ok: false`
-with the reason. `pooltime view reply` ends with that error. The only words let through are those that name
-the plan that waits to be approved. A prompt that comes up within the few milliseconds after that look can't
+with the reason. `pooltime view reply` ends with that error. A plan counts as one too. A prompt that comes up within the few milliseconds after that look can't
 be seen.
 
 - `dialog` is the id of the dialog the reply is for: a question's, or a plan's that waits to be
-  approved. When another one is open by now, or none, nothing is sent: `409`, `code: "moved_on"`. No hook
-  waits beside a plan, so a reply to one goes through the background service.
+  approved. When another one is open by now, or none, nothing is sent: `409`, `code: "moved_on"`.
 - `answers` has [an answer to each question](#each-question-of-a-dialog-its-own-answer) of that
   dialog. `text` says the same and goes in their place where no hook waits, the machine is too old
   for them, or they don't fit the dialog as the machine has it. `409`, `code: "answered_first"`: the
   dialog had another answer already. `409`, `code: "hidden_label"`: a picked label has a hidden part, so
   a text can't say which it is.
+
+**Into a plan.** A reply that names a plan goes to the pooltime plugin's hook beside that very plan, or
+nowhere: Claude Code would queue the words behind it.
+
+- A plain yes and nothing else (`yes`, `Yes, go ahead with the plan.`) approves it. The session then has the
+  permission mode it was in before it planned. Anything else, also `yes, but …`, `ok?` and `ok :)`, sends the plan
+  back: Claude is told that it isn't approved, with your words, and goes on planning.
+- A session has `plan` (the id of its call, and its text with credentials masked, at most 8 KB) while a hook
+  waits beside its plan. `pooltime view` shows it in the box that `space` opens, and a reply typed there
+  answers it. When another plan came up since you began to type, the view says so and asks for `enter` once
+  more.
+- With no hook beside it (`[dialogs]` is off, or the session was started before the plugin had one for plans)
+  the plan can only be answered in the session: `409`, `code: "refused"` for a reply with a `send_id`, else
+  `ok: false` with the reason. A slash command that names a plan isn't sent
+  either (`try_again`).
+- When the session's process ended at the plan (the machine restarted, say), the plan is open nowhere any more:
+  the reply starts the session again, as a message.
 
 **Once.** `send_id` is the sender's own id for the reply: 1 to 64 letters, digits or dashes, the same
 each time it is sent. `tried_ms_ago` says that it was sent before, and how long ago the first time was.

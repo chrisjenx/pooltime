@@ -100,7 +100,7 @@ impl ClaudeCli {
 }
 
 /// Whether `want` is the id of the dialog that job `job_id` of `session_id` has open now, or it is
-/// empty and none is; or that of its open plan. Read from the files, for right before words go there. In doubt, no.
+/// empty and none is; or that of its open plan (whether words may go there is the guard's to say). Read from the files, for right before words go there. In doubt, no.
 pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want: &str) -> bool {
     let state = read_state(config_dir, job_id);
     let path = transcript_path(config_dir, session_id, state.as_ref());
@@ -111,7 +111,7 @@ pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want:
     let peek = parse_live(&text, 1, |uuid| {
         live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
     });
-    if !want.is_empty() && plan_is(&path, want) {
+    if !want.is_empty() && plans(&path).is_some_and(|p| p.open.iter().any(|(id, _)| id == want)) {
         return true;
     }
     if is_stand_in(want) {
@@ -152,13 +152,6 @@ pub(super) fn waits_at((config_dir, session_id, job_id): (&Path, &str, &str), wa
     }
 }
 
-/// Whether the plan prompt with the id `want` is the one that is open: the last, with no result yet
-/// and no word of the owner's since.
-fn plan_is(path: &Path, want: &str) -> bool {
-    let plans = dialogs_of(path, super::arrived::PLAN);
-    plans.is_some_and(|p| p.open.last().is_some_and(|(id, _)| id == want))
-}
-
 /// The question dialogs in a transcript's end.
 #[derive(Clone, Debug, Default)]
 pub struct DialogRows {
@@ -187,7 +180,9 @@ pub struct DialogDone {
     pub raw: Value,
     /// When that was (Unix ms).
     pub at: Option<u64>,
-    failed: bool,
+    pub(crate) failed: bool,
+    /// Its result's text.
+    pub(crate) said: String,
     /// What each question was answered, by its text.
     answers: Option<serde_json::Map<String, Value>>,
 }
@@ -243,8 +238,27 @@ pub fn dialogs(path: &Path) -> Option<DialogRows> {
     dialogs_of(path, crate::fleet::dialog::TOOL)
 }
 
+/// The plans that wait or waited to be approved, as [`dialogs`]: each with its text in place of the
+/// questions.
+pub fn plans(path: &Path) -> Option<DialogRows> {
+    dialogs_of(path, super::arrived::PLAN)
+}
+
+/// The id of the one open plan of `rows` ([`plans`]) that says `text`.
+pub fn only_plan(rows: &DialogRows, text: &str) -> Option<String> {
+    let mut open = (rows.open.iter()).filter(|(_, plan)| plan.as_str() == Some(text));
+    match (open.next(), open.next()) {
+        (Some((id, _)), None) => Some(id.clone()),
+        _ => None,
+    }
+}
+
 /// [`dialogs`], of the calls of `tool`.
 fn dialogs_of(path: &Path, tool: &str) -> Option<DialogRows> {
+    let asks = match tool {
+        super::arrived::PLAN => "/input/plan",
+        _ => "/input/questions",
+    };
     let text = read_tail(path)?;
     let live = super::chain::open(path).ok();
     let mut out = DialogRows {
@@ -273,7 +287,7 @@ fn dialogs_of(path: &Path, tool: &str) -> Option<DialogRows> {
             let of = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
             match of("type") {
                 "tool_use" if of("name") == tool => {
-                    let questions = c.pointer("/input/questions").cloned().unwrap_or_default();
+                    let questions = c.pointer(asks).cloned().unwrap_or_default();
                     let same = |d: &&DialogDone| same(&d.raw, &questions);
                     let before = out.done.iter().rfind(same).map(|d| d.id.as_str());
                     let stood_in = super::unwritten::stand_in(&out.of, &questions, before);
@@ -291,6 +305,7 @@ fn dialogs_of(path: &Path, tool: &str) -> Option<DialogRows> {
                         raw,
                         at: written_at(&row),
                         failed: c.get("is_error").and_then(Value::as_bool) == Some(true),
+                        said: super::arrived::said(&c["content"]),
                         answers: row
                             .pointer("/toolUseResult/answers")
                             .and_then(Value::as_object)

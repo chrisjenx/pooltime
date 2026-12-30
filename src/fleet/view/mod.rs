@@ -776,13 +776,14 @@ fn ui_turns(
                     });
                 }));
             }
-            Action::Reply(s, text, images) => {
+            Action::Reply(s, text, images, plan) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 let n = app.reply_sent(&s, &text, &images);
                 // Waited for when the view is quit.
                 answers.push(rt.spawn(async move {
+                    let id = &s.info.session_id;
                     let r = match clipboard::load(&images) {
-                        Ok(images) => c.reply(&s.info.session_id, &text, &images).await,
+                        Ok(images) => c.reply(id, &text, &images, plan.as_deref()).await,
                         Err(e) => Err(e),
                     };
                     let ended = reply_end(&s.info.name, r);
@@ -901,7 +902,7 @@ fn refuse_offline(action: &Action, app: &App) -> Option<String> {
         | Action::Rename(s, _)
         | Action::Automated(s, _)
         | Action::MovePin(s, _)
-        | Action::Reply(s, _, _) => Some(s).filter(offline),
+        | Action::Reply(s, _, _, _) => Some(s).filter(offline),
         Action::Move { session, .. } | Action::AbortMove { session, .. } => {
             Some(session).filter(offline)
         }

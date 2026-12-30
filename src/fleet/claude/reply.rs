@@ -320,6 +320,22 @@ async fn runs_at(sock: &Path, config_dir: &Path, job_id: &str) -> Runs {
 }
 
 impl super::ClaudeCli {
+    /// Whether the process of a session is gone, for sure ([`Guard::ended`]).
+    pub(crate) async fn session_ended(&self, session_id: &str) -> bool {
+        let dir = self.resolved_config_dir();
+        let (d, sid) = (dir.clone(), session_id.to_owned());
+        let job = tokio::task::spawn_blocking(move || super::peek::job_for_session(&d, &sid));
+        let (Some(job_id), Ok(sock)) = (job.await.ok().flatten(), self.service_socket(&dir)) else {
+            return false;
+        };
+        let guard = Guard {
+            config_dir: dir.clone(),
+            session_id: session_id.to_owned(),
+            job_id: job_id.clone(),
+        };
+        guard.ended(|| runs_at(&sock, &dir, &job_id)).await
+    }
+
     /// Whether `guard` lets words to its session now.
     pub(super) async fn guard_clear(&self, guard: &Guard) -> bool {
         let sock = self.service_socket(&guard.config_dir);
@@ -640,7 +656,6 @@ mod tests {
             config_dir: cfg.path().to_path_buf(),
             session_id: "s-1".into(),
             job_id: "aacb3435".into(),
-            dialog: None,
         };
         let words = Words {
             text: "Yes.",

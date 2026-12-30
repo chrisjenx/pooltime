@@ -769,21 +769,24 @@ impl Client {
         Ok((o.machine, o.result))
     }
 
-    /// Send `text` to a session as the user's next message.
+    /// Send `text` to a session as the user's next message, or as the answer to the plan `plan` and
+    /// nothing else.
     pub async fn reply(
         &self,
         session_id: &str,
         text: &str,
         images: &[PastedImage],
+        plan: Option<&str>,
     ) -> anyhow::Result<(String, CommandResult)> {
         if text.trim().is_empty() {
             bail!("a reply cannot be empty");
         }
+        let mut body = json!({ "text": text, "images": images });
+        if let Some(id) = plan {
+            body["dialog"] = json!(id);
+        }
         let o = self
-            .command(
-                &format!("/sessions/{session_id}/reply"),
-                Some(json!({ "text": text, "images": images })),
-            )
+            .command(&format!("/sessions/{session_id}/reply"), Some(body))
             .await?;
         Ok((o.machine, o.result))
     }
@@ -1197,7 +1200,7 @@ pub(super) mod tests {
     async fn a_rate_limited_reply_goes_through_once() {
         // The proxy turned the first away, so pooltime saw the reply only once.
         let (c, seen) = server(1).await;
-        let (_, r) = c.reply("s1", "hello", &[]).await.unwrap();
+        let (_, r) = c.reply("s1", "hello", &[], None).await.unwrap();
         assert!(r.ok);
         assert_eq!(seen.load(Ordering::SeqCst), 2);
     }

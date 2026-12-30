@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use pooltime::fleet::proto::OpenPlan;
 use serde_json::{json, Value};
 
 use super::rig::{self, Machine, Rig, Setup};
@@ -18,9 +19,11 @@ const BEGIN: &str = "BEGIN-WITH-A-SUBAGENT";
 const SUBTASK: &str = "SUBTASK-TOUCH-A-FILE";
 const DIALOG: &str = "toolu_question";
 const QUESTION: &str = "Which color?";
+/// The tools whose prompt has the plugin's hook for answers beside it.
+const ASKS: &str = "AskUserQuestion|ExitPlanMode";
 
 /// Sessions of `m`'s profile ask before they run a command, and a hook notes when they do
-/// ([`prompted`]). With `question_hook` the hook the pooltime plugin runs beside a question is there
+/// ([`prompted`]). With `question_hook` the hook the pooltime plugin runs beside a question or plan is there
 /// too, with this build and for `m`'s agent.
 fn ask_first(m: &Machine, question_hook: bool) {
     let file = m.config.join("settings.json");
@@ -37,14 +40,11 @@ fn ask_first(m: &Machine, question_hook: bool) {
             "export POOLTIME_HOME='{home}' PATH='{}':\"$PATH\"",
             bin.display()
         );
-        hooks.push(hook(
-            "AskUserQuestion",
-            format!("{env}; {}", procs::question_hook()),
-        ));
+        hooks.push(hook(ASKS, format!("{env}; {}", procs::question_hook())));
     }
     v["permissions"] = json!({"defaultMode": "default"});
     // As in the plugin: with this one an open question is in the transcript.
-    let open = hook("AskUserQuestion", "exit 0".to_owned());
+    let open = hook(ASKS, "exit 0".to_owned());
     v["hooks"] = json!({ "PermissionRequest": hooks, "PreToolUse": [open] });
     std::fs::write(&file, v.to_string()).unwrap();
 }
@@ -304,8 +304,8 @@ fn asks_or_plans(r: &Recorded) -> Reply {
     rig::answer("ok", stream)
 }
 
-/// No words go to a permission prompt (#602), nor to a plan but those that name it: Claude Code says of
-/// both that they are one.
+/// No words go to a permission prompt (#602), nor to a plan (#617), which Claude Code says is one too: with
+/// no hook beside it, those that name it go nowhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_no_words_go_to_a_permission_prompt() {
     let Some(_one) = gate().await else { return };
@@ -328,11 +328,134 @@ async fn e2e_no_words_go_to_a_permission_prompt() {
         refuses(&rig, &s.sid, "yes").await;
         assert!(!s.folder.join("ran").exists());
         if name == "plan" {
-            let named = json!({"text": "Yes, go ahead.", "dialog": "toolu_plan"});
+            let mut named = json!({"text": APPROVE, "dialog": "toolu_plan"});
+            let (code, out) = reply(&rig, &s.sid, named.clone()).await;
+            assert_eq!((code, &out["result"]["ok"]), (200, &json!(false)), "{out}");
+            named["send_id"] = json!("p-1");
             let (code, out) = reply(&rig, &s.sid, named).await;
-            assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+            assert_eq!((code, &out["code"]), (409, &json!("refused")), "{out}");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let t = rig::read(&rig.laptop.transcript(&s.sid).unwrap());
+            assert!(!t.contains("go ahead"), "it was queued: {t}");
+            assert_eq!(result_of(&rig, &s.sid, "toolu_plan"), None);
         }
     }
+}
+
+/// What the phone app sends for its plan card's buttons.
+const APPROVE: &str = "Yes, go ahead with the plan.";
+const REFUSE: &str = "No, keep planning: write the TEST first";
+
+/// The result that the session gave the model for the call `id`: whether it is an error, and its text.
+fn result_of(rig: &Rig, sid: &str, id: &str) -> Option<(bool, String)> {
+    let t = rig::read(&rig.laptop.transcript(sid)?);
+    let rows = t
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+    let mut blocks = rows
+        .filter_map(|r| r["message"]["content"].as_array().cloned())
+        .flatten();
+    let its = blocks.find(|b| b["type"] == "tool_result" && b["tool_use_id"] == id)?;
+    Some((its["is_error"] == true, its["content"].to_string()))
+}
+
+/// The plan that the session shows, as its machine reports it to every view.
+async fn plan_of(rig: &Rig, sid: &str) -> OpenPlan {
+    rig.wait("the plan", rig::SESSION_WAIT, async |r| {
+        let snap = r.view.snapshot().await?;
+        let its = snap.sessions.iter().find(|x| x.info.session_id == sid)?;
+        its.info.plan.clone()
+    })
+    .await
+}
+
+/// A plan is approved and another sent back with a remark, as the phone app's buttons do it and as
+/// `pooltime view` does (#617): the view has no `send_id`. The second one is open while the agent
+/// restarts, as for an update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_plan_is_approved_or_sent_back_from_a_view() {
+    let Some(_one) = gate().await else { return };
+    let mut rig = Rig::new(Setup::default()).await;
+    rig.fake
+        .route("/v1/messages", |r: &Recorded, _| asks_or_plans(r));
+    ask_first(&rig.laptop, true);
+    for (name, text, app) in [
+        ("app-yes", APPROVE, true),
+        ("app-no", REFUSE, true),
+        ("view-yes", "yes", false),
+        ("view-no", "write the TEST first", false),
+    ] {
+        let s = rig.start_session(&worktree(&rig, name)).await;
+        let (code, out) = reply(&rig, &s.sid, json!({ "text": "PLAN-IT" })).await;
+        assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+        let plan = plan_of(&rig, &s.sid).await;
+        assert_eq!((&*plan.id, &*plan.text), ("toolu_plan", "1. Do it."));
+        if name == "app-no" {
+            rig.laptop.stop();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            rig.laptop.start();
+        }
+        // For another plan, whatever it says.
+        let (code, out) = reply(&rig, &s.sid, json!({"text": "yes", "dialog": "toolu_x"})).await;
+        assert_eq!((code, &out["code"]), (409, &json!("moved_on")), "{out}");
+        assert_eq!(result_of(&rig, &s.sid, "toolu_plan"), None);
+
+        let mut body = json!({"text": text, "dialog": plan.id});
+        if app {
+            body["send_id"] = json!(name);
+        }
+        let (code, out) = reply(&rig, &s.sid, body.clone()).await;
+        assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+        let (failed, said) = result_of(&rig, &s.sid, "toolu_plan").expect("the plan's result");
+        let on = rig::read(&rig.laptop.transcript(&s.sid).unwrap());
+        let on = on.lines().find_map(|l| {
+            let v: Value = serde_json::from_str(l).ok()?;
+            Some(v["version"].as_str()?.to_owned())
+        });
+        eprintln!("{name}, Claude Code {}: {said}", on.unwrap_or_default());
+        match text {
+            APPROVE | "yes" => assert!(!failed && said.contains("approved your plan"), "{said}"),
+            _ => assert!(failed && said.contains("write the TEST first"), "{said}"),
+        }
+        // Sent again it changes nothing, and nothing waits behind the plan.
+        let (code, _) = reply(&rig, &s.sid, body).await;
+        assert_eq!(code, if app { 200 } else { 409 });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let t = rig::read(&rig.laptop.transcript(&s.sid).unwrap());
+        assert!(!t.contains(&format!("\"content\":\"{text}\"")), "{t}");
+    }
+}
+
+/// The session's process ended while its plan was open: the plan is open nowhere, and the owner's words
+/// start the session again as a message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_words_to_a_plan_whose_process_is_gone_wake_the_session() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    rig.fake
+        .route("/v1/messages", |r: &Recorded, _| asks_or_plans(r));
+    ask_first(&rig.laptop, true);
+    let s = rig.start_session(&worktree(&rig, "gone")).await;
+    let (code, out) = reply(&rig, &s.sid, json!({ "text": "PLAN-IT" })).await;
+    assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+    let plan = plan_of(&rig, &s.sid).await;
+    rig.laptop.cli.stop_session(&s.sid).await.unwrap();
+    rig.wait("its hook to end", rig::SESSION_WAIT, async |r| {
+        let snap = r.view.snapshot().await?;
+        let mut all = snap.sessions.iter();
+        let its = all.find(|x| x.info.session_id == s.sid)?;
+        its.info.plan.is_none().then_some(())
+    })
+    .await;
+    let body = json!({"text": REFUSE, "dialog": plan.id, "send_id": "gone"});
+    let (code, out) = reply(&rig, &s.sid, body).await;
+    assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+    rig.wait("the words", rig::SESSION_WAIT, async |r| {
+        (typed(&r.laptop.transcript(&s.sid)?, REFUSE) == 1).then_some(())
+    })
+    .await;
+    let t = rig::read(&rig.laptop.transcript(&s.sid).unwrap());
+    assert!(!t.contains("User has approved your plan"), "{t}");
 }
 
 /// The answer of `fleet_answer` from a session on the laptop: whether it failed, and its words.

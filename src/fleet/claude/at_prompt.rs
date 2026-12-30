@@ -11,8 +11,6 @@ use crate::fleet::peers::entry;
 /// What a session at a question dialog waits for, as Claude Code says it: words are its answer. All else
 /// that it waits for is a permission prompt or a dialog that may take words for something else.
 const QUESTION: &str = "input needed";
-/// What the job of a session at a plan needs. It waits for the same as one at a permission prompt.
-const PLAN: &str = "approve plan";
 
 /// The session that words are for.
 #[derive(Clone, Debug)]
@@ -20,16 +18,18 @@ pub struct Guard {
     pub config_dir: PathBuf,
     pub session_id: String,
     pub job_id: String,
-    /// The dialog that the words name.
-    pub dialog: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stands {
     Prompt,
     Clear,
-    /// It stood at one when that was written, if its process is still there.
+    /// No process of it is there, and it stood at none when it ended.
+    Away,
+    /// It stood at one when its process ended.
     Before,
+    /// It stands at one if the process with its number is its own, which can't be told.
+    Doubt,
 }
 
 impl Guard {
@@ -41,21 +41,31 @@ impl Guard {
         let g = self.clone();
         let stands = tokio::task::spawn_blocking(move || g.stands()).await;
         match stands.unwrap_or(Stands::Prompt) {
-            Stands::Clear => true,
+            Stands::Clear | Stands::Away => true,
             Stands::Prompt => false,
             // Its process is gone, and the prompt with it: the words start it again.
-            Stands::Before => service().await == Runs::No,
+            Stands::Before | Stands::Doubt => service().await == Runs::No,
         }
+    }
+
+    /// Whether its process is gone, for sure: nothing is open there any more, and words start it again.
+    pub(super) async fn ended<F>(&self, service: impl FnOnce() -> F) -> bool
+    where
+        F: std::future::Future<Output = Runs>,
+    {
+        let g = self.clone();
+        let stands = tokio::task::spawn_blocking(move || g.stands()).await;
+        matches!(stands, Ok(Stands::Before | Stands::Away)) && service().await == Runs::No
     }
 
     fn stands(&self) -> Stands {
         let state = super::peek::read_state(&self.config_dir, &self.job_id);
         let of = |k: &str| state.as_ref().and_then(|s| s.get(k)?.as_str());
-        let needs = of("needs").unwrap_or_default();
+        let asked = of("needs").is_some_and(crate::fleet::stall::asks_permission);
         // Without a word of its process.
-        let before = || match state.is_none() || self.asked(needs) {
+        let before = || match state.is_none() || asked {
             true => Stands::Before,
-            false => Stands::Clear,
+            false => Stands::Away,
         };
         let ids = [
             Some(&*self.session_id),
@@ -90,7 +100,7 @@ impl Guard {
             match read(&path) {
                 Ok(Some(v)) if its(&v) && v.get("pooltimePeer").is_none() => {
                     runs = true;
-                    if !self.takes_words(&v, needs) {
+                    if !takes_words(&v) {
                         match pid.is_none_or(|p| wrote(p, &v)) {
                             true => return Stands::Prompt,
                             false => doubt = true,
@@ -102,7 +112,7 @@ impl Guard {
             }
         }
         if doubt {
-            return Stands::Before;
+            return Stands::Doubt;
         }
         match (runs, unread) {
             (true, _) => Stands::Clear,
@@ -111,27 +121,13 @@ impl Guard {
             (false, false) => before(),
         }
     }
+}
 
-    /// Whether words may go to the session whose process says `v` of itself.
-    fn takes_words(&self, v: &Value, needs: &str) -> bool {
-        let text = |k: &str| v.get(k).and_then(Value::as_str);
-        if text("status") != Some("waiting") {
-            return true;
-        }
-        self.names_plan(needs) || text("waitingFor") == Some(QUESTION)
-    }
-
-    /// Whether the words are for the plan that the session shows. Whether that very one is open is asked
-    /// beside this ([`super::reply::ForDialog`]).
-    fn names_plan(&self, needs: &str) -> bool {
-        let named = self.dialog.as_ref().is_some_and(|d| !d.is_empty());
-        named && needs.trim().eq_ignore_ascii_case(PLAN)
-    }
-
-    /// Whether a job that `needs` this stands at a permission prompt, by itself.
-    fn asked(&self, needs: &str) -> bool {
-        crate::fleet::stall::asks_permission(needs) && !self.names_plan(needs)
-    }
+/// Whether words may go to the session whose process says `v` of itself. A plan is a permission prompt
+/// there, and takes none either: its own hook does.
+fn takes_words(v: &Value) -> bool {
+    let text = |k: &str| v.get(k).and_then(Value::as_str);
+    text("status") != Some("waiting") || text("waitingFor") == Some(QUESTION)
 }
 
 /// Whether the background service runs a session.
@@ -202,12 +198,11 @@ mod tests {
             std::fs::write(file, v.to_string()).unwrap();
         }
 
-        fn stands(&self, dialog: Option<&str>) -> Stands {
+        fn stands(&self) -> Stands {
             let g = Guard {
                 config_dir: self.0.path().to_path_buf(),
                 session_id: "s-1".into(),
                 job_id: JOB.into(),
-                dialog: dialog.map(Into::into),
             };
             g.stands()
         }
@@ -216,75 +211,31 @@ mod tests {
     #[test]
     fn only_a_question_takes_words_while_a_session_waits() {
         let me = std::process::id();
-        for (status, waits, needs, dialog, want) in [
-            ("busy", None, "", None, Stands::Clear),
-            ("idle", None, "approve Bash: ls", None, Stands::Clear),
+        let prompt = Some("permission prompt");
+        for (status, waits, needs, want) in [
+            ("busy", None, "", Stands::Clear),
+            ("idle", None, "approve Bash: ls", Stands::Clear),
             (
                 "waiting",
                 Some("input needed"),
                 "answer: Go?",
-                None,
                 Stands::Clear,
             ),
-            (
-                "waiting",
-                Some("permission prompt"),
-                "approve Bash: ls",
-                None,
-                Stands::Prompt,
-            ),
+            ("waiting", prompt, "approve Bash: ls", Stands::Prompt),
             // The job is written a little later.
-            (
-                "waiting",
-                Some("permission prompt"),
-                "",
-                None,
-                Stands::Prompt,
-            ),
-            // A subagent's, in front of the question that the words are for.
-            (
-                "waiting",
-                Some("permission prompt"),
-                "approve Bash: ls",
-                Some("t1"),
-                Stands::Prompt,
-            ),
-            ("waiting", Some("sandbox request"), "", None, Stands::Prompt),
-            ("waiting", Some("something new"), "", None, Stands::Prompt),
-            ("waiting", None, "", None, Stands::Prompt),
-            // Words approve a plan as well: only those that name it.
-            (
-                "waiting",
-                Some("permission prompt"),
-                "approve plan",
-                None,
-                Stands::Prompt,
-            ),
-            (
-                "waiting",
-                Some("permission prompt"),
-                "approve plan",
-                Some(""),
-                Stands::Prompt,
-            ),
-            (
-                "waiting",
-                Some("permission prompt"),
-                "approve plan",
-                Some("p1"),
-                Stands::Clear,
-            ),
+            ("waiting", prompt, "", Stands::Prompt),
+            // Claude Code would queue them, and a plan has its own hook.
+            ("waiting", prompt, "approve plan", Stands::Prompt),
+            ("waiting", Some("sandbox request"), "", Stands::Prompt),
+            ("waiting", Some("something new"), "", Stands::Prompt),
+            ("waiting", None, "", Stands::Prompt),
         ] {
             let r = Rig::new(needs);
             r.says(
                 me,
                 json!({"jobId": JOB, "status": status, "waitingFor": waits}),
             );
-            assert_eq!(
-                r.stands(dialog),
-                want,
-                "{status} {waits:?} {needs} {dialog:?}"
-            );
+            assert_eq!(r.stands(), want, "{status} {waits:?} {needs}");
         }
     }
 
@@ -296,12 +247,12 @@ mod tests {
                 std::process::id(),
                 json!({id: v, "status": "waiting", "waitingFor": "permission prompt"}),
             );
-            r.stands(None)
+            r.stands()
         };
         assert_eq!(at("jobId", JOB), Stands::Prompt);
         assert_eq!(at("sessionId", "s-1"), Stands::Prompt);
         assert_eq!(at("sessionId", "s-2"), Stands::Prompt);
-        assert_eq!(at("sessionId", "s-3"), Stands::Clear);
+        assert_eq!(at("sessionId", "s-3"), Stands::Away);
     }
 
     /// What a dead process left says nothing, so it doesn't keep the words for ever.
@@ -311,44 +262,32 @@ mod tests {
         let waits = json!({"jobId": JOB, "status": "waiting", "waitingFor": "permission prompt"});
         let r = Rig::new("");
         r.says(gone, waits.clone());
-        assert_eq!(r.stands(None), Stands::Clear);
+        assert_eq!(r.stands(), Stands::Away);
         let r = Rig::new("approve Bash: ls");
         r.says(gone, waits);
-        assert_eq!(r.stands(None), Stands::Before);
+        assert_eq!(r.stands(), Stands::Before);
         // Nor does what can't be read of it.
         let r = Rig::new("");
         std::fs::write(r.0.path().join(format!("sessions/{gone}.json")), "").unwrap();
-        assert_eq!(r.stands(None), Stands::Clear);
+        assert_eq!(r.stands(), Stands::Away);
     }
 
     /// Linux has another start in the file than `ps` says, and so has a process with a dead one's
     /// number: the service knows.
     #[test]
     fn a_process_that_may_be_another_is_a_doubt() {
-        for (status, waits, needs, dialog, want) in [
-            (
-                "waiting",
-                Some("permission prompt"),
-                "",
-                None,
-                Stands::Before,
-            ),
-            ("waiting", Some("sandbox request"), "", None, Stands::Before),
-            (
-                "waiting",
-                Some("permission prompt"),
-                "approve plan",
-                Some("p1"),
-                Stands::Clear,
-            ),
-            ("waiting", Some("input needed"), "", None, Stands::Clear),
-            ("busy", None, "approve Bash: ls", None, Stands::Clear),
+        let prompt = Some("permission prompt");
+        for (status, waits, needs, want) in [
+            ("waiting", prompt, "", Stands::Doubt),
+            ("waiting", Some("sandbox request"), "", Stands::Doubt),
+            ("waiting", Some("input needed"), "", Stands::Clear),
+            ("busy", None, "approve Bash: ls", Stands::Clear),
         ] {
             let r = Rig::new(needs);
             let v = json!({"jobId": JOB, "status": status, "waitingFor": waits,
                 "procStart": "8123456"});
             r.says(std::process::id(), v);
-            assert_eq!(r.stands(dialog), want, "{status} {waits:?} {needs}");
+            assert_eq!(r.stands(), want, "{status} {waits:?} {needs}");
         }
     }
 
@@ -358,16 +297,36 @@ mod tests {
         let me = std::process::id();
         let other = r.0.path().join("sessions/x.json");
         std::fs::write(&other, "{\"jobId\":").unwrap();
-        assert_eq!(r.stands(None), Stands::Prompt);
+        assert_eq!(r.stands(), Stands::Prompt);
         // Another session's, when its own says where it stands.
         r.says(me, json!({"jobId": JOB, "status": "busy"}));
-        assert_eq!(r.stands(None), Stands::Clear);
+        assert_eq!(r.stands(), Stands::Clear);
         // The job's own, and no process that says anything.
         std::fs::remove_file(other).unwrap();
         std::fs::remove_file(r.0.path().join(format!("sessions/{me}.json"))).unwrap();
         let job = r.0.path().join("jobs").join(JOB).join("state.json");
         std::fs::write(job, "{\"needs\":").unwrap();
-        assert_eq!(r.stands(None), Stands::Before);
+        assert_eq!(r.stands(), Stands::Before);
+    }
+
+    /// Whatever the service says: a process that is there may have it open.
+    #[tokio::test]
+    async fn a_session_with_a_process_has_not_ended_at_its_prompt() {
+        for (status, waits) in [("waiting", Some("permission prompt")), ("busy", None)] {
+            let r = Rig::new("approve plan");
+            let v = json!({"jobId": JOB, "status": status, "waitingFor": waits});
+            r.says(std::process::id(), v);
+            let g = Guard {
+                config_dir: r.0.path().to_path_buf(),
+                session_id: "s-1".into(),
+                job_id: JOB.into(),
+            };
+            assert!(!g.ended(|| async { Runs::No }).await, "{status}");
+            // As on Linux, whatever its process.
+            let v = json!({"jobId": JOB, "status": status, "waitingFor": waits, "procStart": "8"});
+            r.says(std::process::id(), v);
+            assert!(!g.ended(|| async { Runs::No }).await, "{status}");
+        }
     }
 
     #[tokio::test]
@@ -377,7 +336,6 @@ mod tests {
             config_dir: r.0.path().to_path_buf(),
             session_id: "s-1".into(),
             job_id: JOB.into(),
-            dialog: None,
         };
         for (present, service, want) in [
             (Some(true), Service::Up(1), false),
@@ -388,6 +346,8 @@ mod tests {
         ] {
             let got = g.clear(|| async { Runs::of(present, service) }).await;
             assert_eq!(got, want, "{present:?} {service:?}");
+            let ended = g.ended(|| async { Runs::of(present, service) }).await;
+            assert_eq!(ended, want, "{present:?} {service:?}");
         }
     }
 }

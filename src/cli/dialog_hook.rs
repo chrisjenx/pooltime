@@ -3,7 +3,8 @@
 //! waits for the owner's answers from there ([`crate::fleet::agent::dialogs`]), also when the agent
 //! restarts meanwhile, as it does for every update ([`answer`]). Beside the prompt to
 //! enter a worktree it answers itself, without the agent: yes, where that is turned on and the
-//! worktree is the project's own ([`own_worktree`]).
+//! worktree is the project's own ([`own_worktree`]). Beside a plan it waits as beside a question
+//! ([`plan`], [`crate::fleet::agent::plans`]).
 //!
 //! With `--prompts` it is the hook beside any permission prompt, and waits for Allow or Deny from the
 //! agent ([`crate::fleet::agent::prompts`]). The plugin is updated by itself and may be newer than the
@@ -31,6 +32,7 @@ use crate::fleet::agent::dialogs::{
 use crate::fleet::agent::{own_worktree, prompts};
 use crate::fleet::claude::{peek, unwritten};
 use crate::fleet::dialog::{self, Given};
+use crate::fleet::plan as its_plan;
 use crate::fleet::prompt::{self, Verdict};
 
 /// How often it looks whether Claude Code is still there ([`unread`]). It is started through a shell,
@@ -191,7 +193,13 @@ fn respond(input: impl Read, fleet_dir: &Path, limit: &Limit) -> Option<String> 
             limit,
             (AWAY, || std::thread::sleep(PAUSE)),
         ),
-        // A yes may come of it: it has to be clear to what.
+        // A yes may come of either: it has to be clear to what.
+        its_plan::TOOL if prompt::plain(&text) => plan(
+            &hook,
+            fleet_dir,
+            limit,
+            (AWAY, || std::thread::sleep(PAUSE)),
+        ),
         own_worktree::TOOL if prompt::plain(&text) => {
             own_worktree::answer(&hook, fleet_dir, project())
         }
@@ -267,6 +275,102 @@ fn answer(
         pause();
         if limit.over() || !own.stands() {
             return None;
+        }
+    }
+}
+
+/// What to print beside a plan, once an agent has the owner's answer to this very one. As with
+/// [`answer`], an agent that stops leaves the hook without a word, and the hook goes to the next one.
+fn plan(
+    hook: &Value,
+    fleet_dir: &Path,
+    limit: &Limit,
+    (away, mut pause): (Duration, impl FnMut()),
+) -> Option<String> {
+    let text = its_plan::text(hook)?;
+    let transcript = PathBuf::from(hook.get("transcript_path")?.as_str()?);
+    let on = || AgentConfig::load(fleet_dir).is_ok_and(|c| c.dialogs.answers);
+    // Its id, once that is known. It stays the same whatever is open later.
+    let mut own: Option<String> = None;
+    let since = Instant::now();
+    limit.set(away);
+    loop {
+        let conn = own_socket(fleet_dir).and_then(|at| UnixStream::connect(at).ok());
+        if let Some(conn) = conn {
+            match ask_plan(conn, hook, &mut own, limit) {
+                PlanEnd::Answer(a) => return Some(its_plan::output(hook, &a)?.to_string()),
+                PlanEnd::LetGo => return None,
+                PlanEnd::Cut => limit.set(away),
+            }
+        }
+        // One that can't be read now says nothing.
+        let stands = peek::plans(&transcript).is_none_or(|rows| {
+            if own.is_none() {
+                own = peek::only_plan(&rows, text);
+            }
+            match &own {
+                Some(id) => rows.open.iter().any(|(open, _)| open == id),
+                None => since.elapsed() < FIND,
+            }
+        });
+        if !stands || !on() {
+            return None;
+        }
+        pause();
+        if limit.over() {
+            return None;
+        }
+    }
+}
+
+/// How a connection to an agent ended, for a hook beside a plan.
+enum PlanEnd {
+    Answer(its_plan::Answer),
+    /// There is nothing to wait for, or it said something that makes no sense.
+    LetGo,
+    /// The agent stopped.
+    Cut,
+}
+
+/// Hand `hook` to the agent at `conn`, and wait for what it says. `own`: the id of the hook's plan.
+fn ask_plan(
+    mut conn: UnixStream,
+    hook: &Value,
+    own: &mut Option<String>,
+    limit: &Limit,
+) -> PlanEnd {
+    let hello = Hello {
+        hook: hook.clone(),
+        says: false,
+        again: true,
+        dialog: own.clone(),
+        kept: None,
+    };
+    if hand_over(&mut conn, &hello).is_none() {
+        return PlanEnd::Cut;
+    }
+    limit.lift();
+    let mut said = BufReader::new(conn.take(MAX_LINE));
+    let mut told = false;
+    loop {
+        let mut line = String::new();
+        let read = said.read_line(&mut line);
+        // Whole, or not at all.
+        let Some(line) = read.ok().and_then(|_| line.strip_suffix('\n')) else {
+            return PlanEnd::Cut;
+        };
+        if let Ok(answer) = serde_json::from_str::<its_plan::Answer>(line) {
+            return match told && own.as_ref() == Some(&answer.dialog) {
+                true => PlanEnd::Answer(answer),
+                false => PlanEnd::LetGo,
+            };
+        }
+        match serde_json::from_str(line) {
+            Ok(Word::Beside(id)) if own.as_ref().is_none_or(|own| *own == id) => {
+                told = true;
+                *own = Some(id);
+            }
+            _ => return PlanEnd::LetGo,
         }
     }
 }

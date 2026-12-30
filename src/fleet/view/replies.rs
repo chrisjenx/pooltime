@@ -1,6 +1,7 @@
 //! The reply in the peek box belongs to the session it was begun for. When the cursor goes to another
 //! one it is put away, and it is there again once the cursor is back.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,17 @@ pub(super) struct Replies {
     back: HashMap<String, Back>,
     /// How many were sent.
     count: u64,
+    /// What the peek box showed last.
+    pub(super) drawn: RefCell<Option<Shown>>,
+    /// The plan that was there when each session's reply was begun.
+    begun: HashMap<String, String>,
+}
+
+/// A session in the peek box, and the plan of it that could be read there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Shown {
+    pub session: String,
+    pub plan: Option<String>,
 }
 
 /// A reply on its way.
@@ -49,6 +61,8 @@ struct Sent {
     name: String,
     text: String,
     images: Images,
+    /// The plan it was for.
+    plan: Option<String>,
 }
 
 /// A reply that was not delivered.
@@ -79,6 +93,17 @@ pub(super) struct Kept {
     pub images: Images,
     /// Why it was not delivered; empty for one that was only begun.
     pub why: String,
+    /// The plan that was there when it was begun.
+    pub plan: Option<String>,
+}
+
+impl Replies {
+    fn begins(&mut self, on: Shown) {
+        match on.plan {
+            Some(plan) => self.begun.insert(on.session, plan),
+            None => self.begun.remove(&on.session),
+        };
+    }
 }
 
 impl App {
@@ -250,6 +275,9 @@ impl App {
                 id.clone_from(&to);
             }
         }
+        if let Some(its) = r.begun.remove(from) {
+            r.begun.insert(to.clone(), its);
+        }
         if let Some(its) = r.back.remove(from) {
             r.back.insert(to.clone(), its);
         }
@@ -265,6 +293,7 @@ impl App {
             cut: i.killed().to_owned(),
             images: images.clone(),
             why: (self.replies.back.get(id)).map_or_else(String::new, |b| b.why.text.clone()),
+            plan: self.replies.begun.get(id).cloned(),
         };
         let away = self.replies.away.iter();
         let away = away.map(|(id, (i, m))| (id.clone(), kept(id, i, m)));
@@ -291,9 +320,51 @@ impl App {
             (id.clone(), back)
         });
         self.replies.back = failed.collect();
+        let begun = kept.iter();
+        let begun = begun.filter_map(|(id, k)| Some((id.clone(), k.plan.clone()?)));
+        self.replies.begun = begun.collect();
         let all = kept.into_iter();
         let all = all.map(|(id, k)| (id, (input(&k.text, k.cut), k.images)));
         self.replies.away = all.collect();
+    }
+
+    /// The plan of `s` that the open reply is for, if any. `Err`: why it isn't sent, for the owner to look
+    /// again: a yes to one plan must not go to another one that came up meanwhile, nor to one that
+    /// was not on the screen, and none of them is a message.
+    pub(super) fn reply_plan(&mut self, s: &FleetSession) -> Result<Option<String>, String> {
+        let now = Shown {
+            session: s.info.session_id.clone(),
+            plan: s.info.plan.as_ref().map(|p| p.id.clone()),
+        };
+        let name = &s.info.name;
+        if now.plan.is_some() && *self.replies.drawn.borrow() != Some(now.clone()) {
+            return Err(format!(
+                "not sent: the plan of {name} isn't on the screen; open the session to answer it"
+            ));
+        }
+        if self.replies.begun.get(&now.session) == now.plan.as_ref() {
+            return Ok(now.plan);
+        }
+        let why = match now.plan {
+            Some(_) => {
+                format!("not sent: {name} shows another plan than before; enter again to answer it")
+            }
+            None => format!(
+                "not sent: that plan of {name} is over; enter again to send it as a message"
+            ),
+        };
+        self.replies.begins(now);
+        Err(why)
+    }
+
+    /// After a key or a paste: with a reply that was `empty` before, one is begun.
+    pub(super) fn reply_begins(&mut self, empty: bool) {
+        let drawn = self.replies.drawn.borrow().clone();
+        // Not when the cursor went to a session that has one.
+        let its = drawn.filter(|d| self.replies.of.as_ref() == Some(&d.session));
+        if let (Some(d), true) = (its, empty && !self.reply.is_empty()) {
+            self.replies.begins(d);
+        }
     }
 
     /// `text` goes to `s` now. The number to say with what became of it ([`Self::reply_ended`]).
@@ -306,6 +377,7 @@ impl App {
             name: s.info.name.clone(),
             text: text.to_owned(),
             images: images.clone(),
+            plan: r.begun.get(&s.info.session_id).cloned(),
         });
         r.count
     }
@@ -326,6 +398,11 @@ impl App {
             (Ended::Back(why), Some(sent)) => (format!("{why} · your reply is kept"), sent),
         };
         let r = &mut self.replies;
+        // Its words are for that one, whatever was begun there since.
+        r.begins(Shown {
+            session: sent.session.clone(),
+            plan: sent.plan,
+        });
         let (input, images) = match r.of.as_ref() == Some(&sent.session) {
             true => (&mut self.reply, &mut self.reply_images),
             false => {
@@ -360,7 +437,7 @@ impl App {
     /// `action` can't be done, and why.
     pub(super) fn refused(&mut self, action: Action, why: String, now: Instant) {
         match action {
-            Action::Reply(s, text, images) => {
+            Action::Reply(s, text, images, _) => {
                 let n = self.reply_sent(&s, &text, &images);
                 self.reply_ended(n, Ended::Back(why), now);
             }

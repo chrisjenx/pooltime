@@ -14,6 +14,7 @@ use pooltime::fleet::agent::profiles::ProfileSet;
 use pooltime::fleet::agent::AgentConfig;
 use pooltime::fleet::claude::ClaudeCli;
 use pooltime::fleet::dialog::DialogAnswer;
+use pooltime::fleet::plan::Answer;
 use pooltime::fleet::prompt::Verdict;
 use pooltime::fleet::proto::{SessionInfo, MOVED_ON};
 use serde_json::{json, Value};
@@ -239,6 +240,62 @@ async fn a_question_open_while_the_agent_restarts_is_answered_after_it() {
     let (r, ()) = tokio::join!(answer, session);
     assert!(r.ok, "{r:?}");
     last.stop().await;
+}
+
+/// The same beside a plan: approved with its own input, or sent back with the owner's words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plan_open_while_the_agent_restarts_is_answered_after_it() {
+    for (words, result) in [
+        ("yes", "User has approved your plan."),
+        (
+            "tests first",
+            &*pooltime::fleet::plan::refusal("tests first"),
+        ),
+    ] {
+        let home = Home::new();
+        let plan = json!({"plan": "1. Do it.", "planFilePath": "/p.md"});
+        home.row(json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "p1", "name": "ExitPlanMode", "input": plan}]}}));
+        let input = json!({"session_id": SID, "transcript_path": home.transcript,
+            "hook_event_name": "PermissionRequest", "tool_name": "ExitPlanMode",
+            "tool_input": plan});
+        let shows = |a: &Agent| {
+            let mut all = [SessionInfo {
+                session_id: SID.into(),
+                ..SessionInfo::default()
+            }];
+            a.profiles.dialogs().mark(&mut all);
+            all[0].plan.as_ref().map(|p| (p.id.clone(), p.text.clone()))
+        };
+        let want = Some(("p1".to_owned(), "1. Do it.".to_owned()));
+        let first = home.agent();
+        let hook = Hook(run_hook(&home.root, &input.to_string()));
+        until("the hook", || shows(&first) == want).await;
+        first.stop().await;
+        let second = home.agent();
+        until("the hook again", || shows(&second) == want).await;
+        let session = async {
+            let out: Value = serde_json::from_str(&printed(hook).await).unwrap();
+            let decision = &out["hookSpecificOutput"]["decision"];
+            let yes = words == "yes";
+            match yes {
+                true => assert_eq!(
+                    decision,
+                    &json!({"behavior": "allow", "updatedInput": plan})
+                ),
+                false => assert_eq!(decision["behavior"], "deny"),
+            }
+            home.row(
+                json!({"type": "user", "message": {"content": [{"type": "tool_result",
+                "tool_use_id": "p1", "is_error": !yes, "content": result}]}}),
+            );
+        };
+        let plans = &second.profiles.dialogs().plans;
+        let answer = plans.answer(SID, &home.transcript, Answer::of("p1", words));
+        let (r, ()) = tokio::join!(answer, session);
+        r.unwrap();
+        second.stop().await;
+    }
 }
 
 /// The same beside a permission prompt, one that the session shows and one that the hook hides.

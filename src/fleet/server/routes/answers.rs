@@ -88,7 +88,7 @@ pub(super) fn unsure(r: &CommandResult) -> bool {
 
 /// A reply for a dialog that is not open (any more). Nothing was sent.
 pub(super) fn dialog_over() -> ApiError {
-    let said = "the session has moved on: that question is not the one open there";
+    let said = "the session has moved on: what you answered is not open there any more";
     ApiError::new(StatusCode::CONFLICT, said).coded(NOT_OPEN)
 }
 

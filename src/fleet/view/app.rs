@@ -125,7 +125,7 @@ pub enum Action {
     /// Allow or deny a permission prompt of the session so named.
     Prompt(super::allow::Answer, String),
     /// The text and the pasted images it refers to.
-    Reply(FleetSession, String, Vec<(u32, PathBuf)>),
+    Reply(FleetSession, String, Vec<(u32, PathBuf)>, Option<String>),
     /// Ctrl+V: read an image from the clipboard into what is being typed ([`App::add_image`]).
     PasteImage,
     /// A clicked PR number: open it in the browser.
@@ -1737,7 +1737,9 @@ impl App {
             }
         }
         let single_line = self.renaming.is_some() || self.finding;
+        let empty = self.reply.is_empty();
         self.editing().paste(text, single_line);
+        self.reply_begins(empty);
         Action::None
     }
 
@@ -1958,7 +1960,9 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
         self.reply_left(now);
         self.ask_before(key, now);
+        let empty = self.reply.is_empty();
         let action = self.key(key, now);
+        self.reply_begins(empty);
         self.reply_done();
         self.ask_after(key);
         self.ask_sync();
@@ -2078,7 +2082,7 @@ impl App {
             KeyCode::Enter => {
                 let s = self.selected_session()?.clone();
                 // Words could count as the answer. Its box takes the reply's place, where it has one.
-                if super::allow::at_a_prompt(&s.info) {
+                if super::allow::at_a_prompt(&s.info) && !super::allow::at_a_plan(&s.info) {
                     self.replies.up = None;
                     let name = &s.info.name;
                     let why = format!(
@@ -2087,11 +2091,18 @@ impl App {
                     self.set_status(why, true, now);
                     return Some(Action::None);
                 }
+                let plan = match self.reply_plan(&s) {
+                    Ok(plan) => plan,
+                    Err(why) => {
+                        self.set_status(why, true, now);
+                        return Some(Action::None);
+                    }
+                };
                 let text = self.reply.text.trim().to_owned();
                 let images = referenced(&text, std::mem::take(&mut self.reply_images));
                 // The box stays on the session, as in Claude Code, to follow what it does next.
                 self.reply.clear();
-                Action::Reply(s, text, images)
+                Action::Reply(s, text, images, plan)
             }
             KeyCode::Up | KeyCode::Down if self.arrow_in_text(key) => Action::None,
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => return None,
@@ -4666,7 +4677,7 @@ mod tests {
         }
         type_text(&mut a, "see", now);
         match a.handle_key(key(KeyCode::Enter), now) {
-            Action::Reply(_, text, images) => {
+            Action::Reply(_, text, images, _) => {
                 assert_eq!(text, "[Image #1] see");
                 assert_eq!(images, vec![(1, shot.clone())]);
             }
@@ -4704,7 +4715,7 @@ mod tests {
         type_text(&mut a, "now", now);
         let act = a.handle_key(key(KeyCode::Enter), now);
         assert!(
-            matches!(&act, Action::Reply(_, t, _) if t == "go\non\n\nnow"),
+            matches!(&act, Action::Reply(_, t, _, _) if t == "go\non\n\nnow"),
             "{act:?}"
         );
     }
@@ -4718,7 +4729,9 @@ mod tests {
         assert_eq!(a.reply.text, "go on");
         assert!(a.input.is_empty());
         let act = a.handle_key(key(KeyCode::Enter), now);
-        assert!(matches!(&act, Action::Reply(s, t, _) if s.info.session_id == "1" && t == "go on"));
+        assert!(
+            matches!(&act, Action::Reply(s, t, _, _) if s.info.session_id == "1" && t == "go on")
+        );
         assert!(a.peek && a.reply.is_empty(), "stays on the session");
         a.handle_key(key(KeyCode::Char(' ')), now);
         assert!(!a.peek, "space on an empty reply closes");
@@ -5294,7 +5307,7 @@ mod tests {
         type_text(&mut a, "go on", now);
         assert!(a.suggestions().is_empty());
         match a.handle_key(key(KeyCode::Enter), now) {
-            Action::Reply(s, text, _) => {
+            Action::Reply(s, text, _, _) => {
                 assert_eq!(s.info.session_id, "1");
                 assert_eq!(text, "go on");
             }

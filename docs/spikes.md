@@ -508,8 +508,15 @@ and may change in a release.
 18. (2026-12-30, with the end-to-end tests' scripted model.) `waitingFor` is `input needed` at a question dialog and
     `permission prompt` at a plan too, where the job's `needs` is `approve plan` (`approve Bash: …` at a prompt).
     Words sent through the background service answer the question. At a prompt and at a plan this version queues them
-    (`queue-operation`, `enqueue`), and the prompt stays. The program has other values for `waitingFor` as well:
+    (`queue-operation`, `enqueue`), and the prompt stays, also words that approve or refuse the plan, while the
+    service answers `ok`. The program has other values for `waitingFor` as well:
     `worker request`, `sandbox request`, `dialog open`.
+19. (2026-12-30, #617; an approval and a refusal with 2.1.353 too.) `ExitPlanMode` starts `PermissionRequest` hooks too, with `plan` and
+    `planFilePath` in `tool_input` and `permission_mode: "plan"`. A bare `{"behavior": "allow"}` does nothing there:
+    the plan stays open. With `updatedInput`, the call's own `tool_input` as it came, it is approved ("User has
+    approved your plan. …"), and the session is back in the mode it was in before it planned (seen for `default`,
+    `acceptEdits`, `auto` and `bypassPermissions`). `{"behavior": "deny", "message": …}` ends the call with that
+    message as its error, and the session goes on in plan mode.
 
 ## When Claude Code ends a waiting session's process: 2.1.358 (2026-12-29)
 

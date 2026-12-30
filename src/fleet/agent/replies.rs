@@ -27,6 +27,7 @@ use crate::fleet::claude::reply::{Service, Target, REPLY_UNSURE};
 use crate::fleet::claude::unwritten;
 use crate::fleet::claude::ClaudeCli;
 use crate::fleet::dialog::{self, DialogAnswer};
+use crate::fleet::plan;
 use crate::fleet::proto::{CommandResult, PastedImage, ANSWERED_FIRST, ANSWER_UNSURE, NO_HOOK};
 use crate::fleet::proto::{AT_PROMPT, ONLY_THERE};
 use crate::fsutil::{atomic_write, FileLock};
@@ -253,9 +254,13 @@ pub struct Outgoing<'a> {
 }
 
 impl Outgoing<'_> {
-    /// Deliver it: to the hook that waits beside the session's open question, or else through
+    /// Deliver it: to the hook that waits beside the plan it names or the session's open question, or else through
     /// Claude Code's background service. Answers the dialog that has it, for a hook.
     async fn to_session(&self, by: &str, until: Instant) -> anyhow::Result<Option<String>> {
+        if let Some(plan) = self.to_plan().await? {
+            crate::fleet::claude::model::note_reply(self.session);
+            return Ok(Some(plan));
+        }
         if let Some(dialog) = self.to_hook(by).await? {
             crate::fleet::claude::model::note_reply(self.session);
             return Ok(Some(dialog));
@@ -273,7 +278,7 @@ impl Outgoing<'_> {
             }
         }
         // The owner has one of a subagent before them, which the session doesn't show while its hook
-        // waits: it may come up there any moment. (A plan or question that is named is not that.)
+        // waits: it may come up there any moment. (A question that is named is not that.)
         let named = self.dialog.is_some_and(|d| !d.is_empty());
         if !named && !self.prompts.list(self.session).is_empty() {
             bail!("{AT_PROMPT}");
@@ -292,6 +297,45 @@ impl Outgoing<'_> {
             return Err(e);
         }
         Ok(None)
+    }
+
+    /// The plan that it names, once that has it: through the hook that waits beside it, or not at all.
+    /// `None` when it names none, and for one whose process ended there: the words start the session
+    /// again, as a message.
+    async fn to_plan(&self) -> anyhow::Result<Option<String>> {
+        let Some(id) = self.dialog.filter(|d| !d.is_empty()) else {
+            return Ok(None);
+        };
+        let Ok(transcript) = self.cli.transcript_file(self.session, None).await else {
+            return Ok(None);
+        };
+        if !super::plans::has(&transcript, id).await {
+            return Ok(None);
+        }
+        let waits = self.dialogs.plans.waits(id);
+        if !waits && self.cli.session_ended(self.session).await {
+            return Ok(None);
+        }
+        // Meant for Claude Code, which is at the plan.
+        if slash_command(self.text) {
+            bail!("{AT_PROMPT}");
+        }
+        let (text, files) = super::images::attach_saved(&self.image_dir, self.text, self.images)?;
+        let answer = plan::Answer::of(id, &text);
+        let approves = answer.refused.is_none();
+        let done = (self.dialogs.plans).answer(self.session, &transcript, answer);
+        let done = done.await;
+        let why = done.as_ref().err().map(|e| format!("{e:#}"));
+        tracing::info!(
+            session = %self.session,
+            approves,
+            outcome = why.as_deref().unwrap_or("ok"),
+            "answer to a plan"
+        );
+        if why.is_some_and(|w| !w.contains(REPLY_UNSURE)) {
+            super::images::drop_saved(&files);
+        }
+        done.map(|()| Some(id.to_owned()))
     }
 
     /// The dialog whose hook took it as the answer to the session's only question. The background
@@ -489,7 +533,7 @@ impl Outgoing<'_> {
 
 /// Why a text for a dialog that is not in the transcript didn't go, where that will pass.
 const IN_FRONT: &str = "something else is open in the session; try again when that is done";
-const NOT_CONFIRMED: &str = "the session's dialog did not confirm it";
+pub(super) const NOT_CONFIRMED: &str = "the session's dialog did not confirm it";
 
 /// A reply that was tried before, as its session is asked for it.
 struct Look<'a> {
@@ -997,6 +1041,36 @@ mod tests {
         fn plan(&self, id: &str) {
             self.rig.row(json!({"type": "assistant", "message": {"content": [
                 {"type": "tool_use", "id": id, "name": "ExitPlanMode", "input": {"plan": "1."}}]}}));
+        }
+
+        /// The hook beside the open plan `id`, once the agent has it.
+        async fn plan_hook(&self, id: &str) -> tokio::net::UnixStream {
+            let input = json!({"session_id": self.rig.sid, "transcript_path": self.rig.transcript,
+                "hook_event_name": "PermissionRequest", "tool_name": "ExitPlanMode",
+                "tool_input": {"plan": "1."}});
+            let c = self.rig.again(&input, None).await;
+            until(|| self.rig.reported().plan.is_some_and(|p| p.id == id)).await;
+            c
+        }
+
+        /// The session does what the hook `c` beside the plan `id` was told. What that was.
+        async fn takes(&self, id: &str, c: tokio::net::UnixStream) -> Option<String> {
+            let said = heard(c).await;
+            let answer: plan::Answer = serde_json::from_str(said.lines().last().unwrap()).unwrap();
+            assert_eq!(answer.dialog, id);
+            match &answer.refused {
+                None => self.ended(id, APPROVED, 0),
+                Some(words) => self.refuses(id, words),
+            }
+            answer.refused
+        }
+
+        fn refuses(&self, id: &str, words: &str) {
+            self.rig.row(
+                json!({"type": "user", "timestamp": now(), "message": {"content": [
+                {"type": "tool_result", "is_error": true, "tool_use_id": id,
+                 "content": plan::refusal(words)}]}}),
+            );
         }
 
         fn known(&self, id: &str) -> Option<bool> {
@@ -1662,25 +1736,162 @@ mod tests {
         assert_eq!(s.sent(), ["Go on."]);
     }
 
+    /// Approved and sent back through the hook of the plan that it names, and never as a message.
     #[tokio::test]
-    async fn a_reply_to_a_plan_goes_while_that_plan_is_open() {
+    async fn a_reply_to_a_plan_goes_to_that_plan_alone() {
         let s = Session::new().await;
-        let plan = |id: &str| {
-            s.rig
-                .row(json!({"type": "assistant", "message": {"content": [
-                {"type": "tool_use", "id": id, "name": "ExitPlanMode", "input": {"plan": "1."}}]}}));
+        for (id, text) in [
+            ("p1", "Yes, go ahead with the plan."),
+            ("p2", "No, keep planning: tests first"),
+            ("p3", "👎"),
+        ] {
+            s.plan(id);
+            let c = s.plan_hook(id).await;
+            // One for another plan, before or after it.
+            let e = s.deliver("yes", Some("p0")).await.unwrap_err();
+            assert_eq!(e.to_string(), crate::fleet::proto::MOVED_ON);
+            let out = s.out(text, Some(id));
+            let sent = out.deliver(s.fleet.path(), Some(id), None);
+            let (sent, refused) = tokio::join!(sent, s.takes(id, c));
+            sent.unwrap();
+            assert_eq!(refused.as_deref(), (id != "p1").then_some(text));
+            // Sent again, as after a connection that broke; and by another view.
+            let again = out.deliver(s.fleet.path(), Some(id), Some(50));
+            again.await.unwrap();
+            let e = s.deliver("yes", Some(id)).await.unwrap_err();
+            assert_eq!(e.to_string(), crate::fleet::proto::MOVED_ON);
+        }
+        assert!(s.sent().is_empty());
+    }
+
+    /// The agent never heard that the plan took it: the session's transcript tells, by the words.
+    #[tokio::test]
+    async fn an_answer_that_a_plan_took_is_found_there() {
+        let s = Session::new().await;
+        for (id, text) in [
+            ("p1", "Yes, go ahead."),
+            ("p2", "Tests\nfirst"),
+            ("p3", "?"),
+        ] {
+            s.plan(id);
+            let tried = Tried::new(id, &s.rig.sid, text, now_ms());
+            let given = true;
+            let book = Replies::new(s.fleet.path());
+            book.put(id, Tried { given, ..tried }).unwrap();
+            match id {
+                "p1" => s.ended(id, APPROVED, 0),
+                _ => s.refuses(id, text),
+            }
+            let out = s.out(text, Some(id));
+            out.deliver(s.fleet.path(), Some(id), Some(50))
+                .await
+                .unwrap();
+        }
+        assert!(s.sent().is_empty());
+    }
+
+    /// Whoever sent it is told, and nothing waits behind the plan.
+    #[tokio::test]
+    async fn a_reply_to_a_plan_without_its_hook_goes_nowhere() {
+        use crate::fleet::proto::PLAN_ONLY_THERE;
+        let s = Session::new().await;
+        s.plan("p1");
+        let e = s.deliver("yes", Some("p1")).await.unwrap_err();
+        assert_eq!(e.to_string(), PLAN_ONLY_THERE);
+        let images = [PastedImage {
+            id: 1,
+            ext: "png".into(),
+            data: "aGk=".into(),
+        }];
+        let out = Outgoing {
+            images: &images,
+            ..s.out("Like this: [Image #1]", Some("p1"))
         };
-        plan("p1");
-        s.deliver("Yes, go ahead.", Some("p1")).await.unwrap();
-        s.rig.row(
-            json!({"type": "user", "timestamp": now(), "message": {"content": [
-            {"type": "tool_result", "tool_use_id": "p1", "content": "User has approved your plan."}]}}),
-        );
-        plan("p2");
-        let e = s.deliver("No, wait.", Some("p1")).await.unwrap_err();
+        for ago in [None, Some(5)] {
+            let e = out.deliver(s.fleet.path(), Some("a"), ago).await;
+            assert_eq!(e.unwrap_err().to_string(), PLAN_ONLY_THERE);
+        }
+        assert_eq!(s.known("a"), Some(false));
+        let left = std::fs::read_dir(&out.image_dir).unwrap().count();
+        assert_eq!(left, 0, "no image stays of it");
+        // Nor does a command, which is no word on the plan.
+        let _c = s.plan_hook("p1").await;
+        let e = s.deliver("/compact", Some("p1")).await.unwrap_err();
+        assert_eq!(e.to_string(), AT_PROMPT);
+        assert!(s.sent().is_empty());
+    }
+
+    /// Claude Code ended the process, or the machine restarted: the plan is open nowhere, and the words
+    /// wake the session.
+    #[tokio::test]
+    async fn a_reply_to_a_plan_whose_process_ended_starts_the_session() {
+        let s = Session::new().await;
+        *s.says.lock().unwrap() = "{\"ok\":true,\"present\":false,\"alive\":false}\n";
+        s.rig.f.sessions(1, &[("job1", &s.rig.sid, "/w/shop")]);
+        s.plan("p1");
+        s.needs("approve plan");
+        let e = s.deliver("yes", Some("p0")).await.unwrap_err();
         assert_eq!(e.to_string(), crate::fleet::proto::MOVED_ON);
-        s.deliver("No, wait.", Some("p2")).await.unwrap();
-        assert_eq!(s.sent(), ["Yes, go ahead.", "No, wait."]);
+        // A hook beside it says otherwise, whatever the service does.
+        let c = s.plan_hook("p1").await;
+        let (e, _) = tokio::join!(s.deliver("yes", Some("p1")), s.takes("p1", c));
+        e.unwrap();
+        assert!(s.sent().is_empty());
+        s.plan("p2");
+        s.deliver("No, smaller", Some("p2")).await.unwrap();
+        assert_eq!(s.sent(), ["No, smaller"]);
+    }
+
+    /// The owner was faster in the session.
+    #[tokio::test]
+    async fn an_answer_that_comes_second_is_told_so() {
+        let s = Session::new().await;
+        for (id, text) in [("p1", "No, tests first"), ("p2", "yes"), ("p4", "no")] {
+            s.plan(id);
+            let c = s.plan_hook(id).await;
+            let session = async {
+                heard(c).await;
+                match id {
+                    "p1" => s.ended(id, APPROVED, 0),
+                    // In Claude Code's own words, which have a "no" in them.
+                    _ => s.rig.row(
+                        json!({"type": "user", "timestamp": now(), "message": {"content": [
+                        {"type": "tool_result", "is_error": true, "tool_use_id": id,
+                         "content": format!("{REFUSED}Smaller, not this")}]}}),
+                    ),
+                }
+            };
+            let (e, ()) = tokio::join!(s.deliver(text, Some(id)), session);
+            let e = e.unwrap_err().to_string();
+            assert_eq!(e, crate::fleet::proto::MOVED_ON, "{id}");
+        }
+        // Answered there before a view did: the hook is let go.
+        s.plan("p3");
+        let c = s.plan_hook("p3").await;
+        s.ended("p3", APPROVED, 0);
+        assert!(heard(c).await.ends_with("\"let_go\"\n"));
+        assert_eq!(s.rig.reported().plan, None);
+    }
+
+    /// A hook that comes back is for its own plan, also when another one says the same by now.
+    #[tokio::test]
+    async fn a_hook_waits_for_its_own_plan_and_no_other() {
+        let s = Session::new().await;
+        s.plan("p1");
+        let c = s.plan_hook("p1").await;
+        drop(c);
+        until(|| s.rig.reported().plan.is_none()).await;
+        s.refuses("p1", "Smaller");
+        s.plan("p2");
+        let mut input = json!({"session_id": s.rig.sid, "transcript_path": s.rig.transcript,
+            "hook_event_name": "PermissionRequest", "tool_name": "ExitPlanMode",
+            "tool_input": {"plan": "1."}});
+        let c = s.rig.again(&input, Some("p1")).await;
+        assert_eq!(heard(c).await, "\"let_go\"\n");
+        // A subagent's plan is none of the session's.
+        input["agent_id"] = json!("a1");
+        let c = s.rig.again(&input, None).await;
+        assert_eq!(heard(c).await, "\"let_go\"\n");
     }
 
     /// Another view's answer to the dialog is on its way: a reply to that dialog is too late, and no
@@ -1725,22 +1936,6 @@ mod tests {
         assert_eq!(s.sent().len(), 2, "it was only tried");
     }
 
-    /// The first try is of a reply to that plan, by the background service.
-    #[tokio::test]
-    async fn a_plans_result_is_the_reply_that_named_it() {
-        let s = Session::new().await;
-        s.plan("p1");
-        let first = s.out("No, wait.", Some("p1"));
-        first
-            .deliver(s.fleet.path(), Some("a"), None)
-            .await
-            .unwrap();
-        // It took Claude Code a while.
-        s.ended("p1", &format!("{REFUSED}No, wait."), 5_000);
-        s.once("b", "No, wait.", Some(3_000)).await.unwrap();
-        assert_eq!(s.sent(), ["No, wait.", "No, wait."]);
-    }
-
     /// Neither yes nor no, to a plan that was approved: it is over, unless the reply may have done it.
     #[tokio::test]
     async fn a_reply_to_an_approved_plan_is_not_unsure_for_ever() {
@@ -1749,10 +1944,8 @@ mod tests {
         let text = "Smaller steps would do.";
         let out = s.out(text, Some("p1"));
         let send = |ago| out.deliver(s.fleet.path(), Some("a"), ago);
-        // Refused, so never handed over.
-        *s.says.lock().unwrap() = "{\"ok\":false,\"code\":\"EOTHER\",\"error\":\"no\"}\n";
+        // No hook, so never handed over.
         send(None).await.unwrap_err();
-        *s.says.lock().unwrap() = OK;
         s.ended("p1", APPROVED, 0);
         let e = send(Some(50)).await.unwrap_err();
         assert_eq!(format!("{e:#}"), crate::fleet::proto::MOVED_ON);
@@ -1762,7 +1955,7 @@ mod tests {
         assert!(format!("{e:#}").contains(REPLY_UNSURE), "{e:#}");
         let e = other("c", 60 * 60_000).await.unwrap_err();
         assert_eq!(format!("{e:#}"), crate::fleet::proto::MOVED_ON);
-        assert_eq!(s.sent().len(), 1);
+        assert!(s.sent().is_empty());
     }
 
     /// The first try was made where the session was before: as a text that waits behind its dialog.
@@ -1933,10 +2126,12 @@ mod tests {
             json!({"type": "assistant", "timestamp": now(), "message": {"content": [
             {"type": "tool_use", "id": "p1", "name": "ExitPlanMode", "input": {"plan": "1."}}]}}),
         );
+        let c = s.plan_hook("p1").await;
         let out = s.out("Yes.", Some("p1"));
-        let r = out.deliver(s.fleet.path(), Some("a"), Some(5_000)).await;
-        r.unwrap();
-        assert_eq!(s.sent(), ["Yes."]);
+        let sent = out.deliver(s.fleet.path(), Some("a"), Some(5_000));
+        let (sent, refused) = tokio::join!(sent, s.takes("p1", c));
+        sent.unwrap();
+        assert_eq!(refused, None);
     }
 
     /// Ten minutes from its first try, wherever that was.

@@ -306,7 +306,7 @@ async fn run_session(client: &Client, profile: Option<&str>, cmd: ViewCmd) -> an
         }
         ViewCmd::Reply { id, text, json } => {
             let id = resolve_session(client, &id).await?;
-            let (machine, r) = client.reply(&id, &text, &[]).await?;
+            let (machine, r) = client.reply(&id, &text, &[], None).await?;
             let v = json!({ "ok": r.ok, "machine": machine, "session_id": id, "error": r.error });
             let said = format!("sent to {id} on {machine}");
             (json, Answer::of(r.ok, r.error, said, v))
