@@ -26,7 +26,7 @@ use crate::fleet::proto::{
 };
 use crate::server::auth::{bearer_of, FleetClient};
 
-mod assistant;
+mod answers;
 mod fleet_mcp;
 pub(crate) mod inference;
 mod mcp;
@@ -217,7 +217,8 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/notify", post(notify))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
-        .merge(assistant::routes())
+        .route("/fleet/v1/assistant", any(old_assistant))
+        .route("/fleet/v1/assistant/{*rest}", any(old_assistant))
         .merge(sync::routes())
         .merge(mcp::routes())
         .merge(peers::routes())
@@ -235,6 +236,15 @@ pub fn router(state: Shared) -> Router {
             axum::routing::delete(cancel_setup),
         )
         .with_state(state)
+}
+
+/// The removed Assistant's routes, which an older view or app may still call: refused as they were
+/// while it was off.
+async fn old_assistant(State(state): State<Shared>, headers: HeaderMap) -> ApiError {
+    match authorize(&state, &headers, Role::View) {
+        Ok(_) => ApiError::new(StatusCode::NOT_FOUND, "the assistant is off"),
+        Err(e) => e,
+    }
 }
 
 async fn version_gate(req: Request, next: Next) -> Response {
@@ -687,22 +697,16 @@ async fn report(
     state.settle_removals(&machine, Instant::now());
     state.sample_weights(&p.name);
     let automated = state.registry().automated_on(&p.name);
-    // The report is recorded either way: an assistant answer that can't be made is left out.
-    let mut answer = match &state.assistant {
-        Some(a) => match assistant::report_answer(&state, a, p.name).await {
-            Ok(answer) => answer,
-            Err(_) => {
-                tracing::warn!("assistant: report answer could not be made; sent none");
-                ReportAnswer::default()
-            }
-        },
-        None => ReportAnswer::default(),
+    let (inference_relay, inference_relay_urls) = state.inference_relay();
+    let answer = ReportAnswer {
+        automated,
+        cleanup: state.cleanup_times(&machine),
+        machine: Some(machine.clone()),
+        update: Some(state.fleet_update_for(&machine)),
+        inference_relay,
+        inference_relay_urls,
+        ..ReportAnswer::default()
     };
-    answer.automated = automated;
-    answer.cleanup = state.cleanup_times(&machine);
-    answer.machine = Some(machine.clone());
-    answer.update = Some(state.fleet_update_for(&machine));
-    (answer.inference_relay, answer.inference_relay_urls) = state.inference_relay();
     Ok(Json(answer).into_response())
 }
 
@@ -1109,7 +1113,6 @@ pub(crate) async fn start_session(
         }
         .into());
     }
-    state.delivering("", &req.prompt).await;
     loop {
         // Place and queue under one lock, so the next dispatch counts this one.
         let (placed, id, rx, cloning) = {
@@ -1485,7 +1488,7 @@ async fn session_action(
         let large = action == "reply" && e.status() == StatusCode::PAYLOAD_TOO_LARGE;
         let e = ApiError::new(e.status(), e.body_text());
         if large {
-            e.coded(assistant::REFUSED)
+            e.coded(answers::REFUSED)
         } else {
             e
         }
@@ -1626,7 +1629,7 @@ async fn session_action(
             );
             match (away, again) {
                 (true, true) => unsure(e.message()),
-                (true, false) => e.coded(assistant::TRY_AGAIN),
+                (true, false) => e.coded(answers::TRY_AGAIN),
                 (false, _) => e,
             }
         })?
@@ -1649,17 +1652,6 @@ async fn session_action(
             .is_some_and(|s| s.info.pinned != *pinned),
         _ => false,
     };
-    let mut pending = None;
-    if let (Command::Reply { text, .. }, Some(a)) = (&command, &state.assistant) {
-        // The owner answers from a view: the assistant keeps quiet in this session for a while.
-        // Marked before sending, so the assistant's own check before a send sees a reply still
-        // in flight; a failed send only holds it back for a while.
-        a.owner_replied(&session_id, crate::util::now_ms());
-        // A would-reply this answers is resolved and compared once the reply is taken.
-        pending = assistant::before_owner_reply(&state, a, &session_id)
-            .await
-            .map(|p| (a.clone(), p, text.clone()));
-    }
     let out = match command {
         command @ Command::Reply { .. } => {
             let told = state.registry().news_at(&session_id);
@@ -1676,18 +1668,12 @@ async fn session_action(
             tracing::warn!("a pin's old place: {e:#}");
         }
     }
-    if let (Some((a, p, text)), Ok(Json(o))) = (pending, &out) {
-        let queued = crate::fleet::server::assistant::run::is_queued(&o.result);
-        if o.result.ok || queued {
-            assistant::after_owner_reply(&state, &a, p, text, queued);
-        }
-    }
     out
 }
 
 /// A view's reply: `answers` to the dialog it names, each to its question, or else the text.
 /// Refused with a code where a view that keeps the reply can tell what to do with it: the dialog
-/// is over, [`assistant::REFUSED`] or [`assistant::TRY_AGAIN`]. `504`: nobody knows whether the session has it.
+/// is over, [`answers::REFUSED`] or [`answers::TRY_AGAIN`]. `504`: nobody knows whether the session has it.
 async fn view_reply(
     state: &Shared,
     machine: String,
@@ -1697,7 +1683,6 @@ async fn view_reply(
     wait: Duration,
 ) -> Result<Json<CommandOutcome>, ApiError> {
     use crate::fleet::proto::{IMAGE_REFUSED, ONLY_THERE};
-    use crate::fleet::server::assistant::run;
     let Command::Reply {
         images,
         dialog,
@@ -1715,14 +1700,14 @@ async fn view_reply(
         dialog.as_deref().filter(|d| !d.is_empty()),
         answers.is_empty(),
     ) {
-        let its = assistant::Its {
+        let its = answers::Its {
             dialog,
             send_id: send_id.as_deref(),
             tried_ms_ago: *tried_ms_ago,
             text: Some(text),
             one_text: false,
         };
-        match assistant::give_answers(state, &machine, session_id, (answers, images), its).await {
+        match answers::give_answers(state, &machine, session_id, (answers, images), its).await {
             Ok(true) => {
                 return Ok(Json(CommandOutcome {
                     machine,
@@ -1736,8 +1721,8 @@ async fn view_reply(
             }
             Ok(false) => {}
             // Unless it was their text that answered it: the machine knows.
-            Err(e) if again && assistant::is_over(&e) => over = Some(e),
-            Err(e) if again && assistant::not_looked_for(&e) => return Err(unsure(e.message())),
+            Err(e) if again && answers::is_over(&e) => over = Some(e),
+            Err(e) if again && answers::not_looked_for(&e) => return Err(unsure(e.message())),
             // As a text that the machine could not deliver.
             Err(e) if e.0 == StatusCode::BAD_GATEWAY => {
                 return Ok(Json(CommandOutcome {
@@ -1750,8 +1735,7 @@ async fn view_reply(
         }
     }
     let for_dialog = dialog.is_some();
-    let passing =
-        |why: String| ApiError::new(StatusCode::CONFLICT, why).coded(assistant::TRY_AGAIN);
+    let passing = |why: String| ApiError::new(StatusCode::CONFLICT, why).coded(answers::TRY_AGAIN);
     let result = match state.call(&machine, command, wait).await {
         Ok(r) => r,
         Err(CallError::Enqueue(e @ super::registry::EnqueueError::Offline(_))) => {
@@ -1768,11 +1752,11 @@ async fn view_reply(
             ))
         }
     };
-    if for_dialog && run::moved_on(&result) {
-        return Err(over.unwrap_or_else(assistant::dialog_over));
+    if for_dialog && answers::moved_on(&result) {
+        return Err(over.unwrap_or_else(answers::dialog_over));
     }
     match result.error.as_deref() {
-        Some(_) if once && run::unsure(&result) => Err(unsure("it did not say")),
+        Some(_) if once && answers::unsure(&result) => Err(unsure("it did not say")),
         // Also for one sent before: its machine looked for it first.
         Some(why) if once && !result.ok && passes(why) => Err(passing(why.to_owned())),
         Some(why)
@@ -1780,7 +1764,7 @@ async fn view_reply(
                 && !result.ok
                 && [IMAGE_REFUSED, ONLY_THERE].iter().any(|w| why.contains(w)) =>
         {
-            Err(ApiError::new(StatusCode::CONFLICT, why).coded(assistant::REFUSED))
+            Err(ApiError::new(StatusCode::CONFLICT, why).coded(answers::REFUSED))
         }
         _ => Ok(Json(CommandOutcome {
             machine,

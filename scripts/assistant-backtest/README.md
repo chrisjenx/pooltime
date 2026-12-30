@@ -1,5 +1,8 @@
 # Assistant backtest
 
+**It no longer runs**: the detector and send rules it measured were removed with the server's
+Assistant (#482), and with them the build target of `helper.rs`. The scripts go with the judge.
+
 Measures the Assistant's judge against what the owner really answered. It takes past points where
 a session stopped and the owner replied, asks the judge what it would have said knowing only what
 came before, and counts how often that is the same decision.

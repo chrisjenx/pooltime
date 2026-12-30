@@ -24,7 +24,7 @@ use crate::fleet::decision;
 use crate::fleet::proto::{
     CompareVerdict, JudgeExample, JudgeVerdict, StallKind, TodoAlso, TodoRead,
 };
-use crate::fleet::server::assistant::stall::{asking_message, buried_questions};
+use crate::fleet::stall::{asking_message, buried_questions};
 
 /// Name of the work folder (last path component), which the pool reports as the project.
 pub const WORK_DIR_NAME: &str = "pooltime-assistant";
@@ -1421,7 +1421,7 @@ fn asked_of(peek: &Peek, stall: StallKind) -> (Option<String>, Option<String>, V
     if stall != StallKind::BuriedAsk {
         return (question_text(peek), None, said);
     }
-    let asks = asking_message(None, peek, stall).map(|(m, _)| m.to_owned());
+    let asks = asking_message(peek, stall).map(|(m, _)| m.to_owned());
     for m in said.iter_mut().filter(|m| Some(&**m) == asks.as_ref()) {
         *m = ASK_STOOD_HERE.to_owned();
     }
@@ -1463,7 +1463,7 @@ pub async fn gather(
     let (question, asks, said) = asked_of(&peek, stall);
     // The message that asks, the dialog, or else the last message.
     let asked_at = match (&asks, &peek.question) {
-        (Some(m), _) => asking_message(None, &peek, stall)
+        (Some(m), _) => asking_message(&peek, stall)
             .filter(|(text, _)| text == m)
             .and_then(|(_, at)| at),
         (None, Some(q)) => q.at,

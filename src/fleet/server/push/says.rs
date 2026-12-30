@@ -5,7 +5,7 @@
 use crate::fleet::asking::sentences;
 use crate::fleet::claude::peek::{redact, HIDDEN};
 use crate::fleet::proto::{hides, FleetSession, SessionState, SessionStatus};
-use crate::fleet::server::assistant::stall::speaks_of_approval;
+use crate::fleet::stall::speaks_of_approval;
 use crate::fleet::{dialog, guess};
 
 use super::watch;

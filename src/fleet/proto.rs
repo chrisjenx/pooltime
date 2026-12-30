@@ -3766,12 +3766,6 @@ pub(crate) fn hides(c: char) -> bool {
         | '\u{E0000}'..='\u{E01EF}')
 }
 
-/// A session's text as it goes into a [`SummaryInput`]: one line of at most `max` characters,
-/// with no home folder in it. `None` when nothing is left.
-pub(crate) fn summary_text(text: &str, max: usize) -> Option<String> {
-    line(Some(shown_only(text)), max)
-}
-
 /// [`Command::Compare`]'s answer: whether what the assistant would have said matches what the
 /// owner said.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -5366,7 +5360,6 @@ mod tests {
     /// What the view of a decision is built against: every shape there is, as the server sends it.
     #[test]
     fn the_dialogs_the_view_is_built_against_are_on_the_wire_as_they_stand() {
-        use crate::fleet::server::assistant::store::AskedOf;
         use serde_json::Value;
         let text = include_str!("../../tests/fixtures/assistant-dialogs.json");
         let all: Value = serde_json::from_str(text).unwrap();
@@ -5383,7 +5376,6 @@ mod tests {
                 }
             }
             same::<ItemBrief>(i, "brief");
-            same::<AskedOf>(i, "asked");
             same::<SinceAsked>(i, "since");
             same::<SaidAt>(i, "answered");
             same::<SaidAt>(i, "later");

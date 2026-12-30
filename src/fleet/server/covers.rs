@@ -7,11 +7,11 @@
 
 use std::time::Duration;
 
-use super::assistant::stall::{is_dialog, is_shut_out, speaks_of_approval};
 use crate::fleet::proto::{
     start_of, Cover, FlagSource, NeedsYou, SessionBoard, SessionInfo, SessionState, SessionStatus,
     With,
 };
+use crate::fleet::stall::{is_dialog, is_shut_out, speaks_of_approval};
 
 /// How long a new dialog of a session a board looks after may take to get on that board. Until
 /// then it doesn't ask for the owner.

@@ -2,13 +2,44 @@
 //! an owner is asked to agree with it. The fleet server and the view both go through here, so
 //! neither has to trust that the judge (or an older server) kept to the rules.
 //!
-//! What the assistant sends by itself ([`crate::fleet::server::assistant::act`]) reads one thing here,
-//! [`held_on`]: whatever [`lasting`] finds is neither sent nor guessed at, and what only names such a
-//! topic is not sent.
 
 use crate::fleet::proto::{AskType, StallKind};
-use crate::fleet::server::assistant::act::{first_word, screened_word};
-use crate::fleet::server::assistant::rules::KEYWORD_SCREEN;
+
+/// Words of what an owner decides on themselves, matched as [`first_word`] matches: a path that has
+/// one says so where it is shortened ([`no_home_paths`]).
+const KEYWORD_SCREEN: &[&str] = &[
+    "merge",
+    "release",
+    "tag",
+    "deploy",
+    "publish",
+    "public",
+    "force-push",
+    "push --force",
+    "push -f",
+    "delete",
+    "drop",
+    "rm -rf",
+    "rm -fr",
+    "rm -r",
+    "purge",
+    "migrate",
+    "pay",
+    "paid",
+    "purchase",
+    "invoice",
+    "price",
+    "email",
+    "message",
+    "slack",
+    "tweet",
+    "post",
+    "secret",
+    "token",
+    "password",
+    "credential",
+    "key",
+];
 
 /// Acts that can't be taken back: neither a guess, a rule of thumb nor a habit leans on a reply
 /// where what was asked or the reply names one. [`TOGETHER`] has those that take two words.
@@ -56,6 +87,63 @@ pub(crate) const CANT_UNDO: &[&str] = &[
     "subscribe",
     "land",
 ];
+
+/// Endings a screened word may have and still match ("merged", "keys", "deploying",
+/// "deployment", "publication").
+const ENDINGS: &[&str] = &[
+    "", "s", "es", "d", "ed", "ing", "er", "ers", "ment", "ments", "ion", "ions", "ation", "ations",
+];
+
+/// Endings after a dropped final `e` ("merging", "migration", "deletion").
+const DROPPED_E_ENDINGS: &[&str] = &["ing", "ion", "ions"];
+
+/// The first [`KEYWORD_SCREEN`] word in `text`: whole words, case-insensitive, with a simple
+/// ending ([`ENDINGS`], a doubled last letter before `ed`, `ing` or `er`, or
+/// [`DROPPED_E_ENDINGS`] after a dropped final `e`).
+fn screened_word(text: &str) -> Option<&'static str> {
+    first_word(text, KEYWORD_SCREEN)
+}
+
+/// The first of `words` in `text`, matched as [`screened_word`] matches.
+fn first_word(text: &str, words: &[&'static str]) -> Option<&'static str> {
+    let text = text.to_lowercase();
+    words.iter().copied().find(|word| has_word(&text, word))
+}
+
+fn has_word(text: &str, word: &str) -> bool {
+    let mut stems = vec![(word.to_string(), false)];
+    if let Some(stem) = word.strip_suffix('e') {
+        stems.push((stem.to_string(), true));
+    }
+    stems.iter().any(|(stem, dropped_e)| {
+        text.match_indices(stem.as_str()).any(|(at, _)| {
+            let starts = text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+            let rest: String = text[at + stem.len()..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric())
+                .collect();
+            starts && ending_ok(stem, &rest, *dropped_e)
+        })
+    })
+}
+
+fn ending_ok(stem: &str, rest: &str, dropped_e: bool) -> bool {
+    if dropped_e {
+        return DROPPED_E_ENDINGS.contains(&rest);
+    }
+    if ENDINGS.contains(&rest) {
+        return true;
+    }
+    // A doubled last letter: "tagged", "dropping".
+    let last = stem.chars().next_back();
+    let mut chars = rest.chars();
+    chars.next() == last
+        && last.is_some_and(|c| c.is_ascii_alphabetic())
+        && matches!(chars.as_str(), "ed" | "ing" | "er")
+}
 
 /// Whom a message to is never a guess.
 const TO_THEM: &[&str] = &["client", "customer"];
@@ -557,21 +645,6 @@ fn act_in(text: &str, policy: bool) -> Option<&'static str> {
 /// the topic of one ("the price", "an error message") does nothing.
 pub(crate) fn lasting(text: &str) -> Option<&'static str> {
     lasting_but(text, &[])
-}
-
-/// What `text` names that is not sent without the owner: [`lasting`], and any word of the keyword
-/// screen or of such an act, whatever it stands for.
-pub(crate) fn held_on(text: &str) -> Option<&'static str> {
-    let low = &acts_only(text);
-    let named = |all: &[&'static str]| first_word(low, all);
-    let words = named(KEYWORD_SCREEN).or_else(|| named(CANT_UNDO));
-    let words = words.or_else(|| named(EVERYDAY));
-    let mut pairs = TOGETHER.iter().chain(EVERYDAY_TOGETHER);
-    let pair = |(_, verbs, things): &&(_, &[&'static str], &[&'static str])| {
-        named(verbs).is_some() && named(things).is_some()
-    };
-    let words = words.or_else(|| pairs.find(pair).map(|(act, ..)| *act));
-    words.or_else(|| lasting(text))
 }
 
 /// [`lasting`], for anything but a merge.
@@ -1473,10 +1546,6 @@ mod tests {
             "It is public from now on",
         ] {
             assert!(lasting(t).is_some(), "{t}");
-            assert!(held_on(t).is_some(), "{t}");
-        }
-        for w in KEYWORD_SCREEN {
-            assert!(held_on(&format!("Which {w} colour?")).is_some(), "{w}");
         }
         // Each act has words of its own to tell why.
         let acts = EVERYDAY

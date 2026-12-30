@@ -92,13 +92,8 @@ impl FakeFcm {
     }
 }
 
-/// Registers one device (`live-token`) of view `phone`, so pushes have somewhere to go. It sends
-/// no notification settings (an app from before categories), so it gets every push as before.
-pub(crate) fn register_phone(auth: &FleetAuth) {
-    register_phone_with(auth, None);
-}
-
-/// [`register_phone`] with the app's notification settings `prefs`.
+/// Registers one device (`live-token`) of view `phone`, so pushes have somewhere to go, with the
+/// app's notification settings `prefs` (`None`: an app from before categories).
 pub(crate) fn register_phone_with(auth: &FleetAuth, prefs: Option<&super::PushPrefs>) {
     let phone = Principal {
         role: Role::View,
