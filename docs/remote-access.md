@@ -582,8 +582,8 @@ pooltime keys remove ci-app                                           # stops wo
 ```
 
 These run on the pool's machine, on one that
-[manages it](#manage-a-pool-on-another-machine), and on a fleet machine whose Claude Code uses the
-fleet server's pool and that has an admin view of that server. The dashboard's **Keys** view does the
+[manages it](#manage-a-pool-on-another-machine), and on one with an admin view of the fleet server
+the pool runs in, unless Claude Code there uses a pool of that machine's own. The dashboard's **Keys** view does the
 same. The key is shown once: pooltime keeps only its hash
 (`~/.pooltime/client-keys.json`). In the journal its requests are the client `key:ci-app`.
 
