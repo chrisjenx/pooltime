@@ -2,6 +2,7 @@
 //! that stands at a permission prompt.
 
 use super::super::app::{Action, Pointer};
+use super::super::replies::Ended;
 use super::super::upgrade::Kept;
 use super::*;
 use crate::fleet::proto::{capability, server_capability};
@@ -478,4 +479,214 @@ fn a_reply_is_not_replaced_by_that_of_another_id() {
     let kept = a.replies_kept();
     assert_eq!(kept["cards"].text, "one");
     assert_eq!(kept["checkout"].text, "two");
+}
+
+/// What the view's loop does with a reply: it is on its way, under this number.
+fn sends(a: &mut App) -> u64 {
+    match key(a, KeyCode::Enter) {
+        Action::Reply(s, text, images) => {
+            assert!(a.reply.is_empty());
+            a.reply_sent(&s, &text, &images)
+        }
+        x => panic!("{x:?}"),
+    }
+}
+
+fn fails(a: &mut App, n: u64) {
+    let why = "not sent to Cards: no answer".to_owned();
+    a.reply_ended(n, Ended::Back(why), Instant::now());
+}
+
+/// The screen that many seconds from now: what is only said for a moment is gone.
+fn seen_in(a: &App, later: u64) -> String {
+    screen_at(a, Instant::now() + Duration::from_secs(later), 100, 40)
+}
+
+#[test]
+fn a_reply_that_was_not_delivered_is_back_with_its_images_and_why() {
+    let mut a = three();
+    types(&mut a, " look ");
+    a.add_image("/one.png".into(), Instant::now());
+    let n = sends(&mut a);
+    assert!(!a.settled(Instant::now()));
+    fails(&mut a, n);
+    assert_eq!((a.peek, a.reply.text.as_str()), (true, "look [Image #1]"));
+    // As long as it stands there, whatever is typed.
+    types(&mut a, "!");
+    let why = "not sent to Cards: no answer · your reply is kept";
+    assert!(seen_in(&a, 60).contains(why), "{}", seen_in(&a, 60));
+    go(&mut a, "checkout");
+    assert!(!seen_in(&a, 60).contains(why));
+    go(&mut a, "cards");
+    assert!(seen_in(&a, 60).contains(why));
+    // Sent again, with its image.
+    match key(&mut a, KeyCode::Enter) {
+        Action::Reply(s, text, images) => {
+            assert_eq!((&*s.info.name, &*text), ("Cards", "look [Image #1]!"));
+            assert_eq!(images, [(1, "/one.png".into())]);
+            let n = a.reply_sent(&s, &text, &images);
+            a.reply_ended(
+                n,
+                Ended::Arrived("sent to Cards".into(), false),
+                Instant::now(),
+            );
+        }
+        x => panic!("{x:?}"),
+    }
+    assert!(a.reply.is_empty() && a.replies_unsent().is_empty());
+    assert!(!seen_in(&a, 60).contains(why));
+    // Or thrown away.
+    types(&mut a, "again");
+    let n = sends(&mut a);
+    fails(&mut a, n);
+    key(&mut a, KeyCode::Esc);
+    assert!(a.reply.is_empty() && a.replies_unsent().is_empty());
+    types(&mut a, " new");
+    assert!(!seen_in(&a, 60).contains(why));
+}
+
+#[test]
+fn a_reply_comes_back_to_its_own_session_before_what_was_typed_since() {
+    let mut a = three();
+    types(&mut a, " one ");
+    a.add_image("/one.png".into(), Instant::now());
+    let one = sends(&mut a);
+    types(&mut a, "two");
+    let two = sends(&mut a);
+    types(&mut a, "more ");
+    a.add_image("/more.png".into(), Instant::now());
+    // With the owner at another one by now, and under another id.
+    go(&mut a, "search");
+    types(&mut a, "else");
+    change(&mut a, |s| {
+        let its = s.sessions.iter_mut().find(|s| s.info.name == "Cards");
+        its.unwrap().info.session_id = "cards-2".into();
+    });
+    for order in [[one, two], [two, one]] {
+        let mut b = App::new(None);
+        b.connected = true;
+        b.set_snapshot(a.snap.clone());
+        b.select(&RowId::Session("cards-2".into()));
+        for text in [" one", "two"] {
+            types(&mut b, text);
+            sends(&mut b);
+        }
+        types(&mut b, "x");
+        key(&mut b, KeyCode::Left);
+        order.into_iter().for_each(|n| fails(&mut b, n));
+        types(&mut b, "-");
+        assert_eq!(b.reply.text, "one\ntwo\n-x", "{order:?}");
+    }
+    fails(&mut a, two);
+    fails(&mut a, one);
+    assert_eq!((on(&a), a.reply.text.as_str()), ("search", "else"));
+    let kept = a.replies_kept().remove("cards-2").unwrap();
+    assert_eq!(kept.text, "one [Image #2]\ntwo\nmore [Image #1] ");
+    let images = [(1, "/more.png".into()), (2, "/one.png".into())];
+    assert_eq!(kept.images, images);
+}
+
+#[test]
+fn a_reply_to_a_session_whose_machine_is_away_stays() {
+    let mut a = three();
+    change(&mut a, |s| s.sessions[0].offline_since = Some(NOW));
+    types(&mut a, " yes");
+    let sent = key(&mut a, KeyCode::Enter);
+    assert!(matches!(sent, Action::Reply(..)));
+    let why = super::super::refuse_offline(&sent, &a).unwrap();
+    a.refused(sent, why, Instant::now());
+    assert_eq!((a.peek, a.reply.text.as_str()), (true, "yes"));
+    let said = seen_in(&a, 60);
+    assert!(
+        said.contains("Cards can be reached again once it is back · your reply is kept"),
+        "{said}"
+    );
+}
+
+/// One that is gone from the list keeps its reply too, and quitting says every one.
+#[test]
+fn quitting_says_what_was_not_delivered() {
+    let mut a = three();
+    types(&mut a, " one\u{1b}");
+    let n = sends(&mut a);
+    change(&mut a, |s| {
+        s.sessions.retain(|s| s.info.session_id != "cards")
+    });
+    fails(&mut a, n);
+    a.select(&RowId::Session("checkout".into()));
+    types(&mut a, "two");
+    sends(&mut a);
+    types(&mut a, "only begun");
+    assert_eq!(
+        a.replies_unsent(),
+        [
+            "pooltime: not sent to Cards: no answer. You wrote: one",
+            "pooltime: no word yet whether Checkout has your reply. You wrote: two",
+        ]
+    );
+}
+
+#[test]
+fn why_a_reply_came_back_goes_over_to_a_newer_version() {
+    let mut a = three();
+    types(&mut a, " one");
+    let n = sends(&mut a);
+    fails(&mut a, n);
+    let kept: Kept = serde_json::from_str(&serde_json::to_string(&a.kept()).unwrap()).unwrap();
+    let mut b = App::new(None);
+    b.restore(kept);
+    b.connected = true;
+    b.set_snapshot(a.snap.clone());
+    key(&mut b, KeyCode::Char(' '));
+    assert_eq!(b.reply.text, "one");
+    assert!(seen_in(&b, 60).contains("not sent to Cards: no answer"));
+}
+
+#[test]
+fn what_came_of_a_reply_is_told_apart() {
+    use super::super::reply_end;
+    use crate::fleet::claude::{actions::REPLY_QUEUED, reply::REPLY_UNSURE};
+    use crate::fleet::proto::{CommandResult, AT_PROMPT};
+    use crate::fleet::retry::Refused;
+    let said = |e: &str| Ok(("mini-2".to_owned(), CommandResult::err(e)));
+    let refused = |status: u16| {
+        anyhow::Error::from(Refused {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            retry_after: None,
+            message: "no such session".into(),
+            code: None,
+        })
+    };
+    let maybe = "Cards may have your reply already: ";
+    for (r, want) in [
+        (said("it broke"), "not sent to Cards: it broke"),
+        (
+            said(AT_PROMPT),
+            "not sent: a permission prompt came up in Cards",
+        ),
+        (said(&format!("no answer; {REPLY_UNSURE}")), maybe),
+        (Err(refused(404)), "not sent to Cards: no such session"),
+        (Err(refused(504)), maybe),
+        (
+            Err(anyhow::anyhow!("image #1 (/a.png): gone")),
+            "not sent to Cards: image #1",
+        ),
+    ] {
+        let Ended::Back(why) = reply_end("Cards", r) else {
+            panic!("{want}");
+        };
+        assert!(why.starts_with(want), "{why}");
+    }
+    // Its machine has it, and gives it to the session later.
+    let queued = reply_end(
+        "Cards",
+        said(&format!("{REPLY_QUEUED} but it did not start")),
+    );
+    assert!(matches!(queued, Ended::Arrived(_, true)));
+    let ok = CommandResult {
+        ok: true,
+        ..Default::default()
+    };
+    let ok = reply_end("Cards", Ok(("mini-2".into(), ok)));
+    assert_eq!(ok, Ended::Arrived("sent to Cards".into(), false));
 }

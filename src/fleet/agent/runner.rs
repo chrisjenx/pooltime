@@ -4381,6 +4381,7 @@ async fn handle(
             let reply = super::replies::Outgoing {
                 cli,
                 dialogs: profiles.dialogs(),
+                prompts: profiles.prompts(),
                 session: session_id,
                 text,
                 images,

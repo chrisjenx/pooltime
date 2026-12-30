@@ -555,7 +555,7 @@ mod tests {
     #[tokio::test]
     async fn a_view_is_told_when_to_send_a_reply_again() {
         use crate::fleet::claude::{lock, reply::REPLY_UNSURE};
-        use crate::fleet::proto::{IMAGE_REFUSED, ONLY_THERE};
+        use crate::fleet::proto::{AT_PROMPT, IMAGE_REFUSED, ONLY_THERE};
         lock::set_moving("try-again-test", "mini-1");
         lock::set_move_stopped("try-again-test");
         let moving = lock::refuse_reply_if_stopped(&["try-again-test"]).unwrap_err();
@@ -564,6 +564,7 @@ mod tests {
         let err = |why: &str| CommandResult::err(why);
         for (why, status, code) in [
             (moving.to_string(), 409, json!("try_again")),
+            (AT_PROMPT.into(), 409, json!("try_again")),
             (
                 "could not send the reply: starting (gave up waiting for the session)".into(),
                 409,

@@ -205,7 +205,7 @@ pub enum Pointer {
 pub struct Status {
     pub text: String,
     pub error: bool,
-    at: Instant,
+    pub(super) at: Instant,
 }
 
 /// [`App::wait_to_open`]'s and [`App::wait_for_move`]'s wait.
@@ -670,6 +670,7 @@ impl App {
             || self.waiting_open.is_some()
             || self.linked.is_some()
             || !self.starting.is_empty()
+            || self.reply_going()
             || within(self.left.as_ref().map(|(_, at)| *at), now, LEFT_INTO_MOVE);
         // Without a connection the sessions stay listed, which they would not after a restart. A
         // server upgraded too may send lists that only the new version reads.
@@ -1158,6 +1159,7 @@ impl App {
             .as_ref()
             .filter(|s| within(Some(s.at), now, STATUS_SHOWN))
             .or(self.waiting_open.as_ref().map(|w| &w.status))
+            .or_else(|| self.reply_back())
     }
 
     /// Sessions a first ctrl+x armed for removal.
@@ -1957,6 +1959,7 @@ impl App {
         self.reply_left(now);
         self.ask_before(key, now);
         let action = self.key(key, now);
+        self.reply_done();
         self.ask_after(key);
         self.ask_sync();
         self.opened_other(&action);

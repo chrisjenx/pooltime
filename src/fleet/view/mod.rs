@@ -86,6 +86,8 @@ enum Msg {
         pin: bool,
         error: Option<String>,
     },
+    /// What became of the reply `n` ([`App::reply_sent`]).
+    Replied { n: u64, ended: replies::Ended },
     /// A change to this session was refused.
     Failed { session_id: String, text: String },
     /// The server has the dismissal of this session's flag that began at `since`; `error` says
@@ -434,7 +436,7 @@ fn ui_loop(
     restart: &Restart,
 ) -> (End, anyhow::Result<()>) {
     let mut places = coalesce::Coalescer::default();
-    // The owner's answers and dismissed flags on their way: the end waits for them.
+    // The owner's answers, replies and dismissed flags on their way: the end waits for them.
     let mut answers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let res = ui_turns(
         &mut app,
@@ -471,7 +473,7 @@ fn ui_loop(
     drain(&mut app, &mut places, &rx, now);
     let end = End {
         place: app.place.clone(),
-        unsent: app.flags_unsent(),
+        unsent: [app.flags_unsent(), app.replies_unsent()].concat(),
     };
     (end, res)
 }
@@ -629,10 +631,10 @@ fn ui_turns(
             action = app.open_linked(now);
         }
         let mut attach = app.take_pending_attach(now);
-        let action = match refuse_offline(action, app) {
-            Ok(a) => a,
-            Err(why) => {
-                app.set_status(why, true, now);
+        let action = match refuse_offline(&action, app) {
+            None => action,
+            Some(why) => {
+                app.refused(action, why, now);
                 Action::None
             }
         };
@@ -775,12 +777,17 @@ fn ui_turns(
                 }));
             }
             Action::Reply(s, text, images) => {
-                let c = client.clone();
-                let id = s.info.session_id.clone();
-                let sent = format!("sent to {}", s.info.name);
-                spawn_change(rt, tx, s, "reply", Some(sent), async move {
-                    c.reply(&id, &text, &clipboard::load(&images)?).await
-                });
+                let (c, tx) = (client.clone(), tx.clone());
+                let n = app.reply_sent(&s, &text, &images);
+                // Waited for when the view is quit.
+                answers.push(rt.spawn(async move {
+                    let r = match clipboard::load(&images) {
+                        Ok(images) => c.reply(&s.info.session_id, &text, &images).await,
+                        Err(e) => Err(e),
+                    };
+                    let ended = reply_end(&s.info.name, r);
+                    let _ = tx.send(Msg::Replied { n, ended });
+                }));
             }
             Action::OpenUrl(url) if !links::shows_here(&url) => {
                 app.set_status("not opened: that file could run something", true, now);
@@ -884,10 +891,10 @@ fn act_on(
     }
 }
 
-/// `action`, unless it would act on a session whose machine is offline: then why it can't.
-fn refuse_offline(action: Action, app: &App) -> Result<Action, String> {
+/// Why `action` can't be done, if it would act on a session whose machine is offline.
+fn refuse_offline(action: &Action, app: &App) -> Option<String> {
     let offline = |s: &&FleetSession| s.offline_since.is_some();
-    let row = match &action {
+    let row = match action {
         Action::Stop(s)
         | Action::Pin(s, _)
         | Action::Respawn(s)
@@ -904,14 +911,11 @@ fn refuse_offline(action: Action, app: &App) -> Result<Action, String> {
         Action::Reorder(all) => all.iter().map(|(s, _)| s).find(offline),
         _ => None,
     };
-    match row.and_then(|s| model::offline_refusal(s, &app.snap, app.local_machine())) {
-        Some(why) => Err(why),
-        None => Ok(action),
-    }
+    row.and_then(|s| model::offline_refusal(s, &app.snap, app.local_machine()))
 }
 
-/// How the view ended: where new sessions go, and a line for each dismissal of the owner's that the
-/// server did not confirm.
+/// How the view ended: where new sessions go, and a line for each dismissal and reply of the owner's
+/// that the server did not confirm.
 struct End {
     place: Option<String>,
     unsent: Vec<String>,
@@ -1068,6 +1072,41 @@ fn finished(
     }
 }
 
+/// What became of a reply to the session `name`.
+fn reply_end(name: &str, r: anyhow::Result<(String, CommandResult)>) -> replies::Ended {
+    use crate::fleet::claude::{actions::REPLY_QUEUED, reply::REPLY_UNSURE};
+    use crate::fleet::proto::{AT_PROMPT, INTERRUPTED};
+    use replies::Ended;
+    let maybe = |why: &str| Ended::Back(format!("{name} may have your reply already: {why}"));
+    let no = |why: &str| Ended::Back(format!("not sent to {name}: {why}"));
+    match r {
+        Ok((_, r)) if r.ok => Ended::Arrived(format!("sent to {name}"), false),
+        Ok((_, r)) => match r.error.as_deref().unwrap_or("refused") {
+            // Its machine has it: sent again, it would be there twice.
+            e if e.contains(REPLY_QUEUED) => Ended::Arrived(format!("{name}: {e}"), true),
+            e if e.contains(AT_PROMPT) => {
+                Ended::Back(format!("not sent: a permission prompt came up in {name}"))
+            }
+            e if [REPLY_UNSURE, INTERRUPTED].iter().any(|w| e.contains(w)) => maybe(e),
+            e => no(e),
+        },
+        Err(e) if may_have_arrived(&e) => maybe(&refusal(&e)),
+        Err(e) => no(&refusal(&e)),
+    }
+}
+
+/// Whether what a request that failed with `e` asked for may have been done.
+fn may_have_arrived(e: &anyhow::Error) -> bool {
+    if let Some(r) = crate::fleet::retry::refused(e) {
+        return r.status.is_server_error();
+    }
+    e.chain().any(|c| {
+        let sent = c.downcast_ref::<reqwest::Error>();
+        // An answer that can't be read is one.
+        sent.is_some_and(|e| !e.is_connect() && !e.is_builder()) || c.is::<serde_json::Error>()
+    })
+}
+
 /// What the server said when it refused, else the error.
 fn refusal(e: &anyhow::Error) -> String {
     crate::fleet::retry::refused(e).map_or_else(|| format!("{e:#}"), |r| r.message.clone())
@@ -1187,6 +1226,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
                     app.change_refused(all, text, now);
                 }
             }
+            Msg::Replied { n, ended } => app.reply_ended(n, ended, now),
             Msg::Failed { session_id, text } => {
                 app.change_refused([&session_id], text, now);
             }

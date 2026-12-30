@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 
-use super::app::{edit_op, is_newline, referenced, within, App};
-use super::images::Images;
+use super::app::{edit_op, is_newline, referenced, within, Action, App, Status};
+use super::images::{self, Images};
 use super::input::Input;
-use crate::fleet::proto::Snapshot;
+use crate::fleet::proto::{FleetSession, Snapshot};
 
 /// Without a key for this long the owner has seen that the box closed on the reply being typed.
 const PAUSE: Duration = Duration::from_secs(2);
@@ -34,6 +34,39 @@ pub(super) struct Replies {
     rest: Option<(String, Instant)>,
     /// The job (machine, profile, id) of each session that has one here, as it was listed last.
     jobs: HashMap<String, (String, Option<String>, String)>,
+    /// Those on their way, the oldest first.
+    sent: Vec<Sent>,
+    /// What came back of each session's, and stands in its reply until that is sent or taken away.
+    back: HashMap<String, Back>,
+    /// How many were sent.
+    count: u64,
+}
+
+/// A reply on its way.
+struct Sent {
+    n: u64,
+    session: String,
+    name: String,
+    text: String,
+    images: Images,
+}
+
+/// A reply that was not delivered.
+struct Back {
+    /// The last one's, of several.
+    n: u64,
+    /// How its session's reply began when it was put back.
+    text: String,
+    why: Status,
+}
+
+/// What came of a reply.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Ended {
+    /// The session has it, or its machine will give it to the session. With what is to be said.
+    Arrived(String, bool),
+    /// It was not delivered, or nobody knows, and why.
+    Back(String),
 }
 
 /// A reply for the version that takes this one's place.
@@ -44,6 +77,8 @@ pub(super) struct Kept {
     /// What ctrl+y brings back.
     pub cut: String,
     pub images: Images,
+    /// Why it was not delivered; empty for one that was only begun.
+    pub why: String,
 }
 
 impl App {
@@ -169,6 +204,7 @@ impl App {
             !input.is_empty() || listed.any(|s| s.info.session_id == *id)
         });
         let ids = self.replies.away.keys().chain(&self.replies.of);
+        let ids = ids.chain(self.replies.sent.iter().map(|s| &s.session));
         let ids: Vec<String> = ids.cloned().collect();
         let r = &mut self.replies;
         r.jobs.retain(|id, _| ids.contains(id));
@@ -201,6 +237,9 @@ impl App {
     /// The session `from` is listed as `to` now.
     pub(super) fn reply_id(&mut self, from: &str, to: String) {
         let r = &mut self.replies;
+        for s in r.sent.iter_mut().filter(|s| s.session == from) {
+            s.session.clone_from(&to);
+        }
         // One that has a reply of its own keeps that.
         if r.of.as_ref() == Some(&to) || r.away.get(&to).is_some_and(|(i, _)| !i.is_empty()) {
             return;
@@ -211,6 +250,9 @@ impl App {
                 id.clone_from(&to);
             }
         }
+        if let Some(its) = r.back.remove(from) {
+            r.back.insert(to.clone(), its);
+        }
         if let Some(its) = r.away.remove(from) {
             r.away.insert(to, its);
         }
@@ -218,15 +260,17 @@ impl App {
 
     /// Every reply that was begun, by its session, for the version that takes this one's place.
     pub(super) fn replies_kept(&self) -> HashMap<String, Kept> {
-        let kept = |i: &Input, images: &Images| Kept {
+        let kept = |id: &str, i: &Input, images: &Images| Kept {
             text: i.text.clone(),
             cut: i.killed().to_owned(),
             images: images.clone(),
+            why: (self.replies.back.get(id)).map_or_else(String::new, |b| b.why.text.clone()),
         };
         let away = self.replies.away.iter();
-        let mut all: HashMap<_, _> = away.map(|(id, (i, m))| (id.clone(), kept(i, m))).collect();
+        let away = away.map(|(id, (i, m))| (id.clone(), kept(id, i, m)));
+        let mut all: HashMap<_, _> = away.collect();
         if let Some(of) = self.replies.of.as_ref().filter(|_| self.reply_worth()) {
-            all.insert(of.clone(), kept(&self.reply, &self.reply_images));
+            all.insert(of.clone(), kept(of, &self.reply, &self.reply_images));
         }
         all
     }
@@ -237,8 +281,131 @@ impl App {
             i.set(text);
             i
         };
+        let failed = kept.iter().filter(|(_, k)| !k.why.is_empty());
+        let failed = failed.map(|(id, k)| {
+            let back = Back {
+                n: 0,
+                text: k.text.clone(),
+                why: said(k.why.clone(), Instant::now()),
+            };
+            (id.clone(), back)
+        });
+        self.replies.back = failed.collect();
         let all = kept.into_iter();
         let all = all.map(|(id, k)| (id, (input(&k.text, k.cut), k.images)));
         self.replies.away = all.collect();
     }
+
+    /// `text` goes to `s` now. The number to say with what became of it ([`Self::reply_ended`]).
+    pub(super) fn reply_sent(&mut self, s: &FleetSession, text: &str, images: &Images) -> u64 {
+        let r = &mut self.replies;
+        r.count += 1;
+        r.sent.push(Sent {
+            n: r.count,
+            session: s.info.session_id.clone(),
+            name: s.info.name.clone(),
+            text: text.to_owned(),
+            images: images.clone(),
+        });
+        r.count
+    }
+
+    /// Whether one is on its way.
+    pub(super) fn reply_going(&self) -> bool {
+        !self.replies.sent.is_empty()
+    }
+
+    /// What became of the reply `n`. One that was not delivered stands in its session's reply again,
+    /// before what was typed there since.
+    pub(super) fn reply_ended(&mut self, n: u64, ended: Ended, now: Instant) {
+        let sent = &mut self.replies.sent;
+        let sent = (sent.iter().position(|s| s.n == n)).map(|at| sent.remove(at));
+        let (why, sent) = match (ended, sent) {
+            (Ended::Arrived(said, error), _) => return self.set_status(said, error, now),
+            (Ended::Back(why), None) => return self.set_status(why, true, now),
+            (Ended::Back(why), Some(sent)) => (format!("{why} · your reply is kept"), sent),
+        };
+        let r = &mut self.replies;
+        let (input, images) = match r.of.as_ref() == Some(&sent.session) {
+            true => (&mut self.reply, &mut self.reply_images),
+            false => {
+                let its = r.away.entry(sent.session.clone()).or_default();
+                (&mut its.0, &mut its.1)
+            }
+        };
+        if input.is_empty() {
+            images.clear();
+        }
+        let (text, its) = images::after(sent.text, sent.images, images);
+        images.extend(its);
+        // Of several that come back, the one that was sent first stays first.
+        let before = r.back.remove(&sent.session);
+        let before = before.filter(|b| input.text.starts_with(&b.text));
+        let (at, n, text_back) = match before {
+            None => (0, n, text.clone()),
+            Some(b) if b.n < n => (b.text.len(), n, format!("{}\n{text}", b.text)),
+            Some(b) => (0, b.n, format!("{text}\n{}", b.text)),
+        };
+        input.put_line(at, &text);
+        let back = Back {
+            n,
+            text: text_back,
+            why: said(why.clone(), now),
+        };
+        r.back.insert(sent.session, back);
+        self.set_status(why, true, now);
+    }
+
+    /// `action` can't be done, and why.
+    pub(super) fn refused(&mut self, action: Action, why: String, now: Instant) {
+        match action {
+            Action::Reply(s, text, images) => {
+                let n = self.reply_sent(&s, &text, &images);
+                self.reply_ended(n, Ended::Back(why), now);
+            }
+            _ => self.set_status(why, true, now),
+        }
+    }
+
+    /// Why the reply in the open box was not delivered.
+    pub(super) fn reply_back(&self) -> Option<&Status> {
+        let on = self.replies.of.as_ref()?;
+        let open = self.peek && self.ask.is_none() && !self.reply.is_empty();
+        self.replies.back.get(on).filter(|_| open).map(|b| &b.why)
+    }
+
+    /// After a key: a reply that was sent or taken away has nothing more to say.
+    pub(super) fn reply_done(&mut self) {
+        let r = &mut self.replies;
+        r.back.retain(|id, _| match r.of.as_ref() == Some(id) {
+            true => !self.reply.is_empty(),
+            false => r.away.get(id).is_some_and(|(i, _)| !i.is_empty()),
+        });
+    }
+
+    /// A line for each reply that was sent and not delivered as far as anyone knows, for when the view
+    /// is quit: with its words, which are nowhere else then.
+    pub(super) fn replies_unsent(&self) -> Vec<String> {
+        // Nothing in it may reach the terminal as a control.
+        let plain = |l: String| -> String {
+            let shown = |c: &char| *c == '\n' || !c.is_control();
+            l.chars().filter(shown).collect()
+        };
+        let kept = self.replies_kept();
+        let back = kept.values().filter(|k| !k.why.is_empty());
+        let back = back.map(|k| {
+            let why = k.why.trim_end_matches(" · your reply is kept");
+            format!("pooltime: {why}. You wrote: {}", k.text)
+        });
+        let going = self.replies.sent.iter().map(|s| {
+            let Sent { name, text, .. } = s;
+            format!("pooltime: no word yet whether {name} has your reply. You wrote: {text}")
+        });
+        back.chain(going).map(plain).collect()
+    }
+}
+
+fn said(text: String, at: Instant) -> Status {
+    let error = true;
+    Status { text, error, at }
 }
