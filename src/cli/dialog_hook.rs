@@ -41,6 +41,9 @@ const REACH: Duration = Duration::from_secs(10);
 /// How long the hook beside a question waits for an agent while none is there. A restart takes
 /// seconds, and one for an update that fails and is taken back some minutes.
 const AWAY: Duration = Duration::from_secs(60 * 60);
+/// How long an agent that a hook came back to has to last, where the hook hides its prompt: several
+/// that stop sooner could hide it for good, with nobody who sees it.
+const LASTS: Duration = Duration::from_secs(30);
 /// How long it waits before it looks for one again.
 const PAUSE: Duration = Duration::from_secs(1);
 
@@ -438,6 +441,7 @@ fn allowed_while(
             // The one it finds may hang.
             limit.set(SILENT);
         }
+        let (back, began) = (kept.is_some(), (limit.now)());
         match ask_agent(&on, &hook, &mut kept, fleet_dir, limit) {
             Heard::Verdict(verdict, agent) => {
                 return Some(Out {
@@ -448,7 +452,11 @@ fn allowed_while(
             Heard::Nobody if kept.is_some() => {}
             Heard::LetGo | Heard::Nobody => return None,
             // One that hides its prompt has what is left of the last word's time.
-            Heard::Stopped if hides => {}
+            Heard::Stopped if hides => {
+                if back && (limit.now)() < began + LASTS {
+                    return None;
+                }
+            }
             Heard::Stopped => until = Some((limit.now)() + AWAY),
         }
         if !hides {
@@ -1363,6 +1371,10 @@ mod tests {
             }
         }
 
+        fn time(&self) -> Instant {
+            *self.now.lock().unwrap()
+        }
+
         fn pass(&self, time: Duration) {
             *self.now.lock().unwrap() += time;
         }
@@ -1579,6 +1591,34 @@ mod tests {
             assert!(!hook.is_finished(), "{what}: too soon");
             happens(&s);
             assert_eq!(hook.join().unwrap(), Ok(None), "{what}");
+        }
+    }
+
+    /// Each of them says that it is there, and stops.
+    #[test]
+    fn agents_that_stop_one_after_another_hide_no_prompt_for_good() {
+        for lasts in [false, true] {
+            let (s, mut l) = AtAPrompt::new(true);
+            let hook = s.hook();
+            for agent in 0..2 {
+                let (mut c, _) = hello(&l);
+                c.write_all(TOOK.as_bytes()).unwrap();
+                if agent == 1 && lasts {
+                    let end = s.clock.time() + LASTS;
+                    while s.clock.time() < end {
+                        s.clock.pass(SILENT / 2);
+                        s.clock.beat(&mut c);
+                    }
+                }
+                drop((c, l));
+                l = s.listen();
+            }
+            if lasts {
+                // It comes to the next one.
+                let (mut c, _) = hello(&l);
+                c.write_all(LET_GO.as_bytes()).unwrap();
+            }
+            assert_eq!(hook.join().unwrap(), Ok(None), "{lasts}");
         }
     }
 

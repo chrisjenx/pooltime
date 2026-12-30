@@ -3316,8 +3316,6 @@ mod tests {
         }
     }
 
-    /// Nothing goes out unless the dialog open there is the one the answer fits, and all of what the
-    /// owner said is read.
     /// Known before anything is tried there.
     #[tokio::test]
     async fn fleet_answer_says_when_the_process_of_the_dialog_is_gone() {
@@ -3341,6 +3339,8 @@ mod tests {
         }
     }
 
+    /// Nothing goes out unless the dialog open there is the one the answer fits, and all of what the
+    /// owner said is read.
     #[tokio::test]
     async fn fleet_answer_sends_nothing_that_does_not_fit_the_open_dialog() {
         // A key given as null is left out.

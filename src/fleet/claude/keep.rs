@@ -6,11 +6,13 @@
 //! waited for [`AFTER`] is pinned here, and unpinned once it waits no more.
 //!
 //! Such a pin is pooltime's own: the file [`MARK`] in the job's folder says so, and nothing that is
-//! reported shows it. Whoever pins the session meanwhile makes it theirs ([`theirs`]).
+//! reported shows it. Whoever pins the session from a view meanwhile makes it theirs ([`set_by_user`]). In
+//! Claude Code's own list they have to unpin it for that first: once that was seen here, the wait is left
+//! alone, and a pin that comes after is theirs.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::{jobfiles, pins, state};
@@ -18,6 +20,10 @@ use crate::fleet::proto::{SessionInfo, SessionStatus};
 
 /// In the folder of a job that was pinned here, for as long as it waits.
 const MARK: &str = "pooltime-kept";
+/// What the mark says once the user took that pin away.
+const TAKEN: &str = "unpinned by the user";
+/// A pin and its mark are looked at and changed as one.
+static EDIT: Mutex<()> = Mutex::new(());
 /// How long a session waits before it is pinned: most are answered by then, and it is well before
 /// Claude Code would end it.
 const AFTER: Duration = Duration::from_secs(20 * 60);
@@ -34,7 +40,15 @@ fn mark(config_dir: &Path, job: &str) -> Option<PathBuf> {
 
 /// Whether the pin of `job` is one of these.
 fn ours(config_dir: &Path, job: &str) -> bool {
-    mark(config_dir, job).is_some_and(|m| m.exists())
+    mark(config_dir, job).is_some_and(|m| is_ours(&m))
+}
+
+fn is_ours(mark: &Path) -> bool {
+    std::fs::read_to_string(mark).is_ok_and(|said| said != TAKEN)
+}
+
+fn edit() -> MutexGuard<'static, ()> {
+    EDIT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The pinned jobs in their order, without those pinned here.
@@ -44,12 +58,20 @@ pub fn pinned_by_user(config_dir: &Path) -> Vec<String> {
     all
 }
 
-/// Its user pins or unpins `job`: what is there from now on is theirs. An unpinned one isn't pinned
-/// again for the wait it is at.
-pub fn theirs(config_dir: &Path, job: &str, pinned: bool) {
-    if let Some(m) = mark(config_dir, job).filter(|_| pinned) {
-        let _ = std::fs::remove_file(m);
+/// Its user pins or unpins `job`: a pin is theirs from now on.
+pub fn set_by_user(config_dir: &Path, job: &str, pinned: bool) -> anyhow::Result<()> {
+    let _one = edit();
+    if let Some(m) = mark(config_dir, job).filter(|m| m.exists()) {
+        std::fs::write(m, TAKEN)?;
     }
+    pins::set(config_dir, job, pinned)?;
+    Ok(())
+}
+
+/// Move the pinned `job` to position `to` of [`pinned_by_user`].
+pub fn move_to(config_dir: &Path, job: &str, to: usize) -> anyhow::Result<bool> {
+    let _one = edit();
+    pins::move_to(config_dir, job, to, |other| ours(config_dir, other))
 }
 
 /// Whether the process of `s` stands at something that only its user can answer.
@@ -66,15 +88,23 @@ impl Kept {
         sessions: impl IntoIterator<Item = &'a SessionInfo>,
         now_ms: u64,
     ) {
-        let mut since = self.since.lock().unwrap_or_else(|e| e.into_inner());
+        let mut since = self.since.lock().unwrap_or_else(PoisonError::into_inner);
         for s in sessions {
             let Some(mark) = mark(config_dir, &s.job_id) else {
                 continue;
             };
+            let _one = edit();
             if !waits(s) {
                 since.remove(&mark);
                 if mark.exists() {
-                    self.unpin(config_dir, &s.job_id, &mark);
+                    unpin(config_dir, &s.job_id, &mark);
+                }
+                continue;
+            }
+            let pinned = || pins::read(config_dir).contains(&s.job_id);
+            if mark.exists() {
+                if is_ours(&mark) && !pinned() {
+                    let _ = std::fs::write(&mark, TAKEN);
                 }
                 continue;
             }
@@ -83,21 +113,23 @@ impl Kept {
             let written = state::read(config_dir, &s.job_id).and_then(|j| j.updated_at);
             let written = written.map(|at| Duration::from_millis(now_ms.saturating_sub(at)));
             let long = seen.elapsed().max(written.unwrap_or_default()) >= AFTER;
-            // With the mark and no pin its user took that away.
-            if long && !mark.exists() && !pins::read(config_dir).contains(&s.job_id) {
+            if long && !pinned() {
                 pin(config_dir, &s.job_id, &mark);
             }
         }
     }
+}
 
-    fn unpin(&self, config_dir: &Path, job: &str, mark: &Path) {
-        // The mark goes last: a pin without it would pass for the user's.
-        match pins::set(config_dir, job, false) {
-            Ok(_) => {
-                let _ = std::fs::remove_file(mark);
-            }
-            Err(e) => tracing::warn!(job, "a session kept for its question stays pinned: {e:#}"),
-        }
+/// Take the pin away if it is pooltime's, and the mark.
+fn unpin(config_dir: &Path, job: &str, mark: &Path) {
+    let done = match is_ours(mark) {
+        true => pins::set(config_dir, job, false).map(drop),
+        false => Ok(()),
+    };
+    // The mark goes last: a pin without it would pass for the user's.
+    match done {
+        Ok(()) => drop(std::fs::remove_file(mark)),
+        Err(e) => tracing::warn!(job, "a session kept for its question stays pinned: {e:#}"),
     }
 }
 
@@ -106,7 +138,9 @@ fn pin(config_dir: &Path, job: &str, mark: &Path) {
         .map_err(anyhow::Error::from)
         .and_then(|()| pins::set(config_dir, job, true));
     match done {
-        Ok(_) => tracing::info!(job, "keeping a session that waits for an answer: pinned"),
+        Ok(true) => tracing::info!(job, "keeping a session that waits for an answer: pinned"),
+        // Its user was faster.
+        Ok(false) => drop(std::fs::remove_file(mark)),
         Err(e) => {
             let _ = std::fs::remove_file(mark);
             tracing::warn!(
@@ -206,10 +240,10 @@ mod tests {
         p.look(None);
         assert_eq!(p.pins().1, ["j1"]);
         // Pinned from a view while it waits.
-        pins::set(dir, "j1", false).unwrap();
+        set_by_user(dir, "j1", false).unwrap();
         p.look(WAITS);
-        assert_eq!(p.pins().1, NONE);
-        theirs(dir, "j1", true);
+        assert_eq!((p.pins().0.len(), p.pins().1.len()), (1, 0));
+        set_by_user(dir, "j1", true).unwrap();
         assert_eq!(p.pins().1, ["j1"]);
         p.look(None);
         assert_eq!(p.pins().1, ["j1"]);
@@ -220,11 +254,46 @@ mod tests {
         let p = Profile::new(21);
         p.look(WAITS);
         pins::set(p.dir.path(), "j1", false).unwrap();
-        theirs(p.dir.path(), "j1", false);
         p.look(WAITS);
         assert_eq!(p.pins().0, NONE);
         p.look(Some(SessionStatus::Busy));
         p.look(WAITS);
         assert_eq!(p.pins().0, ["j1"]);
+    }
+
+    /// In Claude Code's own list, where it looked pinned to them already.
+    #[test]
+    fn one_that_its_user_unpins_and_pins_there_is_theirs() {
+        let p = Profile::new(21);
+        let dir = p.dir.path();
+        p.look(WAITS);
+        pins::set(dir, "j1", false).unwrap();
+        p.look(WAITS);
+        pins::set(dir, "j1", true).unwrap();
+        for s in [WAITS, None, WAITS, None] {
+            p.look(s);
+            assert_eq!(p.pins(), (vec!["j1".into()], vec!["j1".into()]));
+        }
+    }
+
+    #[test]
+    fn a_pin_moves_among_those_that_are_shown() {
+        let p = Profile::new(21);
+        let dir = p.dir.path();
+        pins::set(dir, "a", true).unwrap();
+        p.look(WAITS);
+        for own in ["b", "c"] {
+            pins::set(dir, own, true).unwrap();
+        }
+        for (job, to, then) in [
+            ("a", 1, "bac"),
+            ("c", 0, "cba"),
+            ("c", 9, "bac"),
+            ("a", 1, "bac"),
+        ] {
+            move_to(dir, job, to).unwrap();
+            assert_eq!(p.pins().1.concat(), then);
+            assert_eq!(p.pins().0.len(), 4);
+        }
     }
 }

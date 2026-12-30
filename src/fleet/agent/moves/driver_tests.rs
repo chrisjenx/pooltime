@@ -2638,6 +2638,18 @@ async fn a_main_checkout_session_s_crons_are_held_and_put_back() {
     lock::clear_moving(&w.sid);
 }
 
+/// Pinned by pooltime itself, to keep its process while it waited.
+#[tokio::test]
+async fn a_pin_of_pooltimes_own_does_not_follow_the_session() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let jobs = w.src.cfg.join("jobs");
+    std::fs::write(jobs.join("pins.json"), format!("[\"{}\"]", w.job)).unwrap();
+    std::fs::write(jobs.join(&w.job).join("pooltime-kept"), "").unwrap();
+    w.prepared().await;
+    assert!(!target_manifest(&w.tgt, &w.move_id()).extra.pinned);
+    lock::clear_moving(&w.sid);
+}
+
 #[tokio::test]
 async fn pins_colour_and_order_follow_the_session() {
     let w = World::new(true, false, Duration::from_secs(20)).await;

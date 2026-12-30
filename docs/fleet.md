@@ -986,10 +986,13 @@ agent, which lists it again under the same id, usually within 2 s. Until then an
   right then, and the call has no result since. Else the hook is let go.
 - The hook of a prompt that the session shows looks for an agent for up to an hour, and ends when the session went on
   meanwhile. One beside a subagent's prompt in the background hides that prompt: it goes 10 s after the last word of an
-  agent, and the prompt comes up in the session.
+  agent, and the prompt comes up in the session. So it does when the next agent stops within 30 s, too.
 - An agent says so when it lets a hook go. A hook of an older pooltime, or beside an older agent, ends with its agent:
   the prompt is then answered in the session.
-- When the agent stops right after it handed over an answer, the sender is told that it isn't sure.
+- When the agent stops right after it handed over an answer, the sender is told that it isn't sure, and the prompt may
+  be left for the session.
+- A prompt that comes up while no agent runs, or in the moment before the agent has taken it up, has no hook: answer it
+  in the session.
 
 **For other views.** As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
 prompt. (An older pooltime's is let go at once: it couldn't say whether it used an answer.) A session has
@@ -1851,11 +1854,14 @@ asks in the same words by then.
 **When its process ends.** Claude Code ends the process of a session that did nothing for an hour. It means to leave
 one that waits for you, but now and then ends that too (`docs/spikes.md`), and with it the dialog and its hook.
 
-- So the agent pins a session that has waited at a dialog or a permission prompt for 20 minutes, which keeps its process, and
-  unpins it when it waits no more. `claude agents` on the machine shows that pin; views don't, and a pin of yours
-  stays. The file `pooltime-kept` in the job's folder marks it. Unpin it there, and it isn't pinned again for that wait.
+- So the agent pins a session that has shown a dialog or a permission prompt for 20 minutes, which keeps its process, and
+  unpins it when it waits no more. Only `claude agents` on the machine shows that pin. The file `pooltime-kept` in the
+  job's folder marks it; an agent older than this one doesn't know it, and shows the pin as yours until it is updated again.
+- A pin of yours stays, from before the wait or from a view. In `claude agents` there you have to unpin the session first,
+  and give the agent a few seconds before you pin it: it can't tell a quick change from none. Only unpinned, it
+  isn't pinned again for that wait.
 - A dialog can still lose its process (a restart of the machine, a crash). The session then has `dialog_ended: true`
-  beside its `dialog`: nothing takes an answer into that one any more. The fleet server tells the session to ask again,
+  beside its `dialog`, where the transcript shows that one dialog open (not with several, nor with one that isn't there): nothing takes an answer into that one any more. The fleet server tells the session to ask again,
   5 to 10 minutes later: once for each dialog and at most once a day, never one you stopped or one that failed. It says that
   you haven't answered.
 

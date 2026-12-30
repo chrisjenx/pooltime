@@ -417,13 +417,20 @@ impl Watch {
         rows.is_some_and(|r| r.open == 0 && !r.done.is_empty())
     }
 
+    /// Whether a call like it has a result since, whichever that is.
+    async fn any_done(&self) -> bool {
+        let rows = self.rows().await;
+        rows.is_some_and(|r| !r.done.is_empty() || !r.lost.is_empty())
+    }
+
     async fn over(&self) -> bool {
         (!self.unseen && self.waits().await == Some(false)) || self.done().await
     }
 
     /// Resolves when a prompt that the session doesn't show has to be shown there: the owner doesn't
     /// see it elsewhere soon, or no more, or somebody has the session open, or it is about to move.
-    async fn until_shown_there(&self, session: &str, id: &str, reach: &Reach) {
+    /// `returned`: its hook had an agent before this one, whose report the server may still go by.
+    async fn until_shown_there(&self, session: &str, id: &str, reach: &Reach, returned: bool) {
         let listed = async {
             let until = Instant::now() + LISTED;
             let mut seen = false;
@@ -433,7 +440,7 @@ impl Watch {
                     None => return,
                     Some(ids) if ids.iter().any(|i| i == id) => seen = true,
                     // The next report has it.
-                    Some(_) if !seen && Instant::now() < until => {}
+                    Some(_) if (!seen || returned) && Instant::now() < until => {}
                     Some(_) => return,
                 }
                 tokio::time::sleep(if seen { ASK } else { LOOK.min(ASK) }).await;
@@ -774,7 +781,7 @@ pub(super) async fn serve(
             false => watch.shows().await,
         };
         // It may have been answered while no agent was there, and the session be at another one.
-        open && !(returned && watch.done().await)
+        open && !(returned && watch.any_done().await)
     };
     let holds = tokio::select! {
         yes = holds => yes,
@@ -828,7 +835,11 @@ pub(super) async fn serve(
     }
     let shown_there = async {
         match watch.unseen {
-            true => watch.until_shown_there(&session, &id, reach).await,
+            true => {
+                watch
+                    .until_shown_there(&session, &id, reach, returned)
+                    .await
+            }
             false => std::future::pending().await,
         }
     };
@@ -1771,10 +1782,14 @@ mod tests {
     #[tokio::test]
     async fn a_hook_that_comes_back_is_let_go_where_its_prompt_may_be_over() {
         type Event = fn(&Rig);
-        let events: [(&str, bool, Event); 6] = [
+        let events: [(&str, bool, Event); 7] = [
             ("the session went on", false, |r| r.status("busy", true)),
             ("allowed there, and at the next prompt", false, |r| {
                 r.ran("git push", "t1", false, Some((false, "done")));
+            }),
+            ("refused there, and asked again", false, |r| {
+                r.ran("git push", "t1", false, Some((true, "refused")));
+                r.ran("git push", "t2", false, None);
             }),
             ("its session is gone", false, |r| {
                 std::fs::remove_file(r.f.dir(1).join("sessions/7.json")).unwrap();
@@ -1802,6 +1817,25 @@ mod tests {
             assert_eq!(rig.list(), [], "{what}");
             assert_eq!(error(&rig.answer(&p, true).await), MOVED_ON, "{what}");
         }
+    }
+
+    /// The server goes by the report of the agent before, then by one from before the hook was back.
+    #[tokio::test]
+    async fn a_hidden_prompt_that_came_back_stays_until_the_server_has_the_new_report() {
+        let mut rig = Rig::new().await;
+        let input = rig.input("git push", true);
+        let (_c, kept, p) = rig.keeps(&input, None).await;
+        rig.restarts(|_| ()).await;
+        let (c, _, _) = rig.keeps(&input, Some(&kept)).await;
+        tokio::time::sleep(ASK * 3).await;
+        rig.server(Server::Behind);
+        tokio::time::sleep(ASK * 5).await;
+        assert_eq!(rig.list(), std::slice::from_ref(&p));
+        rig.server(Server::Lists);
+        tokio::time::sleep(LISTED).await;
+        assert_eq!(rig.list(), [p]);
+        rig.server(Server::Behind);
+        assert_eq!(handed(c).await.0, LET_GO, "it lost it");
     }
 
     #[tokio::test]

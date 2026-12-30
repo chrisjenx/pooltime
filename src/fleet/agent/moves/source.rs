@@ -1119,7 +1119,8 @@ fn make_pack(
         .unwrap_or_else(|| "moved session".into());
     let (pinned, order) = match rec.job_id.as_deref() {
         Some(j) => (
-            crate::fleet::claude::pins::read(cfg).iter().any(|p| p == j),
+            // Not one of pooltime's own, which is only for the process here.
+            (crate::fleet::claude::keep::pinned_by_user(cfg).iter()).any(|p| p == j),
             crate::fleet::claude::state::read_order(cfg, j),
         ),
         None => (false, None),
