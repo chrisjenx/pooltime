@@ -5131,11 +5131,15 @@ the agent lists sessions and processes again and re-reads git; any doubt keeps t
 sources stay until the worktree's own rule removes it.
 
 With `build_output_hours` set (0, the default, leaves this off), such folders also go from a worktree whose
-work hasn't landed, or that has changes, once nothing wrote to anything in them for that many hours. A session
+work hasn't landed, or that has changes, once nothing wrote to anything in them for that many hours. As that work
+isn't finished, only what is sure to be build output goes: `target/` beside a `Cargo.toml`, `pom.xml` or
+`build.sbt`, `build/` beside a Gradle build or settings file, a `CMakeLists.txt` or a `package.json`, with nothing in it that would
+keep a worktree (a repo with work of its own or a `.env`, at any depth, as above). A session
 that only sits there doesn't keep them, even one that waits for you, as Claude Code's own processes stay in a
 worktree for days: it builds again when it goes on. They stay while any other program works in the worktree or
 names it, a file in them is open, a session that works there wrote to its conversation in the last 3 hours, the
-worktree is locked by hand (a lock that names no process), or any of that can't be told. The folder is first
+worktree is locked by hand, or by a move that left something there which didn't go along (a lock that names no
+process), or any of that can't be told. The folder is first
 renamed into the worktree's own git folder, so a session that goes on meanwhile finds all of its build or none.
 
 **Caches:** the entries of a cache folder that were written to least recently (by the newest time

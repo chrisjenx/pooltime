@@ -349,11 +349,15 @@ fn list_processes_at() -> anyhow::Result<Vec<(u32, PathBuf)>> {
     Ok(found)
 }
 
-/// What runs besides Claude Code itself: where each program works, and its command line.
+/// What uses the machine besides the served profiles' sessions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Others {
+    /// Where each program works, but for Claude Code itself.
     pub cwds: Vec<PathBuf>,
+    /// Their command lines.
     pub commands: Vec<String>,
+    /// The conversations of the profiles the agent doesn't serve, written in the activity window.
+    pub transcripts: Vec<live::TranscriptHit>,
 }
 
 /// [`Others`] now. A process that started between the two looks counts as another program.
@@ -376,6 +380,7 @@ fn others_of(all: Vec<(u32, String)>, at: Vec<(u32, PathBuf)>) -> Others {
             .map(|(_, c)| c)
             .collect(),
         commands: others.into_iter().map(|(_, c)| c).collect(),
+        transcripts: Vec::new(),
     }
 }
 
@@ -551,7 +556,7 @@ pub trait Live {
     fn last_look(&self) -> live::Snapshot {
         self.snapshot()
     }
-    /// What runs besides Claude Code itself; `None` when unknown.
+    /// What uses the machine besides the served profiles' sessions; `None` when unknown.
     fn others(&self) -> Option<Others> {
         None
     }
@@ -1058,6 +1063,9 @@ pub fn run_pass_with(
                 });
             }
         }
+    }
+    if build_mode == CleanupMode::On && !dry_run {
+        idle_builds::finish_left(&staying, &mut report);
     }
     if policy.build_output && policy.build_output_hours > 0 && build_mode != CleanupMode::Off {
         let cx = idle_builds::Setup {
@@ -1739,9 +1747,18 @@ impl Live for Fresh {
     }
 
     fn others(&self) -> Option<Others> {
-        other_processes()
+        let served: Vec<PathBuf> = self.clis.iter().map(|c| c.resolved_config_dir()).collect();
+        let unserved = claims::unserved(self.home.as_deref()?, &served)?;
+        let transcripts =
+            live::scan_transcripts(&unserved, SystemTime::now(), live::ACTIVITY_WINDOW)?;
+        // Last, as it says what runs right now.
+        let programs = other_processes()
             .map_err(|e| tracing::debug!("cleanup: other programs unknown: {e:#}"))
-            .ok()
+            .ok()?;
+        Some(Others {
+            transcripts,
+            ..programs
+        })
     }
 
     fn snapshot(&self) -> live::Snapshot {
