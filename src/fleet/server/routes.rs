@@ -156,6 +156,8 @@ pub fn router(state: Shared) -> Router {
             get(prompt::list).post(prompt::answer),
         )
         .route("/fleet/v1/prompts", get(prompt::listed))
+        .route("/fleet/v1/prompts/counted", post(prompt::counted))
+        .route("/fleet/v1/prompts/counts", get(prompt::counts))
         .route("/fleet/v1/moves/{move_id}", get(moves::get))
         .route("/fleet/v1/moves/{move_id}/abort", post(moves::abort))
         .route(

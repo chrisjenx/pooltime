@@ -377,7 +377,7 @@ pub fn only_spelled(name: &str) -> bool {
 /// The lines of a shell's `command`, by their number from 1, that seem to delete something for good.
 /// It goes by words alone and knows no quotes: a line that only speaks of it counts as well, and what a
 /// script does that it starts doesn't show.
-fn deletes(command: &str) -> Vec<usize> {
+pub(super) fn deletes(command: &str) -> Vec<usize> {
     // `2>&1` ends no command.
     let command = command.replace(">&", "> ");
     let mut found = std::collections::BTreeSet::new();

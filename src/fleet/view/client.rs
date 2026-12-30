@@ -307,6 +307,17 @@ impl Client {
         Self::decode(resp).await
     }
 
+    /// `GET /prompts/counts`: how often each kind of permission prompt came up.
+    pub async fn prompt_counts(&self) -> anyhow::Result<crate::fleet::proto::PromptCounts> {
+        let resp = self
+            .request(reqwest::Method::GET, "/prompts/counts")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        Self::decode(resp).await
+    }
+
     /// `GET /update` (an admin view): the fleet server's own version, where its host goes and
     /// the nudge it sends ([`crate::fleet::proto::ServerUpdate`]). A fresh connection each time:
     /// one kept alive could still be served by an old server while it hands over.
