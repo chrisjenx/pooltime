@@ -148,7 +148,9 @@ A path in a session (markdown, a tool call, command output, a question) is a lin
 from the session's machine (`GET /fleet/v1/files/{machine}?session=…`, at most 25 MiB, from a
 registered repo, the session's own git work tree, or anywhere in the machine's home outside its
 hidden folders and `~/Library` when the session's transcript names it; see
-[fleet.md](fleet.md#files-from-remote-sessions)). Keys, credentials and `.env` files
+[fleet.md](fleet.md#files-from-remote-sessions)), or from the machine that has it when the path is
+another session's; the subtitle says which. One that is nowhere shows **File not found** and the
+machines it was looked for on. Keys, credentials and `.env` files
 are refused ("refused: sensitive file"), by the agent and by the app before it asks. HTML opens as
 a page with its stylesheets, images (`srcset` ones too) and fonts inlined, but only files inside
 the page's own folder, or stylesheets, scripts, pictures, fonts and media in a folder up to three

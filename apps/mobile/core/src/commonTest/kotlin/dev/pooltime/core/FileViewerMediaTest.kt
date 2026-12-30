@@ -243,6 +243,41 @@ class FileViewerMediaTest {
     }
 
     @Test
+    fun aFileFromAnotherMachineSaysWhichAndItsPageLoadsFromThere() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val asked = mutableListOf<String>()
+        val vm = viewer("/Users/me/wt/compare.html", scheduler = testScheduler) { req ->
+            asked += "${req.url.encodedPath.substringAfterLast('/')} ${req.url.parameters["path"]} ${req.url.parameters["session"].orEmpty()}".trim()
+            val elsewhere = headersOf(FleetApi.FILE_MACHINE_HEADER to listOf("mini%202"), FleetApi.FILE_SESSION_HEADER to listOf("s-asks"))
+            when {
+                asked.size == 1 -> respond("<img src=\"a.png\"><img src=\"b.png\">", HttpStatusCode.OK, elsewhere)
+                // This one is on neither: a third machine's file is not the page's.
+                req.url.parameters["path"].orEmpty().endsWith("b.png") -> respond(byteArrayOf(1), HttpStatusCode.OK, headersOf(FleetApi.FILE_MACHINE_HEADER, "mini-3"))
+                else -> respond(byteArrayOf(1), HttpStatusCode.OK)
+            }
+        }
+        assertEquals(vm.machine, vm.shownMachine.value)
+        val u = assertIs<FileUi.Loaded>(vm.settled())
+        assertEquals("mini 2", vm.shownMachine.value)
+        assertEquals(setOf("mini%202 /Users/me/wt/a.png s-asks", "mini%202 /Users/me/wt/b.png s-asks"), asked.drop(1).toSet())
+        assertEquals(1, u.missing)
+    }
+
+    @Test
+    fun aFileThatIsNowhereIsToldApartFromOneThatDidNotCome() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        suspend fun failure(error: String) = assertIs<FileUi.Failed>(
+            viewer("/a/b.png", scheduler = testScheduler) {
+                respond("""{"error":"$error"}""", HttpStatusCode.NotFound, headersOf(HttpHeaders.ContentType, "application/json"))
+            }.settled(),
+        )
+        val gone = failure("no file on mini-1 or mini-2 at /a/b.png")
+        assertTrue(gone.missing)
+        assertEquals("no file on mini-1 or mini-2 at /a/b.png", gone.message)
+        assertFalse(failure("machine mini-1 is offline").missing)
+    }
+
+    @Test
     fun aVideoPlaysFromACopyThatGoesWithItsPlayer() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val files = FakeMediaFiles()

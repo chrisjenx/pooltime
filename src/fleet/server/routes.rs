@@ -27,6 +27,7 @@ use crate::fleet::proto::{
 use crate::server::auth::{bearer_of, FleetClient};
 
 mod answers;
+mod elsewhere;
 mod fleet_mcp;
 pub(crate) mod inference;
 mod mcp;
@@ -769,6 +770,12 @@ pub const FILE_PATH_HEADER: &str = "x-pooltime-path";
 /// On the answer to a request for part of a file (`offset`), the whole file's size in bytes;
 /// absent when the agent sent the whole file (older agents do).
 pub const FILE_SIZE_HEADER: &str = "x-pooltime-size";
+/// On a file's answer, the machine it came from when that is not the one asked
+/// ([`elsewhere`]): percent-encoded.
+pub const FILE_MACHINE_HEADER: &str = "x-pooltime-machine";
+/// With [`FILE_MACHINE_HEADER`], the session there that the file was read for: what a page names
+/// is asked for with this one.
+pub const FILE_SESSION_HEADER: &str = "x-pooltime-session";
 
 #[derive(Deserialize)]
 struct FileQuery {
@@ -784,7 +791,8 @@ struct FileQuery {
 }
 
 /// `GET /fleet/v1/files/{machine}?path=[&session=][&offset=&len=]`: a file on that machine, or
-/// part of it (see `Command::ReadFile`).
+/// part of it (see `Command::ReadFile`). When there is no such file there, it comes from the
+/// machine where a session's folder holds that path ([`elsewhere`]).
 async fn file(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -792,14 +800,26 @@ async fn file(
     Query(q): Query<FileQuery>,
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers, Role::View)?;
+    let since = Instant::now();
+    let span = (q.offset, q.offset.and(q.len));
     let command = Command::ReadFile {
-        path: q.path,
+        path: q.path.clone(),
         session_id: q.session.filter(|s| !s.is_empty()),
-        offset: q.offset,
-        len: q.offset.and(q.len),
+        offset: span.0,
+        len: span.1,
     };
-    let Json(out) = run_command(&state, machine, command).await?;
-    let result = out.result;
+    let Json(out) = run_command(&state, machine.clone(), command).await?;
+    let mut result = out.result;
+    let mut from = None;
+    if !result.ok && result.error.as_deref().is_some_and(elsewhere::is_missing) {
+        match elsewhere::read(&state, &machine, &q.path, span, since).await {
+            Ok(found) => {
+                result = found.result;
+                from = Some((found.machine, found.session));
+            }
+            Err(e) => result.error = Some(e),
+        }
+    }
     if !result.ok {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -819,6 +839,16 @@ async fn file(
     if let Some(at) = result.path.filter(|p| !p.is_empty()) {
         if let Ok(v) = HeaderValue::from_str(&crate::cli::client::seg(&at)) {
             resp.headers_mut().insert(FILE_PATH_HEADER, v);
+        }
+    }
+    if let Some((machine, session)) = from {
+        for (name, said) in [
+            (FILE_MACHINE_HEADER, machine),
+            (FILE_SESSION_HEADER, session),
+        ] {
+            if let Ok(v) = HeaderValue::from_str(&crate::cli::client::seg(&said)) {
+                resp.headers_mut().insert(name, v);
+            }
         }
     }
     Ok(resp)

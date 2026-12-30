@@ -3302,6 +3302,77 @@ async fn a_file_request_carries_the_session_when_the_view_names_one() {
     }
 }
 
+/// A session shows a question that a session on another machine asked, with links to pictures in
+/// that one's folder. The view asks the machine of the session it shows; the picture comes from the
+/// machine it is on, and a picture that is on neither names both.
+#[tokio::test]
+async fn a_file_of_a_session_on_another_machine_opens() {
+    let f = start(Settings::default()).await;
+    let shows = f.join(Role::Machine, "mini-1").await;
+    let asker = f.join(Role::Machine, "mini-2").await;
+    let v = f.join(Role::View, "phone").await;
+    let with = |name: &str, id: &str, cwd: &str| {
+        let mut m = machine(name, &["app"], 1);
+        m.capabilities.push("files".into());
+        m.sessions[0].session_id = id.into();
+        m.sessions[0].cwd = cwd.into();
+        m
+    };
+    f.report(
+        &shows,
+        &with("mini-1", "s-shows", "/Users/me/git/app/wt/home"),
+    )
+    .await;
+    f.report(
+        &asker,
+        &with("mini-2", "s-asks", "/Users/me/git/app/wt/bridge"),
+    )
+    .await;
+    let picture = "/Users/me/git/app/wt/bridge/.scratch/ask/below.jpg";
+    let url = "/fleet/v1/files/mini-1?path=%2FUsers%2Fme%2Fgit%2Fapp%2Fwt%2Fbridge%2F.scratch%2Fask%2Fbelow.jpg&session=s-shows";
+    let missing = CommandResult {
+        error: Some(format!("no file at {picture}")),
+        ..Default::default()
+    };
+    let found = CommandResult {
+        ok: true,
+        data: Some("aGk=".into()),
+        ..Default::default()
+    };
+
+    let (r, first, second) = tokio::join!(
+        f.req("GET", url, Some(&v), None),
+        answer_next(&f, &shows, &missing),
+        answer_next(&f, &asker, &found),
+    );
+    let asks = |session: &str| FleetCommand::ReadFile {
+        path: picture.into(),
+        session_id: Some(session.into()),
+        offset: None,
+        len: None,
+    };
+    assert_eq!(
+        (first.command, second.command),
+        (asks("s-shows"), asks("s-asks"))
+    );
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-pooltime-machine"], "mini-2");
+    assert_eq!(r.headers()["x-pooltime-session"], "s-asks");
+    assert_eq!(&r.bytes().await.unwrap()[..], b"hi");
+
+    let (r, ..) = tokio::join!(
+        f.req("GET", url, Some(&v), None),
+        answer_next(&f, &shows, &missing),
+        answer_next(&f, &asker, &missing),
+    );
+    assert_eq!(r.status(), 404);
+    let said: Value = r.json().await.unwrap();
+    assert_eq!(
+        said["error"],
+        format!("no file on mini-1 or mini-2 at {picture}")
+    );
+}
+
 // ---- End to end: a real fleet server, a real agent and a fake `claude` per profile. ----
 
 /// A fake `claude` that lists `$CLAUDE_CONFIG_DIR/agents.json`. Named `claude` so one agent may
