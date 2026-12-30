@@ -74,7 +74,7 @@ impl Server {
         }
     }
 
-    fn new() -> Server {
+    pub(crate) fn new() -> Server {
         Server::start(Arc::new(tempfile::tempdir().unwrap()), 0)
     }
 
@@ -88,7 +88,7 @@ impl Server {
         Server::start_with(dir, port, self.settings.clone())
     }
 
-    fn code(&self, role: Role, name: &str) -> String {
+    pub(crate) fn code(&self, role: Role, name: &str) -> String {
         self.state
             .auth
             .create_join_code(
@@ -149,10 +149,15 @@ impl View {
     }
 
     pub(crate) fn req(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
+        self.req_as(&self.token, method, path)
+    }
+
+    /// A request of another caller's, such as a machine.
+    pub(crate) fn req_as(&self, token: &str, method: &str, path: &str) -> reqwest::RequestBuilder {
         self.client
             .request(method.parse().unwrap(), format!("{}{path}", self.base))
             .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
-            .bearer_auth(&self.token)
+            .bearer_auth(token)
     }
 
     pub(crate) async fn snapshot(&self) -> Option<Snapshot> {
@@ -396,7 +401,8 @@ async fn joined_agent_reports_and_serves_dispatch_and_stop() {
     assert!(
         fake.calls().lines().any(|l| {
             let (cwd, args) = l.split_once('|').unwrap();
-            args == "--bg --name=task one -- do it"
+            args.starts_with("--bg --name=task one ")
+                && args.ends_with(" -- do it")
                 && Path::new(cwd).canonicalize().unwrap() == want_cwd
         }),
         "calls: {}",
@@ -616,6 +622,216 @@ async fn a_change_to_a_sessions_files_is_reported_at_once() {
     tokio::time::timeout(Duration::from_secs(5), renamed)
         .await
         .expect("the rename is reported at once");
+    agent.stop().await;
+}
+
+/// A server from before the Assistant was removed: it says things of it in its answers to reports,
+/// and still sends its jobs. Those are refused at once and run nothing; everything else goes on.
+#[tokio::test]
+async fn an_older_servers_assistant_jobs_are_refused_and_the_rest_goes_on() {
+    use axum::extract::{Path as Id, State};
+    use axum::routing::{get, post};
+    use axum::Json;
+    use std::sync::Mutex;
+
+    const SID: &str = "aaaa1111-0000-0000-0000-000000000001";
+    #[derive(Default)]
+    struct Old {
+        queued: Mutex<Vec<Value>>,
+        results: Mutex<std::collections::BTreeMap<String, Value>>,
+        reports: Mutex<Vec<Value>>,
+    }
+    let queue = [
+        json!({"kind": "judge", "session_id": SID, "stall": "question", "rules": "- Merge.",
+            "care": "normal", "timeout_secs": 600, "named": true, "model": "sonnet",
+            "examples": [{"question": "Merge?", "reply": "Yes"}]}),
+        json!({"kind": "compare", "session_id": SID, "question": "Which?", "owner_text": "A",
+            "would_text": "B"}),
+        json!({"kind": "summarise", "profile": "default", "project": "acme/app", "input": {}}),
+        json!({"kind": "peek", "session_id": SID, "shown": true, "salt": "0a1b"}),
+        json!({"kind": "stop", "session_id": SID}),
+    ];
+    let queue = queue.into_iter().enumerate();
+    let old = Arc::new(Old {
+        queued: Mutex::new(
+            queue
+                .map(|(i, c)| json!({"id": format!("c{i}"), "command": c}))
+                .collect(),
+        ),
+        ..Old::default()
+    });
+    let router = axum::Router::new()
+        .route(
+            "/fleet/v1/report",
+            post(async |State(o): State<Arc<Old>>, Json(r): Json<Value>| {
+                o.reports.lock().unwrap().push(r);
+                Json(
+                    json!({"assistant": {"needs_you": {"default": 2}, "paused": false,
+                    "sessions": {SID: {"level": "safe", "care": "normal"}}}}),
+                )
+            }),
+        )
+        .route(
+            "/fleet/v1/commands",
+            get(async |State(o): State<Arc<Old>>| {
+                let now = std::mem::take(&mut *o.queued.lock().unwrap());
+                if now.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Json(now)
+            }),
+        )
+        .route(
+            "/fleet/v1/commands/{id}/result",
+            post(
+                async |State(o): State<Arc<Old>>, Id(id): Id<String>, Json(r): Json<Value>| {
+                    o.results.lock().unwrap().insert(id, r);
+                },
+            ),
+        )
+        .with_state(old.clone());
+
+    let joined = Server::new();
+    let (fleet, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fake = Fake::new();
+    let job = fake.dir.path().join("config/jobs/aaaa1111");
+    std::fs::create_dir_all(&job).unwrap();
+    let transcript = fake.dir.path().join("t.jsonl");
+    let typed = json!({"type": "user", "uuid": "u1", "timestamp": "2026-12-01T10:00:00Z",
+        "origin": {"kind": "human"}, "message": {"content": "Use region B"}});
+    std::fs::write(&transcript, format!("{typed}\n")).unwrap();
+    let state = json!({"sessionId": SID, "state": "working", "linkScanPath": transcript});
+    std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+    let mut cfg = join_and_configure(&joined, "mini", &fake, fleet.path(), repo.path()).await;
+    cfg.report_every = Duration::from_millis(200);
+    let material = tls::load_or_create(&joined.dir.path().join("tls"), None).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.server = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let tls = tls::server_config(&material).unwrap();
+    let serving = tokio::spawn(async move {
+        let _ = server::serve(listener, tls, router).await;
+    });
+    // What an agent from then kept of it.
+    let status = fleet.path().join("assistant-status.json");
+    std::fs::write(&status, "{}").unwrap();
+
+    let agent = spawn_agent(cfg, &fake);
+    eventually("every answer", || async {
+        old.results.lock().unwrap().len() == 5
+    })
+    .await;
+    let results = old.results.lock().unwrap().clone();
+    for id in ["c0", "c1", "c2"] {
+        assert_eq!(results[id]["ok"], false, "{results:?}");
+        let why = results[id]["error"].as_str().unwrap();
+        assert!(why.contains("Assistant was removed"), "{why}");
+    }
+    assert_eq!(results["c3"]["ok"], true, "{results:?}");
+    let said = &results["c3"]["peek"]["owner_said"];
+    assert_eq!(said["text"], "Use region B");
+    assert!(said.get("lines").is_none(), "{said}");
+    assert_eq!(results["c4"]["ok"], true, "{results:?}");
+    let calls = fake.calls();
+    assert!(calls.contains("|stop aaaa1111"), "{calls}");
+    assert!(!calls.contains("|-p "), "no model run: {calls}");
+    // It goes on reporting, and offers none of those jobs.
+    let before = old.reports.lock().unwrap().len();
+    eventually("more reports", || async {
+        old.reports.lock().unwrap().len() > before
+    })
+    .await;
+    let caps = old.reports.lock().unwrap()[0]["capabilities"].clone();
+    let caps: Vec<&str> = caps
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(caps.contains(&"peek"));
+    assert!(
+        !caps
+            .iter()
+            .any(|c| c.starts_with("judge") || *c == "summarise"),
+        "{caps:?}"
+    );
+    assert!(!status.exists(), "nothing keeps that file");
+    agent.stop().await;
+    serving.abort();
+}
+
+/// The agent checks a shell that has run for ten minutes and reports it by itself; not one of a
+/// session tagged automated.
+#[tokio::test]
+async fn a_shell_that_waits_on_the_owner_flags_its_session() {
+    let ids = ["aaaa1111", "bbbb2222"].map(|j| (j, format!("{j}-0000-0000-0000-000000000001")));
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let db = dir.path().join("fleet.db");
+    let tags = server::automated::AutomatedStore::open(&db).unwrap();
+    tags.put(&ids[1].1, &Default::default()).unwrap();
+    let settings = Settings {
+        fleet_db: Some(db),
+        ..Settings::default()
+    };
+    let server = Server::start_with(dir, 0, settings);
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    // Beside what the fake does: answer a check, and use the profile folder it is given.
+    let script = format!(
+        r#": > "$CLAUDE_CONFIG_DIR/.claude.json"
+if [ "$1" = -p ]; then
+  echo "check $*" | tr '\n' ' ' >> "$FAKE_DIR/checks.log"
+  echo '{{"structured_output":{{"waits_on_owner":true,"sure":true,"what":"Plug in your phone"}}}}'
+  exit
+fi
+{FAKE_CLAUDE}"#
+    );
+    std::fs::write(fake.dir.path().join("claude.sh"), script).unwrap();
+    let since = pooltime::util::now_ms() - 20 * 60_000;
+    let mut rows = Vec::new();
+    for (job, sid) in &ids {
+        rows.push(
+            json!({"id": job, "sessionId": sid, "name": job, "cwd": repo.path(),
+            "kind": "background", "state": "working", "status": "busy", "pid": 4343}),
+        );
+        let dir = fake.dir.path().join("config/jobs").join(job);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = json!({"sessionId": sid, "state": "working", "tempo": "idle", "fan": [
+            {"id": format!("b-{job}"), "kind": "shell", "label": format!("./wait-{job}.sh"),
+             "startedAt": since}]});
+        std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+    }
+    let listing = Value::Array(rows).to_string();
+    std::fs::write(fake.dir.path().join("agents.json"), listing).unwrap();
+
+    let mut cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    cfg.report_every = Duration::from_millis(200);
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    let flag = || async {
+        let snap = view.snapshot().await?;
+        let s = snap
+            .sessions
+            .into_iter()
+            .find(|s| s.info.session_id == ids[0].1)?;
+        s.info.needs_you
+    };
+    eventually("the flag", || async { flag().await.is_some() }).await;
+    let flag = flag().await.unwrap();
+    assert_eq!(
+        (flag.what.as_str(), flag.since),
+        ("Plug in your phone", since)
+    );
+    assert_eq!(flag.shell_id.as_deref(), Some("b-aaaa1111"));
+    assert!(flag.blocked, "it has nothing else to do");
+    // Time for the other one's check, if there were one.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let checks = std::fs::read_to_string(fake.dir.path().join("checks.log")).unwrap();
+    assert_eq!(checks.matches("check -p").count(), 1, "{checks}");
+    assert!(checks.contains("./wait-aaaa1111.sh"));
     agent.stop().await;
 }
 
@@ -933,6 +1149,299 @@ async fn set_project_color_saves_colors_and_refuses_an_unknown_one() {
 }
 
 #[test]
+fn set_fleet_login_saves_it_and_auto_unsets_it() {
+    let home = tempfile::tempdir().unwrap();
+    let fleet = home.path().join("fleet");
+    std::fs::create_dir_all(&fleet).unwrap();
+    let text =
+        "server = \"https://fleet.example\"\ntoken = \"t\"\nmachine = \"mini\"\ncert = \"/c\"\n";
+    std::fs::write(AgentConfig::path(&fleet), text).unwrap();
+    let set = |args: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        c.stdin(std::process::Stdio::null())
+            .env("POOLTIME_HOME", home.path())
+            .args(["agent", "set"])
+            .args(args);
+        procs::output(&mut c).status.success()
+    };
+    let now = || AgentConfig::load(&fleet).unwrap().secrets.fleet_login;
+    assert!(set(&["--role", "light", "--fleet-login", "on"]));
+    assert_eq!(now(), Some(true));
+    assert!(set(&["--capacity", "16"]));
+    assert_eq!(now(), Some(true), "left as it is by another change");
+    assert!(set(&["--fleet-login", "off"]));
+    assert_eq!(now(), Some(false));
+    assert!(set(&["--fleet-login", "auto"]));
+    assert_eq!(now(), None);
+    assert!(!set(&["--fleet-login", "yes"]));
+}
+
+#[test]
+fn set_prompts_edits_only_those_keys_and_says_when_they_count() {
+    let home = tempfile::tempdir().unwrap();
+    let fleet = home.path().join("fleet");
+    std::fs::create_dir_all(&fleet).unwrap();
+    let text =
+        "# my machine\nserver = \"https://fleet.example\"\ntoken = \"t\"\nmachine = \"mini\"\n\
+                cert = \"/c\"\n\n[prompts]  # ask\nanswers = false  # views\n";
+    std::fs::write(AgentConfig::path(&fleet), text).unwrap();
+    let set = |args: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        c.stdin(std::process::Stdio::null())
+            .env("POOLTIME_HOME", home.path())
+            .args(["agent", "set"])
+            .args(args);
+        procs::output(&mut c)
+    };
+    let said = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).to_string();
+    let out = set(&[
+        "--own-worktrees",
+        "acme/shop,acme/api",
+        "--prompt-answers",
+        "on",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let now = std::fs::read_to_string(AgentConfig::path(&fleet)).unwrap();
+    assert!(
+        now.starts_with("# my machine\n") && now.contains("# ask"),
+        "{now}"
+    );
+    assert!(now.contains("answers = true  # views"), "{now}");
+    let p = AgentConfig::load(&fleet).unwrap().prompts;
+    assert!(p.answers && !p.own_worktrees.is_off());
+    let (o, e) = (said(&out), String::from_utf8_lossy(&out.stderr).to_string());
+    assert!(
+        o.contains("acme/shop, acme/api") && o.contains("no restart"),
+        "{o}"
+    );
+    assert!(
+        o.contains(
+            "at once if the agent was started with it on, otherwise after the agent restarts"
+        ),
+        "{o}"
+    );
+    assert!(
+        !o.contains("next time the agent starts") && !e.contains("warning"),
+        "{o}{e}"
+    );
+    // `all` warns about other people's pull requests.
+    let out = set(&["--own-worktrees", "all"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        said(&out).contains("somebody else's pull request"),
+        "{out:?}"
+    );
+    let out = set(&["--own-worktrees", "off", "--prompt-answers", "off"]);
+    assert!(out.status.success(), "{out:?}");
+    let p = AgentConfig::load(&fleet).unwrap().prompts;
+    assert!(p.own_worktrees.is_off() && !p.answers);
+    // Something that is no project is refused, and the file stays.
+    let before = std::fs::read_to_string(AgentConfig::path(&fleet)).unwrap();
+    let out = set(&["--own-worktrees", "acme/shop,shop"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("`shop` is no GitHub project"),
+        "{out:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(AgentConfig::path(&fleet)).unwrap(),
+        before
+    );
+    assert!(!set(&["--prompt-answers", "maybe"]).status.success());
+}
+
+/// `pooltime agent ARGS` with a temporary home and no output.
+fn spawn_cli(home: &Path, args: &[&str]) -> std::process::Child {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+    c.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .env("POOLTIME_HOME", home)
+        .env("HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .arg("agent")
+        .args(args);
+    c.spawn().unwrap()
+}
+
+/// Each of `commands` is started with the lock on `agent.toml` held and is still waiting for it a moment later
+/// (one that wasn't would be saving a config it had read before the change below); then the file changes under
+/// them, the lock is let go, and every command's change and the one made meanwhile are all there. No race: the
+/// order is the test's. On code with no lock, a command is done within the moment, and the test says so.
+fn commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+    commands: &[&[&str]],
+    changed: impl Fn(&AgentConfig) -> bool,
+    done: impl Fn(&AgentConfig) -> bool,
+) {
+    use pooltime::fleet::agent::config::OwnWorktrees;
+    let home = tempfile::tempdir().unwrap();
+    let fleet = home.path().join("fleet");
+    std::fs::create_dir_all(&fleet).unwrap();
+    let mut cfg = AgentConfig::new(
+        "https://fleet.example".into(),
+        "t".into(),
+        "mini".into(),
+        "cert.pem".into(),
+    );
+    cfg.prompts.own_worktrees = OwnWorktrees::All(true);
+    cfg.prompts.answers = true;
+    cfg.credentials.adopt = true;
+    cfg.mcp_broker.adopt = true;
+    cfg.share.server = true;
+    cfg.save(&fleet).unwrap();
+    // The first start of a new binary can take seconds on a Mac (the system looks at it): not part of the wait.
+    let _ = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"))
+        .arg("--version")
+        .output();
+    let lock = AgentConfig::lock(&fleet).unwrap().unwrap();
+    let mut children: Vec<_> = commands.iter().map(|a| spawn_cli(home.path(), a)).collect();
+    // Long enough for a command that doesn't wait to be done (a few ms), and no test of the other kind.
+    std::thread::sleep(Duration::from_millis(1000));
+    for (c, args) in children.iter_mut().zip(commands) {
+        assert!(
+            c.try_wait().unwrap().is_none(),
+            "{args:?} did not wait for the lock on agent.toml"
+        );
+    }
+    // The change of another command (`agent set --own-worktrees off`, say), made as the file is.
+    let mut other = AgentConfig::load(&fleet).unwrap();
+    other.prompts.own_worktrees = OwnWorktrees::All(false);
+    other.prompts.answers = false;
+    other.save(&fleet).unwrap();
+    drop(lock);
+    for (c, args) in children.iter_mut().zip(commands) {
+        assert!(c.wait().unwrap().success(), "{args:?}");
+    }
+    let cfg = AgentConfig::load(&fleet).unwrap();
+    assert!(
+        changed(&cfg),
+        "the change made meanwhile is gone: {:?}",
+        cfg.prompts
+    );
+    assert!(done(&cfg), "the command's own change is gone");
+}
+
+fn own_worktrees_and_answers_are_off(c: &AgentConfig) -> bool {
+    c.prompts.own_worktrees.is_off() && !c.prompts.answers
+}
+
+#[test]
+fn set_waits_for_the_lock_and_keeps_what_was_changed_meanwhile() {
+    // An edit in place, a full rewrite, and the other way round: the three of them at once.
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["set", "--prompt-answers", "on"]],
+        |c| c.prompts.own_worktrees.is_off(),
+        |c| c.prompts.answers,
+    );
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["set", "--own-worktrees", "acme/shop", "--peers", "off"]],
+        |c| !c.prompts.answers,
+        |c| !c.peers.enabled && !c.prompts.own_worktrees.is_off(),
+    );
+}
+
+#[test]
+fn two_sets_at_once_keep_both_changes() {
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[
+            &["set", "--peers", "off"],
+            &["set", "--auto-respawn", "off"],
+        ],
+        own_worktrees_and_answers_are_off,
+        |c| !c.peers.enabled && !c.respawn.enabled,
+    );
+}
+
+#[test]
+fn credentials_adopt_auto_waits_for_the_lock() {
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["credentials", "adopt", "--auto", "off"]],
+        own_worktrees_and_answers_are_off,
+        |c| !c.credentials.adopt,
+    );
+}
+
+#[test]
+fn mcp_adopt_auto_waits_for_the_lock() {
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["mcp", "adopt", "--auto", "off"]],
+        own_worktrees_and_answers_are_off,
+        |c| !c.mcp_broker.adopt,
+    );
+}
+
+#[test]
+fn mcp_use_waits_for_the_lock() {
+    use pooltime::fleet::agent::mcp::BrokerMode;
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["mcp", "use", "off"]],
+        own_worktrees_and_answers_are_off,
+        |c| c.mcp_broker.mode == BrokerMode::Off,
+    );
+}
+
+#[test]
+fn share_server_waits_for_the_lock() {
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["share", "--server", "--seed"]],
+        own_worktrees_and_answers_are_off,
+        |c| c.share.server && c.share.seed,
+    );
+}
+
+#[test]
+fn share_off_waits_for_the_lock() {
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["share", "--off"]],
+        own_worktrees_and_answers_are_off,
+        |c| !c.share.server,
+    );
+}
+
+#[test]
+fn share_secrets_profile_waits_for_the_lock() {
+    commands_wait_for_the_lock_and_keep_a_change_made_meanwhile(
+        &[&["share", "--secrets-profile", "claude-x"]],
+        own_worktrees_and_answers_are_off,
+        |c| c.share.secrets_profile == "claude-x",
+    );
+}
+
+/// A join that finds the file in use fails before it redeems the code: the code still works, and the machine's
+/// token and certificate are as they were.
+#[tokio::test]
+async fn join_with_the_lock_held_fails_before_it_spends_the_code() {
+    let server = Server::new();
+    let home = tempfile::tempdir().unwrap();
+    let fleet = home.path().join("fleet");
+    agent::join(&fleet, &server.code(Role::Machine, "mini"))
+        .await
+        .unwrap();
+    let before = std::fs::read(AgentConfig::path(&fleet)).unwrap();
+    let cert = std::fs::read(fleet.join("agent-server.pem")).unwrap();
+    let code = server.code(Role::Machine, "mini");
+    let lock = AgentConfig::lock(&fleet).unwrap().unwrap();
+    let err = agent::join_within(&fleet, &code, Duration::from_millis(200))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("nothing was changed"),
+        "{err:#}"
+    );
+    assert_eq!(std::fs::read(AgentConfig::path(&fleet)).unwrap(), before);
+    assert_eq!(std::fs::read(fleet.join("agent-server.pem")).unwrap(), cert);
+    drop(lock);
+    // The code was not spent, so it joins now, and the old token is gone only now.
+    let (cfg, _) = agent::join(&fleet, &code).await.unwrap();
+    assert_ne!(
+        std::fs::read(AgentConfig::path(&fleet)).unwrap(),
+        before,
+        "{:?}",
+        cfg.machine
+    );
+}
+
+#[test]
 fn setup_writes_env_keeping_other_settings_and_never_prints_the_token() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("claude");
@@ -1015,6 +1524,27 @@ fn setup_writes_env_keeping_other_settings_and_never_prints_the_token() {
     assert_eq!(r["profiles"][0]["base_url"], "http://127.0.0.1:10");
 }
 
+/// GET the view link `base` + `path` (resolved) with `range` (none when empty): the status, the
+/// `Content-Range` and the body.
+async fn r_ranges(
+    base: &str,
+    path: &std::path::Path,
+    range: &str,
+) -> (u16, Option<String>, Vec<u8>) {
+    let url = format!("{base}{}", path.canonicalize().unwrap().display());
+    let mut req = reqwest::Client::new().get(url);
+    if !range.is_empty() {
+        req = req.header("range", range);
+    }
+    let r = req.send().await.unwrap();
+    let cr = r
+        .headers()
+        .get("content-range")
+        .map(|v| v.to_str().unwrap().to_owned());
+    assert_eq!(r.headers()["accept-ranges"], "bytes");
+    (r.status().as_u16(), cr, r.bytes().await.unwrap().to_vec())
+}
+
 #[tokio::test]
 async fn a_view_link_serves_a_remote_repo_file_and_refuses_others() {
     let server = Server::new();
@@ -1050,9 +1580,9 @@ async fn a_view_link_serves_a_remote_repo_file_and_refuses_others() {
             trust: Default::default(),
         })
         .unwrap();
-    let served = pooltime::fleet::view::links::serve(client).await.unwrap();
+    let links = pooltime::fleet::view::links::serve(client).unwrap();
     // No session shown: only the repos and temp folders.
-    let base = pooltime::fleet::view::links::base(&served, "mini", "");
+    let base = links.base("mini", "").unwrap();
     let get = |path: std::path::PathBuf| {
         let url = format!("{base}{}", path.canonicalize().unwrap().display());
         async move { reqwest::get(url).await.unwrap() }
@@ -1061,6 +1591,25 @@ async fn a_view_link_serves_a_remote_repo_file_and_refuses_others() {
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["content-type"], "image/png");
     assert_eq!(&r.bytes().await.unwrap()[..], b"\x89PNG fake");
+    assert_eq!(
+        r_ranges(&base, &repo.path().join("build/shot.png"), "bytes=1-3").await,
+        (206, Some("bytes 1-3/9".into()), b"PNG".to_vec())
+    );
+    // A recording comes in parts through the fleet, the agent reading only what is asked.
+    let clip: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+    std::fs::write(repo.path().join("build/clip.mp3"), &clip).unwrap();
+    let whole = r_ranges(&base, &repo.path().join("build/clip.mp3"), "").await;
+    assert_eq!((whole.0, whole.1, whole.2.len()), (200, None, clip.len()));
+    assert_eq!(whole.2, clip);
+    let tail = r_ranges(&base, &repo.path().join("build/clip.mp3"), "bytes=-100").await;
+    assert_eq!(
+        tail,
+        (
+            206,
+            Some("bytes 4900-4999/5000".into()),
+            clip[4900..].to_vec()
+        )
+    );
     // A file that is never under a repo or a temp folder (the checkout itself may be, in CI or a
     // worktree under $TMPDIR).
     let r = get(std::path::PathBuf::from("/etc/hosts")).await;

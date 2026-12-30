@@ -7,6 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 use ratatui::Frame;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{App, Pointer};
 use super::model::{
@@ -14,7 +15,9 @@ use super::model::{
     state_group, state_label, summary, truncate, Entry, Group, Head, MoveTone, PrTone, RowId,
     ViewMode,
 };
-use crate::fleet::proto::{FleetSession, PrInfo, SessionState};
+use super::news;
+use super::wrapped::{self, Row};
+use crate::fleet::proto::{FlagSource, FleetSession, PrInfo, SessionState};
 use crate::util::human_bytes;
 
 pub const ORANGE: Color = Color::Rgb(215, 119, 87);
@@ -31,14 +34,44 @@ pub const ROSE: Color = Color::Rgb(0xff, 0x6b, 0x80);
 const NAME_MAX: usize = 50;
 const AGE_WIDTH: usize = 3;
 const HEAD_HEIGHT: u16 = 5;
+/// Under this many rows the header goes without the blank row above it.
+const HEAD_ROOMY: u16 = 30;
+
+/// The header's rows on a screen `height` tall.
+fn head_height(app: &App, height: u16) -> u16 {
+    HEAD_HEIGHT + u16::from(reopen_line(app).is_some()) - u16::from(height < HEAD_ROOMY)
+}
+
+/// The header's last line, when a newer pooltime is installed that can't take this view's place.
+fn reopen_line(app: &App) -> Option<Line<'static>> {
+    let Some(super::upgrade::Newer::Reopen { version }) = &app.newer else {
+        return None;
+    };
+    let said = format!("pooltime v{version} is installed: reopen the view");
+    Some(Line::styled(format!("{:LOGO_WIDTH$}{said}", ""), grey()))
+}
+
+/// Draw the header in `area`, without its blank first row where that has no room.
+fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    let head = header(app, area.width);
+    let skip = (head.len() as u16).saturating_sub(area.height);
+    let head = Paragraph::new(head).scroll((skip.min(1), 0));
+    frame.render_widget(head, area);
+}
 const INPUT_MAX_LINES: usize = 6;
-const PLACEHOLDER: &str = "describe a task for a new session";
+/// The rows a box beside the list leaves it.
+const BESIDE_LIST: u16 = 5;
+pub(super) const PLACEHOLDER: &str = "describe a task for a new session";
 const ARMED: &str = "ctrl+x again to remove";
+const DISMISS: &str = "opt+d to dismiss";
+const TAKE_BACK: &str = "opt+d to take it back";
+/// What a flag dismissed a moment ago says, on its row or in the status line.
+pub(super) const DISMISSED: &str = "dismissed · opt+d to take it back";
 const SUGGESTIONS_SHOWN: usize = 12;
 /// Narrowest the name column gets; it widens to the longest name shown, up to half the width.
 const SUGGESTION_LABEL: usize = 16;
 
-fn grey() -> Style {
+pub(super) fn grey() -> Style {
     Style::new().fg(GREY)
 }
 
@@ -49,16 +82,16 @@ fn glyph_style(info: &crate::fleet::proto::SessionInfo) -> Style {
         Group::Scheduled => GREEN,
         Group::Offline => DARK_GREY,
         _ => match info.state {
-            SessionState::Blocked => AMBER,
             SessionState::Failed => RED,
             SessionState::Done if done_but_working(info) => GREY,
             SessionState::Done => GREEN,
-            SessionState::Stopped | SessionState::Working | SessionState::Unknown => GREY,
+            // Blocked only by a guess here: it works.
+            _ => GREY,
         },
     })
 }
 
-fn tone_color(tone: PrTone) -> Color {
+pub(super) fn tone_color(tone: PrTone) -> Color {
     match tone {
         PrTone::Merged => PURPLE,
         PrTone::Attention => AMBER,
@@ -67,12 +100,14 @@ fn tone_color(tone: PrTone) -> Color {
     }
 }
 
-fn counts_line(app: &App) -> String {
+/// The session counts in `width` columns: those at the end that have no room are left out.
+fn counts_line(app: &App, width: usize) -> Vec<Span<'static>> {
     let c = super::model::counts_for(&app.snap, &app.profile);
-    let mut parts = vec![
-        format!("{} awaiting input", c.blocked),
-        format!("{} working", c.working),
-    ];
+    let mut parts = vec![format!("{} awaiting input", c.blocked)];
+    if c.news > 0 {
+        parts.push(format!("{} news", c.news));
+    }
+    parts.push(format!("{} working", c.working));
     if c.idle > 0 {
         parts.push(format!("{} idle", c.idle));
     }
@@ -80,8 +115,23 @@ fn counts_line(app: &App) -> String {
     if c.scheduled > 0 {
         parts.push(format!("{} scheduled", c.scheduled));
     }
-    // With the assistant on, a quiet clause: how many need the owner, how many it handled.
-    format!("{}{}", parts.join(" · "), app.assistant_clause())
+    if c.automated > 0 {
+        parts.push(format!("{} automated", c.automated));
+    }
+    let bright = Style::new().add_modifier(Modifier::BOLD);
+    let (mut spans, mut used) = (Vec::new(), 0);
+    for (i, part) in parts.into_iter().enumerate() {
+        used += part.width() + if i > 0 { 3 } else { 0 };
+        if i > 0 {
+            if used > width {
+                break;
+            }
+            spans.push(Span::styled(" · ", grey()));
+        }
+        let style = if i == 1 && c.news > 0 { bright } else { grey() };
+        spans.push(Span::styled(part, style));
+    }
+    spans
 }
 
 /// The logo's width, before each header line's text.
@@ -91,21 +141,34 @@ const LOGO_WIDTH: usize = 11;
 /// pool line after it (shortened, then left out, to fit), and the session counts.
 fn header(app: &App, width: u16) -> Vec<Line<'static>> {
     let logo = Style::new().fg(ORANGE);
-    let placement = match app.placement() {
-        Some(m) => format!("on {m}"),
-        None => "placed automatically".to_owned(),
+    let default = app.default_place();
+    let nobody = if app.default_offline() {
+        " (none online)"
+    } else {
+        ""
+    };
+    let placement = match &app.place {
+        Some(p) if default.starts_with('@') => format!("{p} (default {default})"),
+        Some(p) => p.clone(),
+        None => format!("{default}{nobody}"),
     };
     let profile = match app.profile.id() {
         Some(id) => Some(format!(" · {} ▾", app.profile_label(id))),
         None if !app.profiles().is_empty() => Some(" · All profiles".to_owned()),
         None => None,
     };
+    let profile = profile.unwrap_or_default();
     let mut version = format!(" · pooltime v{}", env!("CARGO_PKG_VERSION"));
     if let Some(cc) = app.cc_version() {
         let cc = cc.strip_suffix(" (Claude Code)").unwrap_or(cc);
-        version.push_str(&format!(" · Claude Code v{cc}"));
+        let cc = format!(" · Claude Code v{cc}");
+        // Left out before it is cut.
+        let used = LOGO_WIDTH + "Claude Code fleet".len() + profile.chars().count();
+        if used + version.chars().count() + cc.chars().count() <= width as usize {
+            version.push_str(&cc);
+        }
     }
-    vec![
+    let mut lines = vec![
         Line::raw(""),
         Line::from(vec![
             Span::styled(" ▐▛███▛█   ", logo),
@@ -113,7 +176,7 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
                 "Claude Code fleet",
                 Style::new().add_modifier(Modifier::BOLD),
             ),
-            Span::styled(profile.unwrap_or_default(), Style::new().fg(LAVENDER)),
+            Span::styled(profile, Style::new().fg(LAVENDER)),
             Span::styled(version, grey()),
         ]),
         Line::from({
@@ -132,19 +195,31 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
             }
             spans
         }),
-        Line::from(vec![
-            Span::styled(" ▝▝   ▝▝   ", logo),
-            Span::styled(counts_line(app), grey()),
-        ]),
-        Line::raw(""),
-    ]
+        Line::from({
+            let mut spans = vec![Span::styled(" ▝▝   ▝▝   ", logo)];
+            spans.extend(counts_line(
+                app,
+                (width as usize).saturating_sub(LOGO_WIDTH),
+            ));
+            spans
+        }),
+    ];
+    lines.extend(reopen_line(app));
+    lines.push(Line::raw(""));
+    lines
 }
 
-fn name_style(s: &FleetSession, selected: bool) -> Style {
-    match s.info.color.as_deref().and_then(badge_rgb) {
+/// `news`: it told its owner something they have not seen.
+fn name_style(s: &FleetSession, selected: bool, news: bool) -> Style {
+    let style = match s.info.color.as_deref().and_then(badge_rgb) {
         Some((r, g, b)) => Style::new().fg(Color::Rgb(0, 0, 0)).bg(Color::Rgb(r, g, b)),
         None if selected => Style::new().fg(LAVENDER),
+        None if news => Style::new(),
         None => grey(),
+    };
+    match news {
+        true => style.add_modifier(Modifier::BOLD),
+        false => style,
     }
 }
 
@@ -172,6 +247,34 @@ fn tail(text: &str, width: usize) -> String {
     format!("…{}", text.chars().skip(n - keep).collect::<String>())
 }
 
+/// What a row says of its session's flag, in `width` characters: under Needs input as the
+/// questions there, elsewhere led by what it is, in amber.
+fn flag_text(app: &App, s: &FleetSession, width: usize) -> Option<(String, Style)> {
+    use super::model::{fit_what, needs_input, plain, row_group, still_working, STILL_WORKING};
+    let flag = s.info.needs_you.as_ref()?;
+    if app.dismissed(s).is_some() {
+        return Some((DISMISSED.to_owned(), grey()));
+    }
+    let said = app.mode == ViewMode::State && row_group(s) == Group::NeedsInput;
+    let (lead, style) = if said {
+        ("", grey())
+    } else {
+        (super::model::NEEDS_YOU, Style::new().fg(AMBER))
+    };
+    let mut what = plain(&flag.what);
+    if needs_input(&s.info) {
+        let asks = summary(s);
+        if !asks.is_empty() {
+            what = format!("{what} · {asks}");
+        }
+    }
+    let (mut text, tail) = fit_what(lead, &what, still_working(&s.info), width);
+    if tail {
+        text.push_str(STILL_WORKING);
+    }
+    Some((text, style))
+}
+
 struct RowState<'a> {
     selected: bool,
     cursor: bool,
@@ -179,7 +282,25 @@ struct RowState<'a> {
     renaming: Option<&'a str>,
 }
 
-fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> Line<'static> {
+/// `text` in `width` columns, cut or followed by spaces.
+fn cell(text: &str, width: usize) -> String {
+    let text = news::cut(text, width);
+    let fill = width.saturating_sub(text.width());
+    format!("{text}{}", " ".repeat(fill))
+}
+
+/// A session's row as drawn.
+struct Drawn {
+    line: Line<'static>,
+    /// Under it, while there is news the owner has not seen.
+    second: Option<Line<'static>>,
+    /// That news is all there (`None`: there is none).
+    whole: Option<bool>,
+}
+
+fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> Drawn {
+    let told = news::of(&s.info);
+    let unseen = told.as_ref().is_some_and(|(_, _, seen)| !seen);
     let name = match st.renaming {
         Some(text) => tail(text, cols.name),
         None => truncate(&s.info.name, cols.name),
@@ -187,11 +308,21 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     let name_style = if st.renaming.is_some() {
         Style::new().fg(LAVENDER)
     } else {
-        name_style(s, st.selected)
+        name_style(s, st.selected, unseen)
     };
+    let asks = cols.narrow && super::allow::at_a_prompt(&s.info);
+    let (machine, summary_w) = match asks && cols.machine > 0 {
+        true => (0, cols.summary + cols.machine + 2),
+        false => (cols.machine, cols.summary),
+    };
+    // What the text starts with that the cut leaves whole.
+    let mut note = String::new();
+    // What the row says of its own, which keeps its first line; without that the news is its text.
+    let mut own = true;
     let (text, text_style) = if st.armed {
         (ARMED.to_owned(), Style::new().fg(ROSE))
-    } else if let Some(note) = super::model::offline_note(s, &app.snap, now_ms) {
+    } else if let Some(note) = super::model::offline_note(s, &app.snap, app.local_machine(), now_ms)
+    {
         (note, Style::new().fg(AMBER))
     } else if let Some(m) = &s.info.moving {
         let (text, tone) = super::model::move_note(m);
@@ -202,13 +333,55 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
             MoveTone::Quiet => grey(),
         };
         (text, style)
-    } else if let Some(note) = app.assistant_note(s, now_ms) {
-        (note, grey())
-    } else if app.mode == ViewMode::Folder {
-        (format!("{} · {}", state_label(&s.info), summary(s)), grey())
+    } else if let Some(flag) = flag_text(app, s, summary_w) {
+        flag
     } else {
-        (summary(s), grey())
+        let lead = match app.mode {
+            ViewMode::Folder => format!("{} · ", state_label(&s.info)),
+            _ => String::new(),
+        };
+        let board = super::model::board_note(&s.info);
+        own = board.is_some() || super::model::asks(&s.info);
+        if let Some(n) = board {
+            note = format!("{lead}{n}");
+        }
+        let summary = super::model::row_summary(s, app.mode);
+        (format!("{lead}{summary}"), grey())
     };
+    let room = summary_w;
+    let as_today = || {
+        let text = super::model::truncate_after(&note, &text, room);
+        vec![Span::styled(pad(&text, room), text_style)]
+    };
+    let mut below = String::new();
+    let mut whole = None;
+    let said = match told {
+        None => as_today(),
+        Some((_, _, true)) if own => as_today(),
+        Some((news, ..)) if own => {
+            whole = Some(news.width() <= room);
+            below = news::cut(&news, room);
+            as_today()
+        }
+        Some((news, _, seen)) => {
+            let lead = super::model::news_lead(s, app.mode);
+            if seen {
+                vec![Span::styled(cell(&format!("{lead}{news}"), room), grey())]
+            } else {
+                let (first, second, all) = news::two_lines(&news, lead.width(), room);
+                whole = Some(all);
+                below = second;
+                let lead = match first.is_empty() {
+                    true => news::cut(lead.trim_end_matches(" · "), room),
+                    false => lead,
+                };
+                let left = room.saturating_sub(lead.width());
+                vec![Span::styled(lead, grey()), Span::raw(cell(&first, left))]
+            }
+        }
+    };
+    let second =
+        (!below.is_empty()).then(|| Line::raw(format!("{}{below}", " ".repeat(4 + cols.name + 2))));
     let mut spans = vec![
         Span::styled(
             if st.cursor { "❯ " } else { "  " },
@@ -220,14 +393,11 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         ),
         Span::styled(name.clone(), name_style),
         Span::raw(" ".repeat(cols.name.saturating_sub(name.chars().count()) + 2)),
-        Span::styled(
-            pad(&truncate(&text, cols.summary), cols.summary),
-            text_style,
-        ),
     ];
-    if cols.machine > 0 {
+    spans.extend(said);
+    if machine > 0 {
         spans.push(Span::styled(
-            format!("  {:>w$}", machine_cell(app, s), w = cols.machine),
+            format!("  {:>w$}", machine_cell(app, s), w = machine),
             Style::new().fg(DARK_GREY),
         ));
     }
@@ -238,21 +408,25 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         format!("  {:>w$}", age(now_ms, row_age(&s.info)), w = AGE_WIDTH),
         grey(),
     ));
-    if cols.level > 0 {
-        let level = app.assistant_row_level(s).map_or("", |l| l.as_str());
-        spans.push(Span::styled(
-            format!("  {level:>w$}", w = cols.level),
-            grey(),
-        ));
+    Drawn {
+        line: Line::from(spans),
+        second,
+        whole,
     }
-    Line::from(spans)
 }
 
 /// A row's machine cell: with every profile shown and more than one in the fleet, the
-/// session's profile beside it (`?` for a session from an agent that reports none).
+/// session's profile beside it (`?` for a session from an agent that reports none). While the
+/// session moves, both ends: `laptop → mini-1`.
 fn machine_cell(app: &App, s: &FleetSession) -> String {
+    let at = super::model::move_route(s).unwrap_or_else(|| s.machine.clone());
+    // A session with no project: its folder's size, which goes when it has been done a while.
+    let machine = match s.info.folder_bytes {
+        Some(b) => format!("{at} · {}", human_bytes(b, false)),
+        None => at,
+    };
     if app.profile.id().is_some() || app.profiles().len() < 2 {
-        return s.machine.clone();
+        return machine;
     }
     let label = match s.info.profile.as_deref() {
         Some(id) => s
@@ -263,7 +437,7 @@ fn machine_cell(app: &App, s: &FleetSession) -> String {
             .unwrap_or_else(|| app.profile_label(id)),
         None => "?".to_owned(),
     };
-    format!("{} · {label}", s.machine)
+    format!("{machine} · {label}")
 }
 
 struct Cols {
@@ -271,9 +445,12 @@ struct Cols {
     summary: usize,
     machine: usize,
     pr: usize,
-    /// The assistant's level, right-aligned past the age; 0 unless some listed session has one.
-    level: usize,
+    /// There is little room: a session at a permission prompt shows more of what it asks, not where.
+    narrow: bool,
 }
+
+/// Under this many columns.
+const NARROW: usize = 80;
 
 fn columns(app: &App, entries: &[Entry], width: usize) -> Cols {
     let sessions: Vec<&FleetSession> = entries
@@ -290,25 +467,19 @@ fn columns(app: &App, entries: &[Entry], width: usize) -> Cols {
         .min(width / 2);
     let machine = widest(&|s| machine_cell(app, s).chars().count()).unwrap_or(0);
     let pr = widest(&|s| pr_cell(&s.info.prs).chars().count()).unwrap_or(0);
-    let level = widest(&|s| {
-        app.assistant_row_level(s)
-            .map_or(0, |l| l.as_str().chars().count())
-    })
-    .unwrap_or(0);
     let fixed = 4
         + name
         + 2
         + if machine > 0 { machine + 2 } else { 0 }
         + if pr > 0 { pr + 2 } else { 0 }
         + 2
-        + AGE_WIDTH
-        + if level > 0 { level + 2 } else { 0 };
+        + AGE_WIDTH;
     Cols {
         name,
         summary: width.saturating_sub(fixed),
         machine,
         pr,
-        level,
+        narrow: width < NARROW,
     }
 }
 
@@ -331,41 +502,57 @@ pub fn safe_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// The files `line` names, as links, the line being drawn at `x`, `y`. `cut_before` and
-/// `cut_after`: a word too long for the box runs on from the line before or into the next one
-/// (it was cut to fit), so a reference touching that edge is only part of one and not linked.
+/// The files `lines` name, as links, the lines being drawn at `x`, `y` in `width` columns and
+/// `height` rows; one broken over lines gets a link on each, all to the whole file.
 fn file_links(
-    line: &Line,
+    lines: &[Line],
     target: &super::links::Target,
     (x, y): (u16, u16),
-    (cut_before, cut_after): (bool, bool),
+    (width, height): (u16, u16),
 ) -> Vec<Link> {
-    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-    super::links::refs(&plain, target)
+    let rows: Vec<Row> = lines
+        .iter()
+        .map(|l| {
+            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            Row::of(&text, width)
+        })
+        .collect();
+    let all = (0, rows.len().saturating_sub(1));
+    wrapped::refs(&rows, all, false, target, &|_| None)
         .into_iter()
-        .filter(|&(at, len, _)| !(cut_before && at == 0) && !(cut_after && at + len == plain.len()))
-        .map(|(at, len, url)| {
+        .flat_map(|r| r.at.into_iter().map(move |at| (at, r.url.clone())))
+        .filter(|((row, ..), _)| *row < usize::from(height))
+        .filter_map(|((row, from, to), url)| {
             // Painted over in the look of the span it starts in, and only that far (a `:LINE`
             // drawn otherwise keeps its look; it still opens the line).
-            let mut start = 0;
-            let (style, end) = line
-                .spans
-                .iter()
-                .find_map(|s| {
-                    start += s.content.len();
-                    (start > at).then_some((s.style, start))
-                })
-                .unwrap_or_default();
-            Link {
-                x: x + Span::raw(&plain[..at]).width() as u16,
-                y,
-                text: plain[at..(at + len).min(end.max(at))].to_owned(),
-                url,
-                fg: style.fg,
-                bold: style.add_modifier.contains(Modifier::BOLD),
+            let mut col = 0;
+            for s in &lines[row].spans {
+                let start = col;
+                col += s.width() as u16;
+                if col <= from {
+                    continue;
+                }
+                let mut at = start;
+                let text: String = s
+                    .content
+                    .chars()
+                    .filter(|c| {
+                        let here = at;
+                        at += c.width().unwrap_or(0) as u16;
+                        (from..to).contains(&here)
+                    })
+                    .collect();
+                return Some(Link {
+                    x: x + from,
+                    y: y + row as u16,
+                    text,
+                    url,
+                    fg: s.style.fg,
+                    bold: s.style.add_modifier.contains(Modifier::BOLD),
+                });
             }
+            None
         })
-        .filter(|l| !l.text.is_empty())
         .collect()
 }
 
@@ -389,7 +576,11 @@ struct ListView {
     links: Vec<(usize, usize, Option<Color>, u64, String)>,
     lines: Vec<Line<'static>>,
     ids: Vec<Option<RowId>>,
+    /// The selected row's first line and its last.
     selected_line: usize,
+    selected_last: usize,
+    /// Unseen news: the first line of its row, the last, and whether it is whole on those.
+    news: Vec<(usize, usize, news::Up)>,
     /// The group header under the cursor, for the footer.
     selected_head: Option<Head>,
     /// Where the renamed name ends, for the terminal cursor: (line, column).
@@ -405,6 +596,9 @@ fn header_line(h: &Head, selected: bool, cursor: bool) -> Line<'static> {
     ];
     if h.collapsed {
         spans.push(Span::styled(format!(" {}", h.count), bold.fg(GREY)));
+        if !h.inside.is_empty() {
+            spans.push(Span::styled(format!(" · {}", h.inside), grey()));
+        }
     }
     Line::from(spans)
 }
@@ -427,8 +621,29 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
     let mut view = ListView::default();
     let armed = app.armed(now);
     let focus = list_has_focus(app);
-    for m in app.snap.machines.iter().filter(|m| !m.online) {
-        view.push(Line::styled(format!("  {} offline", m.name), grey()), None);
+    let problem = app.snap.update_problem.as_ref();
+    if let Some(p) = problem {
+        let text = super::model::update_banner(p, app.local_machine(), width.saturating_sub(2));
+        view.push(
+            Line::styled(format!("  {text}"), Style::new().fg(AMBER)),
+            None,
+        );
+    }
+    // The line above says that it is offline.
+    let said = |name: &str| problem.is_some_and(|p| p.offline && p.machine == name);
+    let offline = |m: &&crate::fleet::proto::MachineInfo| !m.online && !said(&m.name);
+    for m in app.snap.machines.iter().filter(offline) {
+        let (text, look) = super::model::offline_banner(&m.name, app.local_machine());
+        let style = if look { Style::new().fg(AMBER) } else { grey() };
+        view.push(Line::styled(format!("  {text}"), style), None);
+    }
+    for m in &app.snap.machines {
+        if let Some(text) = super::machines::restart_banner(app, m, width.saturating_sub(2)) {
+            view.push(
+                Line::styled(format!("  {text}"), Style::new().fg(AMBER)),
+                None,
+            );
+        }
     }
     let mut first = view.lines.is_empty();
     for e in &entries {
@@ -442,6 +657,7 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
                 let selected = app.selected.as_ref() == Some(&id);
                 if selected {
                     view.selected_line = view.lines.len();
+                    view.selected_last = view.lines.len();
                     view.selected_head = Some(h.clone());
                 }
                 let mut line = header_line(h, selected, selected && focus);
@@ -474,9 +690,15 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
                     armed: armed.contains(id),
                     renaming: renaming.map(|n| n.text.as_str()),
                 };
-                let mut line = row(s, &st, &cols, app, now_ms);
+                let Drawn {
+                    mut line,
+                    mut second,
+                    whole,
+                } = row(s, &st, &cols, app, now_ms);
                 if !selected && app.hover.as_ref() == Some(&row_id) {
-                    line.style = Style::new().bg(HOVER);
+                    for l in std::iter::once(&mut line).chain(&mut second) {
+                        l.style = Style::new().bg(HOVER);
+                    }
                 }
                 if let [pr] = s.info.prs.as_slice() {
                     if let Some((col, fg)) =
@@ -486,7 +708,19 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
                         view.links.push((at, col, fg, pr.number, pr.url.clone()));
                     }
                 }
-                view.push(line, Some(row_id));
+                let first = view.lines.len();
+                view.push(line, Some(row_id.clone()));
+                if let Some(l) = second {
+                    view.push(l, Some(row_id));
+                }
+                let last = view.lines.len() - 1;
+                if selected {
+                    view.selected_last = last;
+                }
+                if let (Some(whole), Some(n)) = (whole, &s.info.news) {
+                    let (id, at) = (id.clone(), n.at);
+                    view.news.push((first, last, news::Up { id, at, whole }));
+                }
             }
         }
     }
@@ -509,16 +743,6 @@ fn rule(width: u16) -> Line<'static> {
 
 /// The hint line under the input, as Claude Code words it for each state.
 fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> String {
-    if app.mode == ViewMode::Assistant {
-        return app
-            .assistant
-            .prompt(width)
-            .or_else(|| app.assistant.card_hint())
-            .unwrap_or_else(|| {
-                "enter card · r reply · t take over · o open · l level · c care · x dismiss · k keep · u undo · P pause all · ? help"
-                    .into()
-            });
-    }
     if !app.armed(now).is_empty() {
         return "ctrl+x to confirm".into();
     }
@@ -537,13 +761,28 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
             _ => format!("move {name}: ↑/↓ to choose · enter to move · esc to cancel"),
         };
     }
+    if app.place_pick.is_some() {
+        return "new sessions: ↑/↓ to choose · enter to set · esc to cancel".into();
+    }
+    // What opt+d does here, where it does something.
+    let flag = app
+        .selected_session()
+        .filter(|s| s.info.needs_you.is_some());
+    let flag = flag.map(|s| match app.dismissed(s) {
+        Some(_) => TAKE_BACK,
+        None => DISMISS,
+    });
+    if let Some(ask) = app.ask.as_ref().filter(|_| app.ask_in()) {
+        return ask.footer(app.ask_has_next(), width.saturating_sub(2), now);
+    }
     if app.peek {
-        return if app.reply.is_empty() {
-            "enter to open · space to close · ctrl+x to remove"
+        let keys = if app.reply.is_empty() {
+            "enter to open · space to close"
         } else {
-            "enter to send · esc to close · ctrl+x to remove"
-        }
-        .into();
+            "enter to send · esc to close"
+        };
+        let flag = flag.map(|f| format!(" · {f}")).unwrap_or_default();
+        return format!("{keys}{flag} · ctrl+x to remove");
     }
     if app.finding {
         return "enter to open · esc to clear".into();
@@ -558,7 +797,12 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         return "enter to create · esc×2 to clear · ctrl+f to find".into();
     }
     if app.mode == ViewMode::Machines {
-        return "ctrl+s to switch views · ctrl+o to choose machine · esc to go back".into();
+        let scroll = if app.machines_overflow > 0 {
+            "↑/↓ to scroll · "
+        } else {
+            ""
+        };
+        return format!("{scroll}ctrl+s to switch views · esc to go back · ? for shortcuts");
     }
     if let Some(h) = head {
         let fold = if h.collapsed {
@@ -571,6 +815,22 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         } else {
             format!("{fold} · ? for shortcuts")
         };
+    }
+    if app.ask.is_some() {
+        let more = if width >= 80 {
+            " · ? for shortcuts"
+        } else {
+            ""
+        };
+        return format!("tab to answer · enter opens the session{more}");
+    }
+    if let Some(f) = flag {
+        let rest = match width {
+            0..100 => "",
+            110.. if app.can_move() => " · ctrl+x to remove · ctrl+g to move",
+            _ => " · ctrl+x to remove",
+        };
+        return format!("enter to open · space to reply · {f}{rest} · ? for shortcuts");
     }
     if app.can_move() && width >= 90 {
         return "enter to open · space to reply · ctrl+x to remove · ctrl+g to move · ? for shortcuts"
@@ -591,12 +851,6 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
                 Style::new().fg(LAVENDER),
             ),
         ]);
-    }
-    if app.mode == ViewMode::Assistant && app.assistant.confirming() {
-        return Line::styled(
-            format!("  {}", footer_text(app, now, width, head)),
-            Style::new().fg(AMBER),
-        );
     }
     if let Some(st) = app.status_now(now) {
         let style = if st.error {
@@ -620,10 +874,10 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
 
 /// The footer is about the task being typed (what [`footer_text`] says as "enter to create").
 fn new_session_footer(app: &App, now: Instant) -> bool {
-    app.mode != ViewMode::Assistant
-        && app.armed(now).is_empty()
+    app.armed(now).is_empty()
         && app.renaming.is_none()
         && !app.peek
+        && app.place_pick.is_none()
         && !app.finding
         && !app.esc_armed(now)
         && !app.cleared
@@ -633,9 +887,6 @@ fn new_session_footer(app: &App, now: Instant) -> bool {
 /// Claude Code's shortcut table (rows of 4), our additions folded in where it has room; a fifth
 /// row for the move key when the fleet server moves sessions.
 fn help_cells(app: &App) -> Vec<&'static str> {
-    if app.mode == ViewMode::Assistant {
-        return super::assistant::help_cells().to_vec();
-    }
     let pin = match app.selected_session() {
         Some(s) if s.info.pinned => "ctrl+t to unpin",
         _ => "ctrl+t to pin",
@@ -658,16 +909,25 @@ fn help_cells(app: &App) -> Vec<&'static str> {
         "ctrl+v to paste an image",
         "p to switch profiles",
     ];
-    if app.can_move() {
-        cells.extend(["ctrl+g to move", "", "", ""]);
-    }
+    let automated = match app.selected_session() {
+        Some(s) if s.info.automated.is_some() => "opt+a to make yours",
+        _ => "opt+a to mark automated",
+    };
+    let extra = [
+        (app.can_move(), "ctrl+g to move"),
+        (app.can_respawn(), "ctrl+l to respawn"),
+        (app.can_automate(), automated),
+    ];
+    cells.extend(extra.iter().filter(|(on, _)| *on).map(|(_, c)| *c));
+    cells.push(DISMISS);
+    cells.resize(cells.len().next_multiple_of(4), "");
     cells
 }
 
 /// The rows the help table takes, when it shows.
-fn help_rows(app: &App) -> u16 {
+fn help_rows(app: &App, width: usize) -> u16 {
     if app.help {
-        (help_cells(app).len() / 4) as u16
+        help_lines(app, width).len() as u16
     } else {
         0
     }
@@ -675,21 +935,16 @@ fn help_rows(app: &App) -> u16 {
 
 fn help_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let cells = help_cells(app);
-    let rows = cells.len() / 4;
-    let widths: Vec<usize> = (0..4)
-        .map(|c| {
-            (0..rows)
-                .map(|r| cells[r * 4 + c].chars().count())
-                .max()
-                .unwrap_or(0)
-                + 4
-        })
-        .collect();
-    (0..rows)
-        .map(|r| {
+    let mut widths = [0; 4];
+    for (n, cell) in cells.iter().enumerate() {
+        widths[n % 4] = widths[n % 4].max(cell.chars().count() + 4);
+    }
+    cells
+        .chunks(widths.len())
+        .map(|row| {
             let mut line = String::from("  ");
-            for c in 0..4 {
-                line.push_str(&pad(cells[r * 4 + c], widths[c]));
+            for (cell, w) in row.iter().zip(&widths) {
+                line.push_str(&pad(cell, *w));
             }
             Line::styled(truncate(line.trim_end(), width), grey())
         })
@@ -783,17 +1038,77 @@ fn pr_line(pr: &PrInfo, width: usize) -> Line<'static> {
     ])
 }
 
-/// What the peek box shows above the reply line.
-fn peek_body(s: &FleetSession, width: usize) -> Vec<Line<'static>> {
-    let text = match summary(s) {
-        t if t.is_empty() => s.info.name.clone(),
-        t => t,
-    };
-    let mut lines = wrap_code(&text, width);
+/// What the peek box shows above the reply line. `dismissed`: its flag is, and can be taken back.
+/// Also how many lines it takes to show the session's news whole, when that is unseen.
+fn peek_body(
+    s: &FleetSession,
+    dismissed: bool,
+    width: usize,
+) -> (Vec<Line<'static>>, Option<usize>) {
+    let mut lines = Vec::new();
+    if let Some(f) = &s.info.needs_you {
+        let text = format!(
+            "{}{}",
+            super::model::NEEDS_YOU,
+            super::model::plain(&f.what)
+        );
+        let style = if dismissed {
+            grey()
+        } else {
+            Style::new().fg(AMBER)
+        };
+        let said = super::model::wrap(&text, width);
+        lines.extend((said.into_iter()).map(|l| Line::from(Span::styled(l, style))));
+        if f.source == FlagSource::Shell {
+            lines.push(Line::styled("read from a waiting script", grey()));
+        }
+    }
+    let told = news::of(&s.info);
+    let mut unseen = None;
+    if let Some((text, _, seen)) = &told {
+        let style = if *seen { grey() } else { Style::new() };
+        let said = super::model::wrap(text, width);
+        lines.extend((said.into_iter()).map(|l| Line::from(Span::styled(l, style))));
+        unseen = (!seen).then_some(lines.len());
+    }
+    match summary(s) {
+        t if t.is_empty() && told.is_some() => {}
+        t if t.is_empty() => lines.extend(wrap_code(&s.info.name, width)),
+        // Not of one piece with what it told.
+        t if unseen.is_some() => {
+            let doing = wrap_code(&t, width).into_iter();
+            lines.extend(doing.map(|l| l.patch_style(grey())));
+        }
+        t => lines.extend(wrap_code(&t, width)),
+    }
     for pr in &s.info.prs {
         lines.push(pr_line(pr, width));
     }
-    lines
+    if let Some(b) = s.info.folder_bytes {
+        lines.push(Line::styled(
+            truncate(
+                &format!(
+                    "no project · {} in {} (deleted a while after it finishes; pin to keep)",
+                    human_bytes(b, false),
+                    super::model::tilde(&s.info.cwd)
+                ),
+                width,
+            ),
+            grey(),
+        ));
+    }
+    if let Some(c) = &s.info.cleaned {
+        lines.push(Line::styled(truncate(c, width), grey()));
+    }
+    if super::allow::only_there(&s.info) {
+        let text = "Its permission prompt can only be answered in the session.";
+        let said = super::model::wrap(text, width);
+        lines.extend(said.into_iter().map(|l| Line::styled(l, grey())));
+    }
+    if let Some(c) = super::model::claude_line(&s.info) {
+        lines.push(Line::styled(truncate(&c, width), grey()));
+    }
+    (lines, unseen)
 }
 
 fn peek_block() -> Block<'static> {
@@ -812,7 +1127,7 @@ fn reply_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
         ]);
         return (vec![line], (0, 2));
     }
-    wrapped("❯ ", &app.reply, width)
+    wrapped("❯ ", grey(), &app.reply, width)
 }
 
 /// The bottom input's lines (ctrl+j adds lines, long ones wrap at `width`) and where its cursor
@@ -820,18 +1135,12 @@ fn reply_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
 fn input_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
     let (prefix, input) = if app.finding {
         ("⌕ ", &app.filter_text)
-    } else if app.mode == ViewMode::Assistant {
-        ("❯ ", &app.assistant.draft)
     } else {
         ("❯ ", &app.input)
     };
     if input.is_empty() {
-        let assistant_hint;
         let hint = if app.finding {
             "name or summary · s:state · n:name"
-        } else if app.mode == ViewMode::Assistant {
-            assistant_hint = app.assistant.placeholder();
-            assistant_hint.as_str()
         } else {
             PLACEHOLDER
         };
@@ -841,12 +1150,13 @@ fn input_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
         ]);
         return (vec![line], (0, 2));
     }
-    wrapped(prefix, input, width)
+    wrapped(prefix, grey(), input, width)
 }
 
 /// `input` after `prefix`, its lines wrapped at `width`, and where its cursor is: (line, column).
 fn wrapped(
     prefix: &'static str,
+    lead_style: Style,
     input: &super::input::Input,
     width: u16,
 ) -> (Vec<Line<'static>>, (usize, usize)) {
@@ -862,14 +1172,14 @@ fn wrapped(
         .enumerate()
         .map(|(n, (a, b))| {
             let lead = if n == 0 {
-                Span::styled(prefix, grey())
+                Span::styled(prefix, lead_style)
             } else {
                 Span::raw("  ")
             };
-            Line::from(vec![
-                lead,
-                Span::raw(chars[*a..*b].iter().collect::<String>()),
-            ])
+            let text: String = chars[*a..*b].iter().collect();
+            let mut spans = vec![lead];
+            spans.extend(super::images::tag_spans(&text, Style::new()));
+            Line::from(spans)
         })
         .collect();
     (lines, (cur_line, cur_col))
@@ -932,44 +1242,59 @@ fn suggestion_lines(
     lines
 }
 
-/// Where the next new session runs, for the right of the hint row: full, or without the project
-/// when that does not fit.
-fn place_spans(app: &App, with_project: bool) -> Vec<Span<'static>> {
-    // `@remote` / `@local`: the machine the server would most likely pick there.
-    let target = app.location_hint(with_project).unwrap_or_else(|| {
-        match (app.placement(), app.place_passed_over()) {
-            (Some(m), _) if app.placement_from_mention() => format!("{m} (@mention)"),
-            (Some(m), _) => m,
-            (None, Some(skipped)) => format!("any machine ({skipped} lacks the repo)"),
-            (None, None) => "any machine".to_owned(),
-        }
-    });
-    let mut spans = vec![
-        Span::styled("on ", grey()),
-        Span::styled(target, Style::new().fg(LAVENDER)),
-    ];
-    if let Some((repo, sub)) = app.target().filter(|_| with_project) {
+/// Where the next new session runs, for the right of the hint row, widest first: the place, the
+/// machine the server would most likely pick there, why, and the project; then each left out in
+/// turn.
+fn place_tiers(app: &App) -> Vec<Vec<Span<'static>>> {
+    let d = app.destination();
+    let lavender = Style::new().fg(LAVENDER);
+    let place = d
+        .place
+        .unwrap_or_else(|| super::app::ANY_MACHINE.to_owned());
+    let with_likely = match &d.likely {
+        Some(m) => format!("{place} → {m}"),
+        None => place.clone(),
+    };
+    let with_note = match &d.note {
+        Some(n) => format!("{with_likely} ({n})"),
+        None => with_likely.clone(),
+    };
+    let project = app.target().map(|(repo, sub)| {
         let short = repo.rsplit_once('/').map_or(repo.as_str(), |(_, r)| r);
-        let place = match sub {
+        match sub {
+            _ if repo == super::model::FOLDER => "a new folder (@home)".to_owned(),
             Some(s) => format!("{short}/{s}"),
             None => short.to_owned(),
-        };
-        spans.push(Span::styled(" in ", grey()));
-        spans.push(Span::styled(place, Style::new().fg(LAVENDER)));
-    }
-    spans.push(Span::styled(" · ctrl+o  ", grey()));
-    spans
+        }
+    });
+    let on = |what: &str, project: Option<&String>| {
+        let mut spans = vec![
+            Span::styled("on ", grey()),
+            Span::styled(what.to_owned(), lavender),
+        ];
+        if let Some(p) = project {
+            spans.push(Span::styled(" in ", grey()));
+            spans.push(Span::styled(p.clone(), lavender));
+        }
+        spans.push(Span::styled(" · ctrl+o  ", grey()));
+        spans
+    };
+    vec![
+        on(&with_note, project.as_ref()),
+        on(&with_note, None),
+        on(&with_likely, None),
+        on(&place, None),
+    ]
 }
 
 /// The hint row, with where a new session runs on its right while the bottom input shows.
 fn hint_row(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'static> {
     let mut line = footer(app, now, width, head);
-    if app.peek || app.opening.is_some() || app.mode == ViewMode::Assistant {
+    if app.peek || app.opening.is_some() || app.place_pick.is_some() {
         return line;
     }
     let used = line.width();
-    for with_project in [true, false] {
-        let right = place_spans(app, with_project);
+    for right in place_tiers(app) {
         let w: usize = right.iter().map(Span::width).sum();
         if used + 2 + w <= width {
             line.spans.push(Span::raw(" ".repeat(width - used - w)));
@@ -978,218 +1303,6 @@ fn hint_row(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<
         }
     }
     line
-}
-
-/// A machine's shared Claude files in a line, and whether it needs a look.
-fn share_text(sh: &crate::fleet::proto::ShareStatus) -> (String, bool) {
-    let role = if sh.seed { "seed" } else { "shared" };
-    if sh.server {
-        if !sh.online {
-            let why = sh.error.as_deref().unwrap_or("fleet server unreachable");
-            return (format!("claude files: {why}"), true);
-        }
-        let mut text = format!(
-            "claude files {role} via the fleet server · {} files",
-            sh.files
-        );
-        if !sh.conflicts.is_empty() {
-            text.push_str(&format!(
-                " · {} conflicts kept on the server",
-                sh.conflicts.len()
-            ));
-        }
-        if let Some(p) = sh.problems.first() {
-            text.push_str(&format!(" · {p}"));
-        }
-        return (text, !sh.conflicts.is_empty() || !sh.problems.is_empty());
-    }
-    if !sh.online {
-        let why = sh.error.as_deref().unwrap_or("share not mounted");
-        return (format!("claude files: {why} ({})", sh.dir), true);
-    }
-    let mut text = format!(
-        "claude files {role} via {} · {} folders linked",
-        sh.dir, sh.linked
-    );
-    if !sh.conflicts.is_empty() {
-        text.push_str(&format!(
-            " · {} conflicts kept in the share",
-            sh.conflicts.len()
-        ));
-    }
-    if let Some(p) = sh.problems.first() {
-        text.push_str(&format!(" · {p}"));
-    }
-    (text, !sh.conflicts.is_empty() || !sh.problems.is_empty())
-}
-
-/// The machines screen: each machine's health, its sessions, worktrees and recent cleanups.
-fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
-    let name_w = app
-        .snap
-        .machines
-        .iter()
-        .map(|m| m.name.chars().count())
-        .max()
-        .unwrap_or(0);
-    for m in &app.snap.machines {
-        let (glyph, color) = if m.online {
-            ("●", GREEN)
-        } else {
-            ("○", GREY)
-        };
-        let sessions: Vec<_> = app
-            .snap
-            .sessions
-            .iter()
-            .filter(|s| s.machine == m.name)
-            .collect();
-        let count = |gs: &[Group]| {
-            sessions
-                .iter()
-                .filter(|s| gs.contains(&state_group(&s.info)))
-                .count()
-        };
-        let mut health = Vec::new();
-        if m.load.cores > 0 {
-            match m.load.load1 {
-                Some(l) => health.push(format!("load {l:.1}/{}", m.load.cores)),
-                None => health.push(format!("{} cores", m.load.cores)),
-            }
-        }
-        if let Some(f) = m.load.mem_free {
-            health.push(format!("mem {:.0}% free", f * 100.0));
-        }
-        let r = &m.resources;
-        let mut disk_low = false;
-        if let (Some(free), Some(total)) = (r.disk_free_bytes, r.disk_total_bytes) {
-            let pct = free as f64 * 100.0 / total.max(1) as f64;
-            disk_low = pct < 10.0;
-            health.push(format!("disk {} free ({pct:.0}%)", human_bytes(free, true)));
-        }
-        let mut spans = vec![
-            Span::styled(format!("  {glyph} "), Style::new().fg(color)),
-            Span::styled(
-                pad(&m.name, name_w + 2),
-                Style::new().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if m.online {
-                    health.join(" · ")
-                } else {
-                    "offline".to_owned()
-                },
-                if disk_low {
-                    Style::new().fg(AMBER)
-                } else {
-                    grey()
-                },
-            ),
-        ];
-        let mut versions = Vec::new();
-        if let Some(cc) = &m.cc_version {
-            versions.push(format!("Claude Code {cc}"));
-        }
-        if let Some(pt) = &m.pooltime_version {
-            versions.push(format!("pooltime {pt}"));
-        }
-        if !versions.is_empty() {
-            spans.push(Span::styled(
-                format!("   {}", versions.join(" · ")),
-                Style::new().fg(DARK_GREY),
-            ));
-        }
-        // Only an update that needs a look: behind, waiting, failed or blocked.
-        if let Some(u) = m.update.as_ref().filter(|u| {
-            use crate::fleet::proto::UpdateState as S;
-            u.auto_update && matches!(u.state, S::Behind | S::Deferred | S::Failed | S::Blocked)
-        }) {
-            spans.push(Span::styled(
-                format!(" · {}", crate::fleet::server::update::update_words(u)),
-                Style::new().fg(AMBER),
-            ));
-        }
-        out.push(Line::from(spans));
-        let indent = " ".repeat(name_w + 6);
-        out.push(Line::styled(
-            {
-                let mut line = format!(
-                    "{indent}{} working · {} waiting",
-                    count(&[Group::Working]),
-                    count(&[Group::NeedsInput]),
-                );
-                let idle = count(&[Group::Idle]);
-                if idle > 0 {
-                    line.push_str(&format!(" · {idle} idle"));
-                }
-                line.push_str(&format!(" · {} done", count(&[Group::Completed])));
-                let scheduled = count(&[Group::Scheduled]);
-                if scheduled > 0 {
-                    line.push_str(&format!(" · {scheduled} scheduled"));
-                }
-                line
-            },
-            grey(),
-        ));
-        if !r.worktrees.is_empty() {
-            let total: u64 = r.worktrees.iter().filter_map(|w| w.bytes).sum();
-            let removable: Vec<_> = r.worktrees.iter().filter(|w| w.removable).collect();
-            let mut text = format!(
-                "{indent}{} worktrees ({})",
-                r.worktrees.len(),
-                human_bytes(total, true)
-            );
-            if !removable.is_empty() {
-                let reclaim = r
-                    .reclaimable_bytes
-                    .unwrap_or_else(|| removable.iter().filter_map(|w| w.bytes).sum());
-                text.push_str(&format!(
-                    " · {} safe to remove ({})",
-                    removable.len(),
-                    human_bytes(reclaim, true)
-                ));
-            }
-            let dirty = r.worktrees.iter().filter(|w| w.dirty || w.unpushed).count();
-            if dirty > 0 {
-                text.push_str(&format!(" · {dirty} with unsaved work"));
-            }
-            out.push(Line::styled(text, grey()));
-        }
-        if let Some(sh) = &r.share {
-            let (text, warn) = share_text(sh);
-            out.push(Line::styled(
-                format!("{indent}{text}"),
-                if warn { Style::new().fg(AMBER) } else { grey() },
-            ));
-        }
-        if let Some(c) = r.cleaned.first() {
-            let name = c.path.rsplit('/').next().unwrap_or(&c.path).to_owned();
-            out.push(Line::styled(
-                format!(
-                    "{indent}cleaned {name} {} ago ({}, {})",
-                    age(now_ms, Some(c.at)),
-                    human_bytes(c.bytes, true),
-                    c.reason
-                ),
-                Style::new().fg(DARK_GREY),
-            ));
-        }
-        out.push(Line::raw(""));
-    }
-    if out.is_empty() {
-        out.push(Line::styled("  no machines have joined yet", grey()));
-    }
-    out.into_iter()
-        .map(|l| {
-            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
-            if text.chars().count() > width {
-                Line::styled(truncate(&text, width), grey())
-            } else {
-                l
-            }
-        })
-        .collect()
 }
 
 struct Areas {
@@ -1223,23 +1336,41 @@ fn fit_suggestions(n: usize, room: u16) -> (usize, u16) {
     }
 }
 
-/// The peek box's tallest height in `area` (see [`layout`]).
-fn peek_room(area: Rect, help: u16) -> u16 {
-    let foot = help.max(1);
-    area.height.saturating_sub(HEAD_HEIGHT + foot + 3).max(5)
+/// The rows a box beside the list and the input may have: a third of the window, and less where that
+/// leaves the list too few.
+fn beside_room(area: Rect, head: u16, help: u16, input: usize) -> u16 {
+    let input = input.min(INPUT_MAX_LINES) as u16 + 2;
+    let used = head + help.max(1) + input + BESIDE_LIST;
+    (area.height / 3).min(area.height.saturating_sub(used))
 }
 
-/// `peek` is the peek box's wanted height (when it shows), `input` the bottom input's line count,
-/// `suggestions` how many completions there are; `help` the help table's rows (0: hidden).
-fn layout(area: Rect, help: u16, peek: Option<u16>, input: usize, suggestions: usize) -> Areas {
+/// The peek box's tallest height in `area` (see [`layout`]).
+fn peek_room(area: Rect, head: u16, help: u16) -> u16 {
     let foot = help.max(1);
+    area.height.saturating_sub(head + foot + 3).max(5)
+}
+
+/// `head` is the header's height, `peek` the peek box's wanted height (when it shows) and whether it is
+/// beside the input; `input` the bottom input's line count, `suggestions` how many completions there
+/// are; `help` the help table's rows (0: hidden).
+fn layout(
+    area: Rect,
+    head: u16,
+    help: u16,
+    peek: Option<(u16, bool)>,
+    input: usize,
+    suggestions: usize,
+) -> Areas {
+    let foot = help.max(1);
+    let typed = (input.min(INPUT_MAX_LINES) as u16, input.min(1) as u16);
     // The peek box takes the input's place, as in Claude Code.
-    let (peek, input, rules) = match peek {
-        Some(wanted) => (wanted.min(peek_room(area, help)), 0, 0),
-        None => (0, input.min(INPUT_MAX_LINES) as u16, 1),
+    let (peek, (input, rules)) = match peek {
+        Some((wanted, false)) => (wanted.min(peek_room(area, head, help)), (0, 0)),
+        Some((wanted, true)) => (wanted.min(beside_room(area, head, help, input)), typed),
+        None => (0, typed),
     };
     let [head, list, peek, rule1, input, rule2, foot] = Layout::vertical([
-        Constraint::Length(HEAD_HEIGHT),
+        Constraint::Length(head),
         Constraint::Min(1),
         Constraint::Length(peek),
         Constraint::Length(rules),
@@ -1288,9 +1419,12 @@ struct List {
 struct Model {
     areas: Areas,
     suggestions: Vec<super::model::Suggestion>,
+    /// The one picked.
+    picked: usize,
     /// None on the machines screen.
     list: Option<List>,
     peek: Option<Peek>,
+    ask: Option<super::allow::Drawn>,
     input: (Vec<Line<'static>>, (usize, usize)),
 }
 
@@ -1301,7 +1435,13 @@ pub struct Hit {
     list: Rect,
     offset: usize,
     ids: Vec<Option<RowId>>,
+    /// The choices under a permission prompt, line by line, and where those are.
+    ask: (Rect, Vec<Option<super::allow::Choice>>),
     pub links: Vec<Link>,
+    /// The unseen news on screen.
+    pub news: Vec<news::Up>,
+    /// Lines of the machines screen that don't fit.
+    pub machines_overflow: usize,
 }
 
 impl Hit {
@@ -1311,10 +1451,16 @@ impl Hit {
         if let Some(l) = self.links.iter().find(on) {
             return Pointer::Link(l.url.clone());
         }
+        let (at_ask, choices) = &self.ask;
+        if at_ask.contains((x, y).into()) {
+            let on = choices.get((y - at_ask.y) as usize).copied().flatten();
+            return on.map_or(Pointer::Nothing, Pointer::Ask);
+        }
         if y < self.list.y || y >= self.list.bottom() {
             return Pointer::Nothing;
         }
-        match self.ids.get(self.offset + (y - self.list.y) as usize) {
+        let line = (y - self.list.y) as usize;
+        match self.ids.get(self.offset + line) {
             Some(Some(id)) => Pointer::Row(id.clone()),
             _ => Pointer::Nothing,
         }
@@ -1328,22 +1474,46 @@ impl Hit {
 
 fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let width = area.width as usize;
-    let peeking = app.selected_session().filter(|_| app.peek);
     let inner_w = peek_inner(area.width);
-    let peek_parts = peeking.map(|s| (peek_body(s, inner_w as usize), reply_lines(app, inner_w)));
+    let foot = help_rows(app, area.width as usize);
+    let peeking = app
+        .selected_session()
+        .filter(|_| app.peek && app.ask.is_none());
+    let peek_parts = peeking.map(|s| {
+        let body = peek_body(s, app.dismissed(s).is_some(), inner_w as usize);
+        (body, reply_lines(app, inner_w))
+    });
     let input = input_lines(app, area.width);
-    // The ctrl+g picker lists where it goes in the completions' place.
-    let suggestions = match &app.move_pick {
-        Some(pick) => pick
-            .choices
+    // The ctrl+g and ctrl+o pickers list where it goes in the completions' place.
+    let place_choices = app.place_choices();
+    let choices = match (&app.move_pick, &place_choices) {
+        (Some(pick), _) => Some((&pick.choices, pick.index)),
+        (None, Some((choices, index))) => Some((choices, *index)),
+        (None, None) => None,
+    };
+    let picked = choices.map_or(app.sugg_index, |(_, index)| index);
+    let suggestions = match choices {
+        Some((choices, _)) => choices
             .iter()
             .map(|c| super::model::Suggestion {
                 text: c.label.clone(),
                 detail: c.detail.clone(),
             })
             .collect(),
+        None if app.ask_in() => Vec::new(),
         None => app.suggestions(),
     };
+    let head = head_height(app, area.height);
+    let ask = app.ask.as_ref().and_then(|a| {
+        let room = match app.peek {
+            true => peek_room(area, head, foot),
+            // Not over what the owner is choosing from.
+            false if app.renaming.is_some() || app.help || !suggestions.is_empty() => return None,
+            false => beside_room(area, head, foot, input.0.len()),
+        };
+        let room = room.saturating_sub(2) as usize;
+        a.draw(app.peek, inner_w as usize, room, now, now_ms)
+    });
     // The reply's completions go in the peek box, under the reply line.
     let (reply_suggestions, suggestions) = if peek_parts.is_some() {
         (suggestions, Vec::new())
@@ -1352,16 +1522,23 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     };
     // They take what the box has left after its borders, a line of text, the gap and the reply.
     let reply_room = peek_parts.as_ref().map_or(0, |(_, reply)| {
-        peek_room(area, help_rows(app)).saturating_sub(reply.0.len() as u16 + 4)
+        peek_room(
+            area,
+            head_height(app, area.height),
+            help_rows(app, area.width as usize),
+        )
+        .saturating_sub(reply.0.len() as u16 + 4)
     });
     let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
     let wanted = peek_parts
         .as_ref()
-        .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3);
+        .map(|((body, _), reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3)
+        .or(ask.as_ref().map(|a| a.lines.len() as u16 + 2));
     let areas = layout(
         area,
-        help_rows(app),
-        wanted,
+        head,
+        help_rows(app, area.width as usize),
+        wanted.map(|w| (w, !app.peek)),
         input.0.len(),
         suggestions.len(),
     );
@@ -1369,10 +1546,18 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         list: areas.list,
         ..Hit::default()
     };
-    let list = (!matches!(app.mode, ViewMode::Machines | ViewMode::Assistant)).then(|| {
+    if let Some(a) = &ask {
+        hit.ask = (peek_block().inner(areas.peek), a.choices.clone());
+    }
+    if app.mode == ViewMode::Machines {
+        hit.machines_overflow =
+            super::machines::overflow(app, width, areas.list.height as usize, now_ms);
+    }
+    let list = (app.mode != ViewMode::Machines).then(|| {
         let view = list_view(app, width, now, now_ms);
         let offset = scroll_offset(
             view.selected_line,
+            view.selected_last,
             view.lines.len(),
             areas.list.height as usize,
         );
@@ -1392,6 +1577,10 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
                 bold: false,
             });
         }
+        let shown = offset..offset + areas.list.height as usize;
+        let all = view.news.into_iter();
+        let up = all.filter(|(first, last, _)| shown.contains(first) && shown.contains(last));
+        hit.news.extend(up.map(|(.., up)| up));
         hit.offset = offset;
         hit.ids = view.ids;
         List {
@@ -1401,7 +1590,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             selected_head: view.selected_head,
         }
     });
-    let peek = peeking.zip(peek_parts).map(|(s, (body, reply))| {
+    let peek = peeking.zip(peek_parts).map(|(s, ((body, told), reply))| {
         let inner = peek_block().inner(areas.peek);
         let [text, _gap, reply_area, suggestions] = Layout::vertical([
             Constraint::Min(1),
@@ -1410,6 +1599,16 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             Constraint::Length(reply_rows),
         ])
         .areas(inner);
+        if let (Some(n), true) = (
+            &s.info.news,
+            told.is_some_and(|n| n <= text.height as usize),
+        ) {
+            hit.news.push(news::Up {
+                id: s.info.session_id.clone(),
+                at: n.at,
+                whole: true,
+            });
+        }
         if list.is_some() {
             for (i, line) in body.iter().enumerate().take(text.height as usize) {
                 for pr in s.info.prs.iter().filter(|pr| safe_url(&pr.url)) {
@@ -1427,17 +1626,12 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             }
             // Files it names open from wherever the session is ([`super::links`]).
             if let Some(target) = app.link_target(s) {
-                let full = |l: &Line| l.width() >= text.width as usize;
-                for (i, line) in body.iter().enumerate().take(text.height as usize) {
-                    let cut_before = i > 0 && full(&body[i - 1]);
-                    let cut_after = body.get(i + 1).is_some() && full(line);
-                    hit.links.extend(file_links(
-                        line,
-                        &target,
-                        (text.x, text.y + i as u16),
-                        (cut_before, cut_after),
-                    ));
-                }
+                hit.links.extend(file_links(
+                    &body,
+                    &target,
+                    (text.x, text.y),
+                    (text.width, text.height),
+                ));
             }
         }
         Peek {
@@ -1453,8 +1647,10 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let model = Model {
         areas,
         suggestions,
+        picked,
         list,
         peek,
+        ask,
         input,
     };
     (model, hit)
@@ -1466,6 +1662,14 @@ pub fn hit(app: &App, area: Rect, now: Instant, now_ms: u64) -> Hit {
     model(app, area, now, now_ms).1
 }
 
+/// The terminal's cursor at `at` (line, column) of `area`, where that is in it.
+fn typed_at(frame: &mut Frame, at: Option<(usize, usize)>, area: Rect) {
+    if let Some((line, col)) = at.filter(|(line, _)| *line < area.height as usize) {
+        let x = (area.x + col as u16).min(area.right().saturating_sub(1));
+        frame.set_cursor_position((x, area.y + line as u16));
+    }
+}
+
 /// Draw the screen; returns where things went, for links, the mouse and page keys.
 pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     let area = frame.area();
@@ -1473,13 +1677,13 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     let (m, hit) = model(app, area, now, now_ms);
     let a = &m.areas;
 
-    frame.render_widget(Paragraph::new(header(app, a.head.width)), a.head);
+    draw_header(frame, app, a.head);
 
     if !m.suggestions.is_empty() {
         frame.render_widget(
             Paragraph::new(suggestion_lines(
                 &m.suggestions,
-                app.move_pick.as_ref().map_or(app.sugg_index, |p| p.index),
+                m.picked,
                 SUGGESTIONS_SHOWN,
                 width,
             )),
@@ -1491,22 +1695,15 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     // it when no name is being renamed on screen.
     let mut renaming_shown = false;
     match m.list {
-        None if app.mode == ViewMode::Assistant => {
-            let (lines, selected) = if app.assistant.card_open() {
-                (app.assistant_card_lines(width, now_ms), 0)
-            } else {
-                app.assistant_lines(width, now_ms)
-            };
-            let offset = if app.assistant.card_open() {
-                app.assistant
-                    .card_scroll()
-                    .min(lines.len().saturating_sub(a.list.height as usize))
-            } else {
-                scroll_offset(selected, lines.len(), a.list.height as usize)
-            };
-            frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), a.list);
-        }
-        None => frame.render_widget(Paragraph::new(machine_lines(app, width, now_ms)), a.list),
+        None => frame.render_widget(
+            Paragraph::new(super::machines::visible(
+                app,
+                width,
+                a.list.height as usize,
+                now_ms,
+            )),
+            a.list,
+        ),
         Some(list) => {
             frame.render_widget(
                 Paragraph::new(list.lines).scroll((list.offset as u16, 0)),
@@ -1525,53 +1722,65 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         }
     }
 
-    match m.peek {
-        Some(p) => {
-            frame.render_widget(peek_block(), a.peek);
-            frame.render_widget(Paragraph::new(p.body), p.text);
-            let (lines, (line, col)) = p.reply;
-            frame.render_widget(Paragraph::new(lines), p.reply_area);
-            if !p.suggestions.is_empty() && p.window > 0 {
-                frame.render_widget(
-                    Paragraph::new(suggestion_lines(
-                        &p.suggestions,
-                        app.sugg_index,
-                        p.window,
-                        p.suggestions_area.width as usize,
-                    )),
-                    p.suggestions_area,
-                );
+    if let Some(ask) = &app.ask {
+        match m.ask {
+            Some(d) => {
+                let block = peek_block().border_style(Style::new().fg(AMBER));
+                let inner = block.inner(a.peek);
+                frame.render_widget(block, a.peek);
+                ask.drew(&d, inner.height as usize, now);
+                typed_at(frame, d.cursor, inner);
+                frame.render_widget(Paragraph::new(d.lines), inner);
             }
-            let x = p.reply_area.x + col as u16;
-            frame.set_cursor_position((
-                x.min(p.reply_area.right().saturating_sub(1)),
-                p.reply_area.y + line as u16,
-            ));
+            None => ask.unseen(),
         }
-        None => {
-            frame.render_widget(Paragraph::new(rule(area.width)), a.rule1);
-            let (lines, (cl, cc)) = m.input;
-            let skip = (cl + 1).saturating_sub(a.input.height as usize);
-            frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), a.input);
-            if !renaming_shown {
-                let cursor_x = a.input.x + cc as u16;
-                let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
+    }
+    if !app.ask_in() {
+        match m.peek {
+            Some(p) => {
+                frame.render_widget(peek_block(), a.peek);
+                frame.render_widget(Paragraph::new(p.body), p.text);
+                let (lines, (line, col)) = p.reply;
+                frame.render_widget(Paragraph::new(lines), p.reply_area);
+                if !p.suggestions.is_empty() && p.window > 0 {
+                    frame.render_widget(
+                        Paragraph::new(suggestion_lines(
+                            &p.suggestions,
+                            app.sugg_index,
+                            p.window,
+                            p.suggestions_area.width as usize,
+                        )),
+                        p.suggestions_area,
+                    );
+                }
+                let x = p.reply_area.x + col as u16;
                 frame.set_cursor_position((
-                    cursor_x.min(a.input.right().saturating_sub(1)),
-                    cursor_y,
+                    x.min(p.reply_area.right().saturating_sub(1)),
+                    p.reply_area.y + line as u16,
                 ));
             }
-            frame.render_widget(Paragraph::new(rule(area.width)), a.rule2);
+            None => {
+                frame.render_widget(Paragraph::new(rule(area.width)), a.rule1);
+                let (lines, (cl, cc)) = m.input;
+                let skip = (cl + 1).saturating_sub(a.input.height as usize);
+                frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), a.input);
+                if !renaming_shown && a.input.height > 0 {
+                    let cursor_x = a.input.x + cc as u16;
+                    let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
+                    frame.set_cursor_position((
+                        cursor_x.min(a.input.right().saturating_sub(1)),
+                        cursor_y,
+                    ));
+                }
+                frame.render_widget(Paragraph::new(rule(area.width)), a.rule2);
+            }
         }
     }
-    if app.help {
-        frame.render_widget(Paragraph::new(help_lines(app, width)), a.foot);
-    } else {
-        frame.render_widget(
-            Paragraph::new(hint_row(app, now, width, selected_head.as_ref())),
-            a.foot,
-        );
-    }
+    let foot = match app.help {
+        true => help_lines(app, width),
+        false => vec![hint_row(app, now, width, selected_head.as_ref())],
+    };
+    frame.render_widget(Paragraph::new(foot), a.foot);
     hit
 }
 
@@ -1592,7 +1801,10 @@ pub fn opening_lines(
             Style::new().add_modifier(Modifier::BOLD),
         ),
     ])];
-    let place = format!("{} · {}", s.machine, super::model::tilde(&s.info.cwd));
+    let mut place = format!("{} · {}", s.machine, super::model::tilde(&s.info.cwd));
+    if let Some(b) = s.info.folder_bytes {
+        place.push_str(&format!(" · {}", human_bytes(b, false)));
+    }
     lines.push(Line::styled(
         format!("    {}", truncate(&place, room)),
         grey(),
@@ -1651,9 +1863,12 @@ pub fn render_opening(
     waiting: &super::relay::Waiting,
 ) {
     let area = frame.area();
-    let [head, body] =
-        Layout::vertical([Constraint::Length(HEAD_HEIGHT), Constraint::Min(0)]).areas(area);
-    frame.render_widget(Paragraph::new(header(app, head.width)), head);
+    let [head, body] = Layout::vertical([
+        Constraint::Length(head_height(app, area.height)),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    draw_header(frame, app, head);
     let lines = opening_lines(s, waiting, area.width as usize);
     let top = body
         .height
@@ -1665,7 +1880,50 @@ pub fn render_opening(
 
 #[cfg(test)]
 mod tests {
+    use super::super::machines::secrets_login_text;
     use super::*;
+
+    #[test]
+    fn a_machines_bitwarden_login_is_one_line() {
+        use crate::fleet::proto::SecretsLoginStatus;
+        let st = |state: &str, takes, problem: Option<&str>| SecretsLoginStatus {
+            state: state.into(),
+            takes,
+            problem: problem.map(str::to_owned),
+            ..Default::default()
+        };
+        assert_eq!(
+            secrets_login_text(&st("fleet", true, None)),
+            ("deploy keys: the fleet's Bitwarden login".into(), false)
+        );
+        assert_eq!(
+            secrets_login_text(&st("own", false, None)).0,
+            "deploy keys: its own Bitwarden login"
+        );
+        let (text, warn) = secrets_login_text(&st("none", true, Some("no bw")));
+        assert_eq!(text, "deploy keys: no Bitwarden login · no bw");
+        assert!(warn);
+        // The server having none is information, not amber.
+        let mut none = st("none", true, None);
+        none.note = Some("the fleet server has no Bitwarden login".into());
+        assert_eq!(
+            secrets_login_text(&none),
+            (
+                "deploy keys: no Bitwarden login · the fleet server has no Bitwarden login".into(),
+                false
+            )
+        );
+        // "Replaces it" only while the server's differs and isn't saved yet.
+        let mut own = st("own", true, None);
+        assert_eq!(
+            secrets_login_text(&own).0,
+            "deploy keys: a Bitwarden login typed here"
+        );
+        own.pending = true;
+        assert!(secrets_login_text(&own)
+            .0
+            .contains("the fleet's replaces it"));
+    }
 
     #[test]
     fn a_long_prompt_wraps_at_spaces_and_the_cursor_follows() {
@@ -1713,7 +1971,7 @@ mod tests {
             runway: Runway::Lasts,
             ..Pool::default()
         });
-        let wide = text(&header(&app, 120)[2]);
+        let wide = text(&header(&app, 113)[2]);
         assert!(
             wide.ends_with("pool 3 subs: 3 ok · runway ok · wk 2.6 used · 2.1 left"),
             "{wide}"
@@ -1721,16 +1979,16 @@ mod tests {
         let wider = text(&header(&app, 160)[2]);
         assert!(
             wider.ends_with(
-                "placed automatically   pool 3 subs: 3 ok · runway ok · week 2.6 subs used \
+                "any machine   pool 3 subs: 3 ok · runway ok · week 2.6 subs used \
                  (on pace 2.7) · 2.1 left now"
             ),
             "{wider}"
         );
-        for width in [70, 60, 50] {
+        for width in [70, 60, 50, 43] {
             let line = text(&header(&app, width)[2]);
             assert!(line.chars().count() <= width as usize, "{width}: {line}");
         }
-        assert!(!text(&header(&app, 50)[2]).contains("pool"));
+        assert!(!text(&header(&app, 43)[2]).contains("pool"));
     }
 
     #[test]

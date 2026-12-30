@@ -93,7 +93,7 @@ fun NotificationSettingsContent(
     Toggle(NotifyCategory.NeedsInput.label, prefs.needsInput, Modifier.testTag(notifyToggleTag(NotifyCategory.NeedsInput.key)), enabled = on) {
         onChange(prefs.copy(needsInput = it))
     }
-    hint("A session asks a question or waits for approval. Loud: sound and a banner.")
+    hint("A session asks a question, waits for approval or needs something from you. Loud: sound and a banner.")
     Gap(8)
     Toggle(NotifyCategory.Finished.label, prefs.finished, Modifier.testTag(notifyToggleTag(NotifyCategory.Finished.key)), enabled = on) {
         onChange(prefs.copy(finished = it))

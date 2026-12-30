@@ -12,8 +12,10 @@ import dev.pooltime.core.proto.Repo
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.UpdateProblem
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.ProfileFilterStore
+import dev.pooltime.core.repo.UpdateNoticeStore
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.sessions.DispatchTarget
 import dev.pooltime.core.sessions.ProfileCount
@@ -114,10 +116,24 @@ class ProfilesTest {
         val cache = MemoryFileCache().apply { write("snapshot.json", FleetJson.encodeToString(Snapshot.serializer(), snap)) }
         // Not joined: the list is the cached snapshot and the stream never starts.
         val conn = ConnectionRepository(CredentialStore(MemoryStore())) { _, _, _ -> error("no network in tests") }
-        return SessionsViewModel(SessionsRepository(conn, backgroundScope, cache = cache), store).also { runCurrent() }
+        return SessionsViewModel(SessionsRepository(conn, backgroundScope, cache = cache), store, UpdateNoticeStore(Preferences(MemoryStore()))).also { runCurrent() }
     }
 
     private fun SessionsViewModel.shownIds() = ui.value.sections.flatMap { sec -> sec.sessions.map { it.sessionId } }.toSet()
+
+    @Test
+    fun a_failed_update_shows_until_dismissed() = runTest {
+        val p = UpdateProblem(machine = "mini-2", version = "1.71.0", title = "mini-2: update to 1.71.0 failed")
+        val vm = sessionsVm(twoProfiles.copy(updateProblem = p))
+        assertEquals(p, vm.ui.value.updateProblem)
+        vm.dismissUpdate(p)
+        runCurrent()
+        assertEquals(null, vm.ui.value.updateProblem)
+        // Dismissing one that differs (it went offline, another version) leaves this one to show.
+        vm.dismissUpdate(p.copy(offline = true))
+        runCurrent()
+        assertEquals(p, vm.ui.value.updateProblem)
+    }
 
     @Test
     fun filter_shows_only_that_profile_plus_profileless() = runTest {
@@ -152,6 +168,23 @@ class ProfilesTest {
         vm.setFilter(ProfileFilter.Only("claude-work"))
         runCurrent()
         assertEquals(3, vm.needYouBadge.value)
+    }
+
+    @Test
+    fun automated_sessions_are_in_no_count_and_start_folded_but_a_search_opens_them() = runTest {
+        val tagged = twoProfiles.copy(sessions = twoProfiles.sessions.map { it.copy(automated = dev.pooltime.core.proto.Automated()) })
+        assertEquals(listOf(0 to 0, 0 to 0), profileCounts(tagged).map { it.needYou to it.working })
+        val vm = sessionsVm(tagged)
+        assertEquals(0, vm.needYouBadge.value)
+        val key = "group:Automated"
+        assertEquals(listOf(key), vm.ui.value.sections.map { it.key })
+        assertTrue(key in vm.ui.value.collapsed)
+        vm.setQuery("s:working")
+        runCurrent()
+        assertTrue(key !in vm.ui.value.collapsed)
+        vm.setQuery("")
+        runCurrent()
+        assertTrue(key in vm.ui.value.collapsed)
     }
 
     @Test

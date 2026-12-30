@@ -104,6 +104,9 @@ button {
 button:hover { filter: brightness(1.08); }
 button:disabled { opacity: 0.5; cursor: default; filter: none; }
 button.ghost { background: transparent; color: var(--text); border-color: var(--line); }
+button.danger { background: var(--bad); border-color: var(--bad); }
+.inline .grow { flex: 1; min-width: 0; }
+.inline label.field { width: 72px; color: var(--muted); }
 button.small { padding: 2px 9px; font-size: 12.5px; }
 
 input, select {
@@ -366,6 +369,7 @@ dialog form input { flex: 1; min-width: 200px; }
   .top { flex-wrap: wrap; gap: 8px; padding: 10px 12px; }
   main { padding: 12px; }
   .cards { grid-template-columns: 1fr; }
+  .tabs { flex-basis: 100%; order: 1; overflow-x: auto; }
 }
 
 /* Weekly burn chart (SVG; presentation via classes only, CSP style-src 'self'). */

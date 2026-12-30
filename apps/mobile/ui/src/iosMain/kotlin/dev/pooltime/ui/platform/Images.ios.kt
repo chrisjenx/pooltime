@@ -24,17 +24,27 @@ import org.jetbrains.skia.Codec
 import org.jetbrains.skia.Data
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageInfo
+import org.jetbrains.skia.SamplingMode
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import kotlin.time.TimeSource
 
 /**
  * Skia's codecs: several frames (GIF, animated WebP) animate frame by frame, one decoded ahead of
  * the one shown; one frame is a still image.
  */
-internal actual fun decodePainter(bytes: ByteArray): Painter {
+internal actual fun decodePainter(bytes: ByteArray, maxPixels: Int): Painter {
     val codec = Codec.makeFromData(Data.makeFromBytes(bytes))
     if (codec.frameCount > 1) return SkiaAnimatedPainter(codec)
-    return BitmapPainter(Image.makeFromEncoded(bytes).toComposeImageBitmap())
+    val image = Image.makeFromEncoded(bytes)
+    val pixels = image.width.toDouble() * image.height
+    if (pixels <= maxPixels) return BitmapPainter(image.toComposeImageBitmap())
+    val scale = sqrt(maxPixels / pixels)
+    val small = Bitmap().apply {
+        allocPixels(ImageInfo.makeN32Premul((image.width * scale).roundToInt().coerceAtLeast(1), (image.height * scale).roundToInt().coerceAtLeast(1)))
+    }
+    val done = small.peekPixels()?.let { image.scalePixels(it, SamplingMode.MITCHELL, false) } == true
+    return BitmapPainter((if (done) Image.makeFromBitmap(small) else image).toComposeImageBitmap())
 }
 
 /** Frames of [codec], each for its own duration, looping; decoded while remembered. */

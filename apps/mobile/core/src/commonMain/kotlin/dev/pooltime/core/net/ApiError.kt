@@ -1,5 +1,7 @@
 package dev.pooltime.core.net
 
+import io.ktor.client.network.sockets.ConnectTimeoutException
+
 /** Everything that can go wrong talking to the fleet server, in words a person can act on. */
 sealed class ApiError(message: String, cause: Throwable? = null) : Exception(message, cause) {
     /** No TCP/TLS connection: wrong network, VPN down, server stopped, or a timeout. */
@@ -40,11 +42,16 @@ sealed class ApiError(message: String, cause: Throwable? = null) : Exception(mes
     /** 426: the server speaks another fleet protocol version. */
     class VersionMismatch(detail: String) : ApiError("The fleet server speaks another protocol version: update pooltime or the app. ($detail)")
 
-    /** Any other non-2xx: the server's own `{ "error": ... }` text. */
-    class Server(val status: Int, detail: String) : ApiError(detail)
+    /** Any other non-2xx: the server's own `{ "error": ... }` text, and its `code` when it gave one. */
+    class Server(val status: Int, detail: String, val code: String? = null) : ApiError(detail)
 
     /** A 2xx whose body this build cannot read. */
-    class Decode(cause: Throwable) : ApiError("Could not read the server's answer: ${cause.message}", cause)
+    open class Decode protected constructor(message: String, cause: Throwable?) : ApiError(message, cause) {
+        constructor(cause: Throwable) : this("Could not read the server's answer: ${cause.message}", cause)
+    }
+
+    /** As [Decode], for an answer that must not be repeated anywhere: not even what was wrong with it, which quotes it. */
+    class DecodeQuietly : Decode("Could not read the server's answer", null)
 
     /**
      * The server runs standalone, without a pool (`pooltime server run`). The server's own text says
@@ -63,6 +70,12 @@ fun Throwable.machineOffline(): Boolean = this is ApiError.Server && status == 4
 
 /** Maps a platform network exception to [ApiError]; null when it is not a network failure. */
 expect fun platformNetworkError(e: Throwable): ApiError?
+
+/** Whether [e] is a platform's failure to connect at all, so nothing was sent. */
+expect fun platformNeverConnected(e: Throwable): Boolean
+
+/** Whether nothing of a request that failed with [e] can have reached the server. */
+fun neverConnected(e: Throwable): Boolean = e.causes().any { it is ConnectTimeoutException } || platformNeverConnected(e)
 
 /** Walks the cause chain. */
 internal fun Throwable.causes(): Sequence<Throwable> = generateSequence(this) { it.cause?.takeIf { c -> c !== it } }

@@ -763,7 +763,7 @@ fn logs_request_prints_the_journaled_attempt_chain() {
     let addr = SocketAddr::from(([127, 0, 0, 1], h.port));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    s.write_all(b"GET /v1/nope?state=xyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    s.write_all(b"GET /v1/nope?state=not-to-be-logged HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .unwrap();
     let mut raw = String::new();
     s.read_to_string(&mut raw).unwrap();
@@ -784,7 +784,7 @@ fn logs_request_prints_the_journaled_attempt_chain() {
         "{out}"
     );
     assert!(
-        lines[0].contains("/v1/nope") && !out.contains("xyz"),
+        lines[0].contains("/v1/nope") && !out.contains("not-to-be-logged"),
         "{out}"
     );
     assert_eq!(lines[1], "  (no upstream attempt)", "{out}");
@@ -866,6 +866,38 @@ fn installed_wrapper_finds_its_pool_without_pooltime_home() {
     h.cli(&["disconnect", "claude-work"]).success();
     let s: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
     assert_eq!(s["statusLine"], original);
+}
+
+/// A session under launchd has no locale, and bash then cuts `${bar:0:1}` inside a character.
+#[test]
+fn statusline_scripts_get_a_utf8_locale_when_the_session_has_none() {
+    let h = Home::new();
+    let repo = h.dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    std::fs::write(
+        repo.join("line.sh"),
+        "full='████'; empty='░░░░'; echo \"${full:0:1}${empty:0:3}\"\n",
+    )
+    .unwrap();
+    let line = json!({"statusLine": {"type": "command", "command": "bash \"$CLAUDE_PROJECT_DIR/line.sh\""}});
+    std::fs::write(repo.join(".claude/settings.json"), line.to_string()).unwrap();
+    let run = |locale: Option<(&str, &str)>| {
+        let mut c = h.command(&["statusline", "--project"]);
+        c.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", h.dir.path())
+            .env("CLAUDE_PROJECT_DIR", &repo)
+            .envs(locale)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = procs::spawn(&mut c);
+        child.stdin.take().unwrap().write_all(b"{}").unwrap();
+        child.wait_with_output().unwrap().stdout
+    };
+    assert_eq!(String::from_utf8_lossy(&run(None)), "█░░░\n");
+    // A locale somebody chose stays: the script cuts bytes, as they asked.
+    assert_ne!(run(Some(("LC_ALL", "C"))), "█░░░\n".as_bytes());
 }
 
 /// Run `args` in `h` with `input` on stdin; (success, stdout, stderr).
@@ -1087,8 +1119,8 @@ fn a_pool_on_another_machine_is_managed_with_its_remote_admin_key() {
     assert!(!saved.exists());
 }
 
-/// The owner's report: through a relay (a pool answers here, but not this machine's), `accounts
-/// remove` asked "Remove account ...?" and only then failed. It must fail first, and say why.
+/// Through a relay (a pool answers here, but not this machine's), `accounts
+/// remove` once asked "Remove account ...?" and only then failed. It must fail first, and say why.
 #[test]
 fn a_pool_that_refuses_this_machines_key_fails_before_any_question() {
     let host = Home::new();
@@ -1262,4 +1294,272 @@ fn enable_with_any_warns_that_this_machines_key_counts_from_anywhere() {
     host.cli(&["remote-admin", "enable", "--allow-from", "private"])
         .success()
         .stdout(predicate::str::contains("WARNING").not());
+}
+
+/// A pool with a fleet server inside it (`[fleet]`), and that server's URL.
+fn home_with_fleet(upstream: &str) -> (Home, String) {
+    let h = Home::with_upstream(upstream);
+    let port = free_port();
+    let cfg =
+        h.config() + &format!("\n[fleet]\nenabled = true\nbind = \"127.0.0.1\"\nport = {port}\n");
+    std::fs::write(h.pt().join("config.toml"), cfg).unwrap();
+    (h, format!("https://127.0.0.1:{port}"))
+}
+
+/// The relay a fleet machine's agent serves, as its profiles name it.
+const RELAY: &str = "http://127.0.0.1:3466";
+
+/// Point the Claude Code profile in `m`'s `name` folder at the pool at `url`.
+fn point_profile(m: &Home, name: &str, url: &str) {
+    let dir = m.dir.path().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = json!({"env": {"ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": "t"}});
+    std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+}
+
+/// List the profile in `m`'s `name` folder as one of the pool on `m`.
+fn own_profile(m: &Home, id: &str, name: &str) {
+    let dir = m.dir.path().join(name);
+    let cfg = m.config()
+        + &format!(
+            "\n[[profiles]]\nid = \"{id}\"\nsettings_dir = \"{}\"\n",
+            dir.display()
+        );
+    std::fs::write(m.pt().join("config.toml"), cfg).unwrap();
+}
+
+/// A fleet machine: its agent is on `agent_server`, its profiles use the agent's relay, and it
+/// has a view of `host`'s fleet server. `pool_port`: where it looks for a pool of its own.
+fn fleet_machine(host: &Home, admin: bool, agent_server: &str, pool_port: u16) -> Home {
+    let m = Home::new();
+    std::fs::write(m.pt().join("config.toml"), format!("port = {pool_port}\n")).unwrap();
+    let mut add = vec!["server", "add-view", "desk"];
+    if admin {
+        add.push("--admin");
+    }
+    let code = stdout_of(&host.cli(&add).success());
+    m.cli(&["view", "join", code.trim()]).success();
+    std::fs::write(
+        m.pt().join("fleet/agent.toml"),
+        format!(
+            "server = \"{agent_server}\"\ntoken = \"t\"\nmachine = \"mini\"\ncert = \"none.pem\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(m.pt().join("run")).unwrap();
+    // A key of a pool that ran here once, or (not an admin's machine) none.
+    if admin {
+        std::fs::write(m.pt().join("run/mgmt.key"), "ab".repeat(32)).unwrap();
+    }
+    point_profile(&m, ".claude", RELAY);
+    let records = json!({"profiles": [
+        {"id": "default", "settings_dir": m.dir.path().join(".claude"), "base_url": RELAY}
+    ]});
+    std::fs::write(m.pt().join("run/remote-profiles.json"), records.to_string()).unwrap();
+    m
+}
+
+/// Issue 436: the profiles use the pool in the fleet server (through the agent's relay) and this
+/// machine has an admin view of that server, so `accounts login` signs in there, whether a
+/// tunnel to a pool answers on this machine's pool port or nothing does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_goes_to_the_fleet_servers_pool_with_an_admin_view() {
+    for tunnel in [true, false] {
+        let fake = fake_signin_upstream().await;
+        tokio::task::block_in_place(|| {
+            let (host, server) = home_with_fleet(&fake.url());
+            let _d = host.serve();
+            let port = if tunnel { host.port } else { free_port() };
+            let m = fleet_machine(&host, true, &server, port);
+            // `agent join` leaves the entry of a profile that was on a pool here before.
+            own_profile(&m, "default", ".claude");
+            let args = ["accounts", "login", "work", "--email", EMAIL];
+            let (ok, out, url) = headless_login(&m, &args);
+            assert_signed_in(&host, &fake, ok, &out, &url);
+            assert!(out.contains("pooltime view login"), "says where: {out}");
+            assert!(!m.pt().join("accounts/work").exists(), "nothing made here");
+
+            // The sign-in callback would listen on the server's machine.
+            let (ok, _, err) =
+                cli_with_input(&m, &[&args[..], &["--mode", "callback"]].concat(), "");
+            assert!(!ok);
+            assert!(err.contains("--mode paste"), "{err}");
+
+            // `relogin` picks the accounts of the same pool.
+            let (ok, out, err) = cli_with_input(&m, &["accounts", "relogin", "--dead"], "");
+            assert!(ok, "{out}{err}");
+            assert!(out.contains("no accounts to re-login"), "{out}");
+            assert!(err.contains("the pool in the fleet server"), "{err}");
+        });
+    }
+}
+
+/// A machine with a pool of its own too (a profile is on it): which pool an account belongs to
+/// isn't certain, so nothing is signed in while its own pool is down. Where the profiles point
+/// now counts, not the record of the remote ones, which can be out of date.
+#[test]
+fn login_never_picks_the_fleets_pool_on_a_machine_with_its_own() {
+    let (host, server) = home_with_fleet(DEAD_UPSTREAM);
+    let _d = host.serve();
+    // Another profile is on the pool here; the recorded one is back on it; or that one is, and
+    // only its settings say so.
+    for (id, name, listed) in [
+        ("claude-own", ".claude-own", true),
+        ("default", ".claude", true),
+        ("default", ".claude", false),
+    ] {
+        let m = fleet_machine(&host, true, &server, free_port());
+        point_profile(&m, name, "http://127.0.0.1:3460");
+        if listed {
+            own_profile(&m, id, name);
+        }
+        for args in [
+            &["accounts", "login", "work"][..],
+            &["accounts", "relogin", "--dead"],
+        ] {
+            let (ok, out, err) = cli_with_input(&m, args, "");
+            assert!(!ok, "{out}{err}");
+            assert!(err.contains("no pool runs on this machine"), "{err}");
+        }
+        host.cli(&["server", "revoke", "desk"]).success();
+    }
+    let out = stdout_of(&host.cli(&["accounts", "list"]).success());
+    assert!(out.contains("no accounts"), "{out}");
+}
+
+/// `pooltime keys` on a machine that has only an admin view: the fleet's pool, also when a profile
+/// uses a gateway elsewhere or none does; never while one uses a pool on this machine.
+#[test]
+fn keys_go_through_the_admin_view_whatever_other_gateway_a_profile_uses() {
+    let (host, server) = home_with_fleet(DEAD_UPSTREAM);
+    let _d = host.serve();
+    let m = fleet_machine(&host, true, &server, free_port());
+    for (i, url) in [None, Some("https://gateway.example.com")]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(url) = url {
+            point_profile(&m, ".claude", url);
+        }
+        let name = format!("ci-{i}");
+        let (ok, out, err) = cli_with_input(&m, &["keys", "add", &name], "");
+        assert!(ok, "{out}{err}");
+        assert!(
+            out.starts_with("ptc_") && out.trim().len() == 68,
+            "only the key"
+        );
+        assert!(err.contains("the pool in the fleet server"), "{err}");
+        let (ok, out, err) = cli_with_input(&m, &["keys", "list"], "");
+        assert!(ok && out.contains(&name), "{out}{err}");
+        let (ok, out, err) = cli_with_input(&m, &["keys", "remove", &name, "--yes"], "");
+        assert!(ok, "{out}{err}");
+    }
+    // Not a fleet machine at all: only the view.
+    let bare = fleet_machine(&host, true, &server, free_port());
+    for f in ["fleet/agent.toml", "run/remote-profiles.json"] {
+        std::fs::remove_file(bare.pt().join(f)).unwrap();
+    }
+    let (ok, out, err) = cli_with_input(&bare, &["keys", "list"], "");
+    assert!(ok && out.contains("no client keys"), "{out}{err}");
+    let refused = |m: &Home, why: &str| {
+        let (ok, out, err) = cli_with_input(m, &["keys", "add", "ci"], "");
+        assert!(!ok && out.is_empty(), "{err}");
+        assert!(err.contains(why), "{err}");
+    };
+    point_profile(&m, ".claude", "http://127.0.0.1:3460");
+    refused(&m, "uses another one, at http://127.0.0.1:3460");
+    // The relay leads to another fleet server than the view's.
+    let other = fleet_machine(&host, true, "https://fleet.example.com:3470", free_port());
+    refused(&other, "uses another one, at http://127.0.0.1:");
+    // A view that is no admin's.
+    let plain = fleet_machine(&host, false, &server, free_port());
+    refused(&plain, "can't manage client keys through the fleet server");
+    let out = stdout_of(&host.cli(&["keys", "list"]).success());
+    assert!(out.contains("no client keys"), "{out}");
+}
+
+/// The right fleet server, but it can't be used: say why, not only what to set up.
+#[test]
+fn login_says_why_the_fleet_server_was_no_use() {
+    let (host, server) = home_with_fleet(DEAD_UPSTREAM);
+    let served = host.serve();
+    let m = fleet_machine(&host, true, &server, free_port());
+    drop(served);
+    let (ok, out, err) = cli_with_input(&m, &["accounts", "login", "work"], "");
+    assert!(!ok, "{out}{err}");
+    assert!(
+        err.contains(&format!(
+            "can't sign in through the fleet server at {server}"
+        )),
+        "{err}"
+    );
+}
+
+/// Without a view that is an admin of the server this machine's inference goes to, `accounts
+/// login` only says what to run, and never names this machine as the other one.
+#[test]
+fn a_refused_login_points_at_the_view_and_never_at_loopback() {
+    let (host, server) = home_with_fleet(DEAD_UPSTREAM);
+    let _d = host.serve();
+    let elsewhere = "https://fleet.example.com:3470";
+    for (admin, agent_server) in [(false, server.as_str()), (true, elsewhere)] {
+        for port in [host.port, free_port()] {
+            let m = fleet_machine(&host, admin, agent_server, port);
+            let (ok, out, err) = cli_with_input(&m, &["accounts", "login", "work"], "");
+            assert!(!ok, "{out}{err}");
+            assert!(err.contains("`pooltime view login NAME`"), "{err}");
+            assert!(err.contains("pooltime server promote desk"), "{err}");
+            assert!(
+                err.contains("pool use-remote http://<pool-host>:3460 --ssh <pool-host>"),
+                "{err}"
+            );
+            assert!(!err.contains("--ssh 127.0.0.1"), "{err}");
+            // The right server, but no admin view: the server's own reason.
+            assert_eq!(err.contains("needs a admin token"), !admin, "{err}");
+            host.cli(&["server", "revoke", "desk"]).success();
+        }
+    }
+    let out = stdout_of(&host.cli(&["accounts", "list"]).success());
+    assert!(out.contains("no accounts"), "{out}");
+}
+
+/// The ids in `h`'s record of profiles pointed at a remote pool.
+fn recorded_ids(h: &Home) -> Vec<String> {
+    let Ok(text) = std::fs::read(h.pt().join("run/remote-profiles.json")) else {
+        return Vec::new();
+    };
+    let v: Value = serde_json::from_slice(&text).unwrap();
+    let ids = v["profiles"].as_array().unwrap().iter();
+    ids.map(|p| p["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// Issue 441: one profile that can't be moved doesn't keep the record of the ones that were.
+#[test]
+fn a_moved_profile_loses_its_remote_record_when_another_one_fails() {
+    let h = Home::new();
+    let _d = h.serve();
+    let ids = ["claude-a", "claude-b"];
+    let mut list = Vec::new();
+    for id in ids {
+        let name = format!(".{id}");
+        point_profile(&h, &name, RELAY);
+        list.push(json!({"id": id, "settings_dir": h.dir.path().join(&name), "base_url": RELAY}));
+    }
+    let records = json!({ "profiles": list }).to_string();
+    std::fs::write(h.pt().join("run/remote-profiles.json"), records).unwrap();
+    let broken = h.dir.path().join(".claude-b/settings.json");
+    std::fs::write(&broken, "{broken").unwrap();
+    h.cli(&["connect", "--local", "claude-a", "claude-b"])
+        .failure()
+        .stderr(predicate::str::contains("claude-b"));
+    let a = settings_of(&h.dir.path().join(".claude-a"));
+    let here = format!("http://127.0.0.1:{}", h.port);
+    assert_eq!(a["env"]["ANTHROPIC_BASE_URL"], here);
+    assert_eq!(recorded_ids(&h), ["claude-b"], "b never moved");
+
+    // Tried again once it can be read.
+    point_profile(&h, ".claude-b", RELAY);
+    h.cli(&["connect", "--local", "claude-a", "claude-b"])
+        .success();
+    assert!(recorded_ids(&h).is_empty());
 }

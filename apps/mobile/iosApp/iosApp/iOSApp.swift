@@ -57,6 +57,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         #endif
     }
 
+    /// A background push from the fleet server (`content-available`): a `clear` removes the
+    /// session's notification once it no longer waits, or every Finished one when the owner is back
+    /// at a view (docs/push.md). iOS throttles these, so it is best effort.
+    func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any], fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
+        _ = IosNotifier.companion.handleRemote(userInfo: userInfo)
+        completionHandler(.noData)
+    }
+
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         // Nothing is shown while the app is open (a remote push arriving then, or a local one posted
         // just before the app came forward): the list already shows it, and the app gives its own

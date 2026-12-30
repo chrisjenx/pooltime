@@ -7,7 +7,7 @@ mod connect;
 mod fable_cache;
 pub mod mcp;
 pub mod mcp_oauth;
-mod pins;
+pub(crate) mod pins;
 mod profile;
 pub mod remote;
 pub mod repo_statusline;
@@ -22,10 +22,10 @@ pub use connect::{
     spawn_profile_sync, sync_once, SYNC_INTERVAL,
 };
 pub use fable_cache::rewrite_fable_rows;
-pub use pins::{derive_pins, max_context, newest_fable, newest_of_family, Newest};
+pub use pins::{max_context, newest_fable, newest_of_family, Newest};
 pub use profile::{discover, Profile};
 pub use safe_write::{patch_json, patch_json_keys, patch_json_mode};
 pub(crate) use safe_write::{read_top_key, read_top_key_checked};
 pub use scrub::{scrub_legacy_pins, scrub_managed_context};
-pub use settings_env::{apply, clear, is_connected, EnvBlock, Pin, Pins, MANAGED_KEYS};
+pub use settings_env::{apply, clear, drop_old_pins, is_connected, EnvBlock, MANAGED_KEYS};
 pub use snapshot::snapshot_path;

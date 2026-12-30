@@ -1,0 +1,21 @@
+Placeholders and well-known values that must pass.
+/Users/me/git/app and /home/user/.pooltime and /home/me and ~/git/app and $HOME/.claude
+/Users/laptop-user2/x /home/runner/work /home/linuxbrew/.linuxbrew/bin
+user@example.com, acct-a@example.org, ops@mini-1.example.lan, a@b.test, x@y.invalid
+Co-Authored-By: Claude <noreply@anthropic.com>, 1234+someone@users.noreply.github.com
+git@github.com:acme/app.git and ssh://git@github.com/acme/app
+crate@1.2.3, @anthropic-ai/claude-code, @media screen
+192.0.2.10 198.51.100.7 203.0.113.9 127.0.0.1 0.0.0.0 8.8.8.8 172.32.0.1 100.128.0.1
+networks 10.0.0.0/8 172.16.0.0/12 192.168.1.0/24 100.64.0.0/10 and 192.168.0.0
+the example tailnet address 100.64.0.10 and the emulator host 10.0.2.2
+version 10.2.3.4.5 is not an address
+00:00:5e:00:53:01 ff:ff:ff:ff:ff:ff 12:34:56 2026-12-19 aa:bb:cc:dd:ee:ff:00:11
+eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJGQUtFIn0.FAKEsignatureFAKE
+commit 4f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39
+sha256 1606059b7bb098996888eecea802d3bdacd6c12c44f2faa8b9515ab622389b6c
+uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+"integrity": "sha512-q8Zr2Lk9Xw3Vb7Nm1Pt5Yc6Hd4q8Zr2Lk9Xw3Vb7Nm1Pt5Yc6Hd4=="
+ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/
+docs/superpowers/specs/assets/2026-12-15-assistant-prototype.html
+a_very_long_rust_identifier_without_any_digits_in_it
+the router at 10.20.30.40 # pooltime-allow-private: a documented example

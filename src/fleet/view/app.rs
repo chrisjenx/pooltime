@@ -6,27 +6,38 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 
-use super::assistant::{self, Scope};
 use super::input::Input;
 use super::model::{
-    command_suggestions, entries, file_suggestions, mention_suggestions, move_phase, pick_repo,
-    session_repo, step_words, word_at, Entry, Filter, GroupKey, Head, MovePhase, NewSession,
-    ProfileFilter, RowId, Suggestion, Targets, ViewMode,
+    command_suggestions, entries, file_suggestions, mention_suggestions, move_landed, move_phase,
+    move_under_way, pick_repo, session_repo, step_words, word_at, Entry, Filter, GroupKey, Head,
+    MovePhase, NewSession, ProfileFilter, RowId, Suggestion, Targets, ViewMode,
 };
-use crate::config::{Care, Level};
-use crate::fleet::proto::{capability, server_capability, FleetSession, SessionInfo, Snapshot};
+use super::relay::End;
+use crate::fleet::proto::{
+    capability, placement_rule, server_capability, Automated, FleetSession, MachineLocation,
+    Placement, SessionInfo, SessionState, Snapshot, StartOn,
+};
+use crate::fleet::server::placement::{
+    choose, default_target, parse_target, Candidate, PlacementError, Request, Target, Weights, Work,
+};
+use crate::fleet::server::registry::named;
 use crate::util::now_ms;
 
 const STATUS_SHOWN: Duration = Duration::from_secs(6);
 /// How long a session of an offline machine is waited for before the view gives up opening it.
 pub const WAIT_OPEN_FOR: Duration = Duration::from_secs(10 * 60);
+/// A move first seen this soon after leaving its session closed it: the view waits to reopen it
+/// on its new machine.
+pub const LEFT_INTO_MOVE: Duration = Duration::from_secs(10);
+/// How long a moving session waited for may drop out of the list before the wait gives up.
+const MOVE_UNLISTED_FOR: Duration = Duration::from_secs(30);
 /// How long a first ctrl+x (or Esc on typed text) waits for the second.
 const CONFIRM_WINDOW: Duration = Duration::from_millis(1500);
 /// How long a new session to open waits to be listed when its answer did not carry its row
 /// (an older agent or server).
 const ATTACH_WAIT: Duration = Duration::from_secs(30);
 /// How long a change the server has not confirmed yet overrides the snapshots.
-const GRACE: Duration = Duration::from_secs(5);
+pub(super) const GRACE: Duration = Duration::from_secs(5);
 /// How long a removed session stays hidden while the fleet catches up.
 const REMOVE_GRACE: Duration = Duration::from_secs(20);
 /// How long the cursor goes back to a session that briefly dropped out of the list.
@@ -35,6 +46,8 @@ const DISPLACED_FOR: Duration = Duration::from_secs(60);
 /// after this long or this many keys.
 const REPLY_MAX_AGE: Duration = Duration::from_secs(1);
 const REPLY_MAX_KEYS: usize = 256;
+/// How many sessions leaving goes back through, after as many clicks on links to sessions.
+const TRAIL_MAX: usize = 10;
 /// The id prefix of the rows new sessions show under until the fleet lists them; each row adds
 /// its dispatch's `client_ref`.
 pub const STARTING_ID: &str = "\u{2}starting";
@@ -100,49 +113,23 @@ pub enum Action {
     Stop(FleetSession),
     Remove(Vec<FleetSession>),
     Pin(FleetSession, bool),
+    /// Restart it on its machine's installed Claude Code.
+    Respawn(FleetSession),
     Rename(FleetSession, String),
+    /// Tag the session automated (`true`) or untag it.
+    Automated(FleetSession, bool),
     /// New `stateOrder` stamps, one per session.
     Reorder(Vec<(FleetSession, u64)>),
-    /// Move a pinned session to this place in its machine's pin list.
+    /// Move a pinned session to this place among the pins.
     MovePin(FleetSession, u32),
+    /// Allow or deny a permission prompt of the session so named.
+    Prompt(super::allow::Answer, String),
     /// The text and the pasted images it refers to.
     Reply(FleetSession, String, Vec<(u32, PathBuf)>),
     /// Ctrl+V: read an image from the clipboard into what is being typed ([`App::add_image`]).
     PasteImage,
     /// A clicked PR number: open it in the browser.
     OpenUrl(String),
-    /// Assistant mode: the owner's own answer to an item; `force` sends it although the server
-    /// found the session had moved on (only after the owner confirmed).
-    AssistantAnswer {
-        id: i64,
-        text: String,
-        force: bool,
-    },
-    /// Set (not clear) a level or a care of a project or session.
-    AssistantSetting {
-        scope: Scope,
-        level: Option<Level>,
-        care: Option<Care>,
-    },
-    AssistantPause(bool),
-    /// Take a session over (`on`) or hand it back.
-    AssistantDriving {
-        session_id: String,
-        on: bool,
-    },
-    AssistantDismiss(i64),
-    /// Keep a sent reply, or call a would-reply right.
-    AssistantConfirm(i64),
-    /// Dismiss a project's level suggestion.
-    AssistantDismissSuggestion {
-        profile: String,
-        project: String,
-    },
-    AssistantUndo(i64),
-    AssistantWrong {
-        id: i64,
-        text: Option<String>,
-    },
     /// Move a session to `to`: a machine, `@remote` or `@local` (ctrl+g).
     Move {
         session: FleetSession,
@@ -163,13 +150,42 @@ pub struct MovePick {
     pub index: usize,
 }
 
-/// One line of the [`MovePick`]: what it says and does.
+/// The ctrl+o picker: where new sessions go. It holds the row it is on by what it sets, so a
+/// machine coming or going while it is open doesn't move it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacePick {
+    /// As [`App::place`].
+    pub on: Option<String>,
+    /// The session whose peek box was open: it opens again, with its half-typed reply, once
+    /// this closes, while that session is still the selected one.
+    peek: Option<String>,
+}
+
+/// Where the next new session goes ([`App::destination`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Destination {
+    /// What is sent: a machine, `@remote` or `@local`; `None` leaves it to the fleet's default.
+    pub sent: Option<String>,
+    /// How it is said: a machine, `@remote` or `@local`; `None` is any machine.
+    pub place: Option<String>,
+    /// The machine the server would most likely pick, when `place` doesn't name one.
+    pub likely: Option<String>,
+    /// Why it goes there, in brackets.
+    pub note: Option<String>,
+    /// It isn't where the owner would expect: said before Enter.
+    pub warning: Option<String>,
+    /// From an `@word` in the typed text.
+    pub mention: bool,
+}
+
+/// One line of the [`MovePick`] or the [`PlacePick`]: what it says and does.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MoveChoice {
     pub label: String,
     /// Where it would land and how loaded that is (the placement summary), or why not.
     pub detail: String,
-    /// The target sent (`mini-1`, `@remote`), or `None` for the abort.
+    /// The target sent (`mini-1`, `@remote`), or `None` for the abort (in the ctrl+o picker, for
+    /// the fleet's default).
     pub to: Option<String>,
 }
 
@@ -180,6 +196,8 @@ pub enum Pointer {
     Row(RowId),
     /// A PR number, with its link.
     Link(String),
+    /// A choice under a permission prompt.
+    Ask(super::allow::Choice),
     Nothing,
 }
 
@@ -187,10 +205,10 @@ pub enum Pointer {
 pub struct Status {
     pub text: String,
     pub error: bool,
-    at: Instant,
+    pub(super) at: Instant,
 }
 
-/// [`App::wait_to_open`]'s wait.
+/// [`App::wait_to_open`]'s and [`App::wait_for_move`]'s wait.
 struct WaitOpen {
     id: String,
     machine: String,
@@ -198,6 +216,11 @@ struct WaitOpen {
     since: Instant,
     /// What the status line shows while waiting.
     status: Status,
+    /// Waiting for the session's move to land (not for its machine to come back): no time limit
+    /// while it is under way.
+    moving: bool,
+    /// When a snapshot last listed the session.
+    seen: Instant,
 }
 
 /// A new session the fleet does not list yet.
@@ -301,8 +324,47 @@ impl Awaited {
     }
 }
 
+/// Add the image at `path` to what is typed in `input`, whose images are `images`.
+fn put_image(input: &mut Input, images: &mut Vec<(u32, PathBuf)>, path: PathBuf) {
+    if input.is_empty() {
+        images.clear();
+    }
+    let id = images.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
+    images.push((id, path));
+    for c in format!("[Image #{id}] ").chars() {
+        input.insert(c);
+    }
+}
+
+/// The edit that `key` is, but for a character typed.
+pub(super) fn edit_op(key: KeyEvent) -> Option<fn(&mut Input)> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let word = ctrl || alt;
+    Some(match key.code {
+        KeyCode::Char('w') if ctrl => Input::delete_word_back,
+        KeyCode::Char('u') if ctrl => Input::delete_to_start,
+        KeyCode::Char('k') if ctrl => Input::delete_to_end,
+        KeyCode::Char('y') if ctrl => Input::yank,
+        KeyCode::Char('a') if ctrl => Input::home,
+        KeyCode::Char('e') if ctrl => Input::end,
+        KeyCode::Char('b') if alt => Input::word_left,
+        KeyCode::Char('f') if alt => Input::word_right,
+        KeyCode::Left if word => Input::word_left,
+        KeyCode::Right if word => Input::word_right,
+        KeyCode::Left => Input::left,
+        KeyCode::Right => Input::right,
+        KeyCode::Home => Input::home,
+        KeyCode::End => Input::end,
+        KeyCode::Backspace if word => Input::delete_word_back,
+        KeyCode::Backspace => Input::backspace,
+        KeyCode::Delete => Input::delete,
+        _ => return None,
+    })
+}
+
 /// Whether `at` was less than `window` before `now`.
-fn within(at: Option<Instant>, now: Instant, window: Duration) -> bool {
+pub(super) fn within(at: Option<Instant>, now: Instant, window: Duration) -> bool {
     at.is_some_and(|at| now.duration_since(at) < window)
 }
 
@@ -338,49 +400,97 @@ struct FileLookups {
 
 /// Changes shown before the fleet reports them, each until a snapshot agrees or `GRACE` ends.
 #[derive(Default)]
-struct Pending {
+pub(super) struct Pending {
     pins: HashMap<String, (bool, Instant)>,
+    /// The tag wanted, and the one it replaces (put back when the fleet refuses).
+    automated: HashMap<String, (Option<Automated>, Instant)>,
+    untagged: HashMap<String, Option<Automated>>,
     names: HashMap<String, (String, Instant)>,
     orders: HashMap<String, (u64, Instant)>,
     pin_orders: HashMap<String, (u32, Instant)>,
     stopped: HashMap<String, Instant>,
-    removed: HashMap<String, Instant>,
+    pub(super) removed: HashMap<String, Instant>,
+}
+
+impl Pending {
+    /// Nothing is shown that the fleet may not have yet.
+    fn settled(&self, now: Instant) -> bool {
+        fn old<T>(all: &HashMap<String, (T, Instant)>, now: Instant) -> bool {
+            all.values().all(|(_, at)| !within(Some(*at), now, GRACE))
+        }
+        let over = |all: &HashMap<String, Instant>, grace| {
+            all.values().all(|at| !within(Some(*at), now, grace))
+        };
+        old(&self.pins, now)
+            && old(&self.automated, now)
+            && old(&self.names, now)
+            && old(&self.orders, now)
+            && old(&self.pin_orders, now)
+            && over(&self.stopped, GRACE)
+            && over(&self.removed, REMOVE_GRACE)
+    }
 }
 
 pub struct App {
     pub snap: Snapshot,
     pub connected: bool,
+    /// The fleet server's latest list is one that this version can't read.
+    pub(super) unreadable: bool,
     /// The cursor: a session or a group header.
     pub selected: Option<RowId>,
     pub input: Input,
     pub finding: bool,
     pub filter_text: Input,
     pub peek: bool,
-    /// The reply typed in the peek box.
+    /// The permission prompt in the peek box's place ([`super::allow`]).
+    pub ask: Option<super::allow::Ask>,
+    /// The prompts that wait, in the order they came up here, and those of them that are over.
+    pub(super) ask_known: Vec<String>,
+    /// The folders each session was seen to work in ([`super::allow::place`]).
+    pub(super) ask_places: HashMap<String, HashSet<String>>,
+    pub(super) ask_done: HashSet<String>,
+    /// How many answers went out to a prompt, of those that nobody knows the fate of.
+    pub(super) ask_out: HashMap<String, usize>,
+    /// The prompts an answer is on its way to.
+    pub(super) ask_flying: HashSet<String>,
+    /// The boxes that were left with one on its way, by their prompt.
+    pub(super) ask_left: HashMap<String, super::allow::Ask>,
+    /// Since when what a prompt asks is being fetched.
+    pub(super) ask_fetch: Option<Instant>,
+    /// The reply typed in the peek box, of the session under the cursor ([`super::replies`]).
     pub reply: Input,
+    pub(super) replies: super::replies::Replies,
     /// The list row under the mouse pointer.
     pub hover: Option<RowId>,
     /// Images pasted into the new-session prompt and into the reply, by id.
     input_images: Vec<(u32, PathBuf)>,
-    reply_images: Vec<(u32, PathBuf)>,
+    pub(super) reply_images: Vec<(u32, PathBuf)>,
     /// The session being renamed, and the name so far. Snapshots never touch it: what is typed
     /// stays, even when the session renames itself meanwhile.
     pub renaming: Option<(String, Input)>,
     /// The ctrl+g picker, while open.
     pub move_pick: Option<MovePick>,
+    pub place_pick: Option<PlacePick>,
     /// The name the rename started from: Enter on it unchanged renames nothing.
     rename_from: String,
     pub help: bool,
     pub mode: ViewMode,
-    /// The assistant's data and the Assistant mode's state; idle while the server has it off.
-    pub assistant: assistant::State,
+    /// What sessions told their owner, and what of it was seen here.
+    pub news: super::news::Board,
+    /// The news the list has on screen.
+    pub reading: super::news::Reading,
     pub collapsed: HashSet<GroupKey>,
     pub status: Option<Status>,
     pub tick: u64,
     /// Rows a page key moves; the event loop sets it from the list height.
     pub page: usize,
+    /// The machines screen's first line shown, and how far it can go (set by the event loop).
+    pub machines_scroll: usize,
+    pub machines_overflow: usize,
     /// The terminal's width, which the prompt and reply wrap at; the event loop sets it.
     pub width: u16,
+    /// The installed pooltime, once it is newer than this one.
+    pub(super) newer: Option<super::upgrade::Newer>,
     /// The header's pool line, once the pool answered.
     pub pool: Option<super::pool::Pool>,
     /// Claude Code's version on this machine, until the snapshot reports one.
@@ -389,9 +499,11 @@ pub struct App {
     pub cleared: bool,
     /// A session being opened (name, machine), shown while it starts.
     pub opening: Option<(String, String)>,
-    /// Base of links to remote files ([`super::links::serve`]); none when it could not start.
-    pub links: Option<String>,
-    /// Where new sessions go (ctrl+o); `None` lets the server place them.
+    /// The link server for remote sessions' files ([`super::links::serve`]); none when it could
+    /// not start.
+    pub links: Option<super::links::Links>,
+    /// Where new sessions go (ctrl+o): a machine, `@remote` or `@local`; `None` is the fleet's
+    /// default. Kept between runs; the header shows it beside the default.
     pub place: Option<String>,
     /// The GitHub project (and folder in it) the view was started in: where new sessions go
     /// when the prompt names no repo.
@@ -413,7 +525,11 @@ pub struct App {
     /// latest: when the session's id leaves the list and the same job turns up under another id (an older agent changes a resumed
     /// session's id when it wakes up), the cursor follows it.
     selected_job: Option<SelectedJob>,
-    pending: Pending,
+    pub(super) pending: Pending,
+    /// The flags the owner dismissed, until the fleet lists them no more ([`super::flags`]).
+    pub(super) dismissals: Vec<super::flags::Dismissal>,
+    /// The dismissals the server has not answered, or refused.
+    pub(super) dismissing: Vec<super::flags::Dismissing>,
     /// This machine's name in the fleet, from its own agent config: never taken from a report.
     agent_machine: Option<String>,
     armed: Option<(Vec<String>, Instant)>,
@@ -425,6 +541,13 @@ pub struct App {
     /// again, unless Esc, opening something else, or [`WAIT_OPEN_FOR`] stops the wait. Its
     /// status shows meanwhile.
     waiting_open: Option<WaitOpen>,
+    /// The session to open next: a clicked link's, or the one gone back to.
+    linked: Option<Linked>,
+    /// The sessions that links were clicked in on the way to the one being opened, oldest first:
+    /// leaving it goes back to the last. Set only by [`App::open_linked`].
+    pub(super) trail: Vec<String>,
+    /// The session an attach just ended on, and when: a move first seen soon after closed it.
+    left: Option<(String, Instant)>,
     /// New sessions shown (and selectable) before the fleet lists them.
     starting: Vec<Starting>,
     /// Sessions a start took by name ([`Starting::likely`]), so no later start takes them too.
@@ -436,6 +559,15 @@ pub struct App {
     pending_select: Option<Awaited>,
     swallow: Option<Swallow>,
     files: FileLookups,
+}
+
+/// See [`App::linked`].
+#[derive(Debug, PartialEq)]
+struct Linked {
+    id: String,
+    trail: Vec<String>,
+    /// By a click, not on the way back.
+    clicked: bool,
 }
 
 /// The cursor's session as of the snapshot before the latest ([`App::same_job`]).
@@ -452,26 +584,41 @@ impl App {
         App {
             snap: Snapshot::default(),
             connected: false,
+            unreadable: false,
             selected: None,
             input: Input::default(),
             finding: false,
             filter_text: Input::default(),
             peek: false,
+            ask: None,
+            ask_known: Vec::new(),
+            ask_places: HashMap::new(),
+            ask_done: HashSet::new(),
+            ask_out: HashMap::new(),
+            ask_flying: HashSet::new(),
+            ask_left: HashMap::new(),
+            ask_fetch: None,
             reply: Input::default(),
+            replies: Default::default(),
             hover: None,
             input_images: Vec::new(),
             reply_images: Vec::new(),
             renaming: None,
             move_pick: None,
+            place_pick: None,
             rename_from: String::new(),
             help: false,
             mode: ViewMode::default(),
-            assistant: assistant::State::default(),
-            collapsed: HashSet::new(),
+            news: Default::default(),
+            reading: Default::default(),
+            collapsed: HashSet::from([GroupKey::State(super::model::Group::Automated)]),
             status: None,
             tick: 0,
             page: 10,
+            machines_scroll: 0,
+            machines_overflow: 0,
             width: 80,
+            newer: None,
             pool: None,
             local_cc: None,
             cleared: false,
@@ -486,12 +633,17 @@ impl App {
             displaced: None,
             selected_job: None,
             pending: Pending::default(),
+            dismissals: Vec::new(),
+            dismissing: Vec::new(),
             agent_machine,
             armed: None,
             esc_armed: None,
             quit_armed: None,
             pending_attach: None,
             waiting_open: None,
+            linked: None,
+            trail: Vec::new(),
+            left: None,
             starting: Vec::new(),
             taken_by_name: HashMap::new(),
             ref_prefix: format!("v{:08x}", rand::random::<u32>()),
@@ -502,11 +654,88 @@ impl App {
         }
     }
 
+    /// The owner is at the list with nothing typed, open, said or waited for: the view can start
+    /// itself again without them losing anything ([`super::upgrade`]).
+    pub(super) fn settled(&self, now: Instant) -> bool {
+        let on_list = matches!(self.mode, ViewMode::State | ViewMode::Folder);
+        // A reply that was begun goes over ([`Self::kept`]) once its box is closed.
+        let typing = !self.input.is_empty() || self.finding || self.renaming.is_some();
+        let open = self.peek || self.help || self.move_pick.is_some() || self.place_pick.is_some();
+        let asked = !self.armed(now).is_empty()
+            || self.esc_armed(now)
+            || within(self.quit_armed, now, CONFIRM_WINDOW)
+            || self.status_now(now).is_some();
+        let opening = self.pending_attach.is_some()
+            || self.pending_select.is_some()
+            || self.waiting_open.is_some()
+            || self.linked.is_some()
+            || !self.starting.is_empty()
+            || self.reply_going()
+            || within(self.left.as_ref().map(|(_, at)| *at), now, LEFT_INTO_MOVE);
+        // Without a connection the sessions stay listed, which they would not after a restart. A
+        // server upgraded too may send lists that only the new version reads.
+        let listed = self.connected || self.unreadable;
+        // What was seen is told to the server first, unless that may be too new to take it.
+        let told = self.unreadable || self.news.all_told();
+        let in_browser = self.links.as_ref().is_some_and(|l| l.in_use(now));
+        listed
+            && self.ask_told()
+            && told
+            && !in_browser
+            && on_list
+            && !(typing || open || asked || opening)
+            && self.pending.settled(now)
+            && self.flags_settled(now)
+    }
+
+    /// What [`Self::restore`] takes.
+    pub(super) fn kept(&self) -> super::upgrade::Kept {
+        super::upgrade::Kept {
+            selected: self.selected.clone(),
+            index: self.sel_index,
+            mode: self.mode,
+            folded: self.collapsed.iter().cloned().collect(),
+            find: self.filter_text.text.clone(),
+            profile: Some(self.profile.clone()),
+            cut: (
+                self.input.killed().to_owned(),
+                self.reply.killed().to_owned(),
+            ),
+            images: (self.input_images.clone(), self.reply_images.clone()),
+            cleared: self.cleared,
+            places: self.ask_places.clone(),
+            replies: self.replies_kept(),
+        }
+    }
+
+    /// Go on from where the view that this one took the place of was.
+    pub(super) fn restore(&mut self, k: super::upgrade::Kept) {
+        self.selected = k.selected;
+        self.sel_index = k.index;
+        self.mode = k.mode;
+        self.collapsed = k.folded.into_iter().collect();
+        self.filter_text.set(&k.find);
+        if let Some(p) = k.profile {
+            self.profile = p;
+        }
+        self.input = Input::after(k.cut.0);
+        self.reply = Input::after(k.cut.1);
+        (self.input_images, self.reply_images) = k.images;
+        self.cleared = k.cleared;
+        self.ask_places = k.places;
+        self.replies_restore(k.replies);
+    }
+
     /// The machine this view runs on: the name in this machine's own agent config. A reported
     /// host is not trusted for this, since sessions here open by running the reported Claude
     /// Code command locally; without an agent config every machine is opened over ssh.
     pub fn local_machine(&self) -> Option<&str> {
         self.agent_machine.as_deref()
+    }
+
+    /// [`super::model::offline_words`] of `machine` as the snapshot has it.
+    pub fn offline_words(&self, machine: &str) -> String {
+        super::model::offline_words(machine, &self.snap, self.local_machine())
     }
 
     /// Where the files `s` names link to: `file://` on this machine, else the view's link
@@ -515,13 +744,9 @@ impl App {
         if self.local_machine() == Some(s.machine.as_str()) {
             return Some(super::links::Target::local(&s.info.cwd));
         }
-        let served = self.links.as_deref()?;
-        Some(super::links::Target::remote(
-            served,
-            &s.machine,
-            &s.info.session_id,
-            &s.info.cwd,
-        ))
+        self.links
+            .as_ref()?
+            .target(&s.machine, &s.info.session_id, &s.info.cwd)
     }
 
     /// Claude Code's version here: the local machine's report (for the filter's profile when
@@ -640,7 +865,11 @@ impl App {
     /// filter's, only when the server forwards it and the machine (or, placed by the server,
     /// some online machine) takes a profile. `None` is the machine's default.
     fn dispatch_profile(&self, machine: Option<&str>) -> Option<String> {
-        let id = self.profile.id().filter(|_| self.server_profiles())?;
+        let id = self
+            .profile
+            .id()
+            .filter(|_| self.server_profiles())?
+            .to_owned();
         let takes = |m: &&crate::fleet::proto::MachineInfo| {
             m.capabilities.iter().any(|c| c == capability::PROFILES)
         };
@@ -658,7 +887,7 @@ impl App {
                 .filter(|m| m.online)
                 .any(|m| takes(&m)),
         };
-        ok.then(|| id.to_owned())
+        ok.then_some(id)
     }
 
     pub fn entries(&self) -> Vec<Entry> {
@@ -715,6 +944,20 @@ impl App {
         })
     }
 
+    /// Lists came, of which the view may get only the newest: `gone` left a machine (machine, session
+    /// id), so their links have their grace from now, as those of every machine listed until now.
+    pub(super) fn sessions_passed(&self, gone: &[super::newest::Left], now: Instant) {
+        let Some(links) = &self.links else {
+            return;
+        };
+        for m in &self.snap.machines {
+            links.left(&m.name, "", now);
+        }
+        for (machine, id) in gone {
+            links.left(machine, id, now);
+        }
+    }
+
     pub fn set_snapshot(&mut self, snap: Snapshot) {
         // The cursor's job, from the snapshot it was picked in.
         self.selected_job = self
@@ -726,21 +969,42 @@ impl App {
                 profile: s.info.profile.clone(),
                 job_id: s.info.job_id.clone(),
             });
+        self.reply_ids(&snap);
         self.snap = snap;
         // Sessions of offline machines are listed with the rest, under Offline: their rows keep
         // `offline_since`, which every action checks.
         let offline = std::mem::take(&mut self.snap.offline_sessions);
         self.snap.sessions.extend(offline);
-        if self.mode == ViewMode::Assistant && !self.assistant_on() {
-            // The server turned the assistant off: the mode goes with it.
-            self.mode = ViewMode::State;
-            self.assistant.reset();
-            self.assistant.leave();
+        self.news.mark(&mut self.snap.sessions);
+        if let Some(links) = &self.links {
+            links.keep(
+                self.snap
+                    .sessions
+                    .iter()
+                    .map(|s| (s.machine.as_str(), s.info.session_id.as_str())),
+                self.snap.machines.iter().map(|m| m.name.as_str()),
+                Instant::now(),
+            );
         }
         self.keep_starting(Instant::now());
+        self.flags_seen(Instant::now());
         self.apply_pending(Instant::now());
         self.select_pending(Instant::now());
         self.fix_selection();
+        self.reply_left(Instant::now());
+        self.ask_saw_places();
+        self.ask_sync();
+    }
+
+    /// The owner pressed a key at the list: the news that was up whole for long enough is seen.
+    pub fn news_key(&mut self, now: Instant) {
+        for up in self.reading.key(now) {
+            match up.whole {
+                true => self.news.see(&up.id, up.at, now),
+                false => self.news.pass(&up.id, up.at),
+            }
+        }
+        self.news.mark(&mut self.snap.sessions);
     }
 
     /// Keep unconfirmed changes on screen until a snapshot agrees or the grace runs out.
@@ -753,6 +1017,8 @@ impl App {
         let all = &mut self.snap.sessions;
         let p = &mut self.pending;
         keep_pending(&mut p.pins, all, now, |i| &mut i.pinned);
+        keep_pending(&mut p.automated, all, now, |i| &mut i.automated);
+        p.untagged.retain(|id, _| p.automated.contains_key(id));
         keep_pending(&mut p.names, all, now, |i| &mut i.name);
         keep_pending(&mut p.orders, all, now, |i| &mut i.order);
         keep_pending(&mut p.pin_orders, all, now, |i| &mut i.pin_order);
@@ -770,10 +1036,6 @@ impl App {
     /// Keep the cursor on its row; if the row is gone, take the one now at its old position
     /// (the previous one when it was last). With no cursor yet, start on the first session.
     pub(super) fn fix_selection(&mut self) {
-        if self.mode == ViewMode::Assistant {
-            self.assistant_fix();
-            return;
-        }
         if self.mode == ViewMode::Machines {
             // No session rows: keep the cursor for coming back.
             return;
@@ -828,7 +1090,7 @@ impl App {
                 }
             }
         }
-        self.peek &= self.selected_session().is_some();
+        self.peek &= self.ask_in() || self.selected_session().is_some();
         let renamed = self.renaming.as_ref().map(|(id, _)| id.as_str());
         if renamed != self.selected.as_ref().and_then(RowId::session_id) {
             self.renaming = None;
@@ -877,6 +1139,13 @@ impl App {
         }
     }
 
+    /// Put the cursor on `s`. Whether the list shows it.
+    fn select_shown(&mut self, s: &FleetSession) -> bool {
+        let id = RowId::Session(s.info.session_id.clone());
+        self.select(&id);
+        self.mode != ViewMode::Machines && self.selected.as_ref() == Some(&id)
+    }
+
     pub fn set_status(&mut self, text: impl Into<String>, error: bool, now: Instant) {
         self.status = Some(Status {
             text: text.into(),
@@ -890,6 +1159,7 @@ impl App {
             .as_ref()
             .filter(|s| within(Some(s.at), now, STATUS_SHOWN))
             .or(self.waiting_open.as_ref().map(|w| &w.status))
+            .or_else(|| self.reply_back())
     }
 
     /// Sessions a first ctrl+x armed for removal.
@@ -953,6 +1223,7 @@ impl App {
             self.snap.sessions.push(st.row.clone());
         }
         for (placeholder, open, s) in found {
+            self.reply_id(&placeholder, s.info.session_id.clone());
             let on_it = self.selected.as_ref().and_then(RowId::session_id) == Some(&placeholder);
             let awaited = Awaited {
                 machine: s.machine.clone(),
@@ -977,6 +1248,7 @@ impl App {
         self.keep_starting(now);
         self.select_pending(now);
         self.fix_selection();
+        self.reply_left(now);
     }
 
     /// The fleet could not start `client_ref`: its row goes, and what was typed comes back to
@@ -993,7 +1265,7 @@ impl App {
         self.started(client_ref, None, now);
     }
 
-    fn restore_draft(&mut self, mut text: String, mut images: Vec<(u32, PathBuf)>) {
+    fn restore_draft(&mut self, text: String, images: Vec<(u32, PathBuf)>) {
         if text.trim().is_empty() {
             return;
         }
@@ -1002,23 +1274,7 @@ impl App {
             self.input.set(&text);
             return;
         }
-        let base = self
-            .input_images
-            .iter()
-            .map(|(id, _)| *id)
-            .max()
-            .unwrap_or(0);
-        if base > 0 {
-            // Highest first, so `#1` is not rewritten inside an already renumbered `#11`.
-            images.sort_by_key(|a| std::cmp::Reverse(a.0));
-            for (id, _) in &mut images {
-                text = text.replace(
-                    &format!("[Image #{id}]"),
-                    &format!("[Image #{}]", *id + base),
-                );
-                *id += base;
-            }
-        }
+        let (text, images) = super::images::after(text, images, &self.input_images);
         let typed = std::mem::take(&mut self.input.text);
         self.input.set(&format!("{text}\n{typed}"));
         self.input_images.extend(images);
@@ -1080,6 +1336,7 @@ impl App {
             row: None,
         });
         self.select_pending(now);
+        self.reply_left(now);
     }
 
     fn select_pending(&mut self, now: Instant) {
@@ -1107,8 +1364,9 @@ impl App {
     pub fn wait_to_open(&mut self, s: &FleetSession, now: Instant) {
         let status = Status {
             text: format!(
-                "{} is offline: {} opens once it is back · esc stops waiting",
-                s.machine, s.info.name
+                "{}: {} opens once it is back · esc stops waiting",
+                self.offline_words(&s.machine),
+                s.info.name
             ),
             error: false,
             at: now,
@@ -1120,7 +1378,215 @@ impl App {
             name: s.info.name.clone(),
             since: now,
             status,
+            moving: false,
+            seen: now,
         });
+    }
+
+    /// Wait for `s` instead of opening it when the snapshot shows it moving: it opens on its
+    /// new machine once it runs there. Whether it waits.
+    pub fn wait_if_moving(&mut self, s: &FleetSession, now: Instant) -> bool {
+        let id = &s.info.session_id;
+        let row = self
+            .snap
+            .sessions
+            .iter()
+            .find(|x| x.info.session_id == *id)
+            .unwrap_or(s);
+        if !row.info.moving.as_ref().is_some_and(move_under_way) {
+            return false;
+        }
+        let row = row.clone();
+        self.wait_for_move(&row, now);
+        true
+    }
+
+    /// Open `s`, which is moving, on its new machine once the move lands there (Esc stops
+    /// waiting); where it is if the move ends without moving it.
+    pub fn wait_for_move(&mut self, s: &FleetSession, now: Instant) {
+        // The wait's own status shows (and follows the move) instead of an older one.
+        self.status = None;
+        self.left = None;
+        self.waiting_open = Some(WaitOpen {
+            id: s.info.session_id.clone(),
+            machine: s.machine.clone(),
+            name: s.info.name.clone(),
+            since: now,
+            status: Status {
+                text: move_wait_text(s),
+                error: false,
+                at: now,
+            },
+            moving: true,
+            seen: now,
+        });
+    }
+
+    /// An attach of `s` ended: if the session is moving (the move closed it), wait to open it
+    /// on its new machine; a move first seen within [`LEFT_INTO_MOVE`] counts too.
+    pub fn attach_ended(&mut self, s: &FleetSession, now: Instant) {
+        self.left = Some((s.info.session_id.clone(), now));
+        self.left_into_move(now);
+    }
+
+    /// The session a link names `id`, by the fleet's own rule ([`named`]); not one just removed
+    /// here.
+    fn linkable(&self, id: &str) -> Option<&FleetSession> {
+        named(&self.snap.sessions, &[], id)
+            .filter(|s| !self.pending.removed.contains_key(&s.info.session_id))
+    }
+
+    /// The ids a link names `s` by.
+    pub fn link_ids(&self, s: &FleetSession) -> Vec<String> {
+        let id = &s.info.session_id;
+        let mut ids = s.info.other_ids.clone();
+        ids.retain(|o| {
+            self.linkable(o)
+                .is_some_and(|other| other.info.session_id == *id)
+        });
+        ids.push(id.clone());
+        ids
+    }
+
+    /// `s`, opened over `trail`, was left by `end`: a clicked link opens its session next, and
+    /// leaving goes back to where the link was clicked. One that ended by itself goes to the
+    /// list, which says why.
+    pub fn follow(&mut self, s: &FleetSession, end: &End, mut trail: Vec<String>) {
+        self.linked = match end {
+            End::Open(id) => {
+                trail.push(s.info.session_id.clone());
+                let id = id.clone();
+                let clicked = true;
+                Some(Linked { id, trail, clicked })
+            }
+            End::Returned | End::Detached => trail.pop().map(|id| Linked {
+                id,
+                trail,
+                clicked: false,
+            }),
+            End::Exited(_) | End::Ended(_) => None,
+        };
+    }
+
+    /// Whether [`App::open_linked`] has a session to open: until then what is typed is dropped,
+    /// as it was meant for the session just left.
+    pub fn has_linked(&self) -> bool {
+        self.linked.is_some()
+    }
+
+    /// Open the session [`App::follow`] set, if there is one: only one listed here, in the
+    /// profiles shown.
+    pub fn open_linked(&mut self, now: Instant) -> Action {
+        let Some(Linked {
+            id,
+            mut trail,
+            clicked,
+        }) = self.linked.take()
+        else {
+            return Action::None;
+        };
+        let why = match self.linkable(&id) {
+            Some(s) if !self.profile.matches(&s.info) => {
+                "that session is in a profile not shown here (p changes it)"
+            }
+            Some(s) => {
+                let s = s.clone();
+                // Clicked in this same session (it was not known by that id then): nothing to
+                // go back to.
+                let last = trail.last().and_then(|t| self.linkable(t));
+                if last.is_some_and(|t| t.info.session_id == s.info.session_id) {
+                    trail.pop();
+                }
+                let over = trail.len().saturating_sub(TRAIL_MAX);
+                trail.drain(..over);
+                self.waiting_open = None;
+                self.left = None;
+                // One that has to be waited for is waited for in the list, and leads back there.
+                let waits =
+                    s.offline_since.is_some() || s.info.moving.as_ref().is_some_and(move_under_way);
+                self.trail = if waits { Vec::new() } else { trail };
+                // At a prompt that can be answered from here, the box is what it is opened for.
+                if clicked && self.answerable(&s) && self.select_shown(&s) {
+                    self.trail.clear();
+                    self.peek = true;
+                    self.ask_leave();
+                    self.ask_sync();
+                    return Action::None;
+                }
+                return Action::Attach(s);
+            }
+            None => "that session is not in the list: it is gone, or not in this fleet",
+        };
+        self.set_status(why, true, now);
+        Action::None
+    }
+
+    fn left_into_move(&mut self, now: Instant) {
+        let Some((id, at)) = self.left.clone() else {
+            return;
+        };
+        if self.waiting_open.is_some() || now.saturating_duration_since(at) > LEFT_INTO_MOVE {
+            self.left = None;
+            return;
+        }
+        let row = self.snap.sessions.iter().find(|s| s.info.session_id == id);
+        if let Some(row) = row.filter(|s| s.info.moving.as_ref().is_some_and(move_under_way)) {
+            let row = row.clone();
+            self.wait_for_move(&row, now);
+        }
+    }
+
+    /// Where the move of `s` (waited for) is: the session to open now, if it is time.
+    fn follow_move(&mut self, s: FleetSession, now: Instant) -> Option<FleetSession> {
+        let live = s.offline_since.is_none();
+        let open = |app: &mut Self, s: FleetSession| {
+            app.waiting_open = None;
+            Some(s)
+        };
+        let Some(m) = s.info.moving.clone() else {
+            // Over, and its note gone: open it wherever it is now.
+            if live {
+                return open(self, s);
+            }
+            self.wait_to_open(&s, now);
+            return None;
+        };
+        if move_under_way(&m) {
+            self.set_wait_text(move_wait_text(&s));
+            return None;
+        }
+        if move_landed(m.step) {
+            if live && s.machine == m.to {
+                return open(self, s);
+            }
+            self.set_wait_text(format!(
+                "{} moved to {}: opens once {} is back · esc stops waiting",
+                s.info.name, m.to, m.to
+            ));
+            return None;
+        }
+        // Aborted or failed: it stays where it was.
+        let running = !matches!(s.info.state, SessionState::Stopped | SessionState::Failed);
+        if live && running {
+            return open(self, s);
+        }
+        self.waiting_open = None;
+        let why = m
+            .error
+            .or(m.detail)
+            .unwrap_or_else(|| "it is not running".to_owned());
+        self.set_status(
+            format!("the move of {} {}: {why}", s.info.name, step_words(m.step)),
+            true,
+            now,
+        );
+        None
+    }
+
+    fn set_wait_text(&mut self, text: String) {
+        if let Some(w) = &mut self.waiting_open {
+            w.status.text = text;
+        }
     }
 
     /// Stop waiting for an offline session when `action` opens something else.
@@ -1138,16 +1604,41 @@ impl App {
     pub fn take_pending_attach(&mut self, now: Instant) -> Option<FleetSession> {
         if let Some(w) = self
             .waiting_open
-            .take_if(|w| now.saturating_duration_since(w.since) >= WAIT_OPEN_FOR)
+            .take_if(|w| !w.moving && now.saturating_duration_since(w.since) >= WAIT_OPEN_FOR)
         {
             self.set_status(
-                format!("{} is still offline: gave up opening {}", w.machine, w.name),
+                format!(
+                    "{}: gave up opening {}",
+                    self.offline_words(&w.machine),
+                    w.name
+                ),
                 true,
                 now,
             );
         }
-        if let Some(id) = self.waiting_open.as_ref().map(|w| w.id.clone()) {
-            match self.snap.sessions.iter().find(|s| s.info.session_id == id) {
+        self.left_into_move(now);
+        if let Some((id, moving, seen)) = self
+            .waiting_open
+            .as_ref()
+            .map(|w| (w.id.clone(), w.moving, w.seen))
+        {
+            let row = self
+                .snap
+                .sessions
+                .iter()
+                .find(|s| s.info.session_id == id)
+                .cloned();
+            if let (Some(_), Some(w)) = (&row, &mut self.waiting_open) {
+                w.seen = now;
+            }
+            match row {
+                Some(s) if moving => {
+                    if let Some(s) = self.follow_move(s, now) {
+                        return Some(s);
+                    }
+                }
+                // A moving session may drop out of the list for a moment on its way.
+                None if moving && now.saturating_duration_since(seen) < MOVE_UNLISTED_FOR => {}
                 Some(s) if s.offline_since.is_none() => {
                     self.waiting_open = None;
                     return Some(s.clone());
@@ -1228,39 +1719,39 @@ impl App {
     /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
-        // In the Assistant mode only a reply being typed (or an open card's reply line) takes
-        // text, and never an image.
-        let in_assistant = self.mode == ViewMode::Assistant;
-        if in_assistant && !(self.assistant.replying() && self.renaming.is_none()) {
+        self.reply_left(now);
+        if self.reply_of_rest(now).is_some() {
+            match image_file(text) {
+                Some(path) => self.add_image(path, now),
+                None => self.reply_rest_paste(text, now),
+            }
             return Action::None;
         }
-        if self.renaming.is_none() && !self.finding && !in_assistant {
+        if self.renaming.is_none() && self.ask_paste(text, now) {
+            return Action::None;
+        }
+        if self.renaming.is_none() && !self.finding {
             if let Some(path) = image_file(text) {
                 self.add_image(path, now);
                 return Action::None;
             }
         }
         let single_line = self.renaming.is_some() || self.finding;
-        let input = self.editing();
-        // Pasted terminal output can carry tabs and escapes that don't draw: tabs become spaces,
-        // other control characters are dropped.
-        for c in text.chars().filter(|c| *c != '\r') {
-            let c = match c {
-                '\t' => ' ',
-                '\n' if single_line => ' ',
-                '\n' => '\n',
-                c if c.is_control() => continue,
-                c => c,
-            };
-            input.insert(c);
-        }
+        self.editing().paste(text, single_line);
         Action::None
     }
 
     /// Add the image at `path` to the prompt or reply being typed as `[Image #n]`.
     pub fn add_image(&mut self, path: PathBuf, now: Instant) {
-        if self.renaming.is_some() || self.finding || self.mode == ViewMode::Assistant {
+        if let Some((input, images)) = self.reply_of_rest(now) {
+            return put_image(input, images, path);
+        }
+        if self.renaming.is_some() || self.finding {
             self.set_status("an image can only go in a prompt or a reply", true, now);
+            return;
+        }
+        if self.ask_in() {
+            self.set_status("only words can go with a Deny", true, now);
             return;
         }
         let (input, images) = if self.peek {
@@ -1268,22 +1759,15 @@ impl App {
         } else {
             (&mut self.input, &mut self.input_images)
         };
-        if input.is_empty() {
-            images.clear();
-        }
-        let id = images.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
-        images.push((id, path));
-        for c in format!("[Image #{id}] ").chars() {
-            input.insert(c);
-        }
+        put_image(input, images, path);
     }
 
     fn editing(&mut self) -> &mut Input {
+        if self.renaming.is_none() && matches!(self.ask_words(), Some(Some(_))) {
+            return self.ask_words().flatten().expect("just there");
+        }
         if let Some((_, name)) = &mut self.renaming {
             name
-        } else if self.mode == ViewMode::Assistant {
-            // A reply typed in the Assistant mode has its own buffer: the prompt's draft stays.
-            &mut self.assistant.draft
         } else if self.peek {
             &mut self.reply
         } else if self.finding {
@@ -1313,7 +1797,29 @@ impl App {
             .insert(s.info.session_id.clone(), (want, now));
         self.apply_pending(now);
         self.fix_selection();
+        self.reply_left(now);
         Action::Pin(s, want)
+    }
+
+    /// Alt+A: tag the selected session automated, or untag it.
+    fn toggle_automated(&mut self, now: Instant) -> Action {
+        let Some(s) = self.selected_session().cloned() else {
+            return Action::None;
+        };
+        if !self.can_automate() {
+            let why = "the fleet server can't mark sessions automated: update pooltime there";
+            self.set_status(why, true, now);
+            return Action::None;
+        }
+        let (id, had) = (s.info.session_id.clone(), s.info.automated.clone());
+        let want = had.is_none();
+        let tag = want.then(Automated::default);
+        self.pending.untagged.insert(id.clone(), had);
+        self.pending.automated.insert(id, (tag, now));
+        self.apply_pending(now);
+        self.fix_selection();
+        self.reply_left(now);
+        Action::Automated(s, want)
     }
 
     /// A change to the session's place is being sent only now (reorders wait for the keys to
@@ -1335,6 +1841,8 @@ impl App {
     pub fn change_failed(&mut self, session_id: &str) {
         let p = &mut self.pending;
         let pin = p.pins.remove(session_id);
+        p.automated.remove(session_id);
+        let tag = p.untagged.remove(session_id);
         p.names.remove(session_id);
         p.orders.remove(session_id);
         p.pin_orders.remove(session_id);
@@ -1350,7 +1858,32 @@ impl App {
                 s.info.pinned = !want;
             }
         }
+        if let Some(had) = tag {
+            let all = self.snap.sessions.iter_mut();
+            for s in all.filter(|s| s.info.session_id == session_id) {
+                s.info.automated = had.clone();
+            }
+        }
+        self.flag_refused(session_id);
         self.fix_selection();
+        self.reply_left(Instant::now());
+    }
+
+    /// The fleet refused a change of these sessions, and why.
+    pub(super) fn change_refused<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a String>,
+        why: String,
+        now: Instant,
+    ) {
+        let before = self.reply_rest_on();
+        ids.into_iter().for_each(|id| self.change_failed(id));
+        // That may have moved the cursor off a reply being typed.
+        let text = match self.reply_rest_on() && !before {
+            true => format!("{why} · the reply you began is kept with its session"),
+            false => why,
+        };
+        self.set_status(text, true, now);
     }
 
     fn toggle_collapse(&mut self) -> Action {
@@ -1366,7 +1899,11 @@ impl App {
     /// The mouse: hovering marks a row, the wheel moves the cursor, a click on a row opens it (or
     /// folds its group).
     pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
+        if kind != MouseEventKind::Moved {
+            self.reply_rest_over();
+        }
         let action = self.mouse(kind, at, now);
+        self.ask_sync();
         self.opened_other(&action);
         action
     }
@@ -1386,8 +1923,11 @@ impl App {
                 } else {
                     -1
                 };
-                if self.mode == ViewMode::Assistant {
-                    self.assistant_step(delta);
+                if self.ask_wheel(delta) {
+                    return Action::None;
+                }
+                if self.mode == ViewMode::Machines {
+                    self.scroll_machines(delta);
                 } else {
                     self.step(delta);
                 }
@@ -1395,6 +1935,7 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => match at {
                 Pointer::Link(url) => Action::OpenUrl(url),
+                Pointer::Ask(choice) => self.ask_choose(choice, now),
                 // One click acts: the row under the pointer is already shaded, so a click that
                 // only selected felt lost (the owner had to double-click).
                 Pointer::Row(id) if self.renaming.is_none() => {
@@ -1415,17 +1956,27 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        self.reply_left(now);
+        self.ask_before(key, now);
         let action = self.key(key, now);
+        self.reply_done();
+        self.ask_after(key);
+        self.ask_sync();
         self.opened_other(&action);
         action
     }
 
     fn key(&mut self, key: KeyEvent, now: Instant) -> Action {
-        if self.swallowing(&key, now) {
+        if self.swallowing(&key, now) || self.reply_rest(key, now) {
             return Action::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
+            // An open picker closes first; what is typed stays.
+            KeyCode::Char('c') if ctrl && self.place_pick.is_some() => {
+                self.close_place_pick();
+                return Action::None;
+            }
             KeyCode::Char('c') if ctrl => return self.interrupt(now),
             // Claude Code's agent view closes on ctrl+z too, rather than suspending.
             KeyCode::Char('z') if ctrl => return Action::Quit,
@@ -1443,6 +1994,10 @@ impl App {
         if self.move_pick.is_some() {
             return self.move_pick_key(key, now);
         }
+        if self.place_pick.is_some() {
+            self.place_pick_key(key, now);
+            return Action::None;
+        }
         let peeking = self.peek;
         let action = self.key_in_view(key, now, second_esc);
         if self.peek != peeking {
@@ -1454,6 +2009,12 @@ impl App {
     }
 
     fn key_in_view(&mut self, key: KeyEvent, now: Instant, second_esc: bool) -> Action {
+        if self.ask_in() {
+            return match self.ask_key(key, now) {
+                Some(a) => a,
+                None => self.list_key(key, now, second_esc),
+            };
+        }
         if self.peek {
             if let Some(a) = self.suggestion_key(key) {
                 return a;
@@ -1516,6 +2077,16 @@ impl App {
             }
             KeyCode::Enter => {
                 let s = self.selected_session()?.clone();
+                // Words could count as the answer. Its box takes the reply's place, where it has one.
+                if super::allow::at_a_prompt(&s.info) {
+                    self.replies.up = None;
+                    let name = &s.info.name;
+                    let why = format!(
+                        "not sent: {name} waits at a permission prompt · your reply is kept"
+                    );
+                    self.set_status(why, true, now);
+                    return Some(Action::None);
+                }
                 let text = self.reply.text.trim().to_owned();
                 let images = referenced(&text, std::mem::take(&mut self.reply_images));
                 // The box stays on the session, as in Claude Code, to follow what it does next.
@@ -1525,6 +2096,7 @@ impl App {
             KeyCode::Up | KeyCode::Down if self.arrow_in_text(key) => Action::None,
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => return None,
             KeyCode::Char('x' | 't') if ctrl => return None,
+            KeyCode::Char('d') if alt => return None,
             KeyCode::Char(c) if !ctrl && !alt => {
                 self.reply.insert(c);
                 Action::None
@@ -1555,10 +2127,7 @@ impl App {
         if !key.modifiers.is_empty() || self.finding || self.renaming.is_some() {
             return false;
         }
-        let (input, room) = if self.mode == ViewMode::Assistant {
-            // A reply typed in the Assistant mode has its own buffer.
-            (&mut self.assistant.draft, super::ui::input_room(self.width))
-        } else if self.peek {
+        let (input, room) = if self.peek {
             (
                 &mut self.reply,
                 super::ui::input_room(super::ui::peek_inner(self.width)),
@@ -1575,34 +2144,14 @@ impl App {
 
     /// Readline-style editing of the active field; `None` when `key` is not an edit.
     pub(super) fn edit_key(&mut self, key: KeyEvent) -> Option<Action> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let word = ctrl || alt;
-        let op: fn(&mut Input) = match key.code {
-            KeyCode::Char('w') if ctrl => Input::delete_word_back,
-            KeyCode::Char('u') if ctrl => Input::delete_to_start,
-            KeyCode::Char('k') if ctrl => Input::delete_to_end,
-            KeyCode::Char('y') if ctrl => Input::yank,
-            KeyCode::Char('a') if ctrl => Input::home,
-            KeyCode::Char('e') if ctrl => Input::end,
-            KeyCode::Char('b') if alt => Input::word_left,
-            KeyCode::Char('f') if alt => Input::word_right,
-            KeyCode::Left if word => Input::word_left,
-            KeyCode::Right if word => Input::word_right,
-            KeyCode::Left => Input::left,
-            KeyCode::Right => Input::right,
-            KeyCode::Home => Input::home,
-            KeyCode::End => Input::end,
-            KeyCode::Backspace if word => Input::delete_word_back,
-            KeyCode::Backspace => Input::backspace,
-            KeyCode::Delete => Input::delete,
-            KeyCode::Char(c) if !ctrl && !alt => {
-                self.editing().insert(c);
-                return Some(self.edited());
-            }
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match (key.code, edit_op(key)) {
+            (_, Some(op)) => op(self.editing()),
+            (KeyCode::Char(c), None) if plain => self.editing().insert(c),
             _ => return None,
-        };
-        op(self.editing());
+        }
         Some(self.edited())
     }
 
@@ -1618,13 +2167,14 @@ impl App {
     /// `/command` for where the session will run; in the peek box's reply, as in that session's
     /// own prompt, `@file` of its folder and a leading `/command` of its machine and repo.
     pub fn suggestions(&self) -> Vec<Suggestion> {
-        if self.finding || self.renaming.is_some() || self.mode == ViewMode::Assistant {
+        if self.finding || self.renaming.is_some() {
             return Vec::new();
         }
-        if self.peek {
+        if self.replying().is_some() {
             return self.reply_suggestions();
         }
-        let (start, word) = word_at(&self.input.text, self.input.cursor);
+        let input = &self.input;
+        let (start, word) = word_at(&input.text, input.cursor);
         if self.sugg_dismissed.as_deref() == Some(word.as_str()) {
             return Vec::new();
         }
@@ -1634,27 +2184,36 @@ impl App {
         match word.strip_prefix('/') {
             // The prompt's first word: at the start, or after only `@machine`/`@repo` targets
             // (`@app /resume`), which are taken out of the prompt when the session starts.
-            Some(prefix) if self.only_targets_before(start) => {
-                let repo = self.target().map(|(r, _)| r);
-                let machine = self.placement();
-                command_suggestions(
-                    &self.snap,
-                    machine.as_deref(),
-                    repo.as_deref(),
-                    self.profile.id(),
-                    prefix,
-                )
-            }
+            Some(prefix) if self.only_targets_before(start) => self.prompt_commands(prefix),
             _ => Vec::new(),
         }
     }
 
+    /// The commands a new session has where it will run, those matching `prefix`.
+    fn prompt_commands(&self, prefix: &str) -> Vec<Suggestion> {
+        let repo = self.target().map(|(r, _)| r);
+        let machine = self.placement();
+        command_suggestions(
+            &self.snap,
+            machine.as_deref(),
+            repo.as_deref(),
+            self.profile.id(),
+            prefix,
+        )
+    }
+
+    /// What is typed to a session in the peek box, and that session.
+    fn replying(&self) -> Option<(&Input, &FleetSession)> {
+        let s = self.selected_session().filter(|_| self.peek)?;
+        Some((&self.reply, s))
+    }
+
     /// The reply's completions ([`Self::suggestions`]).
     fn reply_suggestions(&self) -> Vec<Suggestion> {
-        let Some(s) = self.selected_session() else {
+        let Some((reply, s)) = self.replying() else {
             return Vec::new();
         };
-        let (start, word) = word_at(&self.reply.text, self.reply.cursor);
+        let (start, word) = word_at(&reply.text, reply.cursor);
         if self.sugg_dismissed.as_deref() == Some(word.as_str()) {
             return Vec::new();
         }
@@ -1666,7 +2225,7 @@ impl App {
         }
         match word.strip_prefix('/') {
             // Claude Code runs a command only as the message's first word.
-            Some(prefix) if self.reply.text.chars().take(start).all(char::is_whitespace) => {
+            Some(prefix) if reply.text.chars().take(start).all(char::is_whitespace) => {
                 let repo = session_repo(&self.snap, s);
                 command_suggestions(
                     &self.snap,
@@ -1683,14 +2242,14 @@ impl App {
     /// The session the reply goes to and the `@` word being typed in it (without the `@` or an
     /// opening quote), when that session's machine lists files.
     fn reply_file_query(&self) -> Option<(String, String)> {
-        if !self.peek || self.finding || self.renaming.is_some() {
+        if self.finding || self.renaming.is_some() {
             return None;
         }
-        let s = self.selected_session()?;
+        let (reply, s) = self.replying()?;
         if is_starting(&s.info.session_id) {
             return None;
         }
-        let (_, word) = word_at(&self.reply.text, self.reply.cursor);
+        let (_, word) = word_at(&reply.text, reply.cursor);
         if self.sugg_dismissed.as_deref() == Some(word.as_str()) {
             return None;
         }
@@ -1762,10 +2321,8 @@ impl App {
     /// targets, so a word at `start` is the first word of the prompt the session gets.
     fn only_targets_before(&self, start: usize) -> bool {
         let before = self.input.text.get(..start).unwrap_or_default();
-        before.trim().is_empty()
-            || NewSession::parse(before, &Targets::of(&self.snap))
-                .prompt
-                .is_empty()
+        let req = NewSession::parse(before, &Targets::of(&self.snap));
+        req.prompt.is_empty()
     }
 
     /// Keys while completions are shown: ↑/↓ pick, Tab/Enter take, Esc dismisses.
@@ -1821,9 +2378,6 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let has_text = !self.editing().is_empty();
-        if self.mode == ViewMode::Assistant {
-            return self.assistant_key(key, now);
-        }
         if !self.finding {
             if let Some(a) = self.newline_or_paste(key) {
                 return a;
@@ -1836,8 +2390,12 @@ impl App {
             return self.machines_key(key, now, second_esc);
         }
         match key.code {
+            KeyCode::Tab if self.ask.is_some() && self.input.is_empty() && !self.finding => {
+                self.ask_step_in(true, now);
+                Action::None
+            }
             KeyCode::Char('o') if ctrl => {
-                self.cycle_place();
+                self.open_place_pick(now);
                 Action::None
             }
             KeyCode::Char('x') if ctrl => self.ctrl_x(now),
@@ -1846,6 +2404,20 @@ impl App {
                 Action::None
             }
             KeyCode::Char('t') if ctrl => self.toggle_pin(now),
+            KeyCode::Char('a') if alt => self.toggle_automated(now),
+            KeyCode::Char('d') if alt => {
+                self.toggle_dismissed(now);
+                Action::None
+            }
+            KeyCode::Char('l') if ctrl => match self.selected_session().cloned() {
+                Some(s) if self.can_respawn() => Action::Respawn(s),
+                Some(_) => {
+                    let why = "the fleet server can't respawn sessions: update pooltime there";
+                    self.set_status(why, true, now);
+                    Action::None
+                }
+                None => Action::None,
+            },
             KeyCode::Char('r') if ctrl => {
                 if let Some(s) = self.selected_session() {
                     let mut name = Input::default();
@@ -1905,6 +2477,8 @@ impl App {
             KeyCode::Enter => self.dispatch(alt, now),
             KeyCode::Esc => self.escape(second_esc, now),
             KeyCode::Char(' ') if self.input.is_empty() && !self.finding => {
+                // The box beside the list, if any, is the cursor's.
+                self.ask_sync();
                 self.peek = self.selected_session().is_some();
                 self.help = false;
                 Action::None
@@ -1951,16 +2525,9 @@ impl App {
         true
     }
 
-    /// ctrl+c, as in Claude Code: clears typed text, else asks for a second press to quit. In
-    /// the Assistant mode the text is the reply being typed there (the list's draft is hidden and
-    /// left alone): ctrl+c clears it, or ends the reply or the question in hand.
+    /// ctrl+c, as in Claude Code: clears typed text, else asks for a second press to quit.
     fn interrupt(&mut self, now: Instant) -> Action {
-        if self.mode == ViewMode::Assistant {
-            if self.assistant_interrupt(now) {
-                self.quit_armed = None;
-                return Action::None;
-            }
-        } else if !self.input.is_empty() {
+        if !self.input.is_empty() {
             self.input.clear();
             self.cleared = true;
             self.quit_armed = None;
@@ -2001,7 +2568,7 @@ impl App {
         Action::None
     }
 
-    fn attach_selected(&mut self, now: Instant) -> Action {
+    pub(super) fn attach_selected(&mut self, now: Instant) -> Action {
         let sel = self.selected.as_ref().and_then(RowId::session_id);
         if let Some(st) = self
             .starting
@@ -2020,13 +2587,16 @@ impl App {
             return Action::None;
         }
         match self.selected_session().cloned() {
+            Some(s) if self.wait_if_moving(&s, now) => Action::None,
             Some(s) if s.offline_since.is_some() => {
                 self.wait_to_open(&s, now);
                 Action::None
             }
             Some(s) => {
                 self.peek = false;
-                self.reply.clear();
+                if self.reply.text.trim().is_empty() {
+                    self.reply.clear();
+                }
                 Action::Attach(s)
             }
             None if self.selected_head().is_some() => Action::None,
@@ -2080,7 +2650,9 @@ impl App {
             return Action::None;
         };
         self.armed = Some((vec![s.info.session_id.clone()], now));
-        if s.info.status.is_none() {
+        // Nothing to stop where nobody can be reached.
+        let away = s.offline_since.is_some() && self.can_remove_away();
+        if s.info.status.is_none() || away {
             return Action::None;
         }
         self.pending.stopped.insert(s.info.session_id.clone(), now);
@@ -2164,9 +2736,9 @@ impl App {
     }
 
     fn swap_pins(&mut self, s: FleetSession, n: FleetSession, now: Instant) -> Action {
-        if s.machine != n.machine {
+        if s.machine != n.machine && !self.one_pin_order() {
             self.set_status(
-                "pinned sessions on different machines keep each machine's pin order",
+                "update the fleet server to reorder pins across machines",
                 true,
                 now,
             );
@@ -2185,22 +2757,14 @@ impl App {
         Action::MovePin(s, b)
     }
 
-    /// Ctrl+S: by state → by folder → machines → (the assistant, when the server has it) → by
-    /// state.
+    /// ctrl+s: the next list mode, by state → by folder → machines → by state.
     pub(super) fn switch_view(&mut self) {
         self.mode = match self.mode {
             ViewMode::State => ViewMode::Folder,
             ViewMode::Folder => ViewMode::Machines,
-            ViewMode::Machines if self.assistant_on() => ViewMode::Assistant,
-            ViewMode::Machines | ViewMode::Assistant => ViewMode::State,
+            ViewMode::Machines => ViewMode::State,
         };
-        if self.mode == ViewMode::Assistant {
-            // Its keys are commands: a find left open would take the typing.
-            self.finding = false;
-            self.filter_text.clear();
-        } else {
-            self.assistant.leave();
-        }
+        self.machines_scroll = 0;
         self.peek = false;
         self.renaming = None;
         self.fix_selection();
@@ -2216,17 +2780,188 @@ impl App {
             .collect()
     }
 
-    /// Ctrl+O: automatic → each machine → automatic.
-    fn cycle_place(&mut self) {
-        let all = self.placeable();
-        let next = match &self.place {
-            None => all.first().cloned(),
-            Some(cur) => all
+    /// Whether the fleet has machines at both locations (offline ones too).
+    fn both_locations(&self) -> bool {
+        let at = |l| {
+            self.snap
+                .machines
                 .iter()
-                .position(|m| m == cur)
-                .and_then(|i| all.get(i + 1).cloned()),
+                .any(|m| m.effective_location() == l)
         };
-        self.place = next;
+        at(MachineLocation::Local) && at(MachineLocation::Remote)
+    }
+
+    /// Where a session that names no machine goes, by the server's own rule. An older server has
+    /// no default: any machine.
+    fn default_target(&self) -> Target<'static> {
+        default_target(
+            self.snap.start_on.unwrap_or(StartOn::Any),
+            self.snap.machines.iter().map(|m| m.effective_location()),
+        )
+    }
+
+    /// The fleet's default in words: `@remote`, `@local` or `any machine`.
+    pub fn default_place(&self) -> String {
+        match self.default_target() {
+            Target::Prefer(l) => at_word(l),
+            _ => ANY_MACHINE.to_owned(),
+        }
+    }
+
+    /// No machine is online at the location the fleet's default prefers.
+    pub fn default_offline(&self) -> bool {
+        matches!(self.default_target(), Target::Prefer(l) if !self.online_at(l))
+    }
+
+    /// Ctrl+O: the picker for where new sessions go, on the current choice.
+    pub(super) fn open_place_pick(&mut self, now: Instant) {
+        match self.placeable().as_slice() {
+            [] => return self.set_status("no machine online", true, now),
+            [only] if self.place.is_none() => {
+                let text = format!("{only} is the only machine online");
+                return self.set_status(text, false, now);
+            }
+            _ => {}
+        }
+        self.place_pick = Some(PlacePick {
+            on: self.place.clone(),
+            peek: self
+                .selected_session()
+                .filter(|_| self.peek)
+                .map(|s| s.info.session_id.clone()),
+        });
+        self.peek = false;
+        self.help = false;
+    }
+
+    /// The ctrl+o picker's rows and the one it is on: the fleet's default, the locations (when
+    /// the fleet has both), then each online machine that starts sessions.
+    pub fn place_choices(&self) -> Option<(Vec<MoveChoice>, usize)> {
+        let pick = self.place_pick.as_ref()?;
+        let repo = self.target().map(|(r, _)| r);
+        let both = self.both_locations();
+        let location = |l: MachineLocation| {
+            let Some(repo) = &repo else {
+                return "the server picks the machine".to_owned();
+            };
+            match self.pick(repo, Target::Location(l)) {
+                Ok(p) => format!("→ {} ({})", p.machine, why(&p)),
+                Err(e) => e.to_string(),
+            }
+        };
+        let default = self.default_target();
+        let mut out = vec![MoveChoice {
+            label: self.default_place(),
+            detail: match default {
+                Target::Prefer(l) => format!("fleet default · {}", location(l)),
+                _ => "fleet default · the server picks the machine".into(),
+            },
+            to: None,
+        }];
+        for l in [MachineLocation::Remote, MachineLocation::Local] {
+            if both && default != Target::Prefer(l) {
+                out.push(MoveChoice {
+                    label: at_word(l),
+                    detail: location(l),
+                    to: Some(at_word(l)),
+                });
+            }
+        }
+        let profile = self.dispatch_profile(None);
+        for name in self.placeable() {
+            let machine = self.snap.machines.iter().find(|m| m.name == name);
+            let lacks = profile
+                .as_ref()
+                .filter(|p| machine.is_some_and(|m| !m.profiles.is_empty() && !serves(m, p)));
+            let detail = match &repo {
+                _ if lacks.is_some() => {
+                    let label = self.profile_label(lacks.map_or("", |p| p));
+                    format!("doesn't serve profile {label}")
+                }
+                None => String::new(),
+                Some(repo) => {
+                    match (self.clones(&name, repo), self.lacks_repo(Some(&name), repo)) {
+                        (Some(project), _) => format!("will clone {project} first"),
+                        (None, Some(_)) => format!("doesn't have {}", short(repo)),
+                        (None, None) => match self.pick(repo, Target::Machine(&name)) {
+                            // `mini-1: asked for · busy 2/8 · …`: the load, after who picked it.
+                            Ok(p) => p
+                                .summary
+                                .split(" · ")
+                                .skip(1)
+                                .collect::<Vec<_>>()
+                                .join(" · "),
+                            Err(e) => e.to_string(),
+                        },
+                    }
+                }
+            };
+            let at = machine
+                .filter(|_| both)
+                .map(|m| m.effective_location().as_str());
+            let parts: Vec<&str> = at
+                .into_iter()
+                .chain(Some(detail.as_str()).filter(|d| !d.is_empty()))
+                .collect();
+            out.push(MoveChoice {
+                detail: parts.join(" · "),
+                to: Some(name.clone()),
+                label: name,
+            });
+        }
+        let index = out.iter().position(|c| c.to == pick.on).unwrap_or(0);
+        Some((out, index))
+    }
+
+    /// Keys while the ctrl+o picker is open.
+    fn place_pick_key(&mut self, key: KeyEvent, now: Instant) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some((choices, index)) = self.place_choices() else {
+            return;
+        };
+        let n = choices.len();
+        let to = match key.code {
+            KeyCode::Up => (index + n - 1) % n,
+            KeyCode::Down | KeyCode::Tab => (index + 1) % n,
+            KeyCode::Char('o') if ctrl => (index + 1) % n,
+            KeyCode::Enter => {
+                self.close_place_pick();
+                let chosen = &choices[index];
+                self.place = chosen.to.clone();
+                let on = match &chosen.to {
+                    None if chosen.label.starts_with('@') => {
+                        format!("the fleet default, {}", chosen.label)
+                    }
+                    _ => chosen.label.clone(),
+                };
+                return self.set_status(format!("new sessions start on {on}"), false, now);
+            }
+            KeyCode::Esc => return self.close_place_pick(),
+            _ => return,
+        };
+        if let Some(pick) = &mut self.place_pick {
+            pick.on = choices[to].to.clone();
+        }
+    }
+
+    fn close_place_pick(&mut self) {
+        if let Some(pick) = self.place_pick.take() {
+            let selected = self.selected_session().map(|s| &s.info.session_id);
+            // Not on another session than the one it was open on.
+            self.peek = pick.peek.is_some() && pick.peek.as_ref() == selected;
+        }
+    }
+
+    pub(super) fn set_machines_overflow(&mut self, lines: usize) {
+        self.machines_overflow = lines;
+        self.machines_scroll = self.machines_scroll.min(lines);
+    }
+
+    fn scroll_machines(&mut self, by: isize) {
+        self.machines_scroll = self
+            .machines_scroll
+            .saturating_add_signed(by)
+            .min(self.machines_overflow);
     }
 
     /// Keys on the machines screen: typing a task still works; session keys do not apply.
@@ -2235,13 +2970,21 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Char('s') if ctrl => self.switch_view(),
-            KeyCode::Char('o') if ctrl => self.cycle_place(),
+            KeyCode::Char('o') if ctrl => self.open_place_pick(now),
             KeyCode::Esc if self.input.is_empty() && !self.help => {
                 self.mode = ViewMode::State;
                 self.fix_selection();
             }
             KeyCode::Esc => return self.escape(second_esc, now),
             KeyCode::Char('?') if self.input.is_empty() => self.help = !self.help,
+            KeyCode::Up => self.scroll_machines(-1),
+            KeyCode::Down => self.scroll_machines(1),
+            KeyCode::PageUp => self.scroll_machines(-(self.page as isize)),
+            KeyCode::PageDown => self.scroll_machines(self.page as isize),
+            KeyCode::Home if self.input.is_empty() => self.machines_scroll = 0,
+            KeyCode::End if self.input.is_empty() => {
+                self.machines_scroll = self.machines_overflow;
+            }
             KeyCode::Enter if EXIT_COMMANDS.contains(&self.input.text.trim()) => {
                 return Action::Quit
             }
@@ -2251,12 +2994,14 @@ impl App {
         Action::None
     }
 
-    fn dispatch(&mut self, attach: bool, now: Instant) -> Action {
+    /// Start what is typed as a new session.
+    pub(super) fn dispatch(&mut self, attach: bool, now: Instant) -> Action {
         let req = self.new_session();
         if req.prompt.is_empty() {
             self.set_status("describe the task first", true, now);
             return Action::None;
         }
+        let destination = self.destination();
         match pick_repo(&req, &self.snap, self.here.as_ref()) {
             Ok((repo, _)) if self.lacks_repo(req.machine.as_deref(), &repo).is_some() => {
                 let why = self.lacks_repo(req.machine.as_deref(), &repo);
@@ -2264,15 +3009,13 @@ impl App {
                 Action::None
             }
             Ok((repo, subdir)) => {
-                let draft = (self.input.text.clone(), self.input_images.clone());
+                let text = self.input.text.clone();
                 self.input.clear();
+                let pasted = std::mem::take(&mut self.input_images);
+                let draft = (text, pasted.clone());
                 self.set_status("starting…", false, now);
-                // `@remote` / `@local` leaves the pick to the server (and ctrl+o's choice aside).
-                let machine = match req.location {
-                    Some(_) => None,
-                    None => req.machine.clone().or_else(|| self.sticky_place(&repo)),
-                };
-                let sent = machine.clone().or_else(|| req.machine_field());
+                let sent = destination.sent;
+                let machine = sent.clone().filter(|m| !m.starts_with('@'));
                 let client_ref = format!("{}-{}", self.ref_prefix, self.next_ref);
                 self.next_ref += 1;
                 let profile = self.dispatch_profile(machine.as_deref());
@@ -2283,7 +3026,7 @@ impl App {
                     profile: profile.clone(),
                 };
                 self.show_starting(row, &client_ref, draft, now);
-                let images = referenced(&req.prompt, std::mem::take(&mut self.input_images));
+                let images = referenced(&req.prompt, pasted);
                 Action::Dispatch {
                     repo,
                     subdir,
@@ -2355,41 +3098,217 @@ impl App {
         NewSession::parse(&self.input.text, &Targets::of(&self.snap))
     }
 
+    /// Why `machine` can't start a session in `profile`, when it says which it serves.
+    fn not_served(&self, machine: &str, profile: &str) -> Option<String> {
+        let info = self.snap.machines.iter().find(|x| x.name == machine)?;
+        if info.profiles.is_empty() || info.profiles.iter().any(|p| p.id == profile) {
+            return None;
+        }
+        let label = self.profile_label(profile);
+        Some(format!(
+            "{machine} doesn't serve profile {label}: ctrl+o or @machine to pick another"
+        ))
+    }
+
     /// The repo (and folder in it) the next new session goes to, when that is settled.
     pub fn target(&self) -> Option<(String, Option<String>)> {
         pick_repo(&self.new_session(), &self.snap, self.here.as_ref()).ok()
     }
 
-    /// Where the next new session goes, for the header: none when the server picks (also for
-    /// `@remote` / `@local`, see [`App::location_hint`]).
+    /// The machine the next new session is sent to by name; none when the server picks.
     pub fn placement(&self) -> Option<String> {
+        self.destination().sent.filter(|m| !m.starts_with('@'))
+    }
+
+    /// Where the next new session goes: an `@word` in the text, else ctrl+o's choice while it
+    /// can take the session, else the fleet's default.
+    pub fn destination(&self) -> Destination {
         let req = self.new_session();
-        if req.machine.is_some() || req.location.is_some() {
-            return req.machine;
+        let repo = self.target().map(|(r, _)| r);
+        let likely = |l| {
+            let p = self.pick(repo.as_deref()?, Target::Location(l)).ok()?;
+            Some(p.machine)
+        };
+        if let Some(l) = req.location {
+            let likely = likely(l);
+            let nobody = likely.is_none() && !self.online_at(l);
+            return Destination {
+                sent: req.machine_field(),
+                place: Some(at_word(l)),
+                likely,
+                note: nobody.then(|| format!("no {} machine online", l.as_str())),
+                warning: None,
+                mention: true,
+            };
         }
-        match self.target() {
-            Some((repo, _)) => self.sticky_place(&repo),
-            None => self.place.clone(),
+        if let Some(m) = req.machine {
+            return Destination {
+                sent: Some(m.clone()),
+                place: Some(m),
+                note: Some("@mention".into()),
+                mention: true,
+                ..Default::default()
+            };
+        }
+        let Some(place) = &self.place else {
+            return self.default_destination(repo.as_deref());
+        };
+        let refused = self.refuses(place, repo.as_deref());
+        let Some((why, note)) = refused else {
+            return Destination {
+                sent: Some(place.clone()),
+                place: Some(place.clone()),
+                likely: location_word(place).and_then(likely),
+                ..Default::default()
+            };
+        };
+        // Passed over, as when nothing is chosen; the choice stays for the next session.
+        let d = self.default_destination(repo.as_deref());
+        let on = d.likely.as_ref().or(d.place.as_ref());
+        let on = on.map_or_else(|| ANY_MACHINE.to_owned(), Clone::clone);
+        Destination {
+            note: Some(note),
+            warning: Some(format!("{why}: this starts on {on}")),
+            ..d
         }
     }
 
-    /// The machine chosen with ctrl+o, when it can take a session in `repo`: one that lacks the
-    /// repo is passed over and the server places the session on a machine that has it, as when
-    /// nothing is chosen.
-    fn sticky_place(&self, repo: &str) -> Option<String> {
-        let place = self.place.as_deref()?;
-        let lacks = self
+    /// Where a session in `repo` goes when nobody says.
+    fn default_destination(&self, repo: Option<&str>) -> Destination {
+        let Target::Prefer(l) = self.default_target() else {
+            return Destination::default();
+        };
+        let at = || Destination {
+            place: Some(at_word(l)),
+            ..Default::default()
+        };
+        let Some(repo) = repo else {
+            return at();
+        };
+        let placed = match self.pick(repo, Target::Prefer(l)) {
+            Ok(p) => p,
+            Err(_) => return at(),
+        };
+        if placed.rule != placement_rule::LOCATION_FALLBACK {
+            return Destination {
+                likely: Some(placed.machine),
+                ..at()
+            };
+        }
+        let m = placed.machine;
+        let (why, note) = self.nobody_at(l, repo);
+        Destination {
+            place: Some(m.clone()),
+            note: Some(note),
+            warning: Some(format!("{why}: this starts on {m}")),
+            ..Default::default()
+        }
+    }
+
+    /// Why no machine at `l` takes a session in `repo` (in full, and in brackets).
+    fn nobody_at(&self, l: MachineLocation, repo: &str) -> (String, String) {
+        let word = l.as_str();
+        if !self.online_at(l) {
+            return (
+                format!("no {word} machine is online"),
+                format!("no {word} online"),
+            );
+        }
+        if let Some(p) = self.dispatch_profile(None) {
+            let mut there = self.snap.machines.iter().filter(|m| m.online);
+            if !there.any(|m| m.effective_location() == l && serves(m, &p)) {
+                let label = self.profile_label(&p);
+                return (
+                    format!("no {word} machine serves profile {label}"),
+                    format!("no {word} serves {label}"),
+                );
+            }
+        }
+        let why = match repo {
+            super::model::FOLDER => {
+                format!("no {word} machine can start a session without a project")
+            }
+            _ => format!("no {word} machine has {} or can clone it", short(repo)),
+        };
+        (why, format!("no {word} can take it"))
+    }
+
+    fn online_at(&self, l: MachineLocation) -> bool {
+        self.snap
+            .machines
+            .iter()
+            .any(|m| m.online && m.effective_location() == l)
+    }
+
+    /// Why ctrl+o's choice `place` can't take a session in `repo` (in full, and in brackets).
+    fn refuses(&self, place: &str, repo: Option<&str>) -> Option<(String, String)> {
+        if let Some(l) = location_word(place) {
+            let able = match repo {
+                Some(repo) => self.pick(repo, Target::Location(l)).is_ok(),
+                None => self.online_at(l),
+            };
+            return (!able).then(|| self.nobody_at(l, repo.unwrap_or_default()));
+        }
+        let Some(m) = self.snap.machines.iter().find(|m| m.name == place) else {
+            return Some((format!("{place} is gone"), format!("{place} is gone")));
+        };
+        if !m.online {
+            let why = self.offline_words(place);
+            return Some((why.clone(), why));
+        }
+        self.lacks_repo(Some(place), repo?)?;
+        let what = match repo? {
+            super::model::FOLDER => "can't start a session without a project".to_owned(),
+            repo => format!("doesn't have {}", short(repo)),
+        };
+        Some((format!("{place} {what}"), format!("{place} can't take it")))
+    }
+
+    /// The server's placement run on what the view knows: every project counts as medium, since
+    /// the view doesn't know the server's weights.
+    fn pick(&self, repo: &str, requested: Target<'_>) -> Result<Placement, PlacementError> {
+        let reports = self.machine_reports();
+        let profile = self.dispatch_profile(None);
+        let candidates: Vec<Candidate<'_>> = self
             .snap
             .machines
             .iter()
-            .find(|m| m.name == place)
-            .is_some_and(|m| !super::model::machine_has_repo(m, repo));
-        (!lacks).then(|| place.to_owned())
+            .zip(&reports)
+            .filter(|(m, _)| match (&profile, requested) {
+                (None, _) | (_, Target::Machine(_)) => true,
+                (Some(p), _) => {
+                    serves(m, p)
+                        || (m.profiles.is_empty()
+                            && m.capabilities.iter().any(|c| c == capability::PROFILES)
+                            && super::model::machine_has_repo(m, repo))
+                }
+            })
+            .map(|(m, report)| Candidate {
+                name: &m.name,
+                report,
+                online: m.online,
+                pending: 0.0,
+            })
+            .collect();
+        choose(
+            &candidates,
+            &Request {
+                repo,
+                requested,
+                weights: &Weights::new(),
+                work: Work::ByProject,
+                is_light: &|s| s.automated.is_some(),
+                round_robin: 0,
+            },
+        )
     }
 
     /// Why `machine` (named with `@machine`) can't take a session in `repo`: it is listed and
     /// has no clone of it. Said before Enter, and Enter keeps the prompt.
     fn lacks_repo(&self, machine: Option<&str>, repo: &str) -> Option<String> {
+        if repo == super::model::FOLDER && !self.server_folders() {
+            return Some("the fleet server is too old for no-project sessions: update it".into());
+        }
         let m = self
             .snap
             .machines
@@ -2397,6 +3316,12 @@ impl App {
             .find(|m| Some(m.name.as_str()) == machine)?;
         if super::model::machine_has_repo(m, repo) {
             return None;
+        }
+        if repo == super::model::FOLDER {
+            return Some(format!(
+                "{} can't start a session without a project (its pooltime is older)",
+                m.name
+            ));
         }
         let short = repo.rsplit_once('/').map_or(repo, |(_, r)| r);
         if super::model::can_clone(m) {
@@ -2436,18 +3361,14 @@ impl App {
             .flatten()
     }
 
-    /// The machine chosen with ctrl+o when the next session passes it over (it lacks the repo).
-    pub fn place_passed_over(&self) -> Option<String> {
-        if self.placement_from_mention() {
-            return None;
-        }
-        let place = self.place.clone()?;
-        (self.placement().is_none()).then_some(place)
-    }
-
-    /// Why the next session would fail on the machine it is sent to, said before Enter: the
-    /// machine doesn't serve the profile the view shows.
+    /// What to know before Enter: the session goes elsewhere than the owner would expect, or
+    /// the machine it is sent to would clone the repo first, lacks it, or doesn't serve the
+    /// profile the view shows.
     pub fn placement_warning(&self) -> Option<String> {
+        let d = self.destination();
+        if d.warning.is_some() {
+            return d.warning;
+        }
         let m = self.placement()?;
         if let Some((repo, _)) = self.target() {
             if let Some(why) = self.lacks_repo(Some(&m), &repo) {
@@ -2458,82 +3379,7 @@ impl App {
             }
         }
         let profile = self.dispatch_profile(Some(&m))?;
-        let info = self.snap.machines.iter().find(|x| x.name == m)?;
-        if info.profiles.is_empty() || info.profiles.iter().any(|p| p.id == profile) {
-            return None;
-        }
-        let label = self.profile_label(&profile);
-        Some(format!(
-            "{m} doesn't serve profile {label}: ctrl+o or @machine to pick another"
-        ))
-    }
-
-    /// Whether the placement comes from an `@machine` (or `@remote` / `@local`) in the typed
-    /// text.
-    pub fn placement_from_mention(&self) -> bool {
-        let req = self.new_session();
-        req.machine.is_some() || req.location.is_some()
-    }
-
-    /// Where a typed `@remote` / `@local` would most likely send the next session, for the hint:
-    /// `@remote → mini-1 (least loaded remote machine · busy 2/8 …)` by the server's rule run on
-    /// what the view knows (`detail` false: without the parenthesis), just `@remote` when that
-    /// can't say, or `no remote machine online`.
-    pub fn location_hint(&self, detail: bool) -> Option<String> {
-        use crate::fleet::proto::MachineReport;
-        use crate::fleet::server::placement::{choose, Candidate, Request, Target, Weights};
-        let location = self.new_session().location?;
-        let word = location.as_str();
-        if !self
-            .snap
-            .machines
-            .iter()
-            .any(|m| m.online && m.effective_location() == location)
-        {
-            return Some(format!("no {word} machine online"));
-        }
-        let at = format!("@{word}");
-        let Some((repo, _)) = self.target() else {
-            return Some(at);
-        };
-        let reports: Vec<MachineReport> = self.machine_reports();
-        let candidates: Vec<Candidate<'_>> = self
-            .snap
-            .machines
-            .iter()
-            .zip(&reports)
-            .map(|(m, report)| Candidate {
-                name: &m.name,
-                report,
-                online: m.online,
-                pending: 0.0,
-            })
-            .collect();
-        // The view doesn't know the server's project weights: every project counts as medium.
-        let weights = Weights::new();
-        let picked = choose(
-            &candidates,
-            &Request {
-                repo: &repo,
-                requested: Target::Location(location),
-                weights: &weights,
-                round_robin: 0,
-            },
-        );
-        Some(match picked {
-            Ok(p) => {
-                let why = p
-                    .summary
-                    .strip_prefix(&format!("{}: ", p.machine))
-                    .unwrap_or(&p.summary);
-                if detail {
-                    format!("{at} → {} ({why})", p.machine)
-                } else {
-                    format!("{at} → {}", p.machine)
-                }
-            }
-            Err(_) => at,
-        })
+        self.not_served(&m, &profile)
     }
 }
 
@@ -2564,12 +3410,53 @@ impl App {
             .collect()
     }
 
+    /// The fleet server starts sessions with no project: an older one would ignore the request's
+    /// `folder` and fail to place it.
+    pub fn server_folders(&self) -> bool {
+        self.snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::HOME_FOLDER)
+    }
+
+    /// The fleet server removes sessions that can't be reached: an older one refuses.
+    pub fn can_remove_away(&self) -> bool {
+        self.snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::REMOVE_AWAY)
+    }
+
     /// The fleet server moves sessions: an older one doesn't, and ctrl+g is hidden.
     pub fn can_move(&self) -> bool {
         self.snap
             .server_capabilities
             .iter()
             .any(|c| c == server_capability::MOVE)
+    }
+
+    /// The fleet server keeps automated tags: with an older one alt+a is hidden.
+    pub fn can_automate(&self) -> bool {
+        self.snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::AUTOMATED)
+    }
+
+    /// The fleet server keeps one order for pins; an older one leaves it to each machine.
+    fn one_pin_order(&self) -> bool {
+        self.snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::PIN_ORDER)
+    }
+
+    /// The fleet server respawns sessions: with an older one ctrl+l is hidden.
+    pub fn can_respawn(&self) -> bool {
+        self.snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::RESPAWN)
     }
 
     /// Ctrl+G on a session: where it can move to, or the abort of the move it is in.
@@ -2628,7 +3515,7 @@ impl App {
     fn move_choices(&self, s: &FleetSession) -> Vec<MoveChoice> {
         use crate::fleet::proto::{effective_location, MachineLocation};
         use crate::fleet::server::placement::{
-            self as placement, choose, Candidate, Request, Target, Weights,
+            self as placement, choose, Candidate, Request, Target, Weights, Work,
         };
         let reports = self.machine_reports();
         // The repo as the server keys it for the move (its GitHub project, else its name).
@@ -2656,6 +3543,10 @@ impl App {
             .collect();
         // The view doesn't know the server's project weights: every project counts as medium.
         let weights = Weights::new();
+        let work = match s.info.automated {
+            Some(_) => Work::Light,
+            None => Work::ByProject,
+        };
         let place = |requested| {
             repo.as_deref().map(|repo| {
                 choose(
@@ -2664,6 +3555,8 @@ impl App {
                         repo,
                         requested,
                         weights: &weights,
+                        work,
+                        is_light: &|s| s.automated.is_some(),
                         round_robin: 0,
                     },
                 )
@@ -2742,6 +3635,8 @@ impl App {
                 };
                 return match (&choice.to, &session.info.moving) {
                     (Some(to), _) => {
+                        // Moved on purpose: not reopened on the new machine.
+                        self.left = None;
                         self.set_status(
                             format!("moving {} to {to}…", session.info.name),
                             false,
@@ -2774,8 +3669,40 @@ impl App {
     }
 }
 
+/// How a session with no preferred place is said.
+pub const ANY_MACHINE: &str = "any machine";
+
+fn at_word(l: MachineLocation) -> String {
+    format!("@{}", l.as_str())
+}
+
+/// The location `@remote` / `@local` names.
+fn location_word(place: &str) -> Option<MachineLocation> {
+    match parse_target(Some(place)) {
+        Target::Location(l) => Some(l),
+        _ => None,
+    }
+}
+
+/// Whether `m` lists `profile` among those it serves.
+fn serves(m: &crate::fleet::proto::MachineInfo, profile: &str) -> bool {
+    m.profiles.iter().any(|x| x.id == profile)
+}
+
+/// `repo` without its owner.
+fn short(repo: &str) -> &str {
+    repo.rsplit_once('/').map_or(repo, |(_, r)| r)
+}
+
+/// A placement's reason, without the machine's name before it.
+fn why(p: &Placement) -> &str {
+    p.summary
+        .strip_prefix(&format!("{}: ", p.machine))
+        .unwrap_or(&p.summary)
+}
+
 /// The images whose `[Image #id]` tag is still in `text`.
-fn referenced(text: &str, images: Vec<(u32, PathBuf)>) -> Vec<(u32, PathBuf)> {
+pub(super) fn referenced(text: &str, images: Vec<(u32, PathBuf)>) -> Vec<(u32, PathBuf)> {
     images
         .into_iter()
         .filter(|(id, _)| text.contains(&format!("[Image #{id}]")))
@@ -2805,12 +3732,34 @@ fn image_file(text: &str) -> Option<PathBuf> {
 
 /// Keys that add a line to what is being typed, as in Claude Code: Shift+Enter (in terminals
 /// that report it) and Ctrl+J. A `\\` before Enter does too ([`Input::continue_line`]).
-fn is_newline(key: KeyEvent) -> bool {
+pub(super) fn is_newline(key: KeyEvent) -> bool {
     match key.code {
         KeyCode::Enter => key.modifiers.contains(KeyModifiers::SHIFT),
         KeyCode::Char('j') => key.modifiers.contains(KeyModifiers::CONTROL),
         _ => false,
     }
+}
+
+/// The status line while waiting for a moving session:
+/// `api refactor is moving to mini-1 · downloading · 40%: opens there once it is running`.
+fn move_wait_text(s: &FleetSession) -> String {
+    let Some(m) = &s.info.moving else {
+        return format!(
+            "{} opens once its move is over · esc stops waiting",
+            s.info.name
+        );
+    };
+    let detail = m
+        .detail
+        .as_deref()
+        .map(|d| format!(" · {d}"))
+        .unwrap_or_default();
+    format!(
+        "{} is moving to {} · {}{detail}: opens there once it is running · esc stops waiting",
+        s.info.name,
+        m.to,
+        step_words(m.step)
+    )
 }
 
 #[cfg(test)]
@@ -2832,6 +3781,8 @@ mod tests {
     fn machine(name: &str, host: &str, repos: &[&str]) -> MachineInfo {
         MachineInfo {
             update: None,
+            ssh_open: None,
+            restart: None,
             name: name.into(),
             host: host.into(),
             user: String::new(),
@@ -2915,7 +3866,7 @@ mod tests {
             .expect("listed");
         assert_eq!(super::super::model::row_group(row), Group::Offline);
         assert_eq!(super::super::model::counts(&a.snap).working, 2);
-        let note = super::super::model::offline_note(row, &a.snap, 61_000).unwrap();
+        let note = super::super::model::offline_note(row, &a.snap, None, 61_000).unwrap();
         assert!(note.starts_with("b offline for"), "{note}");
         let (a, _) = with_offline(true);
         let row = a
@@ -2924,8 +3875,84 @@ mod tests {
             .iter()
             .find(|s| s.info.session_id == "9")
             .unwrap();
-        let note = super::super::model::offline_note(row, &a.snap, 61_000).unwrap();
+        let note = super::super::model::offline_note(row, &a.snap, None, 61_000).unwrap();
         assert!(note.contains("reconnecting"), "{note}");
+    }
+
+    /// Offline lists pinned sessions with the rest. Their order must hold for any mix of them:
+    /// `sort_by` panics on one that contradicts itself, which ended the view (#452).
+    #[test]
+    fn a_machine_with_pinned_sessions_going_offline_keeps_the_view_up() {
+        let mut a = app();
+        let mut snap = a.snap.clone();
+        snap.machines[1].online = false;
+        for seed in 0..200u64 {
+            // A small generator: the same mixes every run.
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut next = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            snap.offline_sessions = (0..60)
+                .map(|i| {
+                    let mut s = sess(&format!("off-{i}"), "w", SessionState::Done, next(50));
+                    s.machine = "b".into();
+                    s.offline_since = Some(1_000);
+                    s.info.pinned = next(3) == 0;
+                    s.info.pin_order = s.info.pinned.then(|| next(60) as u32);
+                    s.info.order = (next(5) > 0).then(|| next(1_000));
+                    s
+                })
+                .collect();
+            a.set_snapshot(snap.clone());
+            let pinned: Vec<bool> = a
+                .entries()
+                .iter()
+                .filter_map(|e| match e {
+                    Entry::Session(i) => Some(&a.snap.sessions[*i]),
+                    Entry::Header(_) => None,
+                })
+                .filter(|s| s.offline_since.is_some())
+                .map(|s| s.info.pinned)
+                .collect();
+            assert_eq!(pinned.len(), 60);
+            assert!(pinned.is_sorted_by(|x, y| x >= y), "pinned ones first");
+        }
+    }
+
+    /// The view runs on `b`, so `b` is on: only its agent can be away.
+    #[test]
+    fn the_views_own_machine_is_never_called_offline() {
+        use super::super::model::offline_note;
+        let (mut a, _) = with_offline(false);
+        let row = a.snap.sessions.iter().find(|s| s.info.session_id == "9");
+        let row = row.unwrap().clone();
+        // Another machine's view still says which one is offline.
+        let other = offline_note(&row, &a.snap, Some("a"), 61_000).unwrap();
+        assert!(other.starts_with("b offline for"), "{other}");
+        assert_eq!(a.offline_words("b"), "b is offline");
+        a.agent_machine = Some("b".into());
+        let note = offline_note(&row, &a.snap, Some("b"), 61_000).unwrap();
+        assert_eq!(note, "agent not connected for 1m");
+        let now = Instant::now();
+        a.wait_to_open(&row, now);
+        let said = a.status.as_ref().unwrap().text.clone();
+        assert!(said.starts_with("this machine's agent is not"), "{said}");
+        assert!(a.take_pending_attach(now + WAIT_OPEN_FOR).is_none());
+        let said = a.status.as_ref().unwrap().text.clone();
+        assert!(said.contains("gave up opening"), "{said}");
+        assert!(!said.contains("offline"), "{said}");
+    }
+
+    /// A machine back online that doesn't list the session yet is neither offline nor away.
+    #[test]
+    fn a_machine_that_is_back_is_said_to_be_reconnecting() {
+        let (mut a, _) = with_offline(true);
+        assert_eq!(a.offline_words("b"), "b is reconnecting");
+        a.agent_machine = Some("b".into());
+        assert_eq!(a.offline_words("b"), "b is reconnecting");
     }
 
     #[test]
@@ -3001,11 +4028,99 @@ mod tests {
         assert!(a.take_pending_attach(past).is_none());
         let why = a.status_now(past).expect("says so").text.clone();
         assert!(
-            why.contains("still offline") && why.contains("gave up"),
+            why.contains("is offline") && why.contains("gave up"),
             "{why}"
         );
         a.set_snapshot(back_online(snap));
         assert!(a.take_pending_attach(past).is_none());
+    }
+
+    fn listed(a: &App, id: &str) -> FleetSession {
+        let mut all = a.snap.sessions.iter();
+        all.find(|s| s.info.session_id == id).unwrap().clone()
+    }
+
+    /// Session `from`, just opened, is left by `end`: the session opened next.
+    fn leave(a: &mut App, from: &str, end: End) -> Option<String> {
+        let (s, trail) = (listed(a, from), std::mem::take(&mut a.trail));
+        a.follow(&s, &end, trail);
+        match a.open_linked(Instant::now()) {
+            Action::Attach(s) => Some(s.info.session_id),
+            Action::None => None,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_linked_session_opens_and_leaving_goes_back_a_click_at_a_time() {
+        let mut a = app();
+        let to = |id: &str| End::Open(id.into());
+        let some = |id: &str| Some(id.to_owned());
+        assert_eq!(leave(&mut a, "1", End::Returned), None, "to the list");
+        assert_eq!(leave(&mut a, "1", to("2")), some("2"));
+        assert_eq!(leave(&mut a, "2", to("3")), some("3"));
+        assert_eq!(leave(&mut a, "3", to("3")), some("3"), "a link to itself");
+        assert_eq!(leave(&mut a, "3", End::Returned), some("2"));
+        assert_eq!(leave(&mut a, "2", End::Detached), some("1"));
+        assert_eq!(leave(&mut a, "1", End::Returned), None);
+        // One that ended by itself goes to the list, and so does what is opened there.
+        assert_eq!(leave(&mut a, "1", to("2")), some("2"));
+        assert_eq!(leave(&mut a, "2", End::Ended("gone".into())), None);
+        assert_eq!(leave(&mut a, "3", End::Returned), None);
+        // Back and forth for long: only so many are gone back through.
+        for _ in 0..TRAIL_MAX {
+            leave(&mut a, "1", to("2"));
+            leave(&mut a, "2", to("1"));
+        }
+        assert_eq!(a.trail.len(), TRAIL_MAX);
+    }
+
+    #[test]
+    fn a_link_may_name_a_session_by_another_of_its_ids() {
+        let mut a = app();
+        let to = |id: &str| End::Open(id.into());
+        let mut others = |i: usize, ids: &[&str]| {
+            a.snap.sessions[i].info.other_ids = ids.iter().map(|s| s.to_string()).collect();
+        };
+        // Session 1 went by 3 once too, which is another's own id now; `both` names two.
+        others(0, &["1-old", "3", "both"]);
+        others(1, &["2-old", "both"]);
+        assert_eq!(leave(&mut a, "1", to("2-old")).as_deref(), Some("2"));
+        assert_eq!(leave(&mut a, "2", End::Returned).as_deref(), Some("1"));
+        assert_eq!(leave(&mut a, "1", to("3")).as_deref(), Some("3"));
+        assert_eq!(leave(&mut a, "1", to("both")), None, "never a guess");
+        // To itself by its other id: nothing to go back to.
+        a.trail.clear();
+        assert_eq!(leave(&mut a, "1", to("1-old")).as_deref(), Some("1"));
+        assert!(a.trail.is_empty());
+        assert_eq!(a.link_ids(&listed(&a, "1")), ["1-old", "1"]);
+    }
+
+    #[test]
+    fn a_link_opens_only_a_session_the_view_shows() {
+        let (mut a, _) = with_offline(false);
+        let said = |a: &App| a.status_now(Instant::now()).unwrap().text.clone();
+        assert_eq!(leave(&mut a, "1", End::Open("nope".into())), None);
+        assert!(said(&a).contains("not in the list"), "{}", said(&a));
+        assert!(!a.has_linked() && a.trail.is_empty());
+        // Just removed here, though the fleet still lists it.
+        a.pending.removed.insert("3".into(), Instant::now());
+        assert_eq!(leave(&mut a, "1", End::Open("3".into())), None);
+        assert!(said(&a).contains("not in the list"), "{}", said(&a));
+        // In a profile that is not shown.
+        let i = a
+            .snap
+            .sessions
+            .iter()
+            .position(|s| s.info.session_id == "2");
+        a.snap.sessions[i.unwrap()].info.profile = Some("claude-work".into());
+        a.profile = ProfileFilter::Only("default".into());
+        assert_eq!(leave(&mut a, "1", End::Open("2".into())), None);
+        assert!(said(&a).contains("profile"), "{}", said(&a));
+        // On an offline machine: as from the list, which waits for it and is gone back to.
+        let id = leave(&mut a, "1", End::Open("9".into()));
+        assert_eq!(id.as_deref(), Some("9"));
+        assert!(a.trail.is_empty());
     }
 
     fn type_text(a: &mut App, text: &str, now: Instant) {
@@ -3372,7 +4487,7 @@ mod tests {
             now,
         );
         assert!(matches!(act, Action::Attach(s) if s.info.session_id == odd));
-        assert!(a.collapsed.is_empty());
+        assert!(!a.collapsed.contains(&GroupKey::State(Group::Working)));
     }
 
     #[test]
@@ -3654,7 +4769,9 @@ mod tests {
     #[test]
     fn files_the_peek_box_names_are_links_to_where_the_session_is() {
         let (mut a, now) = (app(), Instant::now());
-        a.links = Some("http://127.0.0.1:9/tok".into());
+        a.links = Some(crate::fleet::view::links::Links::fixed(
+            "http://127.0.0.1:9/tok",
+        ));
         // The `:3` is drawn plain: the link paints only the code span, yet opens line 3.
         let text = "wrote `docs/summary.md`:3 and /tmp/x.png";
         for s in &mut a.snap.sessions {
@@ -3711,13 +4828,22 @@ mod tests {
             Pointer::Link(l.url.clone()),
             "a click opens it"
         );
-        // A name too long for the box is cut onto the next line: neither part is linked.
-        let long = format!("see /tmp/{}.md", "a".repeat(400));
+        // A name too long for the box goes on in the next line: each part opens the whole file.
+        let name = format!("/tmp/{}.md", "a".repeat(200));
+        let long = format!("see {name} and then b.md");
         for s in &mut a.snap.sessions {
             s.info.needs = Some(long.clone());
             s.info.detail = Some(long.clone());
         }
-        assert!(urls(&a).is_empty(), "{:?}", urls(&a));
+        let parts = urls(&a);
+        let (b, parts) = parts.split_last().unwrap();
+        assert!(
+            b.0 == "b.md" && b.1.ends_with("/Users/me/app/b.md"),
+            "{b:?}"
+        );
+        assert!(parts.len() > 1, "{parts:?}");
+        assert!(parts.iter().all(|p| p.1.ends_with(&name)), "{parts:?}");
+        assert_eq!(parts.iter().map(|p| &p.0[..]).collect::<String>(), name);
         a.links = None;
         assert!(urls(&a).is_empty(), "no link server, no remote links");
     }
@@ -3761,28 +4887,6 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_o_picks_where_new_sessions_go() {
-        let (mut a, now) = (app(), Instant::now());
-        assert_eq!(a.placement(), None);
-        a.handle_key(ctrl('o'), now);
-        assert_eq!(a.placement().as_deref(), Some("a"));
-        a.handle_key(ctrl('o'), now);
-        assert_eq!(a.placement().as_deref(), Some("b"));
-        type_text(&mut a, "fix it", now);
-        assert!(matches!(
-            a.handle_key(key(KeyCode::Enter), now),
-            Action::Dispatch { machine: Some(m), .. } if m == "b"
-        ));
-        // An @machine in the text wins; ctrl+o past the last machine is automatic again.
-        type_text(&mut a, "go @a", now);
-        assert_eq!(a.placement().as_deref(), Some("a"));
-        assert!(a.placement_from_mention());
-        a.input.clear();
-        a.handle_key(ctrl('o'), now);
-        assert_eq!(a.placement(), None);
-    }
-
-    #[test]
     fn at_remote_sends_the_location_and_hints_the_likely_machine() {
         use crate::fleet::proto::MachineLocation;
         let (mut a, now) = (app(), Instant::now());
@@ -3790,18 +4894,13 @@ mod tests {
         snap.machines[0].location = Some(MachineLocation::Local);
         a.set_snapshot(snap);
         // ctrl+o's choice is set aside by the location.
-        a.handle_key(ctrl('o'), now);
-        assert_eq!(a.placement().as_deref(), Some("a"));
+        a.place = Some("a".into());
         type_text(&mut a, "@remote fix it", now);
         assert_eq!(a.placement(), None);
-        assert!(a.placement_from_mention());
-        assert_eq!(a.place_passed_over(), None);
-        let hint = a.location_hint(true).unwrap();
-        assert!(
-            hint.starts_with("@remote → b (least loaded remote machine · busy 2/8"),
-            "{hint}"
-        );
-        assert_eq!(a.location_hint(false).as_deref(), Some("@remote → b"));
+        let d = a.destination();
+        assert!(d.mention);
+        assert_eq!(d.place.as_deref(), Some("@remote"));
+        assert_eq!(d.likely.as_deref(), Some("b"));
         assert!(matches!(
             a.handle_key(key(KeyCode::Enter), now),
             Action::Dispatch { machine: Some(ref m), .. } if m == "@remote"
@@ -3811,12 +4910,9 @@ mod tests {
         snap.machines[1].location = Some(MachineLocation::Local);
         a.set_snapshot(snap);
         type_text(&mut a, "@remote go", now);
-        assert_eq!(
-            a.location_hint(true).as_deref(),
-            Some("no remote machine online")
-        );
-        a.input.clear();
-        assert_eq!(a.location_hint(true), None);
+        let d = a.destination();
+        assert_eq!(d.note.as_deref(), Some("no remote machine online"));
+        assert_eq!(d.sent.as_deref(), Some("@remote"), "asked for: not swapped");
     }
 
     #[test]
@@ -3829,17 +4925,16 @@ mod tests {
             project: None,
         });
         a.set_snapshot(snap);
-        a.handle_key(ctrl('o'), now);
-        assert_eq!(a.place.as_deref(), Some("a"));
+        a.place = Some("a".into());
         // `a` has app: it takes the session.
         type_text(&mut a, "fix it @app", now);
         assert_eq!(a.placement().as_deref(), Some("a"));
-        assert_eq!(a.place_passed_over(), None);
         a.input.clear();
         // `a` lacks demo: placed automatically (on a machine that has it), not refused.
         type_text(&mut a, "fix it @demo", now);
         assert_eq!(a.placement(), None);
-        assert_eq!(a.place_passed_over().as_deref(), Some("a"));
+        let w = a.placement_warning().unwrap();
+        assert_eq!(w, "a doesn't have demo: this starts on any machine");
         assert!(matches!(
             a.handle_key(key(KeyCode::Enter), now),
             Action::Dispatch { machine: None, ref repo, .. } if repo == "demo"
@@ -3850,7 +4945,6 @@ mod tests {
         // Enter keeps the prompt instead of sending it to be refused.
         type_text(&mut a, "fix it @demo @a ", now);
         assert_eq!(a.placement().as_deref(), Some("a"));
-        assert_eq!(a.place_passed_over(), None);
         let w = a.placement_warning().unwrap();
         assert_eq!(w, "a doesn't have demo: drop @a or use @b");
         let started = a.starting.len();
@@ -4344,6 +5438,30 @@ mod tests {
     }
 
     #[test]
+    fn pins_on_different_machines_swap_when_the_server_keeps_their_order() {
+        let (mut a, now) = (app(), Instant::now());
+        let mut snap = a.snap.clone();
+        let mut pins = Vec::new();
+        for (order, s) in snap.sessions.iter_mut().take(2).enumerate() {
+            s.machine = format!("mini-{order}");
+            s.info.pinned = true;
+            s.info.pin_order = Some(order as u32);
+            pins.push(s.info.session_id.clone());
+        }
+        a.set_snapshot(snap.clone());
+        a.selected = sid(&pins[0]);
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT);
+        assert_eq!(a.handle_key(down, now), Action::None, "an older server");
+        snap.server_capabilities = vec![server_capability::PIN_ORDER.into()];
+        a.set_snapshot(snap);
+        let act = a.handle_key(down, now);
+        assert!(
+            matches!(act, Action::MovePin(ref s, 1) if s.info.session_id == pins[0]),
+            "{act:?}"
+        );
+    }
+
+    #[test]
     fn ctrl_j_adds_a_line() {
         let (mut a, now) = (app(), Instant::now());
         type_text(&mut a, "a", now);
@@ -4409,6 +5527,51 @@ mod tests {
         let st = a.status_now(now).unwrap();
         assert!(st.error && st.text.contains("app, web"), "{}", st.text);
         assert_eq!(a.input.text, "do it");
+    }
+
+    #[test]
+    fn a_named_machine_with_no_repo_starts_in_a_new_folder() {
+        let (mut a, now) = (app(), Instant::now());
+        let names: Vec<String> = a.snap.machines.iter().map(|m| m.name.clone()).collect();
+        let m = names[1].clone();
+        a.snap.machines[1].repos.push(Repo {
+            name: "web".into(),
+            path: String::new(),
+            project: None,
+        });
+        // A server too old for folders: said before anything else.
+        type_text(&mut a, &format!("@{m} @home sketch"), now);
+        assert_eq!(a.handle_key(key(KeyCode::Enter), now), Action::None);
+        let st = a.status_now(now).unwrap();
+        assert_eq!(
+            st.text,
+            "the fleet server is too old for no-project sessions: update it"
+        );
+        a.snap
+            .server_capabilities
+            .push(crate::fleet::proto::server_capability::HOME_FOLDER.into());
+        // A machine too old to make folders: Enter keeps the prompt and says why.
+        assert_eq!(a.handle_key(key(KeyCode::Enter), now), Action::None);
+        let st = a.status_now(now).unwrap();
+        assert!(st.text.contains("without a project"), "{}", st.text);
+        a.input.clear();
+        a.snap.machines[1]
+            .capabilities
+            .push(crate::fleet::proto::capability::HOME_FOLDER.into());
+        type_text(&mut a, &format!("@{m} sketch an idea"), now);
+        match a.handle_key(key(KeyCode::Enter), now) {
+            Action::Dispatch {
+                repo,
+                machine,
+                prompt,
+                ..
+            } => {
+                assert_eq!(repo, super::super::model::FOLDER);
+                assert_eq!(machine.as_deref(), Some(m.as_str()));
+                assert_eq!(prompt, "sketch an idea");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -4954,6 +6117,48 @@ mod tests {
         assert!(matches!(act, Action::Pin(_, true)));
         a.handle_key(ctrl('t'), now);
         assert!(!a.snap.sessions[1].info.pinned);
+    }
+
+    #[test]
+    fn alt_a_tags_and_untags_and_automated_starts_folded() {
+        let (mut a, now) = (app(), Instant::now());
+        a.snap.server_capabilities = vec!["automated".into()];
+        a.select(&RowId::session("2"));
+        let act = a.handle_key(alt(KeyCode::Char('a')), now);
+        assert!(matches!(&act, Action::Automated(s, true) if s.info.session_id == "2"));
+        assert!(!a.session_ids().contains(&"2".to_owned()), "folded away");
+        assert_ne!(a.selected, sid("2"));
+        // A snapshot from before the server saw the tag does not undo it; a refusal does.
+        let mut stale = a.snap.clone();
+        stale.sessions[1].info.automated = None;
+        a.set_snapshot(stale);
+        assert!(a.snap.sessions[1].info.automated.is_some());
+        a.change_failed("2");
+        assert!(a.session_ids().contains(&"2".to_owned()));
+        // Unfolded, the same key untags it, and a refusal then keeps its hold.
+        let held = crate::fleet::proto::Automated {
+            waiting_on: Some("chat".into()),
+            ..Default::default()
+        };
+        a.snap.sessions[1].info.automated = Some(held.clone());
+        a.select(&RowId::Header(GroupKey::State(Group::Automated)));
+        a.handle_key(key(KeyCode::Enter), now);
+        a.select(&RowId::session("2"));
+        let act = a.handle_key(alt(KeyCode::Char('a')), now);
+        assert!(matches!(&act, Action::Automated(_, false)));
+        assert_eq!(a.snap.sessions[1].info.automated, None);
+        a.change_failed("2");
+        assert_eq!(a.snap.sessions[1].info.automated, Some(held));
+    }
+
+    #[test]
+    fn alt_a_on_an_older_server_says_it_needs_a_newer_one() {
+        let (mut a, now) = (app(), Instant::now());
+        a.select(&RowId::session("2"));
+        assert_eq!(a.handle_key(alt(KeyCode::Char('a')), now), Action::None);
+        assert!(a.snap.sessions[1].info.automated.is_none());
+        let said = a.status.as_ref().unwrap();
+        assert!(said.error && said.text.contains("update pooltime there"));
     }
 
     #[test]

@@ -1,0 +1,15 @@
+host = "10.1.2.3"
+ssh admin@172.20.5.4 -p 22
+curl http://192.168.4.17:3460/health
+tailnet peer 100.88.12.34
+open /Users/jdoe/git/app
+cd /home/alice2/projects
+mail jane.doe@gmail.com about it
+Author: Some One <someone@corp.example-company.io>
+ether 3c:22:fb:9a:10:4e
+mac 3C-22-FB-9A-10-4E
+token eyJhbGciOjF9.eyJzdWIiOjF9.c2lnbmF0dXJl
+blob IckNt5z3eHYBWQUjtz1gFKgJ8spcD4eXlwxWq6RI
+ptk_1606059b7bb098996888eecea802d3bdacd6c12c44f2faa8b9515ab622389b6c
+the bearer value 70c40bb514e68466382df7099a4d516b07bb466940f268f5d069edd5e7de8434
+an exemption with no reason 10.9.8.7 # pooltime-allow-private:

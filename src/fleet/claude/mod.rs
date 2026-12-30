@@ -7,21 +7,32 @@
 pub mod actions;
 pub mod activity;
 pub mod api_stall;
+pub mod arrived;
+pub mod at_prompt;
+pub mod board;
 pub mod chain;
 pub mod commands;
 pub mod jobfiles;
+pub mod keep;
 pub mod list;
 pub mod load;
 pub mod lock;
+pub mod model;
+pub mod open_dialog;
 pub mod peek;
 pub mod pins;
 pub mod pr_status;
 pub mod prs;
+pub mod refresh;
 pub mod refs;
 pub mod reply;
 pub mod rewind;
+pub mod shell_call;
+pub mod shown;
 pub mod state;
 pub mod transcript;
+pub mod tune;
+pub mod unwritten;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +57,15 @@ pub struct ClaudeCli {
     pub env: HashMap<String, String>,
     /// Transcript scans, shared by every clone so each tick only reads what was appended.
     pub(crate) prs: Arc<prs::PrScanner>,
+    /// The sessions' boards as last read, shared by every clone.
+    pub(crate) boards: Arc<board::Boards>,
+    /// The dialogs open in them as last read, shared by every clone.
+    pub(crate) dialogs: Arc<open_dialog::OpenDialogs>,
+    /// Those kept while they wait for an answer, shared by every clone.
+    pub(crate) kept: Arc<keep::Kept>,
+    /// Every session the last listing held, those tied to a terminal too, which
+    /// [`ClaudeCli::list`] leaves out. Shared by every clone.
+    pub(crate) everyone: Arc<std::sync::Mutex<Vec<list::Listed>>>,
     /// The background service's control socket, when not Claude Code's own. Test-only: it
     /// skips the check that the socket's folder is private to this user.
     #[cfg(test)]
@@ -59,6 +79,10 @@ impl ClaudeCli {
             config_dir: None,
             env: HashMap::new(),
             prs: Arc::default(),
+            boards: Arc::default(),
+            dialogs: Arc::default(),
+            kept: Arc::default(),
+            everyone: Arc::default(),
             #[cfg(test)]
             control_socket: None,
         }
@@ -92,7 +116,8 @@ impl ClaudeCli {
     ) -> Result<String> {
         let out = self.run_capture(args, cwd, timeout).await?;
         if !out.status.success() {
-            let first = out.stderr.lines().next().unwrap_or("").trim();
+            // Its complaint may be on stdout (`kept <id> — …`): the first line said, either way.
+            let first = crate::fleet::agent::moves::said(&out.stderr, &out.stdout);
             bail!(
                 "claude {} failed ({}): {first}",
                 shown_args(args),
@@ -102,8 +127,9 @@ impl ClaudeCli {
         Ok(out.stdout)
     }
 
-    /// Run the CLI with `args`, killed after `timeout`; its exit status and output whatever the
-    /// status (an error only when it could not run or took too long).
+    /// Run the CLI with `args`, killed after `timeout` with all it started (the CLI may be a
+    /// wrapper that doesn't `exec`); its exit status and output whatever the status (an error only
+    /// when it could not run or took too long).
     pub(crate) async fn run_capture(
         &self,
         args: &[&str],
@@ -119,6 +145,9 @@ impl ClaudeCli {
             .args(args)
             .envs(&self.env)
             .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true);
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
@@ -127,15 +156,23 @@ impl ClaudeCli {
             // A program file just written (an update, a test's fake) can still be open for
             // writing in a child another thread is forking (`ETXTBSY`): try again shortly.
             let mut tries = 1u64;
-            loop {
-                match cmd.output().await {
+            let child = loop {
+                match cmd.spawn() {
                     Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 5 => {
                         tries += 1;
                         tokio::time::sleep(Duration::from_millis(20 * tries)).await;
                     }
-                    r => return r,
+                    r => break r?,
                 }
-            }
+            };
+            let pid = child.id();
+            let ends = child.wait_with_output();
+            tokio::pin!(ends);
+            // Declared last, so dropped first: the group is killed before its leader is reaped.
+            let mut group = Group(pid);
+            let out = (&mut ends).await;
+            group.0 = None;
+            out
         };
         let out = tokio::time::timeout(timeout, output)
             .await
@@ -146,6 +183,28 @@ impl ClaudeCli {
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
+    }
+}
+
+/// The process group of a run that has not ended: killed when dropped. What left it (a background
+/// session's service has a session of its own) goes on.
+pub(crate) struct Group(pub(crate) Option<u32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+impl Group {
+    pub(crate) fn kill(&self) {
+        let id = self.0.and_then(|p| libc::pid_t::try_from(p).ok());
+        if let Some(id) = id.filter(|id| *id > 1) {
+            // SAFETY: only sends a signal, to the group made for this run. Its number is not used
+            // again while its leader is not reaped or anything of it still runs. (Nothing is left
+            // of it only where the leader ended and what holds its output made a group of its own.)
+            unsafe { libc::killpg(id, libc::SIGKILL) };
+        }
     }
 }
 
@@ -232,6 +291,53 @@ mod tests {
         );
         let empty = |k: &str| (k == "CLAUDE_CONFIG_DIR").then(String::new);
         assert_eq!(resolve_config_dir(None, empty), PathBuf::from("./.claude"));
+    }
+
+    /// A wrapper that starts the CLI without `exec` takes it along.
+    #[tokio::test]
+    async fn a_run_that_times_out_leaves_no_child_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (script, pid) = (dir.path().join("claude.sh"), dir.path().join("pid"));
+        let body = format!(
+            "sleep 300 &\necho $! > '{0}.part' && mv '{0}.part' '{0}'\nwait\n",
+            pid.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        let cli = ClaudeCli::new(vec!["sh".into(), script.display().to_string()]);
+        let run = cli.run_for(&["agents"], None, Duration::from_secs(5));
+        let e = run.await.unwrap_err();
+        assert_eq!(e.to_string(), "claude agents timed out");
+        let child = std::fs::read_to_string(&pid).unwrap();
+        let child: libc::pid_t = child.trim().parse().unwrap();
+        for _ in 0..100 {
+            // SAFETY: signal 0 only asks whether the process is there.
+            if unsafe { libc::kill(child, 0) } != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the wrapper's child still runs");
+    }
+
+    #[tokio::test]
+    async fn a_failure_says_the_first_line_of_stderr_else_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("claude.sh");
+        std::fs::write(
+            &script,
+            "case \"$1\" in\n  rm) echo \"kept $2 - its worktree has changes\"; exit 1 ;;\n  \
+             *) echo; echo 'Error: no such job' >&2; exit 2 ;;\nesac\n",
+        )
+        .unwrap();
+        let cli = ClaudeCli::new(vec!["sh".into(), script.display().to_string()]);
+        let e = cli.run(&["rm", "abcd1234"], None).await.unwrap_err();
+        assert!(
+            e.to_string()
+                .ends_with(": kept abcd1234 - its worktree has changes"),
+            "{e}"
+        );
+        let e = cli.run(&["stop", "abcd1234"], None).await.unwrap_err();
+        assert!(e.to_string().ends_with(": Error: no such job"), "{e}");
     }
 
     #[test]

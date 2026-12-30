@@ -1,18 +1,37 @@
 //! The fleet view: a terminal copy of Claude Code's agent view over every machine's sessions.
 
+pub mod allow;
 pub mod app;
-pub mod assistant;
 pub mod attach_pty;
+mod clicks;
 pub mod client;
 pub mod clipboard;
 pub mod coalesce;
+mod crash;
+mod ending;
 pub mod escapes;
+mod flags;
+mod images;
 pub mod input;
 pub mod links;
+mod machines;
+pub mod marks;
+mod mirror;
 pub mod model;
+mod newest;
+pub mod news;
 pub mod pool;
+pub mod presence;
 pub mod relay;
+pub mod relink;
+#[cfg(test)]
+mod relink_terms;
+mod replies;
+#[cfg(test)]
+mod testterm;
 pub mod ui;
+pub mod upgrade;
+mod wrapped;
 
 use std::io::{self, Stdout, Write};
 use std::path::Path;
@@ -20,11 +39,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
@@ -36,9 +54,10 @@ use ratatui::Terminal;
 use self::app::{Action, App};
 use self::client::{Client, ViewConfig};
 use self::model::RowId;
+use self::upgrade::{Newer, Tasks};
 use crate::config::Paths;
 use crate::fleet::agent::AgentConfig;
-use crate::fleet::proto::{CommandResult, FleetSession, MachineInfo, Snapshot};
+use crate::fleet::proto::{CommandResult, FleetSession, MachineInfo};
 use crate::util::now_ms;
 
 pub use client::join;
@@ -48,11 +67,16 @@ const FRAME: Duration = Duration::from_millis(150);
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
 enum Msg {
-    Snapshot(Option<Snapshot>),
+    /// The fleet's list came, and waits in [`newest`].
+    Listed(newest::Arrived),
+    /// The fleet's stream is down.
+    Unlisted,
     /// `claude --version` on this machine.
     CcVersion(String),
     /// A newer pooltime release is out.
     Release(String),
+    /// The installed pooltime changed: `Some` when it is newer than this one.
+    Newer(Option<Newer>),
     /// The pool line's latest value.
     Pool(pool::Pool),
     /// The fleet answered a reorder sent for this session ([`coalesce`]); `error` says why
@@ -62,10 +86,16 @@ enum Msg {
         pin: bool,
         error: Option<String>,
     },
+    /// What became of the reply `n` ([`App::reply_sent`]).
+    Replied { n: u64, ended: replies::Ended },
     /// A change to this session was refused.
-    Failed {
+    Failed { session_id: String, text: String },
+    /// The server has the dismissal of this session's flag that began at `since`; `error` says
+    /// why it was refused.
+    Dismissed {
         session_id: String,
-        text: String,
+        since: Option<u64>,
+        error: Option<String>,
     },
     Done {
         text: String,
@@ -80,27 +110,16 @@ enum Msg {
         query: String,
         files: Vec<String>,
     },
-    /// The assistant's data, or why it could not be fetched.
-    Assistant(Result<assistant::Fetched, String>),
-    /// The server refused this answer for good: the words go back where they were typed.
-    AssistantRestore {
-        id: i64,
-        text: String,
+    /// What a session's permission prompts ask, for the one with this id, or why that couldn't be read.
+    PromptRead {
+        id: String,
+        got: Result<Vec<crate::fleet::proto::PermissionPrompt>, String>,
     },
-    /// What an open item card asked for.
-    AssistantCard(assistant::CardFetched),
-    /// A level change did not go through: nothing was stored, so no step is pending on `scope`.
-    AssistantLevelFailed(assistant::Scope),
-    /// The server wants the owner's say before sending this answer anyway.
-    AssistantConflict {
-        id: i64,
-        text: String,
-        reason: String,
-    },
-    /// The server's word on whether the owner now drives a session.
-    AssistantDriving {
-        session_id: String,
-        on: bool,
+    /// What came of the owner's answer to a prompt of the session `name`.
+    PromptAnswered {
+        answer: allow::Answer,
+        name: String,
+        outcome: allow::Outcome,
     },
     /// The answer to the start `client_ref`: the new session, none when it did not start.
     Started {
@@ -134,37 +153,78 @@ fn enhance_keys(on: bool) {
 }
 
 impl Screen {
-    fn enter() -> anyhow::Result<(Screen, Term)> {
+    /// The terminal is never dropped: [`Screen`] shows the cursor again, and a dropped one says
+    /// on stderr that it could not, which panics when the window was closed.
+    fn enter() -> anyhow::Result<(Screen, std::mem::ManuallyDrop<Term>)> {
+        upgrade::note_terminal();
         enable_raw_mode()?;
         let mut out = io::stdout();
-        execute!(out, EnterAlternateScreen)?;
+        let screen = Screen;
+        // Entering it again would clear what the version before left up.
+        let kept = upgrade::take_screen();
+        if !kept {
+            execute!(out, EnterAlternateScreen)?;
+        }
         let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
         KEYS_ENHANCED.store(enhanced, Ordering::Relaxed);
+        if kept {
+            // That version's, also when the terminal didn't answer this one, which asks for its own.
+            execute!(out, PopKeyboardEnhancementFlags)?;
+        }
         enhance_keys(true);
-        execute!(out, EnableBracketedPaste, EnableMouseCapture)?;
+        execute!(
+            out,
+            EnableBracketedPaste,
+            EnableMouseCapture,
+            EnableFocusChange
+        )?;
         let term = Terminal::new(CrosstermBackend::new(out))?;
-        Ok((Screen, term))
+        Ok((screen, std::mem::ManuallyDrop::new(term)))
     }
+}
+
+/// Everything the view set on the terminal, but its screen and raw mode.
+fn reset_modes() {
+    enhance_keys(false);
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        DisableFocusChange
+    );
+}
+
+/// The terminal's lines as they were before the view.
+fn leave_raw_mode() -> io::Result<()> {
+    disable_raw_mode()?;
+    // The view may have started on a terminal that was raw already ([`upgrade`]).
+    upgrade::restore_terminal();
+    Ok(())
 }
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        enhance_keys(false);
-        let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
-        let _ = disable_raw_mode();
+        reset_modes();
+        let _ = leave_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
     }
 }
 
 /// Run the interactive view until the user quits. `paths` is this machine's pooltime home,
-/// whose daemon the header's pool line falls back to.
+/// whose daemon the header's pool line falls back to; `before` is what the view this one took the
+/// place of left ([`upgrade::take`]).
 pub async fn run(
     cfg: ViewConfig,
     fleet_dir: &Path,
     paths: &Paths,
     profile: Profile,
+    mut before: Option<upgrade::Handover>,
 ) -> anyhow::Result<()> {
+    if let Some(b) = before.as_mut().and_then(|h| h.presence.take()) {
+        presence::go_on(b);
+    }
     let client = Client::new(&cfg)?;
+    let heartbeat = presence::spawn_heartbeat(client.clone());
     let (tx, rx) = channel::<Msg>();
     let pool_task = pool::enabled(fleet_dir).then(|| {
         let fleet = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)
@@ -178,12 +238,20 @@ pub async fn run(
             let _ = tx.send(Msg::Pool(p));
         }))
     });
+    let news = news::Board::default();
+    let mut incoming = newest::Incoming::default();
+    incoming.news = news.clone();
+    let teller = tokio::spawn(news::tell(news.clone(), client.clone()));
+    let newest = incoming.newest();
     let follower = {
         let (client, tx) = (client.clone(), tx.clone());
         tokio::spawn(async move {
             client
                 .follow(|snap| {
-                    let _ = tx.send(Msg::Snapshot(snap));
+                    let _ = tx.send(match snap {
+                        Some(snap) => Msg::Listed(incoming.arrived(snap)),
+                        None => Msg::Unlisted,
+                    });
                 })
                 .await
         })
@@ -207,46 +275,70 @@ pub async fn run(
     }
     let mut app = App::new(AgentConfig::load(fleet_dir).ok().map(|c| c.machine));
     app.profile = profile.filter;
-    app.links = links::serve(client.clone()).await.ok();
+    app.news = news.clone();
+    links::raise_open_files();
+    app.links = links::serve(client.clone()).ok();
+    // Copies of media earlier versions downloaded to open in the Mac's apps.
+    std::thread::spawn(|| {
+        let _ = std::fs::remove_dir_all(crate::config::Paths::resolve().home.join("opened"));
+    });
     let state = ViewState::load(fleet_dir);
     app.place = state.place;
-    app.assistant.since = state
-        .assistant_seen
-        .unwrap_or_else(|| now_ms().saturating_sub(ASSISTANT_SINCE));
     app.here = std::env::current_dir()
         .ok()
         .and_then(|d| crate::fleet::claude::prs::project_at(&d));
-    let handle = tokio::runtime::Handle::current();
-    let res = tokio::task::spawn_blocking(move || ui_loop(app, client, handle, tx, rx))
-        .await
-        .context("view task");
+    ending::watch()?;
+    crash::watch(&paths.logs);
+    let restart = Restart {
+        bin: {
+            let tx = tx.clone();
+            upgrade::watch(before.as_ref(), move |n| tx.send(Msg::Newer(n)).is_ok())
+        },
+        fleet_dir: fleet_dir.to_path_buf(),
+        took_over: before.is_some(),
+    };
+    if let Some(h) = before {
+        h.into_app(&mut app);
+    }
+    let last = client.clone();
+    let tasks = Tasks::from(tokio::runtime::Handle::current());
+    let res = tokio::task::spawn_blocking(move || {
+        ui_loop(app, client, tasks, tx, (rx, newest), &restart)
+    })
+    .await;
     relay::drop_spares();
-    let res = res?;
+    let (end, res) = crash::explain(&paths.logs, res)?;
+    // The screen is as it was before the view: what the server did not confirm is said here.
+    // There may be no terminal left to say it on.
+    for line in &end.unsent {
+        let _ = writeln!(io::stderr(), "{line}");
+    }
+    teller.abort();
+    news::tell_last(&news, &last).await;
     follower.abort();
+    heartbeat.abort();
     if let Some(t) = pool_task {
         t.abort();
     }
-    let (place, seen) = res?;
-    ViewState {
-        place,
-        assistant_seen: seen.or(state.assistant_seen),
+    if let Some(line) = crash::behind(&paths.logs) {
+        let _ = writeln!(io::stderr(), "{line}");
     }
-    .save(fleet_dir);
+    // Its terminal closed under an open session ends like one closed under the list.
+    if let Err(e) = res.or_else(|e| if ending::ended() { Ok(()) } else { Err(e) }) {
+        crash::failed(&paths.logs, &e);
+        return Err(e);
+    }
+    ViewState { place: end.place }.save(fleet_dir);
     Ok(())
 }
 
-/// What the view remembers between runs (`view-state.json`): where new sessions go, and when
-/// the assistant was last looked at.
+/// What the view remembers between runs (`view-state.json`): where new sessions go.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ViewState {
+    /// ctrl+o's choice ([`App::place`]).
+    #[serde(default)]
     place: Option<String>,
-    /// When the view last ran with the assistant on: what its "handled since" counts from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    assistant_seen: Option<u64>,
 }
-
-/// How far back "handled since" looks the first time (ms).
-const ASSISTANT_SINCE: u64 = 24 * 3600 * 1000;
 
 impl ViewState {
     fn path(fleet_dir: &Path) -> std::path::PathBuf {
@@ -323,55 +415,194 @@ fn local_cc_version(dir: Option<&Path>) -> Option<String> {
     crate::fleet::agent::runner::parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Whether event `ev` is the owner at the keyboard (presence): keys, pastes, clicks, drags and
+/// scrolls; a pointer only passing over the window is not.
+fn is_input(ev: &Event) -> bool {
+    match ev {
+        Event::Key(_) | Event::Paste(_) => true,
+        Event::Mouse(m) => m.kind != event::MouseEventKind::Moved,
+        _ => false,
+    }
+}
+
+/// The view until it is quit, or its terminal fails: either way what the owner dismissed
+/// and is still held goes now, and what the server did not confirm is in the [`End`].
 fn ui_loop(
     mut app: App,
     client: Client,
-    rt: tokio::runtime::Handle,
+    rt: Tasks,
     tx: Sender<Msg>,
-    rx: Receiver<Msg>,
-) -> anyhow::Result<(Option<String>, Option<u64>)> {
+    rx: Inbox,
+    restart: &Restart,
+) -> (End, anyhow::Result<()>) {
+    let mut places = coalesce::Coalescer::default();
+    // The owner's answers, replies and dismissed flags on their way: the end waits for them.
+    let mut answers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let res = ui_turns(
+        &mut app,
+        &client,
+        &rt,
+        &tx,
+        &rx,
+        &mut places,
+        &mut answers,
+        restart,
+    );
+    let now = Instant::now();
+    // Reorders still waiting for the keys to stop go now, as do dismissals still held, and all get a moment to land.
+    let mut sends: Vec<_> = places
+        .flush()
+        .into_iter()
+        .map(|s| send_place(&rt, &client, &tx, s))
+        .collect();
+    sends.append(&mut answers);
+    app.flags_quit();
+    for s in app.held_due(now, true) {
+        sends.push(send_dismissal(&rt, &client, &tx, s));
+    }
+    if !sends.is_empty() {
+        let _ = rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                futures_util::future::join_all(sends),
+            )
+            .await
+        });
+    }
+    // What came of them, for the lines printed once the screen is restored.
+    drain(&mut app, &mut places, &rx, now);
+    let end = End {
+        place: app.place.clone(),
+        unsent: [app.flags_unsent(), app.replies_unsent()].concat(),
+    };
+    (end, res)
+}
+
+/// What starting the view again on a newer version takes ([`upgrade`]).
+struct Restart {
+    /// The path upgrades replace.
+    bin: Option<std::path::PathBuf>,
+    fleet_dir: std::path::PathBuf,
+    /// This view was itself started that way.
+    took_over: bool,
+}
+
+impl Restart {
+    /// Start the installed version in this one's place if it is newer and can take over. Returns
+    /// when there is nothing to start, or when it did not: then `app` says so.
+    fn go(&self, app: &mut App) -> anyhow::Result<bool> {
+        let (Some(bin), Some(Newer::Ready { version, print })) = (&self.bin, &app.newer) else {
+            return Ok(false);
+        };
+        if !upgrade::terminal_known() {
+            // The new version could not put the terminal back when it is quit.
+            app.newer = Some(Newer::Reopen {
+                version: version.clone(),
+            });
+            return Ok(false);
+        }
+        // Changed since: the watch asks the new file, and says so.
+        if ending::ended() || event::poll(Duration::ZERO)? || !upgrade::unchanged(bin, print) {
+            return Ok(false);
+        }
+        let mut state = ViewState::load(&self.fleet_dir);
+        state.place = app.place.clone();
+        state.save(&self.fleet_dir);
+        relay::drop_spares();
+        // The terminal stays raw, and goes on to mark pastes and Shift+Enter: what is typed until the
+        // new version reads it is kept for that as it was meant.
+        execute!(io::stdout(), DisableMouseCapture, DisableFocusChange)?;
+        let version = version.clone();
+        let e = upgrade::start(bin, &self.fleet_dir, &version, app.kept());
+        relay::debug_log(&format!("could not start {version}: {e}"));
+        execute!(io::stdout(), EnableMouseCapture, EnableFocusChange)?;
+        app.newer = Some(Newer::Reopen { version });
+        Ok(true)
+    }
+}
+
+/// Whether the view can start itself again now, `quiet` after the owner's last key.
+fn may_restart(app: &App, quiet: Duration, now: Instant) -> bool {
+    quiet >= upgrade::STILL && app.settled(now)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ui_turns(
+    app: &mut App,
+    client: &Client,
+    rt: &Tasks,
+    tx: &Sender<Msg>,
+    rx: &Inbox,
+    places: &mut coalesce::Coalescer,
+    answers: &mut Vec<tokio::task::JoinHandle<()>>,
+    restart: &Restart,
+) -> anyhow::Result<()> {
     let (_screen, mut term) = Screen::enter()?;
     let start = Instant::now();
-    let mut places = coalesce::Coalescer::default();
+    // Whether a session was open since the last turn, which took the spare for its machine.
+    let mut spent = false;
+    // Until when the frame of the version before stays up for the list to come.
+    let mut kept = restart.took_over.then(|| start + upgrade::FRAME_KEPT);
+    let mut last_input = start;
     loop {
         let now = Instant::now();
         app.tick = (now.duration_since(start).as_millis() / FRAME.as_millis()) as u64;
         let mut hit = ui::Hit::default();
-        let size = term
-            .draw(|f| hit = ui::render(f, &app, now, now_ms()))?
-            .area;
-        paint_links(&hit.links)?;
+        let size = if kept.is_some_and(|until| !app.connected && now < until) {
+            ratatui::layout::Rect::from((ratatui::layout::Position::ORIGIN, term.size()?))
+        } else {
+            let first = kept.take().is_some();
+            if first {
+                // The new frame takes the old one's place at once.
+                io::stdout().write_all(relay::SYNC_BEGIN)?;
+                execute!(io::stdout(), Clear(ClearType::All))?;
+            }
+            let size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
+            paint_links(&hit.links)?;
+            app.reading.drawn(&hit.news, Instant::now());
+            if first {
+                io::stdout().write_all(relay::SYNC_END)?;
+                io::stdout().flush()?;
+            }
+            size
+        };
         app.page = hit.list_rows().saturating_sub(1).max(1);
+        app.set_machines_overflow(hit.machines_overflow);
         app.width = size.width;
         let mut action = Action::None;
-        let mut wait = FRAME;
+        let mut wait = if app.has_linked() {
+            Duration::ZERO
+        } else {
+            FRAME
+        };
         // Whether an event since the frame may have moved what is on screen.
         let mut moved = false;
-        while action == Action::None && event::poll(wait)? {
+        while action == Action::None {
+            match ending::input(wait)? {
+                ending::Input::Ready => {}
+                ending::Input::Quiet => break,
+                ending::Input::Ended => return Ok(()),
+            }
             wait = Duration::ZERO;
             let now = Instant::now();
-            action = match event::read()? {
-                Event::Key(k) if k.kind != KeyEventKind::Release => {
-                    moved = true;
-                    app.handle_key(k, now)
-                }
-                Event::Paste(text) => {
-                    moved = true;
-                    app.paste(&text, now)
-                }
-                Event::Mouse(m) => {
-                    if std::mem::take(&mut moved) {
-                        hit = ui::hit(&app, size, now, now_ms());
-                    }
-                    // Hovering only shades a row; anything else may scroll the list.
-                    moved = m.kind != event::MouseEventKind::Moved;
-                    app.handle_mouse(m.kind, hit.at(m.column, m.row), now)
-                }
-                _ => Action::None,
-            };
+            let ev = event::read()?;
+            if is_input(&ev) {
+                presence::touch();
+                last_input = now;
+            }
+            action = act_on(app, ev, &mut hit, size, &mut moved, now);
         }
         let now = Instant::now();
-        drain(&mut app, &mut places, &rx, now);
+        // Before `drain`, which then takes in all that they had to say.
+        let idle = rt.idle();
+        if drain(app, places, rx, now) | std::mem::take(&mut spent) {
+            warm_machines(app);
+        }
+        app.unreadable = client.unreadable();
+        let quiet = now.duration_since(last_input);
+        if action == Action::None && idle && places.is_idle() && may_restart(app, quiet, now) {
+            spent = restart.go(app)?;
+        }
         if let Some((session_id, query)) = app.files_wanted(now) {
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
@@ -387,48 +618,32 @@ fn ui_loop(
             });
         }
 
-        if let Some(req) = app.assistant_wanted(now) {
+        if let Some((session_id, id)) = app.ask_wanted(now) {
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
-                let got = fetch_assistant(&c, req)
-                    .await
-                    .map_err(|e| format!("could not read the assistant: {e:#}"));
-                let _ = tx.send(Msg::Assistant(got));
+                let got = c.prompts(&session_id).await.map_err(|e| refusal(&e));
+                let _ = tx.send(Msg::PromptRead { id, got });
             });
         }
 
-        if let Some(req) = app.assistant_card_wanted() {
-            let (c, tx) = (client.clone(), tx.clone());
-            rt.spawn(async move {
-                let _ = tx.send(Msg::AssistantCard(fetch_card(&c, req).await));
-            });
+        // After `drain`: a session started while another was open is listed by now.
+        if app.has_linked() {
+            action = app.open_linked(now);
         }
-
         let mut attach = app.take_pending_attach(now);
-        let action = match refuse_offline(action) {
-            Ok(a) => a,
-            Err(why) => {
-                app.set_status(why, true, now);
+        let action = match refuse_offline(&action, app) {
+            None => action,
+            Some(why) => {
+                app.refused(action, why, now);
                 Action::None
             }
         };
         match action {
             Action::None => {}
-            Action::Quit => {
-                // Reorders still waiting for the keys to stop go now, and get a moment to land.
-                let sends: Vec<_> = places
-                    .flush()
-                    .into_iter()
-                    .map(|s| send_place(&rt, &client, &tx, s))
-                    .collect();
-                if !sends.is_empty() {
-                    let _ = rt.block_on(tokio::time::timeout(
-                        Duration::from_secs(3),
-                        futures_util::future::join_all(sends),
-                    ));
-                }
-                return Ok((app.place, app.assistant.seen.then(now_ms)));
-            }
+            Action::Quit => return Ok(()),
+            // A moving session is not opened (typing into it as it winds down, or restarting
+            // it once stopped, would split it): it opens on its new machine once there.
+            Action::Attach(s) if app.wait_if_moving(&s, now) => {}
             Action::Attach(s) if s.offline_since.is_some() => app.wait_to_open(&s, now),
             Action::Attach(s) => attach = Some(s),
             Action::Dispatch {
@@ -473,18 +688,38 @@ fn ui_loop(
                 let c = client.clone();
                 let id = s.info.session_id.clone();
                 spawn_change(
-                    &rt,
-                    &tx,
+                    rt,
+                    tx,
                     s,
                     "pin",
                     None,
                     async move { c.pin(&id, pinned).await },
                 );
             }
+            Action::Automated(s, on) => {
+                let c = client.clone();
+                let id = s.info.session_id.clone();
+                spawn_change(rt, tx, s, "tag", None, async move {
+                    c.set_automated(&id, on).await
+                });
+            }
+            Action::Respawn(s) => {
+                let (c, tx) = (client.clone(), tx.clone());
+                rt.spawn(async move {
+                    let name = s.info.name;
+                    let r = c.session_action(&s.info.session_id, "respawn").await;
+                    let (text, error) = match r {
+                        Ok((_, r)) => (format!("{name}: {}", model::respawn_words(&r)), false),
+                        Err(e) => (format!("can't respawn {name}: {}", refusal(&e)), true),
+                    };
+                    let open = None;
+                    let _ = tx.send(Msg::Done { text, error, open });
+                });
+            }
             Action::Rename(s, name) => {
                 let c = client.clone();
                 let id = s.info.session_id.clone();
-                spawn_change(&rt, &tx, s, "rename", None, async move {
+                spawn_change(rt, tx, s, "rename", None, async move {
                     c.rename(&id, &name).await
                 });
             }
@@ -529,131 +764,33 @@ fn ui_loop(
             // Shown at once; sent once the keys stop ([`coalesce`]).
             Action::Reorder(changes) => places.reorder(changes, now),
             Action::MovePin(s, to) => places.move_pin(s, to, now),
+            Action::Prompt(answer, name) => {
+                let (c, tx) = (client.clone(), tx.clone());
+                // Waited for when the view is quit.
+                answers.push(rt.spawn(async move {
+                    let outcome = c.answer_prompt(&answer).await;
+                    let _ = tx.send(Msg::PromptAnswered {
+                        answer,
+                        name,
+                        outcome,
+                    });
+                }));
+            }
             Action::Reply(s, text, images) => {
-                let c = client.clone();
-                let id = s.info.session_id.clone();
-                let sent = format!("sent to {}", s.info.name);
-                spawn_change(&rt, &tx, s, "reply", Some(sent), async move {
-                    c.reply(&id, &text, &clipboard::load(&images)?).await
-                });
-            }
-            Action::AssistantAnswer { id, text, force } => {
                 let (c, tx) = (client.clone(), tx.clone());
-                rt.spawn(async move {
-                    let msgs = match c.assistant_answer(id, &text, force).await {
-                        Ok(_) => vec![Msg::Done {
-                            text: "answer sent".into(),
-                            error: false,
-                            open: None,
-                        }],
-                        Err(e) => answer_failed(id, text, force, &e),
+                let n = app.reply_sent(&s, &text, &images);
+                // Waited for when the view is quit.
+                answers.push(rt.spawn(async move {
+                    let r = match clipboard::load(&images) {
+                        Ok(images) => c.reply(&s.info.session_id, &text, &images).await,
+                        Err(e) => Err(e),
                     };
-                    for msg in msgs {
-                        let _ = tx.send(msg);
-                    }
-                });
+                    let ended = reply_end(&s.info.name, r);
+                    let _ = tx.send(Msg::Replied { n, ended });
+                }));
             }
-            Action::AssistantSetting { scope, level, care } => {
-                let (c, tx) = (client.clone(), tx.clone());
-                rt.spawn(async move {
-                    let set = c
-                        .assistant_set(
-                            &scope,
-                            level.map_or(client::Field::Keep, client::Field::Set),
-                            care.map_or(client::Field::Keep, client::Field::Set),
-                        )
-                        .await;
-                    let name = match &scope {
-                        assistant::Scope::Project { project, .. } => project.as_str(),
-                        assistant::Scope::Session(_) => "session",
-                    };
-                    let msg = match set {
-                        Ok(v) => Msg::Done {
-                            text: assistant::setting_words(name, &v),
-                            error: false,
-                            open: None,
-                        },
-                        Err(e) => {
-                            // Nothing was stored: the level sent must not be stepped from.
-                            if level.is_some() {
-                                let _ = tx.send(Msg::AssistantLevelFailed(scope));
-                            }
-                            Msg::Done {
-                                text: format!("could not change the setting: {e:#}"),
-                                error: true,
-                                open: None,
-                            }
-                        }
-                    };
-                    let _ = tx.send(msg);
-                });
-            }
-            Action::AssistantPause(paused) => {
-                let c = client.clone();
-                spawn_assistant(&rt, &tx, "pause or resume", move || async move {
-                    c.assistant_pause(paused).await?;
-                    Ok(if paused {
-                        "paused: nothing is sent".to_owned()
-                    } else {
-                        "resumed".to_owned()
-                    })
-                });
-            }
-            Action::AssistantDriving { session_id, on } => {
-                let (c, tx) = (client.clone(), tx.clone());
-                rt.spawn(async move {
-                    let msg = match c.assistant_driving(&session_id, on).await {
-                        Ok(v) => Msg::AssistantDriving {
-                            on: v["driving"].as_bool().unwrap_or(on),
-                            session_id,
-                        },
-                        Err(e) => Msg::Done {
-                            text: format!("could not take over or hand back: {e:#}"),
-                            error: true,
-                            open: None,
-                        },
-                    };
-                    let _ = tx.send(msg);
-                });
-            }
-            Action::AssistantDismiss(id) => {
-                let c = client.clone();
-                spawn_assistant(&rt, &tx, "dismiss", move || async move {
-                    c.assistant_dismiss(id).await?;
-                    Ok("dismissed".to_owned())
-                });
-            }
-            Action::AssistantConfirm(id) => {
-                let c = client.clone();
-                spawn_assistant(&rt, &tx, "confirm", move || async move {
-                    let v = c.assistant_confirm(id).await?;
-                    Ok(if v["kind"] == "would_reply" {
-                        "noted: it would have been right".to_owned()
-                    } else {
-                        "kept".to_owned()
-                    })
-                });
-            }
-            Action::AssistantDismissSuggestion { profile, project } => {
-                let c = client.clone();
-                spawn_assistant(&rt, &tx, "dismiss the suggestion", move || async move {
-                    c.assistant_dismiss_suggestion(&profile, &project).await?;
-                    Ok("suggestion dismissed".to_owned())
-                });
-            }
-            Action::AssistantUndo(id) => {
-                let c = client.clone();
-                spawn_assistant(&rt, &tx, "undo", move || async move {
-                    c.assistant_undo(id).await?;
-                    Ok("undone".to_owned())
-                });
-            }
-            Action::AssistantWrong { id, text } => {
-                let c = client.clone();
-                spawn_assistant(&rt, &tx, "mark it wrong", move || async move {
-                    c.assistant_wrong(id, text.as_deref()).await?;
-                    Ok("marked wrong".to_owned())
-                });
+            Action::OpenUrl(url) if !links::shows_here(&url) => {
+                app.set_status("not opened: that file could run something", true, now);
             }
             Action::OpenUrl(url) => {
                 if !crate::cli::client::open_browser(&url) {
@@ -667,7 +804,7 @@ fn ui_loop(
             Action::Stop(s) => {
                 let c = client.clone();
                 let id = s.info.session_id.clone();
-                spawn_change(&rt, &tx, s, "stop", None, async move {
+                spawn_change(rt, tx, s, "stop", None, async move {
                     c.session_action(&id, "stop").await
                 });
             }
@@ -675,7 +812,7 @@ fn ui_loop(
                 for s in sessions {
                     let c = client.clone();
                     let id = s.info.session_id.clone();
-                    spawn_change(&rt, &tx, s, "remove", None, async move {
+                    spawn_change(rt, tx, s, "remove", None, async move {
                         c.session_action(&id, "remove").await
                     });
                 }
@@ -684,39 +821,133 @@ fn ui_loop(
         let now = Instant::now();
         for send in places.due(now) {
             app.hold_place(send.session_id(), now);
-            send_place(&rt, &client, &tx, send);
+            send_place(rt, client, tx, send);
         }
+        // What was held long enough, and all of it when a session opens.
+        for s in app.held_due(now, attach.is_some()) {
+            answers.push(send_dismissal(rt, client, tx, s));
+        }
+        answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
-            attach_session(&mut term, &mut app, &s)?;
+            away(app, |app| attach_session(&mut term, app, &s))?;
+            spent = true;
+            last_input = Instant::now();
         }
     }
 }
 
-/// `action`, unless it would act on a session whose machine is offline: then why it can't.
-fn refuse_offline(action: Action) -> Result<Action, String> {
+/// `other` has the screen meanwhile, however it ends: nobody looked at the list and what is beside it.
+fn away<T>(app: &mut App, other: impl FnOnce(&mut App) -> T) -> T {
+    let end = other(app);
+    app.ask_unseen();
+    end
+}
+
+/// What `ev` does on the page last drawn as `hit` in `size`; `moved`: whether an event since may
+/// have moved what is on screen. Nothing typed or clicked acts on the list while a linked
+/// session is about to open ([`App::has_linked`]).
+fn act_on(
+    app: &mut App,
+    ev: Event,
+    hit: &mut ui::Hit,
+    size: ratatui::layout::Rect,
+    moved: &mut bool,
+    now: Instant,
+) -> Action {
+    let key = matches!(&ev, Event::Key(k) if k.kind != KeyEventKind::Release);
+    if key || matches!(ev, Event::Paste(_)) {
+        app.news_key(now);
+    }
+    match ev {
+        Event::Key(k) if k.kind == KeyEventKind::Release => Action::None,
+        Event::Key(_) | Event::Paste(_) | Event::Mouse(_) if app.has_linked() => Action::None,
+        Event::Key(k) => {
+            *moved = true;
+            app.handle_key(k, now)
+        }
+        Event::Paste(text) => {
+            *moved = true;
+            app.paste(&text, now)
+        }
+        Event::Mouse(m) => {
+            if std::mem::take(moved) {
+                *hit = ui::hit(app, size, now, now_ms());
+            }
+            // Hovering only shades a row; anything else may scroll the list.
+            *moved = m.kind != event::MouseEventKind::Moved;
+            app.handle_mouse(m.kind, hit.at(m.column, m.row), now)
+        }
+        Event::FocusGained => {
+            presence::set_focus(Some(true));
+            app.reading.focus(true);
+            Action::None
+        }
+        Event::FocusLost => {
+            presence::set_focus(Some(false));
+            app.reading.focus(false);
+            Action::None
+        }
+        _ => Action::None,
+    }
+}
+
+/// Why `action` can't be done, if it would act on a session whose machine is offline.
+fn refuse_offline(action: &Action, app: &App) -> Option<String> {
     let offline = |s: &&FleetSession| s.offline_since.is_some();
-    let row = match &action {
+    let row = match action {
         Action::Stop(s)
         | Action::Pin(s, _)
+        | Action::Respawn(s)
         | Action::Rename(s, _)
+        | Action::Automated(s, _)
         | Action::MovePin(s, _)
         | Action::Reply(s, _, _) => Some(s).filter(offline),
         Action::Move { session, .. } | Action::AbortMove { session, .. } => {
             Some(session).filter(offline)
         }
+        // The server removes it once its machine is back.
+        Action::Remove(_) if app.can_remove_away() => None,
         Action::Remove(all) => all.iter().find(offline),
         Action::Reorder(all) => all.iter().map(|(s, _)| s).find(offline),
         _ => None,
     };
-    match row.and_then(model::offline_refusal) {
-        Some(why) => Err(why),
-        None => Ok(action),
-    }
+    row.and_then(|s| model::offline_refusal(s, &app.snap, app.local_machine()))
+}
+
+/// How the view ended: where new sessions go, and a line for each dismissal and reply of the owner's
+/// that the server did not confirm.
+struct End {
+    place: Option<String>,
+    unsent: Vec<String>,
+}
+
+/// Dismiss the flag that `s` shows; what comes of it is a [`Msg::Dismissed`].
+fn send_dismissal(
+    rt: &Tasks,
+    client: &Client,
+    tx: &Sender<Msg>,
+    s: FleetSession,
+) -> tokio::task::JoinHandle<()> {
+    let (c, tx) = (client.clone(), tx.clone());
+    let session_id = s.info.session_id;
+    let since = s.info.needs_you.map(|f| f.since);
+    rt.spawn(async move {
+        let error = match c.dismiss_flag(&session_id, since).await {
+            Ok((_, r)) if r.ok => None,
+            Ok((m, r)) => Some(r.error.unwrap_or_else(|| format!("{m} refused it"))),
+            Err(e) => Some(format!("{e:#}")),
+        };
+        let _ = tx.send(Msg::Dismissed {
+            session_id,
+            since,
+            error,
+        });
+    })
 }
 
 /// Send one reorder; its answer comes back as [`Msg::Placed`].
 fn send_place(
-    rt: &tokio::runtime::Handle,
+    rt: &Tasks,
     client: &Client,
     tx: &Sender<Msg>,
     send: coalesce::Send,
@@ -841,6 +1072,41 @@ fn finished(
     }
 }
 
+/// What became of a reply to the session `name`.
+fn reply_end(name: &str, r: anyhow::Result<(String, CommandResult)>) -> replies::Ended {
+    use crate::fleet::claude::{actions::REPLY_QUEUED, reply::REPLY_UNSURE};
+    use crate::fleet::proto::{AT_PROMPT, INTERRUPTED};
+    use replies::Ended;
+    let maybe = |why: &str| Ended::Back(format!("{name} may have your reply already: {why}"));
+    let no = |why: &str| Ended::Back(format!("not sent to {name}: {why}"));
+    match r {
+        Ok((_, r)) if r.ok => Ended::Arrived(format!("sent to {name}"), false),
+        Ok((_, r)) => match r.error.as_deref().unwrap_or("refused") {
+            // Its machine has it: sent again, it would be there twice.
+            e if e.contains(REPLY_QUEUED) => Ended::Arrived(format!("{name}: {e}"), true),
+            e if e.contains(AT_PROMPT) => {
+                Ended::Back(format!("not sent: a permission prompt came up in {name}"))
+            }
+            e if [REPLY_UNSURE, INTERRUPTED].iter().any(|w| e.contains(w)) => maybe(e),
+            e => no(e),
+        },
+        Err(e) if may_have_arrived(&e) => maybe(&refusal(&e)),
+        Err(e) => no(&refusal(&e)),
+    }
+}
+
+/// Whether what a request that failed with `e` asked for may have been done.
+fn may_have_arrived(e: &anyhow::Error) -> bool {
+    if let Some(r) = crate::fleet::retry::refused(e) {
+        return r.status.is_server_error();
+    }
+    e.chain().any(|c| {
+        let sent = c.downcast_ref::<reqwest::Error>();
+        // An answer that can't be read is one.
+        sent.is_some_and(|e| !e.is_connect() && !e.is_builder()) || c.is::<serde_json::Error>()
+    })
+}
+
 /// What the server said when it refused, else the error.
 fn refusal(e: &anyhow::Error) -> String {
     crate::fleet::retry::refused(e).map_or_else(|| format!("{e:#}"), |r| r.message.clone())
@@ -849,16 +1115,21 @@ fn refusal(e: &anyhow::Error) -> String {
 /// Send one session change; a refusal puts the session back as the fleet has it. Success is
 /// silent (the list already shows it) unless `done` says what to report.
 fn spawn_change(
-    rt: &tokio::runtime::Handle,
+    rt: &Tasks,
     tx: &Sender<Msg>,
     s: FleetSession,
     what: &'static str,
     done: Option<String>,
     call: impl std::future::Future<Output = anyhow::Result<(String, CommandResult)>> + Send + 'static,
-) {
+) -> tokio::task::JoinHandle<()> {
     let tx = tx.clone();
     rt.spawn(async move {
         let r = call.await;
+        // A removal that waits for the session's machine says so.
+        let done = done.or_else(|| {
+            let note = r.as_ref().ok()?.1.note.as_deref()?;
+            Some(format!("{}: {note}", s.info.name))
+        });
         let msg = finished(what, r, |_, _| (done.clone().unwrap_or_default(), None));
         let msg = match msg {
             Msg::Done {
@@ -871,123 +1142,7 @@ fn spawn_change(
             ok => ok,
         };
         let _ = tx.send(msg);
-    });
-}
-
-/// Read what Assistant mode and the list header need: the overview, and the projects when
-/// asked for.
-async fn fetch_assistant(
-    c: &Client,
-    req: assistant::Request,
-) -> anyhow::Result<assistant::Fetched> {
-    let profile = req.profile.as_deref();
-    let (overview, projects) =
-        tokio::try_join!(c.assistant_overview(Some(req.since), profile), async {
-            match req.projects {
-                true => c.assistant_projects(profile).await.map(Some),
-                false => Ok(None),
-            }
-        })?;
-    Ok(assistant::Fetched {
-        version: req.version,
-        profile: req.profile,
-        overview: serde_json::from_value(overview).context("decode the assistant's overview")?,
-        projects: projects
-            .map(serde_json::from_value)
-            .transpose()
-            .context("decode the assistant's projects")?,
     })
-}
-
-/// What the item card shows beyond the lists: the item as the server has it now and its
-/// session's latest activity. Either failing leaves the card with what the lists gave it.
-async fn fetch_card(c: &Client, req: assistant::CardRequest) -> assistant::CardFetched {
-    let (item, recent) = tokio::join!(
-        c.assistant_item(req.id),
-        c.assistant_activity(
-            Some(assistant::CARD_RECENT_FETCH),
-            Some(&req.session_id),
-            req.profile.as_deref()
-        )
-    );
-    assistant::CardFetched {
-        id: req.id,
-        item: item.ok().and_then(|v| serde_json::from_value(v).ok()),
-        recent: recent
-            .ok()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default(),
-    }
-}
-
-/// What an answer the server refused becomes: a question for the owner when `force` would get
-/// past the refusal (a 409 saying the session moved on, or could not be checked), else the
-/// server's own words as an error. Asked once: an answer sent with `force` is never asked again.
-fn answer_refused(id: i64, text: String, force: bool, e: &anyhow::Error) -> Msg {
-    let refused = e.downcast_ref::<crate::fleet::retry::Refused>();
-    let reason = refused
-        .filter(|r| !force && r.status == reqwest::StatusCode::CONFLICT)
-        .and_then(|r| assistant::force_reason(&r.message));
-    // The server may still be delivering it (a reply waits on the session's machine): not
-    // "could not send".
-    let timed_out = e.chain().any(|c| {
-        c.downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_timeout)
-    });
-    match reason {
-        Some(reason) => Msg::AssistantConflict { id, text, reason },
-        None if timed_out => Msg::Done {
-            text: "the answer may still be delivered: the server did not answer in time; check \
-                   the session before answering again"
-                .into(),
-            error: true,
-            open: None,
-        },
-        None => Msg::Done {
-            text: format!("could not send the answer: {e:#}"),
-            error: true,
-            open: None,
-        },
-    }
-}
-
-/// What an answer that did not go through becomes: [`answer_refused`], and, when that is an
-/// error rather than a question, the words put back on the line they were typed on.
-fn answer_failed(id: i64, text: String, force: bool, e: &anyhow::Error) -> Vec<Msg> {
-    let msg = answer_refused(id, text.clone(), force, e);
-    match msg {
-        Msg::Done { .. } => vec![msg, Msg::AssistantRestore { id, text }],
-        _ => vec![msg],
-    }
-}
-
-/// Run an assistant action; its answer is `ok` (shown) or an error that says what could not be
-/// done and why, in the server's words.
-fn spawn_assistant<F, Fut>(
-    rt: &tokio::runtime::Handle,
-    tx: &Sender<Msg>,
-    what: &'static str,
-    call: F,
-) where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = anyhow::Result<String>> + Send + 'static,
-{
-    let tx = tx.clone();
-    rt.spawn(async move {
-        let msg = match call().await {
-            Ok(text) => Msg::Done {
-                text,
-                error: false,
-                open: None,
-            },
-            Err(e) => Msg::Done {
-                text: format!("could not {what}: {e:#}"),
-                error: true,
-                open: None,
-            },
-        };
-        let _ = tx.send(msg);
-    });
 }
 
 /// Make each PR number and file reference on screen an OSC 8 hyperlink by writing it again over
@@ -1012,9 +1167,14 @@ fn paint_links(links: &[ui::Link]) -> io::Result<()> {
         if l.bold {
             crossterm::queue!(out, SetAttribute(Attribute::Bold))?;
         }
+        // The same `id` on each row of one broken over rows: the terminal takes them for one.
+        let id = links.iter().position(|o| o.url == l.url).unwrap_or(0);
         crossterm::queue!(
             out,
-            Print(format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", l.url, l.text)),
+            Print(format!(
+                "\x1b]8;id=pt{id};{}\x1b\\{}\x1b]8;;\x1b\\",
+                l.url, l.text
+            )),
             SetAttribute(Attribute::Reset),
             ResetColor
         )?;
@@ -1023,16 +1183,26 @@ fn paint_links(links: &[ui::Link]) -> io::Result<()> {
     out.flush()
 }
 
-fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, now: Instant) {
+/// What waits for the view's loop, and the list that [`Msg::Listed`] announces.
+type Inbox = (Receiver<Msg>, newest::Newest);
+
+/// Take in all that waits. Whether the fleet's list is a new one.
+fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Instant) -> bool {
+    let (rx, newest) = rx;
+    let mut listed = false;
     while let Ok(m) = rx.try_recv() {
         match m {
-            Msg::Snapshot(Some(s)) => {
+            Msg::Listed(arrived) => {
                 app.connected = true;
-                app.set_snapshot(s);
-                warm_machines(app);
+                app.sessions_passed(&arrived.gone, now);
+                if let Some(s) = newest.take(&arrived) {
+                    app.set_snapshot(s);
+                    listed = true;
+                }
             }
-            Msg::Snapshot(None) => app.connected = false,
+            Msg::Unlisted => app.connected = false,
             Msg::CcVersion(v) => app.local_cc = Some(v),
+            Msg::Newer(n) => app.newer = n,
             Msg::Pool(p) => app.pool = Some(p),
             Msg::Release(v) => app.set_status(
                 format!("pooltime {v} is out: run `pooltime update`"),
@@ -1052,16 +1222,19 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
                     Vec::new()
                 };
                 if let Some(text) = error {
-                    for id in std::iter::once(&session_id).chain(&dropped) {
-                        app.change_failed(id);
-                    }
-                    app.set_status(text, true, now);
+                    let all = std::iter::once(&session_id).chain(&dropped);
+                    app.change_refused(all, text, now);
                 }
             }
+            Msg::Replied { n, ended } => app.reply_ended(n, ended, now),
             Msg::Failed { session_id, text } => {
-                app.change_failed(&session_id);
-                app.set_status(text, true, now);
+                app.change_refused([&session_id], text, now);
             }
+            Msg::Dismissed {
+                session_id,
+                since,
+                error,
+            } => app.dismiss_answered(&session_id, since, error, now),
             Msg::Done { text, error, open } => {
                 app.set_status(text, error, now);
                 match open {
@@ -1075,23 +1248,12 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
                 query,
                 files,
             } => app.files_answered(session_id, query, files),
-            Msg::Assistant(Ok(fetched)) => app.assistant_loaded(fetched),
-            Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
-            Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
-            Msg::AssistantLevelFailed(scope) => app.assistant_level_failed(&scope),
-            Msg::AssistantRestore { id, text } => app.assistant_restore(id, text),
-            Msg::AssistantConflict { id, text, reason } => {
-                app.assistant_conflict(id, text, reason, now);
-            }
-            Msg::AssistantDriving { session_id, on } => {
-                app.assistant_driving(&session_id, on);
-                let text = if on {
-                    "you have the session: the assistant leaves it alone"
-                } else {
-                    "handed the session back to the assistant"
-                };
-                app.set_status(text, false, now);
-            }
+            Msg::PromptRead { id, got } => app.ask_read(&id, got, now),
+            Msg::PromptAnswered {
+                answer,
+                name,
+                outcome,
+            } => app.ask_answered(&answer, &name, outcome, now),
             Msg::Started {
                 client_ref,
                 text,
@@ -1107,6 +1269,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             }
         }
     }
+    listed
 }
 
 /// Keep a [`relay::Spare`] waiting for each other online machine, so opening a session there
@@ -1200,6 +1363,25 @@ fn has_attach(server: &[String], m: &MachineInfo) -> bool {
         && m.capabilities.iter().any(|c| c == capability::ATTACH)
 }
 
+/// The ways an image pasted into a session on `m` gets there: through the fleet server with this
+/// binary (`exe`) when both take shells, as the session itself is opened, then `m`'s own ssh
+/// target, which may only be known on its network.
+fn image_routes(server: &[String], m: &MachineInfo, exe: &Path) -> Vec<relay::ImageRoute> {
+    use crate::fleet::proto::{capability, server_capability};
+    let fleet = !exe.as_os_str().is_empty()
+        && server.iter().any(|c| c == server_capability::SSH)
+        && m.capabilities.iter().any(|c| c == capability::SSH);
+    let fleet = fleet.then(|| relay::ImageRoute::Fleet {
+        exe: exe.to_path_buf(),
+        machine: m.name.clone(),
+    });
+    let direct = m.ssh.clone().map(|target| relay::ImageRoute::Direct {
+        mux: relay::ssh_mux_opts(),
+        target,
+    });
+    fleet.into_iter().chain(direct).collect()
+}
+
 /// What opens `s` on `m`: `claude attach` here (`local`), else the helper `exe` through the
 /// fleet server when `m` reports `attach` and the `server` relays it, else ssh (older agents
 /// and servers). Err says why it can't.
@@ -1253,6 +1435,8 @@ fn attach_claude<'a>(s: &'a FleetSession, m: &'a MachineInfo) -> &'a str {
 /// Hand the terminal to `claude attach` and take it back when that ends.
 fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::Result<()> {
     let now = Instant::now();
+    // Taken here, so an open that fails below leaves nothing to go back to.
+    let trail = std::mem::take(&mut app.trail);
     relay::debug_log(&format!("attach requested {} ({})", s.info.name, s.machine));
     let Some(m) = app.snap.machines.iter().find(|m| m.name == s.machine) else {
         app.set_status(format!("{} is not in the fleet", s.machine), true, now);
@@ -1280,7 +1464,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         .links
         .as_ref()
         .filter(|_| !local)
-        .map(|base| links::Target::remote(base, &m.name, &s.info.session_id, &s.info.cwd));
+        .and_then(|l| l.target(&m.name, &s.info.session_id, &s.info.cwd));
     relay::debug_log(&format!(
         "open {} on {} local={local}",
         s.info.job_id, m.name
@@ -1288,7 +1472,11 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     let exe = exe.unwrap_or_default();
     let argv = remote_launch(&server, m, s, local, &exe);
     let online = m.online;
-    let paste_to = m.ssh.clone().filter(|_| !local);
+    let image_routes = if local {
+        Vec::new()
+    } else {
+        image_routes(&server, m, &exe)
+    };
     let argv = match argv {
         Ok(argv) => argv,
         Err(why) => {
@@ -1298,7 +1486,8 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         }
     };
     if !online {
-        app.set_status(format!("{} is offline", s.machine), true, now);
+        let why = app.offline_words(&s.machine);
+        app.set_status(why, true, now);
         return Ok(());
     }
     let cwd = local.then_some(&s.info.cwd);
@@ -1313,17 +1502,21 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     };
     relay::debug_log(&format!("spare ready: {}", spare.is_some()));
     app.select(&RowId::session(&s.info.session_id));
+    // It may open by itself, while a reply to another is typed.
+    app.reply_left(Instant::now());
     // Say what is happening; the terminal keeps this frame up until the session has drawn.
     app.opening = Some((s.info.name.clone(), s.machine.clone()));
     term.draw(|f| {
         ui::render(f, app, Instant::now(), now_ms());
     })?;
     app.opening = None;
-    // The session sets its own keyboard modes. Mouse reporting goes off first: reports sent
-    // while the terminal is not raw would be echoed onto the screen.
+    // The session sets its own keyboard modes. Mouse and focus reporting go off first: reports
+    // sent while the terminal is not raw would be echoed onto the screen. Focus mode is the
+    // session's own while attached, so the view's focus is unknown until it is back.
     enhance_keys(false);
-    execute!(io::stdout(), DisableMouseCapture)?;
-    disable_raw_mode()?;
+    execute!(io::stdout(), DisableMouseCapture, DisableFocusChange)?;
+    presence::set_focus(None);
+    leave_raw_mode()?;
     // The list, then the opening screen, stays up until the session has drawn; the relay
     // shows it in one synchronized frame.
     let started = Instant::now();
@@ -1343,41 +1536,67 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     let session = format!("{}/{}", s.machine, s.info.job_id);
     // An earlier attach of this session that never left is not left beside the new one.
     relay::reap_stuck(&session);
+    let own = app.link_ids(s);
+    let (board, profile) = (app.news.clone(), app.profile.clone());
+    let line = news::Line {
+        board: &board,
+        profile: &profile,
+        own: &s.info.session_id,
+    };
     let mut opening = |w: &relay::Waiting| -> io::Result<()> {
         term.draw(|f| ui::render_opening(f, app, s, w))?;
         Ok(())
     };
     // Claude Code on another machine reads that machine's clipboard: an image copied here goes
     // there with Ctrl+V.
-    let paste = |target: &str| {
+    let machine = s.machine.clone();
+    let paste = move || {
         let png = clipboard::read_image(&clipboard::dir())?;
-        let sent = relay::send_image(&relay::ssh_mux_opts(), target, &png);
-        let _ = std::fs::remove_file(&png);
-        sent
+        let (tx, done) = std::sync::mpsc::channel();
+        let routes = image_routes.clone();
+        std::thread::spawn(move || {
+            let sent = relay::send_image(&routes, &png);
+            let _ = std::fs::remove_file(&png);
+            let _ = tx.send(sent);
+        });
+        Some(relay::Sending {
+            machine: machine.clone(),
+            done,
+        })
     };
-    let paste_remote = paste_to.as_deref().map(|t| move || paste(t));
     let res = relay::attach(
         launch,
         &session,
         links.as_ref(),
-        paste_remote.as_ref().map(|f| f as relay::PasteImage),
+        &own,
+        (!local).then_some(&paste as relay::PasteImage),
+        Some(line),
         Some(&mut opening),
     );
+    // Seen there, and nothing of the list was on screen.
+    app.news.mark(&mut app.snap.sessions);
+    app.reading.focus(true);
     let back = Instant::now();
     // A session that ends at once could not be opened: say why instead of flashing back.
+    let quick = started.elapsed() < Duration::from_secs(5);
     let quick_exit = match &res {
-        Ok(relay::End::Exited(text)) if started.elapsed() < Duration::from_secs(5) => Some(text),
+        Ok(relay::End::Exited(text) | relay::End::Ended(text)) if quick => Some(text),
         _ => None,
     };
     execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
     enable_raw_mode()?;
     enhance_keys(true);
     // The session turned bracketed paste and mouse reporting off on its way out.
-    execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+    execute!(
+        io::stdout(),
+        EnableBracketedPaste,
+        EnableMouseCapture,
+        EnableFocusChange
+    )?;
     // A fresh terminal forces a full redraw; `Terminal::clear` would ask the terminal for the
     // cursor position, which times out when keys typed during the attach are still queued.
     *term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    if let Err(e) = res {
+    if let Err(e) = &res {
         app.set_status(format!("attach failed: {e}"), true, Instant::now());
     } else if let Some(text) = quick_exit {
         let why = if text.is_empty() {
@@ -1390,6 +1609,14 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
             true,
             Instant::now(),
         );
+    } else if let Ok(relay::End::Ended(why)) = &res {
+        // The helper gave up getting the link back, or the machine said why it ended.
+        app.set_status(format!("{}: {why}", s.info.name), true, Instant::now());
+    }
+    // A move that closed it: back to the list, waiting to open it on its new machine.
+    app.attach_ended(s, Instant::now());
+    if let Ok(end) = &res {
+        app.follow(s, end, trail);
     }
     // Draw the list inside the update the relay began, so the session gives way to it at once.
     term.draw(|f| {
@@ -1401,8 +1628,6 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     relay::debug_log(&format!("list back {:?} after the relay", back.elapsed()));
     // The list is up; now drop the session's late terminal replies (and keys typed meanwhile).
     relay::settle_input();
-    // The spare this attach used is spent: start the next one now.
-    warm_machines(app);
     while event::poll(Duration::ZERO)? {
         let _ = event::read()?;
     }

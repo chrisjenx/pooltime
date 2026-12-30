@@ -9,7 +9,7 @@ use base64::Engine;
 use crate::fleet::proto::PastedImage;
 
 /// Largest image sent (the agent takes up to the same).
-const MAX_IMAGE: u64 = 25 << 20;
+pub const MAX_IMAGE: u64 = 25 << 20;
 
 /// Where clipboard images are saved.
 pub fn dir() -> PathBuf {

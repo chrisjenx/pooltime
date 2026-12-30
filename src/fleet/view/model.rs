@@ -2,17 +2,54 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::fleet::proto::valid_github_project;
 use crate::fleet::proto::{
     ActivityKind, CommandInfo, FleetSession, MachineInfo, MachineLocation, MoveStep, Moving,
-    PrInfo, SessionInfo, SessionState, SessionStatus, Snapshot,
+    PrInfo, SessionInfo, SessionState, Snapshot, UpdateProblem, With,
 };
+pub use crate::fleet::server::covers::asks;
+use crate::fleet::server::push::watch::flag_blocks;
+
+/// What a respawn's answer says.
+pub fn respawn_words(r: &crate::fleet::proto::CommandResult) -> &'static str {
+    use crate::fleet::proto::model_change;
+    match r.model_change.as_deref() {
+        Some(model_change::AFTER_TURN) => "respawns when its work ends",
+        Some(model_change::NEXT_START) => {
+            "not running; its next message starts it on the installed Claude Code"
+        }
+        _ => "respawned",
+    }
+}
+
+/// The line saying a session runs an older Claude Code than its machine has; `None` on the
+/// installed one.
+pub fn claude_line(s: &SessionInfo) -> Option<String> {
+    let c = s.claude.as_ref()?;
+    let next = match (&c.error, c.pending) {
+        (Some(e), _) => e.clone(),
+        (None, true) => "respawns when its work ends".into(),
+        (None, false) => "ctrl+l to respawn".into(),
+    };
+    match &c.update {
+        Some(to) => Some(format!(
+            "Claude Code {} · {to} installed · {next}",
+            c.version
+        )),
+        None if c.pending || c.error.is_some() => {
+            Some(format!("Claude Code {} · {next}", c.version))
+        }
+        None => None,
+    }
+}
 
 const NAME_WORDS: usize = 5;
 pub const SCROLL_PAD: usize = 2;
 const SPINNER: [char; 6] = ['✻', '✽', '✶', '✳', '✢', '·'];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Group {
     Pinned,
     NeedsInput,
@@ -23,18 +60,21 @@ pub enum Group {
     Idle,
     /// Done for now, but a wake-up (cron, loop) brings it back: out of the way, below Completed.
     Scheduled,
+    /// Tagged automated, whatever it is doing: apart from the owner's own sessions.
+    Automated,
     /// On a machine that is offline, or back but not listing it again yet: last.
     Offline,
 }
 
 /// State groups in list order.
-pub const GROUP_ORDER: [Group; 7] = [
+pub const GROUP_ORDER: [Group; 8] = [
     Group::Pinned,
     Group::NeedsInput,
     Group::Working,
     Group::Completed,
     Group::Idle,
     Group::Scheduled,
+    Group::Automated,
     Group::Offline,
 ];
 
@@ -47,6 +87,7 @@ impl Group {
             Group::Idle => "Idle",
             Group::Completed => "Completed",
             Group::Scheduled => "Scheduled",
+            Group::Automated => "Automated",
             Group::Offline => "Offline",
         }
     }
@@ -63,8 +104,14 @@ pub fn row_group(s: &FleetSession) -> Group {
 }
 
 /// What an offline row ([`FleetSession::offline_since`]) says instead of its summary: its
-/// machine is offline (for how long), or back and not listing it yet.
-pub fn offline_note(s: &FleetSession, snap: &Snapshot, now_ms: u64) -> Option<String> {
+/// machine is offline (for how long), or back and not listing it yet. `local`: the machine the
+/// view runs on, which is plainly on: only its agent is away ([`offline_banner`] says what to run).
+pub fn offline_note(
+    s: &FleetSession,
+    snap: &Snapshot,
+    local: Option<&str>,
+    now_ms: u64,
+) -> Option<String> {
     let since = s.offline_since?;
     let back = snap
         .machines
@@ -72,6 +119,8 @@ pub fn offline_note(s: &FleetSession, snap: &Snapshot, now_ms: u64) -> Option<St
         .any(|m| m.name == s.machine && m.online);
     Some(if back {
         format!("{} is back: reconnecting…", s.machine)
+    } else if local == Some(s.machine.as_str()) {
+        format!("agent not connected for {}", age(now_ms, Some(since)))
     } else {
         format!(
             "{} offline for {} · reconnects when it is back",
@@ -81,20 +130,96 @@ pub fn offline_note(s: &FleetSession, snap: &Snapshot, now_ms: u64) -> Option<St
     })
 }
 
+/// What the list says above its rows about each offline machine; of the view's own (`local`),
+/// what to run too (`true`: it needs a look). Said once here, so the rows stay short.
+pub fn offline_banner(machine: &str, local: Option<&str>) -> (String, bool) {
+    if local == Some(machine) {
+        (
+            "this machine's agent is not connected · run pooltime agent doctor".to_owned(),
+            true,
+        )
+    } else {
+        (format!("{machine} offline"), false)
+    }
+}
+
+/// What the list says above its rows about an update that failed, in `width` columns: what can go
+/// goes before the command does.
+pub fn update_banner(p: &UpdateProblem, local: Option<&str>, width: usize) -> String {
+    let len = |s: &str| s.chars().count();
+    if p.offline && local == Some(p.machine.as_str()) {
+        let end = format!(
+            "not connected since its update to {} · run pooltime agent doctor",
+            p.version
+        );
+        let long = format!("this machine's agent is {end}");
+        return if len(&long) <= width {
+            long
+        } else {
+            format!("agent {end}")
+        };
+    }
+    let line = |name: &str, still: bool, waits: bool, again: bool| {
+        let mut s = format!("{name}: {}", p.what());
+        if let Some(on) = p.still().filter(|_| still) {
+            s.push_str(&format!(", {on}"));
+        }
+        if let Some(w) = p.waits().filter(|_| waits) {
+            s.push_str(&format!(" · {w}"));
+        }
+        s.push_str(&format!(" · {}", p.todo()));
+        if again && !p.offline {
+            s.push_str(" to try again");
+        }
+        s
+    };
+    let shorter = [
+        (true, true, true),
+        (true, true, false),
+        (true, false, false),
+        (false, false, false),
+    ];
+    for (still, waits, again) in shorter {
+        let s = line(&p.machine, still, waits, again);
+        if len(&s) <= width {
+            return s;
+        }
+    }
+    let rest = len(&line("", false, false, false));
+    let name = truncate(&p.machine, width.saturating_sub(rest).max(1));
+    line(&name, false, false, false)
+}
+
+/// That `machine`, which `snap` has offline, is; of the view's own (`local`), that its agent is
+/// not connected; of one back that doesn't list its sessions yet, that it is reconnecting.
+pub fn offline_words(machine: &str, snap: &Snapshot, local: Option<&str>) -> String {
+    if snap.machines.iter().any(|m| m.name == machine && m.online) {
+        format!("{machine} is reconnecting")
+    } else if local == Some(machine) {
+        "this machine's agent is not connected".to_owned()
+    } else {
+        format!("{machine} is offline")
+    }
+}
+
 /// Why nothing can be sent to `s` now, when its machine is offline.
-pub fn offline_refusal(s: &FleetSession) -> Option<String> {
+pub fn offline_refusal(s: &FleetSession, snap: &Snapshot, local: Option<&str>) -> Option<String> {
     s.offline_since.map(|_| {
         format!(
-            "{} is offline: {} can be reached again once it is back",
-            s.machine, s.info.name
+            "{}: {} can be reached again once it is back",
+            offline_words(&s.machine, snap, local),
+            s.info.name
         )
     })
 }
 
-/// The group a session is listed in: pinned ones first whatever their state.
+/// The group a session is listed in: pinned ones first whatever their state, and automated ones
+/// together, even while they wait for an answer (it comes from elsewhere).
 pub fn group_of(info: &SessionInfo) -> Group {
     if info.pinned {
         Group::Pinned
+    } else if info.automated.is_some() {
+        Group::Automated
     } else {
         state_group(info)
     }
@@ -109,11 +234,93 @@ pub fn activity_of(info: &SessionInfo) -> Option<ActivityKind> {
         .filter(|k| *k != ActivityKind::Unknown)
 }
 
-/// Waiting for an answer: blocked, or working with Claude Code's status `waiting` (the rule the
-/// server's "needs input" push follows).
+/// Waiting for an answer from its owner: the rule the server's "needs input" push follows. One
+/// whose question another session has on its board isn't ([`SessionInfo::with`]).
 pub fn needs_input(info: &SessionInfo) -> bool {
-    info.state == SessionState::Blocked
-        || (info.state == SessionState::Working && info.status == Some(SessionStatus::Waiting))
+    asks(info) && info.with.is_none()
+}
+
+/// How many questions for its owner are on the session's own board, while that is live: they stand
+/// in the list there, once.
+pub fn board_asks(info: &SessionInfo) -> u32 {
+    let board = info.board.as_ref().filter(|b| b.live);
+    board.map_or(0, |b| b.waiting)
+}
+
+/// What a row says of a session with questions on its board.
+fn board_words(n: u32) -> String {
+    match n {
+        1 => "1 question".to_owned(),
+        n => format!("{n} questions"),
+    }
+}
+
+/// What a row says of a session whose wait another one has: an arrow to it once it is on its list.
+fn with_words(with: &With) -> String {
+    let name = plain(&with.name);
+    match with.pending {
+        true => format!("{name} first"),
+        false => format!("→ {name}"),
+    }
+}
+
+/// What a row starts with, where that is about a board: the session's own, or the one that has its
+/// wait.
+pub fn board_note(info: &SessionInfo) -> Option<String> {
+    let questions = board_asks(info);
+    let own = (questions > 0).then(|| board_words(questions));
+    let note: Vec<String> = own
+        .into_iter()
+        .chain(info.with.as_ref().map(with_words))
+        .collect();
+    (!note.is_empty()).then(|| note.join(" · "))
+}
+
+/// `text` cut to `width`. Where that would leave nothing of what follows `note`, which it starts
+/// with, it ends there: `→ shop lead`, not `→ shop lead · …`.
+pub fn truncate_after(note: &str, text: &str, width: usize) -> String {
+    let (n, all) = (note.chars().count(), text.chars().count());
+    let bare = n + " · …".chars().count();
+    match n > 0 && all > width && (n..=bare).contains(&width) {
+        true => note.to_owned(),
+        false => truncate(text, width),
+    }
+}
+
+/// Waiting for its owner: for an answer, or with a flag up ([`SessionInfo::needs_you`]), which it
+/// may have while it works.
+pub fn needs_owner(info: &SessionInfo) -> bool {
+    needs_input(info) || info.needs_you.is_some()
+}
+
+/// It has a flag up and goes on with other work meanwhile, by the server's rule for reminders. One
+/// at a question doesn't.
+pub fn still_working(info: &SessionInfo) -> bool {
+    info.needs_you.is_some() && !asks(info) && !flag_blocks(info)
+}
+
+/// `text` on one line without control characters: a session's own words never reach the terminal
+/// as a control.
+pub fn plain(text: &str) -> String {
+    let shown = text.replace(char::is_control, " ");
+    shown.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Before what a flag asks for, where no header says it.
+pub const NEEDS_YOU: &str = "needs you: ";
+/// After what a flag asks for, while its session has other work.
+pub const STILL_WORKING: &str = " · still working";
+/// What a flag asks for keeps this many characters, or [`STILL_WORKING`] goes.
+const WHAT_LEAST: usize = 20;
+
+/// `lead` and `what` in `width` characters, and whether [`STILL_WORKING`] goes after them, for
+/// which there is room then.
+pub fn fit_what(lead: &str, what: &str, working: bool, width: usize) -> (String, bool) {
+    let text = format!("{lead}{what}");
+    let room = width.saturating_sub(STILL_WORKING.chars().count());
+    let fits = text.chars().count() <= room || room >= lead.chars().count() + WHAT_LEAST;
+    let tail = working && fits;
+    (truncate(&text, if tail { room } else { width }), tail)
 }
 
 /// Its turn ended (Claude Code says `done`) but work it started, such as subagents, background
@@ -122,14 +329,31 @@ pub fn done_but_working(info: &SessionInfo) -> bool {
     info.state == SessionState::Done && activity_of(info) == Some(ActivityKind::Background)
 }
 
-/// The group a session's state and activity put it in, pins aside.
+/// The group a session's flag, state and activity put it in, pins aside.
 pub fn state_group(info: &SessionInfo) -> Group {
+    if needs_owner(info) || board_asks(info) > 0 {
+        return Group::NeedsInput;
+    }
+    work_group(info)
+}
+
+/// The same with its flag aside: how its own work stands.
+pub fn work_group(info: &SessionInfo) -> Group {
     if needs_input(info) {
         return Group::NeedsInput;
     }
+    if asks(info) {
+        // Another session has its question: nothing runs until that is answered.
+        return Group::Idle;
+    }
     let activity = activity_of(info);
     match info.state {
-        SessionState::Blocked => Group::NeedsInput,
+        // Only by a guess, or it would ask.
+        SessionState::Blocked => match activity {
+            None | Some(ActivityKind::Idle) => Group::Idle,
+            Some(ActivityKind::Scheduled) => Group::Scheduled,
+            Some(_) => Group::Working,
+        },
         SessionState::Done if done_but_working(info) => Group::Working,
         SessionState::Done if activity == Some(ActivityKind::Scheduled) => Group::Scheduled,
         SessionState::Done | SessionState::Failed | SessionState::Stopped => Group::Completed,
@@ -162,19 +386,17 @@ pub fn activity_label(info: &SessionInfo) -> Option<String> {
 }
 
 /// How the list is grouped (ctrl+s switches): by state, or by the folder a session runs in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
     #[default]
     State,
     Folder,
     /// The machines themselves: load, disk, worktrees, cleanups.
     Machines,
-    /// What the assistant holds for the owner, and its levels (only when the server runs it).
-    Assistant,
 }
 
 /// A group header's stable identity: what folding remembers and the cursor rests on.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GroupKey {
     /// A state group; the pinned group in every view.
     State(Group),
@@ -197,7 +419,7 @@ impl std::fmt::Display for GroupKey {
 }
 
 /// A row of the list the cursor, the mouse and folding can point at.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RowId {
     /// A group header.
     Header(GroupKey),
@@ -240,6 +462,8 @@ pub struct Head {
     /// Sessions in the group (shown next to the title while collapsed).
     pub count: usize,
     pub collapsed: bool,
+    /// What the Automated group holds, by state (`2 waiting · 5 working`); empty for the others.
+    pub inside: String,
     /// Whether removing the whole group is offered (state groups only, as in Claude Code).
     pub removable: bool,
 }
@@ -258,6 +482,10 @@ pub struct Counts {
     pub idle: usize,
     pub completed: usize,
     pub scheduled: usize,
+    /// Listed under Automated, and in none of the others.
+    pub automated: usize,
+    /// Those with news the owner has not seen, whatever else they count as.
+    pub news: usize,
 }
 
 pub fn counts(snap: &Snapshot) -> Counts {
@@ -267,25 +495,32 @@ pub fn counts(snap: &Snapshot) -> Counts {
 /// [`counts`] of the sessions `profile` shows.
 pub fn counts_for(snap: &Snapshot, profile: &ProfileFilter) -> Counts {
     let mut c = Counts::default();
+    let mine = snap.sessions.iter().filter(|s| profile.matches(&s.info));
+    c.news = mine.filter(|s| super::news::unseen(&s.info)).count();
     for s in snap
         .sessions
         .iter()
         .filter(|s| s.offline_since.is_none() && profile.matches(&s.info))
     {
+        if group_of(&s.info) == Group::Automated {
+            c.automated += 1;
+            continue;
+        }
         match state_group(&s.info) {
             Group::NeedsInput => c.blocked += 1,
             Group::Working | Group::Pinned => c.working += 1,
             Group::Idle => c.idle += 1,
             Group::Completed => c.completed += 1,
             Group::Scheduled => c.scheduled += 1,
-            Group::Offline => {}
+            // Never a state.
+            Group::Automated | Group::Offline => {}
         }
     }
     c
 }
 
 /// Which Claude Code profile's sessions the view shows.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProfileFilter {
     #[default]
     All,
@@ -451,6 +686,9 @@ impl Filter {
         self.text.is_empty()
             || name.contains(&self.text)
             || summary(s).to_lowercase().contains(&self.text)
+            || (s.info.needs_you.as_ref())
+                .is_some_and(|f| plain(&f.what).to_lowercase().contains(&self.text))
+            || super::news::of(&s.info).is_some_and(|(t, ..)| t.to_lowercase().contains(&self.text))
     }
 }
 
@@ -468,21 +706,60 @@ fn state_word(state: SessionState) -> &'static str {
 /// The row's text: the question a waiting session asks, else what it is doing, led by why it
 /// is not simply working when it is not (`waiting on 2 subagents · Running the tests`).
 pub fn summary(s: &FleetSession) -> String {
-    let text = if needs_input(&s.info) {
+    summary_after(s, activity_label(&s.info))
+}
+
+/// [`summary`] on a row in `mode`: under the Idle header it doesn't say "idle" too.
+pub fn row_summary(s: &FleetSession, mode: ViewMode) -> String {
+    let said = mode == ViewMode::State && row_group(s) == Group::Idle;
+    let label = activity_label(&s.info);
+    summary_after(s, label.filter(|_| !said || !is_idle(&s.info)))
+}
+
+fn is_idle(info: &SessionInfo) -> bool {
+    activity_of(info) == Some(ActivityKind::Idle)
+}
+
+/// What a row says before its session's news: in the folder view its state, and what it waits on,
+/// each followed by ` · `.
+pub fn news_lead(s: &FleetSession, mode: ViewMode) -> String {
+    let state = (mode == ViewMode::Folder).then(|| state_label(&s.info).to_owned());
+    let label = activity_label(&s.info).filter(|_| !is_idle(&s.info));
+    let lead = state.into_iter().chain(label);
+    lead.map(|t| format!("{t} · ")).collect()
+}
+
+/// [`summary`] with the session's activity as `label` says it.
+fn summary_after(s: &FleetSession, label: Option<String>) -> String {
+    let text = if asks(&s.info) {
         s.info.needs.as_deref().or(s.info.detail.as_deref())
     } else {
         s.info.detail.as_deref()
     };
+    let text = text.unwrap_or("");
+    // Not the owner's to answer here.
+    let elsewhere = asks(&s.info) && s.info.with.is_some();
     let text = text
-        .unwrap_or("")
+        .trim_start()
+        .strip_prefix(crate::fleet::dialog::LINE)
+        .filter(|_| elsewhere)
+        .unwrap_or(text)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    match activity_label(&s.info) {
-        Some(why) if text.is_empty() => why,
-        Some(why) => format!("{why} · {text}"),
-        None => text,
-    }
+    let tag = s.info.automated.as_ref();
+    let held = tag.and_then(|t| match (&t.waiting_on, &t.kept) {
+        (Some(w), _) => Some(format!("waiting on {w}")),
+        (None, Some(why)) => Some(format!("not removed: {why}")),
+        (None, None) => None,
+    });
+    let note = board_note(&s.info);
+    [note, held, label, Some(text)]
+        .into_iter()
+        .flatten()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Where a session's move stands, for what ctrl+g offers.
@@ -522,23 +799,44 @@ pub fn step_words(step: MoveStep) -> String {
 /// How a session row's move note looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoveTone {
-    /// Under way, nothing to say.
+    /// Under way, with or without progress (`fetching 40%`).
     Busy,
-    /// A detail: progress worth a look, or a warning (`schedule not restored`).
+    /// A detail once it is over: a warning (`schedule not restored`).
     Warning,
     Error,
     /// Over, nothing to say.
     Quiet,
 }
 
+/// The move put the session on its target (it runs there, the source may still be cleaning up).
+pub fn move_landed(step: MoveStep) -> bool {
+    matches!(
+        step,
+        MoveStep::Running | MoveStep::CleaningUp | MoveStep::Done
+    )
+}
+
+/// The move ended without moving the session.
+pub fn move_ended(step: MoveStep) -> bool {
+    matches!(step, MoveStep::Aborted | MoveStep::Failed)
+}
+
+/// The move is still under way: neither landed nor ended.
+pub fn move_under_way(m: &Moving) -> bool {
+    !move_landed(m.step) && !move_ended(m.step)
+}
+
+/// Where a session under way to another machine goes, for its machine column: `laptop → mini-1`.
+pub fn move_route(s: &FleetSession) -> Option<String> {
+    let m = s.info.moving.as_ref().filter(|m| move_under_way(m))?;
+    Some(format!("{} → {}", m.from, m.to))
+}
+
 /// What a session's row says of its move: `moving → mini-1 · packing`, `move failed: <error>`,
 /// `moved from laptop · schedule not restored`.
 pub fn move_note(m: &Moving) -> (String, MoveTone) {
-    let landed = matches!(
-        m.step,
-        MoveStep::Running | MoveStep::CleaningUp | MoveStep::Done
-    );
-    let ended = matches!(m.step, MoveStep::Aborted | MoveStep::Failed);
+    let landed = move_landed(m.step);
+    let ended = move_ended(m.step);
     let head = if landed {
         format!("moved from {}", m.from)
     } else if ended {
@@ -555,6 +853,8 @@ pub fn move_note(m: &Moving) -> (String, MoveTone) {
         return (text, MoveTone::Error);
     }
     match &m.detail {
+        // Under way, a detail is progress (`fetching 40%`); after, a warning.
+        Some(d) if !landed && !ended => (format!("{head} · {d}"), MoveTone::Busy),
         Some(d) => (format!("{head} · {d}"), MoveTone::Warning),
         None if landed || ended => (head, MoveTone::Quiet),
         None => (head, MoveTone::Busy),
@@ -585,15 +885,21 @@ fn common_title(snap: &Snapshot, idx: &[usize]) -> String {
         .unwrap_or_default()
 }
 
-/// Order inside a group: pinned ones follow the pin list; the rest follow Claude Code's
-/// `stateOrder` stamp, highest first with unstamped (new) sessions on top, then newest created.
-fn list_order(a: &SessionInfo, b: &SessionInfo) -> std::cmp::Ordering {
+/// Order inside a group: pinned ones first (Offline lists both kinds), by the pin list; the rest
+/// follow Claude Code's `stateOrder` stamp, highest first with unstamped (new) sessions on top,
+/// then newest created.
+pub(super) fn list_order(a: &SessionInfo, b: &SessionInfo) -> std::cmp::Ordering {
     let by_created = || {
         created(b)
             .cmp(&created(a))
             .then_with(|| a.name.cmp(&b.name))
     };
-    if a.pinned && b.pinned {
+    // Each kind has an order of its own, so the two are never compared by either: `sort_by`
+    // panics on an order that contradicts itself.
+    if a.pinned != b.pinned {
+        return b.pinned.cmp(&a.pinned);
+    }
+    if a.pinned {
         let pin = |i: &SessionInfo| i.pin_order.unwrap_or(u32::MAX);
         return pin(a).cmp(&pin(b)).then_with(by_created);
     }
@@ -636,8 +942,9 @@ pub fn entries(
         sections[n].3.push(i);
     }
     let pinned_key = GroupKey::State(Group::Pinned);
+    let automated_key = GroupKey::State(Group::Automated);
     for sec in &mut sections {
-        let order = if mode == ViewMode::Folder && sec.0 != pinned_key {
+        let order = if mode == ViewMode::Folder && sec.0 != pinned_key && sec.0 != automated_key {
             folder_order
         } else {
             list_order
@@ -649,14 +956,18 @@ pub fn entries(
         }
     }
     match mode {
-        ViewMode::State | ViewMode::Machines | ViewMode::Assistant => sections
+        ViewMode::State | ViewMode::Machines => sections
             .sort_by_key(|(key, ..)| GROUP_ORDER.iter().position(|g| GroupKey::State(*g) == *key)),
         ViewMode::Folder => {
-            // Pinned first, then folders by path.
+            // Pinned first, then folders by path, then automated ones.
             sections.sort_by(|a, b| {
-                let pinned = |k: &GroupKey| *k != pinned_key;
-                pinned(&a.0)
-                    .cmp(&pinned(&b.0))
+                let rank = |k: &GroupKey| match k {
+                    k if *k == pinned_key => 0,
+                    k if *k == automated_key => 2,
+                    _ => 1,
+                };
+                rank(&a.0)
+                    .cmp(&rank(&b.0))
                     .then_with(|| a.1.cmp(&b.1))
                     .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
             });
@@ -675,12 +986,20 @@ pub fn entries(
     }
     let mut out = Vec::new();
     for (key, title, removable, idx) in sections {
-        let folded = collapsed.contains(&key);
+        let automated = key == automated_key;
+        // A search looks inside the Automated group, folded or not.
+        let folded = collapsed.contains(&key) && !(automated && !filter.is_empty());
+        let inside = if automated {
+            inside(idx.iter().map(|&i| &snap.sessions[i].info))
+        } else {
+            String::new()
+        };
         out.push(Entry::Header(Head {
             key,
             title,
             count: idx.len(),
             collapsed: folded,
+            inside,
             removable,
         }));
         if !folded {
@@ -690,6 +1009,27 @@ pub fn entries(
     out
 }
 
+/// How many of `rows` are in each state, for the Automated group's header.
+fn inside<'a>(rows: impl Iterator<Item = &'a SessionInfo>) -> String {
+    let mut n = [0usize; 5];
+    for i in rows {
+        n[match state_group(i) {
+            Group::NeedsInput => 0,
+            Group::Completed => 2,
+            Group::Idle => 3,
+            Group::Scheduled => 4,
+            _ => 1,
+        }] += 1;
+    }
+    ["waiting", "working", "completed", "idle", "scheduled"]
+        .iter()
+        .zip(n)
+        .filter(|(_, n)| *n > 0)
+        .map(|(what, n)| format!("{n} {what}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// The key of the group `s` lists under.
 pub fn section_key(s: &FleetSession, mode: ViewMode) -> GroupKey {
     section_of(s, mode).0
@@ -697,11 +1037,12 @@ pub fn section_key(s: &FleetSession, mode: ViewMode) -> GroupKey {
 
 fn section_of(s: &FleetSession, mode: ViewMode) -> (GroupKey, String, bool) {
     let g = row_group(s);
-    if mode != ViewMode::Folder || matches!(g, Group::Pinned | Group::Offline) {
+    if mode != ViewMode::Folder || matches!(g, Group::Pinned | Group::Automated | Group::Offline) {
         return (
             GroupKey::State(g),
             g.title().to_owned(),
-            mode != ViewMode::Folder,
+            // Removing every automated session would take the watcher that starts them too.
+            mode != ViewMode::Folder && g != Group::Automated,
         );
     }
     let i = &s.info;
@@ -742,8 +1083,8 @@ pub fn state_label(info: &SessionInfo) -> &'static str {
         _ => {}
     }
     match info.state {
-        SessionState::Blocked => "Needs input",
-        SessionState::Working => "Working",
+        // Blocked only by a guess here: it works.
+        SessionState::Blocked | SessionState::Working => "Working",
         SessionState::Done => "Done",
         SessionState::Failed => "Failed",
         SessionState::Stopped => "Stopped",
@@ -762,12 +1103,19 @@ pub fn process_alive(info: &SessionInfo) -> bool {
 }
 
 /// Glyph for a session: the shape follows the process (`✻` alive, `∙` exited), running ones
-/// cycle with `tick` (one tick per animation frame); idle ones show `◦` and ones waiting on a
-/// wake-up `↻`. Colour, which follows the state, is the caller's.
+/// cycle with `tick` (one tick per animation frame), one that needs its owner too while it still
+/// works; idle ones show `◦` and ones waiting on a wake-up `↻`. Colour, which follows the state,
+/// is the caller's.
 pub fn glyph(info: &SessionInfo, tick: u64) -> char {
     match state_group(info) {
         Group::Scheduled => return '↻',
-        Group::Idle if process_alive(info) => return '◦',
+        // One that Claude Code calls blocked too, whatever became of its process.
+        Group::Idle if process_alive(info) || info.state == SessionState::Blocked => return '◦',
+        Group::NeedsInput if still_working(info) => return spinner(tick),
+        // Only for the questions on its board: it goes on meanwhile.
+        Group::NeedsInput if !needs_owner(info) && work_group(info) == Group::Working => {
+            return spinner(tick)
+        }
         Group::NeedsInput => return '✻',
         _ => {}
     }
@@ -777,14 +1125,22 @@ pub fn glyph(info: &SessionInfo, tick: u64) -> char {
     match info.state {
         SessionState::Working | SessionState::Unknown => spinner(tick),
         SessionState::Done if done_but_working(info) => spinner(tick),
+        SessionState::Blocked if work_group(info) == Group::Working => spinner(tick),
         _ => '✻',
     }
 }
 
 /// The age a row shows: since creation while the session works or waits, since it finished once
-/// done, failed or stopped, since it last did anything while idle or waiting on a wake-up.
+/// done, failed or stopped, since it last did anything while idle or waiting on a wake-up. With a
+/// flag up, since that was raised.
 pub fn row_age(info: &SessionInfo) -> Option<u64> {
-    if matches!(state_group(info), Group::Idle | Group::Scheduled) {
+    let flag = info.needs_you.as_ref().map(|f| f.since);
+    flag.or_else(|| work_age(info))
+}
+
+/// The same with its flag aside.
+pub fn work_age(info: &SessionInfo) -> Option<u64> {
+    if matches!(work_group(info), Group::Idle | Group::Scheduled) {
         if let Some(since) = info.activity.as_ref().and_then(|a| a.since) {
             return Some(since);
         }
@@ -854,12 +1210,15 @@ pub fn badge_rgb(name: &str) -> Option<(u8, u8, u8)> {
 
 /// First row of the list window: the selected line sits mid-screen once the list outgrows the
 /// screen, and the end of the list scrolls up `SCROLL_PAD` lines clear of the input.
-pub fn scroll_offset(selected: usize, total: usize, height: usize) -> usize {
+/// Of `total` lines in `height`; the selected row is on those from `selected` to `last`, and all
+/// of it is in view.
+pub fn scroll_offset(selected: usize, last: usize, total: usize, height: usize) -> usize {
     if total <= height {
         return 0;
     }
     let max = total + SCROLL_PAD - height;
-    selected.saturating_sub(height / 2).min(max)
+    let at = selected.saturating_sub(height / 2).min(max);
+    at.max((last + 1).saturating_sub(height)).min(selected)
 }
 
 pub fn truncate(s: &str, width: usize) -> String {
@@ -880,6 +1239,39 @@ pub fn pad(s: &str, width: usize) -> String {
     format!("{s}{}", " ".repeat(width.saturating_sub(n)))
 }
 
+/// `text` broken into lines of at most `width` characters at spaces (a longer word is cut);
+/// each line break of `text` starts a new line.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let mut rest: Vec<char> = word.chars().collect();
+            while rest.len() > width {
+                if !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                }
+                out.push(rest.drain(..width).collect());
+            }
+            let word: String = rest.into_iter().collect();
+            let used = line.chars().count();
+            if used == 0 {
+                line = word;
+            } else if used + 1 + word.chars().count() <= width {
+                line.push(' ');
+                line.push_str(&word);
+            } else {
+                out.push(std::mem::replace(&mut line, word));
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    out
+}
+
 /// A new-session request typed into the bottom input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewSession {
@@ -890,7 +1282,25 @@ pub struct NewSession {
     pub repo: Option<String>,
     /// A folder inside the repo (`@repo/sub/folder`).
     pub subdir: Option<String>,
+    /// `@home` (or `@~`): no project, a new folder of the session's own.
+    pub folder: bool,
     pub prompt: String,
+}
+
+/// What [`pick_repo`] answers for a session with no project (`@home`): the server's own word for
+/// it, which no repo name can be.
+pub use crate::fleet::server::placement::FOLDER;
+
+/// `home` (any case) or `~`: the `@word`s for a session with no project.
+fn home_word(w: &str) -> bool {
+    w.eq_ignore_ascii_case("home") || w == "~"
+}
+
+/// The machine can start a session with no project.
+pub fn makes_folders(m: &MachineInfo) -> bool {
+    m.capabilities
+        .iter()
+        .any(|c| c == crate::fleet::proto::capability::HOME_FOLDER)
 }
 
 /// What `@words` can name: machines, and repos by folder name or GitHub project (`repo` or
@@ -904,7 +1314,25 @@ pub struct Targets {
     owners: Vec<String>,
 }
 
+/// What an `@word` for where to run names.
+enum Place {
+    Machine(String),
+    At(MachineLocation),
+}
+
 impl Targets {
+    /// The machine or location `w` (without its `@`) names. A machine named `remote` or `local`
+    /// is meant only while no machine is tagged with the location.
+    fn place(&self, w: &str) -> Option<Place> {
+        let named = self.machines.iter().find(|x| x.eq_ignore_ascii_case(w));
+        match (location_word(w), named) {
+            (Some(l), Some(m)) if !self.tags.contains(&l) => Some(Place::Machine(m.clone())),
+            (Some(l), _) => Some(Place::At(l)),
+            (None, Some(m)) => Some(Place::Machine(m.clone())),
+            (None, None) => None,
+        }
+    }
+
     pub fn of(snap: &Snapshot) -> Targets {
         let mut repos = Vec::new();
         for r in snap
@@ -960,21 +1388,21 @@ impl Targets {
 }
 
 impl NewSession {
-    /// Pull `@machine` (or `@remote` / `@local`) and `@repo` tokens out of `text`; other
-    /// `@words` stay in the prompt. A machine named `remote` or `local` is meant by that word
-    /// only while no machine is tagged with the location.
+    /// Pull `@machine` (or `@remote` / `@local`), `@repo` and `@home` (`@~`) tokens out of
+    /// `text`; other `@words` stay in the prompt. A machine named `remote` or `local` is meant
+    /// by that word only while no machine is tagged with the location; a machine or repo named
+    /// `home` wins over `@home`.
     pub fn parse(text: &str, t: &Targets) -> NewSession {
         let (mut machine, mut location, mut repo, mut subdir) = (None, None, None, None);
+        let mut folder = false;
         let mut words = Vec::new();
         for tok in text.split_whitespace() {
             if let Some(w) = tok.strip_prefix('@') {
                 if machine.is_none() && location.is_none() {
-                    let named = t.machines.iter().find(|x| x.eq_ignore_ascii_case(w));
-                    match (location_word(w), named) {
-                        (Some(l), Some(m)) if !t.tags.contains(&l) => machine = Some(m.clone()),
-                        (Some(l), _) => location = Some(l),
-                        (None, Some(m)) => machine = Some(m.clone()),
-                        (None, None) => {}
+                    match t.place(w) {
+                        Some(Place::Machine(m)) => machine = Some(m),
+                        Some(Place::At(l)) => location = Some(l),
+                        None => {}
                     }
                     if machine.is_some() || location.is_some() {
                         continue;
@@ -986,13 +1414,17 @@ impl NewSession {
                         continue;
                     }
                 }
+                if !folder && home_word(w) {
+                    folder = true;
+                    continue;
+                }
             }
             words.push(tok);
         }
         // With a machine named, an `@owner/repo` no machine has is a repo to clone there: of
         // an owner some machine has a project of (else it may be a file), or any written
         // `@github.com/owner/repo`.
-        if (machine.is_some() || location.is_some()) && repo.is_none() {
+        if (machine.is_some() || location.is_some()) && repo.is_none() && !folder {
             let project = |w: &str| {
                 let p = w.strip_prefix('@')?.trim_end_matches('/');
                 let (p, explicit) = match p.strip_prefix("github.com/") {
@@ -1017,6 +1449,7 @@ impl NewSession {
             location,
             repo,
             subdir,
+            folder,
             prompt: words.join(" "),
         }
     }
@@ -1073,11 +1506,13 @@ fn is_image_number(w: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Whether `m` has `repo` (one of its repo names, or a GitHub project it has a clone of).
+/// Whether `m` has `repo` (one of its repo names, or a GitHub project it has a clone of); for
+/// [`FOLDER`], whether it makes folders for sessions with no project.
 pub fn machine_has_repo(m: &MachineInfo, repo: &str) -> bool {
-    m.repos
-        .iter()
-        .any(|r| r.name == repo || r.project.as_deref() == Some(repo))
+    if repo == FOLDER {
+        return makes_folders(m);
+    }
+    m.repos.iter().any(|r| r.is(repo))
 }
 
 /// The machine clones a repo it has no copy of before starting a session in it.
@@ -1093,15 +1528,16 @@ pub fn clone_source(snap: &Snapshot, repo: &str) -> Option<String> {
     snap.machines
         .iter()
         .flat_map(|m| &m.repos)
-        .filter(|r| r.name == repo || r.project.as_deref() == Some(repo))
+        .filter(|r| r.is(repo))
         .find_map(|r| r.project.clone())
         .or_else(|| valid_github_project(repo).then(|| repo.to_owned()))
         .filter(|p| valid_github_project(p))
 }
 
-/// The repo (and folder in it) a request goes to: the one named; else `here`, the project the
-/// view was started in, when a machine has it (the machine asked for clones it when it has
-/// none); else the only one there is.
+/// The repo (and folder in it) a request goes to: the one named; [`FOLDER`] for `@home`; else
+/// `here`, the project the view was started in, when a machine has it (the machine asked for
+/// clones it when it has none); else the only one there is. A machine named with no repo and
+/// several to choose from gets a new folder (when it makes them) rather than a refusal.
 pub fn pick_repo(
     req: &NewSession,
     snap: &Snapshot,
@@ -1109,6 +1545,9 @@ pub fn pick_repo(
 ) -> Result<(String, Option<String>), String> {
     if let Some(r) = &req.repo {
         return Ok((r.clone(), req.subdir.clone()));
+    }
+    if req.folder {
+        return Ok((FOLDER.to_owned(), None));
     }
     if let Some((project, sub)) = here {
         // A target that can clone takes a project any online machine has a copy of.
@@ -1129,9 +1568,15 @@ pub fn pick_repo(
         .collect();
     names.sort();
     names.dedup();
+    let named_makes_folders = req.machine.is_some() && eligible(req, snap).any(makes_folders);
     match names.as_slice() {
         [one] => Ok((one.clone(), None)),
+        _ if named_makes_folders => Ok((FOLDER.to_owned(), None)),
         [] => Err("no machine reports a repo to start a session in".into()),
+        many if eligible(req, snap).any(makes_folders) => Err(format!(
+            "add @repo (or @home for a new folder): {}",
+            many.join(", ")
+        )),
         many => Err(format!("add @repo: {}", many.join(", "))),
     }
 }
@@ -1183,6 +1628,22 @@ pub fn mention_suggestions(snap: &Snapshot, prefix: &str) -> Vec<Suggestion> {
         }
     }
     let mut all: Vec<Suggestion> = locations.collect();
+    // No project: offered while some online machine makes folders and nothing is named `home`.
+    let folders = snap
+        .machines
+        .iter()
+        .filter(|m| m.online && makes_folders(m))
+        .count();
+    let home_taken = snap.machines.iter().any(|m| {
+        m.name.eq_ignore_ascii_case("home")
+            || m.repos.iter().any(|r| r.name.eq_ignore_ascii_case("home"))
+    });
+    if folders > 0 && !home_taken {
+        all.push(Suggestion {
+            text: "@home".into(),
+            detail: "no project · a new folder, deleted 7 days after the session finishes".into(),
+        });
+    }
     all.extend(repos.into_iter().map(|(name, machines, path)| Suggestion {
         text: format!("@{name}"),
         detail: if machines.len() == 1 {
@@ -1441,6 +1902,130 @@ mod tests {
                 Entry::Session(i) => s.sessions[*i].info.name.clone(),
             })
             .collect()
+    }
+
+    fn auto(name: &str, state: SessionState) -> FleetSession {
+        let mut s = sess(name, state, 1);
+        s.info.automated = Some(Default::default());
+        s
+    }
+
+    fn listed(s: &Snapshot, find: &str, mode: ViewMode, fold: &[GroupKey]) -> Vec<String> {
+        let fold = fold.iter().cloned().collect();
+        let e = entries(s, &Filter::parse(find), mode, &fold, &HashSet::new());
+        names(s, &e)
+    }
+
+    #[test]
+    fn a_tagged_session_waiting_for_input_lists_under_automated() {
+        let mut pinned = auto("pinned", SessionState::Working);
+        pinned.info.pinned = true;
+        let mut off = auto("off", SessionState::Working);
+        off.offline_since = Some(1);
+        let s = snap(vec![
+            auto("asks", SessionState::Blocked),
+            sess("mine", SessionState::Blocked, 1),
+            pinned,
+            off,
+        ]);
+        let want = [
+            "# Pinned",
+            "pinned",
+            "# Needs input",
+            "mine",
+            "# Automated",
+            "asks",
+            "# Offline",
+            "off",
+        ];
+        assert_eq!(listed(&s, "", ViewMode::State, &[]), want);
+    }
+
+    #[test]
+    fn automated_is_one_group_in_the_folder_view_too() {
+        let mut mine = sess("mine", SessionState::Working, 1);
+        mine.info.project_dir = "/z/app".into();
+        let mut worker = auto("worker", SessionState::Working);
+        worker.info.project_dir = "/z/app".into();
+        let mut other = auto("other", SessionState::Done);
+        other.info.project_dir = "/a/lib".into();
+        let s = snap(vec![worker, other, mine]);
+        let got = listed(&s, "", ViewMode::Folder, &[]);
+        assert_eq!(got[..3], ["# /z/app", "mine", "# Automated"]);
+        assert_eq!(got.len(), 5);
+    }
+
+    #[test]
+    fn counts_leave_automated_out() {
+        let c = counts(&snap(vec![
+            auto("a", SessionState::Blocked),
+            auto("b", SessionState::Done),
+            sess("mine", SessionState::Working, 1),
+        ]));
+        assert_eq!(
+            (c.blocked, c.working, c.completed, c.automated),
+            (0, 1, 0, 2)
+        );
+    }
+
+    #[test]
+    fn the_automated_header_says_what_is_inside_and_cant_remove_all() {
+        let s = snap(vec![
+            auto("a", SessionState::Blocked),
+            auto("b", SessionState::Working),
+            auto("c", SessionState::Working),
+            auto("d", SessionState::Done),
+        ]);
+        let key = GroupKey::State(Group::Automated);
+        let fold = [key].into();
+        let e = entries(
+            &s,
+            &Filter::default(),
+            ViewMode::State,
+            &fold,
+            &HashSet::new(),
+        );
+        let [Entry::Header(h)] = &e[..] else {
+            panic!("{e:?}")
+        };
+        assert_eq!(h.inside, "1 waiting · 2 working · 1 completed");
+        assert_eq!((h.count, h.removable), (4, false));
+        let s = snap(vec![sess("mine", SessionState::Working, 1)]);
+        let e = entries(
+            &s,
+            &Filter::default(),
+            ViewMode::State,
+            &fold,
+            &HashSet::new(),
+        );
+        assert!(matches!(&e[0], Entry::Header(h) if h.inside.is_empty() && h.removable));
+    }
+
+    #[test]
+    fn a_search_match_shows_inside_the_folded_automated_group() {
+        let s = snap(vec![auto("worker", SessionState::Working)]);
+        let fold = [GroupKey::State(Group::Automated)];
+        assert_eq!(listed(&s, "", ViewMode::State, &fold), ["# Automated 1"]);
+        assert_eq!(
+            listed(&s, "work", ViewMode::State, &fold),
+            ["# Automated", "worker"]
+        );
+    }
+
+    #[test]
+    fn an_automated_rows_summary_says_what_holds_it() {
+        let mut s = auto("a", SessionState::Done);
+        s.info.detail = Some("asked in the thread".into());
+        assert_eq!(summary(&s), "asked in the thread");
+        s.info.automated.as_mut().unwrap().waiting_on = Some("chat".into());
+        assert_eq!(summary(&s), "waiting on chat · asked in the thread");
+        let tag = s.info.automated.as_mut().unwrap();
+        tag.waiting_on = None;
+        tag.kept = Some("commits on no remote".into());
+        assert_eq!(
+            summary(&s),
+            "not removed: commits on no remote · asked in the thread"
+        );
     }
 
     #[test]
@@ -1755,11 +2340,13 @@ mod tests {
         assert_eq!(
             counts(&s),
             Counts {
+                news: 0,
                 blocked: 2,
                 working: 4,
                 idle: 1,
                 completed: 1,
                 scheduled: 2,
+                automated: 0,
             }
         );
         let by = |n: &str| s.sessions.iter().find(|x| x.info.name == n).unwrap();
@@ -1921,12 +2508,12 @@ mod tests {
 
     #[test]
     fn the_list_window_centres_the_selection_and_pads_the_end() {
-        assert_eq!(scroll_offset(5, 10, 20), 0);
-        assert_eq!(scroll_offset(0, 100, 20), 0);
-        assert_eq!(scroll_offset(9, 100, 20), 0);
-        assert_eq!(scroll_offset(50, 100, 20), 40);
+        assert_eq!(scroll_offset(5, 5, 10, 20), 0);
+        assert_eq!(scroll_offset(0, 0, 100, 20), 0);
+        assert_eq!(scroll_offset(9, 9, 100, 20), 0);
+        assert_eq!(scroll_offset(50, 50, 100, 20), 40);
         // The last line stays SCROLL_PAD rows above the bottom of the window.
-        let off = scroll_offset(99, 100, 20);
+        let off = scroll_offset(99, 99, 100, 20);
         assert_eq!(off, 100 + SCROLL_PAD - 20);
         assert_eq!(20 - (99 - off) - 1, SCROLL_PAD);
     }
@@ -2130,6 +2717,8 @@ mod tests {
         use crate::fleet::proto::{MachineInfo, Repo};
         let machine = |name: &str, online: bool, repos: &[&str]| MachineInfo {
             update: None,
+            ssh_open: None,
+            restart: None,
             name: name.into(),
             host: String::new(),
             user: String::new(),
@@ -2165,6 +2754,7 @@ mod tests {
             location: None,
             repo: repo.map(Into::into),
             subdir: None,
+            folder: false,
             prompt: "p".into(),
         };
         let picked = |r: &str| Ok((r.to_owned(), None));
@@ -2175,6 +2765,76 @@ mod tests {
             Err("add @repo: app, web".into())
         );
         assert!(pick_repo(&req(None, None), &snap(vec![]), None).is_err());
+    }
+
+    #[test]
+    fn at_home_starts_a_session_with_no_project() {
+        let machine = |name: &str, repos: &[&str], folders: bool| MachineInfo {
+            name: name.into(),
+            online: true,
+            repos: repos
+                .iter()
+                .map(|r| crate::fleet::proto::Repo {
+                    name: r.to_string(),
+                    path: String::new(),
+                    project: None,
+                })
+                .collect(),
+            capabilities: if folders {
+                vec![crate::fleet::proto::capability::HOME_FOLDER.into()]
+            } else {
+                vec![]
+            },
+            ..MachineInfo::default()
+        };
+        let mut s = snap(vec![]);
+        s.machines = vec![
+            machine("mini", &["app", "web"], true),
+            machine("old", &["app", "web"], false),
+        ];
+        let t = Targets::of(&s);
+        for text in [
+            "@home sketch an idea",
+            "sketch an idea @~",
+            "@HOME sketch an idea",
+        ] {
+            let r = NewSession::parse(text, &t);
+            assert!(r.folder, "{text}");
+            assert_eq!(r.prompt, "sketch an idea");
+            assert_eq!(pick_repo(&r, &s, None), Ok((FOLDER.to_owned(), None)));
+        }
+        // A named machine with several repos and none named: a new folder, not a refusal.
+        let r = NewSession::parse("@mini sketch", &t);
+        assert_eq!(pick_repo(&r, &s, None), Ok((FOLDER.to_owned(), None)));
+        // Unless it can't make one.
+        let r = NewSession::parse("@old sketch", &t);
+        assert_eq!(pick_repo(&r, &s, None), Err("add @repo: app, web".into()));
+        // No machine named: the refusal stays, offering @home.
+        let r = NewSession::parse("sketch", &t);
+        assert_eq!(
+            pick_repo(&r, &s, None),
+            Err("add @repo (or @home for a new folder): app, web".into())
+        );
+        // A repo named `home`, or a machine, wins over the word.
+        s.machines.push(machine("x", &["home"], true));
+        let r = NewSession::parse("@home go", &Targets::of(&s));
+        assert!(!r.folder);
+        assert_eq!(r.repo.as_deref(), Some("home"));
+        s.machines.pop();
+        s.machines.push(machine("home", &[], true));
+        let r = NewSession::parse("@home go", &Targets::of(&s));
+        assert!(!r.folder);
+        assert_eq!(r.machine.as_deref(), Some("home"));
+        // Offered as a completion while no machine or repo is named `home`.
+        assert!(!mention_suggestions(&s, "ho")
+            .iter()
+            .any(|x| x.text == "@home" && x.detail.starts_with("no project")));
+        s.machines.pop();
+        assert!(mention_suggestions(&s, "ho")
+            .iter()
+            .any(|x| x.text == "@home" && x.detail.starts_with("no project")));
+        assert!(machine_has_repo(&s.machines[0], FOLDER));
+        assert!(!machine_has_repo(&s.machines[1], FOLDER));
     }
 
     #[test]

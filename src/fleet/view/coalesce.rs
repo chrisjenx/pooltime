@@ -19,7 +19,7 @@ pub const QUIET: Duration = Duration::from_millis(400);
 pub enum Send {
     /// Set the session's `stateOrder` stamp.
     Order(FleetSession, u64),
-    /// Move a pinned session to this place in its machine's pin list.
+    /// Move a pinned session to this place among the pins.
     Pin(FleetSession, u32),
 }
 
@@ -101,6 +101,11 @@ impl Coalescer {
             return Vec::new();
         }
         self.take_all()
+    }
+
+    /// No change waits to be sent.
+    pub fn is_idle(&self) -> bool {
+        self.pins.is_empty() && self.orders.values().all(|o| o.base == Some(o.want))
     }
 
     /// Every change not sent yet, now (the view is closing).

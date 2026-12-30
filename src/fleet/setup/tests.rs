@@ -27,6 +27,12 @@ printf 'pooltime %s\n' "$*" >> "$FAKE_LOG"
 F="$HOME/.fake"
 cfg="$HOME/.pooltime/fleet/agent.toml"
 case "$1" in --version) echo "pooltime 9.9.9"; exit 0 ;; esac
+if [ "$1" = ssh ]; then
+    [ -f "$F/ssh" ] || exit 2
+    [ "${3:-}" = --help ] && exit 0
+    [ -f "$F/ssh-fails" ] && exit 1
+    exit 0
+fi
 [ "$1" = agent ] || exit 0
 sub=$2
 shift 2
@@ -64,6 +70,10 @@ set)
     grep -v '^# set' "$cfg" > "$cfg.new"
     printf '# set %s\n' "$*" >> "$cfg.new"
     mv "$cfg.new" "$cfg"
+    if [ -f "$F/drops-secrets" ]; then
+        grep -v -e '^\[secrets\]' -e '^fleet_login' "$cfg" > "$cfg.new"
+        mv "$cfg.new" "$cfg"
+    fi
     ;;
 share)
     if [ "${1:-}" = --help ]; then
@@ -143,9 +153,37 @@ esac
 
 /// Commands every sandbox has (`name`, body after the shebang).
 const STUBS: &[(&str, &str)] = &[
+    // Signature checks. By default an OpenSSL 1.1.1: it reads the keys but has no `pkeyutl
+    // -rawin`, so it can't check a signature at all. With the `openssl-ok` flag it can and every
+    // signature checks; with `openssl-bad` it can, the installer's probe (a throwaway key's
+    // signature of `probe.msg`) checks, but the release's signatures don't.
+    (
+        "openssl",
+        r#"printf 'openssl %s\n' "$1" >> "$FAKE_LOG"
+F="$HOME/.fake"
+case "$1" in
+genpkey | pkey) exit 0 ;;
+pkeyutl)
+    if [ ! -f "$F/openssl-ok" ] && [ ! -f "$F/openssl-bad" ]; then
+        echo "pkeyutl: Unknown option: -rawin" >&2
+        exit 1
+    fi
+    case " $* " in
+    *" -verify "*/probe.msg" "*) exit 0 ;;
+    *" -verify "*) [ -f "$F/openssl-ok" ] ;;
+    *) exit 0 ;;
+    esac
+    ;;
+*) exit 1 ;;
+esac"#,
+    ),
     (
         "uname",
-        r#"case "${1:-}" in -m) echo arm64 ;; *) echo "$FAKE_OS" ;; esac"#,
+        // An Apple silicon or arm64 machine, or with the `intel` flag an x86_64 one.
+        r#"case "${1:-}" in
+-m) if [ -f "$HOME/.fake/intel" ]; then echo x86_64; else echo arm64; fi ;;
+*) echo "$FAKE_OS" ;;
+esac"#,
     ),
     (
         "xcode-select",
@@ -186,11 +224,15 @@ esac
 out=''
 url=''
 prev=''
+code=''
 for a in "$@"; do
     [ "$prev" = -o ] && out=$a
+    [ "$prev" = -w ] && code=1
     prev=$a
     url=$a
 done
+# `sig-net-down`: the release's signatures can't be fetched (curl: couldn't connect).
+case "$url" in *.sig) [ -f "$HOME/.fake/sig-net-down" ] && exit 7 ;; esac
 case "$url" in
 https://claude.ai/install.sh)
     cat <<'EOF'
@@ -201,8 +243,13 @@ EOF
     ;;
 *)
     f="$FAKE_RELEASES/${url##*/}"
-    [ -n "$out" ] && [ -f "$f" ] || exit 22
+    # With -w '%{http_code}' (and no -f) a missing file is a 404 that curl itself doesn't fail.
+    if [ -z "$out" ] || [ ! -f "$f" ]; then
+        [ -n "$code" ] && { printf 404; exit 0; }
+        exit 22
+    fi
     cp "$f" "$out"
+    if [ -n "$code" ]; then printf 200; fi
     ;;
 esac"#,
     ),
@@ -220,6 +267,7 @@ install)
         case "$f" in
         chrisjenx/tap/pooltime) cp "$F/pooltime-stub" "$bin/pooltime"; chmod +x "$bin/pooltime"; touch "$F/brewed-pooltime" ;;
         gh) printf '#!/bin/sh\n[ "$1 $2" = "auth status" ] && [ -f "$HOME/.fake/gh-auth" ]\n' > "$bin/gh"; chmod +x "$bin/gh" ;;
+        bitwarden-cli) printf '#!/bin/sh\n' > "$bin/bw"; chmod +x "$bin/bw" ;;
         *) printf '#!/bin/sh\n' > "$bin/$f"; chmod +x "$bin/$f" ;;
         esac
     done
@@ -233,6 +281,7 @@ esac
 /// runner's `gh`, `jq`, `sudo` or `systemctl` can't change what the script sees.
 const HOST_HIDDEN: &[&str] = &[
     "brew",
+    "bw",
     "claude",
     "curl",
     "gh",
@@ -241,6 +290,7 @@ const HOST_HIDDEN: &[&str] = &[
     "jq",
     "launchctl",
     "loginctl",
+    "openssl",
     "pooltime",
     "sudo",
     "systemctl",
@@ -475,10 +525,14 @@ fn release(sb: &Sandbox) -> String {
     let bytes = std::fs::read(sb.releases.join(asset)).unwrap();
     let good = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
     std::fs::write(
-        sb.releases.join(format!("{asset}.sha256")),
-        format!("{good}  {asset}\n"),
+        sb.releases.join("SHA256SUMS"),
+        format!("{}  other.tar.gz\n{good}  {asset}\n", "0".repeat(64)),
     )
     .unwrap();
+    // The stub openssl decides whether these check.
+    for sig in ["SHA256SUMS.ed25519.sig", "SHA256SUMS.mldsa65.sig"] {
+        std::fs::write(sb.releases.join(sig), "sig").unwrap();
+    }
     asset.to_string()
 }
 
@@ -636,7 +690,7 @@ fn a_fresh_mac_with_homebrew_is_set_up_and_a_second_run_changes_nothing() {
     let order = [
         "brew install chrisjenx/tap/pooltime",
         "curl -fsSL https://claude.ai/install.sh",
-        "brew install gh jq",
+        "brew install gh jq bitwarden-cli",
         "pooltime agent join --code-file -",
         "git clone https://github.com/example/app.git",
         "git clone https://github.com/example/web.git",
@@ -865,6 +919,28 @@ fn no_brew_installs_into_the_home_and_puts_it_on_path() {
     assert_eq!(rc.matches(".local/bin").count(), 1, "{rc}");
 }
 
+/// An Intel Mac has no release build: setup stops before Homebrew or the installer and says how
+/// to build pooltime from source; with pooltime already there (built from source) it carries on.
+#[test]
+fn an_intel_mac_is_told_to_build_pooltime_from_source() {
+    let sb = Sandbox::new("Darwin");
+    sb.flag("intel");
+    sb.with_brew();
+    sb.with_claude();
+    release(&sb);
+    let (status, out) = sb.run(&opts());
+    assert_ne!(status, 0, "{out}");
+    assert!(out.contains("this is an Intel Mac"), "{out}");
+    assert!(out.contains("cargo install --locked --git"), "{out}");
+    assert_eq!(sb.calls("brew install"), 0, "{}", sb.log());
+    assert!(!sb.home.join(".local/bin/pooltime").exists());
+
+    sb.with_pooltime();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(!out.contains("this is an Intel Mac"), "{out}");
+}
+
 /// Nothing installed in ~/.local/bin: no shell profile is touched.
 #[test]
 fn shell_profiles_are_left_alone_when_nothing_went_into_local_bin() {
@@ -1005,7 +1081,7 @@ fn without_homebrew_pooltime_comes_from_the_release_checked_against_its_checksum
     let asset = release(&sb);
     let bytes = std::fs::read(sb.releases.join(&asset)).unwrap();
     let good = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
-    let sums = sb.releases.join(format!("{asset}.sha256"));
+    let sums = sb.releases.join("SHA256SUMS");
 
     std::fs::write(&sums, format!("{}  {asset}\n", "0".repeat(64))).unwrap();
     let (status, out) = sb.run(&opts());
@@ -1013,9 +1089,57 @@ fn without_homebrew_pooltime_comes_from_the_release_checked_against_its_checksum
     assert!(out.contains("checksum mismatch"), "{out}");
     assert!(!sb.home.join(".local/bin/pooltime").exists());
 
+    // A signature that doesn't check stops it before the checksum is even looked at.
     std::fs::write(&sums, format!("{good}  {asset}\n")).unwrap();
+    sb.flag("openssl-bad");
+    let (status, out) = sb.run(&opts());
+    assert_ne!(status, 0, "{out}");
+    assert!(out.contains("signature does not match"), "{out}");
+    assert!(!sb.home.join(".local/bin/pooltime").exists());
+    std::fs::remove_file(sb.home.join(".fake/openssl-bad")).unwrap();
+
+    // So does a release with no signatures.
+    let ml = sb.releases.join("SHA256SUMS.mldsa65.sig");
+    std::fs::rename(&ml, sb.releases.join("moved")).unwrap();
+    let (status, out) = sb.run(&opts());
+    assert_ne!(status, 0, "{out}");
+    assert!(out.contains("is not signed"), "{out}");
+    std::fs::rename(sb.releases.join("moved"), &ml).unwrap();
+
+    // Signatures that can't be fetched are not "not signed", but it still doesn't install.
+    sb.flag("sig-net-down");
+    let (status, out) = sb.run(&opts());
+    assert_ne!(status, 0, "{out}");
+    assert!(
+        out.contains("couldn't fetch https://releases.example.invalid/"),
+        "{out}"
+    );
+    assert!(
+        out.contains("SHA256SUMS.ed25519.sig (curl error 7)"),
+        "{out}"
+    );
+    assert!(!out.contains("not signed"), "{out}");
+    assert!(!sb.home.join(".local/bin/pooltime").exists());
+    std::fs::remove_file(sb.home.join(".fake/sig-net-down")).unwrap();
+
+    // An openssl that can't check signatures (OpenSSL 1.1.1 reads the keys but has no
+    // `pkeyutl -rawin`): skipped and said so, never taken for a bad signature, and the checksum
+    // still holds.
     let (status, out) = sb.run(&opts());
     assert_eq!(status, 0, "{out}");
+    assert!(out.contains("signatures skipped"), "{out}");
+    assert!(out.contains("checksum only"), "{out}");
+    assert!(!out.contains("does not match"), "{out}");
+    assert!(out.contains("checksum verified"), "{out}");
+    std::fs::remove_file(sb.home.join(".local/bin/pooltime")).unwrap();
+
+    sb.flag("openssl-ok");
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(
+        out.contains("signatures verified (Ed25519 and ML-DSA-65)"),
+        "{out}"
+    );
     assert!(out.contains("checksum verified"), "{out}");
     assert!(sb.home.join(".local/bin/pooltime").exists());
     // No Homebrew: gh and jq are only suggested.
@@ -1140,6 +1264,32 @@ fn role_capacity_trust_inference_and_doctor_when_the_agent_has_them() {
 }
 
 #[test]
+fn ssh_is_set_up_when_this_pooltime_has_it() {
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    // An older pooltime: nothing said, nothing run.
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(!sb.log().contains("pooltime ssh setup\n"), "{}", sb.log());
+    assert!(!out.contains("other fleet machines"), "{out}");
+    sb.flag("ssh");
+    sb.clear_log();
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(sb.log().contains("pooltime ssh setup\n"), "{}", sb.log());
+    assert!(
+        out.contains("to the other fleet machines through the fleet server")
+            && out.contains("on this machine only"),
+        "{out}"
+    );
+    sb.flag("ssh-fails");
+    let (status, out) = sb.run(&opts());
+    assert_eq!(status, 0, "{out}");
+    assert!(out.contains("pooltime ssh setup"), "{out}");
+    assert!(out.contains("failed (above)"), "{out}");
+}
+
+#[test]
 fn a_new_machine_joins_config_sync_and_gets_secrets_once() {
     let sb = Sandbox::new("Darwin");
     sb.with_brew();
@@ -1195,6 +1345,20 @@ fn sync_and_secrets_can_be_left_off() {
     assert_eq!(status, 0, "{out}");
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
     assert!(!out.contains("config sync"), "{out}");
+    // Left off with the code: no bw, and no question.
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    let no_secrets = SetupOptions {
+        no_secrets: true,
+        ..light
+    };
+    let (status, out) = sb.run(&no_secrets);
+    assert_eq!(status, 0, "{out}");
+    assert!(!sb.log().contains("bitwarden-cli"), "{}", sb.log());
+    assert!(!out.contains("use the fleet's secrets?"), "{out}");
+    let sb = Sandbox::new("Darwin");
+    sb.with_brew();
+    sb.flag("share");
 
     // Chosen with the code.
     let off = SetupOptions {
@@ -1211,6 +1375,15 @@ fn sync_and_secrets_can_be_left_off() {
     assert_eq!(status, 0, "{out}");
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
     assert!(out.contains("config sync left off (as asked)"), "{out}");
+    // Nor the fleet's Bitwarden login: kept off in agent.toml, which still reads.
+    let agent_toml = sb.home.join(".pooltime/fleet/agent.toml");
+    let text = std::fs::read_to_string(&agent_toml).unwrap();
+    assert!(
+        text.contains("\n[secrets]\nfleet_login = false\n"),
+        "{text}"
+    );
+    let v: toml::Value = toml::from_str(&text).unwrap();
+    assert_eq!(v["secrets"]["fleet_login"].as_bool(), Some(false));
 
     // Or on the machine, before `sh`.
     let sb = Sandbox::new("Darwin");
@@ -1225,6 +1398,9 @@ fn sync_and_secrets_can_be_left_off() {
     );
     assert_eq!(status, 0, "{out}");
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
+    assert!(!sb.log().contains("bitwarden-cli"), "{}", sb.log());
+    let text = std::fs::read_to_string(sb.home.join(".pooltime/fleet/agent.toml")).unwrap();
+    assert_eq!(text.matches("[secrets]").count(), 1, "{text}");
     let left = &out[out.find("Left for you").expect(&out)..];
     assert!(
         left.contains("config sync is off: ") && left.contains("agent share --server --join"),
@@ -1242,6 +1418,170 @@ fn sync_and_secrets_can_be_left_off() {
     assert_eq!(sb.calls("pooltime agent share"), 0, "{}", sb.log());
     assert!(out.contains("config sync is off here"), "{out}");
     assert!(out.contains("secrets delivery is off here"), "{out}");
+    let text = std::fs::read_to_string(sb.home.join(".pooltime/fleet/agent.toml")).unwrap();
+    assert_eq!(text.matches("[secrets]").count(), 1, "written once: {text}");
+}
+
+/// Setting a Mac up asks whether it may use the fleet's secrets, a light one too; once.
+#[test]
+fn a_mac_gets_the_fleets_secrets_only_when_the_user_says_so() {
+    let login = |sb: &Sandbox| {
+        let text = std::fs::read_to_string(sb.home.join(".pooltime/fleet/agent.toml")).unwrap();
+        assert!(text.matches("fleet_login").count() <= 2, "{text}");
+        let v: toml::Value = toml::from_str(&text).unwrap();
+        v.get("secrets")
+            .map(|s| s["fleet_login"].as_bool().unwrap())
+    };
+    let new = |os: &'static str| {
+        let sb = Sandbox::new(os);
+        sb.with_brew();
+        for f in ["share", "role"] {
+            sb.flag(f);
+        }
+        sb
+    };
+    let delivery = "pooltime agent share --secrets-profile";
+    let yes = [("POOLTIME_SETUP_YES", "1")];
+    for role in ["heavy", "light"] {
+        let opts = SetupOptions {
+            role: Some(role.into()),
+            ..opts()
+        };
+        for (answer, on) in [("y", true), ("n", false), ("what?", false)] {
+            let sb = new("Darwin");
+            sb.answer(answer);
+            let (status, out) = sb.run_env(&opts, &yes);
+            assert_eq!(status, 0, "{out}");
+            assert!(
+                out.contains("Let this Mac use the fleet's secrets? [y/N]"),
+                "{out}"
+            );
+            assert_eq!(login(&sb), Some(on), "{role} {answer:?}");
+            assert_eq!(sb.log().contains("bitwarden-cli"), on, "{role} {answer:?}");
+            let delivered = usize::from(on && role == "heavy");
+            assert_eq!(sb.calls(delivery), delivered, "{role} {answer:?}");
+            assert_eq!(out.contains("as you answered"), !on, "{out}");
+            // Decided: not asked again.
+            sb.answer("y");
+            let (_, out) = sb.run_env(&opts, &yes);
+            assert!(!out.contains("use the fleet's secrets?"), "{out}");
+            assert_eq!(login(&sb), Some(on), "{role} {answer:?}");
+            assert_eq!(sb.log().contains("bitwarden-cli"), on, "{role} {answer:?}");
+            // Nor when a light one becomes a heavy one.
+            let (_, out) = sb.run_env(&self::opts(), &yes);
+            assert_eq!(login(&sb), Some(on), "{out}");
+            assert_eq!(sb.calls(delivery), usize::from(on), "{role} {answer:?}");
+        }
+        // Nobody to ask: off, until a run on a terminal asks.
+        let sb = new("Darwin");
+        sb.without_tty();
+        let (_, out) = sb.run(&opts);
+        assert!(out.contains("no terminal to ask you on"), "{out}");
+        assert_eq!((login(&sb), sb.calls(delivery)), (Some(false), 0));
+        sb.answer("y");
+        let (status, out) = sb.run(&opts);
+        assert_eq!(status, 0, "{out}");
+        assert_eq!(login(&sb), Some(true), "{out}");
+        assert_eq!(sb.calls(delivery), usize::from(role == "heavy"));
+        // Said beforehand.
+        let sb = new("Darwin");
+        sb.without_tty();
+        let (_, out) = sb.run_env(&opts, &[("POOLTIME_SETUP_SECRETS", "1")]);
+        assert_eq!(login(&sb), Some(true), "{out}");
+    }
+    // A later step stops the script: the answer is saved already.
+    for (answer, on) in [("y", true), ("n", false)] {
+        let sb = new("Darwin");
+        sb.answer(answer);
+        sb.flag("clone-fails");
+        let (status, out) = sb.run_env(&opts(), &yes);
+        assert_eq!((status, login(&sb)), (1, Some(on)), "{out}");
+    }
+    // A pooltime that doesn't know the setting drops it when it saves: written again.
+    for (answer, want) in [(Some("y"), true), (Some("n"), false), (None, false)] {
+        let sb = new("Darwin");
+        sb.flag("drops-secrets");
+        match answer {
+            Some(a) => sb.answer(a),
+            None => sb.without_tty(),
+        }
+        let (_, out) = sb.run_env(&opts(), &yes);
+        assert_eq!(login(&sb), Some(want), "{answer:?}: {out}");
+        let left = std::fs::read_dir(sb.home.join(".pooltime/fleet")).unwrap();
+        let tmp = |e: std::fs::DirEntry| e.file_name().to_string_lossy().contains(".tmp-");
+        assert!(
+            !left.flatten().any(tmp),
+            "no second copy of the token stays"
+        );
+    }
+    // Couldn't ask, then left off with the code: not asked any more.
+    let sb = new("Darwin");
+    sb.without_tty();
+    sb.run(&opts());
+    sb.answer("y");
+    sb.run_env(&opts(), &[("POOLTIME_SETUP_NO_SECRETS", "1")]);
+    let (_, out) = sb.run(&opts());
+    assert!(!out.contains("use the fleet's secrets?"), "{out}");
+    assert_eq!(login(&sb), Some(false), "{out}");
+    // Turned on by hand after a run that couldn't ask: left on.
+    let sb = new("Darwin");
+    sb.without_tty();
+    sb.run(&opts());
+    let cfg = sb.home.join(".pooltime/fleet/agent.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("fleet_login = false", "fleet_login = true"),
+    )
+    .unwrap();
+    let (_, out) = sb.run(&opts());
+    assert_eq!(login(&sb), Some(true), "{out}");
+    // Set up before setup asked, with no mark: a heavy one keeps what it has, a light one, which
+    // has nothing, is asked.
+    for (role, tty, want) in [
+        ("heavy", true, None),
+        ("heavy", false, None),
+        ("light", true, Some(true)),
+        ("light", false, Some(false)),
+    ] {
+        let sb = new("Darwin");
+        let opts = SetupOptions {
+            role: Some(role.into()),
+            ..opts()
+        };
+        if !tty {
+            sb.without_tty();
+        }
+        let cfg = sb.home.join(".pooltime/fleet/agent.toml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        let role_line = if role == "light" {
+            "role = \"light\"\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            &cfg,
+            format!("token = \"t\"\nmachine = \"{NAME}\"\n{role_line}"),
+        )
+        .unwrap();
+        let (_, out) = sb.run(&opts);
+        assert_eq!(login(&sb), want, "{role} {tty}: {out}");
+    }
+    // Left off beforehand on a light one: recorded, so not asked later.
+    let sb = new("Darwin");
+    let light = SetupOptions {
+        role: Some("light".into()),
+        ..opts()
+    };
+    let (_, out) = sb.run_env(&light, &[("POOLTIME_SETUP_NO_SECRETS", "1")]);
+    assert_eq!(login(&sb), Some(false), "{out}");
+    let (_, out) = sb.run(&light);
+    assert!(!out.contains("use the fleet's secrets?"), "{out}");
+    // Linux has no pooltime secrets: nothing to ask.
+    let sb = new("Linux");
+    let (_, out) = sb.run(&opts());
+    assert!(!out.contains("use the fleet's secrets?"), "{out}");
+    assert_eq!(login(&sb), None);
 }
 
 /// Sync turned off on the machine after setup turned it on stays off when setup runs again.

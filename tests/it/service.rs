@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-use pooltime::claude_code::{apply, is_connected, profile_of, EnvBlock, Pins, Profile};
+use pooltime::claude_code::{apply, is_connected, profile_of, EnvBlock, Profile};
 use pooltime::cli::service::{install, run_with, Ask, InstallArgs, ServiceCmd};
 use pooltime::config::{Config, Paths, ProfileRef};
 use pooltime::service::upgrade::Live;
@@ -678,7 +678,6 @@ fn connected_profile(home: &Path, paths: &Paths, name: &str) -> (Profile, Value)
     let block = EnvBlock {
         base_url: "http://127.0.0.1:3460".into(),
         auth_token: "k".into(),
-        pins: Pins::default(),
         max_context: None,
     };
     apply(&p, &block, paths).unwrap();

@@ -206,7 +206,7 @@ fn without_pooltime_a_machine_keeps_its_own_status_line() {
 fn memory_follows_the_repo_wherever_it_is_cloned_and_deletes_spread() {
     let f = fx();
     let (lap, mini) = (&f.homes[0], &f.homes[1]);
-    let lap_repo = lap.join("git/personal/app");
+    let lap_repo = lap.join("git/app");
     let mini_repo = mini.join("git/app");
     let mem = |h: &Path, r: &Path| memory_dir(&h.join(".claude-personal"), r);
     write(&mem(lap, &lap_repo).join("MEMORY.md"), "- [a](a.md)\n");
@@ -215,7 +215,7 @@ fn memory_follows_the_repo_wherever_it_is_cloned_and_deletes_spread() {
         &format!("see {}/x", lap.display()),
     );
     // A repo the mini hasn't got: its memory stays off the mini, and isn't deleted anywhere.
-    let other = lap.join("git/personal/other");
+    let other = lap.join("git/other");
     write(&mem(lap, &other).join("MEMORY.md"), "other");
     let (mut a, mut b) = (engine(&f, 0, true), engine(&f, 1, false));
     let key = "git__github.com__acme__app".to_owned();
@@ -795,6 +795,7 @@ fn giving_a_brokered_name_back_never_deletes_or_rolls_back_the_laptops_entry() {
         settings: &settings,
         state_dir: &state,
         profile: "claude-personal",
+        keep_denied: &[],
     };
     let wanted = [
         mcp::Wanted {
@@ -998,6 +999,8 @@ fn a_missing_or_unreadable_folder_never_reads_as_deleted() {
         key: "git__h__acme__app".into(),
     }]);
     pass(&f, &mut a);
+    // The second pass adds the fleet rule (the seed waits for one pass to reach the server).
+    pass(&f, &mut a);
     let seq = f.store.since("claude-personal", 0, 0).unwrap().seq;
     // The memory folder moved away, the rules folder unreadable: nothing is deleted.
     std::fs::rename(&mem, lap.join("moved")).unwrap();
@@ -1067,6 +1070,8 @@ fn many_deletions_or_an_emptied_folder_wait_for_a_confirmation() {
     write(&c0.join("rules/b.md"), "b");
     write(&c0.join("rules/c.md"), "c");
     let mut a = engine(&f, 0, true);
+    pass(&f, &mut a);
+    // The second pass adds the fleet rule (the seed waits for one pass to reach the server).
     pass(&f, &mut a);
     let live = |f: &Fx| {
         f.store
@@ -1472,6 +1477,8 @@ fn a_wiped_and_recreated_config_dir_gets_its_files_back() {
     write(&settings(&f, 0), r#"{"theme":"dark"}"#);
     let mut a = engine(&f, 0, true);
     pass(&f, &mut a);
+    // The second pass adds the fleet rule (the seed waits for one pass to reach the server).
+    pass(&f, &mut a);
     let live = |f: &Fx| {
         f.store
             .since("claude-personal", 0, 0)
@@ -1632,7 +1639,7 @@ fn mode(p: &Path) -> u32 {
 fn a_repos_local_scope_mcp_servers_follow_it_to_each_machines_main_checkout_only() {
     let f = fx();
     let cj = |i: usize| f.homes[i].join(".claude-personal/.claude.json");
-    let lap_repo = f.homes[0].join("git/personal/app");
+    let lap_repo = f.homes[0].join("git/app");
     let mini_repo = f.homes[1].join("git/app");
     let mini_wt = f.homes[1].join("git/app-wt");
     for d in [&lap_repo, &mini_repo, &mini_wt] {
@@ -2045,13 +2052,13 @@ fn without_a_snapshot_the_prior_waits_in_the_fleet_dir() {
 fn repo_paths_in_memory_fit_each_machines_clone() {
     let f = fx();
     let (lap, mini) = (&f.homes[0], &f.homes[1]);
-    let lap_repo = lap.join("git/personal/app");
+    let lap_repo = lap.join("git/app");
     let mini_repo = mini.join("src/app");
     let mem = |h: &Path, r: &Path| memory_dir(&h.join(".claude-personal"), r);
     write(
         &mem(lap, &lap_repo).join("a.md"),
         &format!(
-            "Run {}/scripts/x.sh; see ~/git/personal/app/README.md and ~/git/personal/app2",
+            "Run {}/scripts/x.sh; see ~/git/app/README.md and ~/git/app2",
             lap_repo.display()
         ),
     );
@@ -2070,7 +2077,7 @@ fn repo_paths_in_memory_fit_each_machines_clone() {
     pass(&f, &mut b);
     assert_eq!(
         read(&mem(mini, &mini_repo).join("a.md")),
-        "Run ~/src/app/scripts/x.sh; see ~/src/app/README.md and ~/git/personal/app2"
+        "Run ~/src/app/scripts/x.sh; see ~/src/app/README.md and ~/git/app2"
     );
     let seq = seq_now(&f);
     pass(&f, &mut a);
@@ -2089,7 +2096,7 @@ fn repo_paths_in_memory_fit_each_machines_clone() {
     pass(&f, &mut a);
     assert_eq!(
         read(&mem(lap, &lap_repo).join("b.md")),
-        "Build in ~/git/personal/app/out"
+        "Build in ~/git/app/out"
     );
 }
 
@@ -2116,6 +2123,60 @@ fn the_paths_rule_is_offered_once() {
     pass(&f, &mut a);
     pass(&f, &mut b);
     assert!(!rule.exists() && !theirs.exists());
+}
+
+#[test]
+fn the_fleet_rule_reaches_every_machine_and_a_deletion_holds() {
+    let f = fx();
+    let rules = f.homes[0].join(".claude-personal/rules");
+    write(&rules.join("mine.md"), "mine");
+    let mut a = engine(&f, 0, true);
+    // Written once a pass has reached the server (it then knows whether it was deleted before).
+    pass(&f, &mut a);
+    let rule = rules.join(super::super::share::FLEET_RULE);
+    assert!(!rule.exists());
+    pass(&f, &mut a);
+    assert_eq!(read(&rule), super::super::share::FLEET_RULE_TEXT);
+    let mut b = engine(&f, 1, false);
+    pass(&f, &mut b);
+    let theirs = f.homes[1]
+        .join(".claude-personal/rules")
+        .join(super::super::share::FLEET_RULE);
+    assert_eq!(read(&theirs), read(&rule));
+    // Edited on another machine: the seed keeps the edit.
+    write(&theirs, "my own words");
+    for _ in 0..2 {
+        pass(&f, &mut b);
+        pass(&f, &mut a);
+    }
+    assert_eq!(read(&rule), "my own words");
+    // Deleted: deleted everywhere, and never made again.
+    std::fs::remove_file(&rule).unwrap();
+    for _ in 0..2 {
+        pass(&f, &mut a);
+        pass(&f, &mut b);
+    }
+    assert!(!rule.exists() && !theirs.exists());
+    // A new seed with no state of its own (the old one rebuilt, or the role moved) still
+    // doesn't bring it back.
+    let state = f.homes[1].join(".pooltime/fleet/sync-state-claude-personal.json");
+    let _ = std::fs::remove_file(&state);
+    let mut c = engine(&f, 1, true);
+    for _ in 0..2 {
+        pass(&f, &mut c);
+    }
+    assert!(!theirs.exists());
+}
+
+#[test]
+fn a_non_seed_never_writes_the_fleet_rule() {
+    let f = fx();
+    let rules = f.homes[1].join(".claude-personal/rules");
+    write(&rules.join("mine.md"), "mine");
+    let mut b = engine(&f, 1, false);
+    pass(&f, &mut b);
+    pass(&f, &mut b);
+    assert!(!rules.join(super::super::share::FLEET_RULE).exists());
 }
 
 #[test]
@@ -2323,6 +2384,7 @@ fn a_repo_bound_name_given_back_takes_the_fleets_agreed_project_entry() {
         settings: &broker_settings,
         state_dir: &state,
         profile: "claude-personal",
+        keep_denied: &[],
     };
     let (server, helper) = (
         "https://fleet.example.com",
@@ -2570,6 +2632,51 @@ fn default_session_colours_reach_every_machine_under_its_own_home() {
 }
 
 #[test]
+fn colours_wait_for_a_command_that_holds_the_lock_on_agent_toml() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fx();
+    let at = |i: usize, rel: &str| f.homes[i].join(rel).display().to_string();
+    let lap = agent_toml(&f, 0, &[(at(0, "git/app"), "green")]);
+    // The mini has a colour of its own and never agreed on colours before: what it pushes would win.
+    let mini = agent_toml(&f, 1, &[(at(1, "git/web"), "cyan")]);
+    // A file that is too open: the write makes it private (it holds the machine's token).
+    std::fs::set_permissions(&mini, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (mut a, mut b) = (engine(&f, 0, false), engine(&f, 1, false));
+    pass(&f, &mut a);
+    // A command is changing agent.toml, for longer than the tries a file gets: the agent doesn't wait, writes
+    // nothing, and doesn't give up either (a machine that gave up would push its own list, and win).
+    let fleet = mini.parent().unwrap();
+    let held = super::super::config::AgentConfig::lock(fleet)
+        .unwrap()
+        .unwrap();
+    let before = std::fs::read(&mini).unwrap();
+    for _ in 0..4 {
+        pass(&f, &mut b);
+    }
+    assert_eq!(std::fs::read(&mini).unwrap(), before);
+    assert_eq!(colors_of(&mini).len(), 1);
+    // Let go: the next passes do it, on both machines.
+    drop(held);
+    for _ in 0..2 {
+        pass(&f, &mut b);
+        pass(&f, &mut a);
+    }
+    for (i, file) in [(0, &lap), (1, &mini)] {
+        let c = colors_of(file);
+        assert_eq!(
+            c.get(&at(i, "git/app")).map(String::as_str),
+            Some("green"),
+            "{i}: the fleet's colours are not lost"
+        );
+        assert_eq!(c.len(), 2, "{i}: {c:?}");
+    }
+    assert_eq!(
+        std::fs::metadata(&mini).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
 fn a_machine_with_no_colours_takes_the_fleets() {
     let f = fx();
     let lap = agent_toml(
@@ -2652,6 +2759,7 @@ fn fleet_entry_is_machine_local_for_config_sync() {
         settings: &settings,
         state_dir: &state,
         profile: "claude-personal",
+        keep_denied: &[],
     };
     mcp::apply_fleet(&place, Some(e.clone())).unwrap();
     pass(&f, &mut mini);
@@ -2664,4 +2772,201 @@ fn fleet_entry_is_machine_local_for_config_sync() {
         "the fleet entry never travels"
     );
     assert_eq!(json(&cj(1))["mcpServers"][mcp::FLEET_MCP_NAME], e);
+}
+
+/// Machine `i`'s profile settings.
+fn settings_at(f: &Fx, i: usize) -> PathBuf {
+    f.homes[i].join(".claude-personal/settings.json")
+}
+
+/// How many guard rules machine `i` has.
+fn guard_have(f: &Fx, i: usize) -> usize {
+    use crate::secrets::guard;
+    guard::status(&guard::read(&settings_at(f, i)).unwrap().unwrap()).have
+}
+
+fn edit_settings(f: &Fx, i: usize, change: impl FnOnce(&mut Value)) {
+    let mut v: Value = serde_json::from_str(&read(&settings_at(f, i))).unwrap();
+    change(&mut v);
+    write(
+        &settings_at(f, i),
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
+}
+
+/// Take the guard's newest rule out, as its owner does.
+fn drop_newest_rule(f: &Fx, i: usize) {
+    drop_rule(f, i, "soft_deny", "pooltime agent set --fleet-login");
+}
+
+/// Take the rule out of `list` whose text has `part`.
+fn drop_rule(f: &Fx, i: usize, list: &str, part: &str) {
+    edit_settings(f, i, |v| {
+        let l = v["autoMode"][list].as_array_mut().unwrap();
+        let n = l.len();
+        l.retain(|r| !r.as_str().unwrap().contains(part));
+        assert!(l.len() < n);
+    });
+}
+
+/// The agent's guard pass on machine `i`, which knows the laptop as `locals`.
+fn guard_pass(f: &Fx, i: usize, locals: Option<&[String]>) {
+    use crate::secrets::guard;
+    let fleet = guard::Fleet {
+        machines: locals.unwrap_or_default(),
+        locals,
+    };
+    guard::refresh_file(&settings_at(f, i), &fleet, &guard::tests::BY).unwrap();
+}
+
+/// Two machines in step, with all the guard but its two newest rules (one names the laptop), as an older pooltime left it.
+fn guarded_pair(f: &Fx) -> (Engine, Engine) {
+    write(&settings_at(f, 0), "{}");
+    crate::secrets::guard::install(&settings_at(f, 0)).unwrap();
+    drop_newest_rule(f, 0);
+    drop_rule(f, 0, "allow", "Piping a key's value");
+    edit_settings(f, 0, |v| {
+        v.as_object_mut()
+            .unwrap()
+            .remove(crate::secrets::guard::RECORD);
+    });
+    let (mut a, mut b) = (engine(f, 0, true), engine(f, 1, false));
+    pass(f, &mut a);
+    pass(f, &mut b);
+    assert_eq!(guard_have(f, 1), crate::secrets::guard::TOTAL - 2);
+    (a, b)
+}
+
+#[test]
+fn a_guard_rule_removed_on_one_machine_isnt_brought_back_by_another() {
+    let f = fx();
+    let all = crate::secrets::guard::TOTAL;
+    let (mut a, mut b) = guarded_pair(&f);
+    // One machine updates; the other gets the rule through sync.
+    guard_pass(&f, 0, None);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(guard_have(&f, 1), all);
+    drop_newest_rule(&f, 0);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    for _ in 0..2 {
+        guard_pass(&f, 1, None);
+        guard_pass(&f, 0, None);
+        pass(&f, &mut b);
+        pass(&f, &mut a);
+    }
+    assert_eq!((guard_have(&f, 0), guard_have(&f, 1)), (all - 1, all - 1));
+}
+
+/// Both update before either syncs, and know different laptops (or none): one copy is left,
+/// the same on both, however the later passes and syncs fall.
+#[test]
+fn guard_rules_added_twice_with_other_names_settle_on_one() {
+    let all = crate::secrets::guard::TOTAL;
+    let (lap, other) = (["lap".to_owned()], ["other".to_owned()]);
+    type Knows<'a> = Option<&'a [String]>;
+    let ways: [(Knows, Knows); 4] = [
+        (None, Some(&lap)),
+        (Some(&lap), None),
+        (Some(&lap), Some(&other)),
+        (Some(&[]), Some(&lap)),
+    ];
+    for (knows_a, knows_b) in ways {
+        let f = fx();
+        let (mut a, mut b) = guarded_pair(&f);
+        for round in 0..4 {
+            guard_pass(&f, 0, knows_a);
+            guard_pass(&f, 1, knows_b);
+            for _ in 0..2 {
+                pass(&f, &mut a);
+                pass(&f, &mut b);
+            }
+            let have = (guard_have(&f, 0), guard_have(&f, 1));
+            assert_eq!(have, (all, all), "round {round}, {knows_a:?} {knows_b:?}");
+        }
+        let v: Value = serde_json::from_str(&read(&settings_at(&f, 1))).unwrap();
+        assert_eq!(v["autoMode"]["allow"].as_array().unwrap().len(), 4);
+        assert!(v["autoMode"]["allow"].to_string().contains("(lap, "));
+        let (one, two) = (settings_at(&f, 0), settings_at(&f, 1));
+        guard_pass(&f, 0, knows_a);
+        guard_pass(&f, 1, knows_b);
+        let parsed = |p| serde_json::from_str::<Value>(&read(p)).unwrap();
+        assert_eq!(parsed(&one)["autoMode"], parsed(&two)["autoMode"]);
+    }
+}
+
+/// The settings copy that loses a conflict takes what it says was offered with it, so the rule
+/// is added again rather than taken for removed.
+#[test]
+fn a_settings_conflict_doesnt_lose_a_new_guard_rule() {
+    let f = fx();
+    let all = crate::secrets::guard::TOTAL;
+    let (mut a, mut b) = guarded_pair(&f);
+    guard_pass(&f, 0, None);
+    edit_settings(&f, 0, |v| v["model"] = "opus".into());
+    std::thread::sleep(Duration::from_millis(20));
+    edit_settings(&f, 1, |v| v["model"] = "sonnet".into());
+    for _ in 0..2 {
+        pass(&f, &mut a);
+        pass(&f, &mut b);
+    }
+    for _ in 0..2 {
+        guard_pass(&f, 0, None);
+        pass(&f, &mut a);
+        pass(&f, &mut b);
+    }
+    assert_eq!((guard_have(&f, 0), guard_have(&f, 1)), (all, all));
+}
+
+#[test]
+fn a_machine_joining_with_a_newer_guard_doesnt_mark_the_fleets_rule_removed() {
+    let f = fx();
+    let all = crate::secrets::guard::TOTAL;
+    // Not synced yet: the whole guard, noted as offered.
+    write(&settings_at(&f, 1), "{}");
+    crate::secrets::guard::install(&settings_at(&f, 1)).unwrap();
+    guard_pass(&f, 1, None);
+    let (mut a, mut b) = guarded_pair(&f);
+    guard_pass(&f, 1, None);
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    assert_eq!((guard_have(&f, 0), guard_have(&f, 1)), (all, all));
+}
+
+/// A machine that keeps some settings to itself never takes the note of what was offered from
+/// the others: a removal holds, and nothing goes back and forth.
+#[test]
+fn a_machine_with_keys_of_its_own_leaves_the_guards_note_shared() {
+    use crate::secrets::guard;
+    for key in ["permissions.defaultMode", "permissions", "autoMode"] {
+        let f = fx();
+        let (mut a, mut b) = guarded_pair(&f);
+        a.ctx.cfg.machine_keys = vec![key.into()];
+        a.keys_gen += 1;
+        guard_pass(&f, 1, None);
+        for _ in 0..2 {
+            pass(&f, &mut b);
+            pass(&f, &mut a);
+        }
+        let noted = |i| read(&settings_at(&f, i)).contains(guard::RECORD);
+        assert!(noted(0) && noted(1), "{key}");
+        if key == "permissions.defaultMode" {
+            assert_eq!(guard_have(&f, 0), guard::TOTAL);
+            drop_newest_rule(&f, 1);
+        }
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            guard_pass(&f, 1, None);
+            guard_pass(&f, 0, None);
+            pass(&f, &mut b);
+            pass(&f, &mut a);
+            seen.push((guard_have(&f, 0), guard_have(&f, 1), b.state.seq));
+        }
+        assert_eq!(seen[1], seen[3], "{key}: {seen:?}");
+        if key == "permissions.defaultMode" {
+            let one_less = guard::TOTAL - 1;
+            assert_eq!((seen[3].0, seen[3].1), (one_less, one_less));
+        }
+    }
 }

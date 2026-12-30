@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
 use super::registry::Registry;
-use crate::fleet::proto::{capability, MachineReport, PeerEntry, RemotePeer, SessionState};
+use crate::fleet::proto::{capability, MachineReport, PeerEntry, RemotePeer};
 
 /// How long the server remembers a session it saw in a machine's `peers` (a target restarting
 /// between reports, a sender started moments ago).
@@ -175,6 +175,13 @@ impl Recent {
         }
     }
 
+    pub fn rename_machine(&mut self, old: &str, new: &str) {
+        self.seen = std::mem::take(&mut self.seen)
+            .into_iter()
+            .map(|((m, p, s), at)| ((if m == old { new.to_owned() } else { m }, p, s), at))
+            .collect();
+    }
+
     /// Whether `machine` listed `session` in `profile` within [`RECENT_FOR`] of `now`.
     pub fn seen(&self, machine: &str, profile: &str, session: &str, now: Instant) -> bool {
         if session.is_empty() {
@@ -231,64 +238,35 @@ impl RateLimit {
 /// `fleet_start` calls one machine may make per minute, and per hour.
 pub const STARTS_PER_MINUTE: usize = 3;
 pub const STARTS_PER_HOUR: usize = 20;
-/// Sessions started through `fleet_start` that may run fleet-wide at once.
-pub const MAX_RUNNING_STARTS: usize = 8;
-/// A session started through `fleet_start` counts as running this long even before a report
-/// lists it.
-pub const START_GRACE: Duration = Duration::from_secs(120);
-
-/// A start still in flight after this long lost its request; its slot goes (a backstop to
-/// the request's own release; the longest start wait is the clone's).
-pub const PENDING_FOR: Duration = Duration::from_secs(360);
 
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(3600);
-const PENDING: &str = "pending:";
 
-/// Why the server refuses a `fleet_start`.
+/// Why the server refuses a `fleet_start`: the calling machine started too many lately, and may
+/// try again after this long.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartRefusal {
-    /// The calling machine started too many lately; try again after this long.
-    Rate(Duration),
-    /// [`MAX_RUNNING_STARTS`] sessions started this way are running.
-    Running,
-}
+pub struct TooManyStarts(pub Duration);
 
-impl std::fmt::Display for StartRefusal {
+impl std::fmt::Display for TooManyStarts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            StartRefusal::Rate(wait) => write!(
-                f,
-                "too many fleet_start calls from this machine (at most {STARTS_PER_MINUTE} a minute and {STARTS_PER_HOUR} an hour): try again in {} s",
-                wait.as_secs_f64().ceil().max(1.0) as u64
-            ),
-            StartRefusal::Running => write!(
-                f,
-                "{MAX_RUNNING_STARTS} sessions started through fleet_start are already running in the fleet: wait for one to finish (or stop one), then try again"
-            ),
-        }
+        write!(
+            f,
+            "too many fleet_start calls from this machine (at most {STARTS_PER_MINUTE} a minute and {STARTS_PER_HOUR} an hour): try again in {} s",
+            self.0.as_secs_f64().ceil().max(1.0) as u64
+        )
     }
 }
 
-/// `fleet_start`'s bounds: each calling machine's recent starts, and the sessions started this
-/// way that still run (a start in flight holds a `pending:` slot until its session id is known).
+/// `fleet_start`'s rate limits: each calling machine's recent starts. They slow sessions that
+/// start sessions in a loop; nothing limits how many run at once.
 #[derive(Debug, Default)]
 pub struct Starts {
     by_machine: HashMap<String, std::collections::VecDeque<Instant>>,
-    running: HashMap<String, Instant>,
-    next: u64,
 }
 
 impl Starts {
-    /// Let `caller` start one session at `now`, or say why not. The returned key holds a
-    /// running slot until [`Starts::started`].
-    pub fn admit(
-        &mut self,
-        reg: &Registry,
-        caller: &str,
-        now: Instant,
-    ) -> Result<String, StartRefusal> {
-        self.prune(reg, now);
+    /// Let `caller` start one session at `now`, or say how long it has to wait.
+    pub fn admit(&mut self, caller: &str, now: Instant) -> Result<(), TooManyStarts> {
         self.by_machine.retain(|_, q| {
             q.back()
                 .is_some_and(|t| now.saturating_duration_since(*t) < HOUR)
@@ -307,56 +285,18 @@ impl Starts {
             .collect();
         if in_minute.len() >= STARTS_PER_MINUTE {
             let oldest = in_minute[in_minute.len() - STARTS_PER_MINUTE];
-            return Err(StartRefusal::Rate(
+            return Err(TooManyStarts(
                 (oldest + MINUTE).saturating_duration_since(now),
             ));
         }
         if q.len() >= STARTS_PER_HOUR {
             let oldest = q[q.len() - STARTS_PER_HOUR];
-            return Err(StartRefusal::Rate(
+            return Err(TooManyStarts(
                 (oldest + HOUR).saturating_duration_since(now),
             ));
         }
-        if self.running.len() >= MAX_RUNNING_STARTS {
-            return Err(StartRefusal::Running);
-        }
         q.push_back(now);
-        let key = format!("{PENDING}{}", self.next);
-        self.next = self.next.wrapping_add(1);
-        self.running.insert(key.clone(), now);
-        Ok(key)
-    }
-
-    /// The start holding `key` ended: its session (when it started one) counts as running.
-    pub fn started(&mut self, key: &str, session: Option<&str>, now: Instant) {
-        self.running.remove(key);
-        if let Some(id) = session.filter(|s| !s.is_empty() && !s.starts_with(PENDING)) {
-            self.running.insert(id.to_owned(), now);
-        }
-    }
-
-    /// Forget sessions no online machine reports as running, once past [`START_GRACE`], and
-    /// starts still pending after [`PENDING_FOR`].
-    fn prune(&mut self, reg: &Registry, now: Instant) {
-        let live: BTreeSet<&str> = reg
-            .machine_names()
-            .filter(|m| reg.is_online(m, now))
-            .filter_map(|m| reg.report_of(m))
-            .flat_map(|r| &r.sessions)
-            .filter(|s| matches!(s.state, SessionState::Working | SessionState::Blocked))
-            .map(|s| s.session_id.as_str())
-            .collect();
-        self.running.retain(|id, at| {
-            let age = now.saturating_duration_since(*at);
-            (id.starts_with(PENDING) && age < PENDING_FOR)
-                || age < START_GRACE
-                || live.contains(id.as_str())
-        });
-    }
-
-    /// Sessions counted as running.
-    pub fn running(&self) -> usize {
-        self.running.len()
+        Ok(())
     }
 }
 
@@ -463,6 +403,69 @@ pub fn validate_send(
     Ok(())
 }
 
+/// Where `caller`'s `req` goes: `req.to_machine` when [`validate_send`] passes. When the
+/// only refusal is that the target isn't seen there (offline, or not listing the session
+/// lately), the session may have moved: if exactly one other online machine (not the caller's)
+/// lists it lately and would pass every check, it goes there instead. Otherwise the refusal.
+pub fn route_send(
+    reg: &Registry,
+    recent: &Recent,
+    caller: &str,
+    req: &SendBody,
+    now: Instant,
+) -> Result<String, SendRefusal> {
+    match validate_send(reg, recent, caller, req, now) {
+        Ok(()) => return Ok(req.to_machine.clone()),
+        Err(SendRefusal::UnknownTarget) => {}
+        Err(r) => return Err(r),
+    }
+    let mut moved = reg.machine_names().filter(|m| {
+        m.as_str() != caller
+            && m.as_str() != req.to_machine
+            && recent.seen(m, &req.profile, &req.to_session, now)
+            && reg.is_online(m, now)
+    });
+    let (Some(to), None) = (moved.next(), moved.next()) else {
+        return Err(SendRefusal::UnknownTarget);
+    };
+    let rerouted = SendBody {
+        to_machine: to.clone(),
+        ..req.clone()
+    };
+    validate_send(reg, recent, caller, &rerouted, now)?;
+    Ok(to.clone())
+}
+
+/// How the send route answers a target machine's delivery error (already [`scrub`]bed): the
+/// status and the text for the sending session. The agent retries only the transient answers
+/// (404 here), never a 504 (it may have been written: a retry could deliver twice) and never a
+/// refusal (422: the same message fails the same way again).
+pub fn deliver_failure(error: &str) -> (u16, String) {
+    let e = error.trim();
+    if e.contains("session is not running") {
+        return (404, SendRefusal::UnknownTarget.to_string());
+    }
+    // "delivery unconfirmed", or an older agent's "the stand-in did not answer" or "the
+    // stand-in exited" after it had the line.
+    if e.contains("delivery unconfirmed")
+        || e.contains("stand-in did not answer")
+        || e.contains("stand-in exited")
+    {
+        return (
+            504,
+            "the target machine could not confirm the delivery; the message may still arrive"
+                .into(),
+        );
+    }
+    if e.is_empty() {
+        return (
+            422,
+            "the target machine could not deliver the message".into(),
+        );
+    }
+    (422, e.to_owned())
+}
+
 /// The sending session's name as `caller` reports it, else the first 8 chars of its id.
 pub fn sender_name(reg: &Registry, caller: &str, req: &SendBody) -> String {
     reg.report_of(caller)
@@ -547,108 +550,51 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_start_expires_after_the_longest_start_wait() {
-        let mut reg = Registry::new(Duration::from_secs(3 * 3600));
+    fn fleet_start_rate_limits() {
         let t0 = Instant::now();
-        let mut s = Starts::default();
-        for i in 0..MAX_RUNNING_STARTS {
-            let m = format!("m{i}");
-            reg.report(&m, machine(&[], &["p"], vec![]), t0);
-            s.admit(&reg, &m, t0).unwrap();
-        }
-        reg.report("m9", machine(&[], &["p"], vec![]), t0);
-        let before = t0 + PENDING_FOR - Duration::from_secs(1);
-        assert_eq!(s.admit(&reg, "m9", before), Err(StartRefusal::Running));
-        assert!(PENDING_FOR > crate::fleet::server::routes::CLONE_WAIT);
-        let after = t0 + PENDING_FOR + Duration::from_secs(1);
-        assert!(
-            s.admit(&reg, "m9", after).is_ok(),
-            "lost pending slots expire"
-        );
-        assert_eq!(s.running(), 1);
-    }
-
-    #[test]
-    fn fleet_start_rate_and_running_caps() {
-        use crate::fleet::proto::{SessionInfo, SessionState};
-        let mut reg = Registry::new(Duration::from_secs(3 * 3600));
-        let t0 = Instant::now();
-        reg.report("laptop", machine(&[], &["p"], vec![]), t0);
         let mut s = Starts::default();
         // 3 a minute.
         for _ in 0..STARTS_PER_MINUTE {
-            let k = s.admit(&reg, "laptop", t0).unwrap();
-            s.started(&k, None, t0);
+            s.admit("laptop", t0).unwrap();
         }
-        match s.admit(&reg, "laptop", t0 + Duration::from_secs(10)) {
-            Err(StartRefusal::Rate(w)) => assert_eq!(w, Duration::from_secs(50)),
-            other => panic!("{other:?}"),
-        }
-        assert!(s.admit(&reg, "mini-1", t0).is_ok(), "per machine");
-        // 20 an hour: 3 more each minute until 20.
+        assert_eq!(
+            s.admit("laptop", t0 + Duration::from_secs(10)),
+            Err(TooManyStarts(Duration::from_secs(50)))
+        );
+        assert!(s.admit("mini-1", t0).is_ok(), "per machine");
+        // 20 an hour: one more each minute until 20.
         let mut t = t0;
-        let mut n = STARTS_PER_MINUTE;
-        while n < STARTS_PER_HOUR {
+        for _ in STARTS_PER_MINUTE..STARTS_PER_HOUR {
             t += Duration::from_secs(61);
-            let k = s.admit(&reg, "laptop", t).unwrap();
-            s.started(&k, None, t);
-            n += 1;
+            s.admit("laptop", t).unwrap();
         }
         let late = t + Duration::from_secs(61);
-        match s.admit(&reg, "laptop", late) {
-            Err(StartRefusal::Rate(w)) => {
-                assert_eq!(
-                    w,
-                    HOUR - late.duration_since(t0),
-                    "until the oldest leaves the hour"
-                )
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(s.admit(&reg, "laptop", t0 + HOUR).is_ok());
-
-        // At most 8 running fleet-wide, counted from reports; finished ones free a slot.
-        let mut reg = Registry::new(Duration::from_secs(3 * 3600));
-        let mut s = Starts::default();
-        let mut sessions = Vec::new();
-        for i in 0..MAX_RUNNING_STARTS {
-            let caller = format!("m{i}");
-            reg.report(&caller, machine(&[], &["p"], vec![]), t0);
-            let k = s.admit(&reg, &caller, t0).unwrap();
-            let id = format!("s{i}");
-            s.started(&k, Some(&id), t0);
-            sessions.push(SessionInfo {
-                session_id: id,
-                state: SessionState::Working,
-                ..SessionInfo::default()
-            });
-        }
-        reg.report("m9", machine(&[], &["p"], vec![]), t0);
-        assert_eq!(s.admit(&reg, "m9", t0), Err(StartRefusal::Running));
-        // In flight: a pending start holds its slot.
-        let mut held = Starts::default();
-        let mut keys = Vec::new();
-        for i in 0..MAX_RUNNING_STARTS {
-            keys.push(held.admit(&reg, &format!("m{i}"), t0).unwrap());
-        }
-        assert_eq!(held.admit(&reg, "m9", t0), Err(StartRefusal::Running));
-        held.started(&keys[0], None, t0);
-        assert!(
-            held.admit(&reg, "m9", t0).is_ok(),
-            "a failed start frees its slot"
+        assert_eq!(
+            s.admit("laptop", late),
+            Err(TooManyStarts(HOUR - late.duration_since(t0))),
+            "until the oldest leaves the hour"
         );
-        // Past the grace, only sessions a report lists as running count.
-        let later = t0 + START_GRACE + Duration::from_secs(1);
-        let mut rep = machine(&[], &["p"], vec![]);
-        rep.sessions = sessions.clone();
-        rep.sessions[0].state = SessionState::Done;
-        reg.report("m0", rep, later);
-        for i in 1..=MAX_RUNNING_STARTS {
-            reg.report(&format!("m{i}"), machine(&[], &["p"], vec![]), later);
-        }
-        assert!(s.admit(&reg, "m9", later).is_ok(), "s0 is done: 7 running");
-        assert_eq!(s.running(), MAX_RUNNING_STARTS);
-        assert_eq!(s.admit(&reg, "m8", later), Err(StartRefusal::Running));
+        assert!(s.admit("laptop", t0 + HOUR).is_ok());
+    }
+
+    /// Sessions that start sessions without end: a try every second for three hours.
+    #[test]
+    fn a_loop_of_fleet_starts_is_held_to_the_rate() {
+        let t0 = Instant::now();
+        let mut s = Starts::default();
+        let let_in: Vec<u64> = (0..3 * 3600)
+            .filter(|i| s.admit("laptop", t0 + Duration::from_secs(*i)).is_ok())
+            .collect();
+        assert_eq!(let_in.len(), 3 * STARTS_PER_HOUR);
+        let most_in = |secs: u64| {
+            let within = |from: u64| {
+                let window = from..from + secs;
+                let_in.iter().filter(|t| window.contains(t)).count()
+            };
+            let_in.iter().map(|from| within(*from)).max()
+        };
+        assert_eq!(most_in(60), Some(STARTS_PER_MINUTE));
+        assert_eq!(most_in(3600), Some(STARTS_PER_HOUR));
     }
 
     #[test]
@@ -1015,6 +961,127 @@ mod tests {
         assert_eq!(SendRefusal::UnknownTarget.status(), 404);
         assert_eq!(SendRefusal::TooBig.status(), 413);
         assert_eq!(SendRefusal::BadLine.status(), 400);
+    }
+
+    #[test]
+    fn a_send_follows_a_moved_session_to_its_one_new_machine() {
+        let mut reg = Registry::new(STALE);
+        let t0 = Instant::now();
+        reg.report(
+            "laptop",
+            machine(BOTH, &["p"], vec![entry("p", "s-me", "me")]),
+            t0,
+        );
+        reg.report(
+            "mini-1",
+            machine(BOTH, &["p"], vec![entry("p", "s-t", "t")]),
+            t0,
+        );
+        reg.report("mini-2", machine(BOTH, &["p"], vec![]), t0);
+        let route =
+            |reg: &Registry, b: &SendBody, now| route_send(reg, reg.recent(), "laptop", b, now);
+        let b = send_body("mini-1", "s-t", "s-me");
+        assert_eq!(route(&reg, &b, t0), Ok("mini-1".into()));
+
+        // s-t moves to mini-2; mini-1 stops listing it and the server forgets it there.
+        let t1 = t0 + RECENT_FOR + Duration::from_secs(1);
+        reg.report(
+            "laptop",
+            machine(BOTH, &["p"], vec![entry("p", "s-me", "me")]),
+            t1,
+        );
+        reg.report("mini-1", machine(BOTH, &["p"], vec![]), t1);
+        reg.report(
+            "mini-2",
+            machine(BOTH, &["p"], vec![entry("p", "s-t", "t")]),
+            t1,
+        );
+        assert_eq!(route(&reg, &b, t1), Ok("mini-2".into()), "followed");
+        // Also when the machine it was on is gone.
+        let gone = send_body("mini-9", "s-t", "s-me");
+        assert_eq!(route(&reg, &gone, t1), Ok("mini-2".into()));
+        // Other refusals stay: a send to the sender's own machine, an unknown sender.
+        assert_eq!(
+            route(&reg, &send_body("laptop", "s-t", "s-me"), t1),
+            Err(SendRefusal::SelfTarget)
+        );
+        assert_eq!(
+            route(&reg, &send_body("mini-1", "s-t", "s-new"), t1),
+            Err(SendRefusal::UnknownSender)
+        );
+
+        // Seen on two other machines: ambiguous, refused.
+        reg.report(
+            "mini-3",
+            machine(BOTH, &["p"], vec![entry("p", "s-t", "t")]),
+            t1,
+        );
+        assert_eq!(route(&reg, &b, t1), Err(SendRefusal::UnknownTarget));
+        reg.report("mini-3", machine(BOTH, &["p"], vec![]), t1);
+        let t2 = t1 + RECENT_FOR + Duration::from_secs(1);
+        for m in ["mini-1", "mini-3"] {
+            reg.report(m, machine(BOTH, &["p"], vec![]), t2);
+        }
+        reg.report(
+            "laptop",
+            machine(BOTH, &["p"], vec![entry("p", "s-me", "me")]),
+            t2,
+        );
+
+        // The new machine takes no inbound messages: refused, not delivered there.
+        reg.report(
+            "mini-2",
+            machine(&[capability::PEERS], &["p"], vec![entry("p", "s-t", "t")]),
+            t2,
+        );
+        assert_eq!(route(&reg, &b, t2), Err(SendRefusal::Inbound));
+        // Or doesn't serve the profile.
+        reg.report(
+            "mini-2",
+            machine(BOTH, &["q"], vec![entry("p", "s-t", "t")]),
+            t2,
+        );
+        assert_eq!(route(&reg, &b, t2), Err(SendRefusal::Profile));
+        // Moved to the sender's own machine: never re-routed there.
+        let t3 = t2 + RECENT_FOR + Duration::from_secs(1);
+        reg.report("mini-2", machine(BOTH, &["p"], vec![]), t3);
+        reg.report(
+            "laptop",
+            machine(
+                BOTH,
+                &["p"],
+                vec![entry("p", "s-me", "me"), entry("p", "s-t", "t")],
+            ),
+            t3,
+        );
+        assert_eq!(route(&reg, &b, t3), Err(SendRefusal::UnknownTarget));
+    }
+
+    #[test]
+    fn delivery_errors_answer_retry_only_when_transient() {
+        assert_eq!(
+            deliver_failure("session is not running"),
+            (404, SendRefusal::UnknownTarget.to_string())
+        );
+        for ambiguous in [
+            "delivery unconfirmed: the stand-in did not answer; it may still arrive",
+            "delivery failed: the stand-in did not answer",
+            "delivery failed: the stand-in exited",
+        ] {
+            assert_eq!(deliver_failure(ambiguous).0, 504, "{ambiguous}");
+        }
+        for refusal in [
+            "refused: hop 2 (only direct messages are delivered)",
+            "refused: that profile is not served with peers on here",
+            "refused: unknown format",
+            "no stand-in for the sender (too many stand-ins)",
+            "no stand-in for the sender (that session id is a local session)",
+            "delivery failed: connect <path> refused",
+            "delivery failed: the stand-in was gone",
+        ] {
+            assert_eq!(deliver_failure(refusal), (422, refusal.to_owned()));
+        }
+        assert_eq!(deliver_failure(" ").0, 422);
     }
 
     #[test]

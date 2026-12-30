@@ -1,14 +1,17 @@
 //! Which machine takes a new session. Each project has a weight (heavy 3, medium 2, light 1);
-//! each machine a capacity in those units and a role (`heavy`, or `light` for a laptop). A
+//! each machine a capacity in those units and a role (`heavy`, or `light` for one that doesn't
+//! build). A
 //! machine's busy weight is the weight of all its working sessions, its placements not reported
 //! yet, and the new one; the lowest score (busy weight / capacity plus the live load) wins,
 //! after the pressure and role rules. Pure: a function of the reports and the weights.
 
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
+
 use crate::fleet::proto::{
     capability, effective_location, placement_rule, valid_github_project, ActivityKind,
-    MachineLocation, MachineReport, MachineRole, Placement, SessionInfo, SessionState,
+    MachineLocation, MachineReport, MachineRole, Placement, SessionInfo, SessionState, StartOn,
 };
 
 /// Capacity of a machine whose agent says neither `capacity` nor `max_sessions`.
@@ -21,10 +24,11 @@ pub const HEAVY: f64 = 3.0;
 pub const MEDIUM: f64 = 2.0;
 pub const LIGHT: f64 = 1.0;
 
-/// Score added to a light machine for a heavy project when no heavy machine has room.
-const LIGHT_MACHINE_PENALTY: f64 = 0.5;
 /// Score taken off a light machine with room for a light project.
 const LIGHT_MACHINE_BONUS: f64 = 0.5;
+/// Score added to a machine that has to clone the repo first: under what one medium session adds
+/// to a mini, so it only settles near ties.
+const CLONE_TERM: f64 = 0.1;
 /// Used swap alone: macOS keeps it allocated long after memory pressure ends.
 const SWAP_TERM: f64 = 0.25;
 
@@ -53,6 +57,9 @@ pub enum Target<'a> {
     Machine(&'a str),
     /// The rules pick among the machines at this location (`@remote` / `@local`).
     Location(MachineLocation),
+    /// The rules pick at this location while a machine there can take it, else among them all
+    /// (the fleet's default, `[fleet] start_on`).
+    Prefer(MachineLocation),
 }
 
 /// The target a request's `machine` names: `@remote` or `@local` (any case) is a location,
@@ -66,6 +73,39 @@ pub fn parse_target(s: Option<&str>) -> Target<'_> {
     }
 }
 
+/// Where a session that names no machine goes under `on`, in a fleet whose machines (offline
+/// ones too) are at `known`. A preference needs machines at both locations: with all of them at
+/// one there is nothing to prefer, and nothing to say about it.
+pub fn default_target(
+    on: StartOn,
+    known: impl IntoIterator<Item = MachineLocation>,
+) -> Target<'static> {
+    let (mut local, mut remote) = (false, false);
+    for l in known {
+        match l {
+            MachineLocation::Local => local = true,
+            MachineLocation::Remote => remote = true,
+        }
+    }
+    match on.location() {
+        Some(l) if local && remote => Target::Prefer(l),
+        _ => Target::Auto,
+    }
+}
+
+/// What a session will do, which decides whether a light machine is for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Work {
+    /// Nobody said: as its project's weight says.
+    #[default]
+    ByProject,
+    /// Little (an automated session, an assistant): for a light machine, whatever its project.
+    Light,
+    /// It builds or runs tests: for a building machine, however light its project.
+    Build,
+}
+
 /// What to place.
 pub struct Request<'a> {
     /// A repo name or GitHub project.
@@ -73,6 +113,9 @@ pub struct Request<'a> {
     /// Where it was asked to go.
     pub requested: Target<'a>,
     pub weights: &'a Weights,
+    pub work: Work,
+    /// Whether a session that runs is a light one ([`Work::Light`]).
+    pub is_light: &'a dyn Fn(&SessionInfo) -> bool,
     /// Equal scores rotate with this (a counter the caller bumps per placement).
     pub round_robin: usize,
 }
@@ -100,9 +143,30 @@ pub enum PlacementError {
     },
 }
 
+/// What [`Request::repo`] is for a session with no project ([`crate::fleet::proto::Command::Dispatch`]'s
+/// `folder`): any machine whose agent makes such folders "has" it. No repo name starts with `@`.
+pub const FOLDER: &str = "@home";
+
 impl std::fmt::Display for PlacementError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            PlacementError::NoRepo {
+                machine: Some(m),
+                repo,
+            } if repo == FOLDER => write!(
+                f,
+                "machine {m} cannot start a session without a project (its agent is too old)"
+            ),
+            PlacementError::NoRepo {
+                machine: None,
+                repo,
+            }
+            | PlacementError::NoCandidate { repo }
+            | PlacementError::NoLocationRepo { repo, .. }
+                if repo == FOLDER =>
+            {
+                write!(f, "no online machine can start a session without a project")
+            }
             PlacementError::UnknownMachine(m) => write!(f, "no machine named {m}"),
             PlacementError::Offline(m) => write!(f, "machine {m} is offline"),
             PlacementError::NoRepo {
@@ -167,12 +231,7 @@ fn weight_by_keys<'k>(weights: &Weights, keys: impl IntoIterator<Item = &'k str>
 pub fn repo_weight(weights: &Weights, candidates: &[Candidate<'_>], repo: &str) -> f64 {
     let mut keys = vec![repo];
     for c in candidates {
-        for r in c
-            .report
-            .repos
-            .iter()
-            .filter(|r| r.name == repo || r.project.as_deref() == Some(repo))
-        {
+        for r in c.report.repos.iter().filter(|r| r.is(repo)) {
             keys.push(&r.name);
             keys.extend(r.project.as_deref());
         }
@@ -230,9 +289,20 @@ pub fn session_repo(source: &MachineReport, s: &SessionInfo) -> Option<String> {
         .map(|k| (*k).to_owned())
 }
 
-/// A session's weight on its machine (medium when its project has none).
-pub fn session_weight(weights: &Weights, r: &MachineReport, s: &SessionInfo) -> f64 {
-    weight_by_keys(weights, session_keys(r, s))
+/// A session's weight on its machine (medium when its project has none); `light`: it is a light
+/// one ([`Work::Light`]).
+pub fn session_weight(weights: &Weights, r: &MachineReport, s: &SessionInfo, light: bool) -> f64 {
+    weight_on(r, weight_by_keys(weights, session_keys(r, s)), light)
+}
+
+/// What a session of a project of weight `project` costs `r`. A light one costs a light machine
+/// little: it doesn't build there. Elsewhere it may, so there it costs what its project does.
+fn weight_on(r: &MachineReport, project: f64, light: bool) -> f64 {
+    if light && role(r) == MachineRole::Light {
+        project.min(LIGHT)
+    } else {
+        project
+    }
 }
 
 /// Working or blocked, and not parked (idle, waiting on a wake-up): it uses the machine.
@@ -245,11 +315,15 @@ pub fn is_active(s: &SessionInfo) -> bool {
 }
 
 /// The weight of every active session on the machine, whoever started it.
-pub fn active_weight(weights: &Weights, r: &MachineReport) -> f64 {
+pub fn active_weight(
+    weights: &Weights,
+    r: &MachineReport,
+    is_light: &dyn Fn(&SessionInfo) -> bool,
+) -> f64 {
     r.sessions
         .iter()
         .filter(|s| is_active(s))
-        .map(|s| session_weight(weights, r, s))
+        .map(|s| session_weight(weights, r, s, is_light(s)))
         .sum()
 }
 
@@ -331,7 +405,10 @@ pub fn low_disk_bytes(free: u64, total: Option<u64>) -> bool {
 }
 
 /// `repo` is a repo's name on that machine or its GitHub project (`owner/repo`).
-fn has_repo(r: &MachineReport, repo: &str) -> bool {
+pub fn has_repo(r: &MachineReport, repo: &str) -> bool {
+    if repo == FOLDER {
+        return r.capabilities.iter().any(|c| c == capability::HOME_FOLDER);
+    }
     repo_name(r, repo).is_some()
 }
 
@@ -340,7 +417,7 @@ pub fn repo_name<'a>(r: &'a MachineReport, repo: &str) -> Option<&'a str> {
     r.repos
         .iter()
         .find(|x| x.name == repo)
-        .or_else(|| r.repos.iter().find(|x| x.project.as_deref() == Some(repo)))
+        .or_else(|| r.repos.iter().find(|x| x.is(repo)))
         .map(|x| x.name.as_str())
 }
 
@@ -354,7 +431,7 @@ pub fn clone_source(candidates: &[Candidate<'_>], repo: &str) -> Option<String> 
     candidates
         .iter()
         .flat_map(|c| &c.report.repos)
-        .filter(|r| r.name == repo || r.project.as_deref() == Some(repo))
+        .filter(|r| r.is(repo))
         .find_map(|r| r.project.clone())
         .or_else(|| valid_github_project(repo).then(|| repo.to_owned()))
         .filter(|p| valid_github_project(p))
@@ -372,8 +449,15 @@ fn fmt_units(v: f64) -> String {
     }
 }
 
-/// The placement of a session of weight `weight` on `c`, decided by `rule`.
-fn explain(c: &Candidate<'_>, rule: &str, weight: f64, busy: f64, all: bool) -> Placement {
+/// The placement of a session of weight `weight` in `repo` on `c`, decided by `rule`.
+fn explain(
+    c: &Candidate<'_>,
+    repo: &str,
+    rule: &str,
+    weight: f64,
+    busy: f64,
+    all: bool,
+) -> Placement {
     let r = c.report;
     let l = &r.load;
     let cap = capacity(r);
@@ -392,9 +476,21 @@ fn explain(c: &Candidate<'_>, rule: &str, weight: f64, busy: f64, all: bool) -> 
             );
             &location_what
         }
+        placement_rule::LOCATION_FALLBACK => {
+            // It only lands on the other location's machine.
+            location_what = format!(
+                "no {} machine can take it",
+                match effective_location(c.report) {
+                    MachineLocation::Local => MachineLocation::Remote,
+                    MachineLocation::Remote => MachineLocation::Local,
+                }
+                .as_str()
+            );
+            &location_what
+        }
         placement_rule::ONLY_CHOICE => "the only machine that can take it",
-        placement_rule::KEPT_OFF_LIGHT => "heavy project kept off the light machines",
-        placement_rule::LIGHT_PREFERRED => "light project on a light machine",
+        placement_rule::KEPT_OFF_LIGHT => "kept off the light machines",
+        placement_rule::LIGHT_PREFERRED => "light session on a light machine",
         placement_rule::ALL_BUSY => "all busy: least bad",
         placement_rule::ALL_UNDER_PRESSURE => "all short of memory: least bad",
         _ => "least loaded",
@@ -417,6 +513,9 @@ fn explain(c: &Candidate<'_>, rule: &str, weight: f64, busy: f64, all: bool) -> 
     }
     if pressure {
         parts.push("memory pressure".into());
+    }
+    if !has_repo(r, repo) {
+        parts.push("clones the repo first".into());
     }
     let over = busy > cap + 1e-9;
     let warning = match (over, pressure) {
@@ -461,25 +560,53 @@ fn explain(c: &Candidate<'_>, rule: &str, weight: f64, busy: f64, all: bool) -> 
 
 /// Pick the machine for `req.repo`, and say why. A requested machine is used as is when it
 /// qualifies (online, has the repo, can dispatch), with a warning when it is over capacity or
-/// short of memory. A location (`@remote` / `@local`) keeps only the online machines there
-/// that can dispatch, those with the repo (else those that can clone it, as a requested
-/// machine may), then follows the rules below with the rule `location`. Otherwise, among the
-/// online machines that have the repo and can dispatch:
+/// short of memory. A location (`@remote` / `@local`) keeps only the online machines there,
+/// then follows the rules below with the rule `location`. A preferred location does the same
+/// while a machine there can take it, and is no limit when none can. Otherwise, among the online machines
+/// that can dispatch and have the repo or can clone it (a machine new to the fleet takes work
+/// before anyone sets its repos up):
 ///
 /// 1. a machine short of disk only when every one is;
-/// 2. a machine under memory pressure only when every one is;
-/// 3. a heavy project (weight 3+) skips the light machines while a heavy one has room (busy
-///    weight within capacity, no pressure); with none, light machines take +0.5;
-/// 4. a light project (weight 1 or less) takes 0.5 off a light machine with room;
-/// 5. the lowest score wins; ties rotate. A winner over capacity still takes the session, with
+/// 2. a session that builds ([`Work::Build`], or a project over weight 1 when nobody said) only
+///    goes to a light machine when there is no heavy one, however busy those are;
+/// 3. a machine under memory pressure only when every one is;
+/// 4. a light session ([`Work::Light`]) goes to a light machine while one has room (busy weight
+///    within capacity, no pressure), then to a heavy one with room;
+/// 5. a light project (weight 1 or less) takes 0.5 off a light machine with room;
+/// 6. a machine that has to clone the repo takes +0.1;
+/// 7. the lowest score wins; ties rotate. A winner over capacity still takes the session, with
 ///    a warning.
 pub fn choose(
     candidates: &[Candidate<'_>],
     req: &Request<'_>,
 ) -> Result<Placement, PlacementError> {
+    if let Target::Prefer(location) = req.requested {
+        let at = |requested| choose(candidates, &Request { requested, ..*req });
+        return match at(Target::Location(location)) {
+            Err(PlacementError::NoLocation { .. } | PlacementError::NoLocationRepo { .. }) => {
+                choose_by_rules(candidates, req, Some(placement_rule::LOCATION_FALLBACK))
+            }
+            placed => placed,
+        };
+    }
+    choose_by_rules(candidates, req, None)
+}
+
+/// [`choose`] by the rules; `rule` is said to be why when given.
+fn choose_by_rules(
+    candidates: &[Candidate<'_>],
+    req: &Request<'_>,
+    rule: Option<&str>,
+) -> Result<Placement, PlacementError> {
     let repo = req.repo;
-    let weight = repo_weight(req.weights, candidates, repo);
-    let busy_of = |c: &Candidate<'_>| active_weight(req.weights, c.report) + c.pending + weight;
+    let clonable = clone_source(candidates, repo).is_some();
+    let takes = |r: &MachineReport| has_repo(r, repo) || (clonable && can_clone(r));
+    let project_weight = repo_weight(req.weights, candidates, repo);
+    let weight_of =
+        |c: &Candidate<'_>| weight_on(c.report, project_weight, req.work == Work::Light);
+    let busy_of = |c: &Candidate<'_>| {
+        active_weight(req.weights, c.report, req.is_light) + c.pending + weight_of(c)
+    };
     let mut able: Vec<&Candidate<'_>> = match req.requested {
         Target::Machine(name) => {
             let c = candidates
@@ -489,9 +616,7 @@ pub fn choose(
             if !c.online {
                 return Err(PlacementError::Offline(name.into()));
             }
-            if !has_repo(c.report, repo)
-                && !(can_clone(c.report) && clone_source(candidates, repo).is_some())
-            {
+            if !takes(c.report) {
                 return Err(PlacementError::NoRepo {
                     machine: Some(name.into()),
                     repo: repo.into(),
@@ -502,8 +627,9 @@ pub fn choose(
             }
             return Ok(explain(
                 c,
+                repo,
                 placement_rule::REQUESTED,
-                weight,
+                weight_of(c),
                 busy_of(c),
                 false,
             ));
@@ -518,18 +644,7 @@ pub fn choose(
             if here.is_empty() {
                 return Err(PlacementError::NoLocation { location });
             }
-            // The machines with a copy; with none, those that can clone it (as a requested
-            // machine may).
-            let with_repo: Vec<&Candidate<'_>> = here
-                .iter()
-                .copied()
-                .filter(|c| has_repo(c.report, repo))
-                .collect();
-            let able = if with_repo.is_empty() && clone_source(candidates, repo).is_some() {
-                here.into_iter().filter(|c| can_clone(c.report)).collect()
-            } else {
-                with_repo
-            };
+            let able: Vec<&Candidate<'_>> = here.into_iter().filter(|c| takes(c.report)).collect();
             if able.is_empty() {
                 return Err(PlacementError::NoLocationRepo {
                     location,
@@ -538,12 +653,12 @@ pub fn choose(
             }
             able
         }
-        Target::Auto => {
-            let with_repo: Vec<&Candidate<'_>> = candidates
+        Target::Auto | Target::Prefer(_) => {
+            let takers: Vec<&Candidate<'_>> = candidates
                 .iter()
-                .filter(|c| c.online && has_repo(c.report, repo))
+                .filter(|c| c.online && takes(c.report))
                 .collect();
-            if with_repo.is_empty() {
+            if takers.is_empty() {
                 let any = candidates.iter().any(|c| has_repo(c.report, repo));
                 return Err(if any {
                     PlacementError::NoCandidate { repo: repo.into() }
@@ -554,7 +669,7 @@ pub fn choose(
                     }
                 });
             }
-            let able: Vec<&Candidate<'_>> = with_repo
+            let able: Vec<&Candidate<'_>> = takers
                 .into_iter()
                 .filter(|c| can_dispatch(c.report))
                 .collect();
@@ -569,7 +684,19 @@ pub fn choose(
     if able.iter().any(|c| !low_disk(c.report)) {
         able.retain(|c| !low_disk(c.report));
     }
-    // Likewise a machine short of memory.
+    let light = |c: &Candidate<'_>| role(c.report) == MachineRole::Light;
+    let builds = match req.work {
+        Work::Build => true,
+        Work::Light => false,
+        Work::ByProject => project_weight > LIGHT,
+    };
+    // A session that builds only goes to a light machine when nothing else is left. Before the
+    // memory rule: builds need more than such a machine has, also when the others are short.
+    let kept_off = builds && able.iter().any(|c| light(c)) && able.iter().any(|c| !light(c));
+    if kept_off {
+        able.retain(|c| !light(c));
+    }
+    // A machine short of memory, likewise.
     let all_pressed = able.iter().all(|c| under_pressure(c.report));
     if !all_pressed {
         able.retain(|c| !under_pressure(c.report));
@@ -578,7 +705,8 @@ pub fn choose(
         .iter()
         .map(|c| {
             let busy = busy_of(c);
-            let s = score(c.report, busy);
+            let cloning = !has_repo(c.report, repo);
+            let s = score(c.report, busy) + if cloning { CLONE_TERM } else { 0.0 };
             Scored {
                 c,
                 busy,
@@ -588,23 +716,17 @@ pub fn choose(
             }
         })
         .collect();
-    let light = |s: &Scored<'_>| role(s.c.report) == MachineRole::Light;
-    let mut kept_off = false;
-    let mut preferred = false;
-    if weight >= HEAVY {
-        if scored.iter().any(|s| !light(s) && s.room) {
-            let before = scored.len();
-            scored.retain(|s| !light(s));
-            kept_off = scored.len() != before;
-        } else {
-            for s in scored.iter_mut().filter(|s| light(s)) {
-                s.score += LIGHT_MACHINE_PENALTY;
-            }
+    let with_room = |s: &Scored<'_>| light(s.c) && s.room;
+    if req.work == Work::Light {
+        if scored.iter().any(with_room) {
+            scored.retain(with_room);
+        } else if scored.iter().any(|s| s.room) {
+            // Full: elsewhere, also when its score is still the lowest.
+            scored.retain(|s| s.room);
         }
-    } else if weight <= LIGHT {
-        for s in scored.iter_mut().filter(|s| light(s) && s.room) {
+    } else if !builds {
+        for s in scored.iter_mut().filter(|s| with_room(s)) {
             s.score -= LIGHT_MACHINE_BONUS;
-            preferred = true;
         }
     }
     let best = scored.iter().map(|s| s.score).fold(f64::INFINITY, f64::min);
@@ -612,27 +734,33 @@ pub fn choose(
     let mut tied: Vec<&Scored<'_>> = scored.iter().filter(|s| s.score - best < 1e-9).collect();
     tied.sort_by(|a, b| a.c.name.cmp(b.c.name));
     let won = tied[req.round_robin % tied.len()];
-    let rule = if matches!(req.requested, Target::Location(_)) {
+    let rule = if let Some(rule) = rule {
+        rule
+    } else if req.work == Work::Light && with_room(won) && !only {
+        placement_rule::LIGHT_PREFERRED
+    } else if matches!(req.requested, Target::Location(_)) {
         placement_rule::LOCATION
+    } else if kept_off {
+        placement_rule::KEPT_OFF_LIGHT
     } else if all_pressed && !only {
         placement_rule::ALL_UNDER_PRESSURE
     } else if all_busy && !only {
         placement_rule::ALL_BUSY
     } else if only {
         placement_rule::ONLY_CHOICE
-    } else if kept_off {
-        placement_rule::KEPT_OFF_LIGHT
-    } else if preferred && light(won) && won.room {
+    } else if !builds && with_room(won) {
         placement_rule::LIGHT_PREFERRED
     } else {
         placement_rule::LEAST_LOADED
     };
     Ok(explain(
         won.c,
+        repo,
         rule,
-        weight,
+        weight_of(won.c),
         won.busy,
-        all_busy || all_pressed,
+        // Not all of them: a light one may have room.
+        (all_busy || all_pressed) && !kept_off,
     ))
 }
 
@@ -701,6 +829,8 @@ mod tests {
                 repo,
                 requested: parse_target(requested),
                 weights,
+                work: Work::ByProject,
+                is_light: &|_| false,
                 round_robin: rr,
             },
         )
@@ -708,7 +838,7 @@ mod tests {
 
     /// The score of the machine as it is, with no new session (medium sessions).
     fn score1(r: &MachineReport) -> f64 {
-        score(r, active_weight(&Weights::new(), r))
+        score(r, active_weight(&Weights::new(), r, &|_| false))
     }
 
     #[test]
@@ -964,13 +1094,13 @@ mod tests {
         assert_eq!(pick(&m, "app", None, 0).unwrap(), "has");
     }
 
-    // The owner's fleet: a light laptop (16 cores, 128 GB: capacity 5) and two heavy minis
-    // (18 cores, 64 GB: capacity 12), each with every repo.
+    // A fleet of a light laptop (capacity 5) and two heavy minis
+    // (capacity 12), each with every repo.
 
     const GIB: u64 = 1 << 30;
 
     fn machine(role: MachineRole, cap: u32, cores: u32, mem_gib: u64) -> MachineReport {
-        let mut r = report(&["mobile-app", "route-planner", "pooltime"], &["dispatch"]);
+        let mut r = report(&["mobile-app", "report-tool", "pooltime"], &["dispatch"]);
         r.role = Some(role);
         r.capacity = Some(cap);
         r.load.cores = cores;
@@ -982,17 +1112,17 @@ mod tests {
     }
 
     fn laptop() -> MachineReport {
-        machine(MachineRole::Light, 5, 16, 128)
+        machine(MachineRole::Light, 5, 16, 64)
     }
 
     fn mini() -> MachineReport {
-        machine(MachineRole::Heavy, 12, 18, 64)
+        machine(MachineRole::Heavy, 12, 20, 64)
     }
 
-    fn owner_weights() -> Weights {
+    fn example_weights() -> Weights {
         Weights::from([
             ("mobile-app".to_owned(), HEAVY),
-            ("route-planner".to_owned(), MEDIUM),
+            ("report-tool".to_owned(), MEDIUM),
             // By GitHub project, as `[fleet.weights]` may name it.
             ("acme/pooltime".to_owned(), LIGHT),
         ])
@@ -1025,74 +1155,78 @@ mod tests {
             repo,
             None,
             0,
-            &owner_weights(),
+            &example_weights(),
         )
         .unwrap()
     }
 
     #[test]
     fn session_weights_come_from_the_project_or_the_repo_holding_the_cwd() {
-        let w = owner_weights();
+        let w = example_weights();
         let r = mini();
         let s = |project: &str, cwd: &str| SessionInfo {
             project: project.into(),
             cwd: cwd.into(),
             ..Default::default()
         };
-        assert_eq!(session_weight(&w, &r, &s("acme/mobile-app", "")), HEAVY);
         assert_eq!(
-            session_weight(&w, &r, &s("acme/pooltime/web", "")),
+            session_weight(&w, &r, &s("acme/mobile-app", ""), false),
+            HEAVY
+        );
+        assert_eq!(
+            session_weight(&w, &r, &s("acme/pooltime/web", ""), false),
             LIGHT,
             "a subfolder project counts as its repo"
         );
         assert_eq!(
-            session_weight(&w, &r, &s("", "/r/mobile-app/.claude/worktrees/x")),
+            session_weight(&w, &r, &s("", "/r/mobile-app/.claude/worktrees/x"), false),
             HEAVY,
             "by the repo whose folder holds the cwd"
         );
         assert_eq!(
-            session_weight(&w, &r, &s("", "/r/pooltime")),
+            session_weight(&w, &r, &s("", "/r/pooltime"), false),
             LIGHT,
             "the repo's GitHub project"
         );
-        assert_eq!(session_weight(&w, &r, &s("", "/elsewhere")), MEDIUM);
+        assert_eq!(session_weight(&w, &r, &s("", "/elsewhere"), false), MEDIUM);
         assert_eq!(
-            session_weight(&w, &r, &s("", "/r/mobile-application")),
+            session_weight(&w, &r, &s("", "/r/mobile-application"), false),
             MEDIUM
         );
     }
 
     #[test]
-    fn heavy_work_goes_to_a_mini_while_one_has_room() {
+    fn heavy_work_goes_to_a_mini_however_busy() {
         let idle_laptop = laptop();
         let mut a = mini();
         run(&mut a, "mobile-app", 2);
         a.load.load1 = Some(6.0);
         let mut b = mini();
-        run(&mut b, "route-planner", 1);
+        run(&mut b, "report-tool", 1);
         let p = fleet_pick(&idle_laptop, &a, &b, "mobile-app");
         assert_eq!(p.machine, "mini-b");
         assert_eq!(p.rule, placement_rule::KEPT_OFF_LIGHT);
         assert_eq!((p.weight, p.busy, p.capacity), (HEAVY, 5.0, 12.0));
         assert!(p.warning.is_none());
         assert!(
-            p.summary.starts_with("mini-b: heavy project kept off"),
+            p.summary.starts_with("mini-b: kept off the light machines"),
             "{}",
             p.summary
         );
         assert!(p.summary.contains("busy 5/12"), "{}", p.summary);
-        assert!(p.summary.contains("load 0.0/18"), "{}", p.summary);
+        assert!(p.summary.contains("load 0.0/20"), "{}", p.summary);
         assert!(p.summary.contains("51.2 GB free"), "{}", p.summary);
 
-        // Both minis full: the laptop competes, with a penalty, and wins only while it is the
-        // least bad.
+        // Both minis full: still one of them.
         let mut a = mini();
         run(&mut a, "mobile-app", 4);
         let mut b = mini();
         run(&mut b, "mobile-app", 4);
         let p = fleet_pick(&idle_laptop, &a, &b, "mobile-app");
-        assert_eq!(p.machine, "laptop");
-        assert_eq!(p.rule, placement_rule::LEAST_LOADED);
+        assert_eq!(p.machine, "mini-a");
+        assert_eq!(p.rule, placement_rule::KEPT_OFF_LIGHT);
+        let w = p.warning.unwrap();
+        assert!(w.ends_with("started anyway"), "not every machine is: {w}");
     }
 
     #[test]
@@ -1120,31 +1254,138 @@ mod tests {
     }
 
     #[test]
-    fn medium_work_goes_to_the_least_loaded_machine() {
+    fn medium_work_goes_to_the_least_loaded_mini() {
         let mut l = laptop();
         l.load.load1 = Some(8.0);
         let mut a = mini();
-        run(&mut a, "route-planner", 2);
+        run(&mut a, "report-tool", 2);
         let mut b = mini();
-        run(&mut b, "route-planner", 1);
+        run(&mut b, "report-tool", 1);
         b.load.load1 = Some(2.0);
-        let p = fleet_pick(&l, &a, &b, "route-planner");
-        // laptop: 4/5 + 8/16; mini-a: 6/12; mini-b: 4/12 + 2/18 (all + 0.4 memory).
+        let p = fleet_pick(&l, &a, &b, "report-tool");
+        // laptop: 4/5 + 8/16; mini-a: 6/12; mini-b: 4/12 + 2/20 (all + 0.4 memory).
         assert_eq!(p.machine, "mini-b");
-        assert_eq!(p.rule, placement_rule::LEAST_LOADED);
+        assert_eq!(p.rule, placement_rule::KEPT_OFF_LIGHT);
         assert_eq!(p.weight, MEDIUM);
         let idle = laptop();
-        let p = fleet_pick(&idle, &mini(), &mini(), "route-planner");
-        assert_eq!(p.machine, "mini-a", "idle everywhere: the bigger capacity");
+        let p = fleet_pick(&idle, &mini(), &mini(), "report-tool");
+        assert_eq!(p.machine, "mini-a");
         let mut a = mini();
         a.load.load1 = Some(18.0);
         let mut b = mini();
         b.load.load1 = Some(18.0);
-        let p = fleet_pick(&idle, &a, &b, "route-planner");
-        assert_eq!(
-            p.machine, "laptop",
-            "an idle laptop takes medium work from loaded minis"
-        );
+        let p = fleet_pick(&idle, &a, &b, "report-tool");
+        assert_eq!(p.machine, "mini-a", "nor from loaded minis");
+    }
+
+    /// Places `work` in `repo` on the named machines that are online.
+    fn place_work(
+        machines: &[(&str, &MachineReport, bool)],
+        repo: &str,
+        requested: Target<'_>,
+        work: Work,
+    ) -> Placement {
+        let c: Vec<Candidate<'_>> = machines
+            .iter()
+            .map(|(name, report, online)| Candidate {
+                name,
+                report,
+                online: *online,
+                pending: 0.0,
+            })
+            .collect();
+        choose(
+            &c,
+            &Request {
+                repo,
+                requested,
+                weights: &example_weights(),
+                work,
+                is_light: &|s| s.name == "light",
+                round_robin: 0,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_light_session_goes_to_the_light_machine_while_it_is_up_and_has_room() {
+        // Its own load and an idle mini next to it don't matter, nor how heavy its project is.
+        let mut light = machine(MachineRole::Light, 4, 10, 16);
+        light.load.load1 = Some(9.0);
+        light.load.mem_free = Some(0.2);
+        let a = mini();
+        let remote = Target::Location(MachineLocation::Remote);
+        for requested in [
+            Target::Auto,
+            remote,
+            Target::Prefer(MachineLocation::Remote),
+        ] {
+            for repo in ["mobile-app", "report-tool", "pooltime"] {
+                let on = |light: &MachineReport, up| {
+                    let m = [("light-1", light, up), ("mini-a", &a, true)];
+                    place_work(&m, repo, requested, Work::Light)
+                };
+                let p = on(&light, true);
+                assert_eq!(p.machine, "light-1", "{repo}");
+                assert_eq!(p.rule, placement_rule::LIGHT_PREFERRED);
+                assert_eq!((p.weight, p.busy), (LIGHT, 1.0), "little there");
+
+                assert_eq!(on(&light, false).machine, "mini-a", "down");
+
+                // Full: the sessions there count little too, but for those that aren't light.
+                let mut full = light.clone();
+                run(&mut full, "mobile-app", 3);
+                full.sessions
+                    .iter_mut()
+                    .for_each(|s| s.name = "light".into());
+                assert_eq!(on(&full, true).busy, 4.0);
+                assert_eq!(on(&full, true).machine, "light-1", "one more fits");
+                run(&mut full, "pooltime", 1);
+                assert_eq!(on(&full, true).machine, "mini-a", "full");
+                // Also one that is otherwise quiet, next to a loaded mini with room.
+                full.load.load1 = Some(0.0);
+                full.load.mem_free = Some(0.9);
+                let mut loaded = mini();
+                loaded.load.load1 = Some(40.0);
+                let m = [("light-1", &full, true), ("mini-a", &loaded, true)];
+                let p = place_work(&m, repo, requested, Work::Light);
+                assert_eq!(p.machine, "mini-a", "full, but quiet");
+
+                let mut short = light.clone();
+                short.load.mem_pressure = Some(true);
+                assert_eq!(on(&short, true).machine, "mini-a", "short of memory");
+            }
+        }
+        // It may build elsewhere, so there it counts as its project does.
+        let p = place_work(&[("mini-a", &a, true)], "mobile-app", remote, Work::Light);
+        assert_eq!(p.weight, HEAVY);
+    }
+
+    #[test]
+    fn a_session_that_builds_goes_to_a_building_machine() {
+        let light = machine(MachineRole::Light, 16, 10, 16);
+        // Full, short of memory and loaded: still the one that can build.
+        let mut a = mini();
+        run(&mut a, "mobile-app", 9);
+        a.load.load1 = Some(60.0);
+        a.load.mem_pressure = Some(true);
+        for (repo, work) in [
+            ("pooltime", Work::Build),
+            ("mobile-app", Work::Build),
+            ("mobile-app", Work::ByProject),
+            ("report-tool", Work::ByProject),
+        ] {
+            for requested in [Target::Auto, Target::Location(MachineLocation::Remote)] {
+                let m = [("light-1", &light, true), ("mini-a", &a, true)];
+                let p = place_work(&m, repo, requested, work);
+                assert_eq!(p.machine, "mini-a", "{repo} {work:?}");
+            }
+            // With no such machine left it starts all the same.
+            let m = [("light-1", &light, true), ("mini-a", &a, false)];
+            let p = place_work(&m, repo, Target::Auto, work);
+            assert_eq!(p.machine, "light-1", "{repo} {work:?}");
+        }
     }
 
     #[test]
@@ -1153,7 +1394,7 @@ mod tests {
         let mut a = mini();
         a.load.mem_pressure = Some(true);
         let mut b = mini();
-        run(&mut b, "route-planner", 3);
+        run(&mut b, "report-tool", 3);
         b.load.load1 = Some(9.0);
         let p = fleet_pick(&l, &a, &b, "mobile-app");
         assert_eq!(p.machine, "mini-b", "the idle mini is short of memory");
@@ -1164,8 +1405,10 @@ mod tests {
         let mut b = mini();
         b.load.mem_pressure = Some(true);
         b.load.load1 = Some(9.0);
-        let p = fleet_pick(&l, &a, &b, "route-planner");
+        let p = fleet_pick(&l, &a, &b, "report-tool");
         assert_eq!(p.machine, "mini-a");
+        assert_eq!(p.rule, placement_rule::KEPT_OFF_LIGHT);
+        let p = fleet_pick(&l, &a, &b, "pooltime");
         assert_eq!(p.rule, placement_rule::ALL_UNDER_PRESSURE);
         assert!(p.mem_pressure);
         let w = p.warning.unwrap();
@@ -1178,16 +1421,16 @@ mod tests {
 
     #[test]
     fn all_busy_means_the_least_bad_machine_with_a_warning() {
-        let mut l = laptop();
-        run(&mut l, "route-planner", 3);
-        l.load.load1 = Some(16.0);
+        let mut l = mini();
+        run(&mut l, "mobile-app", 4);
+        l.load.load1 = Some(30.0);
         let mut a = mini();
         run(&mut a, "mobile-app", 4);
         a.load.load1 = Some(20.0);
         let mut b = mini();
         run(&mut b, "mobile-app", 4);
         b.load.load1 = Some(12.0);
-        let p = fleet_pick(&l, &a, &b, "route-planner");
+        let p = fleet_pick(&l, &a, &b, "report-tool");
         assert_eq!(p.machine, "mini-b");
         assert_eq!(p.rule, placement_rule::ALL_BUSY);
         assert_eq!(p.busy, 14.0);
@@ -1210,7 +1453,7 @@ mod tests {
             "mobile-app",
             Some("laptop"),
             0,
-            &owner_weights(),
+            &example_weights(),
         )
         .unwrap();
         assert_eq!(p.machine, "laptop", "heavy work, but asked for");
@@ -1225,7 +1468,7 @@ mod tests {
             "mobile-app",
             Some("laptop"),
             0,
-            &owner_weights(),
+            &example_weights(),
         )
         .unwrap();
         assert_eq!(p.machine, "laptop");
@@ -1258,7 +1501,9 @@ mod tests {
                 &Request {
                     repo: "mobile-app",
                     requested: Target::Auto,
-                    weights: &owner_weights(),
+                    weights: &example_weights(),
+                    work: Work::ByProject,
+                    is_light: &|_| false,
                     round_robin: rr * 7,
                 },
             )
@@ -1280,7 +1525,7 @@ mod tests {
         let mut a = mini();
         a.load.swap_used_mb = Some(4096.0);
         let mut b = mini();
-        run(&mut b, "route-planner", 2);
+        run(&mut b, "report-tool", 2);
         let p = fleet_pick(&l, &a, &b, "mobile-app");
         // mini-a: 3/12 + 0.4 + 0.25 swap; mini-b: 7/12 + 0.4.
         assert_eq!(p.machine, "mini-a", "swap is a small term, not a skip");
@@ -1300,7 +1545,7 @@ mod tests {
             "mobile-app",
             None,
             0,
-            &owner_weights(),
+            &example_weights(),
         )
         .unwrap();
         assert_eq!(p.machine, "old");
@@ -1347,6 +1592,79 @@ mod tests {
         let plain = report(&["app"], &["dispatch"]);
         let m = [("laptop", &laptop, true), ("mini-1", &plain, true)];
         assert_eq!(pick(&m, "app", Some("@remote"), 0).unwrap(), "mini-1");
+    }
+
+    #[test]
+    fn the_default_prefers_a_location_only_in_a_fleet_with_both() {
+        use MachineLocation::{Local, Remote};
+        assert_eq!(
+            default_target(StartOn::Remote, [Local, Remote]),
+            Target::Prefer(Remote)
+        );
+        assert_eq!(
+            default_target(StartOn::Local, [Remote, Local]),
+            Target::Prefer(Local)
+        );
+        for (on, known) in [
+            (StartOn::Any, vec![Local, Remote]),
+            (StartOn::Remote, vec![Local, Local]),
+            (StartOn::Remote, vec![Remote]),
+            (StartOn::Local, vec![Remote]),
+            (StartOn::Remote, vec![]),
+        ] {
+            assert_eq!(default_target(on, known.clone()), Target::Auto, "{known:?}");
+        }
+    }
+
+    #[test]
+    fn a_preferred_location_is_used_while_a_machine_there_can_take_it() {
+        let laptop = at(&report(&["app"], &["dispatch"]), MachineLocation::Local);
+        let mut mini = at(&report(&["app"], &["dispatch"]), MachineLocation::Remote);
+        run(&mut mini, "app", 9);
+        let elsewhere = report(&["other"], &["dispatch"]);
+        let too_old = report(&["app"], &[]);
+        let prefer = |mini: &MachineReport, online| {
+            let c = [("laptop", &laptop, true), ("mini-1", mini, online)].map(
+                |(name, report, online)| Candidate {
+                    name,
+                    report,
+                    online,
+                    pending: 0.0,
+                },
+            );
+            choose(
+                &c,
+                &Request {
+                    repo: "app",
+                    requested: Target::Prefer(MachineLocation::Remote),
+                    weights: &Weights::new(),
+                    work: Work::ByProject,
+                    is_light: &|_| false,
+                    round_robin: 0,
+                },
+            )
+            .unwrap()
+        };
+        // Also over capacity, next to an idle laptop.
+        let p = prefer(&mini, true);
+        assert_eq!(
+            (p.machine.as_str(), p.rule.as_str()),
+            ("mini-1", "location")
+        );
+        // Offline, without the repo (and no way to clone it), or unable to start one.
+        for (m, online) in [(&mini, false), (&elsewhere, true), (&too_old, true)] {
+            let p = prefer(m, online);
+            assert_eq!(
+                (p.machine.as_str(), p.rule.as_str()),
+                ("laptop", "location_fallback")
+            );
+            assert!(
+                p.summary
+                    .starts_with("laptop: no remote machine can take it · "),
+                "{}",
+                p.summary
+            );
+        }
     }
 
     #[test]
@@ -1398,15 +1716,45 @@ mod tests {
             e.to_string(),
             "no online remote machine has repo app or can clone it"
         );
-        // A machine with a copy beats one that would clone.
-        let has = report(&["app"], &["dispatch"]);
-        let mut busy_has = has.clone();
+        // Load decides, not who has a copy.
+        let mut busy_has = report(&["app"], &["dispatch"]);
         run(&mut busy_has, "app", 2);
         let m = [
             ("laptop", &laptop, true),
             ("mini-1", &mini, true),
             ("mini-2", &busy_has, true),
         ];
-        assert_eq!(pick(&m, "app", Some("@remote"), 0).unwrap(), "mini-2");
+        assert_eq!(pick(&m, "app", Some("@remote"), 0).unwrap(), "mini-1");
+    }
+
+    #[test]
+    fn an_automatic_pick_takes_a_less_loaded_machine_that_can_clone() {
+        let mut has = report(&["app"], &["dispatch"]);
+        let fresh = report(&[], &["dispatch", capability::CLONE]);
+        let old = report(&[], &["dispatch"]);
+        // As loaded as each other: the one with a copy, whoever's turn it is.
+        for rr in 0..3 {
+            let m = [("mini-1", &has, true), ("mini-2", &fresh, true)];
+            assert_eq!(pick(&m, "app", None, rr).unwrap(), "mini-1");
+        }
+        // One session more there: the new machine, which clones the repo first.
+        run(&mut has, "app", 1);
+        let m = [("mini-1", &has, true), ("mini-2", &fresh, true)];
+        let p = place(&m, "app", None, 0, &Weights::new()).unwrap();
+        assert_eq!(p.machine, "mini-2");
+        assert_eq!(p.rule, placement_rule::LEAST_LOADED);
+        assert!(p.summary.ends_with("clones the repo first"), "{p:?}");
+        // By its GitHub project too, and when the only copy is on a machine that is off.
+        assert_eq!(pick(&m, "acme/app", None, 0).unwrap(), "mini-2");
+        // Its owner's own spelling of it is the same project.
+        assert_eq!(pick(&m, "Acme/App", None, 0).unwrap(), "mini-2");
+        assert_eq!(repo_name(&has, "Acme/App"), Some("app"));
+        let m = [("mini-1", &has, false), ("mini-2", &fresh, true)];
+        assert_eq!(pick(&m, "app", None, 0).unwrap(), "mini-2");
+        // Not one whose agent can't clone, nor a repo nobody knows the project of.
+        let m = [("mini-1", &has, true), ("mini-2", &old, true)];
+        assert_eq!(pick(&m, "app", None, 0).unwrap(), "mini-1");
+        let m = [("mini-2", &fresh, true)];
+        assert!(pick(&m, "app", None, 0).is_err());
     }
 }

@@ -77,7 +77,7 @@ The daemon raises a desktop notification, once per event (remembered across rest
 Turn them off with `alerts.notify = false` in `config.toml` or `POOLTIME_ALERTS_NOTIFY=0`; the
 events are still logged and shown on the dashboard. `pooltime doctor` reports which notifier would be
 used. The [status line](profiles.md#status-line) shows the same counts:
-`pool 6/8 · wk 3.7 used · 5.0 left · ⚠ 2 need login`.
+`pool 3/4 · wk 2.4 used · 2.6 left · ⚠ 1 need login`.
 
 ## Runway forecast
 

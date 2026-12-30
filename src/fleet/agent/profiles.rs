@@ -67,6 +67,10 @@ pub struct ProfileSet {
     aliases: Mutex<HashMap<String, (String, Instant)>>,
     /// Pids never listed (the peer stand-ins), see [`ProfileSet::hide_pids`].
     hidden: HiddenPids,
+    /// The hooks that wait beside their sessions' question dialogs.
+    dialogs: Arc<super::dialogs::Dialogs>,
+    /// The hooks that wait beside their sessions' permission prompts.
+    prompts: Arc<super::prompts::Prompts>,
 }
 
 /// Where [`ProfileSet::list`] gets the pids it leaves out.
@@ -138,6 +142,9 @@ impl ProfileSet {
             cli.env
                 .insert(CONFIG_DIR_VAR.into(), dir.to_string_lossy().into_owned());
             cli.prs = Arc::default();
+            // Each forgets what its own listing doesn't name.
+            cli.boards = Arc::default();
+            cli.dialogs = Arc::default();
             profiles.push(ProfileCli {
                 label: Self::label_for(&id, &cfg.profile_labels),
                 attach_cmd: super::config::attach_cmd_for(&argv, &dir),
@@ -155,7 +162,17 @@ impl ProfileSet {
             last_good: Mutex::default(),
             aliases: Mutex::default(),
             hidden: HiddenPids::default(),
+            dialogs: Arc::default(),
+            prompts: Arc::default(),
         })
+    }
+
+    pub fn prompts(&self) -> &Arc<super::prompts::Prompts> {
+        &self.prompts
+    }
+
+    pub fn dialogs(&self) -> &Arc<super::dialogs::Dialogs> {
+        &self.dialogs
     }
 
     /// Leave rows whose process is one of `source()`'s pids out of every listing from now on
@@ -175,7 +192,11 @@ impl ProfileSet {
             if !p.dir.is_dir() {
                 return (p, None);
             }
-            (p, Some(p.cli.list().await))
+            let res = match p.cli.list().await {
+                Ok(list) => Ok(list),
+                Err(e) => Err((e, self.last_rows(p).await)),
+            };
+            (p, Some(res))
         });
         let results = futures_util::future::join_all(runs).await;
         let mut out = Listing::default();
@@ -199,10 +220,10 @@ impl ProfileSet {
                         }
                         rows.extend(list);
                     }
-                    Some(Err(e)) => {
+                    Some(Err((e, old))) => {
                         tracing::warn!(profile = %p.id, "claude agents failed: {e:#}");
                         out.failed.push(p.id.clone());
-                        rows.extend(last.get(&p.id).map(|(_, l)| l.clone()).unwrap_or_default());
+                        rows.extend(old);
                     }
                 }
             }
@@ -238,6 +259,25 @@ impl ProfileSet {
         }
         out.sessions = rows;
         out
+    }
+
+    /// The last good listing of `p`, but what a board says, and whether it is live, is as its file
+    /// is now.
+    async fn last_rows(&self, p: &ProfileCli) -> Vec<SessionInfo> {
+        let last = || {
+            let all = locked(&self.last_good);
+            all.get(&p.id).map(|(_, l)| l.clone()).unwrap_or_default()
+        };
+        let (mut rows, boards, dir) = (last(), p.cli.boards.clone(), p.dir.clone());
+        let read = tokio::task::spawn_blocking(move || {
+            boards.apply(&dir, &mut rows);
+            rows
+        });
+        read.await.unwrap_or_else(|_| {
+            let mut rows = last();
+            rows.iter_mut().for_each(|s| s.board = None);
+            rows
+        })
     }
 
     /// The profile `session_id` is in: per the latest listing (or a dispatch's record), else
@@ -411,6 +451,9 @@ impl ProfileSet {
                     missing,
                     claude_version: versions.get(&p.id).cloned().flatten(),
                     commands: commands.get(&p.id).cloned().unwrap_or_default(),
+                    default_model: (!missing)
+                        .then(|| default_model(&p.dir.join("settings.json")))
+                        .flatten(),
                 }
             })
             .collect()
@@ -502,6 +545,17 @@ impl ProfileSet {
     }
 }
 
+/// The `model` setting in a profile's `settings.json`, when it has one.
+pub fn default_model(settings_json: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(settings_json).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
+}
+
 /// Whether the settings file points Claude Code at one of `endpoints` (this machine's pool,
 /// the fleet's inference gateway): `env.ANTHROPIC_BASE_URL` alone is read, and nothing of the
 /// file is ever logged.
@@ -526,13 +580,17 @@ pub fn pooled(settings_json: &Path, endpoints: &[String]) -> bool {
 
 /// The pooltime endpoints a profile may use: this machine's pool (per the config of the
 /// pooltime home `pooltime_home`, the agent's own), the fleet's inference gateway recorded
-/// at join, and every pool `pooltime agent setup` pointed a profile at.
+/// at join, the agent's inference relay, and every pool `pooltime agent setup` pointed a profile
+/// at.
 pub fn pool_endpoints(cfg: &AgentConfig, pooltime_home: &Path) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(c) = crate::config::Config::load(&crate::config::Paths::under(pooltime_home)) {
         out.push(crate::claude_code::pool_base_url(&c));
     }
     out.extend(cfg.gateway_url.clone().filter(|u| !u.trim().is_empty()));
+    // The inference relay reaches the fleet's pool (any configured port: a profile left on it
+    // by a run with the relay on is still the pool's).
+    out.push(cfg.inference.relay_url());
     out.extend(setup_endpoints(&pooltime_home.join("fleet")));
     out
 }
@@ -614,6 +672,19 @@ fn is_wrapper(argv: &[String]) -> bool {
     basename(program) != "claude"
 }
 
+/// Whether `argv` could run Claude Code in another folder than `CLAUDE_CONFIG_DIR` says: a wrapper,
+/// or a program that is a script or isn't found, whatever its name.
+pub(super) fn may_pick_folder(argv: &[String]) -> bool {
+    use std::io::Read;
+    let script = |p: &Path| {
+        let mut start = [0; 2];
+        std::fs::File::open(p)
+            .and_then(|mut f| f.read_exact(&mut start))
+            .map_or(true, |()| start == *b"#!")
+    };
+    is_wrapper(argv) || super::update::resolve_program(argv).is_none_or(|p| script(&p))
+}
+
 fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(k, _)| {
         !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -633,21 +704,24 @@ pub(crate) mod fake {
 
     use super::{AgentConfig, ClaudeCli, ProfileSet};
 
-    /// Logs `dir|cwd|args` per run; `agents` lists `<dir>/agents.json`; `--bg` starts the job
+    /// Logs `dir|cwd|args` per run; `agents` lists `<dir>/agents.json`; `attach` prints its
+    /// `TERM_PROGRAM` when `<dir>/attach-env` exists; `--bg` starts the job
     /// named in `<dir>/bg-job` for the session in `<dir>/bg-session`, writing its state.json; `-p`
     /// prints `<dir>/judge-out.json`.
     const SCRIPT: &str = r#"#!/bin/sh
 printf '%s|%s|%s\n' "${CLAUDE_CONFIG_DIR-<unset>}" "$PWD" "$*" >> "$FAKE_LOG"
 case "$1" in
   --version) echo "2.1.99 (Claude Code)" ;;
-  agents) cat "$CLAUDE_CONFIG_DIR/agents.json" 2>/dev/null || echo '[]' ;;
+  agents) cat "$CLAUDE_CONFIG_DIR/agents.json" 2>/dev/null || { : > "$CLAUDE_CONFIG_DIR/.claude.json"; echo '[]'; } ;;
   -p) cat "$CLAUDE_CONFIG_DIR/judge-out.json" 2>/dev/null ;;
   --bg)
     job=$(cat "$CLAUDE_CONFIG_DIR/bg-job" 2>/dev/null || echo ffff6666)
     mkdir -p "$CLAUDE_CONFIG_DIR/jobs/$job"
     printf '{"sessionId":"%s","name":"new","state":"working","cwd":"%s"}' "$(cat "$CLAUDE_CONFIG_DIR/bg-session" 2>/dev/null || echo ffff6666-0000-0000-0000-00000000000f)" "$PWD" > "$CLAUDE_CONFIG_DIR/jobs/$job/state.json"
     printf 'backgrounded · %s · placed\n  claude agents ...\n' "$job" ;;
-  attach) [ -f "$CLAUDE_CONFIG_DIR/attach-wait" ] && sleep 20 ;;
+  attach)
+    [ -f "$CLAUDE_CONFIG_DIR/attach-env" ] && printf 'env TERM_PROGRAM=%s TERM_PROGRAM_VERSION=%s|\n' "${TERM_PROGRAM-<unset>}" "${TERM_PROGRAM_VERSION-<unset>}"
+    [ -f "$CLAUDE_CONFIG_DIR/attach-wait" ] && { echo "attached $$."; sleep 20; } ;;
   *) true ;;
 esac
 "#;
@@ -1041,6 +1115,35 @@ mod tests {
         );
     }
 
+    /// The last good listing stands in then, but a board is as live as its file is now.
+    #[tokio::test]
+    async fn a_board_goes_stale_while_the_listing_fails() {
+        let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        let set = f.set();
+        let all = set.all();
+        assert!(!Arc::ptr_eq(&all[0].cli.boards, &all[1].cli.boards));
+        f.sessions(0, &[("aaaa1111", SA, "/tmp")]);
+        let tmp = f.dir(0).join("jobs/aaaa1111/tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("board.json");
+        let text = serde_json::json!({"v": 1, "questions": [{"id": "Q1", "text": "a"}],
+            "manages": ["s1"], "covers": [{"session": "s1", "dialog": "d1"}]});
+        std::fs::write(&file, text.to_string()).unwrap();
+        let seen = async || {
+            let l = set.list().await;
+            let b = l.sessions[0].board.clone().unwrap();
+            let named = (b.manages.len(), b.covers.len());
+            (l.failed.len(), b.live, named)
+        };
+        assert_eq!(seen().await, (0, true, (1, 1)));
+        std::fs::write(f.dir(0).join("agents.json"), "junk").unwrap();
+        assert_eq!(seen().await, (1, true, (1, 1)));
+        let then = std::time::SystemTime::now() - crate::fleet::proto::BOARD_LIVE;
+        let file = std::fs::File::options().append(true).open(&file).unwrap();
+        file.set_modified(then).unwrap();
+        assert_eq!(seen().await, (1, false, (0, 0)));
+    }
+
     #[tokio::test]
     async fn route_relists_once_then_fails_closed() {
         let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
@@ -1252,6 +1355,22 @@ mod tests {
         let all = setup_endpoints(&fleet);
         assert_eq!(all.len(), SETUP_ENDPOINTS_MAX);
         assert!(!all.iter().any(|u| u.contains("pool.example.lan:3460")));
+    }
+
+    #[test]
+    fn a_profile_on_the_inference_relay_counts_as_pooled() {
+        let d = tempfile::tempdir().unwrap();
+        let settings = d.path().join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:3466"}}"#,
+        )
+        .unwrap();
+        let mut cfg = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        let home = d.path().join("pooltime");
+        assert!(pooled(&settings, &pool_endpoints(&cfg, &home)));
+        cfg.inference.port = 3999;
+        assert!(!pooled(&settings, &pool_endpoints(&cfg, &home)));
     }
 
     #[test]

@@ -40,7 +40,7 @@ const PROJECT_FILE: &str = "claude-project.json";
 const TRUST_FILE: &str = "trust.json";
 /// The status line the pooltime wrapper runs inside: the profile snapshot's prior one.
 const PRIOR: &str = "config/statusline-prior.json";
-/// The agent's default session colours by folder (`[colors]` of `agent.toml`).
+/// The agent's default session colours by project (`[colors]` of `agent.toml`).
 const COLORS: &str = "config/project-colors.json";
 /// Where Claude Code's mods keep their own state, in the config dir.
 const MOD_STORES: &str = "plugins/store";
@@ -140,6 +140,10 @@ struct State {
     /// The paths rule (`rules/portable-paths.md`) was offered once; never again.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     paths_rule: bool,
+    /// sha256 of the fleet rule (`rules/pooltime-fleet.md`) as last written here, `""` once it
+    /// was found the user's own; `None`: never offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fleet_rule: Option<String>,
     /// Each repo key's local folder as Claude Code keys it, when its local-scope state was last
     /// agreed: a clone that moved meets the fleet's copy again as at first contact.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -186,7 +190,7 @@ enum Place {
     Trust { key: String },
     /// This machine's known marketplaces (derived, never written).
     OwnMarkets,
-    /// `[colors]` of the agent's `agent.toml`: default session colours by folder.
+    /// `[colors]` of the agent's `agent.toml`: default session colours by project.
     Colors,
     /// Another machine's file, kept in the fleet dir.
     Cache(PathBuf),
@@ -236,6 +240,8 @@ pub struct Engine {
     keys_gen: u64,
     /// Failed tries at applying a server change, by path.
     failures: HashMap<String, u32>,
+    /// The last `apply` was skipped because a command holds the lock on agent.toml: not a failed try.
+    lock_busy: std::sync::atomic::AtomicBool,
     /// This pass may spread what the guards would hold back ([`CONFIRM_FILE`]).
     confirmed: bool,
     pub status: ShareStatus,
@@ -281,6 +287,7 @@ impl Engine {
             read_cache: RefCell::new(HashMap::new()),
             keys_gen: 0,
             failures: HashMap::new(),
+            lock_busy: std::sync::atomic::AtomicBool::new(false),
             confirmed: false,
         })
     }
@@ -520,6 +527,7 @@ impl Engine {
             },
         );
         self.add_paths_rule(&mut problems);
+        self.keep_fleet_rule(&mut problems);
         self.join_permissions(&mut problems);
         self.seed_trust(&mut problems);
         let settings = SETTINGS.to_owned();
@@ -793,6 +801,33 @@ impl Engine {
             }
         }
         self.state.paths_rule = true;
+    }
+
+    /// Keep `rules/pooltime-fleet.md` current on the seed, when `rules` syncs and the folder is
+    /// there ([`super::share::keep_fleet_rule`]); the others get it through sync.
+    fn keep_fleet_rule(&mut self, problems: &mut Vec<String>) {
+        // Only after a pass reached the server, so the agreed files show whether the rule was
+        // deleted before: a rebuilt or new seed doesn't bring back a rule the user removed.
+        if !self.ctx.cfg.seed
+            || !self.state.seeded
+            || !self.ctx.cfg.dirs.iter().any(|d| d == "rules")
+        {
+            return;
+        }
+        let rules = self.ctx.config_dir.join("rules");
+        if !rules.is_dir() {
+            return;
+        }
+        let key = format!("config/rules/{}", super::share::FLEET_RULE);
+        if self.state.fleet_rule.is_none() && self.state.files.get(&key).is_some_and(|a| a.deleted)
+        {
+            self.state.fleet_rule = Some(String::new());
+            return;
+        }
+        match super::share::keep_fleet_rule(&rules, self.state.fleet_rule.as_deref()) {
+            Ok(v) => self.state.fleet_rule = v,
+            Err(e) => problems.push(format!("fleet rule: {e:#}")),
+        }
     }
 
     /// Files of the config dir (relative paths) that sync as scripts: those this profile's
@@ -1770,6 +1805,16 @@ impl Engine {
         err: Option<anyhow::Error>,
         retry_from: &mut Option<u64>,
     ) {
+        // Skipped for a command that holds the lock on agent.toml: asked for again next pass, and no try used up,
+        // however long it takes (giving up would leave this machine with colours it never agreed on).
+        if err.is_none()
+            && self
+                .lock_busy
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            *retry_from = Some(retry_from.map_or(seq, |s| s.min(seq)));
+            return;
+        }
         if let Some(e) = err {
             self.status.problems.push(format!("{path}: {e:#}"));
         }
@@ -1961,6 +2006,8 @@ impl Engine {
     /// Write (or delete) the server's copy here, unless the file changed since it was read
     /// (`loc`): false when skipped, so a later pass takes it.
     fn apply(&self, place: &Place, rf: &SyncFile, loc: Option<&Local>) -> Result<bool> {
+        self.lock_busy
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let expect = loc.and_then(|l| l.raw_sha.clone());
         let body = if rf.deleted {
             None
@@ -2113,6 +2160,23 @@ impl Engine {
                 };
                 let colors = super::colors::from_shared(&b, &self.home)?;
                 let file = self.file_of(place);
+                // A command that changes agent.toml holds this: the agent never waits for it. Skipped, as for
+                // a file that changed since it was read, and tried again at a later pass.
+                let _held = match file.parent().filter(|_| file.exists()) {
+                    Some(dir) => match super::config::AgentConfig::try_lock(dir)? {
+                        Some(lock) => Some(lock),
+                        None => {
+                            self.lock_busy
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(false);
+                        }
+                    },
+                    None => None,
+                };
+                // Nothing here may stay readable by others: the file holds the machine's token.
+                if file.exists() {
+                    crate::fsutil::ensure_mode(&file, 0o600)?;
+                }
                 guarded_write(&file, &expect, |cur| {
                     // No agent.toml: not an agent's folder; nothing to write into.
                     let Some(cur) = cur else { return Ok(None) };
@@ -2579,7 +2643,7 @@ fn walk_into(
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
-        if name == ".DS_Store" || name.starts_with(".tmp") {
+        if name == ".DS_Store" || crate::fsutil::is_temp_name(&name) {
             continue;
         }
         let ft = e.file_type()?;
@@ -2783,7 +2847,7 @@ pub fn find_pooltime(home: &Path) -> Option<PathBuf> {
             .find(|f| f.is_file())
         })
         .or_else(|| {
-            std::env::current_exe()
+            crate::fsutil::current_bin()
                 .ok()
                 .filter(|e| e.file_name().is_some_and(|n| n == "pooltime"))
         })

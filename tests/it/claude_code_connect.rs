@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use pooltime::claude_code::remote::{self, RemoteProfile};
 use pooltime::claude_code::statusline::{
     cache_path, is_wrapper, spawn_status_cache, wrapper_command,
 };
@@ -175,9 +176,8 @@ async fn connect_writes_env_pins_fable_and_records_profiles() {
         );
         assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], key.as_str());
         assert_eq!(env["KEEP"], "1");
-        assert_eq!(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "claude-sonnet-5[1m]");
-        assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-haiku-4-5");
-        assert!(env.get("ANTHROPIC_DEFAULT_FABLE_MODEL").is_none());
+        // No model is pinned: Claude Code's own aliases follow new releases.
+        assert_no_pins(p);
         // The default model table carries Codex rows, so a context fallback is written.
         assert!(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
             .as_str()
@@ -411,11 +411,6 @@ async fn unreachable_catalog_changes_nothing() {
     assert_eq!(synced, vec![(p.id.clone(), WriteOutcome::Unchanged)]);
     assert_eq!(fs::read(&p.settings_json).unwrap(), settings);
     assert_eq!(fs::read(&p.claude_json).unwrap(), claude_json);
-    assert_eq!(
-        env_of(&p)["ANTHROPIC_DEFAULT_SONNET_MODEL"],
-        "claude-sonnet-5[1m]",
-        "the Sonnet pin survives"
-    );
 
     // Connecting without a catalog applies only the base URL and token.
     let q = fx.profile(".claude-personal");
@@ -447,19 +442,18 @@ impl Fix {
 }
 
 #[tokio::test]
-async fn reconnect_with_blind_catalog_keeps_pins() {
+async fn reconnect_with_blind_catalog_keeps_context() {
     let fx = Fix::new().await;
     let p = fx.profile(".claude-work");
     connect(fx.app(), std::slice::from_ref(&p)).await.unwrap();
     let env = env_of(&p);
-    assert!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION"].is_string());
     assert!(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"].is_string());
     let claude_json = fs::read(&p.claude_json).unwrap();
 
     let blind = fx.blind(Some(fx.srv.addr.port())).await;
     let out = connect(&blind.app, std::slice::from_ref(&p)).await.unwrap();
     assert_eq!(out, vec![(p.id.clone(), WriteOutcome::Unchanged)]);
-    assert_eq!(env_of(&p), env, "pins and context unchanged");
+    assert_eq!(env_of(&p), env, "context unchanged");
     assert_eq!(fs::read(&p.claude_json).unwrap(), claude_json);
     // Still releasable to the user's original env.
     disconnect(&fx.paths(), std::slice::from_ref(&p)).unwrap();
@@ -467,7 +461,7 @@ async fn reconnect_with_blind_catalog_keeps_pins() {
 }
 
 #[tokio::test]
-async fn blind_sync_after_port_change_updates_url_keeps_pins() {
+async fn blind_sync_after_port_change_updates_url_keeps_context() {
     let fx = Fix::new().await;
     let p = fx.profile(".claude-work");
     connect(fx.app(), std::slice::from_ref(&p)).await.unwrap();
@@ -485,7 +479,7 @@ async fn blind_sync_after_port_change_updates_url_keeps_pins() {
     );
     let mut expected = before.clone();
     expected["ANTHROPIC_BASE_URL"] = after["ANTHROPIC_BASE_URL"].clone();
-    assert_eq!(after, expected, "token, pins and context unchanged");
+    assert_eq!(after, expected, "token and context unchanged");
     assert_eq!(fable_row(&p)["value"], "claude-fable-5[1m]");
 }
 
@@ -506,10 +500,6 @@ async fn corrupt_claude_json_does_not_block_connect() {
         ]
     );
     assert!(env_of(&bad)["ANTHROPIC_BASE_URL"].is_string());
-    assert_eq!(
-        env_of(&bad)["ANTHROPIC_DEFAULT_SONNET_MODEL"],
-        "claude-sonnet-5[1m]"
-    );
     assert_eq!(
         fs::read_to_string(&bad.claude_json).unwrap(),
         "{not json-SECRET-CONTENT"
@@ -591,16 +581,7 @@ async fn sync_updates_all_connected_profiles() {
         ]
     );
     for p in [&a, &b] {
-        let env = env_of(p);
-        assert_eq!(
-            env["ANTHROPIC_DEFAULT_SONNET_MODEL"],
-            "claude-sonnet-5-5[1m]"
-        );
-        assert_eq!(
-            env["ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION"],
-            "Sonnet 5.5 with 1M context · Efficient for routine tasks"
-        );
-        assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-haiku-5-5");
+        assert_no_pins(p);
         assert_eq!(
             fable_row(p),
             json!({"value": "claude-fable-5-1[1m]", "label": "Fable", "description": "Fable 5.1 · Most capable"})
@@ -625,10 +606,7 @@ async fn sync_skips_profiles_that_are_no_longer_connected() {
     fx.newer.store(true, Ordering::SeqCst);
     let out = sync_once(fx.app()).await.unwrap();
     assert_eq!(out, vec![(b.id.clone(), WriteOutcome::Written)]);
-    assert_eq!(
-        env_of(&a)["ANTHROPIC_DEFAULT_SONNET_MODEL"],
-        "claude-sonnet-5[1m]"
-    );
+    assert_eq!(fable_row(&a)["value"], "claude-fable-5[1m]");
 }
 
 #[tokio::test]
@@ -708,11 +686,46 @@ async fn spawn_profile_sync_runs_a_pass_immediately() {
     fx.newer.store(true, Ordering::SeqCst);
     let handle = pooltime::claude_code::spawn_profile_sync(fx.srv.app.clone());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while env_of(&p)["ANTHROPIC_DEFAULT_SONNET_MODEL"] != "claude-sonnet-5-5[1m]" {
+    while fable_row(&p)["value"] != "claude-fable-5-1[1m]" {
         assert!(tokio::time::Instant::now() < deadline, "no sync pass ran");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     handle.abort();
+}
+
+/// Pins an earlier pooltime wrote go on the next sync, with or without a catalog.
+#[tokio::test]
+async fn sync_removes_pins_an_earlier_pooltime_wrote() {
+    let fx = Fix::new().await;
+    let p = fx.profile(".claude-work");
+    connect(fx.app(), std::slice::from_ref(&p)).await.unwrap();
+    let clean = env_of(&p);
+    let pin = || {
+        let mut s = json_of(&p.settings_json);
+        s["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] = json!("claude-sonnet-5-5[1m]");
+        s["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"] = json!("Sonnet");
+        s["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION"] =
+            json!("Sonnet 5.5 with 1M context · Efficient for routine tasks");
+        fs::write(&p.settings_json, serde_json::to_vec_pretty(&s).unwrap()).unwrap();
+    };
+    pin();
+    sync_once(fx.app()).await.unwrap();
+    assert_eq!(env_of(&p), clean);
+    pin();
+    let blind = fx.blind(Some(fx.srv.addr.port())).await;
+    sync_once(&blind.app).await.unwrap();
+    assert_eq!(env_of(&p), clean);
+}
+
+fn assert_no_pins(p: &Profile) {
+    let env = env_of(p);
+    let pins: Vec<&String> = env
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| k.starts_with("ANTHROPIC_DEFAULT_"))
+        .collect();
+    assert!(pins.is_empty(), "{pins:?}");
 }
 
 fn set_statusline(p: &Profile, v: Value) {
@@ -849,4 +862,63 @@ async fn a_sync_in_flight_does_not_undo_a_switch_to_a_remote_pool() {
     assert!(synced.is_empty(), "{synced:?}");
     assert_eq!(env_of(&p)["ANTHROPIC_BASE_URL"], "http://pool-host:3460");
     assert_eq!(env_of(&p)["ANTHROPIC_AUTH_TOKEN"], "REMOTE-KEY");
+}
+
+/// Record `ps` as pointed at the pool on another machine at `url`.
+fn record_remote(paths: &Paths, url: &str, ps: &[&Profile]) {
+    for p in ps {
+        let r = RemoteProfile {
+            id: p.id.clone(),
+            settings_dir: p.settings_dir.clone(),
+            base_url: url.into(),
+        };
+        remote::record(paths, r).unwrap();
+    }
+}
+
+fn recorded(paths: &Paths) -> Vec<String> {
+    remote::records(paths).into_iter().map(|r| r.id).collect()
+}
+
+/// A profile still listed as this pool's (`agent join` leaves the entry) that a sync pass points
+/// here again is no longer a remote pool's.
+#[tokio::test]
+async fn a_profile_the_sync_pulls_back_loses_its_remote_record() {
+    let fx = Fix::new().await;
+    let p = fx.profile(".claude-a");
+    connect(fx.app(), std::slice::from_ref(&p)).await.unwrap();
+    let here = env_of(&p)["ANTHROPIC_BASE_URL"].clone();
+    let mut settings = json_of(&p.settings_json);
+    settings["env"]["ANTHROPIC_BASE_URL"] = json!("http://127.0.0.1:3466");
+    fs::write(&p.settings_json, settings.to_string()).unwrap();
+    record_remote(&fx.paths(), "http://127.0.0.1:3466", &[&p]);
+
+    sync_once(fx.app()).await.unwrap();
+    assert_eq!(env_of(&p)["ANTHROPIC_BASE_URL"], here);
+    assert!(recorded(&fx.paths()).is_empty());
+
+    // Recorded at the address this pool has now (a tunnel to the other one was there before).
+    record_remote(&fx.paths(), here.as_str().unwrap(), &[&p]);
+    connect(fx.app(), std::slice::from_ref(&p)).await.unwrap();
+    assert!(recorded(&fx.paths()).is_empty());
+}
+
+/// A disconnect drops the record of each profile it took off the pool, also when another one
+/// fails; one whose settings still name that remote pool, or can't be read, keeps it.
+#[tokio::test]
+async fn a_disconnect_drops_the_records_of_the_profiles_it_released() {
+    let fx = Fix::new().await;
+    let (a, b) = (fx.profile(".claude-a"), fx.profile(".claude-b"));
+    let (c, d) = (fx.profile(".claude-c"), fx.profile(".claude-d"));
+    connect(fx.app(), &[a.clone(), b.clone()]).await.unwrap();
+    let on_relay = json!({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:3466"}});
+    fs::write(&c.settings_json, on_relay.to_string()).unwrap();
+    fs::write(&b.settings_json, "{broken").unwrap();
+    fs::write(&d.settings_json, "{broken").unwrap();
+    let paths = fx.paths();
+    record_remote(&paths, "http://127.0.0.1:3466/", &[&a, &b, &c, &d]);
+
+    let all = [a.clone(), b.clone(), c.clone(), d.clone()];
+    disconnect(&paths, &all).unwrap_err();
+    assert_eq!(recorded(&paths), [b.id, c.id, d.id]);
 }

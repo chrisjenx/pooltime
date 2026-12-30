@@ -7,20 +7,21 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::pack::Manifest;
-use super::{clean_rel, conversation, crons, git, git_out, pack, transfer};
+use super::{clean_rel, conversation, crons, git, git_out, home, pack, restore, transfer};
 use super::{AgentMove, MoveCtx, MoveProfile};
 use crate::fleet::agent::{clone, trust};
 use crate::fleet::proto::{valid_github_project, MoveSide, MoveStep, PackRef};
 
 /// How long no peers stand-in is made for a session resumed here (it is local by then).
-const STANDIN_HOLD: std::time::Duration = std::time::Duration::from_secs(120);
+pub(super) const STANDIN_HOLD: std::time::Duration = std::time::Duration::from_secs(120);
 /// How long the resume waits for a stopped stand-in of the session to go.
-const STANDIN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+pub(super) const STANDIN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// What the note says when a session's schedules did not come back.
 pub const NOT_RESTORED: &str = "schedule not restored";
@@ -102,7 +103,7 @@ pub fn unpack(ctx: &Arc<MoveCtx>, cmd: UnpackCmd) -> Result<()> {
             }
             let e = job.err().or(prof.err()).expect("one failed");
             rec.step = MoveStep::Failed;
-            rec.error = Some(format!("{e:#}"));
+            rec.error = Some(super::server_note(&format!("{e:#}")));
             ctx.save(&mut rec)?;
             Err(e)
         }
@@ -135,7 +136,10 @@ async fn unpack_drive(ctx: &MoveCtx, cmd: UnpackCmd) {
         undo(ctx, &mut rec);
         rec.step = MoveStep::Failed;
         rec.detail = None;
-        rec.error = Some(format!("{what} failed on {}: {e:#}", ctx.machine));
+        rec.error = Some(super::server_note(&format!(
+            "{what} failed on {}: {e:#}",
+            ctx.machine
+        )));
         if let Err(e) = ctx.save(&mut rec) {
             tracing::warn!(move_id = %rec.id, "{e:#}");
         }
@@ -191,6 +195,10 @@ async fn unpack_steps(
         }
         rec.step = MoveStep::Unpacking;
         ctx.save(rec)?;
+        // Files the source sent with rsync, taken already by a try a restart cut off: back to
+        // the inbox, to be taken again.
+        let inbox = ctx.file(&id, super::inbox::EXT);
+        super::inbox::put_back(&dir, &inbox);
         let _ = std::fs::remove_dir_all(&dir);
         let (p, d) = (pack_file.clone(), dir.clone());
         let read = tokio::task::spawn_blocking(move || pack::read(&p, &d)).await?;
@@ -204,6 +212,20 @@ async fn unpack_steps(
         };
         if m.move_id != id || m.session_id != sid {
             bail!("the pack is another move's");
+        }
+        if let Some(sent) = m.extra.sent.clone() {
+            // The files came with rsync over fleet SSH: the inbox, checked, is the unpack
+            // folder.
+            rec.detail = Some("taking the files sent over ssh".into());
+            ctx.save(rec)?;
+            let (i, d) = (inbox.clone(), dir.clone());
+            let taken =
+                tokio::task::spawn_blocking(move || super::inbox::take(&i, &d, &sent)).await?;
+            if let Err(e) = taken {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e.context("taking the files sent over ssh"));
+            }
+            rec.detail = None;
         }
         if !cmd.name.trim().is_empty() {
             m.name = cmd.name.clone();
@@ -219,10 +241,112 @@ async fn unpack_steps(
         .code
         .clone()
         .context("the pack has no git checkout")?;
+    // From a source that moves the whole work tree and sends the commits with git: an older one
+    // packs the session the old way.
+    let (Some(whole), Some(way)) = (manifest.extra.tree.clone(), manifest.extra.git) else {
+        bail!("{}", super::source::newer_needed(&cmd.from));
+    };
+    // Nor from one that doesn't know which conversation the session runs: it may have packed an
+    // old one, and the source runs the session again when this fails.
+    if manifest.extra.conversation_id.is_none() {
+        bail!("{}", super::source::newer_needed(&cmd.from));
+    }
+    // Home folders come only from an older source that asked this machine before its update. It
+    // would rename them once the session runs here, and delete them later: its only copy.
+    if manifest
+        .extra
+        .deps
+        .as_ref()
+        .is_some_and(|d| !d.folders.is_empty())
+    {
+        bail!(
+            "{} was updated while this move was starting; move the session again",
+            ctx.machine
+        );
+    }
+    // What an earlier try (cut off by an agent restart) put back is undone first, so what is
+    // here is as the move found it.
+    undo_restore(ctx, rec);
+    ctx.save(rec)?;
 
     let repo = find_repo(ctx, rec, cmd, code.github.as_deref()).await?;
+    {
+        // The commits come with git ([`super::gitssh`]): here before anything uses them.
+        rec.step = MoveStep::Unpacking;
+        rec.detail = Some("bringing the session's commits".into());
+        rec.incoming_repo = Some(repo.clone());
+        ctx.save(rec)?;
+        let bundle = dir.join("code.bundle");
+        let b = super::gitssh::Bring {
+            repo: &repo,
+            move_id: &id,
+            code: &code,
+            way,
+            from: &cmd.from,
+            ssh_dir: &ctx.file(&id, "gitssh"),
+            bundle: &bundle,
+        };
+        let how = match super::gitssh::bring(&b, ctx.ship.as_deref()).await? {
+            super::gitssh::Brought::Here(how) => how,
+            super::gitssh::Brought::Ask => {
+                // Not over ssh, not on the git remote: the source is asked to put them there
+                // (through the server), the pack's bundle the last way.
+                let answer = ctx.file(&id, GIT_ANSWER);
+                rec.git_ask = true;
+                rec.detail = Some(format!(
+                    "asking {} to put the session's commits on the git remote",
+                    cmd.from
+                ));
+                ctx.save(rec)?;
+                let got = wait_answer(&answer, ctx.timing.git_answer_wait).await;
+                rec.git_ask = false;
+                rec.detail = Some("bringing the session's commits".into());
+                ctx.save(rec)?;
+                let how = super::gitssh::after_asking(&b, got.as_ref()).await;
+                let _ = std::fs::remove_file(&answer);
+                how?
+            }
+        };
+        tracing::info!(move_id = %id, "the session's commits: {how}");
+        rec.detail = None;
+        ctx.save(rec)?;
+    }
     let root = repo.join(".claude").join("worktrees");
-    let wt = match rec.workdir.clone().filter(|w| rec.applied && w.is_dir()) {
+    if let (Some(h), Some(a), false) = (rec.home.clone(), rec.home_applied.clone(), rec.applied) {
+        // A return home cut off (an agent restart): undone, then tried again.
+        if !undo_tree(ctx, &id) {
+            bail!(
+                "a file an earlier try overwrote could not be put back (its old copy is kept in \
+                 this machine's pooltime agent folder)"
+            );
+        }
+        let (t, b, ap) = (h.top.clone(), h.branch.clone(), a);
+        let why =
+            tokio::task::spawn_blocking(move || git::undo_home(&t, b.as_deref(), &ap)).await?;
+        if let Some(why) = why {
+            tracing::warn!(move_id = %id, "undoing a cut-off return home: {why}");
+        }
+        drop_incoming(&h.top, &id);
+        (rec.home, rec.home_applied, rec.adopted) = (None, None, false);
+        ctx.save(rec)?;
+    }
+    let home_wt = if rec.workdir.is_none() {
+        rec.main_aside = None;
+        match go_home(ctx, rec, &repo, &dir, &code).await? {
+            Some(w) => Some(w),
+            None => match adopt_main(ctx, rec, &repo, &dir, &code).await? {
+                Main::In(w) => Some(w),
+                Main::Aside(why) => {
+                    rec.main_aside = Some(why);
+                    None
+                }
+                Main::Other => None,
+            },
+        }
+    } else {
+        None
+    };
+    let wt = match home_wt.or_else(|| rec.workdir.clone().filter(|w| rec.applied && w.is_dir())) {
         Some(w) => w,
         None => {
             rec.step = MoveStep::Unpacking;
@@ -230,17 +354,28 @@ async fn unpack_steps(
             ctx.save(rec)?;
             if let Some(half) = rec.workdir.clone() {
                 // Cut off while it was made (an agent restart): made again from scratch.
-                let (r, b) = (repo.clone(), rec.branches_before.clone());
-                tokio::task::spawn_blocking(move || undo_half_made(&r, &half, &b)).await?;
+                let (r, b, mid) = (repo.clone(), rec.branches_before.clone(), id.clone());
+                tokio::task::spawn_blocking(move || undo_half_made(&r, &half, &b, &mid)).await?;
             }
             if let Err(e) = clone::fetch(&repo).await {
                 // The bundle may hold everything; `apply` says when it doesn't.
                 tracing::info!(move_id = %id, "fetching before a move's unpack: {e:#}");
             }
-            let name = match rec.workdir.as_deref().and_then(Path::file_name) {
-                Some(n) => n.to_string_lossy().into_owned(),
-                None => pick_name(&root, &sid)?,
-            };
+            // The folder claimed (made, empty) before the record names it, so no other move can
+            // pick it meanwhile, nor this move's undo remove another's. An earlier try's name
+            // first; beside a main checkout on the session's line, named after the branch.
+            let prior = rec
+                .workdir
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|n| (n.to_string_lossy().into_owned(), rec.new_branch.clone()));
+            let aside = rec.main_aside.and(code.branch.clone());
+            let keep = source_worktree_name(&manifest, &code);
+            let (r, ro, s2) = (repo.clone(), root.clone(), sid.clone());
+            let (name, new_branch) = tokio::task::spawn_blocking(move || {
+                claim_folder(&r, &ro, prior, aside.as_deref(), &s2, keep.as_deref())
+            })
+            .await??;
             let before = match rec.workdir {
                 Some(_) if !rec.branches_before.is_empty() => {
                     rec.branches_before.iter().cloned().collect()
@@ -248,6 +383,7 @@ async fn unpack_steps(
                 _ => branches(&repo),
             };
             rec.workdir = Some(root.join(&name));
+            rec.new_branch = new_branch.clone();
             rec.branches_before = before.iter().cloned().collect();
             rec.applied = false;
             rec.detail = None;
@@ -266,14 +402,17 @@ async fn unpack_steps(
                 )
                 .ok()
             });
-            let (r, b, c, ro) = (
+            let (r, b, c, ro, mid) = (
                 repo.clone(),
                 dir.join("code.bundle"),
                 code.clone(),
                 root.clone(),
+                id.clone(),
             );
-            let wt =
-                tokio::task::spawn_blocking(move || git::apply(&r, &b, &c, &ro, &name)).await??;
+            let wt = tokio::task::spawn_blocking(move || {
+                git::apply_with(&r, &b, &c, &ro, &name, &mid, new_branch.as_deref())
+            })
+            .await??;
             let branch = git_out(&wt, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
             rec.created_branch = branch.as_ref().is_some_and(|b| !before.contains(b));
             let fast_forwarded = !rec.created_branch
@@ -294,13 +433,98 @@ async fn unpack_steps(
         }
     };
 
-    let (src, to) = (dir.join("ignored"), wt.clone());
-    tokio::task::spawn_blocking(move || copy_ignored(&src, &to)).await??;
+    // The whole work tree, over what git put there: in a checkout that was here before (home,
+    // the main checkout) what it overwrites is kept for an abort. An earlier try's copy (cut
+    // off by a restart) is undone first.
+    if !undo_tree(ctx, &id) {
+        bail!(
+            "a file an earlier try overwrote could not be put back (its old copy is kept in this \
+             machine's pooltime agent folder)"
+        );
+    }
+    rec.detail = Some("copying the session's files into the checkout".into());
+    ctx.save(rec)?;
+    let sent = {
+        let (src, to, existing) = (dir.join("ignored"), wt.clone(), rec.home.is_some());
+        let (journal, backup) = (ctx.file(&id, TREE_JOURNAL), ctx.file(&id, OVERWRITTEN));
+        let t = whole.clone();
+        tokio::task::spawn_blocking(move || {
+            let keep = existing.then_some(super::tree::Keep {
+                journal: &journal,
+                backup: &backup,
+            });
+            super::tree::place(&src, &to, &t, keep.as_ref())
+        })
+        .await??
+    };
+    // git's part (tracked and untracked files) against the tree the source captured, the
+    // ignored files by the sizes it sent.
+    let expected = match &rec.home_applied {
+        Some(a) => a.to.clone(),
+        None => code.wip.clone().unwrap_or_else(|| code.head.clone()),
+    };
+    // Before anything else is written there, and before the session can start here: the
+    // checkout must hold exactly what the source captured.
+    rec.detail = Some("checking the checkout against the session's".into());
+    ctx.save(rec)?;
+    // The schedules files the move writes below (an earlier try may have written them).
+    let mut own: Vec<PathBuf> = if manifest.durable_crons.is_empty() {
+        Vec::new()
+    } else {
+        let sched = Path::new(".claude").join("scheduled_tasks.json");
+        vec![code.rel_cwd.join(&sched), sched]
+    };
+    // Back home: the untracked secrets it left there (never in a commit) are its own.
+    if let Some(a) = &rec.home_applied {
+        own.extend(a.leave.iter().map(PathBuf::from));
+    }
+    let w = wt.clone();
+    let found =
+        tokio::task::spawn_blocking(move || super::verify::check(&w, &expected, &sent, &own))
+            .await??;
+    if !found.is_empty() {
+        tracing::warn!(move_id = %id, differs = %found.detail(), "the moved checkout does not match the session's");
+        return Err(super::verify::Mismatched(found).into());
+    }
+    // The keys of the checkout's env files (never copied with it) from Deploy: one it lacks
+    // fails the move here, before the switch.
+    let checkout_env = match Some(&whole).filter(|t| !t.env_files.is_empty()) {
+        Some(t) => {
+            rec.detail = Some("checking the checkout's env keys in Bitwarden".into());
+            ctx.save(rec)?;
+            let (w, envs, from, read) = (
+                wt.clone(),
+                t.env_files.clone(),
+                cmd.from.clone(),
+                ctx.deploy.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                restore::plan_checkout_env(&w, &envs, &from, &|| read())
+            })
+            .await??
+        }
+        None => restore::CheckoutEnv::default(),
+    };
+    rec.detail = None;
     let new_cwd = folder_in(&wt, &code.rel_cwd);
     std::fs::create_dir_all(&new_cwd).context("making the session's folder")?;
     let (cfg, s, nc, d) = (prof.dir.clone(), sid.clone(), new_cwd.clone(), dir.clone());
-    let installed =
-        tokio::task::spawn_blocking(move || conversation::install(&cfg, &s, &nc, &d)).await??;
+    // Kept in the record before it is done; one an earlier try planned is carried on with.
+    if rec.aside.is_none() {
+        let (cfg, s, d) = (cfg.clone(), sid.clone(), dir.clone());
+        rec.aside =
+            tokio::task::spawn_blocking(move || conversation::Aside::plan(&cfg, &s, &d)).await??;
+        ctx.save(rec)?;
+    }
+    let (aside, held) = (rec.aside.clone(), ctx.installing.clone().lock_owned().await);
+    let installed = tokio::task::spawn_blocking(move || {
+        let _held = held;
+        if let Some(a) = aside {
+            a.apply(&cfg)?;
+        }
+        conversation::install(&cfg, &s, &nc, &d)
+    })
+    .await??;
     rec.installed = installed;
     ctx.save(rec)?;
     if !manifest.durable_crons.is_empty() {
@@ -318,16 +542,266 @@ async fn unpack_steps(
             }
         }
     }
+    if !checkout_env.is_empty() {
+        restore_env(ctx, rec, checkout_env).await?;
+    }
     let file = trust::claude_json(&prof.dir, &ctx.home);
     trust::grant(&file, &ctx.state_dir, &prof.id, std::slice::from_ref(&wt))
         .context("trusting the new folder")?;
 
-    let _ = std::fs::remove_dir_all(&dir);
+    // Files sent over rsync for a move that then fell back to the pack were never taken:
+    // they go too.
+    let gone = [dir.clone(), ctx.file(&id, super::inbox::EXT)];
+    tokio::task::spawn_blocking(move || gone.iter().for_each(|d| _ = std::fs::remove_dir_all(d)))
+        .await?;
     let _ = std::fs::remove_file(&pack_file);
     let _ = std::fs::remove_file(ctx.file(&id, "unpack.json"));
+    // A source's push for it is taken: its note and hooks go (the refs stay with the move's).
+    super::gitssh::forget_push(&ctx.state_dir, &id, false);
     rec.step = MoveStep::Prepared;
     rec.detail = None;
     ctx.save(rec)
+}
+
+/// Undo what restoring the checkout's env keys did here ([`restore::Journal`]).
+fn undo_restore(ctx: &MoveCtx, rec: &mut AgentMove) {
+    // A replaced file that could not go back keeps its old copy (and the journal) for later.
+    if restore::undo_journal(&ctx.file(&rec.id, JOURNAL), &rec.id) {
+        let _ = std::fs::remove_dir_all(ctx.file(&rec.id, "replaced"));
+    } else {
+        tracing::warn!(move_id = %rec.id, "a file the move replaced could not be put back; its old copy is kept");
+    }
+    rec.restored = None;
+}
+
+/// The journal of what a restore changed, beside its record (the name older versions gave it,
+/// so what one of them left half done is undone).
+const JOURNAL: &str = "deps.journal";
+
+/// Write the keys of the checkout's env files (planned with [`restore::plan_checkout_env`]), each
+/// change journaled before it is made so an abort (which stops it between files and waits for it)
+/// or a restart undoes it.
+async fn restore_env(ctx: &MoveCtx, rec: &mut AgentMove, plan: restore::CheckoutEnv) -> Result<()> {
+    rec.detail = Some("restoring the checkout's env keys".into());
+    ctx.save(rec)?;
+    let (backup, tag, journal) = (
+        ctx.file(&rec.id, "replaced"),
+        rec.id.clone(),
+        ctx.file(&rec.id, JOURNAL),
+    );
+    // Taken with no wait before the blocking task starts: an abort that stops this driver
+    // finds it, tells it to stop and waits for it.
+    let (stop, held) = ctx.restore_begin(&rec.id);
+    let (w, res) = tokio::task::spawn_blocking(move || {
+        let _held = held;
+        let mut w = restore::Written::default();
+        let res = (|| -> Result<()> {
+            let mut run = restore::Run {
+                journal: &mut restore::Journal::open(&journal)?,
+                cancel: &stop,
+                written: &mut w,
+                backup: &backup,
+            };
+            restore::write_checkout_env(plan, &tag, &mut run)
+        })();
+        (w, res)
+    })
+    .await?;
+    ctx.restore_done(&rec.id);
+    rec.restored = Some(w);
+    rec.detail = None;
+    ctx.save(rec)?;
+    res.context("restoring the checkout's env keys")
+}
+
+/// Return the session to the checkout it left on this machine, when that is still as it was
+/// left ([`home::HomeRecord`], [`git::home_misfit`]; another session may run in it): the
+/// checkout, else `None` (the session gets a new worktree; nothing changed).
+async fn go_home(
+    ctx: &MoveCtx,
+    rec: &mut AgentMove,
+    repo: &Path,
+    dir: &Path,
+    code: &git::CodeState,
+) -> Result<Option<PathBuf>> {
+    let Some(h) = home::get(&ctx.state_dir, &rec.session_id, rec.profile.as_deref()) else {
+        return Ok(None);
+    };
+    enter_checkout(ctx, rec, repo, dir, code, h.home, false).await
+}
+
+/// Where [`adopt_main`] put the session.
+enum Main {
+    /// In the repo's main checkout.
+    In(PathBuf),
+    /// Not there, though it is on the session's branch: the session gets a worktree of its own
+    /// named after the branch, and is told why.
+    Aside(git::MainAside),
+    /// The main checkout is on another branch (or none): a worktree as for any move.
+    Other,
+}
+
+/// Put the session in the repo's main checkout `repo` when that is on the session's branch (or
+/// one with its upstream), clean, with nothing staged or in progress, and at or behind the
+/// session's commit: the branch is fast-forwarded and the session's work put there unstaged,
+/// as when it goes home. Ahead of the session's commit, gone another way, or busy, it is left
+/// alone (never merged into): [`Main::Aside`].
+async fn adopt_main(
+    ctx: &MoveCtx,
+    rec: &mut AgentMove,
+    repo: &Path,
+    dir: &Path,
+    code: &git::CodeState,
+) -> Result<Main> {
+    if code.branch.is_none() {
+        return Ok(Main::Other);
+    }
+    let r = repo.to_path_buf();
+    let found = tokio::task::spawn_blocking(move || git::main_line(&r)).await?;
+    let Some((branch, head, upstream)) = found else {
+        return Ok(Main::Other);
+    };
+    if !git::same_line(
+        code.branch.as_deref(),
+        code.upstream.as_deref(),
+        Some(&branch),
+        upstream.as_deref(),
+    ) {
+        return Ok(Main::Other);
+    }
+    let as_is = git::Home {
+        top: repo.to_path_buf(),
+        branch: Some(branch),
+        upstream,
+        kept: head.clone(),
+        head: head.clone(),
+        index_tree: None,
+        leave: Vec::new(),
+    };
+    if let Some(w) = enter_checkout(ctx, rec, repo, dir, code, as_is, true).await? {
+        return Ok(Main::In(w));
+    }
+    let (r, c) = (repo.to_path_buf(), code.clone());
+    let why = tokio::task::spawn_blocking(move || git::main_aside(&r, &head, &c)).await?;
+    tracing::info!(move_id = %rec.id, "not into the main checkout ({why:?}): a worktree named after the branch");
+    Ok(Main::Aside(why))
+}
+
+/// Take the session into the checkout `to` (its home, or with `adopted` the repo's main
+/// checkout as it is now) when [`git::home_misfit`] finds nothing against it.
+async fn enter_checkout(
+    ctx: &MoveCtx,
+    rec: &mut AgentMove,
+    repo: &Path,
+    dir: &Path,
+    code: &git::CodeState,
+    to: git::Home,
+    adopted: bool,
+) -> Result<Option<PathBuf>> {
+    let what = if adopted {
+        "not into the main checkout"
+    } else {
+        "not back to its old checkout"
+    };
+    let top = to.top.clone();
+    // Another session running in the checkout doesn't keep it away: the checkout must be exactly
+    // as recorded (below), so that one changed nothing, and its files update under it as with
+    // a pull.
+    let (r, hm, c, s) = (
+        repo.to_path_buf(),
+        to.clone(),
+        code.clone(),
+        rec.session_id.clone(),
+    );
+    let misfit = tokio::task::spawn_blocking(move || git::home_misfit(&r, &hm, &c, &s)).await?;
+    match misfit {
+        Ok(None) => {}
+        Ok(Some(why)) => {
+            tracing::info!(move_id = %rec.id, "{what}: {why}");
+            return Ok(None);
+        }
+        Err(e) => {
+            tracing::info!(move_id = %rec.id, "{what}: {e:#}");
+            return Ok(None);
+        }
+    }
+    rec.step = MoveStep::Unpacking;
+    rec.detail = Some(
+        if adopted {
+            "into the main checkout"
+        } else {
+            "back to its old checkout"
+        }
+        .into(),
+    );
+    // The bundle fetched and what changes worked out, before anything in the checkout does.
+    let (r, b, c, hm, name) = (
+        repo.to_path_buf(),
+        dir.join("code.bundle"),
+        code.clone(),
+        to.clone(),
+        rec.id.clone(),
+    );
+    let planned =
+        tokio::task::spawn_blocking(move || git::plan_home(&r, &b, &c, &hm, &name)).await?;
+    let plan = match planned {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            drop_incoming(repo, &rec.id);
+            tracing::info!(move_id = %rec.id, "{what}: it is ahead of the session's commit, or went another way");
+            return Ok(None);
+        }
+        Err(e) => {
+            drop_incoming(repo, &rec.id);
+            tracing::info!(move_id = %rec.id, "{what}: {e:#}");
+            return Ok(None);
+        }
+    };
+    // Kept before anything there changes: an abort or a restart meanwhile undoes it.
+    rec.home = Some(to.clone());
+    rec.home_applied = Some(plan.clone());
+    rec.applied = false;
+    rec.adopted = false;
+    ctx.save(rec)?;
+    let (hm, p) = (to.clone(), plan.clone());
+    let (moves, mid) = (ctx.moves.clone(), rec.id.clone());
+    let go_on = move || {
+        moves
+            .get(&mid)
+            .is_some_and(|r| !matches!(r.step, MoveStep::Aborting | MoveStep::Aborted))
+    };
+    let applied = tokio::task::spawn_blocking(move || {
+        git::apply_plan(&hm, &p, &go_on).map(|done| done.then_some(p))
+    })
+    .await?;
+    match applied {
+        Ok(Some(a)) => {
+            rec.ref_name = to.branch.clone();
+            rec.created_branch = false;
+            (rec.ff_from, rec.ff_to) = (None, None);
+            rec.home_applied = Some(a);
+            rec.workdir = Some(top.clone());
+            rec.applied = true;
+            rec.adopted = adopted;
+            rec.detail = None;
+            ctx.save(rec)?;
+            Ok(Some(top))
+        }
+        Ok(None) => {
+            drop_incoming(repo, &rec.id);
+            (rec.home, rec.home_applied) = (None, None);
+            ctx.save(rec)?;
+            tracing::info!(move_id = %rec.id, "{what}: its branch went another way, or a file it adds is there already");
+            Ok(None)
+        }
+        Err(e) => {
+            drop_incoming(repo, &rec.id);
+            (rec.home, rec.home_applied) = (None, None);
+            ctx.save(rec)?;
+            tracing::info!(move_id = %rec.id, "{what}: {e:#}");
+            Ok(None)
+        }
+    }
 }
 
 /// The session's folder in the worktree `wt` (`wt` itself, without a trailing `/`, for the top:
@@ -375,7 +849,7 @@ async fn find_repo(
     ctx.save(rec)?;
     // A clone says no percent: its time so far, now and then.
     let started = std::time::Instant::now();
-    let cloning = clone::clone(&ctx.clone_root, &project);
+    let cloning = clone::clone(&ctx.clone_root, &project, clone::MOVE_BUDGET);
     tokio::pin!(cloning);
     let mut tick =
         tokio::time::interval_at(tokio::time::Instant::now() + CLONE_REFRESH, CLONE_REFRESH);
@@ -403,7 +877,10 @@ fn elapsed(d: std::time::Duration) -> String {
 }
 
 /// The new worktree's name: `moved-<first 8 of the session id>`, then `-2`, `-3`… while taken.
-fn pick_name(root: &Path, session_id: &str) -> Result<String> {
+pub(super) fn pick_name(root: &Path, session_id: &str, keep: Option<&str>) -> Result<String> {
+    if let Some(k) = keep.filter(|k| std::fs::symlink_metadata(root.join(k)).is_err()) {
+        return Ok(k.to_owned());
+    }
     let base = format!("moved-{}", job_of(session_id)?);
     if std::fs::symlink_metadata(root.join(&base)).is_err() {
         return Ok(base);
@@ -417,6 +894,27 @@ fn pick_name(root: &Path, session_id: &str) -> Result<String> {
     bail!("too many moved copies of the session in this repo")
 }
 
+/// The name of the Claude Code worktree (`<repo>/.claude/worktrees/<name>`) the session left on
+/// its source, to give its new one the same: `None` for any other folder, or a name that isn't
+/// a plain one.
+fn source_worktree_name(m: &Manifest, code: &git::CodeState) -> Option<String> {
+    let mut top = m.old_cwd.as_path();
+    for _ in code.rel_cwd.components() {
+        top = top.parent()?;
+    }
+    let parent = top.parent()?;
+    if !parent.ends_with(".claude/worktrees") {
+        return None;
+    }
+    let name = top.file_name()?.to_str()?;
+    let plain = !name.is_empty()
+        && !name.starts_with(['.', '-'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    plain.then(|| name.to_owned())
+}
+
 /// The repo's local branches.
 fn branches(repo: &Path) -> BTreeSet<String> {
     git_out(
@@ -427,50 +925,28 @@ fn branches(repo: &Path) -> BTreeSet<String> {
     .unwrap_or_default()
 }
 
-/// Put the carried ignored files (unpacked under `src`) in the worktree `wt` at their paths
-/// (0600, or 0700 when the owner could run it), leaving any file already there alone.
-fn copy_ignored(src: &Path, wt: &Path) -> Result<()> {
-    fn walk(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(root.join(rel)) else {
-            return;
-        };
-        for e in rd.flatten() {
-            let Ok(t) = e.file_type() else { continue };
-            let r = rel.join(e.file_name());
-            if t.is_dir() {
-                walk(root, &r, out);
-            } else if t.is_file() {
-                out.push(r);
-            }
-        }
+/// The journal of what copying the whole work tree over a checkout that was here did
+/// ([`super::tree::place`]), and the folder its overwritten files are kept in, beside the record.
+pub(super) const TREE_JOURNAL: &str = "tree.journal";
+pub(super) const OVERWRITTEN: &str = "overwritten";
+
+/// Undo the whole work tree's copy over a checkout that was here (its journal), the files it
+/// overwrote put back: `false` when one could not be (the journal and the copies are kept).
+fn undo_tree(ctx: &MoveCtx, id: &str) -> bool {
+    let ok = restore::undo_journal(&ctx.file(id, TREE_JOURNAL), id);
+    if ok {
+        let _ = std::fs::remove_dir_all(ctx.file(id, OVERWRITTEN));
     }
-    let mut files = Vec::new();
-    walk(src, Path::new(""), &mut files);
-    for rel in files {
-        if !clean_rel(&rel) || rel.components().any(|c| c.as_os_str() == ".git") {
-            bail!("an ignored file has a bad path");
-        }
-        let to = wt.join(&rel);
-        if std::fs::symlink_metadata(&to).is_ok() {
-            continue;
-        }
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent).context("making an ignored file's folder")?;
-        }
-        let from = src.join(&rel);
-        let bytes = std::fs::read(&from).context("reading an unpacked file")?;
-        let exec = {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(&from).is_ok_and(|m| m.permissions().mode() & 0o100 != 0)
-        };
-        crate::fsutil::atomic_write(&to, &bytes, if exec { 0o700 } else { 0o600 })
-            .context("writing an ignored file")?;
-    }
-    Ok(())
+    ok
 }
 
 /// Remove the worktree `wt` of `repo` (by git, else its folder and git's note of it).
 fn remove_worktree(repo: &Path, wt: &Path) {
+    // A main checkout (its `.git` a folder, not a linked worktree's file) is never removed.
+    if wt.join(".git").is_dir() {
+        tracing::warn!("a move would have removed a main checkout; left it");
+        return;
+    }
     if std::fs::symlink_metadata(wt).is_err() {
         let _ = git_out(repo, &["worktree", "prune"]);
         return;
@@ -482,7 +958,7 @@ fn remove_worktree(repo: &Path, wt: &Path) {
     }
 }
 
-/// Drop the bundle's refs a worktree named `name` was made from.
+/// Drop the bundle's refs the move `name` (its id) fetched.
 fn drop_incoming(repo: &Path, name: &str) {
     let prefix = format!("refs/pooltime/incoming/{name}/");
     if let Ok(refs) = git_out(repo, &["for-each-ref", "--format=%(refname)", &prefix]) {
@@ -495,33 +971,101 @@ fn drop_incoming(repo: &Path, name: &str) {
 /// Undo a worktree `wt` of `repo` that an agent restart cut off while it was made: the
 /// worktree, a branch it made (one not in `before`, the repo's branches before it) and the
 /// bundle's refs.
-fn undo_half_made(repo: &Path, wt: &Path, before: &[String]) {
+fn undo_half_made(repo: &Path, wt: &Path, before: &[String], move_id: &str) {
     // Only the worktree's own: without its `.git` git would read the checkout above it.
     let branch = std::fs::symlink_metadata(wt.join(".git"))
         .is_ok()
         .then(|| git_out(wt, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok())
         .flatten();
     remove_worktree(repo, wt);
-    if let Some(b) = branch.filter(|b| !before.is_empty() && !before.contains(b)) {
+    // Never one checked out elsewhere (another move's, made meanwhile).
+    if let Some(b) = branch
+        .filter(|b| !before.is_empty() && !before.contains(b) && !checked_out_anywhere(repo, b))
+    {
         let _ = git_out(repo, &["update-ref", "-d", &format!("refs/heads/{b}")]);
     }
-    if let Some(name) = wt.file_name() {
-        drop_incoming(repo, &name.to_string_lossy());
+    drop_incoming(repo, move_id);
+}
+
+/// Whether the branch `b` is checked out in any worktree of `repo` (or that can't be read).
+fn checked_out_anywhere(repo: &Path, b: &str) -> bool {
+    match git_out(repo, &["worktree", "list", "--porcelain"]) {
+        Ok(list) => {
+            let want = format!("branch refs/heads/{b}");
+            list.lines().any(|l| l == want)
+        }
+        Err(_) => true,
     }
+}
+
+/// Claim the new worktree's folder in `root` by making it, empty (an atomic make: a folder
+/// that exists already is never taken, so two moves can't share one, and an undo only ever
+/// removes its own): `prior` (an earlier try's name, with the branch it was to make) when it
+/// is free again; else, beside a main checkout on branch `aside`, [`git::aside_folder`]'s;
+/// else [`pick_name`]'s. Returns the name and the branch the move must make for it, if any.
+fn claim_folder(
+    repo: &Path,
+    root: &Path,
+    prior: Option<(String, Option<String>)>,
+    aside: Option<&str>,
+    session_id: &str,
+    keep: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    std::fs::create_dir_all(root).context("making .claude/worktrees")?;
+    let claim = |n: &str| -> Result<bool> {
+        if !super::record::valid_id(n) {
+            bail!("not a worktree name");
+        }
+        match std::fs::create_dir(root.join(n)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e).context("making the new worktree's folder"),
+        }
+    };
+    if let Some((n, b)) = prior {
+        if claim(&n)? {
+            return Ok((n, b));
+        }
+    }
+    for _ in 0..100 {
+        let (n, b) = match aside.and_then(|br| git::aside_folder(repo, root, br)) {
+            Some(x) => x,
+            None => (pick_name(root, session_id, keep)?, None),
+        };
+        if claim(&n)? {
+            return Ok((n, b));
+        }
+    }
+    bail!("no free folder for the new worktree")
 }
 
 /// Undo what unpacking made here: the worktree (and its branch, when the move made it), the
 /// bundle's refs, the conversation files written, and the move's files.
 fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
-    if let Some(wt) = rec.workdir.clone() {
+    // The whole work tree's copy over a checkout that was here: what it overwrote goes back.
+    if !undo_tree(ctx, &rec.id) {
+        tracing::warn!(move_id = %rec.id, "a file the move overwrote could not be put back; its old copy is kept");
+    }
+    if let (Some(h), Some(a)) = (rec.home.take(), rec.home_applied.take()) {
+        // Back home: the checkout goes back as it was left (its replaced ignored files keep the
+        // session's newer copies).
+        if let Some(why) = super::git::undo_home(&h.top, h.branch.as_deref(), &a) {
+            tracing::warn!(move_id = %rec.id, "undoing a return home: {why}");
+        }
+        drop_incoming(&h.top, &rec.id);
+        rec.workdir = None;
+        rec.applied = false;
+        rec.adopted = false;
+    } else if let Some(wt) = rec.workdir.clone() {
         // `<repo>/.claude/worktrees/<name>`.
-        let repo = wt.ancestors().nth(3).map(Path::to_path_buf);
-        let name = wt.file_name().map(|n| n.to_string_lossy().into_owned());
-        if let (Some(repo), Some(name)) = (repo, name) {
+        if let Some(repo) = wt.ancestors().nth(3).map(Path::to_path_buf) {
+            // Its bundle's refs, all under the move's id (a home or main checkout it tried
+            // first, the new worktree): only this move's.
+            drop_incoming(&repo, &rec.id);
             if !rec.applied {
                 // Cut off while it was made: its branch, if it made one, is not known yet.
                 let before = std::mem::take(&mut rec.branches_before);
-                undo_half_made(&repo, &wt, &before);
+                undo_half_made(&repo, &wt, &before, &rec.id);
             } else {
                 if wt.exists() {
                     remove_worktree(&repo, &wt);
@@ -540,20 +1084,51 @@ fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
                         &["update-ref", &format!("refs/heads/{b}"), &from, &to],
                     );
                 }
-                drop_incoming(&repo, &name);
             }
         }
+        // What it made is gone: a second undo (an abort after the failure) must not find the
+        // folder again, which another move may have claimed since.
+        rec.workdir = None;
         rec.created_branch = false;
+        rec.new_branch = None;
         rec.applied = false;
+        rec.branches_before = Vec::new();
+        if let Err(e) = ctx.save(rec) {
+            tracing::warn!(move_id = %rec.id, "{e:#}");
+        }
     }
+    // The commits the move brought ([`super::gitssh`]), and what a source pushed for it.
+    if let Some(repo) = rec.incoming_repo.take() {
+        drop_incoming(&repo, &rec.id);
+        if let Err(e) = ctx.save(rec) {
+            tracing::warn!(move_id = %rec.id, "{e:#}");
+        }
+    }
+    super::gitssh::forget_push(&ctx.state_dir, &rec.id, true);
+    let _ = std::fs::remove_file(ctx.file(&rec.id, GIT_ANSWER));
+    rec.git_ask = false;
+    undo_restore(ctx, rec);
     if let Ok(p) = ctx.profile(rec.profile.as_deref()) {
         for f in rec.installed.drain(..) {
             if clean_rel(&f) {
                 let _ = std::fs::remove_file(p.dir.join(f));
             }
         }
+        if let Some(a) = rec.aside.clone() {
+            // The record forgets the installed files first: an undo cut off after this and done
+            // again must not delete the conversation put back under their names. (Not saved, it
+            // stays under its new id, whole.)
+            match ctx.save(rec) {
+                Ok(()) => {
+                    a.put_back(&p.dir);
+                    rec.aside = None;
+                }
+                Err(e) => tracing::warn!(move_id = %rec.id, kept = %a.id, "{e:#}"),
+            }
+        }
     }
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, "d"));
+    let _ = std::fs::remove_dir_all(ctx.file(&rec.id, super::inbox::EXT));
     for ext in ["pack", "part", "manifest.json", "unpack.json"] {
         let _ = std::fs::remove_file(ctx.file(&rec.id, ext));
     }
@@ -571,10 +1146,10 @@ pub fn cut_off(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
     let mut rec = ctx.moves.get(id).context("this machine has no such move")?;
     undo(ctx, &mut rec);
     rec.step = MoveStep::Failed;
-    rec.error = Some(format!(
+    rec.error = Some(super::server_note(&format!(
         "the agent on {} restarted while unpacking",
         ctx.machine
-    ));
+    )));
     ctx.save(&mut rec)
 }
 
@@ -587,7 +1162,7 @@ pub fn go(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
     }
     let retry = rec.step == MoveStep::Failed && ctx.file(id, "manifest.json").is_file();
     match rec.step {
-        MoveStep::Running => {
+        MoveStep::Running | MoveStep::Done => {
             ctx.report_again();
             Ok(())
         }
@@ -608,6 +1183,37 @@ pub fn go(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
     }
 }
 
+/// `MoveFinish` on the target: the server saw the session run here, so the move is over here
+/// (`running` to `done`, its detail kept). Done already: reported again. A move whose session
+/// isn't running here yet is refused (the server tells it again).
+pub fn close(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
+    let mut rec = ctx.moves.get(id).context("this machine has no such move")?;
+    if rec.side != MoveSide::Target {
+        bail!("this machine is not the move's target");
+    }
+    match rec.step {
+        MoveStep::Done => {
+            ctx.report_again();
+            Ok(())
+        }
+        MoveStep::Running => {
+            rec.step = MoveStep::Done;
+            rec.error = None;
+            ctx.save(&mut rec)
+        }
+        s => {
+            ctx.report_again();
+            bail!(
+                "the session is not running here yet (the move is {})",
+                serde_json::to_value(s)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            )
+        }
+    }
+}
+
 async fn go_drive(ctx: &MoveCtx, id: &str) {
     let Some(mut rec) = ctx.moves.get(id) else {
         return;
@@ -623,10 +1229,10 @@ async fn go_drive(ctx: &MoveCtx, id: &str) {
         tracing::warn!(move_id = %id, error = %format!("{e:#}"), "a moved session did not start");
         rec.step = MoveStep::Failed;
         rec.detail = None;
-        rec.error = Some(format!(
+        rec.error = Some(super::server_note(&format!(
             "starting the session on {} failed: {e:#}",
             ctx.machine
-        ));
+        )));
         if let Err(e) = ctx.save(&mut rec) {
             tracing::warn!(move_id = %id, "{e:#}");
         }
@@ -669,14 +1275,27 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             if let Some(peers) = &ctx.peers {
                 // A stand-in for the session (the source's export may still list it for a
                 // while) would make Claude Code see it live and start a copy.
-                peers
-                    .release_session(&sid, STANDIN_HOLD, STANDIN_WAIT)
-                    .await;
+                // The source exported it under the conversation it ran there.
+                let mut ids = vec![sid.clone()];
+                ids.extend(manifest.extra.conversation_id.clone().filter(|i| *i != sid));
+                for id in ids {
+                    peers.release_session(&id, STANDIN_HOLD, STANDIN_WAIT).await;
+                }
             }
             // Kept before the resume: from now on its outcome is unknown until the job is read.
             rec.resume_attempted = true;
             ctx.save(rec)?;
-            let note = resume_note(&ctx.machine, &manifest, rec, &new_cwd);
+            // As the new branch has it (a reused or fast-forwarded one keeps its own).
+            let nc = new_cwd.clone();
+            let upstream = tokio::task::spawn_blocking(move || git::upstream_of(&nc))
+                .await
+                .unwrap_or_default();
+            let note = resume_note(&ctx.machine, &manifest, rec, &new_cwd, upstream.as_deref());
+            // Before its first request. Without it, the session runs on its own model.
+            let tuned = manifest.extra.tune.as_ref();
+            if let Err(e) = crate::fleet::claude::tune::restore(&prof.dir, &job, tuned) {
+                tracing::warn!(move_id = %rec.id, "keeping what fleet_tune set: {e:#}");
+            }
             let resumed = prof
                 .cli
                 .resume_bg(
@@ -698,6 +1317,27 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         // Kept before it is reported: from now on the move can't be undone here.
         rec.started_job = true;
         ctx.save(rec)?;
+        if rec.home.is_some() {
+            drop_incoming(&wt, &rec.id);
+        } else if let Some(repo) = wt.ancestors().nth(3) {
+            // `<repo>/.claude/worktrees/<name>`: its bundle's refs are no longer needed.
+            drop_incoming(repo, &rec.id);
+        }
+    }
+    // Back home: the record of how it left is used up, and a worktree kept for it is its own
+    // again. Outside the start above: an agent restarted right after that does it here.
+    if let Some(h) = &rec.home {
+        if let Err(e) = git::unlock_left(&h.top) {
+            tracing::warn!(move_id = %rec.id, "unlocking the session's worktree: {e:#}");
+        }
+        home::forget(&ctx.state_dir, &rec.session_id);
+    }
+    // Before it is said to run here, so whoever has another of its ids finds it.
+    let others = &manifest.extra.other_ids;
+    if !others.is_empty() {
+        if let Err(e) = crate::fleet::claude::jobfiles::set_former_ids(&prof.dir, &job, others) {
+            tracing::warn!(move_id = %rec.id, "{e:#}");
+        }
     }
     rec.detail = verify_schedules(ctx, prof, &manifest, &job).await;
     rec.step = MoveStep::Running;
@@ -745,7 +1385,7 @@ fn keep_looks(cfg: &Path, job: &str, extra: &pack::Extra) -> Result<()> {
 /// by hand there): only a record from outside it is stale.
 fn started_in(cfg: &Path, job: &str, folder: &Path, wt: &Path, attempted: bool) -> Option<bool> {
     let path = crate::fleet::claude::jobfiles::job_path(cfg, job)?;
-    if !path.is_dir() {
+    if !path.is_dir() || crate::fleet::claude::tune::alone_in(&path) {
         return None;
     }
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
@@ -818,7 +1458,7 @@ async fn armed(ctx: &MoveCtx, prof: &MoveProfile, job: &str) -> bool {
 }
 
 /// `n KiB` / `n MiB`.
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
     if bytes >= 1 << 20 {
         format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20))
     } else {
@@ -827,16 +1467,59 @@ fn size(bytes: u64) -> String {
 }
 
 /// The first message of the moved session, now on `machine`.
-fn resume_note(machine: &str, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> String {
-    let mut s = format!(
-        "[pooltime] This session moved from {} to {}. Your folder is now `{}` (was `{}`).",
-        m.from_machine,
-        machine,
-        new_cwd.display(),
-        m.old_cwd.display()
-    );
+fn resume_note(
+    machine: &str,
+    m: &Manifest,
+    rec: &AgentMove,
+    new_cwd: &Path,
+    upstream: Option<&str>,
+) -> String {
+    let mut s = if new_cwd == m.old_cwd {
+        format!(
+            "[pooltime] This session moved from {} to {}. Your folder is `{}`, the same path as on {}.",
+            m.from_machine,
+            machine,
+            new_cwd.display(),
+            m.from_machine
+        )
+    } else {
+        format!(
+            "[pooltime] This session moved from {} to {}. Your folder is now `{}` (was `{}`).",
+            m.from_machine,
+            machine,
+            new_cwd.display(),
+            m.old_cwd.display()
+        )
+    };
     let was = m.code.as_ref().and_then(|c| c.branch.as_deref());
     match rec.ref_name.as_deref() {
+        Some(b) if rec.home.is_some() && rec.adopted => {
+            s.push_str(&format!(
+                " That is this machine's main checkout of the repo: branch `{b}`, moved up to \
+                 your latest commit; all changes are unstaged."
+            ));
+        }
+        Some(b) if rec.home.is_none() && rec.main_aside.is_some() => {
+            let why = match rec.main_aside {
+                Some(git::MainAside::Ahead) => "is on a newer commit than yours",
+                Some(git::MainAside::Apart) => "has commits yours lacks (the two went apart)",
+                _ => "has work of its own (changes, or something in progress)",
+            };
+            let up = upstream
+                .map(|u| format!(", tracking `{u}`"))
+                .unwrap_or_default();
+            s.push_str(&format!(
+                " That is a new worktree: this machine's main checkout of the repo, on your \
+                 branch, {why}, so it was left as it is. You are on branch `{b}` at your commit{up}; \
+                 all changes are unstaged."
+            ));
+        }
+        Some(b) if rec.home.is_some() => {
+            s.push_str(&format!(
+                " That is the folder you left on this machine, unchanged since: you are back on \
+                 branch `{b}`, at your latest commit; all changes are unstaged."
+            ));
+        }
         Some(b) => {
             s.push_str(&format!(" Branch `{b}`"));
             if let Some(was) = was.filter(|w| *w != b) {
@@ -858,19 +1541,23 @@ fn resume_note(machine: &str, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
         ));
     }
     if let Some(c) = m.code.as_ref().filter(|c| !c.other_unpushed.is_empty()) {
-        const SHOWN: usize = 10;
-        let mut list = c
-            .other_unpushed
-            .iter()
-            .take(SHOWN)
-            .map(|b| format!("`{b}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if c.other_unpushed.len() > SHOWN {
-            list.push_str(&format!(" and {} more", c.other_unpushed.len() - SHOWN));
-        }
+        // A few by name; past that only how many (the owner was told which).
+        let n = c.other_unpushed.len();
+        let which = if n <= 3 {
+            format!(
+                ": {}",
+                c.other_unpushed
+                    .iter()
+                    .map(|b| format!("`{b}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            String::new()
+        };
         s.push_str(&format!(
-            " Other local branches with unpushed commits stayed on {}: {list}.",
+            " {n} other local branch{} with unpushed commits stayed on {}{which}.",
+            if n == 1 { "" } else { "es" },
             m.from_machine
         ));
     }
@@ -933,6 +1620,24 @@ fn resume_note(machine: &str, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
             s.push('.');
         }
     }
+    s.push_str(&format!(
+        " Your whole work tree came with you, less its git-ignored build output, secrets and \
+         links. Files outside the work tree did not come: reinstall or rebuild what you need. \
+         The job's tmp folder on {0} is deleted; other files outside the work tree stay on {0}.",
+        m.from_machine
+    ));
+    if let Some(w) = rec.restored.as_ref().filter(|w| !w.checkout_env.is_empty()) {
+        let list: Vec<String> = w
+            .checkout_env
+            .iter()
+            .map(|(rel, keys)| format!("`{}` ({})", rel.display(), keys.join(", ")))
+            .collect();
+        s.push_str(&format!(
+            " Keys restored from Bitwarden's Deploy collection into your checkout's env files: \
+             {}.",
+            list.join("; ")
+        ));
+    }
     if !m.skipped.is_empty() {
         let shown: Vec<String> = m
             .skipped
@@ -942,7 +1647,7 @@ fn resume_note(machine: &str, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
             .collect();
         let more = m.skipped.len().saturating_sub(shown.len());
         s.push_str(&format!(
-            " Ignored files left behind on {}: {}{}.",
+            " Files left behind on {}: {}{}.",
             m.from_machine,
             shown.join(", "),
             if more > 0 {
@@ -954,6 +1659,38 @@ fn resume_note(machine: &str, m: &Manifest, rec: &AgentMove, new_cwd: &Path) -> 
     }
     s.push_str(" Start again what you still need, and rebuild anything that needs build output.");
     s
+}
+
+/// The target's copy of the source's answer to [`crate::fleet::proto::Command::MoveGitPush`]
+/// (`<id>.gitanswer`), while the unpack waits for it.
+const GIT_ANSWER: &str = "gitanswer";
+
+/// `MoveGitPushed`: the source's answer to the unpack's ask for the commits on the git remote,
+/// kept for the unpack waiting for it ([`wait_answer`]).
+pub fn git_pushed(
+    ctx: &Arc<MoveCtx>,
+    id: &str,
+    answer: &crate::fleet::proto::GitPushed,
+) -> Result<()> {
+    let rec = ctx.moves.get(id).context("this machine has no such move")?;
+    if rec.side != MoveSide::Target || rec.finished() {
+        bail!("this machine is not waiting for the move's commits");
+    }
+    write_json(&ctx.file(id, GIT_ANSWER), answer)
+}
+
+/// Wait at most `limit` for the source's answer at `path` ([`git_pushed`]).
+async fn wait_answer(path: &Path, limit: Duration) -> Option<crate::fleet::proto::GitPushed> {
+    let began = std::time::Instant::now();
+    loop {
+        if let Ok(a) = read_json(path) {
+            return Some(a);
+        }
+        if began.elapsed() >= limit {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// `MoveAbort` on the target: undo the unpack. Refused once the session started here (it owns
@@ -969,7 +1706,7 @@ pub fn abort(ctx: &Arc<MoveCtx>, id: &str) -> Result<()> {
             "the session already started (or is starting) on {}; the move can't be undone there",
             ctx.machine
         );
-        rec.error = Some(why.clone());
+        rec.error = Some(super::server_note(&why));
         ctx.save(&mut rec)?;
         bail!("{why}");
     }
@@ -991,6 +1728,13 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
     if let Err(e) = ctx.save(&mut rec) {
         tracing::warn!(move_id = %id, "{e:#}");
     }
+    {
+        // A restore of the checkout's env keys still running stops before its next file;
+        // what it did is undone below.
+        ctx.stop_restore(id).await;
+        // The conversation still being put in the profile is, then goes.
+        let _installed = ctx.installing.lock().await;
+    }
     undo(ctx, &mut rec);
     rec.workdir = None;
     rec.step = MoveStep::Aborted;
@@ -1002,7 +1746,94 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let o = crate::fleet::git::command()
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn a_claimed_folder_is_never_claimed_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let root = repo.join(".claude/worktrees");
+        let sid = "d71e0001-1111-4222-8333-444455556666";
+        let claim = |prior: Option<(String, Option<String>)>, aside: Option<&str>| {
+            claim_folder(&repo, &root, prior, aside, sid, Some("feat")).unwrap()
+        };
+        // Two moves beside the main checkout: the first gets `main`, made here, so the second
+        // (which would have seen it free a moment before) can't have it.
+        assert_eq!(claim(None, Some("main")), ("main".into(), None));
+        assert!(root.join("main").is_dir());
+        assert_eq!(
+            claim(None, Some("main")),
+            ("main-moved-1".into(), Some("main-moved-1".into()))
+        );
+        // An earlier try's name when it is free again, else a new one.
+        assert_eq!(
+            claim(Some(("other".into(), None)), Some("main")),
+            ("other".into(), None)
+        );
+        assert_eq!(
+            claim(Some(("other".into(), None)), Some("main")),
+            ("main-moved-2".into(), Some("main-moved-2".into()))
+        );
+        // Any other move: the source's name, then the moved one.
+        assert_eq!(claim(None, None), ("feat".into(), None));
+        assert_eq!(claim(None, None), ("moved-d71e0001".into(), None));
+    }
     use crate::fleet::claude::activity::LiveCron;
+
+    #[test]
+    fn a_worktree_keeps_its_name_and_other_folders_get_none() {
+        let mut m = manifest();
+        let mut code = git::CodeState {
+            top: PathBuf::new(),
+            rel_cwd: "sub".into(),
+            branch: Some("fix/login".into()),
+            head: "0".repeat(40),
+            upstream: None,
+            remote_url: None,
+            github: None,
+            wip: None,
+            wip_ref: None,
+            other_unpushed: Vec::new(),
+        };
+        m.old_cwd = "/Users/me/git/demo/.claude/worktrees/fix-login/sub".into();
+        assert_eq!(
+            source_worktree_name(&m, &code).as_deref(),
+            Some("fix-login")
+        );
+        code.rel_cwd = "".into();
+        m.old_cwd = "/Users/me/git/demo/.claude/worktrees/fix-login".into();
+        assert_eq!(
+            source_worktree_name(&m, &code).as_deref(),
+            Some("fix-login")
+        );
+        m.old_cwd = "/Users/me/git/demo".into();
+        assert_eq!(source_worktree_name(&m, &code), None);
+        m.old_cwd = "/Users/me/git/demo/.claude/worktrees/-x".into();
+        assert_eq!(source_worktree_name(&m, &code), None);
+        // Taken on the target: the usual `moved-<job>`.
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("fix-login")).unwrap();
+        let sid = "8e1b4946-9a00-4707-9744-fc42659b67c7";
+        assert_eq!(pick_name(t.path(), sid, Some("free")).unwrap(), "free");
+        assert_eq!(
+            pick_name(t.path(), sid, Some("fix-login")).unwrap(),
+            "moved-8e1b4946"
+        );
+    }
 
     fn manifest() -> Manifest {
         serde_json::from_value(serde_json::json!({
@@ -1020,10 +1851,22 @@ mod tests {
     }
 
     #[test]
+    fn the_note_does_not_name_an_unchanged_path_twice() {
+        let m = manifest();
+        let rec = AgentMove::new("m1", &m.session_id, MoveSide::Target, "laptop");
+        let note = resume_note("mini-1", &m, &rec, Path::new("/Users/me/git/demo"), None);
+        assert!(
+            note.starts_with("[pooltime] This session moved from laptop to mini-1. Your folder is `/Users/me/git/demo`, the same path as on laptop."),
+            "{note}"
+        );
+        assert!(!note.contains("(was"), "{note}");
+    }
+
+    #[test]
     fn the_note_says_what_should_re_arm_and_what_did_not_move() {
         let rec = AgentMove::new("m1", "s", MoveSide::Target, "laptop");
         let mut m = manifest();
-        let note = resume_note("mini-1", &m, &rec, Path::new("/Users/me/code/demo"));
+        let note = resume_note("mini-1", &m, &rec, Path::new("/Users/me/code/demo"), None);
         assert!(
             note.contains(
                 "Your schedules should re-arm: `*/5 * * * *` check CI; `0 9 * * *` standup \
@@ -1044,7 +1887,7 @@ mod tests {
         }];
         m.extra.wakeup_pending = true;
         m.extra.stashes = 2;
-        let note = resume_note("mini-1", &m, &rec, Path::new("/Users/me/code/demo"));
+        let note = resume_note("mini-1", &m, &rec, Path::new("/Users/me/code/demo"), None);
         assert!(
             note.contains(
                 "You cancelled these schedules while winding down; re-create them with \

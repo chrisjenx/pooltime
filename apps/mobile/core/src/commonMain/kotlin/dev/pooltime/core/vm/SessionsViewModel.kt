@@ -1,10 +1,20 @@
 package dev.pooltime.core.vm
 
+import dev.pooltime.core.model.modelPill
+
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.pooltime.core.outbox.KeptNote
+import dev.pooltime.core.outbox.Outbox
+import dev.pooltime.core.outbox.keptNotes
+import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.ServerCapability
+import dev.pooltime.core.repo.Dismissals
 import dev.pooltime.core.repo.Link
+import dev.pooltime.core.proto.UpdateProblem
 import dev.pooltime.core.repo.ProfileFilterStore
+import dev.pooltime.core.repo.UpdateNoticeStore
 import dev.pooltime.core.sessions.ProfileCount
 import dev.pooltime.core.sessions.ProfileFilter
 import dev.pooltime.core.sessions.cycleFilter
@@ -15,6 +25,8 @@ import dev.pooltime.core.sessions.showsSwitcher
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.sessions.Counts
 import dev.pooltime.core.sessions.Filter
+import dev.pooltime.core.sessions.Group
+import dev.pooltime.core.sessions.groupKey
 import dev.pooltime.core.sessions.Section
 import dev.pooltime.core.sessions.ViewMode
 import dev.pooltime.core.sessions.counts
@@ -28,6 +40,7 @@ import dev.pooltime.core.sessions.sections
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -54,6 +67,8 @@ data class SessionsUi(
     val refreshing: Boolean = false,
     val machinesOnline: Int = 0,
     val machinesTotal: Int = 0,
+    /** Every machine, for the machines sheet. */
+    val machines: List<MachineInfo> = emptyList(),
     /** Showing the device's cached snapshot until the server answers. */
     val cached: Boolean = false,
     /** Unix ms of the snapshot shown (for measuring push-to-screen latency). */
@@ -68,19 +83,36 @@ data class SessionsUi(
     val tagRows: Boolean = false,
     /** The offline rows' marks (machine, since when, or reconnecting), by session id. */
     val offline: Map<String, OfflineMark> = emptyMap(),
+    /** Model pills of rows whose model is off their profile's default ([modelPill]), by session id. */
+    val modelPills: Map<String, String> = emptyMap(),
+    /** The server keeps automated tags, so rows offer to set them. */
+    val canAutomate: Boolean = false,
+    /** An update that failed, until dismissed on this device. */
+    val updateProblem: UpdateProblem? = null,
 )
+
+private val AUTOMATED_KEY = groupKey(Group.Automated)
 
 private data class ListPrefs(
     val mode: ViewMode = ViewMode.State,
     val query: String = "",
-    val collapsed: Set<String> = emptySet(),
+    val collapsed: Set<String> = setOf(AUTOMATED_KEY),
     val refreshing: Boolean = false,
 )
 
 /** What the user changes, applied at once even while the list is frozen: grouping, search, folds, profile. */
 private data class ListKey(val mode: ViewMode, val query: String, val collapsed: Set<String>, val filter: ProfileFilter)
 
-class SessionsViewModel(private val repo: SessionsRepository, private val profileFilter: ProfileFilterStore) : ViewModel() {
+class SessionsViewModel(
+    private val repo: SessionsRepository,
+    private val profileFilter: ProfileFilterStore,
+    private val updateNotice: UpdateNoticeStore,
+    outbox: Outbox? = null,
+) : ViewModel() {
+    /** What each session's row says of messages sent to it that this device still keeps. */
+    val kept: StateFlow<Map<String, KeptNote>> = (outbox?.messages ?: MutableStateFlow(emptyList()))
+        .map(::keptNotes).stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
     private val prefs = MutableStateFlow(ListPrefs())
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
 
@@ -93,7 +125,7 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
     private var shown: List<Section> = emptyList()
     private var shownFor: ListKey? = null
 
-    val ui: StateFlow<SessionsUi> = combine(repo.state, prefs, holding, profileFilter.filter) { s, p, hold, chosen ->
+    val ui: StateFlow<SessionsUi> = combine(repo.state, prefs, holding, profileFilter.filter, updateNotice.dismissed) { s, p, hold, chosen, dismissed ->
         val all = s.snapshot
         val profiles = all?.let(::profileCounts).orEmpty()
         val filter = effectiveFilter(chosen, profiles)
@@ -105,6 +137,8 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
         val secs = freeze(shown, fresh, frozen = hold && key == shownFor)
         shown = secs
         shownFor = key
+        // A search looks inside the Automated group, folded or not.
+        val folds = if (Filter.parse(p.query).isEmpty) p.collapsed else p.collapsed - AUTOMATED_KEY
         SessionsUi(
             sections = secs,
             counts = snap?.let(::counts) ?: Counts(),
@@ -113,10 +147,11 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
             loaded = snap != null,
             mode = p.mode,
             query = p.query,
-            collapsed = p.collapsed,
+            collapsed = folds,
             refreshing = p.refreshing,
             machinesOnline = snap?.machines?.count { it.online } ?: 0,
             machinesTotal = snap?.machines?.size ?: 0,
+            machines = snap?.machines.orEmpty(),
             cached = s.cached,
             updatedAt = s.updatedAt,
             profiles = profiles,
@@ -124,6 +159,9 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
             showSwitcher = showsSwitcher(profiles),
             tagRows = filter == ProfileFilter.All && showsSwitcher(profiles),
             offline = offlineMarks(snap),
+            modelPills = snap?.let { sn -> secs.flatMap { it.sessions }.mapNotNull { s -> modelPill(s, sn)?.let { s.sessionId to it } }.toMap() }.orEmpty(),
+            canAutomate = ServerCapability.AUTOMATED in all?.serverCapabilities.orEmpty(),
+            updateProblem = all?.updateProblem?.takeIf { UpdateNoticeStore.id(it) != dismissed },
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionsUi())
 
@@ -170,6 +208,8 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
             }
         }
     }
+
+    fun dismissUpdate(p: UpdateProblem) = updateNotice.dismiss(p)
 
     fun setMode(m: ViewMode) = prefs.update { it.copy(mode = m) }
     fun setQuery(q: String) = prefs.update { it.copy(query = q) }
@@ -219,6 +259,24 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
     fun togglePin(s: FleetSession) {
         if (!refused(s)) act(if (s.pinned) "Unpinned ${s.name}" else "Pinned ${s.name}") { repo.pin(s.sessionId, !s.pinned) }
     }
+
+    fun toggleAutomated(s: FleetSession) {
+        val on = s.automated == null
+        if (!refused(s)) act(if (on) "Marked ${s.name} automated" else "${s.name} is yours again") { repo.setAutomated(s.sessionId, on) }
+    }
+
+    /** The flag dismissed in the list, while it can be taken back. */
+    val dismissed: StateFlow<Dismissals.Held?> = repo.dismissals.heldBy(this).stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** Why a dismissal was refused (the flag is back). */
+    val refusedDismissals: Flow<String> = repo.dismissals.refused
+
+    fun dismissFlag(s: FleetSession) = repo.dismissals.dismiss(s, by = this)
+
+    fun undoDismiss() = repo.dismissals.undo(by = this)
+
+    /** The list is left: what was dismissed in it goes now. */
+    fun sendDismissed() = repo.dismissals.sendNow(by = this)
 
     fun stop(s: FleetSession) {
         if (!refused(s)) act("Stopped ${s.name}") { repo.stopSession(s.sessionId) }

@@ -11,6 +11,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::conversation::Ids;
+
 /// One entry of `scheduled_tasks.json`. Fields this version doesn't name are kept as they are.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DurableTask {
@@ -72,16 +74,20 @@ fn id_of(task: &Value) -> Option<&str> {
     task.get("id").and_then(|i| i.as_str())
 }
 
-/// The durable crons in `project` that `session_id` created (none when the file is missing or
-/// unreadable).
-pub fn take_for(project: &Path, session_id: &str) -> Vec<DurableTask> {
+/// The durable crons in `project` that the session `ids` created, under any of its ids (none
+/// when the file is missing or unreadable).
+pub fn take_for(project: &Path, ids: &Ids) -> Vec<DurableTask> {
     let Ok(Some(file)) = load(project) else {
         return Vec::new();
     };
     file.tasks
         .into_iter()
         .filter_map(|t| serde_json::from_value::<DurableTask>(t).ok())
-        .filter(|t| t.created_by_session_id.as_deref() == Some(session_id))
+        .filter(|t| {
+            t.created_by_session_id
+                .as_deref()
+                .is_some_and(|s| ids.has(s))
+        })
         .collect()
 }
 
@@ -110,12 +116,12 @@ pub fn places(cwd: &Path, top: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The durable crons `session_id` created in any of `places`, each with the folder whose file
+/// The durable crons the session `ids` created in any of `places`, each with the folder whose file
 /// holds it; an id in two files counts once (the first).
-pub fn take_from(places: &[PathBuf], session_id: &str) -> Vec<(PathBuf, DurableTask)> {
+pub fn take_from(places: &[PathBuf], ids: &Ids) -> Vec<(PathBuf, DurableTask)> {
     let mut out: Vec<(PathBuf, DurableTask)> = Vec::new();
     for p in places {
-        for t in take_for(p, session_id) {
+        for t in take_for(p, ids) {
             if !out.iter().any(|(_, o)| o.id == t.id) {
                 out.push((p.clone(), t));
             }
@@ -178,6 +184,10 @@ mod tests {
 
     const SID: &str = "8e1b4946-9a00-4707-9744-fc42659b67c7";
 
+    fn only(sid: &str) -> Ids {
+        Ids::of(Path::new("/nowhere"), None, sid).unwrap()
+    }
+
     fn entry(id: &str, sid: &str) -> Value {
         json!({
             "id": id,
@@ -214,12 +224,12 @@ mod tests {
             json!({"tasks": [entry("8a662eff", SID), entry("feed0001", "other-session"),
                              entry("feed0002", SID)]}),
         );
-        let mine = take_for(&src, SID);
+        let mine = take_for(&src, &only(SID));
         assert_eq!(
             mine.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
             ["8a662eff", "feed0002"]
         );
-        assert_eq!(take_for(&dst, SID), Vec::new(), "no file, nothing");
+        assert_eq!(take_for(&dst, &only(SID)), Vec::new(), "no file, nothing");
 
         // The target already has one of its own, and a stale copy of a moved one.
         put(
@@ -310,7 +320,7 @@ mod tests {
             &repo,
             json!({"tasks": [entry("c-main", SID), entry("x", "other")]}),
         );
-        let got = take_from(&places, SID);
+        let got = take_from(&places, &only(SID));
         let ids: Vec<(&Path, &str)> = got
             .iter()
             .map(|(p, t)| (p.as_path(), t.id.as_str()))
@@ -340,7 +350,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         std::fs::write(file_of(tmp.path()), "{not json").unwrap();
-        assert!(take_for(tmp.path(), SID).is_empty());
+        assert!(take_for(tmp.path(), &only(SID)).is_empty());
         assert!(write_into(tmp.path(), &[], tmp.path()).is_err());
         assert!(remove_from(tmp.path(), &["x".into()]).is_err());
         assert_eq!(std::fs::read(file_of(tmp.path())).unwrap(), b"{not json");

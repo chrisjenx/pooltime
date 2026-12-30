@@ -1,17 +1,30 @@
 //! The fleet server: JSON over HTTPS under `/fleet/v1`, an in-memory registry of what the agents
 //! report, and the TLS accept loop.
 
-pub mod assistant;
 pub mod auth;
+pub mod automated;
+pub mod covers;
+pub mod local_pool;
+pub mod machines;
 pub mod mcp;
 pub mod moves;
+pub mod needs_you;
+pub mod notices;
+pub mod old_assistant;
 pub mod peers;
+pub mod pin_order;
 pub mod placement;
+pub mod prompt_counts;
 pub mod push;
 pub mod registry;
 pub mod remote_update;
+pub mod removals;
+pub mod rename;
+pub mod rollout;
 pub mod routes;
+pub mod ssh;
 pub mod sync;
+pub mod told_news;
 pub mod transcripts;
 pub mod tunnel;
 pub mod update;
@@ -31,10 +44,9 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
-use self::assistant::Assistant;
 use self::auth::{FleetAuth, Role};
 use self::registry::{EnqueueError, Registry};
-use crate::config::{AssistantCfg, FleetCfg};
+use crate::config::FleetCfg;
 use crate::fleet::proto::{Command, CommandResult, Snapshot};
 use crate::fleet::tls;
 
@@ -55,15 +67,14 @@ pub struct Settings {
     pub sse_keepalive: Duration,
     /// `[fleet.push]`: remote push notifications.
     pub push: crate::config::PushCfg,
-    /// `[fleet.assistant]`: the supervising assistant. Off by default.
-    pub assistant: AssistantCfg,
-    /// The assistant's folder (rules files, `decisions.md`), beside the `fleet.db` whose tables
-    /// it shares. `None`: no assistant, whatever `assistant` says.
-    pub assistant_dir: Option<PathBuf>,
     /// Uploads from views to sessions' machines; `None` takes none.
     pub uploads: Option<uploads::UploadSettings>,
     /// `[fleet.weights]` as the server started.
     pub weights: placement::Weights,
+    /// `[fleet] start_on` as the server started.
+    pub start_on: crate::fleet::proto::StartOn,
+    /// `[fleet.machines]` as the server started; `None`: it can't be read.
+    pub machines: Option<weights::Machines>,
     /// `fleet.db`, where what projects cost is sampled for weight suggestions. `None`: none.
     pub fleet_db: Option<PathBuf>,
     /// The pool's paths, whose `config.toml` holds `[fleet.weights]` (re-read when it changes,
@@ -79,9 +90,14 @@ pub struct Settings {
     /// The fleet dir holding `mcp.db` (the MCP sign-in broker). `None`: no broker (its routes
     /// answer 404).
     pub mcp_dir: Option<PathBuf>,
+    /// Profiles no machine may adopt MCP sign-ins into (`[fleet] mcp_adopt_refuse`), besides
+    /// the work profile, always refused.
+    pub adopt_refused_profiles: Vec<String>,
     /// The fleet dir holding the update policy and the machines' versions ([`update`]).
     /// `None`: the default policy, versions kept in memory only.
     pub update_dir: Option<PathBuf>,
+    /// How long after its start the server gives the first machine its turn to update.
+    pub first_turn_after: Duration,
     /// How this server updates its own host for `pooltime fleet update`. `None`: it can't
     /// (`POST /fleet/v1/update` answers `blocked`).
     pub update_starter: Option<remote_update::StarterRef>,
@@ -94,6 +110,22 @@ pub struct Settings {
     /// still offline after a restart are listed with them ([`registry::Known`]). `None`: kept
     /// in memory only.
     pub known_dir: Option<PathBuf>,
+    /// A standalone server's pool, on its own host or over https: machines' inference is
+    /// forwarded there ([`local_pool`]). A server inside a pool uses that pool instead.
+    pub local_pool: Option<Arc<local_pool::LocalPool>>,
+    /// The pooltime home whose client keys ([`crate::client_keys`]) may use the inference relay.
+    /// `None`: none may.
+    pub keys_home: Option<PathBuf>,
+    /// Names machines reach this host by (advertised names, the bind address), for the pool
+    /// URLs a machine's profiles may use ([`local_pool::relay_names`]).
+    pub relay_hosts: Vec<String>,
+    /// The pool's network URL as machines were given it, when not `inference_url` (a
+    /// standalone server reads `[fleet] inference_url` from `config.toml` for this only).
+    pub relay_url_hint: Option<String>,
+    /// Machines' inference being relayed now (answers included), so stopping waits for it.
+    pub relays_in_flight: InFlight,
+    /// Port tunnels, attach streams and SSH connections being paired or open.
+    pub pairings: tunnel::Pairings,
 }
 
 /// The default server URL and trust a join code made by the server itself carries, the same
@@ -220,21 +252,118 @@ impl Default for Settings {
             inference_url: None,
             sse_keepalive: SSE_KEEPALIVE,
             push: Default::default(),
-            assistant: AssistantCfg::default(),
-            assistant_dir: None,
             uploads: None,
             weights: placement::Weights::new(),
+            start_on: Default::default(),
+            machines: Some(Default::default()),
             fleet_db: None,
             config: None,
             join: None,
             sync_dir: None,
             mcp_dir: None,
+            adopt_refused_profiles: Vec::new(),
             update_dir: None,
+            first_turn_after: rollout::FIRST_AFTER,
             update_starter: None,
             moves_dir: None,
             move_timing: moves::MoveTiming::default(),
             known_dir: None,
+            local_pool: None,
+            keys_home: None,
+            relay_hosts: Vec::new(),
+            relay_url_hint: None,
+            relays_in_flight: InFlight::default(),
+            pairings: tunnel::Pairings::default(),
         }
+    }
+}
+
+/// Requests in flight, counted until their answer's body ends or is dropped; and whether new
+/// ones are still taken.
+#[derive(Clone, Debug, Default)]
+pub struct InFlight {
+    count: Arc<std::sync::atomic::AtomicUsize>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl InFlight {
+    /// One more request, until the guard is dropped.
+    pub fn enter(&self) -> InFlightGuard {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InFlightGuard(self.count.clone())
+    }
+
+    pub fn count(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Take no new request from now on (the pool this server runs in is stopping): those in
+    /// flight finish.
+    pub fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Take new requests again (a stop that didn't happen).
+    pub fn reopen(&self) {
+        self.closed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait until none is in flight.
+    pub async fn idle(&self) {
+        while self.count() > 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// One request of an [`InFlight`].
+#[derive(Debug)]
+pub struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl InFlightGuard {
+    /// `body`, holding this guard until it ends or is dropped.
+    pub fn hold(self, body: axum::body::Body) -> axum::body::Body {
+        axum::body::Body::new(HeldBody {
+            inner: body,
+            _guard: self,
+        })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A body owning an [`InFlightGuard`]; frames, size hints and trailers pass through.
+struct HeldBody {
+    inner: axum::body::Body,
+    _guard: InFlightGuard,
+}
+
+impl http_body::Body for HeldBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -244,23 +373,35 @@ pub struct FleetState {
     /// The pool this server runs in (admins' pool calls).
     pub pool: Arc<std::sync::OnceLock<Pool>>,
     registry: Mutex<Registry>,
+    /// Removals of sessions that can't be reached. Locked before the registry.
+    removals: Mutex<removals::RemovalStore>,
     changed: watch::Sender<u64>,
     /// Live transcript batches for the views streaming a session.
     pub transcripts: transcripts::Hubs,
     /// Push notifications ([`FleetState::start_push`]).
     pub push: push::Push,
-    /// Port tunnels being paired or open.
-    tunnels: Mutex<tunnel::Tunnels>,
+    /// Whether the owner is at a view ([`push::presence`]): pushes wait while they are.
+    pub presence: push::presence::Presence,
     /// Files views upload for sessions' machines; `None` when this server takes none.
     pub uploads: Option<uploads::Uploads>,
-    /// The supervising assistant; `None` when it is off.
-    pub assistant: Option<Arc<Assistant>>,
-    /// [`FleetState::snapshot_json`] with the assistant's brief.
-    assistant_json: Mutex<Option<BriefedJson>>,
+    /// [`FleetState::snapshot_json`] with what the registry's lacks.
+    whole_json: Mutex<Option<WholeJson>>,
     /// `[fleet.weights]`, re-read when `config.toml` changes.
     weights_file: Mutex<weights::WeightsFile>,
     /// What projects cost, for weight suggestions; `None` without a `fleet.db`.
     pub weight_store: Option<weights::WeightStore>,
+    /// The tags of automated sessions; `None` without a `fleet.db` (kept in memory only).
+    automated: Option<automated::AutomatedStore>,
+    /// The flags of sessions that need the owner; `None` without a `fleet.db` (kept in memory
+    /// only). Its lock is held over every change of one.
+    needs_you: Mutex<Option<needs_you::NeedsYouStore>>,
+    /// `None` without a `fleet.db`: nothing is counted.
+    prompt_counts: Option<prompt_counts::PromptCountStore>,
+    /// The order of pinned sessions; `None` without a `fleet.db` (kept in memory only). Its lock
+    /// is held over every change of the order.
+    pins: Mutex<Option<pin_order::PinOrderStore>>,
+    /// The sessions the owner untagged ([`FleetState::tag_by_owner`]).
+    owned: Mutex<std::collections::HashSet<String>>,
     /// When each machine was last sampled for it.
     sampled: Mutex<std::collections::HashMap<String, Instant>>,
     /// Machine join codes each admin made lately ([`JOIN_CODE_LIMIT`]).
@@ -275,10 +416,17 @@ pub struct FleetState {
     versions: Mutex<update::VersionBook>,
     /// Peer messages each machine sent lately ([`peers::RateLimit`]).
     peer_sends: Mutex<peers::RateLimit>,
-    /// `fleet_start`'s rate limits and running sessions ([`peers::Starts`]).
+    /// A test holds the limiter's clock still, so no token refills however slow the machine is.
+    #[cfg(test)]
+    peer_clock: Mutex<Option<Instant>>,
+    /// Each machine's `fleet_start` calls lately ([`peers::Starts`]).
     fleet_starts: Mutex<peers::Starts>,
     /// `pooltime fleet update`: the host's update and the nudge.
-    pub remote_update: remote_update::RemoteUpdate,
+    pub remote_update: Arc<remote_update::RemoteUpdate>,
+    /// Which machine may go to the fleet's version now.
+    rollout: Mutex<rollout::Rollout>,
+    /// When this server process started.
+    started: Instant,
     /// Sessions being moved between machines ([`moves`]).
     moves: Mutex<moves::MoveStore>,
 }
@@ -289,9 +437,14 @@ pub struct FleetState {
 pub const JOIN_CODE_LIMIT: usize = 10;
 pub const JOIN_CODE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
-/// A snapshot's JSON with the assistant's brief: the registry's JSON it was made from, the
-/// brief's version, and the result.
-type BriefedJson = (Arc<str>, u64, Arc<str>);
+/// A snapshot's JSON with `owner_active` and the failed update: the registry's JSON it was made
+/// from, those two, and the result.
+type WholeJson = (
+    Arc<str>,
+    bool,
+    Option<crate::fleet::proto::UpdateProblem>,
+    Arc<str>,
+);
 
 /// Why [`FleetState::call`] got no answer.
 #[derive(Debug, PartialEq, Eq)]
@@ -353,6 +506,7 @@ impl FleetState {
             });
         let mut registry = Registry::new(settings.stale_after);
         registry.set_weights(settings.weights.clone());
+        registry.set_start_on(settings.start_on);
         let weight_store = settings.fleet_db.as_deref().and_then(|db| {
             weights::WeightStore::open(db)
                 .map_err(|e| {
@@ -360,10 +514,65 @@ impl FleetState {
                 })
                 .ok()
         });
+        let mut owned = std::collections::HashSet::new();
+        let automated = settings.fleet_db.as_deref().and_then(|db| {
+            automated::AutomatedStore::open(db)
+                .and_then(|store| {
+                    for (id, tag) in store.all()? {
+                        registry.set_automated(&id, Some(tag));
+                    }
+                    owned.extend(store.owned()?);
+                    Ok(store)
+                })
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "automated tags won't outlast a restart: fleet.db");
+                })
+                .ok()
+        });
+        let needs_you = settings.fleet_db.as_deref().and_then(|db| {
+            needs_you::NeedsYouStore::open(db)
+                .and_then(|store| {
+                    for (id, flag) in store.all()? {
+                        registry.set_needs_you(&id, Some(flag));
+                    }
+                    for (id, shell) in store.dismissed()? {
+                        registry.dismiss_shell(&id, &shell);
+                    }
+                    for (id, flag) in store.told()? {
+                        registry.tell_flags(&id, &[flag]);
+                    }
+                    registry.set_news(store.news()?);
+                    Ok(store)
+                })
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "needs-you flags won't outlast a restart: fleet.db");
+                })
+                .ok()
+        });
+        let prompt_counts = settings.fleet_db.as_deref().and_then(|db| {
+            prompt_counts::PromptCountStore::open(db)
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "permission prompts are not counted: fleet.db");
+                })
+                .ok()
+        });
+        let pins = settings.fleet_db.as_deref().and_then(|db| {
+            pin_order::PinOrderStore::open(db)
+                .and_then(|store| {
+                    registry.set_pin_order(store.load()?);
+                    Ok(store)
+                })
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "the order of pins won't outlast a restart: fleet.db");
+                })
+                .ok()
+        });
         let weights_file = weights::WeightsFile::new(
             settings.config.as_ref().map(|p| p.config.clone()),
             settings.weights.clone(),
-        );
+        )
+        .starting_on(settings.start_on)
+        .with_machines(settings.machines.clone());
         if uploads.is_some() {
             registry.advertise(crate::fleet::proto::server_capability::UPLOADS);
         }
@@ -389,18 +598,25 @@ impl FleetState {
         }
         let update_policy = update::PolicyFile::new(settings.update_dir.clone());
         let versions = update::VersionBook::open(settings.update_dir.as_deref());
-        let remote_update = remote_update::RemoteUpdate::new(
+        let rollout = rollout::Rollout::open(settings.update_dir.as_deref());
+        let remote_update = Arc::new(remote_update::RemoteUpdate::new(
             settings.update_dir.clone(),
             settings.update_starter.as_ref().map(|s| s.0.clone()),
             crate::version::Version::parse(env!("CARGO_PKG_VERSION")).expect("own version"),
-        );
+        ));
         if let Some(known) = settings.known_dir.as_deref().and_then(load_known) {
             registry.restore(known, Instant::now());
         }
         let moves = moves::MoveStore::open(settings.moves_dir.as_deref());
         registry.set_moves(moves.overlay(std::time::SystemTime::now()));
+        let removals = removals::RemovalStore::open(settings.moves_dir.as_deref());
+        registry.set_removed(removals.ids());
         registry.advertise(crate::fleet::proto::server_capability::MOVE);
-        Arc::new(FleetState {
+        registry.advertise(crate::fleet::proto::server_capability::MOVE_CHECK);
+        registry.advertise(crate::fleet::proto::server_capability::PROMPT_ANSWERS);
+        let state = Arc::new(FleetState {
+            rollout: Mutex::new(rollout),
+            started: Instant::now(),
             remote_update,
             moves: Mutex::new(moves),
             update_policy: Mutex::new(update_policy),
@@ -408,23 +624,41 @@ impl FleetState {
             auth,
             pool,
             uploads,
-            push: push::Push::from_cfg(&settings.push),
+            push: push::Push::from_cfg(&settings.push).keep_news_in(settings.fleet_db.as_deref()),
+            presence: Default::default(),
             registry: Mutex::new(registry),
-            assistant: Assistant::from_settings(&settings).map(Arc::new),
-            assistant_json: Mutex::new(None),
+            removals: Mutex::new(removals),
+            whole_json: Mutex::new(None),
             join_codes: Mutex::default(),
             settings,
             changed: watch::channel(0).0,
             transcripts: Default::default(),
-            tunnels: Default::default(),
             weights_file: Mutex::new(weights_file),
             weight_store,
+            automated,
+            needs_you: Mutex::new(needs_you),
+            prompt_counts,
+            pins: Mutex::new(pins),
+            owned: Mutex::new(owned),
             sampled: Default::default(),
             sync,
             mcp,
             peer_sends: Mutex::default(),
+            #[cfg(test)]
+            peer_clock: Mutex::new(None),
             fleet_starts: Mutex::default(),
-        })
+        });
+        state.finish_renames();
+        state
+    }
+
+    /// The time the peer-send limiter reads: `now`, but in a test that holds the clock, that one.
+    fn peer_clock(&self, now: Instant) -> Instant {
+        #[cfg(test)]
+        if let Some(held) = *self.peer_clock.lock().unwrap_or_else(|e| e.into_inner()) {
+            return held;
+        }
+        now
     }
 
     /// Sample what `machine`'s working sessions cost now (at most once per
@@ -450,7 +684,7 @@ impl FleetState {
             let w = reg.weights().clone();
             let samples = reg
                 .report_of(machine)
-                .map(|r| weights::samples(&w, r))
+                .map(|r| weights::samples(&w, r, &|s| reg.is_light(s)))
                 .unwrap_or_default();
             (samples, w)
         };
@@ -498,27 +732,108 @@ impl FleetState {
             .as_ref()
             .context("this fleet server has no config.toml to write")?;
         weights::write(paths, project, weight)?;
-        let mut f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
-        f.forget();
-        let (w, _) = f.current();
-        self.registry().set_weights(w.clone());
+        self.reread_config();
         Ok(())
     }
 
-    /// Bring the registry's project weights up to date with `config.toml`.
+    /// Set `[fleet] start_on` in `config.toml` and use it at once.
+    pub fn set_start_on(&self, on: crate::fleet::proto::StartOn) -> anyhow::Result<()> {
+        let paths = self
+            .settings
+            .config
+            .as_ref()
+            .context("this fleet server has no config.toml to write")?;
+        weights::write_start_on(paths, on)?;
+        self.reread_config();
+        self.bump();
+        Ok(())
+    }
+
+    /// [`FleetState::refresh_weights`] of a file just written, whatever its modification time.
+    fn reread_config(&self) {
+        self.weights_file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget();
+        self.refresh_weights();
+    }
+
+    /// Bring the registry's project weights and `start_on` up to date with `config.toml`.
     pub fn refresh_weights(&self) {
         let mut f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
         let (w, changed) = f.current();
         if changed {
-            tracing::info!(projects = w.len(), "fleet weights reloaded");
-            self.registry().set_weights(w.clone());
+            tracing::info!(
+                projects = w.len(),
+                "fleet weights, start_on and machines reloaded"
+            );
+            let w = w.clone();
+            let mut reg = self.registry();
+            reg.set_weights(w);
+            reg.set_start_on(f.start_on());
         }
+    }
+
+    /// The cleanup times `config.toml` sets for `machine`, as it is now; `None` when that can't be
+    /// told.
+    pub fn cleanup_times(&self, machine: &str) -> Option<crate::fleet::proto::CleanupTimes> {
+        // Before the file: a rename that ends in between has moved them there.
+        let renames = self.auth.unfinished_renames().ok()?;
+        self.refresh_weights();
+        let f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
+        let all = f.machines()?;
+        // They still stand under the name it had.
+        let under_old = |(old, new): &(String, String)| new == machine && all.contains_key(old);
+        if renames.iter().any(under_old) {
+            return None;
+        }
+        Some(
+            all.get(machine)
+                .map(|m| m.cleanup.valid())
+                .unwrap_or_default(),
+        )
     }
 
     /// Start sending push notifications for session changes, when `[fleet.push]` is on and its
     /// service account loaded. Needs a tokio runtime.
     pub fn start_push(self: &Arc<Self>) {
+        self.start_presence_watch();
+        self.start_rollout_watch();
         push::spawn(self);
+    }
+
+    /// Whether the owner is at a view now ([`push::presence::Presence::active`]).
+    pub fn owner_active(&self) -> bool {
+        self.presence
+            .active(Instant::now(), self.settings.push.idle_after)
+    }
+
+    /// A view reported presence: wake the snapshot's subscribers (and the push loop) when that
+    /// makes the owner active, or no longer.
+    pub fn presence_report(&self, principal: &str, r: push::presence::Report) {
+        let now = Instant::now();
+        self.presence
+            .report(principal, &r, now, self.settings.push.idle_after);
+        self.check_presence(now);
+    }
+
+    fn check_presence(&self, now: Instant) {
+        let (_, flipped) = self.presence.flipped(now, self.settings.push.idle_after);
+        if flipped {
+            self.bump();
+        }
+    }
+
+    /// The owner goes idle without any report (the cool-off ran out): notice it now and then.
+    fn start_presence_watch(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(PRESENCE_TICK).await;
+                let Some(state) = weak.upgrade() else { return };
+                state.check_presence(Instant::now());
+            }
+        });
     }
 
     /// Delete expired uploads and move packs now and then (each upload call sweeps too), so a
@@ -541,29 +856,48 @@ impl FleetState {
 
     /// Drop machines whose machine token was revoked (`pooltime server revoke` writes the
     /// database from another process) from the snapshot. Returns whether any went.
-    pub fn forget_revoked(&self) -> bool {
-        let live = match self.auth.active_names(Role::Machine) {
-            Ok(live) => live,
-            Err(e) => {
-                tracing::warn!("listing live machine tokens failed: {e:#}");
-                return false;
+    pub fn forget_revoked(self: &Arc<Self>) -> bool {
+        // An old copy kept on a machine that left: nothing there to remove any more.
+        self.forget_kept_on_gone();
+        let gone = {
+            let mut registry = self.registry();
+            // Read with the registry held: a rename changes both at once.
+            match self.auth.active_names(Role::Machine) {
+                Ok(live) => registry.retain_machines(|name| live.contains(name)),
+                Err(e) => {
+                    tracing::warn!("listing live machine tokens failed: {e:#}");
+                    return false;
+                }
             }
         };
-        let gone = self.registry().retain_machines(|name| live.contains(name));
         if gone {
             self.bump();
         }
         gone
     }
 
-    /// Check for revoked machines now and then. Needs a tokio runtime.
+    /// Close port tunnels, attach streams and SSH connections whose machine or asker lost its
+    /// token (`pooltime server revoke`), on both sides. How many.
+    pub fn close_revoked_pairings(&self) -> usize {
+        self.settings.pairings.close_revoked(&self.auth)
+    }
+
+    /// Check for revoked machines now and then. Needs a tokio runtime. What is joined may outlast
+    /// this state ([`tunnel::Pairings`]): its tokens are checked until the last one ends.
     pub fn start_revoked_sweeps(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
+        let (pairings, auth) = (self.settings.pairings.clone(), self.auth.clone());
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(REVOKED_SWEEP).await;
-                let Some(state) = weak.upgrade() else { return };
-                state.forget_revoked();
+                match weak.upgrade() {
+                    Some(state) => {
+                        state.forget_revoked();
+                    }
+                    None if pairings.lock().is_empty() => return,
+                    None => {}
+                }
+                pairings.close_revoked(&auth);
             }
         });
     }
@@ -657,8 +991,12 @@ impl FleetState {
         self.registry.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn removals(&self) -> MutexGuard<'_, removals::RemovalStore> {
+        self.removals.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn tunnels(&self) -> MutexGuard<'_, tunnel::Tunnels> {
-        self.tunnels.lock().unwrap_or_else(|e| e.into_inner())
+        self.settings.pairings.lock()
     }
 
     /// Port tunnels being paired or open.
@@ -675,6 +1013,127 @@ impl FleetState {
         self.changed.send_modify(|v| *v += 1);
     }
 
+    /// Change the fleet's order of pinned sessions to what `f` makes of it and of the sessions
+    /// as their machines report them, and show it to every view.
+    fn change_pin_order<T>(
+        &self,
+        f: impl FnOnce(&[String], &[crate::fleet::proto::FleetSession]) -> Option<(Vec<String>, T)>,
+    ) -> anyhow::Result<Option<T>> {
+        let store = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        let made = {
+            let reg = self.registry();
+            f(reg.pin_order(), &reg.reported_sessions(Instant::now()))
+        };
+        let Some((order, out)) = made else {
+            return Ok(None);
+        };
+        if let Some(store) = store.as_ref() {
+            store.save(&order)?;
+        }
+        self.registry().set_pin_order(order);
+        self.bump();
+        Ok(Some(out))
+    }
+
+    /// Give the pins that have no place in the fleet's order yet the last ones.
+    pub fn settle_pins(&self) -> anyhow::Result<()> {
+        self.change_pin_order(|order, rows| Some((pin_order::settle(order, rows)?, ())))
+            .map(drop)
+    }
+
+    /// Move the pinned session `session_id` to place `to` of the fleet's order. `None` when it
+    /// is not pinned; else the place in its own machine's pin list that goes with it, when that
+    /// changes too.
+    pub fn move_pin(&self, session_id: &str, to: u32) -> anyhow::Result<Option<Option<u32>>> {
+        self.change_pin_order(|order, rows| {
+            pin_order::move_to(order, rows, session_id, to as usize)
+                .map(|m| (m.order, m.on_machine))
+        })
+    }
+
+    /// `session_id` was pinned or unpinned: pinned next, it goes last, as in Claude Code.
+    pub fn forget_pin_place(&self, session_id: &str) -> anyhow::Result<()> {
+        self.change_pin_order(|order, _| {
+            let mut order = order.to_vec();
+            let i = order.iter().position(|id| id == session_id)?;
+            order.remove(i);
+            Some((order, ()))
+        })
+        .map(drop)
+    }
+
+    /// Tag `session_id` automated, or (`None`) untag it, and show it to every view.
+    pub fn tag(
+        &self,
+        session_id: &str,
+        tag: Option<crate::fleet::proto::Automated>,
+    ) -> anyhow::Result<()> {
+        self.update_tag(session_id, |_, _| tag).map(drop)
+    }
+
+    /// Change `session_id`'s tag to what `f` makes of it, with no other change in between; `f`
+    /// also hears whether the owner made the session theirs ([`FleetState::tag_by_owner`]). The
+    /// tag it has now.
+    pub fn update_tag(
+        &self,
+        session_id: &str,
+        f: impl FnOnce(
+            Option<crate::fleet::proto::Automated>,
+            bool,
+        ) -> Option<crate::fleet::proto::Automated>,
+    ) -> anyhow::Result<Option<crate::fleet::proto::Automated>> {
+        let owned = self.owned();
+        self.update_tag_locked(&owned, session_id, f)
+    }
+
+    /// The owner tags `session_id` automated (keeping its hold), or untags it: then it stays
+    /// theirs, whatever a session says, until they tag it again.
+    pub fn tag_by_owner(&self, session_id: &str, on: bool) -> anyhow::Result<()> {
+        let mut owned = self.owned();
+        if let Some(store) = &self.automated {
+            store.set_owned(session_id, !on)?;
+        }
+        if on {
+            owned.remove(session_id);
+        } else {
+            owned.insert(session_id.to_owned());
+        }
+        self.update_tag_locked(&owned, session_id, |tag, _| {
+            on.then(|| tag.unwrap_or_default())
+        })
+        .map(drop)
+    }
+
+    /// The sessions the owner untagged. Its lock is held over every change of a tag.
+    fn owned(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.owned.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update_tag_locked(
+        &self,
+        owned: &std::collections::HashSet<String>,
+        session_id: &str,
+        f: impl FnOnce(
+            Option<crate::fleet::proto::Automated>,
+            bool,
+        ) -> Option<crate::fleet::proto::Automated>,
+    ) -> anyhow::Result<Option<crate::fleet::proto::Automated>> {
+        let old = self.registry().automated(session_id).cloned();
+        let new = f(old.clone(), owned.contains(session_id));
+        if new == old {
+            return Ok(new);
+        }
+        if let Some(store) = &self.automated {
+            match &new {
+                Some(t) => store.put(session_id, t)?,
+                None => store.delete(session_id)?,
+            }
+        }
+        self.registry().set_automated(session_id, new.clone());
+        self.bump();
+        Ok(new)
+    }
+
     /// Queue `command` for `machine` and wait up to `wait` for the agent's answer. The command is
     /// cancelled on timeout and also when this future is dropped (a caller that disconnected).
     /// Every command but a read wakes the `/events` streams.
@@ -687,8 +1146,8 @@ impl FleetState {
         self.call_with(machine, command, wait, true).await
     }
 
-    /// [`FleetState::call`] that never wakes the `/events` streams: the assistant's own peeks,
-    /// which change nothing a view shows.
+    /// [`FleetState::call`] that never wakes the `/events` streams: for a peek, which changes nothing
+    /// a view shows.
     pub(crate) async fn call_quietly(
         &self,
         machine: &str,
@@ -705,18 +1164,17 @@ impl FleetState {
         wait: Duration,
         wakes: bool,
     ) -> Result<CommandResult, CallError> {
-        // Reads (transcript pages, the 20 s transcript lease renewals, file lists) and the
-        // assistant's judge and compare runs, and peer traffic change nothing a view shows, so
-        // they do not wake every `/events` stream.
+        // Reads (transcript pages, the 20 s transcript lease renewals, files and file lists) and
+        // peer traffic change nothing a view shows, so they do not wake every `/events` stream.
         let reads = matches!(
             command,
             Command::Transcript { .. }
                 | Command::TranscriptWatch { .. }
                 | Command::ListFiles { .. }
+                | Command::ReadFile { .. }
                 | Command::RewindPoints { .. }
+                | Command::Prompts { .. }
                 | Command::Rewind { dry_run: true, .. }
-                | Command::Judge { .. }
-                | Command::Compare { .. }
                 | Command::Peers { .. }
                 | Command::PeerDeliver { .. }
         );
@@ -755,7 +1213,38 @@ impl FleetState {
         }
     }
 
+    /// Take `machine`'s answer to the queued command `id`; false when nobody waits for it. A new
+    /// session in it is listed at once (or a stopped one's early row goes): that wakes the views.
+    /// A removed session's needs-you flag goes, before whoever asked hears of it.
+    pub fn complete(&self, machine: &str, id: &str, result: CommandResult) -> bool {
+        let removed = self.registry().removing(machine, id);
+        if let Some(session_id) = removed.filter(|_| result.ok) {
+            if let Err(e) = self.forget_flag(&session_id) {
+                tracing::warn!("a removed session's needs-you flag: {e:#}");
+            }
+        }
+        let (done, changed) = {
+            let mut reg = self.registry();
+            let before = reg.version();
+            let done = reg.complete(machine, id, result, Instant::now());
+            (done, reg.version() != before)
+        };
+        if done && changed {
+            self.bump();
+        }
+        done
+    }
+
     /// The Claude Code profile ids `machine` last reported serving.
+    /// Whether `machine`'s last report says it takes the fleet's Bitwarden login (a Mac, not
+    /// light, not opted out). False before its first report, and from older agents.
+    pub fn takes_secrets_login(&self, machine: &str) -> bool {
+        self.registry()
+            .report_of(machine)
+            .and_then(|r| r.resources.secrets_login.as_ref().map(|l| l.takes))
+            .unwrap_or(false)
+    }
+
     pub fn reported_profiles(&self, machine: &str) -> Vec<String> {
         self.registry()
             .report_of(machine)
@@ -776,6 +1265,162 @@ impl FleetState {
         u
     }
 
+    /// Move the rollout on, and what it says of `machine` (none: only move it on), with the version
+    /// it goes by. Under `latest`, before GitHub has answered, everyone waits.
+    fn roll(
+        &self,
+        machine: Option<&str>,
+    ) -> Option<(
+        crate::fleet::proto::MachineInfo,
+        rollout::Told,
+        Option<crate::version::Version>,
+    )> {
+        let policy = self.update_policy();
+        let own = || crate::version::Version::parse(env!("CARGO_PKG_VERSION"));
+        let goal = match &policy {
+            update::Policy::Server => own(),
+            update::Policy::Pinned(v) => Some(v.clone()),
+            update::Policy::Latest => self.remote_update.latest_known(),
+        }
+        .map(|version| rollout::Goal {
+            version,
+            pinned: matches!(policy, update::Policy::Pinned(_)),
+        });
+        let now = Instant::now();
+        let (machines, turns) = {
+            let r = self.registry();
+            (r.machine_infos(now), r.running_turns(now))
+        };
+        let me = machine
+            .and_then(|n| machines.iter().find(|m| m.name == n))
+            .cloned();
+        let Some(goal) = goal else {
+            // A server that can't ask GitHub can't take turns: each finds the release itself.
+            if !self.remote_update.finds_releases() {
+                return me.map(|m| (m, rollout::Told::Go { hurry: None }, None));
+            }
+            let why = "the server doesn't know the newest release yet";
+            return me.map(|m| (m, rollout::Told::Wait(why.into()), None));
+        };
+        let now_ms = crate::util::now_ms();
+        let mut r = self.rollout();
+        let before = r.problem(&machines);
+        r.step(
+            &goal,
+            &machines,
+            &turns,
+            self.remote_update.nudge_ms(now_ms),
+            self.started.elapsed() >= self.settings.first_turn_after,
+            now_ms,
+        );
+        if r.problem(&machines) != before {
+            self.bump();
+        }
+        me.map(|m| {
+            let told = r.told(&goal, &m);
+            (m, told, Some(goal.version.clone()))
+        })
+    }
+
+    /// [`FleetState::fleet_update`] for one machine: while others have the turn, it is told the
+    /// version it runs, and why it waits.
+    pub fn fleet_update_for(&self, machine: &str) -> crate::fleet::proto::FleetUpdate {
+        let mut u = self.fleet_update();
+        match self.roll(Some(machine)) {
+            Some((_, rollout::Told::Go { hurry }, goal)) => {
+                u.nudge_ms = u.nudge_ms.or(hurry);
+                // `latest`: named, or each would find it by itself, in nobody's turn.
+                if let (crate::fleet::proto::TargetPolicy::Latest, Some(v)) = (u.policy, goal) {
+                    u.policy = crate::fleet::proto::TargetPolicy::Server;
+                    u.version = Some(v.to_string());
+                }
+            }
+            // One that doesn't say what it runs can't be told to stay there.
+            Some((m, _, _)) if m.pooltime_version.is_none() => {}
+            Some((m, rollout::Told::Wait(why), _)) => {
+                u.policy = crate::fleet::proto::TargetPolicy::Server;
+                u.version = m.pooltime_version;
+                u.nudge_ms = None;
+                u.waits = Some(why);
+            }
+            None => {}
+        }
+        u
+    }
+
+    /// Whose turn it is to update.
+    pub fn rollout_status(&self) -> crate::fleet::proto::RolloutStatus {
+        self.roll(None);
+        self.rollout().status()
+    }
+
+    fn rollout(&self) -> MutexGuard<'_, rollout::Rollout> {
+        self.rollout.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The update that failed, while it holds the others back.
+    pub fn update_problem(&self) -> Option<crate::fleet::proto::UpdateProblem> {
+        // The common case, without a list of every machine.
+        self.rollout().status().stopped?;
+        let machines = self.registry().machine_infos(Instant::now());
+        self.rollout().problem(&machines)
+    }
+
+    /// Move the rollout on now and then, also when no machine reports (the only one that did went
+    /// away in its update), and tell the owner's phone of a failure.
+    fn start_rollout_watch(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut again: Option<Instant> = None;
+            loop {
+                tokio::time::sleep(ROLLOUT_TICK).await;
+                let Some(state) = weak.upgrade() else { return };
+                state.roll(None);
+                // Machines get the time to report to a server that just started.
+                if state.started.elapsed() < state.settings.first_turn_after
+                    || again.is_some_and(|t| Instant::now() < t)
+                {
+                    continue;
+                }
+                let told = |p: &_| state.rollout().was_told(p);
+                let Some(p) = state.update_problem().filter(|p| !told(p)) else {
+                    continue;
+                };
+                // Held while the owner is at a view: asked again on the next tick.
+                match push::update_failed(&state, &p).await {
+                    Some(true) => state.rollout().set_told(&p),
+                    Some(false) => again = Some(Instant::now() + UPDATE_PUSH_AGAIN),
+                    None => {}
+                }
+            }
+        });
+    }
+
+    /// Whether machines' inference is relayed, and the URLs machines may know the pool by:
+    /// always for a server inside a pool; for a standalone one once its pool has answered
+    /// `/health`, and from then on while it runs (the pool restarting, or down for a while, is a
+    /// 502 through the relay, no worse than going direct: machines' profiles don't move back
+    /// and forth with it).
+    pub fn inference_relay(&self) -> (bool, Vec<String>) {
+        let port = match (self.pool.get(), &self.settings.local_pool) {
+            (Some(p), _) => p.host.rsplit(':').next().and_then(|p| p.parse().ok()),
+            (None, Some(l)) if l.answered() => l.port(),
+            _ => None,
+        };
+        let Some(port) = port else {
+            return (false, Vec::new());
+        };
+        let hint = self
+            .settings
+            .inference_url
+            .as_deref()
+            .or(self.settings.relay_url_hint.as_deref());
+        (
+            true,
+            local_pool::relay_names(&self.settings.relay_hosts, port, hint),
+        )
+    }
+
     /// The update policy now.
     pub fn update_policy(&self) -> update::Policy {
         self.update_policy
@@ -794,32 +1439,30 @@ impl FleetState {
 
     pub fn snapshot(&self) -> Snapshot {
         let mut snap = self.registry().snapshot(Instant::now());
-        if let Some(a) = &self.assistant {
-            a.annotate(&mut snap);
-        }
+        snap.owner_active = self.owner_active();
+        snap.update_problem = self.rollout().problem(&snap.machines);
         snap
     }
 
     /// [`FleetState::snapshot`] as JSON, serialized once per change for all subscribers.
     pub fn snapshot_json(&self) -> Arc<str> {
         let base = self.registry().snapshot_json(Instant::now());
-        let Some(a) = &self.assistant else {
+        let active = self.owner_active();
+        let problem = self.update_problem();
+        if !active && problem.is_none() {
             return base;
-        };
-        let version = a.version();
-        let mut cached = self
-            .assistant_json
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((from, v, json)) = &*cached {
-            if Arc::ptr_eq(from, &base) && *v == version {
+        }
+        let mut cached = self.whole_json.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((from, was_active, was, json)) = &*cached {
+            if Arc::ptr_eq(from, &base) && *was_active == active && *was == problem {
                 return json.clone();
             }
         }
-        let json: Arc<str> = serde_json::to_string(&self.snapshot())
-            .unwrap_or_default()
-            .into();
-        *cached = Some((base, version, json.clone()));
+        let mut snap = self.snapshot();
+        snap.owner_active = active;
+        snap.update_problem.clone_from(&problem);
+        let json: Arc<str> = serde_json::to_string(&snap).unwrap_or_default().into();
+        *cached = Some((base, active, problem, json.clone()));
         json
     }
 }
@@ -838,9 +1481,22 @@ pub struct Pool {
     pub mcp_full: bool,
 }
 
+/// How often a server moves the rollout on by itself.
+const ROLLOUT_TICK: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(5)
+};
+/// A failed update's alert that reached no phone is tried again after this.
+const UPDATE_PUSH_AGAIN: Duration = Duration::from_secs(5 * 60);
+
 const PORT_FILE: &str = "port";
 /// How often a running server looks for machines revoked by `pooltime server revoke`.
 const REVOKED_SWEEP: Duration = Duration::from_secs(15);
+/// How often a server that handed off looks whether its connections have ended.
+const LINGER_POLL: Duration = Duration::from_millis(500);
+/// How often a running server checks whether the owner's cool-off at the views ran out.
+const PRESENCE_TICK: Duration = Duration::from_secs(1);
 /// How often a running server deletes expired uploads and move packs.
 const UPLOAD_SWEEP: Duration = Duration::from_secs(60);
 
@@ -908,6 +1564,8 @@ pub struct Hosted {
     tls: Arc<rustls::ServerConfig>,
     settings: Settings,
     pool: Arc<std::sync::OnceLock<Pool>>,
+    /// Set to true by [`Hosted::linger`]: requests still being served end.
+    ended: Arc<watch::Sender<bool>>,
 }
 
 impl Hosted {
@@ -930,12 +1588,13 @@ impl Hosted {
             settings: Settings {
                 inference_url: cfg.inference_url.clone(),
                 push: cfg.push.clone(),
-                assistant: cfg.assistant.clone().bounded(),
-                assistant_dir: Some(fleet_dir.join("assistant")),
+                adopt_refused_profiles: cfg.mcp_adopt_refuse.clone(),
                 uploads: Some(uploads::UploadSettings::under(uploads::dir_under(
                     fleet_dir,
                 ))),
                 weights: crate::config::weight_map(&cfg.weights),
+                start_on: cfg.start_on,
+                machines: Some(cfg.machines.clone()),
                 fleet_db: Some(fleet_dir.join("fleet.db")),
                 sync_dir: Some(fleet_dir.to_path_buf()),
                 mcp_dir: Some(fleet_dir.to_path_buf()),
@@ -948,6 +1607,13 @@ impl Hosted {
                     .map(remote_update::StarterRef),
                 moves_dir: Some(fleet_dir.to_path_buf()),
                 known_dir: Some(fleet_dir.to_path_buf()),
+                keys_home: fleet_dir.parent().map(Path::to_path_buf),
+                relay_hosts: cfg
+                    .advertise
+                    .iter()
+                    .cloned()
+                    .chain(Some(cfg.bind.to_string()))
+                    .collect(),
                 join: Some(JoinTarget::under(
                     fleet_dir,
                     &cfg.advertise,
@@ -957,6 +1623,7 @@ impl Hosted {
                 ..Settings::default()
             },
             pool: Arc::default(),
+            ended: Arc::new(watch::channel(false).0),
         })
     }
 
@@ -965,6 +1632,66 @@ impl Hosted {
     pub fn with_config(mut self, paths: &crate::config::Paths) -> Hosted {
         self.settings.config = Some(paths.clone());
         self
+    }
+
+    /// The config file couldn't be read: until it can, machines keep the settings they last heard.
+    pub fn with_machines_unknown(mut self) -> Hosted {
+        self.settings.machines = None;
+        self
+    }
+
+    /// A standalone server: relay machines' inference to `pool` (on this host, or https), and
+    /// tell machines the pool's network URL is `url_hint` too (`[fleet] inference_url`).
+    pub fn with_local_pool(
+        mut self,
+        pool: local_pool::LocalPool,
+        url_hint: Option<String>,
+    ) -> Hosted {
+        self.settings.local_pool = Some(Arc::new(pool));
+        self.settings.relay_url_hint = url_hint;
+        self
+    }
+
+    /// The base URL a client key ([`crate::client_keys`]) is used with from anywhere: the
+    /// inference relay on the server's public URL. `None` unless that URL's certificate is one
+    /// every system trusts (`pooltime server join-url URL --trust system`): a client outside the
+    /// fleet has nothing to pin.
+    pub fn client_base_url(&self) -> Option<String> {
+        let (url, system) = self.settings.join.as_ref()?.current();
+        system.then(|| {
+            format!(
+                "{}{}",
+                url.trim_end_matches('/'),
+                crate::fleet::proto::INFERENCE_PATH
+            )
+        })
+    }
+
+    /// Machines' inference relayed now: stopping waits for it ([`InFlight::idle`]).
+    pub fn relays_in_flight(&self) -> InFlight {
+        self.settings.relays_in_flight.clone()
+    }
+
+    /// Port tunnels, attach streams and SSH connections being paired or open.
+    pub fn pairings(&self) -> &tunnel::Pairings {
+        &self.settings.pairings
+    }
+
+    /// After [`Hosted::run`]'s task was dropped for a newer generation: end the requests still
+    /// open here (event streams, polls: their clients open them again on that generation) and
+    /// with them this server's state and its background loops, but carry the SSH connections
+    /// and port tunnels already joined until the last one ends, or for `max`. A revoked token
+    /// still closes its own ([`FleetState::start_revoked_sweeps`]). How many are cut at `max`.
+    pub async fn linger(&self, max: Duration) -> usize {
+        self.ended.send_replace(true);
+        let until = tokio::time::Instant::now() + max;
+        loop {
+            let open = self.pairings().carried();
+            if open == 0 || tokio::time::Instant::now() >= until {
+                return open;
+            }
+            tokio::time::sleep(LINGER_POLL).await;
+        }
     }
 
     /// The port the server under `fleet_dir` was last opened on, for join codes' default URL.
@@ -1002,17 +1729,20 @@ impl Hosted {
     pub async fn serve_on(self, listener: TcpListener) -> std::io::Result<()> {
         let state = FleetState::in_pool(self.auth, self.settings, self.pool);
         state.start_push();
-        if state.assistant.is_some() {
-            assistant::run::spawn(&state);
-        } else {
-            assistant::run::prune_while_off(&state.settings);
+        if let Some(db) = state.settings.fleet_db.clone() {
+            tokio::task::spawn_blocking(move || old_assistant::clear(&db));
         }
+        automated::spawn(&state);
+        notices::spawn(&state);
         state.start_upload_sweeps();
         state.start_revoked_sweeps();
         state.start_move_ticks();
         state.start_peer_sweeps();
         state.start_known_saves();
-        serve(listener, self.tls, router(state)).await
+        if let Some(p) = &state.settings.local_pool {
+            tokio::spawn(p.clone().watch());
+        }
+        serve_until_ended(listener, self.tls, router(state), self.ended.subscribe()).await
     }
 
     /// Bind, retrying while the port is taken (the generation before this one may still hold
@@ -1050,7 +1780,23 @@ pub async fn serve(
     tls: Arc<rustls::ServerConfig>,
     router: axum::Router,
 ) -> std::io::Result<()> {
+    let (_never, ended) = watch::channel(false);
+    serve_until_ended(listener, tls, router, ended).await
+}
+
+/// [`serve`]; once the task is dropped, the requests still open are cut when `ended` turns true.
+async fn serve_until_ended(
+    listener: TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    router: axum::Router,
+    ended: watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let acceptor = TlsAcceptor::from(tls);
+    // Dropped with this loop (the pool's daemon hands off to a newer generation, or stops):
+    // every open connection then finishes what it is serving and takes no new request, so a
+    // machine's next inference call opens a connection to the server that serves now rather
+    // than reaching this one's pool on an old HTTP/2 connection.
+    let (_open, closing) = watch::channel(());
     loop {
         // Transient errors (ECONNABORTED, EMFILE) must not end the loop and take the server down.
         let tcp = match listener.accept().await {
@@ -1066,16 +1812,32 @@ pub async fn serve(
         };
         let acceptor = acceptor.clone();
         let service = TowerToHyperService::new(router.clone());
+        let mut closing = closing.clone();
+        let mut ended = ended.clone();
         tokio::spawn(async move {
             let Ok(Ok(stream)) =
                 tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
             else {
                 return;
             };
-            // With upgrades: port tunnels are websockets.
-            let _ = Builder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(TokioIo::new(stream), service)
-                .await;
+            // With upgrades: port tunnels are websockets (an upgraded connection has left
+            // hyper, so closing never cuts one).
+            let builder = Builder::new(TokioExecutor::new());
+            let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+            let mut conn = std::pin::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => return,
+                // Only ever an error: the sender is never used, only dropped.
+                _ = closing.changed() => conn.as_mut().graceful_shutdown(),
+            }
+            tokio::select! {
+                _ = conn => {}
+                () = async {
+                    if ended.wait_for(|e| *e).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
         });
     }
 }
@@ -1083,6 +1845,26 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_that_starts_again_still_sets_a_machines_cleanup_times() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::under(d.path());
+        machines::write_cleanup(&paths, "mini", &[("old_days".into(), Some(1))]).unwrap();
+        let open = || {
+            let cfg = crate::config::Config::load_file(&paths).unwrap().fleet;
+            Hosted::open(&paths.fleet_dir(), &cfg)
+                .unwrap()
+                .with_config(&paths)
+        };
+        let says = |h: &Hosted| {
+            let state = FleetState::new(h.auth.clone(), h.settings.clone());
+            state.cleanup_times("mini").map(|t| t.to_string())
+        };
+        assert_eq!(says(&open()).as_deref(), Some("old_days=1"));
+        // Started with a file it couldn't read: it says nothing, not that there are none.
+        assert_eq!(says(&open().with_machines_unknown()), None);
+    }
 
     #[tokio::test]
     async fn accept_tuned_sets_nodelay() {
@@ -1098,6 +1880,129 @@ mod tests {
         assert!(tcp.nodelay().unwrap());
     }
 
+    /// A pool generation that handed off: its open requests end, and with them its state and
+    /// every loop that acts for the fleet, while it waits for what it carries.
+    #[tokio::test]
+    async fn a_lingering_server_ends_its_requests_and_keeps_no_state() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hosted = Hosted::open(
+            dir.path(),
+            &FleetCfg {
+                bind: "127.0.0.1".parse().unwrap(),
+                port: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(hosted.clone().serve_on(listener));
+        let pem = std::fs::read_to_string(dir.path().join("tls/cert.pem")).unwrap();
+        let token = hosted.auth.issue_internal("v:test", Role::View).unwrap();
+        let mut events = tls::pinned_client(&pem)
+            .unwrap()
+            .get(format!("https://{addr}/fleet/v1/events"))
+            .header(
+                crate::fleet::proto::VERSION_HEADER,
+                crate::fleet::proto::PROTOCOL_VERSION.to_string(),
+            )
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes_stream();
+        events.next().await.unwrap().unwrap();
+        let pairings = hosted.pairings().clone();
+        // A real tunnel, joined through the server: what the generation carries.
+        let machine = hosted.auth.issue_internal("m:test", Role::Machine).unwrap();
+        let report = crate::fleet::proto::MachineReport {
+            machine: "m:test".into(),
+            capabilities: vec!["tunnel".into()],
+            ..Default::default()
+        };
+        tls::pinned_client(&pem)
+            .unwrap()
+            .post(format!("https://{addr}/fleet/v1/report"))
+            .header(
+                crate::fleet::proto::VERSION_HEADER,
+                crate::fleet::proto::PROTOCOL_VERSION.to_string(),
+            )
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&report).unwrap())
+            .bearer_auth(&machine)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let port = tunnel::Kind::Port {
+            port: 5173,
+            any_port: false,
+        };
+        let id = pairings
+            .lock()
+            .grant("v:test", "m:test", port, Instant::now())
+            .unwrap();
+        let dial = |token: &str, half: &str| {
+            let cert = dir.path().join("tls/cert.pem");
+            let url = format!("https://{addr}");
+            let dialer =
+                crate::fleet::tunnel::client::Dialer::new(&url, tls::Trust::Pinned, &cert, token)
+                    .unwrap();
+            let path = format!("/fleet/v1/tunnels/{id}/{half}");
+            async move { dialer.dial(&path).await.unwrap() }
+        };
+        let mut view = dial(&token, "view").await;
+        let mut agent = dial(&machine, "agent").await;
+        let join = |kind| {
+            let mut t = pairings.lock();
+            let id = t.grant("v", "m", kind, Instant::now()).unwrap();
+            t.claim_view(&id, "v", Instant::now()).unwrap();
+            t.claim_agent(&id, "m").unwrap();
+            id
+        };
+        join(tunnel::Kind::Attach);
+        assert_eq!(pairings.carried(), 1, "an attach stream is not waited for");
+
+        // Handed off: the task is dropped, and the event stream stays open...
+        serving.abort();
+        let _ = serving.await;
+        let open = tokio::time::timeout(Duration::from_millis(500), async {
+            while let Some(Ok(_)) = events.next().await {}
+        });
+        assert!(open.await.is_err(), "a request being served is not cut yet");
+        // ...until the generation lingers. (The state holds a copy of `pool`.)
+        let pool = hosted.pool.clone();
+        assert_eq!(Arc::strong_count(&pool), 3);
+        let lingering = tokio::spawn(async move { hosted.linger(Duration::from_secs(60)).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(_)) = events.next().await {}
+        })
+        .await
+        .expect("the event stream ends, so its view opens it on the next generation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&pool) > 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("nothing keeps the old generation's state");
+        assert!(!lingering.is_finished());
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        view.send(Message::Binary(b"still".to_vec().into()))
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), agent.next());
+        let got = got.await.unwrap().unwrap().unwrap();
+        assert_eq!(got.into_data().as_ref(), b"still");
+        drop((view, agent));
+        assert_eq!(lingering.await.unwrap(), 0);
+    }
+
     fn machine(state: &FleetState, caps: &[&str]) {
         state.registry().report(
             "m1",
@@ -1108,6 +2013,77 @@ mod tests {
             },
             Instant::now(),
         );
+    }
+
+    /// A move of `s1` from `from` to `to`, done, its old copy kept on `from`.
+    fn kept_move(id: &str, from: &str, to: &str) -> moves::MoveRecord {
+        let now = std::time::SystemTime::now();
+        let mut r = moves::MoveRecord::new(
+            id.into(),
+            "s1".into(),
+            from.into(),
+            to.into(),
+            false,
+            "fix the bug".into(),
+            None,
+            None,
+            None,
+            now,
+        );
+        r.committed_at = Some(now);
+        r.state = crate::fleet::proto::MoveStep::Done;
+        (r.source_done, r.target_done) = (true, true);
+        r.kept = true;
+        r
+    }
+
+    #[tokio::test]
+    async fn a_kept_copy_no_longer_reported_or_on_a_machine_gone_is_let_go() {
+        use crate::fleet::proto::{MoveProgress, MoveSide, MoveStep};
+        let d = tempfile::tempdir().unwrap();
+        let state = state_in(d.path());
+        state
+            .moves()
+            .put(kept_move("m1111111111111111", "m1", "mini-1"))
+            .unwrap();
+        state
+            .moves()
+            .put(kept_move("m2222222222222222", "m2", "mini-1"))
+            .unwrap();
+        let kept = |id: &str| state.moves().get(id).unwrap().kept;
+        // Still listed: still kept.
+        let listed = MoveProgress {
+            move_id: "m1111111111111111".into(),
+            session_id: "s1".into(),
+            side: MoveSide::Source,
+            step: MoveStep::Done,
+            detail: None,
+            error: None,
+            pack: None,
+            skipped: Vec::new(),
+            started_job: false,
+            kept: true,
+            git_ask: false,
+            git_pushed: None,
+        };
+        state.feed_moves("m1", vec![listed]);
+        assert!(kept("m1111111111111111"));
+        // Another machine's report says nothing of it.
+        state.feed_moves("m2", Vec::new());
+        assert!(kept("m1111111111111111"));
+        // m2's report no longer lists its own: its agent forgot it, so nothing is left there.
+        assert!(!kept("m2222222222222222"));
+        // m1 reports none (its state was wiped): let go of too.
+        state.feed_moves("m1", Vec::new());
+        assert!(!kept("m1111111111111111"));
+        // A machine that left the fleet keeps nothing either.
+        state
+            .moves()
+            .put(kept_move("m3333333333333333", "m3", "mini-1"))
+            .unwrap();
+        state.forget_revoked();
+        assert!(!kept("m3333333333333333"));
+        assert_eq!(state.moves().refuse_new("s1", "m3"), None);
     }
 
     #[test]
@@ -1183,6 +2159,92 @@ mod tests {
         assert!(snap.offline_sessions[0].offline_since.is_some());
     }
 
+    #[test]
+    fn a_tag_is_listed_and_survives_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let open = || {
+            let db = d.path().join("fleet.db");
+            let state = FleetState::new(
+                FleetAuth::open(&db).unwrap(),
+                Settings {
+                    fleet_db: Some(db),
+                    ..Settings::default()
+                },
+            );
+            let mut report = crate::fleet::proto::MachineReport::default();
+            report.sessions.push(crate::fleet::proto::SessionInfo {
+                session_id: "s1".into(),
+                ..Default::default()
+            });
+            state.registry().report("m1", report, Instant::now());
+            state
+        };
+        let tagged = |s: &FleetState| s.snapshot().sessions[0].info.automated.is_some();
+        let first = open();
+        assert!(!tagged(&first));
+        first.tag("s1", Some(Default::default())).unwrap();
+        assert!(tagged(&first));
+        drop(first);
+        let second = open();
+        assert!(tagged(&second));
+        second.tag("s1", None).unwrap();
+        assert!(!tagged(&second));
+        drop(second);
+        assert!(!tagged(&open()));
+    }
+
+    #[test]
+    fn the_order_of_pins_outlasts_a_restart_and_a_pin_made_anew_goes_last() {
+        let d = tempfile::tempdir().unwrap();
+        let open = || {
+            let db = d.path().join("fleet.db");
+            FleetState::new(
+                FleetAuth::open(&db).unwrap(),
+                Settings {
+                    fleet_db: Some(db),
+                    ..Settings::default()
+                },
+            )
+        };
+        let report = |s: &FleetState, machine: &str, pins: &[&str]| {
+            let mut r = crate::fleet::proto::MachineReport::default();
+            for (i, id) in pins.iter().enumerate() {
+                r.sessions.push(crate::fleet::proto::SessionInfo {
+                    session_id: id.to_string(),
+                    pinned: true,
+                    pin_order: Some(i as u32),
+                    ..Default::default()
+                });
+            }
+            s.registry().report(machine, r, Instant::now());
+            s.settle_pins().unwrap();
+        };
+        let listed = |s: &FleetState| {
+            let mut rows = s.snapshot().sessions;
+            rows.sort_by_key(|s| s.info.pin_order);
+            rows.into_iter()
+                .map(|s| s.info.session_id)
+                .collect::<Vec<_>>()
+        };
+        let first = open();
+        report(&first, "a", &["a1", "a2"]);
+        report(&first, "b", &["b1"]);
+        assert_eq!(listed(&first), ["a1", "a2", "b1"], "b1 came last");
+        assert_eq!(first.move_pin("b1", 0).unwrap(), Some(None));
+        assert_eq!(first.move_pin("a2", 1).unwrap(), Some(Some(0)));
+        assert_eq!(first.move_pin("x", 0).unwrap(), None);
+        assert_eq!(listed(&first), ["b1", "a2", "a1"]);
+        drop(first);
+        let second = open();
+        // a2 is on b now, last in its list: it keeps its place.
+        report(&second, "a", &["a1"]);
+        report(&second, "b", &["b1", "a2"]);
+        assert_eq!(listed(&second), ["b1", "a2", "a1"]);
+        second.forget_pin_place("b1").unwrap();
+        second.settle_pins().unwrap();
+        assert_eq!(listed(&second), ["a2", "a1", "b1"]);
+    }
+
     fn state_in(d: &Path) -> Arc<FleetState> {
         FleetState::new(
             FleetAuth::open(&d.join("fleet.db")).unwrap(),
@@ -1210,29 +2272,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_wakes_views_except_for_reads_and_judge_runs() {
-        use crate::fleet::proto::{capability, StallKind};
+    async fn call_wakes_views_except_for_reads() {
+        use crate::fleet::proto::capability;
         let d = tempfile::tempdir().unwrap();
         let state = state_in(d.path());
-        machine(&state, &[capability::PEEK, capability::JUDGE]);
+        machine(&state, &[capability::PEEK, capability::LIST_FILES]);
         let changed = state.changed.subscribe();
-        let judge = Command::Judge {
-            session_id: "s1".into(),
-            stall: StallKind::Question,
-            rules: String::new(),
-            care: crate::config::Care::Normal,
-            model: None,
-            timeout_secs: None,
+        let read = Command::ListFiles {
+            dir: "~".into(),
+            query: String::new(),
         };
         let (r, _) = tokio::join!(
-            state.call("m1", judge, Duration::from_secs(5)),
+            state.call("m1", read, Duration::from_secs(5)),
             answer_next(&state)
         );
         assert!(r.unwrap().ok);
-        assert!(!changed.has_changed().unwrap(), "a judge run wakes no view");
+        assert!(!changed.has_changed().unwrap(), "a read wakes no view");
         let peek = Command::Peek {
             session_id: "s1".into(),
             tools: None,
+            shown: false,
         };
         let (r, _) = tokio::join!(
             state.call("m1", peek, Duration::from_secs(5)),
@@ -1264,6 +2323,7 @@ mod tests {
             from_name: "api".into(),
             hop: 1,
             line: "hi".into(),
+            wakes: false,
         };
         for cmd in [peers, deliver] {
             let (r, _) = tokio::join!(
@@ -1287,6 +2347,7 @@ mod tests {
         let peek = Command::Peek {
             session_id: "s1".into(),
             tools: None,
+            shown: false,
         };
         let (r, _) = tokio::join!(
             state.call_quietly("m1", peek, Duration::from_secs(5)),
@@ -1304,6 +2365,7 @@ mod tests {
         let peek = || Command::Peek {
             session_id: "s1".into(),
             tools: None,
+            shown: false,
         };
         let r = state.call("m1", peek(), Duration::from_millis(20)).await;
         assert_eq!(r, Err(CallError::Timeout));
@@ -1312,6 +2374,9 @@ mod tests {
             session_id: "s1".into(),
             text: "x".into(),
             images: vec![],
+            dialog: None,
+            send_id: None,
+            tried_ms_ago: None,
         };
         let r = state.call("m1", reply, Duration::from_millis(20)).await;
         assert!(matches!(
@@ -1327,17 +2392,56 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn open_passes_the_assistant_config_and_folder() {
+    /// Starting on what 1.82.0 left, with its config: the removed Assistant's tables go, and the
+    /// owner's files in its folder and everything else in the database stay.
+    #[tokio::test]
+    async fn a_server_that_starts_on_what_1_82_0_left_drops_only_the_old_assistants_tables() {
+        use old_assistant::tests::{of_1_82_0, tables};
         let d = tempfile::tempdir().unwrap();
-        let mut cfg = FleetCfg::default();
-        cfg.assistant.enabled = true;
-        let hosted = Hosted::open(d.path(), &cfg).unwrap();
-        assert!(hosted.settings.assistant.enabled);
-        assert_eq!(
-            hosted.settings.assistant_dir.as_deref(),
-            Some(d.path().join("assistant").as_path())
-        );
+        let conn = of_1_82_0(&d.path().join("fleet.db"));
+        let theirs = [
+            ("assistant/rules/default.md", "## Never ask\n- my rule\n"),
+            ("assistant/rules/claude-work.md", "## Always ask\n- money\n"),
+            ("assistant/decisions.md", "10 an old line\n"),
+        ];
+        std::fs::create_dir_all(d.path().join("assistant/rules")).unwrap();
+        for (path, text) in theirs {
+            std::fs::write(d.path().join(path), text).unwrap();
+        }
+        let before = tables(&conn);
+        let kept: Vec<&String> = before
+            .iter()
+            .filter(|t| !t.starts_with("assistant_"))
+            .collect();
+        assert!(kept.len() < before.len());
+
+        let cfg: crate::config::Config = toml::from_str(
+            "[fleet]\nport = 0\n[fleet.push]\nevents = [\"held\"]\n\
+             [fleet.assistant]\nenabled = true\ndefault_level = \"safe\"\nretention = \"1d\"\n",
+        )
+        .unwrap();
+        let hosted = Hosted::open(d.path(), &cfg.fleet).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let serving = tokio::spawn(hosted.serve_on(listener));
+        let old = || tables(&conn).iter().any(|t| t.starts_with("assistant_"));
+        for _ in 0..1000 {
+            if !old() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        serving.abort();
+        assert!(!old(), "{:?}", tables(&conn));
+        let left = tables(&conn);
+        assert!(kept.iter().all(|t| left.contains(t)), "{left:?}");
+        for table in ["tokens", "push_tokens", "proxy_keys", "pin_order"] {
+            let sql = format!("SELECT count(*) FROM {table}");
+            let n: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1, "{table}");
+        }
+        for (path, text) in theirs {
+            assert_eq!(std::fs::read_to_string(d.path().join(path)).unwrap(), text);
+        }
     }
 
     #[test]

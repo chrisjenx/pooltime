@@ -49,7 +49,8 @@ pub(crate) fn remote_admin(app: &AppState, h: &HeaderMap, peer: Peer) -> bool {
     bearer_of(h).is_some_and(|k| crate::remote_admin::accepts(&app.paths, k, peer.0))
 }
 
-/// The fleet machine an inference request came from (its own proxy key).
+/// Who an inference request came from, when its key says: a fleet machine (its own proxy key), or
+/// `key:NAME` for a client key ([`crate::client_keys`]).
 #[derive(Clone, Debug)]
 pub struct FleetClient(pub String);
 
@@ -57,7 +58,8 @@ pub struct FleetClient(pub String);
 /// `x-api-key: <key>` must match, else 401 `authentication_error`. No key configured = open.
 /// A fleet machine's own key is accepted too, and names the machine ([`FleetClient`]). A request
 /// that already carries [`FleetClient`] passes: the fleet server's pool passthrough sets it on
-/// an admin's inference call. Request extensions exist only in-process (no header or anything
+/// an admin's inference call. A client key ([`crate::client_keys`]) names itself the same way, and
+/// one that is unknown or was removed is refused even by a pool with no key. Request extensions exist only in-process (no header or anything
 /// else a network client sends can set one), so only that in-process caller can.
 pub async fn require_proxy_key(
     State(app): State<Arc<AppState>>,
@@ -74,6 +76,20 @@ pub async fn require_proxy_key(
     if let Some(name) = machine {
         req.extensions_mut().insert(FleetClient(name));
         return next.run(req).await;
+    }
+    let client_key = presented_client_key(req.headers()).map(str::to_owned);
+    if let Some(key) = client_key {
+        return match crate::client_keys::owner(&app.paths.home, &key) {
+            Some(name) => {
+                let client = crate::client_keys::client_of(&name);
+                req.extensions_mut().insert(FleetClient(client));
+                let mut resp = next.run(req).await;
+                // Its logs are somebody else's: they don't learn the accounts' names.
+                resp.headers_mut().remove("x-pool-account");
+                resp
+            }
+            None => client_key_refused(),
+        };
     }
     // An empty key (`proxy_key = ""`, `POOLTIME_PROXY_KEY=`) means "not set", never "match empty".
     // Read per request: `connect` may have just generated the key (no restart needed).
@@ -94,6 +110,21 @@ pub async fn require_proxy_key(
 fn presented_keys(h: &HeaderMap) -> impl Iterator<Item = &str> {
     let api_key = h.get("x-api-key").and_then(|v| v.to_str().ok());
     bearer_of(h).into_iter().chain(api_key)
+}
+
+/// The client key a request presents, whether or not it is a live one: whichever of its
+/// credentials is shaped like one ([`crate::client_keys::looks_like`]).
+pub(crate) fn presented_client_key(h: &HeaderMap) -> Option<&str> {
+    presented_keys(h).find(|k| crate::client_keys::looks_like(k))
+}
+
+/// The 401 for a client key that is not (or no longer) one.
+pub(crate) fn client_key_refused() -> Response {
+    anthropic_error(
+        401,
+        "authentication_error",
+        "pooltime: this client key is unknown or was removed (`pooltime keys list` on the pool)",
+    )
 }
 
 /// The token of `Authorization: Bearer <token>` (scheme matched case-insensitively). Shared by
@@ -154,7 +185,7 @@ fn inference_allowed(headers: &HeaderMap, host: Option<&str>, app: &AppState) ->
 }
 
 /// `localhost`, a loopback IPv4 address or `[::1]`, with or without a port.
-fn loopback_host(host: &str) -> bool {
+pub(crate) fn loopback_host(host: &str) -> bool {
     let name = match host.strip_prefix('[') {
         Some(rest) => match rest.split_once(']') {
             Some((v6, tail)) if tail.is_empty() || tail.starts_with(':') => v6,

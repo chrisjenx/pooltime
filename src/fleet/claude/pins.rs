@@ -15,16 +15,19 @@ fn path(config_dir: &Path) -> PathBuf {
 
 /// Pinned job ids in file order; empty when the file is absent or not an array of strings.
 pub fn read(config_dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(path(config_dir))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
-        .map(|v| {
-            v.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    read_sure(config_dir).unwrap_or_default()
+}
+
+/// Like [`read`], but `None` when the file is there and can't be read or understood.
+pub fn read_sure(config_dir: &Path) -> Option<Vec<String>> {
+    let text = match std::fs::read_to_string(path(config_dir)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let ids: Vec<Value> = serde_json::from_str(&text).ok()?;
+    let ids = ids.iter().filter_map(Value::as_str);
+    Some(ids.map(str::to_owned).collect())
 }
 
 /// Pin edits from this process run one at a time (the agent runs commands concurrently), and
@@ -92,8 +95,14 @@ pub fn set(config_dir: &Path, job_id: &str, pinned: bool) -> Result<bool> {
 }
 
 /// Move `job_id` to position `to` of the pin list (clamped), keeping everything else in order.
-/// Returns whether the file changed; a job that isn't pinned is an error.
-pub fn move_to(config_dir: &Path, job_id: &str, to: usize) -> Result<bool> {
+/// Those that are `hidden` don't count. Returns whether the file changed; a job that isn't pinned is
+/// an error.
+pub fn move_to(
+    config_dir: &Path,
+    job_id: &str,
+    to: usize,
+    hidden: impl Fn(&str) -> bool,
+) -> Result<bool> {
     patch(config_dir, |ids| {
         let Some(mut ids) = ids else {
             bail!("{job_id} is not pinned");
@@ -101,12 +110,15 @@ pub fn move_to(config_dir: &Path, job_id: &str, to: usize) -> Result<bool> {
         let Some(at) = ids.iter().position(|v| v.as_str() == Some(job_id)) else {
             bail!("{job_id} is not pinned");
         };
-        let to = to.min(ids.len() - 1);
-        if at == to {
+        let v = ids.remove(at);
+        let shown = |v: &Value| !v.as_str().is_some_and(&hidden);
+        let places: Vec<usize> = (0..ids.len()).filter(|i| shown(&ids[*i])).collect();
+        if places.iter().filter(|p| **p < at).count() == to.min(places.len()) {
             return Ok(None);
         }
-        let v = ids.remove(at);
-        ids.insert(to, v);
+        // Before the one that is there now, or after the last.
+        let last = || places.last().map_or(0, |p| p + 1);
+        ids.insert(places.get(to).copied().unwrap_or_else(last), v);
         Ok(Some(ids))
     })
 }
@@ -121,12 +133,12 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("jobs")).unwrap();
         std::fs::write(path(dir.path()), r#"["a","stale","b","c"]"#).unwrap();
         // Down past `b` (index 2), then back up to the top.
-        assert!(move_to(dir.path(), "a", 2).unwrap());
+        assert!(move_to(dir.path(), "a", 2, |_| false).unwrap());
         assert_eq!(read(dir.path()), ["stale", "b", "a", "c"]);
-        assert!(move_to(dir.path(), "a", 0).unwrap());
+        assert!(move_to(dir.path(), "a", 0, |_| false).unwrap());
         assert_eq!(read(dir.path()), ["a", "stale", "b", "c"]);
-        assert!(!move_to(dir.path(), "a", 0).unwrap());
-        assert!(move_to(dir.path(), "zz", 0).is_err());
+        assert!(!move_to(dir.path(), "a", 0, |_| false).unwrap());
+        assert!(move_to(dir.path(), "zz", 0, |_| false).is_err());
     }
 
     #[test]
@@ -170,7 +182,7 @@ mod tests {
     #[test]
     fn moving_with_no_file_is_an_error_and_creates_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(move_to(dir.path(), "a", 0).is_err());
+        assert!(move_to(dir.path(), "a", 0, |_| false).is_err());
         assert!(!dir.path().join("jobs").exists());
         assert!(!set(dir.path(), "a", false).unwrap());
         assert!(!dir.path().join("jobs").exists());

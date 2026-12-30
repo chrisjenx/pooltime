@@ -1,8 +1,7 @@
 # Fleet config sync through the fleet server
 
-Status: design for the owner's request of 2026-12-18 (Mac minis arriving). Extends
-[`[share]`](../../fleet.md#shared-claude-files) (`src/fleet/agent/share.rs`) with a second
-backend; the shared-folder backend stays as it is.
+Status: design, 2026-12-18. Extends [`[share]`](../../fleet.md#shared-claude-files)
+(`src/fleet/agent/share.rs`) with a second backend; the shared-folder backend stays as it is.
 
 ## Intent
 
@@ -12,13 +11,13 @@ plugins and MCP servers, and the auth those need, so a session started there beh
 started on the laptop.
 
 Today `[share]` syncs settings, skills, rules and project memory through a mounted shared folder.
-The minis have no shared filesystem, the laptop has sharing off, and it never carried memory by
+Remote machines often have no shared filesystem with the laptop, and it never carried memory by
 anything but symlinks, nor MCP servers at all. A rehearsal on a remote machine found:
 
 | Found | Cause | Answer here |
 |---|---|---|
 | `statusLine` points at the laptop's pooltime | the wrapper names `/opt/homebrew/bin/pooltime` and the laptop's `POOLTIME_HOME` | the wrapper is rewritten for each machine's own `pooltime` |
-| the github MCP plugin has no `GITHUB_PERSONAL_ACCESS_TOKEN` | the laptop gets it from a shell function | a server-side secret store, delivered into each machine's `settings.json` `env` as a machine-local key |
+| the github MCP plugin has no `GITHUB_PERSONAL_ACCESS_TOKEN` | on the laptop it comes from the shell | a server-side secret store, delivered into each machine's `settings.json` `env` as a machine-local key |
 | linear, slack and sentry MCP plugins are signed out | OAuth tokens live in the laptop's Keychain | per-machine sign-in (`claude mcp login --no-browser` over `ssh -t`); a later MCP gateway is proposed below |
 | the pooltime MCP is missing | it accepts loopback only and its entry holds the laptop's local key | its entry stays machine-local; the gateway proposal covers it too |
 | user-scope `mcpServers` aren't carried | they live in `$CLAUDE_CONFIG_DIR/.claude.json`, a big file Claude Code owns | only that key is merged, never the rest of the file |
@@ -121,8 +120,7 @@ else the running binary); with no `pooltime` at all the machine keeps its own `s
 - the `pooltime` entry (`pooltime connect` writes it with this machine's MCP token);
 - any entry whose `url` is loopback (`127.0.0.1`, `localhost`, `::1`): it names this machine;
 - any entry with a credential written into its `command`, `args` or `url` (a value after a
-  secret-sounding flag such as `--api-key`, a secret-sounding query parameter, a URL password).
-  The live test found one (an API key in a user MCP server's `args`);
+  secret-sounding flag such as `--api-key`, a secret-sounding query parameter, a URL password);
 - every `headers` and `env` value that is literal rather than a `${VAR}` reference. The entry
   syncs without it, and each machine keeps its own value. A portable entry writes
   `"Authorization": "Bearer ${MY_TOKEN}"` and puts `MY_TOKEN` in the secret store.
@@ -142,9 +140,9 @@ first with `claude plugin marketplace add <owner/repo or url>`. Each id is tried
 Claude Code keeps auto-memory per project in `$CLAUDE_CONFIG_DIR/projects/<slug>/memory/`
 (`MEMORY.md` index plus one file per memory, flat). The slug is the project's absolute path with
 `/` and `.` turned into `-` (`/Users/me/git/app` → `-Users-me-git-app`); a session in a worktree
-uses its main checkout's slug. Read on the laptop: nine projects have memory (2 to 135 files, no
-subfolders); one is the repo-roots folder itself, which is not a git repo; one repo is cloned twice
-under different roots.
+uses its main checkout's slug. A project's memory is a flat folder of files, with no subfolders.
+The repo-roots folder itself, which is not a git repo, can have memory too, and one repo can be
+cloned twice under different roots.
 
 The slug differs per machine (user, home, roots), so memory is keyed by repo identity:
 
@@ -232,11 +230,10 @@ Findings on a test mini (Claude Code 2.1.352, macOS 26, over SSH):
   `http://localhost:<random port>/callback` on the mini, so forwarding a port only works with a
   fixed callback port; pasting the redirect URL back is the general way. Nothing is stored before
   the authorization completes.
-- With the plugins installed by the agent, `claude mcp list` there shows linear, slack and the
-  context7 plugin as `Needs authentication`, and the github plugin's server takes the delivered
-  `GITHUB_PERSONAL_ACCESS_TOKEN` (a well-formed fake token got GitHub's 401 "token
-  authentication failed" instead of the 400 "Authorization header is badly formatted" an
-  unexpanded `${…}` gets).
+- With the plugins installed by the agent, `claude mcp list` there shows the plugins with OAuth
+  servers as `Needs authentication`, and the github plugin's server takes the delivered
+  `GITHUB_PERSONAL_ACCESS_TOKEN` (a well-formed fake token got GitHub's 401 "token authentication
+  failed" instead of the 400 "Authorization header is badly formatted" an unexpanded `${…}` gets).
 
 ### Proposed, not built: an MCP gateway on the pool host
 

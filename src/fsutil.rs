@@ -69,15 +69,68 @@ fn sync(file: &File, d: Durability) -> io::Result<()> {
     }
 }
 
+/// The temp file's name prefix for `path`: `.<name>.tmp-` (then random letters), so a rule about
+/// a file's copies covers its temp files too (`.agent.toml.tmp-*`).
+fn temp_prefix(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!(".{name}.tmp-")
+}
+
+/// Whether `name` is one of [`atomic_write`]'s temp files (or an older one's, `.tmp…`).
+pub fn is_temp_name(name: &str) -> bool {
+    name.starts_with(".tmp") || (name.starts_with('.') && name.contains(".tmp-"))
+}
+
 /// Write `bytes` to a temp file in the same directory (created 0600, then set
 /// to `mode`), sync it, and return it ready to `persist`.
 fn staged_temp(path: &Path, bytes: &[u8], mode: u32, d: Durability) -> io::Result<NamedTempFile> {
-    let mut tmp = NamedTempFile::new_in(parent_of(path))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&temp_prefix(path))
+        .tempfile_in(parent_of(path))?;
     tmp.write_all(bytes)?;
     tmp.as_file()
         .set_permissions(fs::Permissions::from_mode(mode))?;
     sync(tmp.as_file(), d)?;
     Ok(tmp)
+}
+
+/// Reads `path`, a file only pooltime writes (agent.toml, view.toml), never through a symlink
+/// (`O_NOFOLLOW`) nor when the file has other hard links: either could be another file standing
+/// in for it (a planted agent.toml naming another server, or the real one reached from a
+/// folder of a session's choosing). Checked on the open file, so it can't be swapped after.
+pub fn read_own_file(path: &Path) -> io::Result<String> {
+    let f = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(io::Error::other(format!(
+                "{} is a symlink, which pooltime refuses: make it a plain file",
+                path.display()
+            )))
+        }
+        r => r?,
+    };
+    let m = f.metadata()?;
+    if !m.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a file",
+            path.display()
+        )));
+    }
+    if m.nlink() > 1 {
+        return Err(io::Error::other(format!(
+            "{} has other hard links, which pooltime refuses: make it a plain file",
+            path.display()
+        )));
+    }
+    let mut text = String::new();
+    { f }.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 pub fn fsync_dir(dir: &Path) -> io::Result<()> {
@@ -108,8 +161,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
 ///
 /// **Only for regenerable files** whose loss costs nothing but a regeneration — today
 /// `run/mgmt.key` (a lost key just changes the dashboard URL/cookie; `docs/perf.md` "First boot"),
-/// `run/status-cache.json` and `fleet/assistant-status.json` (both rewritten at least every
-/// minute).
+/// `run/status-cache.json` (rewritten at least every minute), and `fleet/shell-waits.json` (a lost
+/// answer is asked for again).
 /// Credentials, the database, config, snapshots and Claude Code files use [`atomic_write`].
 pub fn atomic_write_relaxed(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     write_atomically(path, bytes, mode, Durability::Relaxed)
@@ -226,7 +279,15 @@ pub fn guarded_patch(
 /// is created 0600 and never deleted (deleting it would let two holders lock
 /// different inodes). The lock is released on drop or process exit.
 #[derive(Debug)]
-pub struct FileLock(#[allow(dead_code)] File);
+pub struct FileLock(File);
+
+impl Drop for FileLock {
+    /// Unlocked, not just closed: a child another thread is starting at this moment has a copy of
+    /// the open file until it runs its program, and the lock would last as long.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 impl FileLock {
     fn open(path: &Path) -> io::Result<File> {
@@ -276,6 +337,32 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     ensure_mode(dir, 0o700)
 }
 
+/// This process's binary, canonical. On Linux, once the binary has been replaced on disk (a
+/// self-update, `brew upgrade`), the kernel names it `<path> (deleted)`: that suffix is dropped so
+/// the path names the new binary at the same place.
+pub fn current_bin() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    match exe.canonicalize() {
+        Ok(p) => Ok(p),
+        Err(e) => match strip_deleted(&exe) {
+            Some(p) => p.canonicalize(),
+            None => Err(e),
+        },
+    }
+}
+
+/// Where this process's binary is installed: for an agent the launcher runs from a slot, the path
+/// the slot was copied from ([`crate::fleet::launcher::slots`]), which may be gone since.
+pub fn command_bin() -> io::Result<PathBuf> {
+    let bin = current_bin()?;
+    Ok(crate::fleet::launcher::slots::installed_from(&bin).unwrap_or(bin))
+}
+
+/// `exe` without the ` (deleted)` Linux appends to a replaced binary's path.
+fn strip_deleted(exe: &Path) -> Option<PathBuf> {
+    exe.to_str()?.strip_suffix(" (deleted)").map(PathBuf::from)
+}
+
 /// This process's real user id.
 pub fn uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
@@ -304,6 +391,41 @@ pub fn ensure_private_dir(dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn temp_files_are_named_after_the_file() {
+        let p = std::path::Path::new("/f/agent.toml");
+        assert_eq!(super::temp_prefix(p), ".agent.toml.tmp-");
+        // What a staged write leaves while under way: named so, and taken for a temp file.
+        let d = tempfile::tempdir().unwrap();
+        let t = super::staged_temp(
+            &d.path().join("agent.toml"),
+            b"x",
+            0o600,
+            super::Durability::Relaxed,
+        )
+        .unwrap();
+        let name = t.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with(".agent.toml.tmp-"), "{name}");
+        assert!(super::is_temp_name(&name));
+        assert!(super::is_temp_name(".tmpAbC123"));
+        assert!(!super::is_temp_name("agent.toml"));
+        assert!(!super::is_temp_name(".zshrc"));
+    }
+
+    #[test]
+    fn a_replaced_binary_is_named_by_its_path_without_the_deleted_suffix() {
+        assert_eq!(
+            super::strip_deleted(std::path::Path::new(
+                "/home/u/.local/bin/pooltime (deleted)"
+            )),
+            Some(std::path::PathBuf::from("/home/u/.local/bin/pooltime"))
+        );
+        assert_eq!(
+            super::strip_deleted(std::path::Path::new("/home/u/.local/bin/pooltime")),
+            None
+        );
+    }
+
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -501,9 +623,11 @@ mod tests {
         // SAFETY: F_GETFD on a descriptor this test owns.
         let flags = unsafe { libc::fcntl(first.0.as_raw_fd(), libc::F_GETFD) };
         assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "flags {flags}");
+        // Let go at once, though a child being started still has a copy of the open file.
+        let copy = first.0.try_clone().unwrap();
         drop(first);
-        let again =
-            crate::test_support::once_forked_children_exec(|| FileLock::try_acquire(&p).unwrap());
+        let again = FileLock::try_acquire(&p).unwrap();
+        drop(copy);
         assert!(again.is_some());
         assert!(FileLock::try_acquire(&p).unwrap().is_none());
         assert_eq!(mode_of(&p), 0o600);

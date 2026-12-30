@@ -7,9 +7,10 @@
 use std::path::PathBuf;
 
 use pooltime::fleet::proto::{
-    capability, Activity, ActivityKind, CommandInfo, CommandResult, FleetSession, Load,
-    MachineInfo, MachineRole, Placement, PrBadge, PrInfo, ProfileInfo, Repo, Resources,
-    SessionInfo, SessionState, SessionStatus, Snapshot, WorktreeInfo,
+    capability, model_change, Activity, ActivityKind, CommandInfo, CommandResult, FlagSource,
+    FleetSession, Load, MachineInfo, MachineRole, ModelInfo, NeedsYou, NotResumed, PendingModel,
+    Placement, PrBadge, PrInfo, ProfileInfo, Repo, Resources, RestartResult, RolloutStatus,
+    SessionInfo, SessionNews, SessionState, SessionStatus, Snapshot, UpdateProblem, WorktreeInfo,
 };
 use pooltime::fleet::server::auth::{JoinCode, Role};
 use serde::Serialize;
@@ -107,6 +108,22 @@ fn placement() -> Placement {
 
 fn snapshot() -> Snapshot {
     let mini1 = MachineInfo {
+        ssh_open: None,
+        restart: Some(RestartResult {
+            at: T - 7 * 60 * MIN,
+            rebooted: true,
+            down_ms: Some(7 * MIN),
+            resumed: 3,
+            to_come: 0,
+            others: 8,
+            failed: vec![NotResumed {
+                session_id: "a1b20009-8b4d-4c7a-9e21-5d0b7a9c3f6c".into(),
+                name: "old spike".into(),
+                was: "at a question".into(),
+                why: "its folder is gone".into(),
+                next: Some("remove it".into()),
+            }],
+        }),
         update: None,
         location: None,
         name: "mini-1".into(),
@@ -127,6 +144,7 @@ fn snapshot() -> Snapshot {
             swap_used_mb: Some(0.0),
             custom: None,
             mem_pressure: Some(false),
+            usage: None,
         },
         capabilities: [
             capability::DISPATCH,
@@ -139,10 +157,13 @@ fn snapshot() -> Snapshot {
             capability::FILES,
             capability::IMAGES,
             capability::PROFILES,
+            capability::HOME_FOLDER,
+            capability::SESSION_MODEL,
         ]
         .map(String::from)
         .to_vec(),
         resources: Resources {
+            disk_use: vec![],
             disk_free_bytes: Some(200 << 30),
             disk_total_bytes: Some(1 << 40),
             mem_total_bytes: Some(32 << 30),
@@ -157,6 +178,7 @@ fn snapshot() -> Snapshot {
                 in_use: true,
                 idle_secs: Some(120),
                 removable: false,
+                ..WorktreeInfo::default()
             }],
             cleaned: Vec::new(),
             reclaimable_bytes: Some(0),
@@ -166,6 +188,7 @@ fn snapshot() -> Snapshot {
                 command("standup", "command", "Summarize yesterday", None),
             ],
             share: None,
+            secrets_login: None,
         },
         pooltime_version: Some("1.4.0".into()),
         profiles: vec![
@@ -177,6 +200,7 @@ fn snapshot() -> Snapshot {
                 missing: false,
                 claude_version: Some("2.1.0".into()),
                 commands: vec![command("standup", "command", "Summarize yesterday", None)],
+                default_model: Some("opus".into()),
             },
             ProfileInfo {
                 id: "claude-work".into(),
@@ -186,6 +210,7 @@ fn snapshot() -> Snapshot {
                 missing: false,
                 claude_version: Some("2.1.0".into()),
                 commands: Vec::new(),
+                default_model: None,
             },
         ],
         capacity: Some(6),
@@ -228,6 +253,14 @@ fn snapshot() -> Snapshot {
     working.info.attach_cmd =
         Some("env CLAUDE_CONFIG_DIR=/Users/me/.claude-personal claude --resume".into());
     working.placement = Some(placement());
+    // Picked for this session: Sonnet at high (the profile's default is Opus).
+    working.info.model_info = Some(ModelInfo {
+        model: Some("claude-sonnet-5-5".into()),
+        effort: Some("high".into()),
+        model_flag: Some("sonnet".into()),
+        effort_flag: Some("high".into()),
+        ..ModelInfo::default()
+    });
 
     let mut blocked = session(
         "mini-1",
@@ -241,6 +274,19 @@ fn snapshot() -> Snapshot {
     blocked.info.needs = Some("Drop the legacy users table? (y/n)".into());
     blocked.info.profile = Some("claude-work".into());
     blocked.info.profile_label = Some("Work".into());
+    // A change asked for mid-turn, applied when the turn ends.
+    blocked.info.model_info = Some(ModelInfo {
+        model: Some("claude-opus-5-5".into()),
+        effort: Some("medium".into()),
+        model_flag: Some("opus".into()),
+        pending: Some(PendingModel {
+            model: Some("haiku".into()),
+            effort: Some("low".into()),
+            since: T - MIN,
+            error: None,
+        }),
+        ..ModelInfo::default()
+    });
 
     let mut done = session("mini-1", 3, "add dark mode", app, SessionState::Done);
     done.info.status = Some(SessionStatus::Idle);
@@ -272,6 +318,15 @@ fn snapshot() -> Snapshot {
             ..PrInfo::default()
         },
     ];
+    done.info.cleaned = Some("worktree removed (PR #42 merged)".into());
+    // On the profile's default, with the effort fixed by the environment.
+    done.info.model_info = Some(ModelInfo {
+        model: Some("claude-opus-5-5".into()),
+        effort: Some("low".into()),
+        model_flag: Some("opus".into()),
+        effort_fixed_by: Some("CLAUDE_CODE_EFFORT_LEVEL".into()),
+        ..ModelInfo::default()
+    });
 
     let mut failed = session("mini-1", 4, "flaky test hunt", app, SessionState::Failed);
     failed.info.finished_at = Some(T - 12 * MIN);
@@ -285,6 +340,8 @@ fn snapshot() -> Snapshot {
         SessionState::Stopped,
     );
     stopped.info.finished_at = Some(T - 30 * MIN);
+    // A session started with no project, in a folder of its own.
+    stopped.info.folder_bytes = Some(48 << 20);
 
     let mut pinned = session("mini-1", 6, "release notes", app, SessionState::Working);
     pinned.info.status = Some(SessionStatus::Busy);
@@ -357,6 +414,17 @@ fn snapshot() -> Snapshot {
         label: "waiting on 2 subagents".into(),
         ..Activity::default()
     });
+    // It told its owner something meanwhile, which they have not seen; `done` did too, and they have.
+    background.info.news = Some(SessionNews {
+        text: "The first half is reviewed · Two findings so far".into(),
+        at: (T - 2 * MIN) * 1000,
+        seen: false,
+    });
+    done.info.news = Some(SessionNews {
+        text: "Dark mode is on your phone".into(),
+        at: (T - 6 * MIN) * 1000,
+        seen: true,
+    });
 
     // Claude Code says working, but nothing runs and its transcript has gone quiet.
     let mut idle = session("mini-1", 13, "stalled refactor", app, SessionState::Working);
@@ -366,6 +434,33 @@ fn snapshot() -> Snapshot {
         label: "idle".into(),
         since: Some(T - 45 * MIN),
         ..Activity::default()
+    });
+
+    let mut automated = session("mini-1", 14, "feedback item", app, SessionState::Done);
+    automated.info.finished_at = Some(T - MIN);
+    automated.info.detail = Some("asked in the thread".into());
+    automated.info.automated = Some(pooltime::fleet::proto::Automated {
+        waiting_on: Some("chat".into()),
+        ..Default::default()
+    });
+    // They need their owner to do something: one works on, the other's script waits.
+    let mut flagged = session("mini-1", 15, "device tests", app, SessionState::Working);
+    flagged.info.status = Some(SessionStatus::Busy);
+    flagged.info.needs_you = Some(NeedsYou {
+        what: "Plug in your iPhone".into(),
+        source: FlagSource::Agent,
+        since: T - 7 * 60 * MIN,
+        ..NeedsYou::default()
+    });
+    let mut script = session("mini-1", 16, "mock review", app, SessionState::Done);
+    script.info.finished_at = Some(T - 50 * MIN);
+    script.info.needs_you = Some(NeedsYou {
+        what: "Send feedback on the cart mock".into(),
+        blocked: true,
+        source: FlagSource::Shell,
+        shell_id: Some("b1".into()),
+        since: T - 40 * MIN,
+        ..NeedsYou::default()
     });
 
     let mut offline = session(
@@ -380,13 +475,28 @@ fn snapshot() -> Snapshot {
         machines: vec![mini1, mini2],
         sessions: vec![
             working, blocked, done, failed, stopped, pinned, ordered, remote, degraded, future,
-            scheduled, background, idle,
+            scheduled, background, idle, automated, flagged, script,
         ],
         // As an older server sends it: the fixture predates server capabilities.
         server_capabilities: vec![],
-        assistant: None,
         // A session of a machine that went offline: listed, not live, until it is back.
         offline_sessions: vec![offline],
+        // Left out while false, as servers send it.
+        owner_active: false,
+        // Left out while empty.
+        ssh_sessions: vec![],
+        // As an older server sends it.
+        start_on: None,
+        update_problem: UpdateProblem::of(
+            &RolloutStatus {
+                target: "1.71.0".into(),
+                stopped: Some("mini-1".into()),
+                why: Some("1.71.0 did not work here: it exited; still on 1.70.0".into()),
+                ..RolloutStatus::default()
+            },
+            &[],
+            vec!["mini-2".into()],
+        ),
     }
 }
 
@@ -453,6 +563,17 @@ fn command_fixtures() {
         },
     });
     check("command_outcome.json", &pretty(&ok));
+    // A model change asked for mid-turn.
+    let model = json!({
+        "machine": "mini-1",
+        "result": CommandResult {
+            ok: true,
+            session_id: Some("a1b2c3d4-8b4d-4c7a-9e21-5d0b7a9c3f6c".into()),
+            model_change: Some(model_change::AFTER_TURN.into()),
+            ..CommandResult::default()
+        },
+    });
+    check("model_outcome.json", &pretty(&model));
     // A dispatch's answer: where the session went, and why (here over capacity, with a warning).
     let placed = json!({
         "machine": "mini-1",
@@ -526,7 +647,7 @@ fn pool_fixtures() {
     let burn = status["analytics"]["burn"].clone();
     assert!(burn.is_object(), "{burn}");
     let obj = status.as_object_mut().unwrap();
-    for key in ["journal", "analytics", "profiles", "storage"] {
+    for key in ["journal", "analytics", "keys", "profiles", "storage"] {
         assert!(
             obj.shift_remove(key).is_some(),
             "dashboard.json has no {key}"

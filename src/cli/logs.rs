@@ -275,8 +275,9 @@ fn log_lines(paths: &Paths, args: LogsArgs) -> anyhow::Result<i32> {
             .or_else(|| client::remote_pool_in_use(paths))
         {
             eprintln!(
-                "the pool runs at {url}: its logs are on that machine (`pooltime logs` there; \
-                 `pooltime logs --request ID` here reads its journal)"
+                "this machine uses {}: its logs are on the pool's machine (`pooltime logs` there; \
+                 `pooltime logs --request ID` here reads its journal)",
+                client::pool_words(&url)
             );
         }
         return Ok(0);

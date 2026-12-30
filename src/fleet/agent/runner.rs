@@ -1,7 +1,7 @@
 //! The agent's two loops: report this machine to the server, and run the commands it queues.
 //! Server and network errors only back off; nothing here returns on them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,17 +12,19 @@ use serde::Serialize;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
+use super::cleanup::processes;
 use super::cleanup::{self, Tracker};
 use super::config::AgentConfig;
-use super::judge;
 use super::ledger::{Claim, Ledger};
+use super::model_run;
 use super::profiles::ProfileSet;
 use super::report::{self, Identity, Sent};
 use crate::fleet::attach::host::MAX_ATTACHES;
+use crate::fleet::claude::list::Listed;
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
-    Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, PROTOCOL_VERSION,
-    VERSION_HEADER,
+    Command, CommandResult, Load, MachineReport, PromptCounted, QueuedCommand, SessionInfo,
+    ACKS_HEADER, INTERRUPTED, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
@@ -30,6 +32,13 @@ use crate::fleet::tunnel::discover::PortWatch;
 use crate::fleet::{retry, tls};
 
 const POLL_WAIT_SECS: u64 = 25;
+/// The answer to a command an older server sends for `fleet_fetch` or `fleet_show_app`.
+pub const RETIRED_ANSWER: &str = "fleet_fetch and fleet_show_app were removed from pooltime: \
+     copy files with scp or rsync and show apps with ssh <machine> adb or xcrun simctl \
+     (pooltime ssh, docs/fleet.md)";
+/// The answer to a job an older server's Assistant sends.
+pub const RETIRED_JOB_ANSWER: &str =
+    "the server-side Assistant was removed from pooltime: update pooltime on the fleet server";
 /// How long a changed session file waits for the rest of its save before the agent reports.
 const WAKE_SETTLE: Duration = Duration::from_millis(50);
 /// The shortest time between two reports a changed session file asks for.
@@ -53,9 +62,13 @@ static RESULT_SENDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 const WORKTREE_SCAN_EVERY: Duration = Duration::from_secs(120);
 /// Full re-measure of every worktree's size (a disk walk).
 const SIZE_EVERY: Duration = Duration::from_secs(30 * 60);
+/// What else takes the disk's space is measured this often (a long walk).
+const DISK_USE_EVERY: Duration = Duration::from_secs(3 * 3600);
 /// First automatic cleanup after the agent starts, so restarts don't postpone it forever.
 const FIRST_CLEANUP_AFTER: Duration = Duration::from_secs(120);
 const RESOURCE_TICK: Duration = Duration::from_secs(15);
+/// A cleanup pass runs this long after a session moved here or away.
+const CLEANUP_AFTER_MOVE: Duration = Duration::from_secs(120);
 /// With free disk under the low-disk floor, a cleanup pass runs at once, but no more often
 /// than this.
 const LOW_DISK_CLEANUP_GAP: Duration = Duration::from_secs(10 * 60);
@@ -63,6 +76,9 @@ const LOW_DISK_CLEANUP_GAP: Duration = Duration::from_secs(10 * 60);
 pub const SHARE_EVERY: Duration = Duration::from_secs(3);
 /// How often config is synced through the fleet server (`[share] server = true`).
 const SYNC_EVERY: Duration = Duration::from_secs(15);
+/// How soon the Bitwarden login is asked for again after the server said it hasn't seen this
+/// machine take it yet.
+const LOGIN_RETRY: Duration = Duration::from_secs(10);
 /// How often the fleet server's secrets are fetched.
 const SECRETS_EVERY: Duration = Duration::from_secs(60);
 /// A config sync request's limit.
@@ -101,6 +117,15 @@ impl ClientRefs {
             }
         }
     }
+}
+
+/// Which session folders a model run may be shown files of.
+fn read_guard(cfg: &AgentConfig, profiles: &ProfileSet) -> model_run::Guard {
+    model_run::Guard::new(
+        crate::config::home_dir(),
+        crate::config::Paths::resolve().home,
+        std::iter::once(state_dir(cfg)).chain(profiles.all().iter().map(|p| p.dir.clone())),
+    )
 }
 
 /// The agent's own folder, beside its pinned certificate.
@@ -148,10 +173,12 @@ pub struct Link {
     tunnels: TunnelLimit,
     /// Places for open attach streams.
     attaches: TunnelLimit,
+    /// The SSH server's connections.
+    shells: crate::fleet::ssh::host::Shells,
 }
 
 impl Link {
-    fn new(cfg: &AgentConfig) -> anyhow::Result<Link> {
+    pub(super) fn new(cfg: &AgentConfig) -> anyhow::Result<Link> {
         Ok(Link {
             http: tls::client_for(cfg.trust, &cfg.cert)?,
             server: cfg.server.trim_end_matches('/').to_owned(),
@@ -159,7 +186,14 @@ impl Link {
             dialer: Some(Dialer::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token)?),
             tunnels: TunnelLimit::default(),
             attaches: TunnelLimit::new(MAX_ATTACHES),
+            shells: Default::default(),
         })
+    }
+
+    /// Count the SSH connections served in `shells`.
+    fn with_shells(mut self, shells: crate::fleet::ssh::host::Shells) -> Link {
+        self.shells = shells;
+        self
     }
 
     /// A server with plain HTTP and no tunnels (tests).
@@ -172,6 +206,7 @@ impl Link {
             dialer: None,
             tunnels: TunnelLimit::default(),
             attaches: TunnelLimit::new(MAX_ATTACHES),
+            shells: Default::default(),
         }
     }
 
@@ -206,6 +241,13 @@ impl Link {
 
 /// How often the peer manager re-applies its last snapshot (removal graces, respawns).
 const PEERS_TICK: Duration = Duration::from_secs(2);
+/// How long the server may take to say which prompts it lists: they are hidden meanwhile.
+const PROMPTS_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most prompts that wait to be counted.
+const PROMPT_COUNTS: usize = 500;
+/// How often, and how long apart, it is tried to have one counted while the server is away.
+const PROMPT_COUNT_TRIES: usize = 60;
+const PROMPT_COUNT_RETRY: Duration = Duration::from_secs(30);
 /// A relayed message's limit: the server waits up to 75 s for the target machine.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(80);
 /// Inbound lines being relayed at once (each in its own task).
@@ -221,6 +263,7 @@ pub(crate) fn peer_manager(
     profiles: &ProfileSet,
     os: &str,
     spawner: Arc<dyn super::peers::Spawner>,
+    waker: Arc<dyn super::peers::Waker>,
     state_file: PathBuf,
 ) -> Option<Arc<super::peers::PeerManager>> {
     if !cfg.peers.enabled || os != "macos" {
@@ -239,20 +282,39 @@ pub(crate) fn peer_manager(
         tracing::info!("peers: no served profile is peered");
         return None;
     }
-    Some(Arc::new(super::peers::PeerManager::new(
-        peered, spawner, state_file,
-    )))
+    Some(Arc::new(
+        super::peers::PeerManager::new(peered, spawner, state_file).with_waker(&cfg.machine, waker),
+    ))
+}
+
+/// Wakes sleeping sessions through their profile's Claude Code.
+pub(crate) struct ProfileWaker(pub(crate) Arc<ProfileSet>);
+
+#[async_trait::async_trait]
+impl super::peers::Waker for ProfileWaker {
+    async fn wake(
+        &self,
+        profile: &str,
+        session_id: &str,
+    ) -> anyhow::Result<Option<super::peers::Woken>> {
+        match self.0.get(profile) {
+            Some(p) => p.cli.wake_session(session_id).await,
+            None => Ok(None),
+        }
+    }
 }
 
 /// The report's peers part: runs the version gate for every peered profile (with its Claude
-/// Code version from `versions`), then exports the live sessions. None when no profile passes.
+/// Code version from `versions`), then exports the live sessions and the sleeping ones among
+/// `rows` (the report's). None when no profile passes.
 /// Both run `ps`, so off the async threads.
 pub(crate) async fn peers_part(
     m: &Arc<super::peers::PeerManager>,
     versions: &HashMap<String, Option<String>>,
+    rows: &[SessionInfo],
 ) -> Option<report::Peers> {
-    let (m2, versions) = (m.clone(), versions.clone());
-    let exported = tokio::task::spawn_blocking(move || m2.gate_and_export(&versions))
+    let (m2, versions, rows) = (m.clone(), versions.clone(), rows.to_vec());
+    let exported = tokio::task::spawn_blocking(move || m2.gate_and_export(&versions, &rows))
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("peers: export failed: {e}");
@@ -299,13 +361,25 @@ impl HttpRelay {
             return Ok(());
         }
         let text = resp.text().await.unwrap_or_default();
-        let why = serde_json::from_str::<serde_json::Value>(&text)
+        let error = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-            .unwrap_or_else(|| text.trim().to_owned());
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned));
+        let json_error = error.is_some();
+        let why = error.unwrap_or_else(|| text.trim().to_owned());
         Err(match status {
             409 if why.contains("unknown sender") => RelayError::UnknownSender,
+            // The server's `SendRefusal::UnknownTarget` (any other 404 is not the route).
+            404 if why.contains("target session is not running") => RelayError::UnknownTarget,
             504 => RelayError::Timeout,
+            // The server down or restarting (a proxy's 502 has no JSON error).
+            500 | 503 if why.is_empty() => {
+                RelayError::Unreachable(format!("the server answered {status}"))
+            }
+            500 | 503 => RelayError::Unreachable(why),
+            502 if !json_error => RelayError::Unreachable("the server answered 502".into()),
+            // An older server's answer for a target that didn't come back within 20 s.
+            502 if why.contains("session is not running") => RelayError::UnknownTarget,
+            // An older server's answer for any delivery error: retrying it could deliver twice.
             _ if why.is_empty() => RelayError::Refused(format!("the server answered {status}")),
             _ => RelayError::Refused(why),
         })
@@ -404,15 +478,46 @@ async fn peer_command(
     })
 }
 
-/// Run until `shutdown` completes.
+/// Why the agent stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// It was told to.
+    Shutdown,
+    /// To start again under the machine's new name ([`super::rename`]).
+    Renamed,
+}
+
+/// Run until `shutdown` completes, or the agent has to start again.
 pub async fn run(
     cfg: AgentConfig,
     cli: ClaudeCli,
     shutdown: impl Future<Output = ()>,
-) -> anyhow::Result<()> {
-    let link = Arc::new(Link::new(&cfg)?);
+) -> anyhow::Result<Ended> {
+    run_launched(cfg, cli, None, shutdown).await
+}
+
+/// [`run`], started by the launcher when `launched`.
+pub async fn run_launched(
+    cfg: AgentConfig,
+    cli: ClaudeCli,
+    launched: Option<Arc<super::launched::Launched>>,
+    shutdown: impl Future<Output = ()>,
+) -> anyhow::Result<Ended> {
+    let updates = Arc::new(super::update::Shared::launched_by(launched));
+    // An update waits for the SSH connections in use.
+    let link = Arc::new(Link::new(&cfg)?.with_shells(updates.shells().clone()));
     let home = crate::config::home_dir().unwrap_or_default();
     let profiles = Arc::new(ProfileSet::new(&cfg, &cli, &home)?);
+    // Before anything starts Claude Code's service, which clears what its files say of the sessions
+    // that ran before the machine went down.
+    let resumer = {
+        let (dir, name, on) = (state_dir(&cfg), cfg.machine.clone(), cfg.resume.enabled);
+        let (profiles, timing) = (profiles.clone(), super::resume::Timing::default());
+        tokio::task::spawn_blocking(move || {
+            super::resume::Resumer::start(&dir, &name, on, &profiles, timing)
+        })
+        .await?
+    };
     // Refuse to mix profiles up: each must list from its own folder.
     profiles.verify().await?;
     // The agent's fleet dir is `<pooltime home>/fleet`.
@@ -420,8 +525,43 @@ pub async fn run(
         .parent()
         .map_or_else(|| crate::config::Paths::resolve().home, Path::to_path_buf);
     let endpoints = super::profiles::pool_endpoints(&cfg, &pooltime_home);
+    // The inference relay: Claude Code's inference to the fleet's pool goes over the server's
+    // TLS. Without it (off, or its port taken) profiles keep the pool's own URL; a taken port is
+    // tried again, and profiles move to the relay once it listens.
+    // An update lets the answers it relays finish before the agent restarts.
+    let relay = start_relay(&cfg, updates.relayed().clone()).await;
+    let relay_listening = match &relay {
+        Some((_, Some(_))) => super::inference::Listening::fixed(true),
+        // Its port may be held a moment longer by the agent this one replaces.
+        Some((_, None)) => super::inference::Listening::starting(),
+        None => super::inference::Listening::fixed(false),
+    };
+    // Applied by the report loop (with what the server says) and by the relay's task (when it
+    // starts or stops listening: profiles follow at once, server reachable or not).
+    let relay_switch = Arc::new(std::sync::Mutex::new(
+        super::inference::Switch::new(
+            &cfg,
+            profiles.all().iter().map(|p| p.dir.clone()).collect(),
+            Some(&pooltime_home),
+            false,
+        )
+        .following(relay_listening.clone()),
+    ));
+    let relay_task = run_relay(
+        relay,
+        cfg.inference.port,
+        relay_listening,
+        {
+            let s = relay_switch.clone();
+            move || {
+                apply_relay(&s, None);
+            }
+        },
+        RELAY_START_GRACE,
+        RELAY_REBIND,
+    );
     let resend = Arc::new(Notify::new());
-    let tracker = Mutex::new(Tracker::default());
+    let tracker = new_tracker(&state_dir(&cfg));
     let refs = Arc::new(ClientRefs::default());
     let ports = Arc::new(PortWatch::default());
     let ledger = Arc::new(Ledger::new(&state_dir(&cfg)));
@@ -431,13 +571,29 @@ pub async fn run(
             tracing::warn!("share_hidden: ignoring {}: {e}", dir.display());
         }
     }
-    let updates = Arc::new(super::update::Shared::default());
+    {
+        // An older pooltime knows nothing of the inference relay: before the agent restarts onto
+        // one (a fleet pinned to an older version), profiles go back to the pool's own URL.
+        let (cfg, dirs, home) = (
+            cfg.clone(),
+            profiles
+                .all()
+                .iter()
+                .map(|p| p.dir.clone())
+                .collect::<Vec<_>>(),
+            pooltime_home.clone(),
+        );
+        updates.on_downgrade(move || {
+            super::inference::Switch::new(&cfg, dirs.clone(), Some(&home), false).apply(None);
+        });
+    }
     let peers = match super::peers::ProcessSpawner::new() {
         Ok(spawner) => peer_manager(
             &cfg,
             &profiles,
             std::env::consts::OS,
             Arc::new(spawner),
+            Arc::new(ProfileWaker(profiles.clone())),
             state_dir(&cfg).join("peers.json"),
         ),
         Err(e) => {
@@ -468,18 +624,36 @@ pub async fn run(
     let moves = Arc::new(super::moves::Moves::load(&state_dir(&cfg), updates.clone()));
     let mut move_ctx = move_ctx(&cfg, &profiles, &link, &moves, &resend, &home);
     move_ctx.peers = peers.clone();
+    // A move's files go with rsync over fleet SSH when the server asks and this machine can.
+    move_ctx.ship = super::moves::ship::Ship::for_agent(&cfg, &pooltime_home).map(Arc::new);
     let move_ctx = Arc::new(move_ctx);
     // Carried on where they were (an agent restarted mid-move); reported with the first report.
     super::moves::resume(&move_ctx);
+    let hooks = super::dialogs::Serves {
+        dialogs: cfg.dialogs.answers,
+        prompts: cfg.prompts.answers.then(|| prompts_listed(&link)),
+    };
+    let (count, counted) = tokio::sync::mpsc::channel(PROMPT_COUNTS);
+    profiles.prompts().count_to(count);
     tracing::info!(machine = %cfg.machine, server = %cfg.server, "agent running");
+    let mut ended = Ended::Shutdown;
+    let state = state_dir(&cfg);
     tokio::select! {
         _ = shutdown => {}
-        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref()) => {}
+        _ = super::rename::taken_over(&cfg, &updates, &state) => ended = Ended::Renamed,
+        _ = report_loop(&cfg, &profiles, &endpoints, &link, &resend, &tracker, &refs, &ports, &updates, &moves, peers.as_ref(), Some(relay_switch.clone()), &resumer) => {}
+        () = resumer.drive(&profiles) => {}
+        _ = relay_task => {}
+        () = count_prompts(&link, counted) => {}
+        _ = old_pins_loop(&profiles, &home, &pooltime_home) => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
-        _ = resource_loop(&cfg, &profiles, &tracker) => {}
+        _ = super::dialogs::listen(profiles.clone(), state_dir(&cfg), hooks, resend.clone()) => {}
+        _ = resource_loop(&cfg, &profiles, &tracker, &updates, &moves) => {}
         // Writes only ever go to the default profile.
-        _ = share_loop(&cfg, profiles.default(), Some(&link), &tracker, peers.as_ref()) => {}
+        _ = share_loop(&cfg, &profiles, Some(&link), &tracker, peers.as_ref()) => {}
+        _ = super::update::keep_command(state_dir(&cfg)) => {}
+        _ = crate::fleet::launcher::adopt::watch(updates.clone(), cfg.auto_update, pooltime_home.clone()) => {}
         _ = super::update::update_loop(
             cfg.auto_update,
             updates.clone(),
@@ -489,7 +663,170 @@ pub async fn run(
         ) => {}
     }
     tracing::info!("agent stopped");
-    Ok(())
+    Ok(ended)
+}
+
+/// How often the profiles are looked at for pins an earlier pooltime wrote.
+const OLD_PINS_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// [`drop_old_pins`] at start and every [`OLD_PINS_EVERY`]: settings sharing can bring the pins
+/// back from a machine still on an older pooltime. Never ends.
+async fn old_pins_loop(profiles: &ProfileSet, home: &Path, pooltime_home: &Path) {
+    let paths = crate::config::Paths::under(pooltime_home);
+    loop {
+        drop_old_pins(profiles.all().iter().map(|p| p.dir.as_path()), home, &paths);
+        tokio::time::sleep(OLD_PINS_EVERY).await;
+    }
+}
+
+/// Remove the Sonnet and Haiku pins an earlier pooltime wrote into the profiles when they were
+/// connected. No pool daemon keeps these profiles in sync, so their pins would name an old model
+/// forever.
+fn drop_old_pins<'a>(
+    dirs: impl Iterator<Item = &'a Path>,
+    home: &Path,
+    paths: &crate::config::Paths,
+) {
+    for dir in dirs {
+        let p = crate::claude_code::Profile::from_dir(dir, home);
+        match crate::claude_code::drop_old_pins(&p, paths) {
+            Ok(crate::fsutil::WriteOutcome::Written) => tracing::info!(
+                profile = %p.id,
+                "removed an earlier pooltime's model pins: Claude Code picks the current models"
+            ),
+            Ok(crate::fsutil::WriteOutcome::Unchanged) => {}
+            Ok(crate::fsutil::WriteOutcome::GaveUp) => tracing::warn!(
+                profile = %p.id,
+                "old model pins not removed: settings.json kept changing (tried again later)"
+            ),
+            Err(e) => tracing::warn!(profile = %p.id, "old model pins not removed: {e:#}"),
+        }
+    }
+}
+
+/// How often a relay whose port was taken (or whose listener failed) tries to listen again.
+const RELAY_REBIND: Duration = Duration::from_secs(30);
+/// How long a starting relay whose port is taken keeps trying before profiles go back to the
+/// pool's own URL: the agent it replaces (a restart, an update) may hold the port that long.
+const RELAY_START_GRACE: Duration = Duration::from_secs(10);
+/// How often a starting relay tries its port during [`RELAY_START_GRACE`].
+const RELAY_START_RETRY: Duration = Duration::from_millis(250);
+
+/// Apply what the server said (`None`: as last heard) to the relay's profiles.
+fn apply_relay(
+    switch: &std::sync::Mutex<super::inference::Switch>,
+    heard: Option<super::inference::Heard>,
+) -> Vec<PathBuf> {
+    switch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .apply(heard)
+}
+
+/// Serve the relay, listening again whenever it can't (its port taken by another program, a
+/// failed listener): `listening` says when it does, and `changed` runs after each change so
+/// profiles follow at once. A relay that couldn't listen at start keeps trying for `grace`
+/// before it counts as not listening. Never ends.
+async fn run_relay(
+    relay: Option<(super::inference::Relay, Option<tokio::net::TcpListener>)>,
+    port: u16,
+    listening: super::inference::Listening,
+    changed: impl Fn(),
+    grace: Duration,
+    rebind: Duration,
+) {
+    let Some((relay, mut listener)) = relay else {
+        return std::future::pending().await;
+    };
+    if listener.is_none() {
+        let until = Instant::now() + grace;
+        let mut last_err = None;
+        while listener.is_none() && Instant::now() < until {
+            tokio::time::sleep(RELAY_START_RETRY.min(grace)).await;
+            match super::inference::bind(port).await {
+                Ok(l) => listener = Some(l),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if listener.is_none() {
+            tracing::warn!(
+                port,
+                "inference relay not listening: cannot listen on 127.0.0.1:{port} ({}); \
+                 profiles keep the pool's own URL until it can (or set another [inference] port \
+                 in agent.toml)",
+                last_err.map_or_else(|| "no attempt in time".to_owned(), |e| e.to_string())
+            );
+            listening.set(false);
+            changed();
+        }
+    }
+    let mut warned = listener.is_none();
+    loop {
+        let l = match listener.take() {
+            Some(l) => l,
+            None => {
+                tokio::time::sleep(rebind).await;
+                match super::inference::bind(port).await {
+                    Ok(l) => {
+                        tracing::info!(port, "inference relay listening on 127.0.0.1 now");
+                        l
+                    }
+                    Err(e) => {
+                        if !warned {
+                            tracing::warn!(port, "inference relay: still cannot listen ({e})");
+                            warned = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        listening.set(true);
+        changed();
+        let r = relay.clone().serve(l).await;
+        listening.set(false);
+        changed();
+        tracing::error!(
+            "inference relay stopped listening ({}); trying again",
+            r.err()
+                .map_or_else(|| "closed".to_owned(), |e| e.to_string())
+        );
+        warned = false;
+    }
+}
+
+/// The inference relay when `[inference] relay` is on, with its listener when it could listen
+/// (logged when not: [`run_relay`] tries again).
+async fn start_relay(
+    cfg: &AgentConfig,
+    in_flight: crate::fleet::server::InFlight,
+) -> Option<(super::inference::Relay, Option<tokio::net::TcpListener>)> {
+    if !cfg.inference.relay {
+        return None;
+    }
+    let relay = match super::inference::Relay::new(cfg, in_flight) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("inference relay off: {e:#}");
+            return None;
+        }
+    };
+    match super::inference::bind(cfg.inference.port).await {
+        Ok(l) => {
+            tracing::info!(
+                port = cfg.inference.port,
+                "inference relay listening on 127.0.0.1"
+            );
+            Some((relay, Some(l)))
+        }
+        Err(e) => {
+            tracing::info!(
+                port = cfg.inference.port,
+                "inference relay: cannot listen on 127.0.0.1 yet ({e}); trying again"
+            );
+            Some((relay, None))
+        }
+    }
 }
 
 /// What the move drivers need: the profiles (the default first), the repos and the server.
@@ -505,7 +842,7 @@ fn move_ctx(
     let mut list: Vec<&super::profiles::ProfileCli> = vec![default];
     list.extend(profiles.all().iter().filter(|p| p.id != default.id));
     let repos_cfg = cfg.clone();
-    super::moves::MoveCtx::new(
+    let mut ctx = super::moves::MoveCtx::new(
         moves.clone(),
         link.clone(),
         cfg.machine.clone(),
@@ -522,12 +859,250 @@ fn move_ctx(
             .collect(),
         resend.clone(),
     )
+    .with_login_from(cfg.loaded_from.0.clone());
+    // As `pooltime agent share` last set it: it takes effect without a restart.
+    let (dir, share) = (state_dir(cfg), cfg.share.clone());
+    ctx.memory_syncs = Arc::new(move || {
+        let now = AgentConfig::load(&dir).map_or_else(|_| share.clone(), |c| c.share);
+        now.server || now.enabled()
+    });
+    ctx
+}
+
+/// Every session id on this machine and the folder it works in, terminal sessions too: those
+/// aren't reported, but they are there.
+fn working_folders<'a>(
+    reported: &'a [SessionInfo],
+    everyone: &'a [Listed],
+) -> HashMap<&'a str, &'a str> {
+    let mut out: HashMap<&str, &str> = everyone
+        .iter()
+        .map(|l| (l.id.as_str(), l.cwd.as_str()))
+        .collect();
+    for s in reported {
+        for id in std::iter::once(&s.session_id).chain(&s.other_ids) {
+            out.insert(id, &s.cwd);
+        }
+    }
+    out
+}
+
+/// The same sessions, and when each finished. One in a terminal has not: someone sits there.
+fn finished(
+    reported: &[SessionInfo],
+    everyone: &[Listed],
+) -> HashMap<String, processes::SessionNow> {
+    let mut out: HashMap<String, processes::SessionNow> = everyone
+        .iter()
+        .map(|l| (l.id.clone(), Default::default()))
+        .collect();
+    for s in reported {
+        let now = processes::SessionNow {
+            done_at_ms: s.finished_at.filter(|_| s.finished()),
+            pinned: s.pinned,
+        };
+        for id in std::iter::once(&s.session_id).chain(&s.other_ids) {
+            out.insert(id.clone(), now.clone());
+        }
+    }
+    out
+}
+
+/// The sessions running here by their Claude Code process.
+fn running(reported: &[SessionInfo], default: &str) -> HashMap<u32, super::stuck::Running> {
+    use crate::fleet::proto::{SessionState, SessionStatus};
+    reported
+        .iter()
+        .filter(|s| s.moving.is_none())
+        .filter_map(|s| {
+            let r = super::stuck::Running {
+                session: s.session_id.clone(),
+                profile: s.profile.clone().unwrap_or_else(|| default.to_owned()),
+                asks: s.state == SessionState::Blocked
+                    || s.needs.is_some()
+                    || s.status == Some(SessionStatus::Waiting),
+            };
+            Some((s.pid?, r))
+        })
+        .collect()
+}
+
+/// The sessions that aren't over ([`processes::SessionNow::over`]), under every id they are known
+/// by, terminal ones among them: id and working folder.
+fn going_on<'a>(
+    folders: &HashMap<&'a str, &'a str>,
+    ends: &HashMap<String, processes::SessionNow>,
+    now_ms: u64,
+) -> Vec<(&'a str, &'a str)> {
+    folders
+        .iter()
+        .filter(|(id, _)| ends.get(**id).is_none_or(|s| !s.over(now_ms)))
+        .map(|(id, cwd)| (*id, *cwd))
+        .collect()
+}
+
+/// What watches over sessions' processes, kept between looks.
+struct Overseer {
+    eyes: super::usage::Eyes,
+    reaper: processes::Reaper,
+    stuck: super::stuck::Watch,
+}
+
+impl Overseer {
+    /// Stops what sessions left running, or in report mode only logs it.
+    fn clean(
+        &mut self,
+        procs: &[super::usage::Proc],
+        sessions: &processes::Sessions,
+        report_only: bool,
+        log: &std::path::Path,
+        now: Instant,
+        now_ms: u64,
+    ) {
+        use super::cleanup::log::{Log, PassSummary};
+        let stdin = super::usage::stdin_id;
+        let plan = self.reaper.plan(procs, sessions, stdin, now, now_ms);
+        let again = || self.eyes.look();
+        let kill = processes::terminate;
+        let shut_down = super::usage::simulators::shut_down;
+        let mut done =
+            processes::carry_out(&plan.stops, report_only, again, kill, shut_down, now_ms);
+        let failed = |s: &processes::Stop| {
+            let target = s.target();
+            done.iter()
+                .any(|d| d.action == super::cleanup::log::Action::Failed && d.target == target)
+        };
+        for s in &plan.stops {
+            match s.device.is_some() && failed(s) {
+                true => self.reaper.failed(s, now),
+                false => self.reaper.done(s),
+            }
+        }
+        for d in &done {
+            tracing::info!(target = %d.target, action = ?d.action, why = %d.why.join(", "), "process cleanup");
+        }
+        // A pass a minute would push the others out of the log: only one that did something.
+        if done.is_empty() {
+            return;
+        }
+        done.extend(processes::spared(&plan, now_ms));
+        let summary = PassSummary::of(now_ms, false, Some(processes::ID), &done);
+        if let Err(e) = Log::append(log, &done, summary, now_ms) {
+            tracing::warn!("cleanup log {}: {e}", log.display());
+        }
+    }
+}
+
+/// What one look over the processes goes by.
+struct Look {
+    sessions: processes::Sessions,
+    running: HashMap<u32, super::stuck::Running>,
+    on_machine: super::usage::Here,
+    simulators: Arc<Mutex<super::usage::simulators::Simulators>>,
+    mode: super::config::CleanupMode,
+    log: PathBuf,
+    /// Tells sessions of stuck commands; `None` when that is off.
+    peers: Option<Arc<super::peers::PeerManager>>,
+    machine: String,
+}
+
+/// Looks over this user's processes once: stops what sessions left ([`processes`]) and tells
+/// sessions of commands that seem stuck ([`super::stuck`]). A look still under way isn't joined
+/// by another, and neither is one still sending (`sending`): it only cleans.
+async fn look_over(
+    overseer: Arc<Mutex<Overseer>>,
+    sending: Arc<tokio::sync::Mutex<()>>,
+    look: Look,
+) {
+    use super::config::CleanupMode;
+    use super::peers::TellError;
+    let turn = sending.try_lock();
+    let tells = turn.is_ok() && look.peers.is_some();
+    let o = overseer.clone();
+    let (mode, log) = (look.mode, look.log);
+    let (mut sessions, running) = (look.sessions, look.running);
+    let (here, simulators) = (look.on_machine, look.simulators);
+    let pass = move || {
+        let mut o = match o.try_lock() {
+            Ok(o) => o,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+        };
+        let (now, now_ms) = (Instant::now(), crate::util::now_ms());
+        let procs = o.eyes.look();
+        if mode != CleanupMode::Off {
+            // From this very look: one may have been booted again, or found a user, just now.
+            {
+                let mut s = lock_any(&simulators);
+                s.note(&procs, &here.claudes, &here.folders);
+                sessions.simulators = s.users().clone();
+            }
+            let report_only = mode == CleanupMode::Report;
+            o.clean(&procs, &sessions, report_only, &log, now, now_ms);
+        }
+        // Followed even when nothing can be told now, so the time counts.
+        let found = o.stuck.look(&procs, &running, now, now_ms);
+        match tells {
+            true => found,
+            false => Vec::new(),
+        }
+    };
+    let stuck = match tokio::task::spawn_blocking(pass).await {
+        Ok(stuck) => stuck,
+        Err(e) => {
+            tracing::warn!("looking over processes failed: {e}");
+            return;
+        }
+    };
+    let Some(peers) = look.peers.filter(|_| !stuck.is_empty()) else {
+        return;
+    };
+    let listening: HashSet<u32> = crate::fleet::tunnel::discover::listeners()
+        .await
+        .into_iter()
+        .map(|l| l.pid)
+        .collect();
+    // None at all is a scan that failed: which commands are servers isn't known then.
+    if listening.is_empty() {
+        return;
+    }
+    for s in stuck {
+        if s.pids.iter().any(|p| listening.contains(p)) {
+            lock_any(&overseer).stuck.serves(s.id, Instant::now());
+            continue;
+        }
+        if !lock_any(&overseer).stuck.claim(s.id) {
+            continue;
+        }
+        let text = s.text();
+        let told = peers.tell(&s.profile, s.claude_pid, &look.machine, &text);
+        match told.await {
+            Ok(()) => {
+                tracing::info!(session = %s.session, pid = s.id.0, "told of a stuck command")
+            }
+            Err(TellError::MayHaveArrived(e)) => {
+                tracing::info!(session = %s.session, pid = s.id.0, "told of a stuck command: {e}")
+            }
+            Err(TellError::NotSent(e)) => {
+                tracing::debug!(session = %s.session, "not told of a stuck command: {e}");
+                lock_any(&overseer).stuck.not_sent(s.id, Instant::now());
+            }
+        }
+    }
+}
+
+/// This machine's checkouts by name, as [`super::usage`] tells projects by.
+fn usage_repos(cfg: &AgentConfig) -> Vec<(String, PathBuf)> {
+    cfg.all_repos()
+        .into_iter()
+        .map(|(name, path)| (name, path.into()))
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn report_loop(
     cfg: &AgentConfig,
-    profiles: &ProfileSet,
+    profiles: &Arc<ProfileSet>,
     endpoints: &[String],
     link: &Link,
     resend: &Notify,
@@ -537,6 +1112,8 @@ async fn report_loop(
     updates: &super::update::Shared,
     moves: &super::moves::Moves,
     peers: Option<&Arc<super::peers::PeerManager>>,
+    relay_switch: Option<Arc<std::sync::Mutex<super::inference::Switch>>>,
+    resumer: &Arc<super::resume::Resumer>,
 ) {
     let home = crate::config::home_dir().unwrap_or_default();
     let identity = Identity {
@@ -546,20 +1123,37 @@ async fn report_loop(
     let sampler = LoadSampler {
         custom_probe: cfg.custom_probe.clone(),
     };
+    let mut owners = super::usage::Owners::default();
+    let overseer = Arc::new(Mutex::new(Overseer {
+        eyes: super::usage::Eyes::default(),
+        reaper: processes::Reaper::default(),
+        stuck: super::stuck::Watch::load(&state_dir(cfg)),
+    }));
+    let sending = Arc::new(tokio::sync::Mutex::new(()));
+    let mut last_look = Instant::now();
+    let usage = super::usage::Watch::start(usage_repos(cfg), &state_dir(cfg));
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
-    // The assistant's status line clause, from the answers to the reports.
-    let mut status_cache = super::status_cache::Writer::new(state_dir(cfg));
+    // What an earlier agent kept of the removed Assistant.
+    let _ = std::fs::remove_file(state_dir(cfg).join("assistant-status.json"));
     let mut painter = super::colors::Painter::new(&cfg.colors, &state_dir(cfg));
     let mut last: Option<Sent> = None;
     let mut backoff = Backoff::new();
     let mut failing = false;
     let wake = Arc::new(Notify::new());
+    let shell_checks =
+        super::shell_waits::Checker::load(&state_dir(cfg), read_guard(cfg, profiles), wake.clone());
     let mut watches = Vec::new();
     let mut session_watches = Vec::new();
     // A stand-in's sender the server didn't know yet: report now.
     let peers_want = peers.map_or_else(|| Arc::new(Notify::new()), |m| m.report_wanted());
     loop {
         let pass = Instant::now();
+        // Every pass, the server reachable or not: profiles follow the relay's state (one that
+        // can't listen gives back the profiles a run before left on it), and are looked at
+        // again every minute. Cheap in between.
+        if let Some(s) = &relay_switch {
+            apply_relay(s, None);
+        }
         start_watches(profiles, &wake, &mut watches);
         if let Some(m) = peers {
             start_session_watches(m, &wake, &mut session_watches);
@@ -582,7 +1176,7 @@ async fn report_loop(
         updates.set_cc_version(cc_version.clone());
         let mut listing = profiles.list().await;
         let listed = profiles.all().len() - listing.missing.len();
-        // Default colours by folder, each session in its own profile's folder.
+        // Default colours by project, each session in its own profile's folder.
         painter.apply(
             &mut listing.sessions,
             |id| id.and_then(|id| profiles.get(id)).map(|p| p.dir.clone()),
@@ -591,16 +1185,53 @@ async fn report_loop(
         // Nothing listed at all (every profile failed with nothing to fall back on): like a
         // failed listing before profiles, nothing is reported.
         let none = listed > 0 && listing.failed.len() == listed && listing.sessions.is_empty();
+        let complete = listing.failed.is_empty();
         match (!none).then_some(listing.sessions) {
             Some(mut sessions) => {
                 updates.listed(&sessions);
+                {
+                    let (r, p) = (resumer.clone(), profiles.clone());
+                    let (all, failed) = (sessions.clone(), listing.failed.clone());
+                    let _ = tokio::task::spawn_blocking(move || r.look(&p, &all, &failed)).await;
+                }
+                // Model changes asked for mid-turn, for the sessions whose turn has ended.
+                for p in profiles.all() {
+                    let default = profiles.default().id.as_str();
+                    p.cli.apply_pending(
+                        sessions
+                            .iter()
+                            .filter(|s| s.profile.as_deref().unwrap_or(default) == p.id),
+                    );
+                }
+                // Sessions on an older Claude Code than their profile's: marked, and respawned
+                // when asked for or idle.
+                for p in profiles.all() {
+                    let default = profiles.default().id.as_str();
+                    p.cli.respawn_pass(
+                        sessions
+                            .iter_mut()
+                            .filter(|s| s.profile.as_deref().unwrap_or(default) == p.id),
+                        by_id.get(&p.id).cloned().flatten().as_deref(),
+                        cfg.respawn.idle(),
+                        // An old listing would misjudge a session just respawned.
+                        !listing.failed.contains(&p.id),
+                        || updates.command(),
+                    );
+                }
                 refs.apply(&mut sessions);
+                profiles.dialogs().mark(&mut sessions);
+                profiles.prompts().mark(&mut sessions);
+                shell_checks.look(profiles, &mut sessions, complete, crate::util::now_ms());
                 if cfg.tunnel.enabled {
                     ports.fill(&mut sessions, &home).await;
                 }
                 let (resources, commands) = {
-                    let t = lock(tracker);
-                    let r = t.resources(&sessions, &cfg.cleanup, SystemTime::now());
+                    let mut t = lock(tracker);
+                    let settle =
+                        Duration::from_secs(cfg.cleanup.merged_settle_minutes.saturating_mul(60));
+                    t.observe(&sessions, complete, SystemTime::now(), settle);
+                    t.decorate(&mut sessions);
+                    let r = t.resources(&sessions, &t.policy(&cfg.cleanup), SystemTime::now());
                     (r, t.profile_commands().clone())
                 };
                 let mut report = report::build(
@@ -614,27 +1245,107 @@ async fn report_loop(
                 let infos = profiles.infos(&by_id, &commands, endpoints);
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
+                report.restart = resumer.result(&report.sessions);
+                report.ssh_open = u32::try_from(updates.shells().open_count()).ok();
+                moves.sweep_kept(&cfg.machine);
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
+                let hooks = profiles.dialogs().listening();
+                report::add_dialogs(&mut report, hooks && cfg.dialogs.answers);
+                report::add_prompts(&mut report, hooks && cfg.prompts.answers);
                 if let Some(m) = peers {
-                    report::add_peers(&mut report, &cfg.peers, peers_part(m, &by_id).await);
+                    let part = peers_part(m, &by_id, &report.sessions).await;
+                    report::add_peers(&mut report, &cfg.peers, part);
                 }
                 // The load never makes a report due on its own, so it is only sampled to send.
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
-                    match post_report(link, &report).await {
-                        Ok((assistant, update)) => {
+                    let mut used = usage.latest();
+                    let everyone: Vec<Listed> =
+                        profiles.all().iter().flat_map(|p| p.cli.listed()).collect();
+                    let listed = working_folders(&report.sessions, &everyone);
+                    let ends = finished(&report.sessions, &everyone);
+                    let here = going_on(&listed, &ends, crate::util::now_ms());
+                    let repos = usage_repos(cfg);
+                    usage.set_repos(repos.clone());
+                    let running = running(&report.sessions, &profiles.default().id);
+                    let on_machine = super::usage::Here {
+                        claudes: running
+                            .iter()
+                            .map(|(pid, r)| (*pid, r.session.clone()))
+                            .collect(),
+                        folders: listed
+                            .iter()
+                            .map(|(id, cwd)| ((*id).to_owned(), (*cwd).to_owned()))
+                            .collect(),
+                    };
+                    usage.set_sessions(on_machine.clone());
+                    // A profile that lists nothing at all proves none of its sessions gone, nor
+                    // does a listing with a row that can't be told.
+                    let dirs: Vec<PathBuf> = profiles
+                        .all()
+                        .iter()
+                        .filter(|p| !p.cli.listed().is_empty())
+                        .map(|p| p.dir.clone())
+                        .collect();
+                    let whole = complete
+                        && listing.missing.is_empty()
+                        && everyone.iter().all(|l| !l.id.is_empty());
+                    let over = |id: &str| super::usage::abandoned(&dirs, id, &here);
+                    owners.mark(&mut used, &listed, &repos, whole, over, Instant::now());
+                    if whole && last_look.elapsed() >= processes::EVERY {
+                        last_look = Instant::now();
+                        let gone = owners
+                            .missing_for(processes::GONE_FOR, Instant::now())
+                            .filter(|id| over(id))
+                            .map(str::to_owned)
+                            .collect();
+                        let mode = match cfg.cleanup.enabled {
+                            true => cfg.cleanup.mode_of(processes::ID),
+                            false => super::config::CleanupMode::Off,
+                        };
+                        let look = Look {
+                            running,
+                            sessions: processes::Sessions {
+                                listed: ends,
+                                gone,
+                                simulators: HashMap::new(),
+                                busy: here
+                                    .iter()
+                                    .map(|(_, cwd)| super::usage::simulators::checkout(cwd))
+                                    .collect(),
+                            },
+                            on_machine,
+                            simulators: usage.simulators(),
+                            mode,
+                            log: super::cleanup::log::Log::path(&state_dir(cfg)),
+                            peers: peers.filter(|_| cfg.peers.stuck_notices).cloned(),
+                            machine: cfg.machine.clone(),
+                        };
+                        tokio::spawn(look_over(overseer.clone(), sending.clone(), look));
+                    }
+                    report.load.usage = Some(used);
+                    let answer = post_report(link, &report).await;
+                    updates.reported(answer.as_ref().map(|_| ()));
+                    match answer {
+                        Ok((update, relays, automated, times, name)) => {
+                            if let Some(times) = times {
+                                take_times(tracker, &state_dir(cfg), times);
+                            }
+                            if let Some(name) = name {
+                                updates.name_heard(name);
+                            }
+                            if let Some(ids) = automated {
+                                shell_checks.automated(ids);
+                            }
                             updates.answer(update);
-                            // Never fails or delays the loop: a write that fails is tried again
-                            // with the next answer.
-                            if let Err(e) = status_cache
-                                .apply(assistant.as_ref(), time::OffsetDateTime::now_utc())
-                            {
-                                tracing::debug!("assistant status cache: {e:#}");
+                            if let Some(s) = &relay_switch {
+                                apply_relay(s, relays);
                             }
                             if failing {
                                 tracing::info!("server reachable again");
                             }
                             failing = false;
+                            resumer.reached();
                             backoff.reset();
                             last = Some(Sent::new(report, Instant::now()));
                         }
@@ -666,6 +1377,68 @@ async fn report_loop(
     }
 }
 
+/// Use the cleanup times the server sets for this machine, and keep them for when it is away.
+fn take_times(tracker: &Mutex<Tracker>, dir: &Path, times: crate::fleet::proto::CleanupTimes) {
+    let other = lock(tracker).set_times(times);
+    if other {
+        match times.is_empty() {
+            true => tracing::info!("cleanup times: this machine's own"),
+            false => tracing::info!("cleanup times set by the fleet server: {times}"),
+        }
+    }
+    // Compared with the file, so one that couldn't be written is tried again.
+    if cleanup::times::load(dir) != times {
+        match cleanup::times::save(dir, &times) {
+            Err(e) if other => tracing::warn!("cleanup times: {e:#}"),
+            Err(e) => tracing::debug!("cleanup times: {e:#}"),
+            Ok(()) => {}
+        }
+    }
+}
+
+/// A tracker with the cleanup times the fleet server last set.
+fn new_tracker(state_dir: &Path) -> Mutex<Tracker> {
+    let mut t = Tracker::default();
+    t.set_times(cleanup::times::load(state_dir));
+    Mutex::new(t)
+}
+
+/// Asks the server which prompts of this machine it lists for the owner's views.
+fn prompts_listed(link: &Link) -> super::prompts::Reach {
+    let link = link.clone();
+    Arc::new(move || {
+        let link = link.clone();
+        Box::pin(async move {
+            let path = "/fleet/v1/prompts";
+            let asked = link.send(reqwest::Method::GET, path, None::<&()>, PROMPTS_TIMEOUT);
+            let said = asked.await.ok()?.bytes().await.ok()?;
+            let listed: crate::fleet::proto::PromptsListed = serde_json::from_slice(&said).ok()?;
+            Some(listed.ids)
+        })
+    })
+}
+
+/// Has the server count the permission prompts that come up here, one after the other. What it
+/// doesn't take in time is left out: a count that is a little low does no harm, one twice might.
+async fn count_prompts(link: &Link, mut from: tokio::sync::mpsc::Receiver<PromptCounted>) {
+    while let Some(c) = from.recv().await {
+        for _ in 0..PROMPT_COUNT_TRIES {
+            let path = "/fleet/v1/prompts/counted";
+            let sent = link.send(reqwest::Method::POST, path, Some(&c), PROMPTS_TIMEOUT);
+            let Err(e) = sent.await else { break };
+            // Only where it can't have it already: no connection, or it said to come back.
+            let connects = |e: &reqwest::Error| e.is_connect();
+            let unheard = e.chain().filter_map(|c| c.downcast_ref()).any(connects)
+                || retry::refused(&e).is_some_and(|r| [429, 503].contains(&r.status.as_u16()));
+            if !unheard {
+                break;
+            }
+            tokio::time::sleep(PROMPT_COUNT_RETRY).await;
+        }
+    }
+    std::future::pending().await
+}
+
 /// What a file read may open, for reads in one profile.
 struct FileScope {
     roots: Vec<PathBuf>,
@@ -678,6 +1451,8 @@ struct FileScope {
     protected: Vec<PathBuf>,
     /// The read's session's transcript, from its own profile only.
     transcript: Option<PathBuf>,
+    /// The profile's folder and the read's session's job there, whose board names files too.
+    job: Option<(PathBuf, String)>,
 }
 
 /// The [`FileScope`] of a read in profile `p` (the session's, or the default one for a read
@@ -692,6 +1467,7 @@ async fn file_scope(
     let mut roots = super::files::roots(cfg);
     let mut folders: Vec<String> = Vec::new();
     let mut session_folders: Vec<String> = Vec::new();
+    let mut job = None;
     let mut protected = vec![crate::config::Paths::resolve().home, state_dir(cfg)];
     protected.extend(profiles.all().iter().map(|p| p.dir.clone()));
     // Plus the job folders of the profile's sessions now, and the git work trees of those still
@@ -709,18 +1485,12 @@ async fn file_scope(
                     .filter(|s| s.session_id == sid)
                     .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
                     .collect();
+                job = sessions
+                    .iter()
+                    .find(|s| s.session_id == sid)
+                    .map(|s| (p.dir.clone(), s.job_id.clone()));
             }
-            folders = sessions
-                .iter()
-                .filter(|s| {
-                    matches!(
-                        s.state,
-                        crate::fleet::proto::SessionState::Working
-                            | crate::fleet::proto::SessionState::Blocked
-                    )
-                })
-                .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
-                .collect();
+            folders = running_folders(&sessions);
         }
         Err(e) => tracing::warn!(profile = %p.id, "claude agents failed: {e:#}"),
     }
@@ -735,7 +1505,145 @@ async fn file_scope(
         session_folders,
         protected,
         transcript,
+        job,
     }
+}
+
+/// Opens files as a view reading a session may, on a thread that may block.
+struct Reader {
+    scope: FileScope,
+    with_session: bool,
+    repos: Vec<PathBuf>,
+    shared: Vec<PathBuf>,
+    machine: String,
+    /// Nobody asked ([`super::files::Lookup::quiet`]).
+    quiet: bool,
+}
+
+type ReadLocated<'a> =
+    &'a dyn Fn(&str, Option<super::files::Span>) -> Result<super::files::Located, String>;
+
+impl Reader {
+    fn new(cfg: &AgentConfig, scope: FileScope, with_session: bool) -> Reader {
+        Reader {
+            scope,
+            with_session,
+            repos: super::files::repo_roots(cfg),
+            shared: super::files::share_hidden(cfg),
+            machine: cfg.machine.clone(),
+            quiet: false,
+        }
+    }
+
+    fn with<T>(self, f: impl FnOnce(ReadLocated) -> T) -> T {
+        let FileScope {
+            mut roots,
+            folders,
+            session_folders,
+            protected,
+            transcript,
+            job,
+        } = self.scope;
+        let home = crate::config::home_dir();
+        roots.extend(super::files::session_roots(
+            folders.iter().map(String::as_str),
+            home.as_deref(),
+            &self.repos,
+            &self.shared,
+            &protected,
+            super::files::git_toplevel,
+        ));
+        let refs = self.with_session.then(|| {
+            let refs = match &transcript {
+                Some(t) => crate::fleet::claude::refs::SessionRefs::of(
+                    t,
+                    &session_folders,
+                    home.as_deref(),
+                ),
+                None => crate::fleet::claude::refs::SessionRefs::none(),
+            };
+            // What the session's board names opens as what its transcript names.
+            let board = job.map_or_else(Vec::new, |(dir, id)| {
+                crate::fleet::claude::board::named(&dir, &id)
+            });
+            refs.naming(&board, home.as_deref())
+        });
+        let session = refs.as_ref().map(|refs| super::files::SessionFiles {
+            refs,
+            protected: &protected,
+            shared: &self.shared,
+            machine: &self.machine,
+        });
+        // A path in the session's folder that isn't there may be one the session wrote
+        // elsewhere (see `files::read_located`).
+        let lookup = super::files::Lookup {
+            folders: &session_folders,
+            transcript: transcript.as_deref(),
+            quiet: self.quiet,
+        };
+        f(&|path, span| {
+            super::files::read_located(
+                &roots,
+                path,
+                session.as_ref(),
+                self.with_session.then_some(&lookup),
+                span,
+            )
+        })
+    }
+}
+
+/// How long a peek waits to know whether what the session showed opens.
+const SHOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// `shown` with why each doesn't open, by the rules a view opens it with; as it is when that
+/// takes too long.
+async fn checked(
+    cfg: &AgentConfig,
+    profiles: &ProfileSet,
+    p: &super::profiles::ProfileCli,
+    session_id: &str,
+    shown: Vec<pooltime_plugin::Shown>,
+) -> Vec<pooltime_plugin::Shown> {
+    let scope = file_scope(cfg, profiles, p, Some(session_id)).await;
+    opens(cfg, scope, shown, SHOWN_WAIT).await
+}
+
+/// [`checked`] within `wait`, for what `scope` may open.
+async fn opens(
+    cfg: &AgentConfig,
+    mut scope: FileScope,
+    shown: Vec<pooltime_plugin::Shown>,
+    wait: Duration,
+) -> Vec<pooltime_plugin::Shown> {
+    // Nobody asked for this: no folder is gone into that may make this machine ask someone.
+    let home = crate::config::home_dir();
+    let free = |d: &String| !crate::fleet::claude::shown::guarded(Path::new(d), home.as_deref());
+    scope.folders.retain(free);
+    scope.session_folders.retain(free);
+    let free = |d: &PathBuf| !crate::fleet::claude::shown::guarded(d, home.as_deref());
+    scope.roots.retain(free);
+    let cwd = scope.session_folders.first().cloned().unwrap_or_default();
+    let mut reader = Reader::new(cfg, scope, true);
+    reader.repos.retain(free);
+    reader.quiet = true;
+    let mut found = shown.clone();
+    let done = read_bounded(wait, move || {
+        let home = crate::config::home_dir();
+        reader.with(|read| {
+            crate::fleet::claude::shown::check(&mut found, home.as_deref(), |path| {
+                let one = super::files::Span { offset: 0, len: 1 };
+                read(path, Some(one)).map(|_| ())
+            });
+        });
+        if !cwd.is_empty() {
+            let repo = crate::fleet::claude::prs::origin_cached(&cwd).unwrap_or_default();
+            crate::fleet::claude::shown::else_on_github(&mut found, Path::new(&cwd), &repo);
+        }
+        found
+    });
+    done.await
+        .unwrap_or_else(|| crate::fleet::claude::shown::not_looked_at(shown))
 }
 
 /// One watcher per profile's `jobs/` folder, each waking `wake`; started for the profiles that
@@ -770,15 +1678,17 @@ fn start_session_watches(
 
 /// Keep the shared Claude Code files linked and in step, through a mounted folder or the fleet
 /// server, and the fleet server's secrets in the settings. Never returns. Only the default
-/// profile is ever linked, synced, given secrets or plugins; the others are only read. `link`
-/// is the fleet server (`None` in tests that use the folder only).
+/// profile is ever linked, synced, given secrets or plugins; the others are only read, except
+/// that one using the pool has its guard rules kept current (`guard_rules`). `link` is the
+/// fleet server (`None` in tests that use the folder only).
 async fn share_loop(
     cfg: &AgentConfig,
-    default: &super::profiles::ProfileCli,
+    profiles: &super::profiles::ProfileSet,
     link: Option<&Link>,
     tracker: &Mutex<Tracker>,
     peers: Option<&Arc<super::peers::PeerManager>>,
 ) {
+    let default = profiles.default();
     let cli = &default.cli;
     // The fleet dir, where the pinned certificate lives (or would, under system trust).
     let state_dir = state_dir(cfg);
@@ -823,11 +1733,19 @@ async fn share_loop(
     let mut next_broker = Instant::now();
     let mut broker_cfg = (cfg.mcp_broker.clone(), cfg.role);
     let mut broker_warned = false;
+    // Which handed-over names keep their deny for a used-up sign-in Claude Code still holds.
+    let mut deny_check = DenyCheck::default();
     let mut adopt_said: Vec<String> = Vec::new();
     // A running adopt pass (`[mcp_broker] adopt`), its own task: whatever it waits on (the
     // fleet server, a Keychain item) never holds up the rest of this loop.
-    let mut adopt_task: Option<(tokio::task::JoinHandle<Vec<String>>, Instant)> = None;
+    let mut adopt_task: Option<(tokio::task::JoinHandle<AdoptDone>, Instant)> = None;
     let mut next_adopt = Instant::now();
+    // Passes that hit a Keychain failure come further and further apart.
+    let mut adopt_backoff = AdoptBackoff::default();
+    // A running credentials pass (`[credentials] adopt`), its own task, and what it last said.
+    let mut cred_task: Option<tokio::task::JoinHandle<Vec<String>>> = None;
+    let mut next_cred = Instant::now();
+    let mut cred_said: Vec<String> = Vec::new();
     let mut adopt_slow_said = false;
     let mut adopted_seen = super::adopt::adopted(&state_dir, &profile);
     let claude_json = crate::claude_code::Profile::from_dir(&default.dir, &home).claude_json;
@@ -841,6 +1759,10 @@ async fn share_loop(
     let mut fleet_mcp_on: Option<bool> = None;
     let mut next_trust = Instant::now();
     let mut next_repo_lines = Instant::now();
+    let mut next_login = Instant::now();
+    let mut login_said: Option<super::secrets_login::Said> = None;
+    let mut next_guard = Instant::now();
+    let mut guard_said: HashMap<String, String> = HashMap::new();
     // The settings as last read: repos added since the agent started count at once.
     let mut fresh = cfg.clone();
     loop {
@@ -929,18 +1851,79 @@ async fn share_loop(
                 Err(_) => secret_names = super::sync::written_secrets(&state_dir, &profile),
             }
         }
+        // The fleet server's Bitwarden login for `pooltime secrets` (macOS only), whether this
+        // machine takes it or not: the report says where its login comes from.
+        if let (Some(link), "macos", false) =
+            (link, std::env::consts::OS, home.as_os_str().is_empty())
+        {
+            if Instant::now() >= next_login {
+                next_login = Instant::now() + SECRETS_EVERY;
+                use super::secrets_login::{self as login, Fetched, Said};
+                let takes = fresh.takes_secrets_login(std::env::consts::OS, &state_dir);
+                // Only into this user's own home, and only for the agent.toml read from there
+                // (the one this agent started with, not `cert`'s folder): an agent run with
+                // another HOME or POOLTIME_HOME never fetches or writes the login.
+                let at = crate::secrets::home::agent_login_home(
+                    cfg.loaded_from.0.as_deref(),
+                    &state_dir,
+                );
+                let fetched = if takes && at.is_ok() {
+                    login::fetch(link).await
+                } else {
+                    Fetched::Failed
+                };
+                // The server hands it out only once a report says this machine takes it: the
+                // report this pass's status goes into is a few seconds away.
+                if matches!(fetched, Fetched::NotYet) {
+                    next_login = Instant::now() + LOGIN_RETRY;
+                }
+                let (h, refused) = match at {
+                    Ok(h) => (h, None),
+                    Err(e) => (home.clone(), Some(format!("{e:#}"))),
+                };
+                if let Ok((st, said)) = tokio::task::spawn_blocking(move || {
+                    if let Some(why) = refused {
+                        return login::refused(&h, takes, why);
+                    }
+                    let bw = crate::secrets::bw::find_bw().is_some();
+                    login::settle(&h, takes, fetched, bw)
+                })
+                .await
+                {
+                    if said != login_said {
+                        match &said {
+                            Some(Said::Info(l)) => tracing::info!("{l}"),
+                            Some(Said::Warn(l)) => tracing::warn!("{l}"),
+                            None => {}
+                        }
+                    }
+                    login_said = said;
+                    lock(tracker).set_secrets_login(Some(st));
+                }
+            }
+        }
         // An adopt pass that finished: what it did, once per distinct line; a name it moved
         // gets the broker's entry now.
         if let Some((h, started)) = &adopt_task {
             if h.is_finished() {
                 if let Some((h, _)) = adopt_task.take() {
-                    if let Ok(lines) = h.await {
+                    if let Ok((lines, keychain_failed)) = h.await {
                         for l in &lines {
                             if !adopt_said.contains(l) {
                                 tracing::info!("mcp adopt: {l}");
                             }
                         }
                         adopt_said = lines;
+                        deny_check.dirty = true;
+                        let (wait, said) = adopt_backoff.after(keychain_failed);
+                        match said {
+                            Some(BackoffSaid::Failing(l)) => tracing::warn!("mcp adopt: {l}"),
+                            Some(BackoffSaid::Working(l)) => tracing::info!("mcp adopt: {l}"),
+                            None => {}
+                        }
+                        if let Some(w) = wait {
+                            next_adopt = Instant::now() + w;
+                        }
                     }
                 }
                 adopt_slow_said = false;
@@ -959,14 +1942,19 @@ async fn share_loop(
             adopted_seen = now_adopted;
             next_broker = Instant::now();
         }
-        if link.is_some()
-            && fresh.mcp_broker.adopt
+        // Adopting turned off with a sign-in still held out of Claude Code's store: it goes back.
+        // (And hand-overs left unsettled are settled, through the fleet server only.)
+        let restore = !fresh.mcp_broker.adopt
+            && (super::adopt::holds_to_settle(&state_dir, &profile)
+                || super::adopt::unsettled_due(&state_dir, &profile));
+        if ((link.is_some() && fresh.mcp_broker.adopt) || restore)
             && adopt_task.is_none()
             && Instant::now() >= next_adopt
         {
             next_adopt = Instant::now() + SECRETS_EVERY;
             adopt_task = Some((
                 tokio::spawn(adopt_pass(AdoptPlace {
+                    restore,
                     cfg: fresh.clone(),
                     state_dir: state_dir.clone(),
                     profile: profile.clone(),
@@ -976,6 +1964,44 @@ async fn share_loop(
                 })),
                 Instant::now(),
             ));
+        }
+        // Command-line sign-ins made here (gh, …), published as the fleet's secrets.
+        if let Some(h) = &cred_task {
+            if h.is_finished() {
+                if let Some(h) = cred_task.take() {
+                    if let Ok(lines) = h.await {
+                        for l in &lines {
+                            if !cred_said.contains(l) && !l.contains(": unchanged since") {
+                                tracing::info!("credentials: {l}");
+                            }
+                        }
+                        cred_said = lines;
+                    }
+                }
+            }
+        }
+        if link.is_some()
+            && fresh.credentials.adopt
+            && cred_task.is_none()
+            && Instant::now() >= next_cred
+        {
+            next_cred = Instant::now() + SECRETS_EVERY;
+            let (c, state, home) = (fresh.clone(), state_dir.clone(), home.clone());
+            cred_task = Some(tokio::spawn(async move {
+                let reader = super::credentials::CommandReader::new(&home);
+                let sender = super::credentials::HttpSender { cfg: &c };
+                let r = super::credentials::run(&super::credentials::Pass {
+                    tools: super::credentials::tools(&c.credentials),
+                    state_dir: &state,
+                    reader: &reader,
+                    sender: &sender,
+                    now_ms: crate::util::now_ms(),
+                    dry_run: false,
+                    force: false,
+                })
+                .await;
+                super::credentials::describe(&r)
+            }));
         }
         // Brokered MCP servers (the fleet server's sign-ins), in the default profile.
         if let Some(link) = link {
@@ -990,7 +2016,26 @@ async fn share_loop(
                     config_dir: &default.dir,
                     sync_on: current.server,
                 };
-                deliver_broker(link, cfg, &broker_cfg, &place, &mut broker_warned).await;
+                let failed = deliver_broker(
+                    link,
+                    cfg,
+                    &broker_cfg,
+                    &place,
+                    &mut broker_warned,
+                    &mut deny_check,
+                )
+                .await;
+                // A failed read of Claude Code's store for it backs off like an adopt pass's.
+                if failed == Some(true) {
+                    let (wait, said) = adopt_backoff.after(true);
+                    if let Some(BackoffSaid::Failing(l)) = said {
+                        tracing::warn!("mcp adopt: {l}");
+                    }
+                    if let Some(w) = wait {
+                        deny_check.not_before = Some(Instant::now() + w);
+                        next_adopt = next_adopt.max(Instant::now() + w);
+                    }
+                }
             }
         }
         // `crossSessionInbound` while peers are on here (`[peers] inbound`, and the profile
@@ -1089,6 +2134,16 @@ async fn share_loop(
         } else {
             None
         };
+        // Right after a pass that reached the others (or with nothing shared): the settings,
+        // and what they say was offered, are then the fleet's latest.
+        let in_step = match &status {
+            Some(st) => st.online && st.error.is_none(),
+            None => !current.enabled() && !current.server,
+        };
+        if in_step && Instant::now() >= next_guard {
+            next_guard = Instant::now() + SECRETS_EVERY;
+            keep_guard_rules(&fresh, profiles.all(), &state_dir, &mut guard_said).await;
+        }
         if let Some(st) = status {
             let now = (st.conflicts.len(), st.problems.len(), st.online);
             if reported != Some(now) {
@@ -1117,11 +2172,67 @@ async fn share_loop(
                     synced,
                 };
                 install_missing_plugins(cli, &place, folders, &mut tried, &mut plugin_notes).await;
+                keep_own_plugin(cli, &mut tried).await;
                 st.problems.extend(plugin_notes.values().cloned());
             }
             lock(tracker).set_share(st);
         }
         tokio::time::sleep(SHARE_EVERY).await;
+    }
+}
+
+/// Bring the guard rules up to date in the profiles kept current (`guard_rules`). `said`: each
+/// profile's last failure, logged once.
+async fn keep_guard_rules(
+    cfg: &AgentConfig,
+    profiles: &[super::profiles::ProfileCli],
+    state_dir: &Path,
+    said: &mut HashMap<String, String>,
+) {
+    use crate::secrets::guard;
+    let home = state_dir
+        .parent()
+        .map_or_else(|| crate::config::Paths::resolve().home, Path::to_path_buf);
+    let (cfg, all) = (cfg.clone(), profiles.to_vec());
+    let done = tokio::task::spawn_blocking(move || {
+        let endpoints = super::guard_rules::endpoints(&cfg, &home);
+        let paths = crate::config::Paths::under(&home);
+        let machines = crate::cli::ssh::known_machines(&paths);
+        let locals = crate::cli::ssh::known_locals(&paths);
+        let fleet = guard::Fleet {
+            machines: &machines,
+            locals: locals.as_deref(),
+        };
+        let by = guard::By {
+            machine: &cfg.machine,
+            version: env!("CARGO_PKG_VERSION"),
+            now: time::OffsetDateTime::now_utc(),
+        };
+        all.iter()
+            .filter(|p| super::guard_rules::kept(&p.dir, p.default, &endpoints))
+            .map(|p| {
+                let file = p.dir.join("settings.json");
+                (p.id.clone(), guard::refresh_file(&file, &fleet, &by))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    for (id, r) in done.unwrap_or_default() {
+        match r {
+            Ok(done) => {
+                said.remove(&id);
+                if let Some(l) = done.said {
+                    tracing::info!("guard rules in {id}: {l}");
+                }
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                if said.get(&id) != Some(&e) {
+                    tracing::warn!("guard rules in {id}: not brought up to date: {e}");
+                    said.insert(id, e);
+                }
+            }
+        }
     }
 }
 
@@ -1298,11 +2409,66 @@ struct BrokerPlace<'a> {
     sync_on: bool,
 }
 
+/// What an adopt pass said (lines) and whether it hit a Keychain failure.
+type AdoptDone = (Vec<String>, bool);
+
 /// An adopt pass running longer than this is said to be (once).
 const ADOPT_PASS_SLOW: Duration = Duration::from_secs(10 * 60);
 
+/// The wait before the next adopt pass after the first one in a row that hit a Keychain
+/// failure; it doubles with each further one, up to [`ADOPT_BACKOFF_MAX`].
+const ADOPT_BACKOFF_FIRST: Duration = Duration::from_secs(2 * 60);
+const ADOPT_BACKOFF_MAX: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// Adopt passes that keep hitting a Keychain failure (a read refused, or killed waiting on a
+/// dialog nobody answered) come further apart, so the agent never pokes the Keychain each minute
+/// for nothing; said once when that starts and once when it ends.
+#[derive(Debug, Default)]
+struct AdoptBackoff {
+    /// The current wait, while passes fail.
+    wait: Option<Duration>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BackoffSaid {
+    Failing(String),
+    Working(String),
+}
+
+impl AdoptBackoff {
+    /// After a pass (`failed`: it hit a Keychain failure): the wait before the next one, when
+    /// longer than the usual, and what to log, only when the state changed.
+    fn after(&mut self, failed: bool) -> (Option<Duration>, Option<BackoffSaid>) {
+        if !failed {
+            return (
+                None,
+                self.wait.take().map(|_| {
+                    BackoffSaid::Working("passes work again: they run each minute again".into())
+                }),
+            );
+        }
+        let (wait, said) = match self.wait {
+            None => (
+                ADOPT_BACKOFF_FIRST,
+                Some(BackoffSaid::Failing(format!(
+                    "a pass couldn't read Claude Code's Keychain item or settle a sign-in (see \
+                     above): the agent tries again in {} min, then less and less often (up to \
+                     every {} h), and never waits on a dialog",
+                    ADOPT_BACKOFF_FIRST.as_secs() / 60,
+                    ADOPT_BACKOFF_MAX.as_secs() / 3600
+                ))),
+            ),
+            Some(w) => ((w * 2).min(ADOPT_BACKOFF_MAX), None),
+        };
+        self.wait = Some(wait);
+        (Some(wait), said)
+    }
+}
+
 /// What an adopt pass works on, owned (it runs as its own task).
 struct AdoptPlace {
+    /// Only put held sign-ins back ([`super::adopt::restore`]).
+    restore: bool,
     cfg: AgentConfig,
     state_dir: PathBuf,
     profile: String,
@@ -1312,15 +2478,18 @@ struct AdoptPlace {
 }
 
 /// Move the MCP sign-ins Claude Code made here into the broker (`[mcp_broker] adopt`), so a
-/// server the owner signs in to on this machine reaches every machine. A Keychain write never
-/// asks (nobody would see the dialog): it fails at once, and the name is used through the broker
-/// anyway (the deny keeps Claude Code here off its own copy). What it did, as lines (names and
-/// reasons only).
-async fn adopt_pass(p: AdoptPlace) -> Vec<String> {
-    if super::sync::find_pooltime(&p.home).is_none() {
-        return Vec::new();
+/// server the owner signs in to on this machine reaches every machine. A Keychain call never
+/// waits on a dialog (nobody would see it): it is stopped within seconds and fails, and the name
+/// is used through the broker anyway (the deny keeps Claude Code here off its own copy). With
+/// adopting off, only puts back sign-ins still held out of Claude Code's store. What it did, as
+/// lines (names and reasons only), and whether it hit a Keychain failure ([`AdoptBackoff`]).
+async fn adopt_pass(p: AdoptPlace) -> AdoptDone {
+    if !p.restore && super::sync::find_pooltime(&p.home).is_none() {
+        return (Vec::new(), false);
     }
-    let r = super::adopt::run(&super::adopt::Pass {
+    // Only this pass reads Claude Code's Keychain item in the agent, one at a time.
+    let failures = crate::claude_code::mcp_oauth::keychain_failures();
+    let pass = super::adopt::Pass {
         cfg: &p.cfg,
         state_dir: &p.state_dir,
         profile: &p.profile,
@@ -1332,9 +2501,18 @@ async fn adopt_pass(p: AdoptPlace) -> Vec<String> {
         stores: crate::claude_code::mcp_oauth::unattended_stores,
         client: None,
         sessions: super::adopt::claude_processes,
-    })
-    .await;
-    super::adopt::describe(&r)
+        settle: super::adopt::SETTLE,
+        retry_stuck: false,
+    };
+    let r = if p.restore {
+        super::adopt::restore(&pass, false).await
+    } else {
+        super::adopt::run(&pass).await
+    };
+    (
+        super::adopt::describe(&r),
+        r.back_off || crate::claude_code::mcp_oauth::keychain_failures() > failures,
+    )
 }
 
 /// Point the fleet server's brokered MCP servers at its proxy in the default profile (or, when
@@ -1348,13 +2526,28 @@ async fn deliver_broker(
     (broker, role): &(super::mcp::BrokerConfig, crate::fleet::proto::MachineRole),
     place: &BrokerPlace<'_>,
     warned: &mut bool,
-) {
+    deny: &mut DenyCheck,
+) -> Option<bool> {
     use crate::fleet::proto::McpBrokerList;
     let pool_name = crate::claude_code::mcp::MCP_SERVER_NAME;
     // Names this machine handed to the broker (`agent mcp adopt`) are used here whatever `use`
-    // says: their sign-in left this machine.
-    let adopted = super::adopt::adopted(place.state_dir, place.profile);
+    // says: their sign-in left this machine. A record that can't be read changes nothing (its
+    // denies stay: fail closed).
+    let adopted = match super::adopt::adopted_checked(place.state_dir, place.profile) {
+        Ok(a) => a,
+        Err(e) => {
+            let line = format!("{e:#}");
+            if !deny.said.contains(&line) {
+                tracing::warn!("mcp broker: {line}: brokered servers and their denies left as they are until it can be read");
+                deny.said.push(line);
+            }
+            return None;
+        }
+    };
     let enabled = broker.enabled(*role);
+    // What the broker serves for this profile, when known: a name handed over from here that it
+    // no longer serves has no successor there to protect.
+    let mut listed: Option<Vec<(String, Option<String>)>> = None;
     let (servers, pool, pool_off): (Vec<crate::fleet::proto::McpBrokered>, bool, Option<String>) =
         if !enabled && adopted.is_empty() {
             (Vec::new(), false, None)
@@ -1381,23 +2574,32 @@ async fn deliver_broker(
             {
                 Ok(r) => match json_of::<McpBrokerList>(r).await {
                     Ok(l) => (
-                        l.servers
-                            .into_iter()
-                            .filter(|s| {
-                                s.profile == place.profile
-                                    && super::adopt::used_here(
-                                        broker,
-                                        *role,
-                                        &adopted,
-                                        &s.name,
-                                        s.repo.as_deref(),
-                                    )
-                            })
-                            .collect(),
+                        {
+                            listed = Some(
+                                l.servers
+                                    .iter()
+                                    .filter(|s| s.profile == place.profile)
+                                    .map(|s| (s.name.clone(), s.repo.clone()))
+                                    .collect(),
+                            );
+                            l.servers
+                        }
+                        .into_iter()
+                        .filter(|s| {
+                            s.profile == place.profile
+                                && super::adopt::used_here(
+                                    broker,
+                                    *role,
+                                    &adopted,
+                                    &s.name,
+                                    s.repo.as_deref(),
+                                )
+                        })
+                        .collect(),
                         enabled && l.pool_mcp && !broker.skip.iter().any(|n| n == pool_name),
                         l.pool_mcp_off.filter(|_| enabled),
                     ),
-                    Err(_) => return,
+                    Err(_) => return None,
                 },
                 Err(e)
                     if retry::refused(&e)
@@ -1405,7 +2607,7 @@ async fn deliver_broker(
                 {
                     (Vec::new(), false, None)
                 }
-                Err(_) => return,
+                Err(_) => return None,
             }
         };
     let wanted: Vec<super::mcp::Wanted> = servers
@@ -1420,6 +2622,26 @@ async fn deliver_broker(
         .into_iter()
         .filter_map(|s| Some((s.name, s.url, s.repo?)))
         .collect();
+    // Handed over from here and no longer brokered here (`use --skip` from before it was
+    // refused, a revoked token, a pinned server): their deny stays while Claude Code still holds
+    // the used-up sign-in. One the broker no longer serves has no successor to protect: its deny
+    // goes.
+    let brokered_here: Vec<(String, Option<String>)> = wanted
+        .iter()
+        .map(|w| (w.name.clone(), None))
+        .chain(bound.iter().map(|(n, _, r)| (n.clone(), Some(r.clone()))))
+        .collect();
+    let released = super::adopt::released_to_guard(&adopted, &brokered_here, listed.as_deref());
+    // Claude Code's store is read for that at most hourly, right after an adopt pass, or for a
+    // name not checked yet, and never while a failed read's backoff lasts: otherwise the last
+    // answer stands (a name never checked keeps its deny).
+    let key = |a: &super::adopt::AdoptedName| (a.name.clone(), a.repo.clone());
+    let recheck = deny.should_recheck(&released, Instant::now());
+    let cached: Vec<super::adopt::AdoptedName> = released
+        .iter()
+        .filter(|a| deny.held.get(&key(a)) != Some(&false))
+        .cloned()
+        .collect();
     let state_dir = place.state_dir.to_path_buf();
     let nothing = wanted.is_empty() && bound.is_empty() && !pool;
     let helper = match super::sync::find_pooltime(place.home) {
@@ -1432,7 +2654,7 @@ async fn deliver_broker(
                 );
                 *warned = true;
             }
-            return;
+            return None;
         }
     };
     let (cj, st, profile, server, home, config_dir, sync_on) = (
@@ -1456,6 +2678,16 @@ async fn deliver_broker(
         (folders, roots)
     });
     let r = tokio::task::spawn_blocking(move || {
+        let (kept, checked): (Vec<super::adopt::AdoptedName>, Option<bool>) = if recheck {
+            // Not counted for the adopt pass: this check keeps its own backoff.
+            let stores = crate::claude_code::mcp_oauth::uncounted_stores(&config_dir, &home);
+            let refs: Vec<&super::adopt::AdoptedName> = released.iter().collect();
+            let (kept, unreadable) = super::adopt::still_held_copies(&refs, &stores);
+            (kept.into_iter().cloned().collect(), Some(unreadable))
+        } else {
+            (cached, None)
+        };
+        let keep_denied: Vec<String> = kept.iter().map(|a| a.url.clone()).collect();
         // This machine's checkouts of each repo a sign-in is bound to, by config sync's key,
         // each where Claude Code keys its local scope (a git checkout's main worktree root).
         let mut checkouts: HashMap<String, Vec<PathBuf>> = HashMap::new();
@@ -1494,6 +2726,7 @@ async fn deliver_broker(
             settings: &st,
             state_dir: &state_dir,
             profile: &profile,
+            keep_denied: &keep_denied,
         };
         let r = super::mcp::apply_all(
             &place,
@@ -1520,11 +2753,70 @@ async fn deliver_broker(
         if let Err(e) = super::mcp::apply_pool(&place, want_pool, pool_off) {
             tracing::warn!("mcp: {e:#}");
         }
-        r
+        (r, kept, checked, released)
     })
     .await;
-    if let Ok(Err(e)) = r {
-        tracing::warn!("mcp broker: {e:#}");
+    match r {
+        Ok((r, kept, checked, released)) => {
+            if let Err(e) = r {
+                tracing::warn!("mcp broker: {e:#}");
+            }
+            if checked.is_some() {
+                deny.held = released
+                    .iter()
+                    .map(|a| (key(a), kept.iter().any(|k| key(k) == key(a))))
+                    .collect();
+                deny.at = Some(Instant::now());
+                deny.dirty = false;
+            }
+            // Said once per name while it lasts.
+            let lines: Vec<String> = kept.iter().map(super::adopt::kept_deny_line).collect();
+            for l in &lines {
+                if !deny.said.contains(l) {
+                    tracing::info!("mcp broker: {l}");
+                }
+            }
+            deny.said = lines;
+            checked
+        }
+        Err(e) => {
+            tracing::warn!("mcp broker: {e}");
+            None
+        }
+    }
+}
+
+/// How often, at most, Claude Code's store is read again for [`DenyCheck`].
+const DENY_RECHECK: Duration = Duration::from_secs(60 * 60);
+
+/// The last check of which handed-over names Claude Code's store still holds the used-up copy
+/// of ([`super::adopt::still_held_copies`]), so their deny stays: read at most hourly, right
+/// after an adopt pass, or for a name not checked yet; never while a failed read backs off.
+#[derive(Debug, Default)]
+struct DenyCheck {
+    /// Per name and repo checked: whether the copy is still there.
+    held: HashMap<(String, Option<String>), bool>,
+    at: Option<Instant>,
+    /// An adopt pass ran since: read again at the next broker pass.
+    dirty: bool,
+    /// A read failed: not again before this ([`AdoptBackoff`]).
+    not_before: Option<Instant>,
+    /// What was said last (once per line).
+    said: Vec<String>,
+}
+
+impl DenyCheck {
+    /// Whether to read Claude Code's store again for `released`.
+    fn should_recheck(&self, released: &[super::adopt::AdoptedName], now: Instant) -> bool {
+        !released.is_empty()
+            && self.not_before.is_none_or(|t| now >= t)
+            && (self.dirty
+                || self
+                    .at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= DENY_RECHECK)
+                || released
+                    .iter()
+                    .any(|a| !self.held.contains_key(&(a.name.clone(), a.repo.clone()))))
     }
 }
 
@@ -1567,6 +2859,7 @@ async fn deliver_fleet_mcp(
             settings: &st,
             state_dir: &sd,
             profile: &profile,
+            keep_denied: &[],
         };
         super::mcp::apply_fleet(&place, want)
     })
@@ -1695,20 +2988,133 @@ async fn install_missing_plugins(
     notes.retain(|k, _| still.contains(k));
 }
 
+/// pooltime's own plugin, whose hooks and skills go with this agent. Claude Code updates only
+/// its own marketplaces' plugins by itself.
+const OWN_PLUGIN: &str = "pooltime@pooltime";
+const OWN_PLUGIN_EVERY: Duration = Duration::from_secs(24 * 3600);
+
+/// Bring [`OWN_PLUGIN`] up to date where it is installed for the user: when the agent starts (so
+/// after each update of pooltime too) and daily, or hourly while that fails. Sessions started
+/// afterwards have it.
+async fn keep_own_plugin(cli: &ClaudeCli, tried: &mut std::collections::HashMap<String, Instant>) {
+    let (key, done) = (
+        format!("update {OWN_PLUGIN}"),
+        format!("updated {OWN_PLUGIN}"),
+    );
+    let within = |key: &str, long: Duration| tried.get(key).is_some_and(|t| t.elapsed() < long);
+    if within(&done, OWN_PLUGIN_EVERY)
+        || within(&key, Duration::from_secs(3600))
+        || !super::share::plugin_installed(&cli.resolved_config_dir(), OWN_PLUGIN)
+    {
+        return;
+    }
+    tried.insert(key, Instant::now());
+    for args in [
+        &["plugin", "marketplace", "update", "pooltime"][..],
+        &["plugin", "update", OWN_PLUGIN, "--scope", "user"],
+    ] {
+        if let Err(e) = cli.run(args, None).await {
+            tracing::warn!("share: updating plugin {OWN_PLUGIN}: {e:#}");
+            return;
+        }
+    }
+    tried.insert(done, Instant::now());
+    tracing::info!("share: plugin {OWN_PLUGIN} is up to date");
+}
+
 fn lock(tracker: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {
     tracker.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// When the next cleanup pass runs after a move ended at `now`: [`CLEANUP_AFTER_MOVE`] later, but
+/// with at least [`LOW_DISK_CLEANUP_GAP`] since the last, and never later than it was due.
+fn after_move(due: Instant, last: Option<Instant>, now: Instant) -> Instant {
+    let soon = now + CLEANUP_AFTER_MOVE;
+    due.min(last.map_or(soon, |l| soon.max(l + LOW_DISK_CLEANUP_GAP)))
+}
+
 /// Keep the tracker's worktree list and sizes current and run the automatic cleanup. Scans run
 /// on blocking threads so a slow disk never delays a report.
-async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex<Tracker>) {
+async fn resource_loop(
+    cfg: &AgentConfig,
+    profiles: &ProfileSet,
+    tracker: &Mutex<Tracker>,
+    updates: &super::update::Shared,
+    moves: &super::moves::Moves,
+) {
     let start = Instant::now();
     let mut next_scan = start;
+    let (mut next_others, mut other_worktrees) = (start, Vec::new());
     let mut next_size = start + SIZE_EVERY;
     let mut next_clean = start + FIRST_CLEANUP_AFTER;
     let clean_every = Duration::from_secs(cfg.cleanup.interval_minutes.max(1) * 60);
     let mut last_clean: Option<Instant> = None;
+    let mut moved = moves.finished();
+    let home = crate::config::home_dir();
+    let sessions_root = cfg.cleanup.sessions_root_in(home.as_deref());
+    lock(tracker).set_sessions_root(sessions_root.clone());
+    let gh = cfg
+        .cleanup
+        .gh
+        .then(|| Arc::new(cleanup::prs::Gh::new("gh")));
+    let opts = cleanup::Options {
+        prs: gh.clone().map(|g| g as Arc<dyn cleanup::prs::PrLookup>),
+        sessions_root: sessions_root.clone(),
+        temp: cleanup::temp::setup(
+            cfg,
+            home.as_deref(),
+            profiles.all().iter().map(|p| p.dir.clone()).collect(),
+            &state_dir(cfg),
+        ),
+        roots: cfg.project_roots(),
+        state_dir: Some(state_dir(cfg)),
+        log: Some(cleanup::log::Log::path(&state_dir(cfg))),
+    };
+    let mut next_measure = start + FIRST_CLEANUP_AFTER;
+    let mut measuring: Option<std::sync::mpsc::Receiver<Vec<crate::fleet::proto::DiskUse>>> = None;
+    // An earlier agent may have died with temporary files set aside: they go back, whatever the
+    // settings say now.
+    let mut recover_at = Some(next_clean);
+    // Every profile's sessions keep their worktrees.
+    let clis = || -> Vec<ClaudeCli> {
+        profiles
+            .all()
+            .iter()
+            .filter(|p| p.dir.is_dir())
+            .map(|p| p.cli.clone())
+            .collect()
+    };
     loop {
+        // Session events (a merged PR settled, a stop, a removal): their worktrees now.
+        let evs = lock(tracker).take_events();
+        if !evs.is_empty() && cfg.cleanup.enabled {
+            // They come once: not without `gh` because the last pass used up its calls.
+            if let Some(g) = &gh {
+                g.new_pass();
+            }
+            let policy = lock(tracker).policy(&cfg.cleanup);
+            let pass =
+                cleanup::run_events(cfg.repos.clone(), policy, &clis(), evs, opts.clone()).await;
+            for e in &pass.errors {
+                tracing::warn!("cleanup: {e}");
+            }
+            let mut t = lock(tracker);
+            for (id, note) in pass.notes {
+                t.note(&id, note);
+            }
+            if !pass.removed.is_empty() {
+                for c in pass.removed {
+                    t.record(c);
+                }
+                next_scan = Instant::now();
+            }
+        }
+        // A session moved here or away: what it left or brought is looked at soon.
+        let over = moves.finished();
+        if !over.is_subset(&moved) {
+            next_clean = after_move(next_clean, last_clean, Instant::now());
+        }
+        moved = over;
         // Short of disk: clean now rather than at the next interval.
         let low = crate::config::home_dir()
             .and_then(|h| super::resources::disk_usage(&h))
@@ -1734,21 +3140,42 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
                     .collect::<Vec<_>>(),
                 cfg.all_repos(),
             );
-            let repos = cfg.repos.clone();
+            let (repos, policy) = (cfg.repos.clone(), lock(tracker).policy(&cfg.cleanup));
+            let (roots, mut at) = (opts.roots.clone(), lock(tracker).session_folders());
+            let served: Vec<PathBuf> = clis().iter().map(|c| c.resolved_config_dir()).collect();
+            let home = home.clone();
+            // Those of projects outside the list are only for show here: less often.
+            let scan_others = Instant::now() >= next_others;
+            if scan_others {
+                next_others = Instant::now() + clean_every;
+            }
+            let mut others = std::mem::take(&mut other_worktrees);
             let (commands, wts) = tokio::join!(
                 tokio::task::spawn_blocking(move || {
                     dirs.into_iter()
                         .map(|(id, dir)| (id, crate::fleet::claude::commands::scan(&dir, &all)))
                         .collect::<HashMap<_, _>>()
                 }),
-                tokio::task::spawn_blocking(move || cleanup::scan(&repos)),
+                tokio::task::spawn_blocking(move || {
+                    let mut wts = cleanup::scan(&repos);
+                    if let (true, true) = (scan_others, policy.every_repo) {
+                        let used = |home: &PathBuf| cleanup::projects::used(home, &served);
+                        at.extend(home.as_ref().map(used).unwrap_or_default());
+                        let more = cleanup::projects::find(&roots, &at);
+                        others = cleanup::scan_more(&cleanup::other_repos(&repos, &more));
+                    }
+                    others.retain(|w| w.path.is_dir());
+                    wts.extend(others.iter().cloned());
+                    (wts, others)
+                }),
             );
             if let Ok(c) = commands {
                 let mut t = lock(tracker);
                 t.set_commands(c.get(&profiles.default().id).cloned().unwrap_or_default());
                 t.set_profile_commands(c);
             }
-            if let Ok(wts) = wts {
+            if let Ok((wts, others)) = wts {
+                other_worktrees = others;
                 lock(tracker).set_worktrees(wts);
             }
             let full = Instant::now() >= next_size;
@@ -1772,26 +3199,95 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
                     lock(tracker).set_sizes(sizes);
                 }
             }
+            // No-project folders: their sizes for the sessions' rows.
+            if let Some(root) = sessions_root.clone() {
+                let known = lock(tracker).folder_sizes();
+                let measured = tokio::task::spawn_blocking(move || {
+                    cleanup::folders::list(&root)
+                        .into_iter()
+                        .map(|(dir, _)| {
+                            let n = match known.get(&dir) {
+                                Some(n) if !full => *n,
+                                _ => super::resources::dir_size(&dir),
+                            };
+                            (dir, n)
+                        })
+                        .collect::<HashMap<_, _>>()
+                })
+                .await;
+                if let Ok(sizes) = measured {
+                    lock(tracker).set_folder_sizes(sizes);
+                }
+            }
             if full {
                 next_size = Instant::now() + SIZE_EVERY;
             }
             next_scan = Instant::now() + WORKTREE_SCAN_EVERY;
         }
+        // The walk takes minutes: on a thread of its own, which nothing waits for, not even an
+        // agent that stops.
+        if let Some(m) = &measuring {
+            match m.try_recv() {
+                Ok(uses) => {
+                    lock(tracker).set_disk_use(uses);
+                    measuring = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => measuring = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if measuring.is_none() && Instant::now() >= next_measure {
+            if let Some(home) = home.clone() {
+                let dirs: Vec<_> = profiles.all().iter().map(|p| p.dir.clone()).collect();
+                let mut repos: Vec<_> = cfg
+                    .all_repos()
+                    .values()
+                    .filter_map(|p| Path::new(p).canonicalize().ok())
+                    .collect();
+                repos.sort();
+                repos.dedup();
+                let policy = lock(tracker).policy(&cfg.cleanup);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let started =
+                    std::thread::Builder::new()
+                        .name("disk-use".into())
+                        .spawn(move || {
+                            let _ =
+                                tx.send(cleanup::headroom::measure(&home, &repos, &dirs, &policy));
+                        });
+                measuring = started.is_ok().then_some(rx);
+            }
+            next_measure = Instant::now() + DISK_USE_EVERY;
+        }
+        if recover_at.is_some_and(|at| Instant::now() >= at) {
+            recover_at = None;
+            let _ = tokio::task::spawn_blocking(cleanup::temp::recover_left).await;
+        }
         if cfg.cleanup.enabled && Instant::now() >= next_clean {
+            // An update restarts the agent: not while entries are set aside.
+            let deletes = opts
+                .temp
+                .as_ref()
+                .is_some_and(|t| t.mode == super::config::CleanupMode::On);
+            let _hold = deletes.then(|| updates.command());
             let sizes = lock(tracker).sizes();
-            // Every profile's sessions keep their worktrees.
-            let clis: Vec<ClaudeCli> = profiles
-                .all()
-                .iter()
-                .filter(|p| p.dir.is_dir())
-                .map(|p| p.cli.clone())
-                .collect();
-            let pass =
-                cleanup::run_once(cfg.repos.clone(), cfg.cleanup.clone(), &clis, sizes, false)
-                    .await;
+            if let Some(g) = &gh {
+                g.new_pass();
+            }
+            let policy = lock(tracker).policy(&cfg.cleanup);
+            let pass = cleanup::run_once(
+                cfg.repos.clone(),
+                policy,
+                &clis(),
+                sizes,
+                false,
+                opts.clone(),
+            )
+            .await;
             for e in &pass.errors {
                 tracing::warn!("cleanup: {e}");
             }
+            lock(tracker).set_claims(pass.claims);
             if !pass.removed.is_empty() {
                 let mut t = lock(tracker);
                 for c in pass.removed {
@@ -1808,15 +3304,19 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
     }
 }
 
-/// Post the report. The answer's assistant summary, when the server sends one (an older server,
-/// or the assistant being off, answers without a body, and a body that is not a summary counts as
-/// that too), and the fleet's version target (none from an older server).
+/// Post the report. The answer: the fleet's version target (none from an older server), whether
+/// the server relays inference, the sessions it has tagged automated, this machine's cleanup times,
+/// and what it calls this machine. What it says that this agent doesn't know (an older server's
+/// Assistant) is passed over.
 async fn post_report(
     link: &Link,
     report: &MachineReport,
 ) -> anyhow::Result<(
-    Option<crate::fleet::proto::MachineAssistant>,
     super::update::Heard,
+    Option<super::inference::Heard>,
+    Option<Vec<String>>,
+    Option<crate::fleet::proto::CleanupTimes>,
+    Option<String>,
 )> {
     let resp = link
         .send(
@@ -1826,15 +3326,30 @@ async fn post_report(
             CALL_TIMEOUT,
         )
         .await?;
-    // An older server, with the assistant off.
-    if resp.status() == reqwest::StatusCode::NO_CONTENT {
-        return Ok((None, super::update::Heard::Older));
+    // An older server.
+    let status = resp.status();
+    if status == reqwest::StatusCode::NO_CONTENT {
+        return Ok((
+            super::update::Heard::Older,
+            super::inference::answer_relays(status, &[]),
+            Some(Vec::new()),
+            None,
+            None,
+        ));
     }
-    // The report itself went through: a body that cannot be read is only "no summary", and says
-    // nothing about the fleet's version (the last target stays).
+    // The report itself went through: a body that cannot be read says
+    // nothing about the fleet's version (the last target stays) or the relay (the route stays).
     match resp.bytes().await {
-        Ok(body) => Ok(super::status_cache::decode_answer(&body)),
-        Err(_) => Ok((None, super::update::Heard::Unreadable)),
+        Ok(body) => Ok((
+            super::update::answer_target(&body),
+            super::inference::answer_relays(status, &body),
+            super::shell_waits::answer_automated(&body),
+            super::cleanup::times::answer_times(&body),
+            serde_json::from_slice::<crate::fleet::proto::ReportAnswer>(&body)
+                .ok()
+                .and_then(|a| a.machine),
+        )),
+        Err(_) => Ok((super::update::Heard::Unreadable, None, None, None, None)),
     }
 }
 
@@ -1918,8 +3433,46 @@ async fn command_loop(
 /// Concurrent transcript pages and file listings on this machine.
 static HEAVY_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
-/// Concurrent judge and compare runs on this machine.
-static JUDGE_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Longest a heavy read keeps its place in [`HEAVY_READS`]: under the server's wait for an
+/// answer (60 s), so the view hears why rather than a timeout.
+const HEAVY_READ_WAIT: Duration = Duration::from_secs(50);
+
+/// Longest a file is waited for. macOS holds the `open` of a file in a folder it guards until
+/// someone answers its privacy prompt on that Mac, however long that takes (and a dead network
+/// mount may never answer): the view is told so instead of waiting on.
+const FILE_READ_WAIT: Duration = Duration::from_secs(20);
+
+/// Run `read` with a place among `reads`, for at most `wait`: one that takes longer is answered
+/// with an error and gives its place back, so the reads queued behind it (transcript pages) go on.
+async fn heavy_read(
+    reads: &tokio::sync::Semaphore,
+    wait: Duration,
+    machine: &str,
+    read: impl std::future::Future<Output = anyhow::Result<CommandResult>>,
+) -> anyhow::Result<CommandResult> {
+    let _permit = reads.acquire().await;
+    tokio::time::timeout(wait, read).await.unwrap_or_else(|_| {
+        Err(anyhow!(
+            "{machine} did not finish this read in {} s",
+            wait.as_secs()
+        ))
+    })
+}
+
+/// `read` on a blocking thread, for at most `wait`: `None` when it takes longer. A read stuck in
+/// the kernel can't be cancelled; its thread is left to finish by itself, holding nothing.
+async fn read_bounded<T: Send + 'static>(
+    wait: Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let task = tokio::task::spawn_blocking(read);
+    match tokio::time::timeout(wait, task).await {
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // Cancelled: only when the runtime shuts down.
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
 
 /// How long a file read reuses the session list and a session's transcript path: an HTML page's
 /// assets come in a burst, and each would otherwise run `claude agents --json --all`.
@@ -2028,6 +3581,11 @@ async fn execute(
         queued.command,
         Command::Dispatch { .. }
             | Command::Reply { .. }
+            | Command::Answer { .. }
+            | Command::AnswerPrompt { .. }
+            | Command::SetModel { .. }
+            | Command::Tune { .. }
+            | Command::Respawn { .. }
             | Command::Rewind { dry_run: false, .. }
             | Command::FetchUpload { .. }
     );
@@ -2062,10 +3620,10 @@ async fn execute(
         // Running it again could start a second session: say so instead.
         Claim::Interrupted => {
             tracing::warn!(command = %queued.id, "command was interrupted: not running it again");
-            CommandResult::err(
-                "it was interrupted (the agent stopped while running it): check the list \
-                 before trying again",
-            )
+            CommandResult::err(format!(
+                "{INTERRUPTED} (the agent stopped while running it): check the list before \
+                     trying again"
+            ))
         }
     };
     if once {
@@ -2129,6 +3687,19 @@ async fn run_command(
     // A view may name a resumed session by another of its ids: act on the one reported.
     let canonical = canonical_command(profiles, &queued.command).await;
     let command = canonical.as_ref().unwrap_or(&queued.command);
+    // These end the session's process or take it elsewhere: its prompts are its own again first.
+    if let (
+        Command::Stop { .. }
+        | Command::Remove { .. }
+        | Command::SetModel { .. }
+        | Command::Respawn { .. }
+        | Command::Rewind { dry_run: false, .. }
+        | Command::MoveStart { .. },
+        Some(session),
+    ) = (command, session_of(command))
+    {
+        profiles.prompts().let_go(session, false);
+    }
     let result = match command {
         Command::OpenTunnel { id, port, any_port } => {
             open_tunnel(cfg, link, ports, id, *port, *any_port).await
@@ -2137,6 +3708,7 @@ async fn run_command(
             peer_command(cfg, peers, command).await
         }
         Command::OpenAttach { id } => open_attach(cfg, link, profiles, id).await,
+        Command::OpenShell { id, from } => open_shell(cfg, link, id, from).await,
         Command::TranscriptWatch {
             session_id,
             after,
@@ -2172,9 +3744,14 @@ async fn run_command(
         | Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
-        | Command::MoveAbort { .. }) => run_move(profiles, move_ctx, command).await,
+        | Command::MoveAbort { .. }
+        | Command::MoveSurvey { .. }
+        | Command::MoveCheck { .. }
+        | Command::MoveGitPush { .. }
+        | Command::MoveGitPushed { .. }) => run_move(profiles, move_ctx, command).await,
         // File reads (transcript pages scan up to 16 MiB, file lists walk a tree) are limited to
-        // a few at a time, however many views ask.
+        // a few at a time, however many views ask, and none keeps its place for long: one that
+        // hangs must not hold up every transcript on this machine.
         command @ (Command::Transcript { .. }
         | Command::ReadFile {
             session_id: Some(_),
@@ -2183,13 +3760,13 @@ async fn run_command(
         | Command::ListFiles { .. }
         | Command::RewindPoints { .. }
         | Command::Rewind { dry_run: true, .. }) => {
-            let _permit = HEAVY_READS.acquire().await;
-            handle(cfg, profiles, command).await
-        }
-        // Model runs take minutes: their own few at a time, so they never hold up the reads.
-        command @ (Command::Judge { .. } | Command::Compare { .. }) => {
-            let _permit = JUDGE_RUNS.acquire().await;
-            handle(cfg, profiles, command).await
+            heavy_read(
+                &HEAVY_READS,
+                HEAVY_READ_WAIT,
+                &cfg.machine,
+                handle(cfg, profiles, command),
+            )
+            .await
         }
         command => handle(cfg, profiles, command).await,
     };
@@ -2282,6 +3859,24 @@ async fn open_attach(
     })
 }
 
+/// Run this agent's SSH server for connection `id` (from `from`), through the server.
+async fn open_shell(
+    cfg: &AgentConfig,
+    link: &Link,
+    id: &str,
+    from: &str,
+) -> anyhow::Result<CommandResult> {
+    let dialer = link
+        .dialer
+        .as_ref()
+        .context("this agent can't dial its server's websockets")?;
+    link.shells.open(cfg, dialer, id, from).await?;
+    Ok(CommandResult {
+        ok: true,
+        ..Default::default()
+    })
+}
+
 /// An upload to fetch ([`Command::FetchUpload`]).
 struct Upload<'a> {
     id: &'a str,
@@ -2346,20 +3941,112 @@ async fn fetch_upload(
     })
 }
 
+/// The folders (`cwd` and the one each started in) of the sessions working or blocked now.
+fn running_folders(sessions: &[crate::fleet::proto::SessionInfo]) -> Vec<String> {
+    sessions
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.state,
+                crate::fleet::proto::SessionState::Working
+                    | crate::fleet::proto::SessionState::Blocked
+            )
+        })
+        .flat_map(|s| [s.cwd.clone(), s.project_dir.clone()])
+        .collect()
+}
+
 /// Start (or report again) a move's step: each command only starts its driver, whose progress
-/// goes out in the reports; a command for a step done already answers ok again.
+/// goes out in the reports; a command for a step done already answers ok again. A refusal goes
+/// to the server as the move's error: it names no path there (this agent's log has it whole).
 async fn run_move(
     profiles: &ProfileSet,
     ctx: &Arc<super::moves::MoveCtx>,
     command: &Command,
 ) -> anyhow::Result<CommandResult> {
-    use super::moves::{source, target};
+    run_move_step(profiles, ctx, command).await.map_err(|e| {
+        let full = format!("{e:#}");
+        let note = super::moves::server_note(&full);
+        if note != full {
+            tracing::warn!(error = %full, "a move command was refused");
+        }
+        anyhow::anyhow!(note)
+    })
+}
+
+async fn run_move_step(
+    profiles: &ProfileSet,
+    ctx: &Arc<super::moves::MoveCtx>,
+    command: &Command,
+) -> anyhow::Result<CommandResult> {
+    use super::moves::{check, source, target};
     let session = match command {
+        // Checks only read: answered at once.
+        Command::MoveSurvey {
+            move_id,
+            session_id,
+            to,
+            rsync,
+            tree,
+            git,
+            ..
+        } => {
+            let p = profiles.route(session_id).await?;
+            let cmd = check::SurveyCmd {
+                move_id: move_id.clone(),
+                session_id: session_id.clone(),
+                to: to.clone(),
+                rsync: *rsync,
+                tree: *tree,
+                git: *git,
+            };
+            let survey = check::survey_once(ctx, &p.id, move_id, cmd).await;
+            return Ok(CommandResult {
+                ok: true,
+                session_id: Some(session_id.clone()),
+                move_survey: Some(survey),
+                ..Default::default()
+            });
+        }
+        Command::MoveCheck {
+            move_id,
+            session_id,
+            from,
+            profile,
+            repo,
+            clone,
+            survey,
+            rsync,
+            tree,
+            git,
+            ..
+        } => {
+            let cmd = check::CheckCmd {
+                move_id: move_id.clone(),
+                session_id: session_id.clone(),
+                from: from.clone(),
+                profile: profile.clone(),
+                repo: repo.clone(),
+                clone: clone.clone(),
+                survey: survey.clone(),
+                rsync: *rsync,
+                tree: *tree,
+                git: *git,
+            };
+            return Ok(CommandResult {
+                ok: true,
+                move_check: Some(check::check_once(ctx, move_id, cmd).await),
+                ..Default::default()
+            });
+        }
         Command::MoveStart {
             move_id,
             session_id,
             to,
             force,
+            rsync,
+            tree,
+            git,
         } => {
             let p = profiles.route(session_id).await?;
             let cmd = source::StartCmd {
@@ -2367,6 +4054,9 @@ async fn run_move(
                 session_id: session_id.clone(),
                 to: to.clone(),
                 force: *force,
+                rsync: *rsync,
+                tree: *tree,
+                git: git.clone(),
             };
             source::start(ctx, &p.id, cmd)?;
             Some(session_id.clone())
@@ -2401,11 +4091,19 @@ async fn run_move(
             None
         }
         Command::MoveFinish { move_id } => {
-            source::finish(ctx, move_id)?;
+            super::moves::finish(ctx, move_id)?;
             None
         }
-        Command::MoveAbort { move_id } => {
-            super::moves::abort(ctx, move_id)?;
+        Command::MoveAbort { move_id, reason } => {
+            super::moves::abort_because(ctx, move_id, reason.as_deref())?;
+            None
+        }
+        Command::MoveGitPush { move_id } => {
+            source::git_push(ctx, move_id)?;
+            None
+        }
+        Command::MoveGitPushed { move_id, answer } => {
+            target::git_pushed(ctx, move_id, answer)?;
             None
         }
         _ => bail!("not a move command"),
@@ -2526,6 +4224,8 @@ async fn handle(
             model,
             profile,
             clone,
+            folder,
+            effort,
             ..
         } => {
             let p = match profile.as_deref() {
@@ -2544,55 +4244,96 @@ async fn handle(
                     p.dir.display()
                 );
             }
-            let mut repos = cfg.all_repos();
             let state = state_dir(cfg);
-            if !repos.contains_key(repo) {
-                if let Some(project) = clone {
-                    let dir = super::clone::clone(&cfg.clone_root(), project).await?;
-                    super::clone::remember(&state, &dir)?;
-                    repos.insert(repo.clone(), dir.to_string_lossy().into_owned());
-                }
-            }
-            let dir = repos
-                .get(repo)
-                .ok_or_else(|| anyhow!("unknown repo {repo} on {}", cfg.machine))?;
-            if !Path::new(dir).is_dir() {
-                bail!("repo {repo} is not at {dir} on {}", cfg.machine);
-            }
-            // A repo the agent cloned because a session was asked for in it: Claude Code
-            // refuses an untrusted folder, and nobody is at this machine to accept the prompt.
-            // Trusted in the profile the session starts in, on the agent's own account (never
-            // synced as the owner's).
-            if super::clone::is_ours(&state, Path::new(dir)) {
-                let home = crate::config::home_dir().unwrap_or_default();
-                let file = super::trust::claude_json(&p.dir, &home);
-                let root = super::sync::main_root(Path::new(dir), None);
-                super::trust::grant(&file, &state, &p.id, &[root])?;
-            }
-            let dir = start_dir(Path::new(dir), subdir.as_deref()).ok_or_else(|| {
-                anyhow!(
-                    "no folder {repo}/{} on {}",
-                    subdir.as_deref().unwrap_or(""),
-                    cfg.machine
-                )
-            })?;
-            let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
-            // A repo new here (just cloned, say) gets the pool line beside its own status line
-            // before its first session starts.
-            if let Some(home) = crate::config::home_dir() {
-                let (prof, repo_dir) = (
-                    crate::claude_code::Profile::from_dir(&p.dir, &home),
-                    PathBuf::from(repos.get(repo).expect("checked above")),
-                );
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::claude_code::repo_statusline::refresh_dir(&prof, &home, &repo_dir)
+            let (dir, prompt) = if *folder {
+                // No project: a new folder of the session's own, trusted in its profile (as a
+                // clone is), cleaned up after the session is done with it.
+                let home = crate::config::home_dir().context("no home folder")?;
+                let root = cfg
+                    .cleanup
+                    .sessions_root_in(Some(&home))
+                    .context("[cleanup] sessions_root must be absolute or under ~/")?;
+                let (n, pid) = (name.clone(), p.id.clone());
+                let dir = tokio::task::spawn_blocking(move || {
+                    super::cleanup::folders::create(&root, &n, &pid, SystemTime::now())
                 })
-                .await;
-            }
+                .await
+                .context("folder creation panicked")??;
+                let file = super::trust::claude_json(&p.dir, &home);
+                super::trust::grant(&file, &state, &p.id, std::slice::from_ref(&dir))?;
+                let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
+                (dir, prompt)
+            } else {
+                let mut repos = cfg.all_repos();
+                if !repos.contains_key(repo) {
+                    if let Some(project) = clone {
+                        let dir = match super::clone::clone(
+                            &cfg.clone_root(),
+                            project,
+                            super::clone::START_BUDGET,
+                        )
+                        .await
+                        {
+                            Ok(dir) => dir,
+                            // Nothing started: the server may start it where a copy is.
+                            Err(e) => {
+                                return Ok(CommandResult {
+                                    clone_failed: true,
+                                    ..CommandResult::err(format!("{e:#}"))
+                                })
+                            }
+                        };
+                        super::clone::remember(&state, &dir)?;
+                        repos.insert(repo.clone(), dir.to_string_lossy().into_owned());
+                    }
+                }
+                let dir = repos
+                    .get(repo)
+                    .ok_or_else(|| anyhow!("unknown repo {repo} on {}", cfg.machine))?;
+                if !Path::new(dir).is_dir() {
+                    bail!("repo {repo} is not at {dir} on {}", cfg.machine);
+                }
+                // A repo the agent cloned because a session was asked for in it: Claude Code
+                // refuses an untrusted folder, and nobody is at this machine to accept the prompt.
+                // Trusted in the profile the session starts in, on the agent's own account (never
+                // synced as the owner's).
+                if super::clone::is_ours(&state, Path::new(dir)) {
+                    let home = crate::config::home_dir().unwrap_or_default();
+                    let file = super::trust::claude_json(&p.dir, &home);
+                    let root = super::sync::main_root(Path::new(dir), None);
+                    super::trust::grant(&file, &state, &p.id, &[root])?;
+                }
+                let dir = start_dir(Path::new(dir), subdir.as_deref()).ok_or_else(|| {
+                    anyhow!(
+                        "no folder {repo}/{} on {}",
+                        subdir.as_deref().unwrap_or(""),
+                        cfg.machine
+                    )
+                })?;
+                let prompt = super::images::attach(&super::images::dir(), prompt, images)?;
+                // A repo new here (just cloned, say) gets the pool line beside its own status line
+                // before its first session starts.
+                if let Some(home) = crate::config::home_dir() {
+                    let (prof, repo_dir) = (
+                        crate::claude_code::Profile::from_dir(&p.dir, &home),
+                        PathBuf::from(repos.get(repo).expect("checked above")),
+                    );
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::claude_code::repo_statusline::refresh_dir(&prof, &home, &repo_dir)
+                    })
+                    .await;
+                }
+                (dir, prompt)
+            };
             let d = p
                 .cli
-                .dispatch_with_model(&dir, name, &prompt, model.as_deref())
+                .dispatch_with_model(&dir, name, &prompt, model.as_deref(), effort.as_deref())
                 .await?;
+            if *folder {
+                if let Err(e) = super::cleanup::folders::set_session(&dir, &d.session_id) {
+                    tracing::warn!(folder = %dir.display(), "session folder marker: {e:#}");
+                }
+            }
             // Commands for it route here before a listing shows it.
             profiles.record(&d.session_id, &p.id);
             let session = d.session.map(|mut s| {
@@ -2613,8 +4354,27 @@ async fn handle(
             cli.stop_session(session_id).await?;
             Ok(done(session_id))
         }
-        Command::Remove { session_id } => {
-            cli.remove_session(session_id).await?;
+        Command::Remove { session_id } | Command::RemoveFinished { session_id, .. } => {
+            if let Command::RemoveFinished { finished_at, .. } = command {
+                let refused = cli
+                    .remove_finished_session(session_id, *finished_at)
+                    .await?;
+                if let Some(why) = refused {
+                    return Ok(CommandResult {
+                        refused: true,
+                        ..CommandResult::err(why)
+                    });
+                }
+            } else {
+                cli.remove_session(session_id).await?;
+            }
+            // Its no-project folder (if it had one) goes with the next pass.
+            if let Some(root) = cfg
+                .cleanup
+                .sessions_root_in(crate::config::home_dir().as_deref())
+            {
+                super::cleanup::folders::mark_removed(&root, session_id, crate::util::now_ms());
+            }
             Ok(done(session_id))
         }
         Command::Pin { session_id, pinned } => {
@@ -2633,80 +4393,194 @@ async fn handle(
             session_id,
             text,
             images,
+            dialog,
+            send_id,
+            tried_ms_ago,
         } => {
-            let text = super::images::attach(&super::images::dir(), text, images)?;
-            cli.reply_session(session_id, &text).await?;
-            Ok(done(session_id))
+            let reply = super::replies::Outgoing {
+                cli,
+                dialogs: profiles.dialogs(),
+                prompts: profiles.prompts(),
+                session: session_id,
+                text,
+                images,
+                dialog: dialog.as_deref(),
+                image_dir: super::images::dir(),
+            };
+            let note = reply
+                .deliver(&state_dir(cfg), send_id.as_deref(), *tried_ms_ago)
+                .await?;
+            Ok(CommandResult {
+                error: note,
+                ..done(session_id)
+            })
+        }
+        Command::Answer {
+            session_id,
+            dialog,
+            answers,
+            images,
+            send_id,
+            tried_ms_ago,
+            text,
+            one_text,
+        } => {
+            let answers = super::replies::Answers {
+                cli,
+                text: text.as_deref(),
+                dialogs: profiles.dialogs(),
+                session: session_id,
+                dialog,
+                answers,
+                images,
+                image_dir: super::images::dir(),
+                one_text: *one_text,
+            };
+            let r = answers
+                .deliver(&state_dir(cfg), send_id.as_deref(), *tried_ms_ago)
+                .await;
+            tracing::info!(
+                session = %session_id,
+                outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },
+                "answer to a dialog"
+            );
+            if r.ok {
+                crate::fleet::claude::model::note_reply(session_id);
+            }
+            Ok(CommandResult {
+                session_id: Some(session_id.clone()),
+                ..r
+            })
+        }
+        Command::Prompts { session_id } => Ok(CommandResult {
+            ok: true,
+            session_id: Some(session_id.clone()),
+            prompts: Some(profiles.prompts().list(session_id)),
+            ..Default::default()
+        }),
+        Command::AnswerPrompt {
+            session_id,
+            prompt,
+            digest,
+            allow,
+            words,
+        } => {
+            let hooks = profiles.prompts();
+            let (digest, words) = (digest.clone(), words.clone());
+            let verdict = crate::fleet::prompt::Verdict {
+                allow: *allow,
+                digest,
+                words,
+            };
+            let r = hooks.answer(session_id, prompt, verdict).await;
+            // Never what it asked.
+            tracing::info!(
+                session = %session_id,
+                allow,
+                outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },
+                "answer to a permission prompt"
+            );
+            Ok(CommandResult {
+                session_id: Some(session_id.clone()),
+                ..r
+            })
+        }
+        Command::SetModel {
+            session_id,
+            model,
+            effort,
+        } => {
+            let change = cli
+                .set_model(session_id, model.as_deref(), effort.as_deref())
+                .await?;
+            Ok(CommandResult {
+                model_change: Some(change.to_owned()),
+                ..done(session_id)
+            })
+        }
+        Command::Tune {
+            session_id,
+            model,
+            effort,
+            by,
+        } => {
+            let (change, note) = cli
+                .tune(session_id, model.as_deref(), effort.as_deref(), by)
+                .await?;
+            Ok(CommandResult {
+                model_change: Some(change.to_owned()),
+                note,
+                ..done(session_id)
+            })
+        }
+        Command::Respawn { session_id } => {
+            let change = cli.respawn_session(session_id).await?;
+            Ok(CommandResult {
+                model_change: Some(change.to_owned()),
+                ..done(session_id)
+            })
         }
         Command::MovePin { session_id, to } => {
             cli.move_pin(session_id, *to).await?;
             Ok(done(session_id))
         }
-        Command::ReadFile { path, session_id } => {
+        Command::ReadFile {
+            path,
+            session_id,
+            offset,
+            len,
+        } => {
             // The session the view reads: its folders (for relative references) and transcript.
             let session_id = session_id.as_deref().filter(|s| !s.is_empty());
-            let FileScope {
-                mut roots,
-                folders,
-                session_folders,
-                protected,
-                transcript,
-            } = file_scope(cfg, profiles, routed.unwrap_or(default), session_id).await;
-            let with_session = session_id.is_some();
-            let repos = super::files::repo_roots(cfg);
-            let shared = super::files::share_hidden(cfg);
-            let machine = cfg.machine.clone();
+            let scope = file_scope(cfg, profiles, routed.unwrap_or(default), session_id).await;
+            let reader = Reader::new(cfg, scope, session_id.is_some());
+            let asked = path.clone();
             let path = path.clone();
-            let found = tokio::task::spawn_blocking(move || {
-                let home = crate::config::home_dir();
-                roots.extend(super::files::session_roots(
-                    folders.iter().map(String::as_str),
-                    home.as_deref(),
-                    &repos,
-                    &shared,
-                    &protected,
-                    super::files::git_toplevel,
-                ));
-                let refs = with_session.then(|| match &transcript {
-                    Some(t) => crate::fleet::claude::refs::SessionRefs::of(
-                        t,
-                        &session_folders,
-                        home.as_deref(),
-                    ),
-                    None => crate::fleet::claude::refs::SessionRefs::none(),
-                });
-                let session = refs.as_ref().map(|refs| super::files::SessionFiles {
-                    refs,
-                    protected: &protected,
-                    shared: &shared,
-                    machine: &machine,
-                });
-                // A path in the session's folder that isn't there may be one the session
-                // wrote elsewhere (see `files::read_located`).
-                let lookup = super::files::Lookup {
-                    folders: &session_folders,
-                    transcript: transcript.as_deref(),
-                };
-                super::files::read_located(
-                    &roots,
-                    &path,
-                    session.as_ref(),
-                    with_session.then_some(&lookup),
-                )
+            // A part of the file (a video or picture a browser shows), when asked.
+            let span = offset.map(|offset| super::files::Span {
+                offset,
+                len: len.unwrap_or(super::files::MAX_SPAN),
+            });
+            let found = read_bounded(FILE_READ_WAIT, move || {
+                reader.with(|read| read(&path, span))
             })
-            .await?
+            .await
+            .ok_or_else(|| {
+                let home = crate::config::home_dir();
+                let at = super::files::expand_tilde(&asked, home.as_deref());
+                let folder = cfg!(target_os = "macos")
+                    .then(|| super::files::privacy_folder(&at, home.as_deref()))
+                    .flatten();
+                anyhow!(super::files::slow_read_error(
+                    &asked,
+                    &cfg.machine,
+                    folder,
+                    FILE_READ_WAIT
+                ))
+            })?
             .map_err(anyhow::Error::msg)?;
             use base64::Engine;
             Ok(CommandResult {
                 ok: true,
                 data: Some(base64::engine::general_purpose::STANDARD.encode(found.bytes)),
+                size: found.size,
                 path: found.at.map(|p| p.to_string_lossy().into_owned()),
                 ..Default::default()
             })
         }
-        Command::Peek { session_id, tools } => {
+        Command::Peek {
+            session_id,
+            tools,
+            shown,
+        } => {
             let tools = tools.map_or(crate::fleet::claude::peek::DEFAULT_TOOLS, |t| t as usize);
-            let mut peek = cli.peek(session_id, tools).await?;
+            let peek = cli.peek_with(session_id, tools, *shown);
+            let mut peek = peek.await?;
+            if !peek.shown.is_empty() {
+                let p = routed.unwrap_or(default);
+                peek.shown = checked(cfg, profiles, p, session_id, peek.shown).await;
+            }
+            profiles.dialogs().fill(&mut peek.question);
             peek.machine = cfg.machine.clone();
             Ok(CommandResult {
                 ok: true,
@@ -2719,6 +4593,7 @@ async fn handle(
             session_id,
             before,
             after,
+            at,
             limit,
             agent_id,
         } => {
@@ -2727,7 +4602,12 @@ async fn handle(
             // another file, the newest page of the new one, as a reset.
             let moved = agent_id.is_none() && super::tail::note_file(session_id, &path);
             let (before, after, limit, agent) = (*before, *after, *limit, agent_id.clone());
+            let at = *at;
             let page = tokio::task::spawn_blocking(move || match (after, before, moved) {
+                // A time is one in whatever file the session has.
+                _ if at.is_some() => {
+                    transcript::page_at(&path, at.unwrap_or_default(), limit, agent.as_deref())
+                }
                 (Some(_), _, true) => {
                     transcript::page_before(&path, None, limit, None).map(|mut p| {
                         p.reset = true;
@@ -2794,77 +4674,25 @@ async fn handle(
                 ..Default::default()
             })
         }
-        Command::Judge {
-            session_id,
-            stall,
-            rules,
-            care,
-            model,
-            timeout_secs,
-        } => {
-            let input = judge::gather(cli, session_id, *stall, *care, rules).await?;
-            // The session's folder is read only when it is not the home folder or a folder
-            // holding (or inside) a profile's or this agent's own.
-            let guard = judge::Guard::new(
-                crate::config::home_dir(),
-                crate::config::Paths::resolve().home,
-                std::iter::once(state_dir(cfg))
-                    .chain(profiles.all().iter().map(|p| p.dir.clone()))
-                    .chain(std::iter::once(cli.resolved_config_dir())),
-            );
-            let verdict = judge::judge(
-                cli,
-                &judge::work_dir(&state_dir(cfg)),
-                input,
-                model.as_deref(),
-                judge::run_timeout(*timeout_secs),
-                &guard,
-            )
-            .await?;
-            Ok(CommandResult {
-                ok: true,
-                session_id: Some(session_id.clone()),
-                judge: Some(verdict),
-                ..Default::default()
-            })
-        }
-        Command::Compare {
-            session_id,
-            question,
-            owner_text,
-            would_text,
-            model,
-            timeout_secs,
-        } => {
-            let verdict = judge::compare(
-                cli,
-                &judge::work_dir(&state_dir(cfg)),
-                question,
-                owner_text,
-                would_text,
-                model.as_deref(),
-                judge::run_timeout(*timeout_secs),
-            )
-            .await?;
-            Ok(CommandResult {
-                ok: true,
-                session_id: Some(session_id.clone()),
-                compare: Some(verdict),
-                ..Default::default()
-            })
-        }
         Command::MoveStart { .. }
         | Command::MoveUnpack { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
-        | Command::MoveAbort { .. } => bail!("moves are run in run_command"),
+        | Command::MoveAbort { .. }
+        | Command::MoveSurvey { .. }
+        | Command::MoveCheck { .. }
+        | Command::MoveGitPush { .. }
+        | Command::MoveGitPushed { .. } => bail!("moves are run in run_command"),
         // Opened by `run_command` before it gets here.
         Command::OpenTunnel { .. } => bail!("tunnels are not opened here"),
         Command::OpenAttach { .. } => bail!("attach streams are not opened here"),
+        Command::OpenShell { .. } => bail!("shells are not opened here"),
         Command::FetchUpload { .. } => bail!("uploads are fetched in run_command"),
         Command::Peers { .. } | Command::PeerDeliver { .. } => {
             bail!("peer commands are run in run_command")
         }
+        Command::Retired => Ok(CommandResult::err(RETIRED_ANSWER)),
+        Command::RetiredJob => Ok(CommandResult::err(RETIRED_JOB_ANSWER)),
         Command::Unsupported => Ok(CommandResult::err(
             "this agent does not know that command; update pooltime on this machine",
         )),
@@ -2890,24 +4718,33 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
     match command {
         Command::Stop { session_id }
         | Command::Remove { session_id }
+        | Command::RemoveFinished { session_id, .. }
         | Command::Pin { session_id, .. }
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
+        | Command::Answer { session_id, .. }
+        | Command::Prompts { session_id }
+        | Command::AnswerPrompt { session_id, .. }
+        | Command::SetModel { session_id, .. }
+        | Command::Tune { session_id, .. }
+        | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
         | Command::TranscriptWatch { session_id, .. }
         | Command::Rewind { session_id, .. }
-        | Command::Judge { session_id, .. }
-        | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id }
         | Command::MoveStart { session_id, .. }
+        | Command::MoveSurvey { session_id, .. }
         | Command::FetchUpload { session_id, .. } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_mut().filter(|s| !s.is_empty()),
         // A move's target has no such session yet, so an unpack must not be routed to one;
         // go, finish and abort carry only the move's id.
         Command::MoveUnpack { .. }
+        | Command::MoveCheck { .. }
+        | Command::MoveGitPush { .. }
+        | Command::MoveGitPushed { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
@@ -2917,6 +4754,9 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
         | Command::OpenAttach { .. }
+        | Command::OpenShell { .. }
+        | Command::Retired
+        | Command::RetiredJob
         | Command::Unsupported => None,
     }
 }
@@ -2926,24 +4766,33 @@ fn session_of(command: &Command) -> Option<&str> {
     match command {
         Command::Stop { session_id }
         | Command::Remove { session_id }
+        | Command::RemoveFinished { session_id, .. }
         | Command::Pin { session_id, .. }
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
+        | Command::Answer { session_id, .. }
+        | Command::Prompts { session_id }
+        | Command::AnswerPrompt { session_id, .. }
+        | Command::SetModel { session_id, .. }
+        | Command::Tune { session_id, .. }
+        | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
         | Command::TranscriptWatch { session_id, .. }
         | Command::Rewind { session_id, .. }
-        | Command::Judge { session_id, .. }
-        | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id }
         | Command::MoveStart { session_id, .. }
+        | Command::MoveSurvey { session_id, .. }
         | Command::FetchUpload { session_id, .. } => Some(session_id),
         Command::ReadFile { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
         // A move's target has no such session yet, so an unpack must not be routed to one;
         // go, finish and abort carry only the move's id.
         Command::MoveUnpack { .. }
+        | Command::MoveCheck { .. }
+        | Command::MoveGitPush { .. }
+        | Command::MoveGitPushed { .. }
         | Command::MoveGo { .. }
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
@@ -2953,6 +4802,9 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
         | Command::OpenAttach { .. }
+        | Command::OpenShell { .. }
+        | Command::Retired
+        | Command::RetiredJob
         | Command::Unsupported => None,
     }
 }
@@ -2968,11 +4820,16 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::ListFiles { .. }
             | Command::RewindPoints { .. }
             | Command::Rewind { dry_run: true, .. }
-            | Command::Judge { .. }
-            | Command::Compare { .. }
             | Command::OpenTunnel { .. }
             | Command::OpenAttach { .. }
+            | Command::OpenShell { .. }
             | Command::FetchUpload { .. }
+            | Command::MoveSurvey { .. }
+            | Command::MoveCheck { .. }
+            | Command::MoveGitPush { .. }
+            | Command::MoveGitPushed { .. }
+            | Command::Retired
+            | Command::RetiredJob
             | Command::Peers { .. }
             | Command::PeerDeliver { .. }
             | Command::Unsupported
@@ -2984,10 +4841,17 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Dispatch { .. } => "dispatch",
         Command::Stop { .. } => "stop",
         Command::Remove { .. } => "remove",
+        Command::RemoveFinished { .. } => "remove_finished",
         Command::Pin { .. } => "pin",
         Command::Rename { .. } => "rename",
         Command::SetOrder { .. } => "set_order",
         Command::Reply { .. } => "reply",
+        Command::Answer { .. } => "answer",
+        Command::Prompts { .. } => "prompts",
+        Command::AnswerPrompt { .. } => "answer_prompt",
+        Command::SetModel { .. } => "set_model",
+        Command::Tune { .. } => "tune",
+        Command::Respawn { .. } => "respawn",
         Command::MovePin { .. } => "move_pin",
         Command::ReadFile { .. } => "read_file",
         Command::Peek { .. } => "peek",
@@ -2996,16 +4860,20 @@ fn kind_of(command: &Command) -> &'static str {
         Command::ListFiles { .. } => "list_files",
         Command::Rewind { .. } => "rewind",
         Command::RewindPoints { .. } => "rewind_points",
-        Command::Judge { .. } => "judge",
-        Command::Compare { .. } => "compare",
         Command::OpenTunnel { .. } => "open_tunnel",
         Command::OpenAttach { .. } => "open_attach",
+        Command::OpenShell { .. } => "open_shell",
         Command::FetchUpload { .. } => "fetch_upload",
+        Command::Retired | Command::RetiredJob => "retired",
         Command::MoveStart { .. } => "move_start",
         Command::MoveUnpack { .. } => "move_unpack",
         Command::MoveGo { .. } => "move_go",
         Command::MoveFinish { .. } => "move_finish",
         Command::MoveAbort { .. } => "move_abort",
+        Command::MoveSurvey { .. } => "move_survey",
+        Command::MoveCheck { .. } => "move_check",
+        Command::MoveGitPush { .. } => "move_git_push",
+        Command::MoveGitPushed { .. } => "move_git_pushed",
         Command::Peers { .. } => "peers",
         Command::PeerDeliver { .. } => "peer_deliver",
         Command::Unsupported => "unsupported",
@@ -3032,31 +4900,40 @@ fn target_of(command: &Command) -> &str {
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
         Command::FetchUpload { upload_id, .. } => upload_id,
-        Command::MoveStart { session_id, .. } | Command::MoveUnpack { session_id, .. } => {
-            session_id
-        }
+        Command::MoveStart { session_id, .. }
+        | Command::MoveUnpack { session_id, .. }
+        | Command::MoveSurvey { session_id, .. }
+        | Command::MoveCheck { session_id, .. } => session_id,
         Command::MoveGo { move_id }
         | Command::MoveFinish { move_id }
-        | Command::MoveAbort { move_id } => move_id,
+        | Command::MoveGitPush { move_id }
+        | Command::MoveGitPushed { move_id, .. }
+        | Command::MoveAbort { move_id, .. } => move_id,
         Command::Stop { session_id }
         | Command::Remove { session_id }
+        | Command::RemoveFinished { session_id, .. }
         | Command::Pin { session_id, .. }
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
+        | Command::Answer { session_id, .. }
+        | Command::Prompts { session_id }
+        | Command::AnswerPrompt { session_id, .. }
+        | Command::SetModel { session_id, .. }
+        | Command::Tune { session_id, .. }
+        | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
         | Command::TranscriptWatch { session_id, .. }
         | Command::Rewind { session_id, .. }
-        | Command::Judge { session_id, .. }
-        | Command::Compare { session_id, .. }
         | Command::RewindPoints { session_id } => session_id,
         Command::OpenTunnel { .. } => "tunnel",
         Command::Peers { .. } => "peers",
         Command::PeerDeliver { to_session, .. } => to_session,
         Command::OpenAttach { .. } => "attach",
-        Command::Unsupported => "",
+        Command::OpenShell { .. } => "ssh",
+        Command::Retired | Command::RetiredJob | Command::Unsupported => "",
     }
 }
 
@@ -3098,8 +4975,369 @@ async fn hostname(fallback: &str) -> String {
 mod tests {
     use super::*;
     use super::{parse_version, start_dir};
+
+    #[test]
+    fn the_servers_cleanup_times_are_used_and_kept_until_it_takes_them_back() {
+        let d = tempfile::tempdir().unwrap();
+        let tracker = new_tracker(d.path());
+        let own = crate::fleet::agent::config::CleanupConfig::default();
+        let hears = |body: &[u8]| {
+            if let Some(times) = cleanup::times::answer_times(body) {
+                take_times(&tracker, d.path(), times);
+            }
+            let policy = lock(&tracker).policy(&own);
+            let restarted = lock(&new_tracker(d.path())).policy(&own);
+            assert_eq!(policy, restarted, "after a restart too");
+            (policy.unclaimed_hours, policy.old_days)
+        };
+        assert_eq!(hears(b"{}"), (3, 3));
+        assert_eq!(hears(br#"{"cleanup": {"unclaimed_hours": 1}}"#), (1, 3));
+        assert_eq!(hears(b"<html>"), (1, 3), "not an answer: nothing changes");
+        assert_eq!(hears(b"{}"), (1, 3), "the server can't tell");
+        let zero = br#"{"cleanup": {"unclaimed_hours": 0, "old_days": 1}}"#;
+        assert_eq!(hears(zero), (3, 1), "0 is no time");
+        assert_eq!(hears(br#"{"cleanup": {}}"#), (3, 3));
+    }
+
+    #[test]
+    fn a_move_brings_the_next_cleanup_forward() {
+        let min = |n: u64| Duration::from_secs(60 * n);
+        let t = Instant::now();
+        let now = t + min(60);
+        assert_eq!(after_move(now + min(25), Some(t), now), now + min(2));
+        assert_eq!(after_move(now + min(25), None, now), now + min(2));
+        assert_eq!(after_move(now + min(1), Some(t), now), now + min(1));
+        let last = now - min(4);
+        assert_eq!(after_move(now + min(26), Some(last), now), now + min(6));
+    }
+
+    /// What the process cleaner and the machines screen go by: a terminal session is there though
+    /// it isn't reported, every id a session had counts, and only a finished one is over.
+    #[test]
+    fn every_session_is_known_with_its_folder_and_end() {
+        let listed = |id: &str, terminal| Listed {
+            id: id.into(),
+            cwd: format!("/w/{id}"),
+            terminal,
+        };
+        let session = |id: &str, state, finished_at| SessionInfo {
+            session_id: id.into(),
+            other_ids: vec![format!("{id}-old")],
+            cwd: "/w/bg".into(),
+            state,
+            finished_at,
+            ..SessionInfo::default()
+        };
+        let mut waiting = session("later", crate::fleet::proto::SessionState::Done, Some(5));
+        waiting.activity = Some(crate::fleet::proto::Activity {
+            kind: crate::fleet::proto::ActivityKind::Scheduled,
+            ..Default::default()
+        });
+        // Done, and a new turn under way or a question open.
+        let mut turn = session("turn", crate::fleet::proto::SessionState::Done, Some(5));
+        turn.status = Some(crate::fleet::proto::SessionStatus::Busy);
+        let mut kept = session("kept", crate::fleet::proto::SessionState::Done, Some(5));
+        kept.pinned = true;
+        let mut asks = session("asks", crate::fleet::proto::SessionState::Done, Some(5));
+        asks.status = Some(crate::fleet::proto::SessionStatus::Waiting);
+        let reported = [
+            session("done", crate::fleet::proto::SessionState::Done, Some(5)),
+            session("busy", crate::fleet::proto::SessionState::Working, Some(5)),
+            waiting,
+            turn,
+            asks,
+            kept,
+        ];
+        let everyone = [listed("shell", true), listed("done", false)];
+        let folders = working_folders(&reported, &everyone);
+        assert_eq!(folders["shell"], "/w/shell");
+        assert_eq!((folders["done"], folders["done-old"]), ("/w/bg", "/w/bg"));
+        let ends = finished(&reported, &everyone);
+        let end = |id: &str| ends[id].done_at_ms;
+        assert_eq!((end("done"), end("done-old")), (Some(5), Some(5)));
+        for id in ["shell", "busy", "later", "turn", "asks"] {
+            assert_eq!(end(id), None, "{id}");
+        }
+        // Finished just now, or pinned: its owner may be back, so an id nobody lists any more
+        // in the same folder isn't abandoned either.
+        let hour = 3600 * 1000;
+        let here = |now_ms| {
+            let mut ids: Vec<&str> = going_on(&folders, &ends, now_ms)
+                .into_iter()
+                .map(|h| h.0)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert!(here(5 + hour - 1).contains(&"done-old"));
+        let later = here(5 + hour);
+        assert!(!later.contains(&"done") && !later.contains(&"done-old"));
+        for id in ["shell", "busy", "later", "turn", "asks", "kept"] {
+            assert!(later.contains(&id), "{id}");
+        }
+        let mut live = reported.to_vec();
+        for (s, pid) in live.iter_mut().zip(1..) {
+            s.pid = Some(pid);
+        }
+        let asks: Vec<String> = running(&live, "mine")
+            .into_values()
+            .filter(|r| r.asks)
+            .map(|r| r.session)
+            .collect();
+        assert_eq!(asks, ["asks"]);
+    }
+
+    #[test]
+    fn old_pins_go_from_every_profile_even_past_a_broken_one() {
+        let d = tempfile::tempdir().unwrap();
+        let dirs: Vec<PathBuf> = [".claude-a", ".claude-b", ".claude-c"]
+            .iter()
+            .map(|n| d.path().join(n))
+            .collect();
+        let pinned = r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:3466","ANTHROPIC_DEFAULT_SONNET_MODEL":"claude-sonnet-5-5[1m]","ANTHROPIC_DEFAULT_SONNET_MODEL_NAME":"Sonnet","ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION":"Sonnet 5.5 with 1M context · Efficient for routine tasks"}}"#;
+        for (dir, text) in dirs.iter().zip([pinned, "{broken", pinned]) {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("settings.json"), text).unwrap();
+        }
+        let paths = crate::config::Paths::under(&d.path().join("pt"));
+        drop_old_pins(dirs.iter().map(PathBuf::as_path), d.path(), &paths);
+        let read = |i: usize| std::fs::read_to_string(dirs[i].join("settings.json")).unwrap();
+        for i in [0, 2] {
+            let v: serde_json::Value = serde_json::from_str(&read(i)).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:3466"}})
+            );
+        }
+        assert_eq!(read(1), "{broken");
+    }
+
+    fn test_relay() -> super::super::inference::Relay {
+        super::super::inference::Relay::with_client(
+            reqwest::Client::new(),
+            "https://127.0.0.1:9",
+            "ptf_t",
+        )
+    }
+
+    async fn listens(l: &super::super::inference::Listening) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while l.get() != Some(true) {
+            assert!(Instant::now() < deadline, "never listened");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A relay whose port another program holds counts as not listening once its start grace
+    /// is over, listens once the port is free, and says so: the profiles follow that, never a
+    /// port someone else holds.
+    #[tokio::test]
+    async fn a_relay_whose_port_was_taken_listens_once_it_is_free() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        assert!(super::super::inference::bind(port).await.is_err());
+        let listening = super::super::inference::Listening::starting();
+        let task = tokio::spawn(run_relay(
+            Some((test_relay(), None)),
+            port,
+            listening.clone(),
+            || {},
+            Duration::from_millis(100),
+            Duration::from_millis(50),
+        ));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(listening.get(), Some(false));
+        drop(holder);
+        listens(&listening).await;
+        // It is ours now: a loopback caller gets the relay's own answer.
+        let r = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/api/v1/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        task.abort();
+    }
+
+    /// The fleet server unreachable (no report answer ever comes) and the relay's port held by
+    /// another program: once the start grace is over, profiles a run before left on the relay
+    /// go back to the pool's own URL at once, not at the next report the server answers.
+    #[tokio::test]
+    async fn profiles_leave_a_taken_relay_port_without_the_server() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        let relay_url = super::super::inference::relay_url(port);
+        std::fs::write(
+            dir.join("settings.json"),
+            format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"{relay_url}"}}}}"#),
+        )
+        .unwrap();
+        let mut cfg = AgentConfig::new(
+            "https://127.0.0.1:9".into(),
+            "t".into(),
+            "mini".into(),
+            "/c".into(),
+        );
+        cfg.gateway_url = Some("http://pool.example.lan:3460".into());
+        cfg.inference.port = port;
+        let listening = super::super::inference::Listening::starting();
+        let switch = Arc::new(std::sync::Mutex::new(
+            super::super::inference::Switch::new(
+                &cfg,
+                vec![dir.clone()],
+                Some(&home.path().join(".pooltime")),
+                false,
+            )
+            .following(listening.clone()),
+        ));
+        // The report loop's first pass, before anything is known: nothing moves.
+        assert!(apply_relay(&switch, None).is_empty());
+        let task = tokio::spawn(run_relay(
+            Some((test_relay(), None)),
+            port,
+            listening.clone(),
+            {
+                let s = switch.clone();
+                move || {
+                    apply_relay(&s, None);
+                }
+            },
+            Duration::from_millis(100),
+            Duration::from_secs(30),
+        ));
+        let read = || std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !read().contains("pool.example.lan") {
+            assert!(Instant::now() < deadline, "still on the relay: {}", read());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(listening.get(), Some(false));
+        task.abort();
+    }
+
+    /// A new agent whose port the agent it replaces still holds for a moment never counts as
+    /// not listening: the profiles stay on the relay throughout.
+    #[tokio::test]
+    async fn a_port_held_a_moment_by_the_agent_before_is_waited_for() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let listening = super::super::inference::Listening::starting();
+        let task = tokio::spawn(run_relay(
+            Some((test_relay(), None)),
+            port,
+            listening.clone(),
+            || {},
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(listening.get(), None, "still starting");
+        drop(holder);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match listening.get() {
+                Some(true) => break,
+                Some(false) => panic!("counted as not listening"),
+                None => {}
+            }
+            assert!(Instant::now() < deadline, "never listened");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        task.abort();
+    }
+
+    #[test]
+    fn the_deny_check_reads_the_keychain_at_most_hourly_and_never_while_backing_off() {
+        let a = crate::fleet::agent::adopt::AdoptedName {
+            name: "tracker".into(),
+            handed: Some("h".into()),
+            ..Default::default()
+        };
+        let released = vec![a];
+        let now = Instant::now();
+        let mut d = DenyCheck::default();
+        assert!(!d.should_recheck(&[], now), "nothing let go: no read");
+        assert!(d.should_recheck(&released, now), "never checked");
+        d.held.insert(("tracker".into(), None), true);
+        d.at = Some(now);
+        assert!(!d.should_recheck(&released, now + Duration::from_secs(60)));
+        assert!(d.should_recheck(&released, now + DENY_RECHECK));
+        // Right after an adopt pass.
+        d.dirty = true;
+        assert!(d.should_recheck(&released, now + Duration::from_secs(60)));
+        // Never while a failed read backs off.
+        d.not_before = Some(now + Duration::from_secs(600));
+        assert!(!d.should_recheck(&released, now + Duration::from_secs(60)));
+        assert!(d.should_recheck(&released, now + Duration::from_secs(601)));
+    }
+
+    #[test]
+    fn adopt_passes_hitting_the_keychain_back_off_to_hours_and_say_so_once() {
+        let mut b = AdoptBackoff::default();
+        // Working: the usual pace, nothing said.
+        assert_eq!(b.after(false), (None, None));
+        // The first failure: said once, a longer wait.
+        let (w, said) = b.after(true);
+        assert_eq!(w, Some(ADOPT_BACKOFF_FIRST));
+        assert!(matches!(said, Some(BackoffSaid::Failing(_))));
+        // Each further one: twice as long, nothing said, up to the most.
+        let mut last = ADOPT_BACKOFF_FIRST;
+        for _ in 0..20 {
+            let (w, said) = b.after(true);
+            let w = w.unwrap();
+            assert!(said.is_none());
+            assert_eq!(w, (last * 2).min(ADOPT_BACKOFF_MAX));
+            last = w;
+        }
+        assert_eq!(last, ADOPT_BACKOFF_MAX);
+        assert!(ADOPT_BACKOFF_MAX >= Duration::from_secs(60 * 60));
+        // Working again: said once, the usual pace.
+        let (w, said) = b.after(false);
+        assert_eq!(w, None);
+        assert!(matches!(said, Some(BackoffSaid::Working(_))));
+        assert_eq!(b.after(false), (None, None));
+        // Failing again starts over from the first wait.
+        assert_eq!(b.after(true).0, Some(ADOPT_BACKOFF_FIRST));
+    }
     use crate::fleet::retry::refusal;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_read_that_hangs_is_answered_and_its_thread_left_behind() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        // As an `open` macOS holds until someone answers its privacy prompt.
+        let got = read_bounded(Duration::from_millis(50), move || blocked.recv().is_ok()).await;
+        assert_eq!(got, None, "timed out");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        release.send(()).unwrap();
+        assert_eq!(
+            read_bounded(Duration::from_secs(5), || 7).await,
+            Some(7),
+            "a quick read is answered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stuck_heavy_read_gives_its_place_back() {
+        let reads = tokio::sync::Semaphore::new(1);
+        let stuck = heavy_read(&reads, Duration::from_millis(50), "laptop", async {
+            std::future::pending::<anyhow::Result<CommandResult>>().await
+        })
+        .await;
+        let e = stuck.unwrap_err().to_string();
+        assert!(e.contains("laptop"), "{e}");
+        assert_eq!(reads.available_permits(), 1, "the place is free again");
+        // So the next read (a transcript page) runs.
+        let next = heavy_read(&reads, Duration::from_secs(5), "laptop", async {
+            Ok(CommandResult::default())
+        })
+        .await;
+        assert!(next.is_ok());
+    }
 
     #[test]
     fn an_upload_is_refused_when_turned_off_or_too_big() {
@@ -3190,6 +5428,64 @@ esac
 "#;
 
     #[tokio::test]
+    async fn the_agents_moves_read_deploy_keys_only_for_the_folder_agent_toml_came_from() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("claude.sh"), FAKE_CLAUDE).unwrap();
+        std::fs::create_dir(dir.path().join("config")).unwrap();
+        let mut cli = ClaudeCli::new(vec![
+            "sh".into(),
+            dir.path().join("claude.sh").to_string_lossy().into(),
+        ]);
+        cli.config_dir = Some(dir.path().join("config"));
+        cli.env
+            .insert("FAKE_DIR".into(), dir.path().to_string_lossy().into());
+        let fleet = dir.path().join("fleet");
+        std::fs::create_dir(&fleet).unwrap();
+        let made = AgentConfig::new(
+            "http://127.0.0.1:9".into(),
+            "t".into(),
+            "m".into(),
+            fleet.join("cert.pem"),
+        );
+        made.save(&fleet).unwrap();
+        // Read from a folder: the production move context knows it (and, it not being this
+        // user's own fleet folder, refuses there instead). Made in code: it knows none.
+        for (cfg, knows) in [(AgentConfig::load(&fleet).unwrap(), true), (made, false)] {
+            let link = Link {
+                http: reqwest::Client::new(),
+                server: cfg.server.clone(),
+                token: cfg.token.clone(),
+                dialer: None,
+                tunnels: TunnelLimit::default(),
+                attaches: TunnelLimit::new(MAX_ATTACHES),
+                shells: Default::default(),
+            };
+            let profiles = Arc::new(ProfileSet::new(&cfg, &cli, dir.path()).unwrap());
+            let moves = Arc::new(super::super::moves::Moves::load(
+                dir.path(),
+                Arc::new(super::super::update::Shared::default()),
+            ));
+            let ctx = move_ctx(
+                &cfg,
+                &profiles,
+                &link,
+                &moves,
+                &Arc::new(Notify::new()),
+                dir.path(),
+            );
+            for read in [&ctx.deploy, &ctx.deploy_compare] {
+                let e = format!("{:#}", read().unwrap_err());
+                assert_eq!(
+                    !e.contains("weren't read from a fleet folder"),
+                    knows,
+                    "{e}"
+                );
+                assert!(!e.contains("FAKE"), "{e}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_command_whose_result_was_rate_limited_runs_once_and_its_result_arrives() {
         use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::post};
         let posts = Arc::new(AtomicUsize::new(0));
@@ -3231,6 +5527,7 @@ esac
             dialer: None,
             tunnels: TunnelLimit::default(),
             attaches: TunnelLimit::new(MAX_ATTACHES),
+            shells: Default::default(),
         };
         let queued = QueuedCommand {
             id: "cmd-1".into(),
@@ -3267,6 +5564,82 @@ esac
         assert_eq!(posts.load(Ordering::SeqCst), 3, "sent until taken");
         let calls = std::fs::read_to_string(dir.path().join("calls.log")).unwrap();
         assert_eq!(calls.matches("stop").count(), 1, "{calls}");
+    }
+
+    /// What a session showed is looked at with nobody asking: never where macOS may ask someone,
+    /// also not for a file it wrote elsewhere; and what there is no time for says so.
+    #[test]
+    fn what_was_shown_is_looked_at_quietly_and_not_for_long() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let wt = home.join("git/wt");
+        std::fs::create_dir_all(wt.join("shots")).unwrap();
+        std::fs::write(wt.join("shots/b.png"), "x").unwrap();
+        std::fs::create_dir_all(home.join("Desktop/out")).unwrap();
+        let page = home.join("Desktop/out/compare.html");
+        std::fs::write(&page, "x").unwrap();
+        let transcript = home.join("s.jsonl");
+        let wrote = serde_json::json!({"type": "user", "cwd": wt, "message": {"content": [
+            {"type": "tool_result", "content": format!("Wrote {}", page.display())}]}});
+        std::fs::write(&transcript, format!("{wrote}\n")).unwrap();
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .on_thread_start(move || crate::config::set_thread_home(Some(h.clone())))
+            .enable_all()
+            .build()
+            .unwrap();
+        let of = |path: &str| pooltime_plugin::Shown {
+            target: format!("{}/{path}", wt.display()),
+            from: "message".into(),
+            at: Some(1),
+            ..Default::default()
+        };
+        let shown = vec![of("compare.html"), of("shots/*.html"), of("shots/b.png")];
+        let folder = wt.to_string_lossy().into_owned();
+        let look = |wait: Duration| {
+            let scope = FileScope {
+                roots: vec![wt.clone()],
+                folders: vec![],
+                session_folders: vec![folder.clone()],
+                protected: vec![],
+                transcript: Some(transcript.clone()),
+                job: None,
+            };
+            let (shown, fleet) = (shown.clone(), home.join("fleet"));
+            let task = rt.spawn(async move {
+                let made = AgentConfig::new(
+                    "http://127.0.0.1:9".into(),
+                    "t".into(),
+                    "m".into(),
+                    fleet.join("cert.pem"),
+                );
+                opens(&made, scope, shown, wait).await
+            });
+            let got = rt.block_on(task).unwrap();
+            let said = got.iter().map(|s| {
+                let name = s.target.rsplit('/').next().unwrap().to_owned();
+                (name, s.unchecked, s.wont.is_some())
+            });
+            said.collect::<Vec<_>>()
+        };
+        let one = |name: &str, unchecked: bool| (name.to_owned(), unchecked, false);
+        let all = look(Duration::from_secs(60));
+        assert_eq!(
+            all,
+            [
+                one("compare.html", true),
+                one("b.png", false),
+                one("b.png", false)
+            ]
+        );
+        // Without time to look, no name that stands for a folder is left.
+        let (done, busy) = std::sync::mpsc::channel::<()>();
+        rt.spawn_blocking(move || busy.recv());
+        let none = look(Duration::from_millis(20));
+        drop(done);
+        assert_eq!(none, [one("compare.html", true), one("b.png", true)]);
     }
 
     mod profiles {
@@ -3373,6 +5746,9 @@ esac
                 session_id: sid.into(),
                 text: "carry on".into(),
                 images: vec![],
+                dialog: None,
+                send_id: None,
+                tried_ms_ago: None,
             }
         }
 
@@ -3388,6 +5764,8 @@ esac
                 client_ref: None,
                 profile: profile.map(Into::into),
                 clone: None,
+                folder: false,
+                effort: None,
             }
         }
 
@@ -3445,101 +5823,16 @@ esac
             assert!(t.requests(0).iter().all(|v| v["short"] == "aaaa1111"));
         }
 
-        const VERDICT: &str = r#"{"structured_output":{"stall":"offer","verdict":"reply",
-            "ask_type":"none","reply":"Yes, go ahead.","reason":"own recommendation",
-            "confidence":"high","decision_key":"offer/next-step"}}"#;
-
-        fn judge_cmd(sid: &str) -> Command {
-            Command::Judge {
-                session_id: sid.into(),
-                stall: crate::fleet::proto::StallKind::Offer,
-                rules: "NEVER ASK: next steps".into(),
-                care: crate::config::Care::Normal,
-                model: Some("sonnet".into()),
-                timeout_secs: None,
-            }
-        }
-
         #[tokio::test]
-        async fn judge_runs_in_the_sessions_own_profile_only() {
+        async fn a_retired_command_from_an_older_server_is_refused_cleanly() {
             let t = two();
-            let slug = crate::fleet::agent::share::project_dir_name(&t.repo);
-            for i in 0..2 {
-                std::fs::write(t.f.dir(i).join("judge-out.json"), VERDICT).unwrap();
-                std::fs::create_dir_all(t.f.dir(i).join("projects").join(&slug).join("memory"))
-                    .unwrap();
-            }
-            let r = handle(&t.cfg, &t.set, &judge_cmd(SB)).await.unwrap();
-            assert!(r.ok, "{:?}", r.error);
-            assert_eq!(r.session_id.as_deref(), Some(SB));
-            let v = r.judge.expect("a verdict");
-            assert_eq!(v.verdict, crate::fleet::proto::Verdict::Reply);
-            let runs = |i: usize| -> Vec<_> {
-                let dir = t.f.dir(i).to_string_lossy().into_owned();
-                t.f.calls()
-                    .into_iter()
-                    .filter(|c| c.dir == dir && c.args.starts_with("-p "))
-                    .collect()
-            };
-            assert!(runs(0).is_empty(), "A's profile ran nothing");
-            let b = runs(1);
-            assert_eq!(b.len(), 1, "{b:?}");
-            assert!(b[0].cwd.ends_with("/pooltime-assistant"), "{}", b[0].cwd);
-            assert!(b[0].args.contains("--tools Read,Grep,Glob"));
-            assert!(b[0].args.contains("--model sonnet"));
-            let own = t.f.dir(1).to_string_lossy().into_owned();
-            let other = t.f.dir(0).to_string_lossy().into_owned();
-            assert!(b[0].args.contains(&format!("--add-dir {own}/projects")));
-            assert!(!b[0].args.contains(&other), "A's memory is never named");
-        }
-
-        #[tokio::test]
-        async fn judge_of_an_unknown_session_fails_and_runs_nothing() {
-            let t = two();
-            for i in 0..2 {
-                std::fs::write(t.f.dir(i).join("judge-out.json"), VERDICT).unwrap();
-            }
-            let e = handle(
-                &t.cfg,
-                &t.set,
-                &judge_cmd("cccc3333-0000-0000-0000-00000000000c"),
-            )
-            .await
-            .unwrap_err();
-            assert!(e.to_string().contains("unknown session"), "{e:#}");
-            let c = Command::Compare {
-                session_id: "cccc3333-0000-0000-0000-00000000000c".into(),
-                question: "q".into(),
-                owner_text: "a".into(),
-                would_text: "b".into(),
-                model: None,
-                timeout_secs: None,
-            };
-            assert!(handle(&t.cfg, &t.set, &c).await.is_err());
-            assert!(t.f.calls().iter().all(|c| !c.args.starts_with("-p ")));
-        }
-
-        #[tokio::test]
-        async fn compare_answers_from_the_sessions_profile() {
-            let t = two();
-            std::fs::write(
-                t.f.dir(0).join("judge-out.json"),
-                r#"{"structured_output":{"matched":false,"reason":"different region"}}"#,
-            )
-            .unwrap();
-            let c = Command::Compare {
-                session_id: SA.into(),
-                question: "Which region?".into(),
-                owner_text: "use B".into(),
-                would_text: "use A".into(),
-                model: None,
-                timeout_secs: None,
-            };
+            let old = serde_json::json!({"kind": "show_app", "action_id": "a1",
+                "upload_id": "u1", "size": 1, "sha256": "ab"});
+            let c: Command = serde_json::from_value(old).unwrap();
             let r = handle(&t.cfg, &t.set, &c).await.unwrap();
-            let v = r.compare.expect("a verdict");
-            assert!(!v.matched);
-            assert!(t.calls_in(1).iter().all(|c| !c.starts_with("-p ")));
-            assert!(t.calls_in(0).iter().any(|c| c.starts_with("-p ")));
+            assert!(!r.ok);
+            assert_eq!(r.error.as_deref(), Some(RETIRED_ANSWER));
+            assert!(t.f.calls().is_empty(), "nothing ran");
         }
 
         #[tokio::test]
@@ -3613,6 +5906,9 @@ esac
                 session_id: "s1".into(),
                 to: "mini-1".into(),
                 force: false,
+                rsync: false,
+                tree: false,
+                git: None,
             };
             assert_eq!(session_of(&start), Some("s1"));
             assert_eq!((kind_of(&start), target_of(&start)), ("move_start", "s1"));
@@ -3639,6 +5935,7 @@ esac
                 },
                 Command::MoveAbort {
                     move_id: id.clone(),
+                    reason: None,
                 },
             ];
             for c in &by_id {
@@ -3681,10 +5978,16 @@ esac
                 session_id: "cccc3333-0000-0000-0000-00000000000c".into(),
                 to: "mini-1".into(),
                 force: false,
+                rsync: false,
+                tree: false,
+                git: None,
             };
             assert!(run_move(&t.set, &ctx, &start).await.is_err());
             // An abort is kept, so a late start is refused.
-            let abort = Command::MoveAbort { move_id: id.into() };
+            let abort = Command::MoveAbort {
+                move_id: id.into(),
+                reason: None,
+            };
             assert!(run_move(&t.set, &ctx, &abort).await.unwrap().ok);
             assert_eq!(
                 moves.get(id).map(|m| m.step),
@@ -3723,11 +6026,13 @@ esac
                 Command::Peek {
                     session_id: sid(),
                     tools: None,
+                    shown: false,
                 },
                 Command::Transcript {
                     session_id: sid(),
                     before: None,
                     after: None,
+                    at: None,
                     limit: None,
                     agent_id: None,
                 },
@@ -3747,6 +6052,8 @@ esac
                 Command::ReadFile {
                     path: t.repo.join("x.md").to_string_lossy().into_owned(),
                     session_id: Some(sid()),
+                    offset: None,
+                    len: None,
                 },
             ] {
                 let err = handle(&t.cfg, &t.set, &cmd).await.err().unwrap();
@@ -3872,6 +6179,7 @@ esac
                 session_id: sid.into(),
                 before: None,
                 after: None,
+                at: None,
                 limit: None,
                 agent_id: None,
             };
@@ -3886,6 +6194,67 @@ esac
             let b_page = handle(&t.cfg, &t.set, &cmd(SB)).await.unwrap();
             let text = page_text(&b_page);
             assert!(text.contains("from-profile-b") && !text.contains("stray-in-a"));
+        }
+
+        /// What it linked to is looked up on its machine, in the folders its files may be read from.
+        #[tokio::test]
+        async fn a_peek_says_what_the_session_showed_and_what_opens() {
+            // Outside the system temp folder, which is readable on its own.
+            let t = two_in(FakeProfiles::outside_tmp(&[".claude-a", ".claude-b"]));
+            let file = transcript(&t, 0, SA, "go");
+            let other = t.f.root().join("other");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("theirs.png"), "x").unwrap();
+            std::fs::write(t.repo.join("cart.png"), "x").unwrap();
+            std::fs::write(t.repo.join(".env"), "x").unwrap();
+            std::os::unix::fs::symlink(other.join("theirs.png"), t.repo.join("out.png")).unwrap();
+            let cwd = t.repo.to_string_lossy().into_owned();
+            let row = |at: &str, content: serde_json::Value| {
+                let m = serde_json::json!({"role": "assistant", "content": content});
+                let r = serde_json::json!({"type": "assistant", "timestamp": at, "cwd": cwd,
+                    "sessionId": SA, "uuid": at, "message": m});
+                format!("{r}\n")
+            };
+            let said = "- [The cart](cart.png)\n- [Old](gone.png)\n- [Out](out.png)\n- [Env](.env)";
+            let rows = [
+                std::fs::read_to_string(&file).unwrap(),
+                row(
+                    "2026-12-01T10:00:00Z",
+                    serde_json::json!([{"type": "text", "text": said}]),
+                ),
+                row(
+                    "2026-12-01T10:01:00Z",
+                    serde_json::json!([{"type": "tool_use", "id": "t", "name": "Bash",
+                        "input": {"command": "gh pr view 12"}}]),
+                ),
+            ];
+            std::fs::write(&file, rows.concat()).unwrap();
+            for shown in [true, false] {
+                let cmd = Command::Peek {
+                    session_id: SA.into(),
+                    tools: None,
+                    shown,
+                };
+                let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+                let got = r.peek.unwrap().shown;
+                if !shown {
+                    assert_eq!(got, []);
+                    continue;
+                }
+                let name = |t: &str| t.rsplit('/').next().unwrap().to_owned();
+                let got: Vec<_> = got
+                    .iter()
+                    .map(|s| (name(&s.target), s.from.as_str(), s.wont.as_deref()))
+                    .collect();
+                let of = |n: &str, from, wont| (n.to_owned(), from, wont);
+                let want = [
+                    of("cart.png", "message", None),
+                    of("gone.png", "message", Some("gone")),
+                    of("out.png", "message", Some("refused")),
+                    of("#12", "used", None),
+                ];
+                assert_eq!(got, want);
+            }
         }
 
         #[tokio::test]
@@ -3929,6 +6298,8 @@ esac
             let read = Command::ReadFile {
                 path: mock.to_string_lossy().into_owned(),
                 session_id: Some(SA.into()),
+                offset: None,
+                len: None,
             };
             assert!(handle(&t.cfg, &t.set, &read).await.unwrap().ok);
         }
@@ -3946,6 +6317,8 @@ esac
             let read = |path: &str, sid: &str| Command::ReadFile {
                 path: path.into(),
                 session_id: Some(sid.into()),
+                offset: None,
+                len: None,
             };
             assert!(handle(&t.cfg, &t.set, &read(&in_a, SA)).await.unwrap().ok);
             assert!(handle(&t.cfg, &t.set, &read(&in_b, SB)).await.unwrap().ok);
@@ -3958,6 +6331,80 @@ esac
             let settings = settings.to_string_lossy().into_owned();
             assert!(handle(&t.cfg, &t.set, &read(&settings, SA)).await.is_err());
             assert!(handle(&t.cfg, &t.set, &read(&settings, SB)).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn a_board_is_reported_and_opens_with_what_it_names() {
+            // Outside the system temp folder, which is readable on its own.
+            let t = two_in(FakeProfiles::outside_tmp(&[".claude-a", ".claude-b"]));
+            let tmp = t.f.dir(0).join("jobs/aaaa1111/tmp");
+            let picture = t.repo.join(".scratch/show/1.png");
+            let elsewhere = t.f.root().join("shots/2.png");
+            for dir in [
+                &tmp,
+                &t.repo.join(".scratch/show"),
+                &t.f.root().join("shots"),
+            ] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            for file in [&picture, &elsewhere, &elsewhere.with_file_name("3.png")] {
+                std::fs::write(file, "png").unwrap();
+            }
+            let file = tmp.join("board.json");
+            let text = serde_json::json!({"v": 1, "title": "shop", "questions": [
+                {"id": "Q1", "text": "Like this?",
+                 "pictures": [{"path": picture}, {"path": elsewhere}]},
+            ]})
+            .to_string();
+            std::fs::write(&file, &text).unwrap();
+
+            let sessions = t.set.list().await.sessions;
+            let board_of = |sid: &str| {
+                let s = sessions.iter().find(|s| s.session_id == sid).unwrap();
+                serde_json::to_value(s).unwrap().get("board").cloned()
+            };
+            let version = &crate::release::sha256_hex(text.as_bytes())[..16];
+            assert_eq!(
+                board_of(SA),
+                Some(serde_json::json!({
+                    "title": "shop", "waiting": 1, "asks": "Like this?", "version": version, "path": file, "live": true
+                }))
+            );
+            assert_eq!(board_of(SB), None);
+
+            let read = |path: &Path, sid: &str| Command::ReadFile {
+                path: path.to_string_lossy().into_owned(),
+                session_id: Some(sid.into()),
+                offset: None,
+                len: None,
+            };
+            let got = handle(&t.cfg, &t.set, &read(&file, SA)).await.unwrap();
+            use base64::Engine;
+            let data = base64::engine::general_purpose::STANDARD.decode(got.data.unwrap());
+            assert_eq!(data.unwrap(), text.as_bytes());
+            // The session of another profile has no part in it.
+            assert!(handle(&t.cfg, &t.set, &read(&file, SB)).await.is_err());
+            // A picture in the repo the session works in, hidden folder and all.
+            assert!(
+                handle(&t.cfg, &t.set, &read(&picture, SA))
+                    .await
+                    .unwrap()
+                    .ok
+            );
+            // One elsewhere counts as named, for that session only. (Whether the place is one
+            // that opens depends on where this test's folder is: `agent::files` tests that.)
+            let named = |path: PathBuf, sid: &'static str| {
+                let t = &t;
+                async move {
+                    match handle(&t.cfg, &t.set, &read(&path, sid)).await {
+                        Ok(r) => r.ok,
+                        Err(e) => !format!("{e:#}").contains("is not referenced by this session"),
+                    }
+                }
+            };
+            assert!(named(elsewhere.clone(), SA).await);
+            assert!(!named(elsewhere.clone(), SB).await);
+            assert!(!named(elsewhere.with_file_name("3.png"), SA).await);
         }
 
         #[tokio::test]
@@ -3987,7 +6434,9 @@ esac
                 std::fs::write(d.join("skills/mine/SKILL.md"), format!("skill {i}")).unwrap();
                 std::fs::write(
                     d.join("settings.json"),
-                    r#"{"enabledPlugins":{"tool@market":true}}"#,
+                    // And an old guard, one rule of it: only the default profile's is kept current.
+                    r#"{"enabledPlugins":{"tool@market":true},
+                        "permissions":{"deny":["Read(~/.pooltime/secrets/**)"]}}"#,
                 )
                 .unwrap();
                 std::fs::write(d.join("CLAUDE.md"), format!("profile {i}")).unwrap();
@@ -4033,7 +6482,7 @@ esac
                         tokio::time::sleep(Duration::from_millis(300)).await;
                     };
                     tokio::select! {
-                        _ = share_loop(&cfg, t.set.default(), None, &tracker, None) => {}
+                        _ = share_loop(&cfg, &t.set, None, &tracker, None) => {}
                         _ = wait => {}
                     }
                 }};
@@ -4046,6 +6495,10 @@ esac
                 .is_symlink());
             assert!(share.join("config/CLAUDE.md").is_file());
             assert!(user_installed(), "{:?}", t.f.calls());
+            let top = crate::secrets::guard::read(&t.f.dir(0).join("settings.json"));
+            let st = crate::secrets::guard::status(&top.unwrap().unwrap());
+            // Every later rule; the others of its own first version count as removed.
+            assert_eq!(st.have, crate::secrets::guard::TOTAL - 5);
             // ...but neither trusted the repo by itself nor installed what the repo enables...
             let cj = super::super::super::trust::claude_json(
                 &t.f.dir(0),
@@ -4121,6 +6574,7 @@ esac
                 dialer: None,
                 tunnels: TunnelLimit::default(),
                 attaches: TunnelLimit::new(MAX_ATTACHES),
+                shells: Default::default(),
             }
         }
 
@@ -4173,8 +6627,9 @@ esac
             let set = f.set();
             let state = f.root().join("fleet/peers.json");
             let spawner = Arc::new(NoSpawn::default());
+            let waker = Arc::new(ProfileWaker(Arc::new(f.set())));
             let make = |cfg: &AgentConfig, os: &str| {
-                peer_manager(cfg, &set, os, spawner.clone(), state.clone())
+                peer_manager(cfg, &set, os, spawner.clone(), waker.clone(), state.clone())
             };
             let mut cfg = f.cfg();
             assert!(make(&cfg, "macos").is_some());
@@ -4189,7 +6644,7 @@ esac
             // On, but the profile's Claude Code is too old: no capability, nothing spawned.
             let m = make(&f.cfg(), "macos").unwrap();
             let old = HashMap::from([("claude-a".to_string(), Some("2.1.352".to_string()))]);
-            assert!(peers_part(&m, &old).await.is_none());
+            assert!(peers_part(&m, &old, &[]).await.is_none());
             m.apply(
                 "r1",
                 &[remote("claude-a", "s-1")],
@@ -4211,11 +6666,14 @@ esac
                 &set,
                 "macos",
                 Arc::new(NoSpawn::default()),
+                Arc::new(ProfileWaker(set.clone())),
                 f.root().join("fleet/peers.json"),
             )
             .unwrap();
             let versions = HashMap::from([("claude-a".to_string(), Some("2.1.353".to_string()))]);
-            let before = peers_part(&m, &versions).await.expect("the gate passes");
+            let before = peers_part(&m, &versions, &[])
+                .await
+                .expect("the gate passes");
             assert_eq!(before.rev, None, "no snapshot yet");
 
             let ledger = Ledger::new(&f.root().join("fleet"));
@@ -4254,7 +6712,7 @@ esac
                 peers: vec![],
             };
             run(cfg.clone(), "cmd-1", peers).await;
-            let after = peers_part(&m, &versions).await.unwrap();
+            let after = peers_part(&m, &versions, &[]).await.unwrap();
             assert_eq!(after.rev.as_deref(), Some("r1"));
             assert_eq!(results.lock().unwrap()[0]["ok"], true);
             assert!(
@@ -4271,11 +6729,129 @@ esac
                 from_name: "remote".into(),
                 hop: 1,
                 line: "{}".into(),
+                wakes: false,
             };
             run(cfg, "cmd-2", deliver).await;
             let r = results.lock().unwrap()[1].clone();
             assert_eq!(r["ok"], false);
             assert!(r["error"].as_str().unwrap().contains("messages"), "{r}");
+        }
+
+        /// A command, run as one handed out by the server.
+        async fn run_one(
+            f: &FakeProfiles,
+            set: &Arc<ProfileSet>,
+            server: &str,
+            (id, command): (&str, Command),
+        ) {
+            let cfg = f.cfg();
+            let link = link_to(server.to_owned());
+            let moves = Arc::new(crate::fleet::agent::moves::Moves::load(
+                &state_dir(&cfg),
+                Arc::new(crate::fleet::agent::update::Shared::default()),
+            ));
+            let resend = Arc::new(Notify::new());
+            let mctx = move_ctx(&cfg, set, &link, &moves, &resend, &state_dir(&cfg));
+            execute(
+                &cfg,
+                set,
+                &link,
+                QueuedCommand {
+                    id: id.into(),
+                    command,
+                },
+                &ClientRefs::default(),
+                &Ledger::new(&f.root().join("fleet")),
+                &PortWatch::default(),
+                &Arc::new(mctx),
+                None,
+            )
+            .await;
+        }
+
+        /// What ends a session's process, or takes it elsewhere, first lets the hooks beside its
+        /// prompts go.
+        #[tokio::test]
+        async fn what_ends_a_session_lets_its_prompts_go() {
+            // Moves are marked for the whole process.
+            const SID: &str = "lets-its-prompts-go";
+            let (server, _) = serve("/fleet/v1/commands/{id}/result", vec![]).await;
+            let f = FakeProfiles::new(&[".claude-a"]);
+            let set = Arc::new(f.set());
+            let command = |mut v: serde_json::Value| -> Command {
+                v["session_id"] = SID.into();
+                serde_json::from_value(v).unwrap()
+            };
+            for (v, goes) in [
+                (serde_json::json!({"kind": "stop"}), true),
+                (serde_json::json!({"kind": "remove"}), true),
+                (serde_json::json!({"kind": "respawn"}), true),
+                (
+                    serde_json::json!({"kind": "set_model", "model": "opus"}),
+                    true,
+                ),
+                (
+                    serde_json::json!({"kind": "rewind", "message_uuid": "m1", "mode": "both"}),
+                    true,
+                ),
+                (
+                    serde_json::json!({"kind": "rewind", "message_uuid": "m1", "mode": "both", "dry_run": true}),
+                    false,
+                ),
+                (
+                    serde_json::json!({"kind": "move_start", "move_id": "mv1", "to": "mini-1"}),
+                    true,
+                ),
+                (serde_json::json!({"kind": "prompts"}), false),
+                (serde_json::json!({"kind": "reply", "text": "hi"}), false),
+            ] {
+                set.prompts().let_go(SID, false);
+                for (session, unseen) in [(SID, true), (SID, false), ("s2", true)] {
+                    set.prompts().hold(session, unseen);
+                }
+                let id = v.to_string();
+                run_one(&f, &set, &server, (&id, command(v))).await;
+                let left = set.prompts().list(SID).len();
+                assert_eq!(left, if goes { 0 } else { 2 }, "{id}");
+                assert!(
+                    !set.prompts().list("s2").is_empty(),
+                    "another session: {id}"
+                );
+            }
+            crate::fleet::claude::lock::clear_moving(SID);
+        }
+
+        /// Handed out again, an answer is not given again: another prompt may be there by now.
+        #[tokio::test]
+        async fn an_answer_to_a_prompt_runs_once() {
+            use crate::fleet::claude::lock;
+            use crate::fleet::proto::{MOVED_ON, STOPPED_FOR_MOVE};
+            // Moves are marked for the whole process.
+            const SID: &str = "a77ac422-0000-0000-0000-000000000001";
+            let (server, results) = serve("/fleet/v1/commands/{id}/result", vec![]).await;
+            let f = FakeProfiles::new(&[".claude-a"]);
+            let cwd = f.root().to_string_lossy().into_owned();
+            f.sessions(0, &[("a77ac422", SID, &cwd)]);
+            let set = Arc::new(f.set());
+            let answer = || Command::AnswerPrompt {
+                session_id: SID.into(),
+                prompt: "p1".into(),
+                digest: "d".into(),
+                allow: true,
+                words: None,
+            };
+            run_one(&f, &set, &server, ("cmd-1", answer())).await;
+            // It would come to something else now.
+            lock::set_moving(SID, "mini-1");
+            lock::set_move_stopped(SID);
+            for id in ["cmd-1", "cmd-2"] {
+                run_one(&f, &set, &server, (id, answer())).await;
+            }
+            lock::clear_moving(SID);
+            let results = results.lock().unwrap();
+            let said: Vec<_> = results.iter().map(|r| r["error"].as_str()).collect();
+            let (first, now) = (Some(MOVED_ON), Some(STOPPED_FOR_MOVE));
+            assert_eq!(said, [first, first, now]);
         }
 
         fn ledger_has(dir: &Path, id: &str) -> bool {
@@ -4295,7 +6871,16 @@ esac
                     (409, r#"{"error":"unknown sender"}"#),
                     (429, r#"{"error":"too many messages"}"#),
                     (404, r#"{"error":"no such session"}"#),
+                    (
+                        404,
+                        r#"{"error":"the target session is not running (or its machine is offline)"}"#,
+                    ),
                     (502, r#"{"error":"session is not running"}"#),
+                    (502, r#"{"error":"refused: unknown format"}"#),
+                    (502, "<html>bad gateway</html>"),
+                    (500, ""),
+                    (503, r#"{"error":"down for maintenance"}"#),
+                    (403, r#"{"error":"not allowed"}"#),
                     (504, ""),
                 ],
             )
@@ -4325,15 +6910,40 @@ esac
             );
             assert_eq!(
                 relay.send(req.clone()).await,
-                Err(RelayError::Refused("session is not running".into()))
+                Err(RelayError::UnknownTarget)
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::UnknownTarget),
+                "an older server's not-running answer is retried"
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Refused("refused: unknown format".into())),
+                "an older server's other delivery errors are never retried"
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Unreachable("the server answered 502".into())),
+                "a proxy's 502: the server is restarting"
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Unreachable("the server answered 500".into()))
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Unreachable("down for maintenance".into()))
+            );
+            assert_eq!(
+                relay.send(req.clone()).await,
+                Err(RelayError::Refused("not allowed".into()))
             );
             assert_eq!(relay.send(req.clone()).await, Err(RelayError::Timeout));
             assert!(last_relay_error(&dir.path().join("peers-error.json"))
                 .is_some_and(|e| e.contains("timed out")));
 
-            let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = closed.local_addr().unwrap().port();
-            drop(closed);
+            let port = crate::test_ports::reserve();
             let gone = HttpRelay::new(
                 link_to(format!("http://127.0.0.1:{port}")),
                 dir.path().join("peers-error.json"),
@@ -4368,5 +6978,49 @@ esac
         );
         assert_eq!(parse_version("2.1.333").as_deref(), Some("2.1.333"));
         assert_eq!(parse_version(" \n"), None);
+    }
+
+    /// One the server doesn't take doesn't hold up the next, and isn't sent twice.
+    #[tokio::test]
+    async fn prompts_to_count_are_sent_once_each() {
+        use axum::http::StatusCode;
+        let got: Arc<std::sync::Mutex<Vec<PromptCounted>>> = Arc::default();
+        let app = {
+            let got = got.clone();
+            let take = move |axum::Json(c): axum::Json<PromptCounted>| async move {
+                let mut got = got.lock().unwrap();
+                got.push(c);
+                match got.len() {
+                    1 => StatusCode::NOT_FOUND,
+                    _ => StatusCode::NO_CONTENT,
+                }
+            };
+            axum::Router::new().route("/fleet/v1/prompts/counted", axum::routing::post(take))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let _server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (to, from) = tokio::sync::mpsc::channel(9);
+        let sent: Vec<PromptCounted> = ["s1", "s2"]
+            .map(|s| PromptCounted {
+                session_id: s.into(),
+                kind: Default::default(),
+                allowed: None,
+            })
+            .into();
+        for c in &sent {
+            to.send(c.clone()).await.unwrap();
+        }
+        let link = Link::plain(&url, "t");
+        let all = async {
+            while got.lock().unwrap().len() < sent.len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            () = count_prompts(&link, from) => unreachable!(),
+            () = all => {}
+        }
+        assert_eq!(*got.lock().unwrap(), sent);
     }
 }

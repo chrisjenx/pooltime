@@ -16,17 +16,22 @@
 //! A dispatch's answer carries the new session's row; it is listed at once, before the machine's
 //! next report, for up to [`PROVISIONAL_FOR`] or until a report lists it.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, Notify};
 
+use super::covers;
+use super::needs_you::AGENTS;
 use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
+use super::push::watch::info_busy;
+use super::told_news::{Doing, Told};
 use crate::fleet::proto::{
-    capability, server_capability, Command, CommandResult, FleetSession, MachineInfo,
-    MachineReport, Moving, Placement, QueuedCommand, SessionInfo, Snapshot,
+    capability, server_capability, ActivityKind, Automated, Command, CommandResult, FlagSource,
+    FleetSession, MachineInfo, MachineReport, Moving, NeedsYou, PeerEntry, Placement,
+    QueuedCommand, SessionInfo, ShellWait, Snapshot, StartOn, With,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
@@ -58,6 +63,8 @@ struct InFlight {
 
 struct Entry {
     report: MachineReport,
+    /// When it sent `report`. A poll for commands says nothing of its sessions.
+    reported_at: Instant,
     last_seen: Instant,
     queue: VecDeque<QueuedCommand>,
     /// Handed out to an acking agent, not yet acked or answered.
@@ -70,7 +77,8 @@ struct Entry {
     provisional: Vec<(SessionInfo, Instant)>,
     /// Sessions dispatched here that no report has listed yet: placement counts their weight,
     /// so a burst of dispatches spreads out. Each goes when a report lists the session its
-    /// dispatch started, the dispatch fails, or after [`PROVISIONAL_FOR`].
+    /// dispatch started, the dispatch fails, or [`PROVISIONAL_FOR`] after its answer (one that
+    /// clones a repo first takes minutes to answer).
     placed: Vec<Placed>,
     /// The rev of the last [`Command::Peers`] queued for this machine since it came online, and
     /// when.
@@ -105,6 +113,7 @@ impl Entry {
     fn new(report: MachineReport, now: Instant) -> Entry {
         Entry {
             report,
+            reported_at: now,
             last_seen: now,
             queue: VecDeque::new(),
             in_flight: Vec::new(),
@@ -176,6 +185,8 @@ struct Pending {
     starts: bool,
     /// The session a stop or remove ends: done, its row from a dispatch's answer goes.
     ends: Option<String>,
+    /// That session, for a remove.
+    removes: Option<String>,
 }
 
 /// Why a tunnel to a machine's port is refused.
@@ -191,6 +202,12 @@ pub enum TunnelRefusal {
     NoAnyPort(String),
     /// No session on the machine lists the port.
     NotOwned(String, u16),
+    /// The machine's agent doesn't take shells (older, or `[shell] enabled = false`).
+    NoShell(String),
+    /// The machine asking for a shell doesn't list `ssh` itself.
+    AskerNoShell(String),
+    /// The machine's `[shell] allow_from` doesn't name the asker.
+    ShellNotAllowed(String, String),
 }
 
 impl std::fmt::Display for TunnelRefusal {
@@ -207,6 +224,21 @@ impl std::fmt::Display for TunnelRefusal {
             TunnelRefusal::NotOwned(m, p) => {
                 write!(f, "no session on {m} listens on port {p}")
             }
+            TunnelRefusal::NoShell(m) => write!(
+                f,
+                "machine {m} does not take shells through the fleet server (its pooltime is \
+                 older, or [shell] enabled = false there)"
+            ),
+            TunnelRefusal::AskerNoShell(m) => write!(
+                f,
+                "this machine ({m}) does not list ssh (its agent is older or not running, or \
+                 [shell] enabled = false here)"
+            ),
+            TunnelRefusal::ShellNotAllowed(m, from) => write!(
+                f,
+                "machine {m} takes shells only from the machines in its [shell] allow_from, \
+                 and {from} is not one"
+            ),
         }
     }
 }
@@ -220,6 +252,34 @@ pub struct MoveOverlay {
     pub moving: Option<Moving>,
     /// Where its last committed move came from, for the holder's row.
     pub moved_from: Option<String>,
+    /// Whether the holder has it yet.
+    pub arrival: Arrival,
+}
+
+/// Where a session the owner removed while it couldn't be reached is now.
+#[derive(Debug, PartialEq)]
+pub enum Whereabouts<'a> {
+    /// Listed by the online machine that holds it.
+    On(&'a str, &'a SessionInfo),
+    /// Its machine is away, or a move has not started it on its new one.
+    Away,
+    /// Its machine is there and doesn't list it.
+    Gone,
+}
+
+/// Whether a moved session is on the machine it moved to. Until it is, the copy another machine
+/// still lists stands in for its row; after that such a copy (kept there because its cleanup gave
+/// up) never does, or a session removed where it lives would come back as a row nobody can open
+/// or remove.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Arrival {
+    /// It doesn't run there yet.
+    #[default]
+    Awaited,
+    /// It ran there a moment ago ([`super::moves::ARRIVING`]): that machine's next report lists it.
+    Arriving,
+    /// It ran there: it is listed, or gone.
+    Arrived,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -255,20 +315,75 @@ pub struct Registry {
     server_capabilities: Vec<String>,
     /// Project weights placement uses (`[fleet.weights]`).
     weights: Weights,
+    /// Where a session that names no machine goes (`[fleet] start_on`).
+    start_on: StartOn,
     /// Why each session the server started lately went where it did, by session id.
     placements: HashMap<String, (Placement, Instant)>,
+    /// The sessions tagged automated, by session id.
+    automated: HashMap<String, Automated>,
+    /// The flags agents raised for their sessions, by session id.
+    needs_you: HashMap<String, NeedsYou>,
+    /// What the sessions told their owner, by session id.
+    news: HashMap<String, Told>,
+    /// Those whose news is another than was last written down ([`Registry::news_changed`]).
+    news_changed: HashSet<String>,
+    /// The shells whose flags the owner dismissed, by session id.
+    dismissed_shells: HashMap<String, HashSet<String>>,
+    /// The flags the owner was told of, by session id: shell ids, and [`AGENTS`].
+    told_flags: HashMap<String, HashSet<String>>,
+    /// The shells whose flags are not pushed before a moment, by session id
+    /// ([`NeedsYou::not_before`]). Not kept over a restart: they go a little early then.
+    delayed_shells: HashMap<String, (HashSet<String>, Instant)>,
+    /// The shell whose flag a session showed at its machine's last report, by session id: only
+    /// that one's goes on showing once the shell has ended.
+    shown_shells: HashMap<String, String>,
+    /// The dialogs open in sessions, by session id.
+    dialogs: HashMap<String, OpenDialog>,
+    /// The fleet's order of pinned sessions ([`super::pin_order`]).
+    pin_order: Vec<String>,
     /// Sessions' moves, by session id.
     moves: HashMap<String, MoveOverlay>,
+    /// The moved sessions their holders have listed since they ran there.
+    arrived: HashSet<String>,
+    /// The sessions the owner removed while they couldn't be reached ([`super::removals`]): not
+    /// listed any more.
+    removed: HashSet<String>,
     /// Sessions seen lately in machines' `peers`.
     recent: Recent,
+    /// SSH connections relayed now, by pairing id.
+    ssh_sessions: std::collections::BTreeMap<String, crate::fleet::proto::SshSessionInfo>,
     /// The online peers-capable machines at the last peers sync, to notice one going offline.
     peers_online: Vec<String>,
 }
 
-/// The last snapshot as JSON, valid while `version` and each machine's [`Registry::phase`] hold.
+/// A dialog a session is at, and when it came up; `None` for one that was there at its machine's
+/// first report since the server started or the machine was away: it may be old.
+struct OpenDialog {
+    id: Option<String>,
+    needs: Option<String>,
+    since: Option<Instant>,
+}
+
+/// A session's row in the report of an online machine.
+struct Row<'a> {
+    /// The machine that holds the session.
+    machine: &'a str,
+    info: &'a SessionInfo,
+    /// Another machine reports it, and `machine`, where it moved to, doesn't list it yet.
+    handed: bool,
+}
+
+/// A machine's boards count this long after its last report, which comes every few seconds
+/// ([`crate::fleet::agent::report::HEARTBEAT`]): without one nobody knows whether they are live.
+const BOARDS_REPORTED: Duration = Duration::from_secs(2 * 60);
+
+/// The last snapshot as JSON, valid while `version`, each machine's [`Registry::phase`],
+/// [`Registry::new_dialogs`] and the number of [`Registry::fresh`] machines hold.
 struct CachedSnapshot {
     version: u64,
     online: Vec<u8>,
+    new_dialogs: usize,
+    fresh: usize,
     json: Arc<str>,
 }
 
@@ -287,6 +402,33 @@ pub struct KnownMachine {
     pub report: MachineReport,
 }
 
+/// The one of `rows` that `id` names, by its id or another one it goes by
+/// ([`SessionInfo::other_ids`]): `$CLAUDE_CODE_SESSION_ID` is the conversation it runs, not
+/// always the id it is reported under. A session's own id wins, also that of one of `offline`
+/// (then none is named, never another session in its place); one two sessions go by names
+/// neither.
+pub fn named<'a>(
+    rows: &'a [FleetSession],
+    offline: &[FleetSession],
+    id: &str,
+) -> Option<&'a FleetSession> {
+    if id.is_empty() {
+        return None;
+    }
+    rows.iter().find(|s| s.info.session_id == id).or_else(|| {
+        if offline.iter().any(|s| s.info.session_id == id) {
+            return None;
+        }
+        let mut other = rows.iter().filter(|s| s.info.is(id));
+        other.next().filter(|_| other.next().is_none())
+    })
+}
+
+/// Whether `s` waits for an answer from its owner, to a question of its own or on its board.
+fn asks_owner(s: &SessionInfo) -> bool {
+    covers::asks(s) || (s.board.as_ref()).is_some_and(|b| b.live && b.waiting > 0)
+}
+
 impl Registry {
     pub fn new(stale_after: Duration) -> Registry {
         Registry {
@@ -299,18 +441,41 @@ impl Registry {
             version: 0,
             cached: None,
             server_capabilities: [
+                server_capability::AUTOMATED,
+                server_capability::PIN_ORDER,
                 server_capability::PROFILES,
+                server_capability::TRANSCRIPT_AT,
                 server_capability::TUNNEL,
                 server_capability::WEIGHTS,
                 server_capability::ATTACH,
+                server_capability::HOME_FOLDER,
+                server_capability::SESSION_MODEL,
+                server_capability::RESPAWN,
+                server_capability::SSH,
+                server_capability::REPLY_ONCE,
+                server_capability::REMOVE_AWAY,
             ]
             .map(String::from)
             .to_vec(),
             weights: Weights::new(),
+            start_on: StartOn::default(),
             placements: HashMap::new(),
+            automated: HashMap::new(),
+            needs_you: HashMap::new(),
+            news: HashMap::new(),
+            news_changed: HashSet::new(),
+            dismissed_shells: HashMap::new(),
+            told_flags: HashMap::new(),
+            delayed_shells: HashMap::new(),
+            shown_shells: HashMap::new(),
+            dialogs: HashMap::new(),
+            pin_order: Vec::new(),
             moves: HashMap::new(),
+            arrived: HashSet::new(),
+            removed: HashSet::new(),
             recent: Recent::default(),
             peers_online: Vec::new(),
+            ssh_sessions: std::collections::BTreeMap::new(),
         }
     }
 
@@ -318,8 +483,92 @@ impl Registry {
     pub fn set_moves(&mut self, moves: HashMap<String, MoveOverlay>) {
         if self.moves != moves {
             self.moves = moves;
+            self.note_arrivals();
             self.version = self.version.wrapping_add(1);
         }
+    }
+
+    /// List none of `removed` from now on.
+    pub fn set_removed(&mut self, removed: HashSet<String>) {
+        if self.removed != removed {
+            self.removed = removed;
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// The listed session `id` names when it can't be reached, as its machine reported it: the
+    /// machine it is on or, when a move has not started it there yet (`true`), on its way to.
+    pub fn unreachable(&self, id: &str, now: Instant) -> Option<(String, SessionInfo, bool)> {
+        let row = self.listed(id, now)?;
+        let sid = row.info.session_id.as_str();
+        if (self.rows(now).iter()).any(|r| !r.handed && r.info.session_id == sid) {
+            return None;
+        }
+        let reported = |e: &Entry| {
+            let mut all = e.report.sessions.iter().chain(&e.carry);
+            all.find(|s| s.session_id == sid).cloned()
+        };
+        let on_its_way = (self.moves.get(sid))
+            .and_then(|m| m.holder.clone())
+            .filter(|_| self.stood_in_for(sid));
+        if let Some(holder) = on_its_way {
+            return Some((holder, row.info, true));
+        }
+        let info = self.machines.get(&row.machine).and_then(reported);
+        Some((row.machine, info?, false))
+    }
+
+    /// The machine a committed move gave `id` to.
+    pub fn moved_to(&self, id: &str) -> Option<&str> {
+        self.moves.get(id)?.holder.as_deref()
+    }
+
+    /// Where `id` is, which was on `machine` or on its way there.
+    pub fn whereabouts(&self, id: &str, machine: &str, now: Instant) -> Whereabouts<'_> {
+        let there = (self.rows(now).into_iter()).find(|r| !r.handed && r.info.session_id == id);
+        if let Some(r) = there {
+            return Whereabouts::On(r.machine, r.info);
+        }
+        let holder = self.moves.get(id).and_then(|m| m.holder.as_deref());
+        let on_its_way = holder.is_some() && self.stood_in_for(id);
+        // One this server doesn't know may still come: it was away for long when this started.
+        let away =
+            (self.machines.get(holder.unwrap_or(machine))).is_none_or(|e| self.phase(e, now) != 0);
+        match on_its_way || away {
+            true => Whereabouts::Away,
+            false => Whereabouts::Gone,
+        }
+    }
+
+    /// Note which sessions that run on the machine they moved to are in its last report.
+    fn note_arrivals(&mut self) {
+        let (moves, machines) = (&self.moves, &self.machines);
+        let there = |id: &str| moves.get(id).filter(|m| m.arrival != Arrival::Awaited);
+        self.arrived.retain(|id| there(id).is_some());
+        for (id, m) in moves {
+            let listed = (there(id).and(m.holder.as_ref()))
+                .and_then(|h| machines.get(h))
+                .is_some_and(|e| e.report.sessions.iter().any(|s| s.session_id == *id));
+            if listed {
+                self.arrived.insert(id.clone());
+            }
+        }
+    }
+
+    /// Whether another machine's copy of `id` may stand in for its row on the machine that holds
+    /// it: only until it is there.
+    fn stood_in_for(&self, id: &str) -> bool {
+        match self.moves.get(id).map(|m| m.arrival) {
+            Some(Arrival::Arriving) => !self.arrived.contains(id),
+            Some(Arrival::Arrived) => false,
+            Some(Arrival::Awaited) | None => true,
+        }
+    }
+
+    /// The machine a committed move gave `id` to, when it is another than `machine`.
+    fn held_elsewhere(&self, id: &str, machine: &str) -> Option<&str> {
+        let holder = self.moves.get(id)?.holder.as_deref()?;
+        (holder != machine).then_some(holder)
     }
 
     /// How long since `machine` was last heard from (counting the time before a restart for one
@@ -371,6 +620,385 @@ impl Registry {
         self.version = self.version.wrapping_add(1);
     }
 
+    /// Tag `session_id` automated, or (`None`) untag it.
+    pub fn set_automated(&mut self, session_id: &str, tag: Option<Automated>) {
+        match tag {
+            Some(t) => self.automated.insert(session_id.to_owned(), t),
+            None => self.automated.remove(session_id),
+        };
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// `session_id`'s agent needs the owner, or (`None`) no longer does.
+    pub fn set_needs_you(&mut self, session_id: &str, flag: Option<NeedsYou>) {
+        match flag {
+            Some(f) => {
+                // In the same words it is the same flag: nothing newer.
+                if self.needs_you.get(session_id).map(|o| &o.what) != Some(&f.what) {
+                    self.outdate_news(session_id);
+                }
+                self.needs_you.insert(session_id.to_owned(), f)
+            }
+            None => self.needs_you.remove(session_id),
+        };
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// What the sessions had told when the server stopped.
+    pub fn set_news(&mut self, news: HashMap<String, Told>) {
+        self.news = news;
+    }
+
+    /// `session_id` tells its owner `text`. When.
+    pub fn tell_news(&mut self, session_id: &str, text: &str) -> u64 {
+        let row = self.session_named(session_id, Instant::now());
+        let asks = row.is_some_and(|s| asks_owner(&s.info));
+        let told = Told::new(self.news.get(session_id), text, asks);
+        let at = told.at();
+        self.news.insert(session_id.to_owned(), told);
+        self.note_news(session_id);
+        at
+    }
+
+    /// The owner saw the news of `session_id` up to that of `at`. Whether that changes anything.
+    pub fn see_news(&mut self, session_id: &str, at: u64) -> bool {
+        let seen = self.news.get_mut(session_id).is_some_and(|t| t.see(at));
+        if seen {
+            self.note_news(session_id);
+        }
+        seen
+    }
+
+    /// When `session_id` told what it told last.
+    pub fn news_at(&self, session_id: &str) -> Option<u64> {
+        self.news.get(session_id).map(Told::at)
+    }
+
+    /// Whether the owner has still to see the news `session_id` told at `at`.
+    pub fn news_unseen(&self, session_id: &str, at: u64) -> bool {
+        self.news.get(session_id).is_some_and(|t| t.has_unseen(at))
+    }
+
+    /// `session_id` has something newer to show than its news.
+    pub fn outdate_news(&mut self, session_id: &str) {
+        if self.news.get_mut(session_id).is_some_and(Told::outdate) {
+            self.note_news(session_id);
+        }
+    }
+
+    /// The news of `session_id` changed: the views hear of it, and it is to be written down.
+    fn note_news(&mut self, session_id: &str) {
+        if self.news.get(session_id).is_some_and(Told::is_done) {
+            self.news.remove(session_id);
+        }
+        self.news_changed.insert(session_id.to_owned());
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// The news that changed since this was last asked; `None`: nothing of it shows any more.
+    pub fn news_changed(&mut self) -> Vec<(String, Option<Told>)> {
+        let ids = std::mem::take(&mut self.news_changed);
+        let with = |id: String| (id.clone(), self.news.get(&id).cloned());
+        ids.into_iter().map(with).collect()
+    }
+
+    /// Go by `machine`'s report what the sessions it holds have to show that is newer than their
+    /// news.
+    fn follow_news(&mut self, machine: &str, now: Instant) {
+        let held = |r: &Row| r.machine == machine && !r.handed;
+        let rows: Vec<_> = (self.rows(now).into_iter())
+            .filter(|r| held(r) && self.news.contains_key(&r.info.session_id))
+            .map(|r| {
+                let text = r.info.detail.as_deref().unwrap_or_default();
+                let has_text = !text.trim().is_empty();
+                let id = r.info.session_id.clone();
+                let kind = r.info.activity.as_ref().map(|a| a.kind);
+                // Claude Code may go on saying that it works after its turn.
+                let rests = matches!(kind, Some(ActivityKind::Idle | ActivityKind::Scheduled));
+                let busy = info_busy(r.info) && !rests;
+                let doing = Doing {
+                    busy,
+                    turn: busy && kind != Some(ActivityKind::Background),
+                    asks: asks_owner(r.info),
+                    has_text,
+                };
+                (id, doing)
+            })
+            .collect();
+        for (id, doing) in rows {
+            let told = self.news.get_mut(&id);
+            if told.is_some_and(|t| t.reported(doing)) {
+                self.note_news(&id);
+            }
+        }
+    }
+
+    /// The flag `session_id`'s agent raised.
+    pub fn needs_you(&self, session_id: &str) -> Option<&NeedsYou> {
+        self.needs_you.get(session_id)
+    }
+
+    /// Show no flag for this shell of `session_id` any more.
+    pub fn dismiss_shell(&mut self, session_id: &str, shell_id: &str) {
+        self.dismissed_shells
+            .entry(session_id.to_owned())
+            .or_default()
+            .insert(shell_id.to_owned());
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// The owner was told of these flags of `session_id`: its shells', or [`AGENTS`].
+    pub fn tell_flags(&mut self, session_id: &str, flags: &[String]) {
+        if !flags.is_empty() {
+            let told = self.told_flags.entry(session_id.to_owned()).or_default();
+            told.extend(flags.iter().cloned());
+        }
+    }
+
+    /// `session_id`'s agent has another flag, or none.
+    pub fn untell_agents(&mut self, session_id: &str) {
+        if let Some(told) = self.told_flags.get_mut(session_id) {
+            told.remove(AGENTS);
+        }
+    }
+
+    /// Whether the owner was told of this flag of `session_id`.
+    pub fn told_of(&self, session_id: &str, flag: &str) -> bool {
+        self.told_flags
+            .get(session_id)
+            .is_some_and(|t| t.contains(flag))
+    }
+
+    /// The shell waits last reported of `session_id`.
+    fn waits_of(&self, session_id: &str) -> impl Iterator<Item = &ShellWait> {
+        let id = session_id.to_owned();
+        self.machines
+            .values()
+            .flat_map(|e| e.report.sessions.iter().chain(&e.carry))
+            .filter(move |s| s.session_id == id)
+            .flat_map(|s| &s.shell_waits)
+    }
+
+    /// The shells of `session_id` that wait on the owner, whether their flags show or not, and
+    /// those that did and have just ended; `ended`: only these.
+    pub fn waiting_shells(&self, session_id: &str, ended: bool) -> Vec<String> {
+        let waits = self.waits_of(session_id).filter(|w| w.ended || !ended);
+        waits.map(|w| w.shell_id.clone()).collect()
+    }
+
+    /// Push nothing of these shells' flags of `session_id` before `until`.
+    pub fn delay_shells(&mut self, session_id: &str, shells: &[String], until: Instant) {
+        let now = Instant::now();
+        // One whose moment is just over is still to be seen as one that had to wait.
+        self.delayed_shells
+            .retain(|_, (_, at)| *at + Duration::from_secs(60) > now);
+        if !shells.is_empty() {
+            let shells = shells.iter().cloned().collect();
+            self.delayed_shells
+                .insert(session_id.to_owned(), (shells, until));
+        }
+    }
+
+    /// The shells of [`Registry::waiting_shells`] that wait for `what`, in these very words.
+    pub fn shells_saying(&self, session_id: &str, what: &str) -> Vec<String> {
+        let says = |w: &&ShellWait| super::needs_you::one_line(&w.what).as_deref() == Some(what);
+        let waits = self.waits_of(session_id).filter(says);
+        waits.map(|w| w.shell_id.clone()).collect()
+    }
+
+    /// The flags of `session_id` that say `what`, of which the owner was not told yet.
+    pub fn untold(&self, session_id: &str, what: &str) -> Vec<String> {
+        let agents = self.needs_you(session_id).filter(|f| f.what == what);
+        let mut flags = self.shells_saying(session_id, what);
+        flags.extend(agents.map(|_| AGENTS.to_owned()));
+        flags.retain(|f| !self.told_of(session_id, f));
+        flags
+    }
+
+    /// `session_id` was removed: its flag and its dismissed shells go. So do the shell waits
+    /// last reported of it, or a dismissed one would show until the next report.
+    pub fn forget_needs_you(&mut self, session_id: &str) {
+        self.needs_you.remove(session_id);
+        self.news.remove(session_id);
+        self.news_changed.remove(session_id);
+        self.dismissed_shells.remove(session_id);
+        self.told_flags.remove(session_id);
+        self.shown_shells.remove(session_id);
+        self.delayed_shells.remove(session_id);
+        for e in self.machines.values_mut() {
+            for s in e.report.sessions.iter_mut().chain(&mut e.carry) {
+                if s.session_id == session_id {
+                    s.shell_waits.clear();
+                }
+            }
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Make a reported session the one views see: with the server's tag and flag and who has what
+    /// it waits for on its board (of `boards`), and without what those are made of.
+    /// `fresh`: whether its machine reported lately ([`Registry::fresh`]); without that nobody knows
+    /// whether its own board is live.
+    fn mark(&self, info: &mut SessionInfo, boards: &[covers::Board], fresh: bool, now: Instant) {
+        if let Some(b) = &mut info.board {
+            b.live &= fresh;
+        }
+        let waits = std::mem::take(&mut info.shell_waits);
+        let (flag, has_flag) = self.flag(info, &waits, boards);
+        info.needs_you = flag;
+        info.with = match covers::asks(info) {
+            true => covers::question(info, boards, self.dialog_age(&info.session_id, now)),
+            false => has_flag,
+        };
+        info.guessed = covers::guessed(info);
+        if let Some(b) = &mut info.board {
+            b.manages = Vec::new();
+            b.covers = Vec::new();
+        }
+        info.automated = self.automated(&info.session_id).cloned();
+        let told = self.news.get(&info.session_id);
+        info.news = told
+            .filter(|_| info.automated.is_none())
+            .and_then(Told::shown);
+        // The agent's flag blocks the session too once all that runs is a shell that waits on the
+        // owner, or any one shell: nobody may have looked yet what that does.
+        let only = |w: &ShellWait| w.only_work && !w.ended;
+        let alone = std::mem::take(&mut info.only_shell) || waits.iter().any(only);
+        let agents = info.needs_you.as_mut().filter(|f| f.shell_id.is_none());
+        if let Some(f) = agents {
+            f.blocked |= alone;
+        }
+    }
+
+    /// The flag `s` shows with these shell waits: its agent's, or else its shells'. One of its
+    /// agent that another session has on its board (of `boards`) doesn't show: whose that is.
+    fn flag(
+        &self,
+        s: &SessionInfo,
+        waits: &[ShellWait],
+        boards: &[covers::Board],
+    ) -> (Option<NeedsYou>, Option<With>) {
+        let raised = self.agents_flag(&s.session_id);
+        let with = (raised.as_ref()).and_then(|f| covers::flag(s, f, boards));
+        let shows = raised
+            .filter(|_| with.is_none())
+            .or_else(|| self.shells_flag(&s.session_id, waits));
+        (shows, with)
+    }
+
+    fn agents_flag(&self, session_id: &str) -> Option<NeedsYou> {
+        let flag = self.needs_you(session_id)?;
+        Some(NeedsYou {
+            told: self.told_of(session_id, AGENTS),
+            ..flag.clone()
+        })
+    }
+
+    /// The oldest of these shell waits of `session_id` that the owner didn't dismiss. One whose
+    /// shell has ended doesn't come up now, but stays if it showed.
+    fn shells_flag(&self, session_id: &str, waits: &[ShellWait]) -> Option<NeedsYou> {
+        let dismissed = self.dismissed_shells.get(session_id);
+        let shown = self.shown_shells.get(session_id);
+        let delayed = self.delayed_shells.get(session_id);
+        waits
+            .iter()
+            .filter(|w| !dismissed.is_some_and(|d| d.contains(&w.shell_id)))
+            .filter(|w| !w.ended || shown == Some(&w.shell_id))
+            .filter_map(|w| {
+                Some(NeedsYou {
+                    what: super::needs_you::one_line(&w.what)?,
+                    blocked: w.only_work,
+                    source: FlagSource::Shell,
+                    shell_id: Some(w.shell_id.clone()),
+                    since: w.since,
+                    ended: w.ended,
+                    told: self.told_of(session_id, &w.shell_id),
+                    not_before: delayed
+                        .filter(|(shells, _)| shells.contains(&w.shell_id))
+                        .map(|(_, until)| *until),
+                })
+            })
+            .min_by(|a, b| (a.since, &a.shell_id).cmp(&(b.since, &b.shell_id)))
+    }
+
+    /// Note which shells' flags the sessions show. Those of every machine: a report may bring the
+    /// board that takes another flag from before a shell's.
+    fn note_shown(&mut self, now: Instant) {
+        let boards = self.boards(now);
+        let shown: Vec<(String, Option<(String, u64)>)> = (self.rows(now).into_iter())
+            .map(|r| r.info)
+            .filter(|s| !s.shell_waits.is_empty() || self.shown_shells.contains_key(&s.session_id))
+            .map(|s| {
+                let (flag, _) = self.flag(s, &s.shell_waits, &boards);
+                let shell = flag.and_then(|f| Some((f.shell_id?, f.since)));
+                (s.session_id.clone(), shell)
+            })
+            .collect();
+        for (id, shell) in shown {
+            match shell {
+                Some((shell, since)) => {
+                    // After a restart one that is older than the news shows as if it were new.
+                    let told = self.news.get(&id).map(Told::at);
+                    let newer = told.is_some_and(|at| since.saturating_mul(1000) > at);
+                    if newer && self.shown_shells.get(&id) != Some(&shell) {
+                        self.outdate_news(&id);
+                    }
+                    self.shown_shells.insert(id, shell)
+                }
+                None => self.shown_shells.remove(&id),
+            };
+        }
+    }
+
+    /// The fleet's order of pinned sessions.
+    pub fn pin_order(&self) -> &[String] {
+        &self.pin_order
+    }
+
+    pub fn set_pin_order(&mut self, order: Vec<String>) {
+        self.pin_order = order;
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn automated(&self, session_id: &str) -> Option<&Automated> {
+        self.automated.get(session_id)
+    }
+
+    /// Whether `s` (as its machine reported it) needs little of its machine: it is tagged
+    /// automated, or an assistant, whose live board names the sessions it looks after.
+    pub fn is_light(&self, s: &SessionInfo) -> bool {
+        let assistant = |b: &crate::fleet::proto::SessionBoard| b.live && !b.manages.is_empty();
+        self.automated.contains_key(&s.session_id) || s.board.as_ref().is_some_and(assistant)
+    }
+
+    /// The sessions tagged automated that `machine` reported last.
+    pub fn automated_on(&self, machine: &str) -> Vec<String> {
+        let sessions = self.report_of(machine).map_or(&[][..], |r| &r.sessions);
+        let ids = sessions.iter().map(|s| &s.session_id);
+        ids.filter(|id| self.automated.contains_key(*id))
+            .cloned()
+            .collect()
+    }
+
+    pub fn start_on(&self) -> StartOn {
+        self.start_on
+    }
+
+    /// Where a session that names no machine goes.
+    pub fn default_target(&self) -> placement::Target<'static> {
+        placement::default_target(
+            self.start_on,
+            self.machines
+                .values()
+                .map(|e| crate::fleet::proto::effective_location(&e.report)),
+        )
+    }
+
+    pub fn set_start_on(&mut self, on: StartOn) {
+        self.start_on = on;
+        self.version = self.version.wrapping_add(1);
+    }
+
     /// List `cap` in [`Snapshot::server_capabilities`] (a feature turned on at start-up).
     pub fn advertise(&mut self, cap: &str) {
         if !self.server_capabilities.iter().any(|c| c == cap) {
@@ -399,6 +1027,43 @@ impl Registry {
         gone
     }
 
+    /// Machine `old` is `new` now: its sessions, queue and what waits for its answers go on.
+    pub fn rename_machine(&mut self, old: &str, new: &str) {
+        let renamed = |name: &mut String| {
+            if name == old {
+                *name = new.to_owned();
+            }
+        };
+        if let Some(mut e) = self.machines.remove(old) {
+            e.report.machine = new.to_owned();
+            self.machines.insert(new.to_owned(), e);
+        }
+        for p in self.pending.values_mut() {
+            renamed(&mut p.machine);
+        }
+        for (p, _) in self.placements.values_mut() {
+            renamed(&mut p.machine);
+        }
+        let label = crate::fleet::ssh::machine_label;
+        for s in self.ssh_sessions.values_mut() {
+            renamed(&mut s.machine);
+            if s.from == label(old) {
+                s.from = label(new);
+            }
+        }
+        self.recent.rename_machine(old, new);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// The machines whose `[shell] allow_from` names machine `name`.
+    pub fn shells_only_from(&self, name: &str) -> Vec<String> {
+        self.machines
+            .iter()
+            .filter(|(_, e)| e.report.ssh_allow_from.iter().any(|a| a == name))
+            .map(|(m, _)| m.clone())
+            .collect()
+    }
+
     /// Bumped by every change a snapshot can show.
     pub fn version(&self) -> u64 {
         self.version
@@ -411,6 +1076,11 @@ impl Registry {
     /// Record a report; the machine's name is the authenticated one, not the body's.
     pub fn report(&mut self, name: &str, mut report: MachineReport, now: Instant) {
         report.machine = name.to_string();
+        // A host key goes into clients' known_hosts: exactly one Ed25519 key, or none.
+        report.ssh_host_key = report
+            .ssh_host_key
+            .as_deref()
+            .and_then(crate::fleet::ssh::hostkey::valid_public);
         self.version = self.version.wrapping_add(1);
         // `FleetSession` sets `machine` beside the flattened info; a duplicate key breaks views.
         for s in &mut report.sessions {
@@ -418,6 +1088,8 @@ impl Registry {
             plain_ref(s);
         }
         let stale = self.stale_after;
+        let known = (self.machines.get(name))
+            .is_some_and(|e| !e.restored && now.saturating_duration_since(e.last_seen) < stale);
         match self.machines.get_mut(name) {
             Some(e) => {
                 let was_offline = e.restored || now.saturating_duration_since(e.last_seen) >= stale;
@@ -426,13 +1098,15 @@ impl Registry {
                 }
                 // A placement goes once a report lists the session its dispatch started.
                 e.placed.retain(|p| {
-                    now.saturating_duration_since(p.at) < PROVISIONAL_FOR
+                    (now.saturating_duration_since(p.at) < PROVISIONAL_FOR
+                        || self.pending.contains_key(&p.command))
                         && !p
                             .session
                             .as_ref()
                             .is_some_and(|id| report.sessions.iter().any(|s| &s.session_id == id))
                 });
                 e.report = report;
+                e.reported_at = now;
                 e.last_seen = now;
                 e.seen_ms = crate::util::unix_ms(std::time::SystemTime::now());
                 let listed = &e.report.sessions;
@@ -458,10 +1132,131 @@ impl Registry {
                 self.machines.insert(name.to_string(), e);
             }
         }
+        self.note_arrivals();
+        self.note_dialogs(name, known.then_some(now), now);
+        self.note_shown(now);
+        self.follow_news(name, now);
+        let machines = &self.machines;
+        let listed = |id: &String| {
+            let mut all = machines.values().flat_map(|e| &e.report.sessions);
+            all.any(|s| s.session_id == *id)
+        };
+        self.dialogs.retain(|id, _| listed(id));
         if let Some(e) = self.machines.get(name) {
             self.recent.note(name, &e.report.peers, now);
         }
         self.peers_online = super::peers::sync(self, Some(name), now);
+    }
+
+    /// Note which of the sessions `machine` holds are at a dialog by the report it just sent, and
+    /// since when: `since`, or (`None`) nobody knows. Another machine that lists one of them too has
+    /// no say.
+    fn note_dialogs(&mut self, machine: &str, since: Option<Instant>, now: Instant) {
+        let mine = |r: &Row| r.machine == machine && !r.handed;
+        let seen: Vec<_> = (self.rows(now).into_iter())
+            .filter(mine)
+            .map(|r| {
+                let wait = covers::wait(r.info);
+                (r.info.session_id.clone(), wait, r.info.needs.clone())
+            })
+            .collect();
+        for (session, wait, needs) in seen {
+            let Some(covers::Wait::Dialog(id)) = wait else {
+                self.dialogs.remove(&session);
+                continue;
+            };
+            let same = |d: &&mut OpenDialog| match (&d.id, &id) {
+                (Some(a), Some(b)) => a == b,
+                // Its id shows a little after the dialog does.
+                _ => d.needs == needs,
+            };
+            match self.dialogs.get_mut(&session).filter(same) {
+                Some(d) => d.id = id.or(d.id.take()),
+                None => {
+                    self.dialogs
+                        .insert(session, OpenDialog { id, needs, since });
+                }
+            }
+        }
+    }
+
+    /// How long ago the dialog of `session_id` came up, where that was seen.
+    fn dialog_age(&self, session_id: &str, now: Instant) -> Option<Duration> {
+        let since = self.dialogs.get(session_id)?.since?;
+        Some(now.saturating_duration_since(since))
+    }
+
+    /// How many dialogs came up less than [`covers::GRACE`] ago: time alone changes what a
+    /// snapshot shows of them.
+    fn new_dialogs(&self, now: Instant) -> usize {
+        let new = |id: &&String| self.dialog_age(id, now).is_some_and(|d| d < covers::GRACE);
+        self.dialogs.keys().filter(new).count()
+    }
+
+    /// The live boards of the sessions there now, by the word of the machine that holds each. Not
+    /// those of automated sessions: nobody looks at them.
+    fn boards(&self, now: Instant) -> Vec<covers::Board<'_>> {
+        (self.rows(now).into_iter())
+            .filter(|r| !r.handed && self.fresh(r.machine, now))
+            .filter(|r| self.automated(&r.info.session_id).is_none())
+            .filter_map(|r| covers::Board::of(r.info))
+            .collect()
+    }
+
+    /// The one session whose live board looks after sessions that are `of` something; `None` when
+    /// there is none, or more than one. Only here: a snapshot leaves out whom a board looks after.
+    pub fn looks_after(&self, of: impl Fn(&SessionInfo) -> bool, now: Instant) -> Option<String> {
+        let rows = self.rows(now);
+        let theirs: Vec<&SessionInfo> = rows.iter().map(|r| r.info).filter(|s| of(s)).collect();
+        let boards = self.boards(now);
+        let mut found = (boards.iter()).filter(|b| theirs.iter().any(|s| b.manages(s)));
+        let first = found.next()?.keeper().to_owned();
+        found.next().is_none().then_some(first)
+    }
+
+    /// The process of `s` on `machine`, as it says itself.
+    fn peer(&self, machine: &str, s: &SessionInfo) -> Option<&PeerEntry> {
+        let its = |p: &&PeerEntry| {
+            let same = match s.job_id.is_empty() || p.job_id.is_empty() {
+                true => s.is(&p.session_id),
+                false => s.job_id == p.job_id,
+            };
+            same && s.profile.as_ref() == Some(&p.profile)
+        };
+        let peers = &self.machines.get(machine)?.report.peers;
+        peers.iter().find(its).filter(|_| s.status.is_some())
+    }
+
+    /// The turn of `s` on `machine` is over and only a command it left in the background runs. What
+    /// `claude agents` lists calls that `busy`, as it does a turn; the process itself says `shell`.
+    pub fn only_waits(&self, machine: &str, s: &SessionInfo) -> bool {
+        self.peer(machine, s).is_some_and(|p| p.status == "shell")
+    }
+
+    /// The id that `s` on `machine` takes messages under: the one its process runs with, which a
+    /// `/clear` or a move changes. A sleeping one is started by its own id. `None` when another
+    /// session goes by that id: it would get what is meant for `s`.
+    pub fn runs_as(&self, machine: &str, s: &SessionInfo) -> Option<String> {
+        let report = &self.machines.get(machine)?.report;
+        let peer = self.peer(machine, s);
+        let id = peer.map_or(&s.session_id, |p| &p.session_id);
+        let others = |o: &&SessionInfo| o.session_id != s.session_id && o.profile == s.profile;
+        let taken = (report.sessions.iter().filter(others)).any(|o| o.session_id == *id)
+            // Or another job runs on this one's conversation.
+            || (report.peers.iter()).any(|p| {
+                p.session_id == *id
+                    && s.profile.as_ref() == Some(&p.profile)
+                    && !p.job_id.is_empty()
+                    && !s.job_id.is_empty()
+                    && p.job_id != s.job_id
+            });
+        (!taken).then(|| id.clone())
+    }
+
+    /// Whether `machine` reported within [`BOARDS_REPORTED`]: a poll is no report.
+    fn fresh(&self, machine: &str, now: Instant) -> bool {
+        let at = self.machines.get(machine).map(|e| e.reported_at);
+        at.is_some_and(|at| now.saturating_duration_since(at) < BOARDS_REPORTED)
     }
 
     /// An agent polling for commands: counts as a heartbeat. `None` until it has reported.
@@ -533,8 +1328,11 @@ impl Registry {
             machines: self.machine_infos(now),
             sessions: self.sessions(now),
             server_capabilities: self.server_capabilities.clone(),
-            assistant: None,
             offline_sessions: self.offline_sessions(now),
+            owner_active: false,
+            ssh_sessions: self.ssh_sessions.values().cloned().collect(),
+            start_on: Some(self.start_on),
+            update_problem: None,
         }
     }
 
@@ -560,16 +1358,34 @@ impl Registry {
                 location: e.report.location,
                 capacity: e.report.capacity.or(e.report.max_sessions),
                 update: e.report.update.clone(),
+                ssh_open: e.report.ssh_open,
+                restart: e.report.restart.clone(),
             })
             .collect()
+    }
+
+    /// How many sessions of each machine are in the middle of a turn.
+    pub fn running_turns(&self, now: Instant) -> std::collections::BTreeMap<String, usize> {
+        let mut n = std::collections::BTreeMap::new();
+        for s in self.sessions(now) {
+            if crate::fleet::agent::update::turn_running(&s.info) {
+                *n.entry(s.machine).or_default() += 1;
+            }
+        }
+        n
     }
 
     /// [`Registry::snapshot`] serialized, shared by every caller until the registry changes or a
     /// machine goes on- or offline.
     pub fn snapshot_json(&mut self, now: Instant) -> Arc<str> {
         let online: Vec<u8> = self.machines.values().map(|e| self.phase(e, now)).collect();
+        let new_dialogs = self.new_dialogs(now);
+        let fresh = (self.machines.keys())
+            .filter(|m| self.fresh(m, now))
+            .count();
         if let Some(c) = &self.cached {
-            if c.version == self.version && c.online == online {
+            let timed = (c.new_dialogs, c.fresh) == (new_dialogs, fresh);
+            if c.version == self.version && c.online == online && timed {
                 return c.json.clone();
             }
         }
@@ -579,6 +1395,8 @@ impl Registry {
         self.cached = Some(CachedSnapshot {
             version: self.version,
             online,
+            new_dialogs,
+            fresh,
             json: json.clone(),
         });
         json
@@ -601,6 +1419,7 @@ impl Registry {
     fn offline_sessions(&self, now: Instant) -> Vec<FleetSession> {
         let live = self.sessions(now);
         let held = |id: &str| live.iter().any(|s| s.info.session_id == id);
+        let boards = self.boards(now);
         let mut out: Vec<FleetSession> = Vec::new();
         for (name, e) in &self.machines {
             let (rows, since): (Vec<&SessionInfo>, u64) = match self.phase(e, now) {
@@ -612,17 +1431,26 @@ impl Registry {
                 _ => continue,
             };
             for s in rows {
-                if held(&s.session_id) || out.iter().any(|o| o.info.session_id == s.session_id) {
+                let left = self.held_elsewhere(&s.session_id, name).is_some()
+                    && !self.stood_in_for(&s.session_id);
+                let gone = left || self.removed.contains(&s.session_id);
+                if gone
+                    || held(&s.session_id)
+                    || out.iter().any(|o| o.info.session_id == s.session_id)
+                {
                     continue;
                 }
+                let mut info = s.clone();
+                self.mark(&mut info, &boards, self.fresh(name, now), now);
                 out.push(FleetSession {
                     machine: name.clone(),
-                    info: s.clone(),
+                    info,
                     placement: None,
                     offline_since: Some(since),
                 });
             }
         }
+        super::pin_order::rank(&self.pin_order, &mut out);
         out.sort_by(|a, b| (&a.machine, &a.info.session_id).cmp(&(&b.machine, &b.info.session_id)));
         out
     }
@@ -632,7 +1460,7 @@ impl Registry {
     pub fn offline_holder(&self, session_id: &str, now: Instant) -> Option<String> {
         self.offline_sessions(now)
             .into_iter()
-            .find(|s| s.info.session_id == session_id)
+            .find(|s| s.info.is(session_id))
             .map(|s| s.machine)
     }
 
@@ -717,10 +1545,18 @@ impl Registry {
     /// machine whose name sorts first.
     ///
     /// A session moved by a committed move is held by its target, whatever else reports it:
-    /// until the target lists it, the row another machine reports is shown on the target (and
-    /// not at all while the target is offline).
+    /// until it runs there ([`Arrival`]), the row another machine reports is shown on the target
+    /// (and not at all while the target is offline).
     fn sessions(&self, now: Instant) -> Vec<FleetSession> {
-        let mut by_id: BTreeMap<&str, (Instant, FleetSession)> = BTreeMap::new();
+        let mut out = self.reported_sessions(now);
+        out.retain(|s| !self.removed.contains(&s.info.session_id));
+        super::pin_order::rank(&self.pin_order, &mut out);
+        out
+    }
+
+    /// The rows of [`Self::sessions`] as reported, by session id.
+    fn rows(&self, now: Instant) -> Vec<Row<'_>> {
+        let mut by_id: BTreeMap<&str, (Instant, Row)> = BTreeMap::new();
         let mut handed: Vec<(&str, &SessionInfo)> = Vec::new();
         for (name, e) in self.machines.iter().filter(|(_, e)| self.online(e, now)) {
             let reported = e
@@ -740,57 +1576,54 @@ impl Registry {
                             .any(|r| r.session_id == s.session_id)
                 })
                 .map(|(s, at)| (s, *at));
-            for (s, claimed) in reported.chain(provisional) {
-                if let Some(holder) = self
-                    .moves
-                    .get(&s.session_id)
-                    .and_then(|m| m.holder.as_deref())
-                    .filter(|h| *h != name)
-                {
-                    handed.push((holder, s));
+            for (info, claimed) in reported.chain(provisional) {
+                if let Some(holder) = self.held_elsewhere(&info.session_id, name) {
+                    if self.stood_in_for(&info.session_id) {
+                        handed.push((holder, info));
+                    }
                     continue;
                 }
                 let earlier = by_id
-                    .get(s.session_id.as_str())
+                    .get(info.session_id.as_str())
                     .is_none_or(|(at, _)| claimed < *at);
                 if earlier {
-                    by_id.insert(
-                        &s.session_id,
-                        (
-                            claimed,
-                            FleetSession {
-                                machine: name.clone(),
-                                info: s.clone(),
-                                offline_since: None,
-                                placement: self
-                                    .placements
-                                    .get(&s.session_id)
-                                    .filter(|(p, _)| p.machine == *name)
-                                    .map(|(p, _)| p.clone()),
-                            },
-                        ),
-                    );
+                    let row = Row {
+                        machine: name,
+                        info,
+                        handed: false,
+                    };
+                    by_id.insert(&info.session_id, (claimed, row));
                 }
             }
         }
-        for (holder, s) in handed {
-            if !by_id.contains_key(s.session_id.as_str()) && self.is_online(holder, now) {
-                by_id.insert(
-                    &s.session_id,
-                    (
-                        now,
-                        FleetSession {
-                            machine: holder.to_owned(),
-                            info: s.clone(),
-                            offline_since: None,
-                            placement: None,
-                        },
-                    ),
-                );
+        for (machine, info) in handed {
+            if !by_id.contains_key(info.session_id.as_str()) && self.is_online(machine, now) {
+                let row = Row {
+                    machine,
+                    info,
+                    handed: true,
+                };
+                by_id.insert(&info.session_id, (now, row));
             }
         }
-        let mut out: Vec<FleetSession> = by_id.into_values().map(|(_, s)| s).collect();
+        by_id.into_values().map(|(_, r)| r).collect()
+    }
+
+    /// [`Self::sessions`] with each pin's place in its own machine's list.
+    pub fn reported_sessions(&self, now: Instant) -> Vec<FleetSession> {
+        let row = |r: Row| FleetSession {
+            machine: r.machine.to_owned(),
+            info: r.info.clone(),
+            offline_since: None,
+            placement: (self.placements.get(&r.info.session_id))
+                .filter(|(p, _)| !r.handed && p.machine == r.machine)
+                .map(|(p, _)| p.clone()),
+        };
+        let mut out: Vec<FleetSession> = self.rows(now).into_iter().map(row).collect();
+        let boards = self.boards(now);
         for row in &mut out {
+            let fresh = self.fresh(&row.machine, now);
+            self.mark(&mut row.info, &boards, fresh, now);
             let Some(m) = self.moves.get(&row.info.session_id) else {
                 continue;
             };
@@ -814,6 +1647,94 @@ impl Registry {
         self.sessions(now)
             .into_iter()
             .find(|s| s.info.session_id == session_id)
+    }
+
+    /// The session `id` names ([`named`]).
+    pub fn session_named(&self, id: &str, now: Instant) -> Option<FleetSession> {
+        named(&self.sessions(now), &self.offline_sessions(now), id).cloned()
+    }
+
+    /// The session `id` names among those listed, offline ones too.
+    pub fn listed(&self, id: &str, now: Instant) -> Option<FleetSession> {
+        self.session_named(id, now)
+            .or_else(|| named(&self.offline_sessions(now), &[], id).cloned())
+    }
+
+    /// An SSH connection `id` is open (shown in snapshots until [`Registry::ssh_closed`]).
+    pub fn ssh_opened(&mut self, id: &str, info: crate::fleet::proto::SshSessionInfo) {
+        self.ssh_sessions.insert(id.to_owned(), info);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn ssh_closed(&mut self, id: &str) {
+        if self.ssh_sessions.remove(id).is_some() {
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// Whether a shell may be opened on `machine` (online, its agent lists `ssh` and reports a
+    /// host key, its `allow_from` names `from`), asked by machine `asker` (which must list `ssh`
+    /// too) or by the admin's view (`None`). `from` is the asker's label (`machine NAME`).
+    pub fn ssh_allowed(
+        &self,
+        machine: &str,
+        asker: Option<&str>,
+        from: &str,
+        now: Instant,
+    ) -> Result<(), TunnelRefusal> {
+        let e = self
+            .machines
+            .get(machine)
+            .ok_or_else(|| TunnelRefusal::UnknownMachine(machine.into()))?;
+        if !self.online(e, now) {
+            return Err(TunnelRefusal::Offline(machine.into()));
+        }
+        let takes = |e: &Entry| {
+            e.report.capabilities.iter().any(|c| c == capability::SSH)
+                && e.report.ssh_host_key.is_some()
+        };
+        if !takes(e) {
+            return Err(TunnelRefusal::NoShell(machine.into()));
+        }
+        if !crate::fleet::ssh::allows(&e.report.ssh_allow_from, from) {
+            return Err(TunnelRefusal::ShellNotAllowed(machine.into(), from.into()));
+        }
+        if let Some(a) = asker {
+            if !self.machines.get(a).is_some_and(takes) {
+                return Err(TunnelRefusal::AskerNoShell(a.into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every machine that takes shells, with its host key, but `except` (the asker).
+    pub fn ssh_hosts(
+        &self,
+        except: Option<&str>,
+        now: Instant,
+    ) -> Vec<crate::fleet::proto::SshHost> {
+        self.machines
+            .iter()
+            .filter(|(name, _)| except != Some(name.as_str()))
+            .filter(|(_, e)| e.report.capabilities.iter().any(|c| c == capability::SSH))
+            .filter_map(|(name, e)| {
+                Some(crate::fleet::proto::SshHost {
+                    name: name.clone(),
+                    host_key: e
+                        .report
+                        .ssh_host_key
+                        .as_deref()
+                        .and_then(crate::fleet::ssh::hostkey::valid_public)?,
+                    online: self.online(e, now),
+                    location: e.report.location,
+                })
+            })
+            .collect()
+    }
+
+    /// `machine`'s location, as its agent last reported it.
+    pub fn location(&self, machine: &str) -> Option<crate::fleet::proto::MachineLocation> {
+        self.machines.get(machine).and_then(|e| e.report.location)
     }
 
     /// Whether a view may open an attach stream to `machine`: it is online and its agent opens
@@ -882,6 +1803,13 @@ impl Registry {
         placement::repo_name(&e.report, repo).map(str::to_owned)
     }
 
+    /// Whether any machine, online or not, reports a copy of `repo`.
+    pub fn knows_repo(&self, repo: &str) -> bool {
+        self.machines
+            .values()
+            .any(|e| placement::has_repo(&e.report, repo))
+    }
+
     /// What `machine` clones to start in `repo` (a name or a GitHub project): none when it has
     /// a copy, else the GitHub project another machine's copy comes from (or `repo` itself).
     pub fn clone_for(&self, machine: &str, repo: &str) -> Option<String> {
@@ -914,16 +1842,24 @@ impl Registry {
         needs: &str,
         now: Instant,
     ) -> Result<Placement, PlacementError> {
-        self.place_among(repo, requested, needs, now, &|_| true)
+        self.place_among(
+            repo,
+            requested,
+            placement::Work::ByProject,
+            &[needs],
+            now,
+            &|_| true,
+        )
     }
 
     /// [`Registry::place`] among the machines `allowed` passes only (a forced one too: one it
-    /// refuses is unknown here).
+    /// refuses is unknown here), needing every capability in `needs`.
     pub fn place_among(
         &mut self,
         repo: &str,
         requested: placement::Target<'_>,
-        needs: &str,
+        work: placement::Work,
+        needs: &[&str],
         now: Instant,
         allowed: &dyn Fn(&MachineReport) -> bool,
     ) -> Result<Placement, PlacementError> {
@@ -933,7 +1869,9 @@ impl Registry {
             .filter(|(_, e)| allowed(&e.report))
             .filter(|(_, e)| {
                 matches!(requested, placement::Target::Machine(_))
-                    || e.report.capabilities.iter().any(|c| c == needs)
+                    || needs
+                        .iter()
+                        .all(|n| e.report.capabilities.iter().any(|c| c == n))
             })
             .map(|(name, e)| Candidate {
                 name,
@@ -942,7 +1880,10 @@ impl Registry {
                 pending: e
                     .placed
                     .iter()
-                    .filter(|p| now.saturating_duration_since(p.at) < PROVISIONAL_FOR)
+                    .filter(|p| {
+                        now.saturating_duration_since(p.at) < PROVISIONAL_FOR
+                            || self.pending.contains_key(&p.command)
+                    })
                     .map(|p| p.weight)
                     .sum(),
             })
@@ -953,6 +1894,8 @@ impl Registry {
                 repo,
                 requested,
                 weights: &self.weights,
+                work,
+                is_light: &|s| self.is_light(s),
                 round_robin: self.round_robin,
             },
         )?;
@@ -961,7 +1904,8 @@ impl Registry {
     }
 
     /// [`Registry::enqueue`] a dispatch on the machine `placed` chose; its weight counts there
-    /// until a report lists the session it started, it fails, or [`PROVISIONAL_FOR`] passes.
+    /// until a report lists the session it started, it fails, or [`PROVISIONAL_FOR`] passes with
+    /// no answer awaited.
     pub fn enqueue_placed(
         &mut self,
         placed: &Placement,
@@ -1009,10 +1953,14 @@ impl Registry {
         self.next_id += 1;
         let starts = matches!(command, Command::Dispatch { .. });
         let ends = match &command {
-            Command::Stop { session_id } | Command::Remove { session_id } => {
-                Some(session_id.clone())
-            }
+            Command::Stop { session_id }
+            | Command::Remove { session_id }
+            | Command::RemoveFinished { session_id, .. } => Some(session_id.clone()),
             _ => None,
+        };
+        let removes = match &command {
+            Command::Stop { .. } => None,
+            _ => ends.clone(),
         };
         e.queue.push_back(QueuedCommand {
             id: id.clone(),
@@ -1027,9 +1975,19 @@ impl Registry {
                 tx,
                 starts,
                 ends,
+                removes,
             },
         );
         Ok((id, rx))
+    }
+
+    /// The session the command `id` removes from `machine`, which nobody has answered yet. `None`
+    /// for one a move handed to another machine: only its old copy goes.
+    pub fn removing(&self, machine: &str, id: &str) -> Option<String> {
+        let p = self.pending.get(id).filter(|p| p.machine == machine)?;
+        let session = p.removes.as_ref()?;
+        let holder = self.moves.get(session).and_then(|m| m.holder.as_deref());
+        holder.is_none_or(|h| h == machine).then(|| session.clone())
     }
 
     /// Deliver an agent's result; false when the command is unknown, already answered or
@@ -1057,6 +2015,7 @@ impl Registry {
                 (true, Some(sid)) => {
                     if let Some(p) = e.placed.iter_mut().find(|p| p.command == id) {
                         p.session = Some(sid);
+                        p.at = now;
                     }
                 }
                 (true, None) => {}
@@ -1109,14 +2068,19 @@ impl Registry {
         true
     }
 
-    /// Forget a command nobody waits for any more (timeout), queued or not.
-    pub fn cancel(&mut self, id: &str) {
-        if let Some(p) = self.pending.remove(id) {
-            if let Some(e) = self.machines.get_mut(&p.machine) {
-                e.queue.retain(|q| q.id != id);
-                e.in_flight.retain(|f| f.command.id != id);
-            }
-        }
+    /// Forget a command nobody waits for any more (timeout), queued or not. Whether it was still
+    /// queued: its machine never got it.
+    pub fn cancel(&mut self, id: &str) -> bool {
+        let Some(p) = self.pending.remove(id) else {
+            return false;
+        };
+        let Some(e) = self.machines.get_mut(&p.machine) else {
+            return false;
+        };
+        let queued = e.queue.len();
+        e.queue.retain(|q| q.id != id);
+        e.in_flight.retain(|f| f.command.id != id);
+        e.queue.len() < queued
     }
 }
 
@@ -1228,7 +2192,7 @@ fn plain_ref(s: &mut SessionInfo) {
 mod tests {
     use super::placement::Target;
     use super::*;
-    use crate::fleet::proto::{Repo, SessionInfo};
+    use crate::fleet::proto::{Automated, Cover, Repo, SessionBoard, SessionInfo};
 
     fn report(sessions: &[&str]) -> MachineReport {
         MachineReport {
@@ -1275,6 +2239,29 @@ mod tests {
         rows.iter()
             .map(|s| (s.machine.as_str(), s.info.session_id.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn a_session_is_found_by_its_other_ids_but_never_for_an_offline_ones_own() {
+        let mut r = Registry::new(Duration::from_secs(10));
+        let t0 = Instant::now();
+        let mut a = report(&["s1"]);
+        a.sessions[0].other_ids = vec!["s2".into(), "s1-now".into()];
+        r.report("a", a.clone(), t0);
+        r.report("b", report(&["s2"]), t0);
+        let found = |r: &Registry, id: &str, at| r.session_named(id, at).map(|s| s.info.session_id);
+        assert_eq!(found(&r, "s1-now", t0).as_deref(), Some("s1"));
+        assert_eq!(
+            found(&r, "s2", t0).as_deref(),
+            Some("s2"),
+            "its own id wins"
+        );
+        // b goes offline: s2 is still b's, not the session that also goes by it.
+        let later = t0 + Duration::from_secs(11);
+        r.report("a", a, later);
+        assert_eq!(found(&r, "s2", later), None);
+        assert_eq!(r.offline_holder("s2", later), Some("b".into()));
+        assert_eq!(found(&r, "s1-now", later).as_deref(), Some("s1"));
     }
 
     #[test]
@@ -1515,12 +2502,40 @@ mod tests {
         let snap = r.snapshot(t0);
         assert_eq!(
             snap.server_capabilities,
-            ["profiles", "tunnel", "weights", "attach"]
+            [
+                "automated",
+                "pin_order",
+                "profiles",
+                "transcript_at",
+                "tunnel",
+                "weights",
+                "attach",
+                "home_folder",
+                "session_model",
+                "respawn",
+                "ssh",
+                "reply_once",
+                "remove_away",
+            ]
         );
         let v = serde_json::to_value(&snap).unwrap();
         assert_eq!(
             v["server_capabilities"],
-            serde_json::json!(["profiles", "tunnel", "weights", "attach"])
+            serde_json::json!([
+                "automated",
+                "pin_order",
+                "profiles",
+                "transcript_at",
+                "tunnel",
+                "weights",
+                "attach",
+                "home_folder",
+                "session_model",
+                "respawn",
+                "ssh",
+                "reply_once",
+                "remove_away"
+            ])
         );
         // An older server's snapshot has none: views offer no profile choice through it.
         let old: Snapshot =
@@ -1561,6 +2576,7 @@ mod tests {
                 holder: Some("mini-1".into()),
                 moving: None,
                 moved_from: Some("laptop".into()),
+                arrival: Arrival::Awaited,
             },
         )]));
         assert_ne!(r.version(), v, "views see it");
@@ -1578,6 +2594,48 @@ mod tests {
         r.report("laptop", report(&["s1"]), s(20));
         assert!(r.snapshot(s(20)).sessions.is_empty());
         assert_eq!(r.holder("s1", s(20)), None);
+    }
+
+    #[test]
+    fn an_old_copy_never_brings_a_removed_session_back() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let to = |arrival| {
+            let m = MoveOverlay {
+                holder: Some("mini-1".into()),
+                moving: None,
+                moved_from: Some("laptop".into()),
+                arrival,
+            };
+            HashMap::from([("s1".to_string(), m)])
+        };
+        let rows = |r: &Registry, at| r.snapshot(at).sessions.len();
+        let mut r = Registry::new(Duration::from_secs(15));
+        // The laptop's cleanup gave up: it lists its old copy for good.
+        r.report("laptop", report(&["s1"]), s(0));
+        r.report("mini-1", report(&[]), s(0));
+        r.set_moves(to(Arrival::Awaited));
+        assert_eq!(rows(&r, s(1)), 1, "stands in until it runs there");
+        r.set_moves(to(Arrival::Arriving));
+        assert_eq!(rows(&r, s(1)), 1, "and until it is listed there");
+        r.report("mini-1", report(&["s1"]), s(2));
+        assert_eq!(rows(&r, s(2)), 1);
+        // Removed there, however soon.
+        r.report("mini-1", report(&[]), s(3));
+        assert_eq!(rows(&r, s(3)), 0);
+        assert_eq!(r.holder("s1", s(3)), None);
+        r.set_moves(to(Arrival::Arrived));
+        assert_eq!(rows(&r, s(4)), 0);
+        // Nor when the machine with the old copy goes offline.
+        r.report("mini-1", report(&[]), s(20));
+        let snap = r.snapshot(s(21));
+        assert!(snap.sessions.is_empty() && snap.offline_sessions.is_empty());
+        // A server that has just started knows it from the move alone.
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.set_moves(to(Arrival::Arrived));
+        r.report("laptop", report(&["s1"]), s(0));
+        r.report("mini-1", report(&[]), s(0));
+        assert_eq!(rows(&r, s(1)), 0);
     }
 
     #[test]
@@ -1654,9 +2712,19 @@ mod tests {
         let mut r = Registry::new(Duration::from_secs(15));
         r.report("a", report(&[]), t0);
         let (id, _rx) = r.enqueue("a", stop("s"), t0).unwrap();
-        r.cancel(&id);
+        assert!(r.cancel(&id), "never handed out");
         assert!(r.take_commands("a").is_empty());
         assert!(!r.complete("a", &id, CommandResult::default(), t0));
+        for acks in [true, false] {
+            let (id, _rx) = r.enqueue("a", stop("s"), t0).unwrap();
+            let got = if acks {
+                r.deliver("a")
+            } else {
+                r.take_commands("a")
+            };
+            assert_eq!(got.len(), 1);
+            assert!(!r.cancel(&id), "its machine has it");
+        }
     }
 
     #[test]
@@ -1692,6 +2760,594 @@ mod tests {
         let more = r.snapshot_json(late);
         assert_eq!(*more, serde_json::to_string(&r.snapshot(late)).unwrap());
         assert_ne!(offline, more);
+    }
+
+    #[test]
+    fn the_servers_automated_tag_is_the_one_listed() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut rep = report(&["s1"]);
+        rep.sessions[0].automated = Some(Automated::default());
+        r.report("a", rep, t0);
+        assert_eq!(r.snapshot(t0).sessions[0].info.automated, None);
+        let tag = Automated {
+            waiting_on: Some("chat".into()),
+            ..Default::default()
+        };
+        r.set_automated("s1", Some(tag.clone()));
+        assert_eq!(r.automated("s1"), Some(&tag));
+        assert_eq!(r.snapshot(t0).sessions[0].info.automated, Some(tag.clone()));
+        let late = t0 + Duration::from_secs(16);
+        assert_eq!(
+            r.snapshot(late).offline_sessions[0].info.automated,
+            Some(tag)
+        );
+    }
+
+    #[test]
+    fn automated_sessions_and_assistants_are_light() {
+        let mut r = Registry::new(Duration::from_secs(15));
+        let board = |live, manages: &[&str]| SessionInfo {
+            session_id: "s1".into(),
+            board: Some(crate::fleet::proto::SessionBoard {
+                live,
+                manages: manages.iter().map(|m| (*m).to_owned()).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(r.is_light(&board(true, &["s2"])));
+        assert!(!r.is_light(&board(false, &["s2"])), "nobody keeps it now");
+        assert!(!r.is_light(&board(true, &[])), "it looks after nobody");
+        r.set_automated("s1", Some(Automated::default()));
+        assert!(r.is_light(&board(false, &[])));
+    }
+
+    #[test]
+    fn running_light_sessions_take_little_of_a_light_machine() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut m = report(&["s1", "s2", "s3"]);
+        m.role = Some(crate::fleet::proto::MachineRole::Light);
+        for s in &mut m.sessions {
+            s.state = crate::fleet::proto::SessionState::Working;
+        }
+        r.report("light", m, t0);
+        let busy = |r: &mut Registry| {
+            let (at, light) = (Target::Machine("light"), placement::Work::Light);
+            let p = r.place_among("app", at, light, &["dispatch"], t0, &|_| true);
+            p.unwrap().busy
+        };
+        assert_eq!(busy(&mut r), 7.0, "three medium ones and the new one");
+        r.set_automated("s1", Some(Automated::default()));
+        r.set_automated("s2", Some(Automated::default()));
+        assert_eq!(busy(&mut r), 5.0);
+    }
+
+    #[test]
+    fn automated_tagging_changes_the_snapshot_json() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&["s1"]), t0);
+        let before = r.snapshot_json(t0);
+        assert!(!before.contains(r#""automated":"#), "omitted when untagged");
+        r.set_automated("s1", Some(Automated::default()));
+        let tagged = r.snapshot_json(t0);
+        assert!(tagged.contains(r#""automated":{}"#), "{tagged}");
+        r.set_automated("s1", None);
+        assert_eq!(*r.snapshot_json(t0), *before);
+    }
+
+    /// `s1` on `a`, at the dialog `d1`.
+    fn at_dialog(id: Option<&str>) -> MachineReport {
+        let mut rep = report(&["s1"]);
+        let s = &mut rep.sessions[0];
+        s.profile = Some("default".into());
+        s.state = crate::fleet::proto::SessionState::Blocked;
+        s.needs = Some("answer: Which one?".into());
+        s.dialog = id.map(str::to_owned);
+        rep
+    }
+
+    /// `lead` on `b`, with a live board that looks after `s1` and has these waits.
+    fn lead(covers: Vec<Cover>) -> MachineReport {
+        let mut rep = report(&["lead"]);
+        let s = &mut rep.sessions[0];
+        s.name = "shop lead".into();
+        s.profile = Some("default".into());
+        s.board = Some(SessionBoard {
+            waiting: 1,
+            live: true,
+            manages: vec!["s1".into()],
+            covers,
+            ..Default::default()
+        });
+        rep
+    }
+
+    fn covers_dialog(id: &str) -> Vec<Cover> {
+        vec![Cover {
+            session: "s1".into(),
+            dialog: Some(id.into()),
+            ..Default::default()
+        }]
+    }
+
+    fn with(r: &Registry, now: Instant) -> Option<With> {
+        let snap = r.snapshot(now);
+        let mut all = snap.sessions.iter().chain(&snap.offline_sessions);
+        all.find(|s| s.info.session_id == "s1")
+            .unwrap()
+            .info
+            .with
+            .clone()
+    }
+
+    #[test]
+    fn a_wait_on_another_sessions_board_says_whose() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", at_dialog(Some("d1")), t0);
+        assert_eq!(with(&r, t0), None);
+        // It has some of its questions, and doesn't look after it.
+        let lead = |covers| {
+            let mut rep = lead(covers);
+            rep.sessions[0].board.as_mut().unwrap().manages.clear();
+            rep
+        };
+        r.report("b", lead(covers_dialog("d1")), t0);
+        let on = With {
+            name: "shop lead".into(),
+            session: "lead".into(),
+            pending: false,
+        };
+        assert_eq!(with(&r, t0), Some(on.clone()));
+        // What it is made of stays here, and what an agent says of it itself counts for nothing.
+        let json = r.snapshot_json(t0);
+        assert!(
+            !json.contains("covers") && !json.contains("manages"),
+            "{json}"
+        );
+        let mut own = at_dialog(Some("d2"));
+        own.sessions[0].with = Some(on.clone());
+        r.report("a", own, t0);
+        assert_eq!(with(&r, t0), None, "the next dialog is another wait");
+        r.report("a", at_dialog(Some("d1")), t0);
+        assert_eq!(with(&r, t0), Some(on));
+        // The board's machine goes offline, its session ends, or its board goes stale.
+        let late = t0 + Duration::from_secs(16);
+        r.report("a", at_dialog(Some("d1")), late);
+        assert_eq!(with(&r, late), None, "offline");
+        r.report("b", lead(covers_dialog("d1")), late);
+        assert!(with(&r, late).is_some());
+        r.report("b", report(&[]), late);
+        assert_eq!(with(&r, late), None, "gone");
+        let mut stale = lead(vec![]);
+        stale.sessions[0].board.as_mut().unwrap().live = false;
+        r.report("b", stale, late);
+        assert_eq!(with(&r, late), None, "stale");
+    }
+
+    /// Its machine polls on, but its reports don't come through: nobody knows whether the board
+    /// is still kept.
+    #[test]
+    fn a_board_is_live_only_while_its_machine_reports() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut r = Registry::new(Duration::from_secs(1000));
+        let mut rep = lead(vec![]);
+        rep.sessions[0].state = crate::fleet::proto::SessionState::Blocked;
+        rep.sessions[0].needs = Some("answer the question in that session".into());
+        r.report("b", rep.clone(), t0);
+        let shown = |r: &Registry, now| {
+            let s = r.snapshot(now).sessions[0].info.clone();
+            (s.board.unwrap().live, s.guessed)
+        };
+        r.touch("b", at(119));
+        assert_eq!(shown(&r, at(119)), (true, true));
+        let early = r.snapshot_json(at(119));
+        r.touch("b", at(121));
+        assert_eq!(shown(&r, at(121)), (false, false));
+        assert_ne!(early, r.snapshot_json(at(121)), "time alone changes it");
+        r.report("b", rep, at(130));
+        assert_eq!(shown(&r, at(130)), (true, true));
+    }
+
+    #[test]
+    fn views_are_told_of_a_wait_that_is_only_guessed() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut guessed = |live: bool, needs: &str| {
+            let mut rep = lead(vec![]);
+            let s = &mut rep.sessions[0];
+            s.state = crate::fleet::proto::SessionState::Blocked;
+            s.needs = Some(needs.into());
+            // By the server's word alone.
+            s.guessed = !live;
+            s.board.as_mut().unwrap().live = live;
+            r.report("b", rep, t0);
+            r.snapshot(t0).sessions[0].info.guessed
+        };
+        assert!(guessed(true, "answer the question in that session"));
+        assert!(!guessed(false, "answer the question in that session"));
+        assert!(!guessed(true, "answer: Which one? (A / B)"));
+    }
+
+    #[test]
+    fn a_new_dialog_waits_a_while_for_the_board_of_who_looks_after_it() {
+        let at = |s| Duration::from_secs(s);
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(1000));
+        r.report("b", lead(vec![]), t0);
+        // One that was there at its machine's first report may be old.
+        r.report("a", at_dialog(Some("d0")), t0);
+        assert_eq!(with(&r, t0), None);
+        let pending = |r: &Registry, t| with(r, t).map(|w| w.pending);
+        // Its id shows a little later; that is no other dialog.
+        r.report("a", report(&["s1"]), t0 + at(10));
+        r.report("a", at_dialog(None), t0 + at(20));
+        assert_eq!(pending(&r, t0 + at(20)), Some(true));
+        r.report("a", at_dialog(Some("d1")), t0 + at(60));
+        r.report("b", lead(vec![]), t0 + at(100));
+        let early = r.snapshot_json(t0 + at(199));
+        assert_eq!(pending(&r, t0 + at(199)), Some(true));
+        assert_eq!(pending(&r, t0 + at(200)), None, "over");
+        // Time alone changes the shared snapshot.
+        assert_ne!(early, r.snapshot_json(t0 + at(200)));
+        // The next one has its own.
+        r.report("b", lead(vec![]), t0 + at(300));
+        r.report("a", at_dialog(Some("d2")), t0 + at(300));
+        assert_eq!(pending(&r, t0 + at(300)), Some(true));
+        r.report("b", lead(covers_dialog("d2")), t0 + at(310));
+        assert_eq!(pending(&r, t0 + at(310)), Some(false));
+        r.report("a", report(&[]), t0 + at(320));
+        assert!(r.dialogs.is_empty());
+    }
+
+    #[test]
+    fn a_covered_flag_goes_and_any_other_shows() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut cover = Cover {
+            session: "s1".into(),
+            flag: Some("Look at the mock".into()),
+            ..Default::default()
+        };
+        let mut rep = waiting(vec![wait("b1", 10)]);
+        rep.sessions[0].profile = Some("default".into());
+        r.report("a", rep.clone(), t0);
+        r.report("b", lead(vec![cover.clone()]), t0);
+        let raised = |what: &str| NeedsYou {
+            what: what.into(),
+            source: FlagSource::Agent,
+            ..Default::default()
+        };
+        r.set_needs_you("s1", Some(raised("Look at the mock")));
+        // Its shell's comes out from behind it, which no board has.
+        assert_eq!(flag(&r, t0).unwrap().shell_id.as_deref(), Some("b1"));
+        rep.sessions[0].shell_waits.clear();
+        r.report("a", rep.clone(), t0);
+        assert_eq!(flag(&r, t0), None);
+        assert_eq!(with(&r, t0).unwrap().session, "lead");
+        r.set_needs_you("s1", Some(raised("Unlock the phone")));
+        assert_eq!(flag(&r, t0).unwrap().what, "Unlock the phone");
+        assert_eq!(with(&r, t0), None);
+        // At a question the board doesn't have, it is the owner's, whatever became of its flag.
+        r.set_needs_you("s1", Some(raised("Look at the mock")));
+        let mut asks = at_dialog(Some("d1"));
+        asks.sessions[0].status = None;
+        r.report("a", asks.clone(), t0);
+        cover.session = "s1".into();
+        r.report(
+            "b",
+            {
+                let mut b = lead(vec![cover]);
+                b.sessions[0].board.as_mut().unwrap().manages.clear();
+                b
+            },
+            t0,
+        );
+        assert_eq!((flag(&r, t0), with(&r, t0)), (None, None));
+    }
+
+    /// Session `id` moved to machine `on`.
+    fn moved(id: &str, on: &str) -> HashMap<String, MoveOverlay> {
+        let to = MoveOverlay {
+            holder: Some(on.into()),
+            moving: None,
+            moved_from: None,
+            arrival: Arrival::Awaited,
+        };
+        HashMap::from([(id.to_string(), to)])
+    }
+
+    #[test]
+    fn a_board_counts_by_the_word_of_the_machine_that_holds_its_session() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut r = Registry::new(Duration::from_secs(1000));
+        r.report("a", at_dialog(Some("d1")), t0);
+        r.report("b", lead(covers_dialog("d1")), t0);
+        assert!(with(&r, t0).is_some());
+        // It moved, and its new machine lists it without a board: what the old one says is old.
+        r.report("c", report(&["lead"]), s(1));
+        assert!(with(&r, s(1)).is_some(), "the first to list it holds it");
+        r.set_moves(moved("lead", "c"));
+        assert_eq!(with(&r, s(1)), None);
+        // Nor does it count while only the old one lists it.
+        r.report("c", report(&[]), s(2));
+        assert_eq!(with(&r, s(2)), None);
+    }
+
+    #[test]
+    fn an_automated_sessions_board_has_nothing() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(1000));
+        r.report("b", lead(covers_dialog("d1")), t0);
+        r.report("a", report(&["s1"]), t0);
+        for dialog in ["d1", "d2"] {
+            r.set_automated("lead", None);
+            r.report("a", at_dialog(Some(dialog)), t0);
+            assert!(with(&r, t0).is_some(), "{dialog}");
+            r.set_automated("lead", Some(Automated::default()));
+            assert_eq!(with(&r, t0), None, "nobody looks at it: {dialog}");
+        }
+    }
+
+    #[test]
+    fn a_board_is_over_when_its_machine_only_polls() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut r = Registry::new(Duration::from_secs(1000));
+        r.report("a", at_dialog(Some("d1")), t0);
+        r.report("b", lead(covers_dialog("d1")), t0);
+        r.touch("b", s(119));
+        let last = r.snapshot_json(s(119));
+        assert!(with(&r, s(119)).is_some());
+        assert_eq!(with(&r, s(120)), None);
+        assert_ne!(last, r.snapshot_json(s(120)), "time alone changes it");
+        r.touch("b", s(121));
+        assert_eq!(with(&r, s(121)), None);
+        r.report("b", lead(covers_dialog("d1")), s(122));
+        assert!(with(&r, s(122)).is_some());
+    }
+
+    #[test]
+    fn only_the_machine_that_holds_a_session_says_when_its_dialog_came_up() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        for by_a_move in [false, true] {
+            let mut r = Registry::new(Duration::from_secs(1000));
+            r.report("b", lead(vec![]), t0);
+            r.report("a", report(&["s1"]), t0);
+            r.report("c", report(&["s1"]), s(1));
+            // Machine `a` had it first; `c` has it once it moved there.
+            let (holds, other) = match by_a_move {
+                true => ("c", "a"),
+                false => ("a", "c"),
+            };
+            if by_a_move {
+                r.set_moves(moved("s1", "c"));
+            }
+            r.report(holds, at_dialog(Some("d1")), s(10));
+            for n in 1..20 {
+                let old = match n % 2 {
+                    0 => at_dialog(Some("d0")),
+                    _ => report(&["s1"]),
+                };
+                r.report("b", lead(vec![]), s(10 + n * 10));
+                r.report(other, old, s(10 + n * 10));
+                r.report(holds, at_dialog(Some("d1")), s(11 + n * 10));
+                let pending = with(&r, s(11 + n * 10)).is_some();
+                assert_eq!(pending, n < 18, "{n}, moved: {by_a_move}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_row_of_a_moved_session_does_not_end_its_dialog() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut r = Registry::new(Duration::from_secs(1000));
+        r.report("a", report(&["s1"]), t0);
+        r.report("c", report(&["s1"]), t0);
+        r.set_moves(moved("s1", "c"));
+        r.report("c", at_dialog(Some("d1")), s(10));
+        // Not listed for a moment, so the old machine's row stands in.
+        r.report("c", report(&[]), s(20));
+        r.report("c", at_dialog(Some("d1")), s(30));
+        r.report("b", lead(vec![]), s(180));
+        assert!(with(&r, s(189)).is_some());
+        assert_eq!(with(&r, s(190)), None);
+    }
+
+    #[test]
+    fn a_shells_flag_behind_a_covered_one_stays_when_its_shell_ends() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut rep = waiting(vec![wait("b1", 10)]);
+        rep.sessions[0].profile = Some("default".into());
+        let raised = NeedsYou {
+            what: "Look at the mock".into(),
+            source: FlagSource::Agent,
+            ..Default::default()
+        };
+        r.set_needs_you("s1", Some(raised));
+        r.report("a", rep.clone(), t0);
+        let cover = Cover {
+            session: "s1".into(),
+            flag: Some("Look at the mock".into()),
+            ..Default::default()
+        };
+        r.report("b", lead(vec![cover]), t0);
+        assert_eq!(flag(&r, t0).unwrap().shell_id.as_deref(), Some("b1"));
+        rep.sessions[0].shell_waits[0].ended = true;
+        r.report("a", rep, t0);
+        let f = flag(&r, t0).unwrap();
+        assert_eq!((f.shell_id.as_deref(), f.ended), (Some("b1"), true));
+    }
+
+    fn wait(shell_id: &str, since: u64) -> ShellWait {
+        ShellWait {
+            shell_id: shell_id.into(),
+            what: format!("Look at {shell_id}"),
+            since,
+            ..Default::default()
+        }
+    }
+
+    /// `s1` on `a`, with these shells waiting.
+    fn waiting(shells: Vec<ShellWait>) -> MachineReport {
+        let mut rep = report(&["s1"]);
+        rep.sessions[0].shell_waits = shells;
+        rep
+    }
+
+    fn flag(r: &Registry, now: Instant) -> Option<NeedsYou> {
+        r.snapshot(now).sessions[0].info.needs_you.clone()
+    }
+
+    #[test]
+    fn a_shell_wait_is_listed_and_goes_when_the_report_drops_it() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        // The oldest shows, whatever the order.
+        r.report("a", waiting(vec![wait("b2", 20), wait("b1", 10)]), t0);
+        let first = NeedsYou {
+            what: "Look at b1".into(),
+            blocked: false,
+            source: FlagSource::Shell,
+            shell_id: Some("b1".into()),
+            since: 10,
+            ..Default::default()
+        };
+        assert_eq!(flag(&r, t0), Some(first.clone()));
+        let json = r.snapshot_json(t0);
+        assert!(!json.contains("shell_waits"), "{json}");
+        let late = t0 + Duration::from_secs(16);
+        let off = r.snapshot(late).offline_sessions[0].info.clone();
+        assert_eq!((off.needs_you, off.shell_waits), (Some(first), vec![]));
+        r.report("a", waiting(vec![wait("b2", 20)]), t0);
+        assert_eq!(flag(&r, t0).unwrap().shell_id.as_deref(), Some("b2"));
+        r.report("a", waiting(vec![]), t0);
+        assert_eq!(flag(&r, t0), None);
+        assert!(!r.snapshot_json(t0).contains("needs_you"));
+    }
+
+    #[test]
+    fn a_shell_wait_blocks_when_it_is_the_only_work_and_says_so_in_one_line() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let blank = ShellWait {
+            what: " \n".into(),
+            ..wait("b0", 1)
+        };
+        let alone = ShellWait {
+            what: format!("Look\n at {}", "x".repeat(200)),
+            only_work: true,
+            ..wait("b1", 10)
+        };
+        r.report("a", waiting(vec![blank, alone]), t0);
+        let f = flag(&r, t0).unwrap();
+        assert!(f.blocked);
+        assert!(f.what.starts_with("Look at"), "{}", f.what);
+        assert!(f.what.chars().count() <= 120);
+    }
+
+    #[test]
+    fn the_agents_flag_shows_before_a_shells() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", waiting(vec![wait("b1", 10)]), t0);
+        let own = NeedsYou {
+            what: "Add the key".into(),
+            source: FlagSource::Agent,
+            since: 50,
+            ..Default::default()
+        };
+        r.set_needs_you("s1", Some(own.clone()));
+        assert_eq!(flag(&r, t0), Some(own));
+        r.set_needs_you("s1", None);
+        assert_eq!(flag(&r, t0).unwrap().source, FlagSource::Shell);
+    }
+
+    #[test]
+    fn the_agents_flag_blocks_once_only_a_shell_runs() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let own = NeedsYou {
+            what: "Add the key".into(),
+            source: FlagSource::Agent,
+            ..Default::default()
+        };
+        r.set_needs_you("s1", Some(own.clone()));
+        let alone = ShellWait {
+            only_work: true,
+            ..wait("b1", 10)
+        };
+        for (only_shell, waits, blocks) in [
+            (false, vec![], false),
+            (false, vec![wait("b1", 10)], false),
+            (false, vec![wait("b0", 5), alone.clone()], true),
+            // It is no wait on the owner, or nobody knows yet.
+            (true, vec![], true),
+        ] {
+            let mut rep = waiting(waits);
+            rep.sessions[0].only_shell = only_shell;
+            r.report("a", rep, t0);
+            let f = flag(&r, t0).unwrap();
+            assert_eq!((f.source, f.blocked), (FlagSource::Agent, blocks));
+            assert!(!r.snapshot_json(t0).contains("only_shell"));
+        }
+        // The owner dismissed the shell's: it is still all that runs.
+        r.dismiss_shell("s1", "b1");
+        r.report("a", waiting(vec![alone]), t0);
+        assert!(flag(&r, t0).unwrap().blocked);
+        // Without a flag it says nothing.
+        r.set_needs_you("s1", None);
+        assert_eq!(flag(&r, t0), None);
+        assert!(!r.needs_you("s1").is_some_and(|f| f.blocked), "not kept");
+    }
+
+    fn over(w: ShellWait) -> ShellWait {
+        ShellWait { ended: true, ..w }
+    }
+
+    #[test]
+    fn an_ended_shell_s_flag_stays_but_does_not_come_up() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let shown = |r: &Registry| flag(r, t0).map(|f| (f.shell_id.unwrap_or_default(), f.ended));
+        let b1 = |ended| Some(("b1".to_owned(), ended));
+        // It ended before it was ever listed.
+        r.report("a", waiting(vec![over(wait("b1", 10))]), t0);
+        assert_eq!(shown(&r), None);
+        // Started again, ended, and again: one flag all along.
+        for ended in [false, true, true, false, true] {
+            let w = wait("b1", 10);
+            let w = if ended { over(w) } else { w };
+            r.report("a", waiting(vec![w, over(wait("b0", 5))]), t0);
+            assert_eq!(shown(&r), b1(ended));
+        }
+        // Behind the agent's it stood there unseen, and ended so.
+        r.set_needs_you("s1", Some(NeedsYou::default()));
+        r.report("a", waiting(vec![wait("b1", 10)]), t0);
+        r.set_needs_you("s1", None);
+        assert_eq!(shown(&r), b1(false), "it still runs");
+        r.report("a", waiting(vec![over(wait("b1", 10))]), t0);
+        assert_eq!(shown(&r), None);
+    }
+
+    #[test]
+    fn what_an_agent_reports_as_needs_you_is_ignored() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut rep = report(&["s1"]);
+        rep.sessions[0].needs_you = Some(NeedsYou::default());
+        r.report("a", rep, t0);
+        assert_eq!(flag(&r, t0), None);
+        let late = t0 + Duration::from_secs(16);
+        assert_eq!(r.snapshot(late).offline_sessions[0].info.needs_you, None);
     }
 
     #[test]
@@ -1803,6 +3459,8 @@ mod tests {
             client_ref: None,
             profile: None,
             clone: None,
+            folder: false,
+            effort: None,
         }
     }
 
@@ -1958,6 +3616,8 @@ mod tests {
             client_ref: None,
             profile: None,
             clone: None,
+            folder: false,
+            effort: None,
         }
     }
 
@@ -1972,6 +3632,24 @@ mod tests {
             .unwrap();
         let (id, _rx) = r.enqueue_placed(&p, dispatch_cmd(), now).unwrap();
         (p, id)
+    }
+
+    #[test]
+    fn a_start_still_cloning_keeps_its_weight() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(3600));
+        r.report("a", report(&[]), t0);
+        let p = r.place("app", Target::Auto, "dispatch", t0).unwrap();
+        let (id, _rx) = r.enqueue_placed(&p, dispatch_cmd(), t0).unwrap();
+        let busy =
+            |r: &mut Registry, at| r.place("app", Target::Auto, "dispatch", at).unwrap().busy;
+        let minutes = t0 + PROVISIONAL_FOR * 6;
+        r.report("a", report(&[]), minutes);
+        assert_eq!(busy(&mut r, minutes), 2.0 * p.weight);
+        // Answered: until a report lists it, or the window passes.
+        assert!(r.complete("a", &id, started("new"), minutes));
+        assert_eq!(busy(&mut r, minutes), 2.0 * p.weight);
+        assert_eq!(busy(&mut r, minutes + PROVISIONAL_FOR), p.weight);
     }
 
     #[test]
@@ -2055,7 +3733,7 @@ mod tests {
             12.0
         );
 
-        // After the window they no longer count.
+        // After the window only the one still awaited counts, until the server gives up on it.
         let late = t0 + PROVISIONAL_FOR + Duration::from_secs(1);
         let mut still = report(&["s1"]);
         still.capacity = Some(12);
@@ -2064,7 +3742,12 @@ mod tests {
         let z = r
             .place("app", Target::Machine("a"), "dispatch", late)
             .unwrap();
-        assert_eq!(z.busy, 3.0, "s1 is not working; nothing placed lately");
+        assert_eq!(z.busy, 6.0, "s1 is not working; one start is unanswered");
+        r.cancel(&picks[2].1);
+        let z = r
+            .place("app", Target::Machine("a"), "dispatch", late)
+            .unwrap();
+        assert_eq!(z.busy, 3.0, "nothing placed lately");
     }
 
     #[test]

@@ -29,7 +29,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
-private const val REG = """{"token":"tok-1","platform":"android","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":15}}"""
+private const val REG = """{"token":"tok-1","platform":"android","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":15,"draws":true,"clears":true}}"""
 
 class PushTest {
     private val json = headersOf(HttpHeaders.ContentType, "application/json")
@@ -42,6 +42,14 @@ class PushTest {
 
     /** A server that keeps notification settings echoes them from `push/register`; an older one does not. */
     private var echoPrefs = true
+
+    /** A server from before the capabilities keeps the settings but drops `draws` and `clears`. */
+    private var keepsCaps = true
+
+    private fun echo(body: String): String {
+        val sent = FleetJson.parseToJsonElement(body).jsonObject["prefs"]?.jsonObject ?: return "null"
+        return (if (keepsCaps) sent else kotlinx.serialization.json.JsonObject(sent - "draws" - "clears")).toString()
+    }
 
     private class FakeProvider(var token: String?) : PushProvider {
         var asked: PushConfig? = null
@@ -65,12 +73,11 @@ class PushTest {
                     }
                 "/fleet/v1/push/register" -> {
                     registeredOnServer++
-                    val sent = FleetJson.parseToJsonElement(body).jsonObject["prefs"]
-                    respond(if (echoPrefs) """{"enabled":$enabled,"prefs":${sent ?: "null"}}""" else """{"enabled":$enabled}""", HttpStatusCode.OK, json)
+                    respond(if (echoPrefs) """{"enabled":$enabled,"prefs":${echo(body)}}""" else """{"enabled":$enabled}""", HttpStatusCode.OK, json)
                 }
                 "/fleet/v1/push/prefs" ->
                     if (prefsRoute) {
-                        respond("""{"prefs":{}}""", HttpStatusCode.OK, json)
+                        respond("""{"prefs":${echo(body)}}""", HttpStatusCode.OK, json)
                     } else {
                         respond("""{"error":"this view registered no such device"}""", HttpStatusCode.NotFound, json)
                     }
@@ -190,7 +197,7 @@ class PushTest {
         val reg = PushRegistrar(conn, settings, prefs, FakeProvider("tok-1"), backgroundScope, MutableStateFlow(null))
         reg.sync()
         assertEquals(
-            """POST /fleet/v1/push/register {"token":"tok-1","platform":"android","prefs":{"needs_input":true,"finished":false,"reminders":true,"reminder_minutes":30}}""",
+            """POST /fleet/v1/push/register {"token":"tok-1","platform":"android","prefs":{"needs_input":true,"finished":false,"reminders":true,"reminder_minutes":30,"draws":true,"clears":true}}""",
             calls.last(),
         )
     }
@@ -208,7 +215,7 @@ class PushTest {
         assertEquals(
             listOf(
                 "GET /fleet/v1/push",
-                """POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":false,"reminder_minutes":15}}""",
+                """POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":false,"reminder_minutes":15,"draws":true,"clears":true}}""",
                 "GET /fleet/v1/push",
             ),
             calls,
@@ -216,7 +223,7 @@ class PushTest {
         calls.clear()
         settings.setNotify(settings.settings.value.notify.copy(reminders = true, reminderMinutes = 5))
         reg.sync()
-        assertEquals("""POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":5}}""", calls.last())
+        assertEquals("""POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":5,"draws":true,"clears":true}}""", calls.last())
         assertEquals(PushStatus.Registered, reg.status.value)
         // The settings survive a restart.
         assertEquals(NotificationPrefs(reminderMinutes = 5), SettingsRepository(prefs).settings.value.notify)
@@ -251,13 +258,13 @@ class PushTest {
         calls.clear()
         reg.sync()
         assertEquals(PushStatus.Registered, reg.status.value)
-        assertEquals(listOf("GET /fleet/v1/push", """POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":15}}""", """POST /fleet/v1/push/register $REG"""), calls)
+        assertEquals(listOf("GET /fleet/v1/push", """POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":15,"draws":true,"clears":true}}""", """POST /fleet/v1/push/register $REG"""), calls)
         // The server upgrades (its row still has no prefs): the next sync sends them, then not again.
         echoPrefs = true
         prefsRoute = true
         calls.clear()
         reg.sync()
-        assertEquals(listOf("GET /fleet/v1/push", """POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":15}}"""), calls)
+        assertEquals(listOf("GET /fleet/v1/push", """POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":15,"draws":true,"clears":true}}"""), calls)
         calls.clear()
         reg.sync()
         assertEquals(listOf("GET /fleet/v1/push"), calls)
@@ -287,7 +294,73 @@ class PushTest {
         registeredOnServer = 1
         val reg = PushRegistrar(conn, settings, prefs, FakeProvider("tok-1"), backgroundScope, MutableStateFlow(null))
         reg.sync()
-        assertEquals(listOf("GET /fleet/v1/push", """POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":15}}"""), calls)
+        assertEquals(listOf("GET /fleet/v1/push", """POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":15,"draws":true,"clears":true}}"""), calls)
+    }
+
+    @Test
+    fun registers_draws_and_clears() = runTest {
+        val (conn, settings, prefs) = setup()
+        PushRegistrar(conn, settings, prefs, FakeProvider("tok-1"), backgroundScope, MutableStateFlow(null)).sync()
+        val sent = FleetJson.parseToJsonElement(calls.last().substringAfter(" {").let { "{$it" }).jsonObject["prefs"]!!.jsonObject
+        assertEquals("true", sent["draws"].toString())
+        assertEquals("true", sent["clears"].toString())
+        // iOS draws nothing itself (APNs shows alerts) but clears.
+        val ios = object : PushProvider {
+            override val platform = "ios"
+            override suspend fun token(config: PushConfig): String? = "tok-1"
+        }
+        assertEquals(dev.pooltime.core.push.PushCaps(draws = false, clears = true), ios.caps)
+    }
+
+    @Test
+    fun an_app_upgraded_to_draw_sends_its_capabilities_once() = runTest {
+        val (conn, settings, prefs) = setup()
+        // The previous version registered and kept its settings, without capabilities.
+        prefs.set("push.registered", "${creds.server}\ntok-1")
+        prefs.set("push.prefs", FleetJson.encodeToString(NotificationPrefs.serializer(), NotificationPrefs()))
+        registeredOnServer = 1
+        val reg = PushRegistrar(conn, settings, prefs, FakeProvider("tok-1"), backgroundScope, MutableStateFlow(null))
+        reg.sync()
+        assertEquals("""POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":15,"draws":true,"clears":true}}""", calls.last())
+        calls.clear()
+        reg.sync()
+        assertEquals(listOf("GET /fleet/v1/push"), calls)
+    }
+
+    @Test
+    fun an_app_upgraded_before_its_server_sends_its_capabilities_once_the_server_keeps_them() = runTest {
+        // The server is from before quiet push: it keeps the settings, drops draws and clears.
+        keepsCaps = false
+        val (conn, settings, prefs) = setup()
+        prefs.set("push.registered", "${creds.server}\ntok-1")
+        prefs.set("push.prefs", FleetJson.encodeToString(NotificationPrefs.serializer(), NotificationPrefs()))
+        registeredOnServer = 1
+        val reg = PushRegistrar(conn, settings, prefs, FakeProvider("tok-1"), backgroundScope, MutableStateFlow(null))
+        val withCaps = """POST /fleet/v1/push/prefs {"token":"tok-1","prefs":{"needs_input":true,"finished":true,"reminders":true,"reminder_minutes":15,"draws":true,"clears":true}}"""
+        reg.sync()
+        assertEquals(withCaps, calls.last())
+        // Not kept: sent again on the next start.
+        calls.clear()
+        reg.sync()
+        assertEquals(listOf("GET /fleet/v1/push", withCaps), calls)
+        // The server upgrades: kept, and not sent again.
+        keepsCaps = true
+        calls.clear()
+        reg.sync()
+        assertEquals(listOf("GET /fleet/v1/push", withCaps), calls)
+        calls.clear()
+        reg.sync()
+        assertEquals(listOf("GET /fleet/v1/push"), calls)
+    }
+
+    @Test
+    fun kept_all_compares_the_echoed_capabilities() {
+        val caps = dev.pooltime.core.push.PushCaps(draws = false, clears = true)
+        val obj = { s: String -> FleetJson.parseToJsonElement(s).jsonObject }
+        assertTrue(dev.pooltime.core.push.keptAll(obj("""{"clears":true}"""), caps), "a false one is left out")
+        assertTrue(!dev.pooltime.core.push.keptAll(obj("""{"needs_input":true}"""), caps))
+        assertTrue(!dev.pooltime.core.push.keptAll(null, caps))
+        assertTrue(dev.pooltime.core.push.keptAll(obj("{}"), null))
     }
 
     @Test

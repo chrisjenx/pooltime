@@ -85,6 +85,26 @@ pub enum ServerCmd {
         #[arg(long = "apply", value_name = "PROJECT")]
         apply: Vec<String>,
     },
+    /// List the cleanup times set here for single machines, or change MACHINE's: how long
+    /// worktrees, build output and caches stay, in place of the ones in its agent.toml. Its agent
+    /// uses a change within seconds, and keeps it while this server is away.
+    Cleanup {
+        /// The machine's name in the fleet.
+        machine: Option<String>,
+        /// Set a time: `unclaimed_hours`, `worktree_idle_hours`, `build_output_hours` or
+        /// `old_days`, from 1 to 8760; `build_output_hours=0` turns that rule off (several with
+        /// commas, or repeat it).
+        #[arg(long = "set", value_name = "KEY=N", value_delimiter = ',', value_parser = parse_time, requires = "machine")]
+        set: Vec<(String, u64)>,
+        /// Leave a time to the machine's agent.toml again, or `all` of them.
+        #[arg(
+            long = "clear",
+            value_name = "KEY",
+            value_delimiter = ',',
+            requires = "machine"
+        )]
+        clear: Vec<String>,
+    },
     /// Send a test push notification to every device VIEW registered (`[fleet.push]`).
     PushTest { view: String },
     /// Secrets handed to every machine's agent, which puts them in its Claude Code settings'
@@ -92,6 +112,10 @@ pub enum ServerCmd {
     /// MCP plugin. Values are read from stdin and never printed.
     #[command(subcommand)]
     Secret(SecretCmd),
+    /// The fleet account's Bitwarden login for `pooltime secrets`: every macOS machine but a
+    /// light one saves it on its own within a minute (docs/secrets.md). Never printed.
+    #[command(subcommand)]
+    SecretsLogin(SecretsLoginCmd),
     /// Claude Code config the machines sync through this server (`pooltime agent share
     /// --server`): each profile's files and the conflict copies kept.
     Sync {
@@ -118,8 +142,9 @@ pub enum ServerCmd {
         target: Option<crate::fleet::server::update::Policy>,
     },
     /// Update this host's pooltime, installed from a release tarball, to the newest release:
-    /// the download is checked against SHA256SUMS and the new binary run before it replaces the
-    /// old one (kept as pooltime.previous); then the pool moves onto it without closing its port
+    /// the download is checked against SHA256SUMS, which must carry pooltime's release
+    /// signatures (Ed25519 and post-quantum ML-DSA-65), and the new binary run before it
+    /// replaces the old one (kept as pooltime.previous); then the pool moves onto it without closing its port
     /// (put back if it can't) and the fleet server's service restarts. Runs only when asked, or
     /// from the timer `--timer on` installs.
     SelfUpdate {
@@ -168,8 +193,11 @@ pub enum McpCmd {
         /// The Claude Code profile id the server is brokered for.
         #[arg(long, default_value = DEFAULT_MCP_PROFILE)]
         profile: String,
-        /// A client id registered with the server (with `callback-url` as its redirect URL),
-        /// for servers without dynamic client registration (e.g. Slack).
+        /// A client id registered with the server (with `callback-url` as its redirect URL,
+        /// or with --callback-port a localhost one), for servers without dynamic client
+        /// registration. For Slack, the client id of Claude Code's Slack plugin, with
+        /// --callback-port (or run `pooltime agent mcp login slack` on a machine with the plugin,
+        /// which finds both).
         #[arg(long)]
         client_id: Option<String>,
         /// Also read a client secret for --client-id from stdin (a terminal gets a hidden
@@ -186,7 +214,18 @@ pub enum McpCmd {
         /// The same NAME can be signed in once per repo.
         #[arg(long, value_name = "REPO")]
         repo: Option<String>,
+        /// Sign in like a Claude Code plugin whose client is registered with a localhost
+        /// redirect (its `.mcp.json` `oauth.callbackPort`): the browser comes back to
+        /// `http://localhost:PORT/callback` on the device it runs on, where nothing listens;
+        /// run `pbpaste | pooltime server mcp finish` with the address it ended on copied.
+        #[arg(long, value_name = "PORT")]
+        callback_port: Option<u16>,
     },
+    /// Finish a sign-in started with --callback-port: reads the whole address the browser
+    /// ended on (`http://localhost:PORT/callback?code=…&state=…`) from stdin
+    /// (`pbpaste | pooltime server mcp finish`), or asks for it at a terminal, hidden. Never
+    /// an argument: it holds a sign-in code, which a shell keeps in its history.
+    Finish,
     /// List brokered servers: status, when the access token expires and when it was refreshed.
     List,
     /// Forget NAME's sign-in; machines take the broker's entry out within a minute.
@@ -226,10 +265,37 @@ pub enum SecretCmd {
         #[arg(long, value_name = "NAMES", value_delimiter = ',')]
         machines: Vec<String>,
     },
-    /// List the secrets' names and when each was set (never values).
+    /// List the secrets' names, when each was set and where it came from (never values).
     List,
     /// Remove NAME; agents take it out of their settings within a minute.
     Rm { name: String },
+    /// Let MACHINE publish its own command-line sign-ins (gh, and the tools its agent.toml
+    /// names) as secrets for every machine (`pooltime agent credentials adopt` there), hand
+    /// its own MCP sign-ins of the profiles it serves (never the work profile) to the broker
+    /// (`pooltime agent mcp adopt` there), and share its Bitwarden login (`pooltime secrets
+    /// share` there): the machine you sign in on.
+    AllowAdopt {
+        machine: String,
+        /// Take the permission back (what it published stays; `secret rm` removes it).
+        #[arg(long)]
+        off: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretsLoginCmd {
+    /// Set the login: client_id, client_secret and master password, from hidden prompts on a
+    /// terminal or three lines on stdin (--stdin). Never taken as arguments.
+    Set {
+        /// Read client_id, client_secret and the master password from stdin, one per line.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Whether the server holds a login, when it was set and by whom (never a value).
+    Status,
+    /// Remove the login; each machine takes out the copy its agent saved within a minute (a
+    /// login typed on a machine stays).
+    Rm,
 }
 
 #[derive(Debug, Subcommand)]
@@ -273,6 +339,11 @@ pub struct RunArgs {
     /// the list from earlier runs; omit to keep it.
     #[arg(long, value_name = "HOST")]
     pub advertise: Vec<String>,
+    /// The pool machines' inference is relayed to: one on this host (`http://127.0.0.1:PORT`)
+    /// or any over https. Default: this host's pool per `config.toml`, else its `[fleet]
+    /// inference_url` when that is on this host or https.
+    #[arg(long, value_name = "URL")]
+    pub pool: Option<String>,
 }
 
 /// Where a join code tells the joiner to connect.
@@ -319,8 +390,9 @@ pub struct SetupArgs {
     /// Claude settings, memory and MCP servers through this server as a joining machine.
     #[arg(long)]
     pub no_share: bool,
-    /// Leave secrets delivery off. By default every machine but a `light` one gets this
-    /// server's secrets (`pooltime server secret`) in the profile it serves.
+    /// Leave the fleet's secrets off, without asking. By default setup on a Mac asks whether it
+    /// may use them: this server's Bitwarden login (`pooltime server secrets-login`) and, but on
+    /// a `light` one, its secrets (`pooltime server secret`) in the profile the machine serves.
     #[arg(long)]
     pub no_secrets: bool,
 }
@@ -352,6 +424,70 @@ fn parse_weight(s: &str) -> Result<(String, crate::config::ProjectWeight), Strin
         .filter(|(p, _)| !p.trim().is_empty())
         .ok_or("expected PROJECT=heavy|medium|light|N")?;
     Ok((p.trim().to_owned(), crate::config::ProjectWeight::parse(w)?))
+}
+
+fn parse_time(s: &str) -> Result<(String, u64), String> {
+    let (key, n) = s.split_once('=').ok_or("expected KEY=N")?;
+    let key = key.trim();
+    let n = n
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("{n:?} is not a whole number"))?;
+    crate::fleet::proto::CleanupTimes::default().set(key, Some(n))?;
+    Ok((key.to_owned(), n))
+}
+
+/// `pooltime server cleanup`: change `[fleet.machines."MACHINE".cleanup]`, then list.
+fn cleanup_times(
+    paths: &Paths,
+    machine: Option<String>,
+    set: Vec<(String, u64)>,
+    clear: Vec<String>,
+) -> anyhow::Result<i32> {
+    use crate::fleet::proto::CleanupTimes;
+    let cleared = clear.iter().flat_map(|k| match k.as_str() {
+        "all" => CleanupTimes::KEYS.map(str::to_owned).to_vec(),
+        _ => vec![k.trim().to_owned()],
+    });
+    // What is cleared first, so `--clear all --set old_days=1` leaves just that one.
+    let changes: Vec<(String, Option<u64>)> = cleared
+        .map(|k| (k, None))
+        .chain(set.into_iter().map(|(k, v)| (k, Some(v))))
+        .collect();
+    if let (Some(m), false) = (&machine, changes.is_empty()) {
+        crate::fleet::server::machines::write_cleanup(paths, m, &changes)?;
+        if !open_auth(&paths.fleet_dir())?
+            .active_names(Role::Machine)?
+            .contains(m.trim())
+        {
+            println!("note: no machine named {m} is in the fleet now (pooltime server tokens)");
+        }
+    }
+    let machines = crate::config::Config::load_file(paths)?.fleet.machines;
+    let shown: Vec<_> = machines
+        .iter()
+        .map(|(name, m)| (name, m.cleanup))
+        .filter(|(name, t)| !t.is_empty() && machine.as_ref().is_none_or(|m| m.trim() == *name))
+        .collect();
+    for (name, written) in &shown {
+        let counts = written.valid();
+        match counts.is_empty() {
+            true => println!("{name}: as its agent.toml says"),
+            false => println!("{name}: {counts}"),
+        }
+        if counts != *written {
+            println!(
+                "  (config.toml says {written}: what is out of range doesn't count as written)"
+            );
+        }
+    }
+    if shown.is_empty() {
+        match machine {
+            Some(m) => println!("{m}: as its agent.toml says"),
+            None => println!("no cleanup times set here (every machine's are its agent.toml's)"),
+        }
+    }
+    Ok(0)
 }
 
 /// `pooltime server weights`: change `[fleet.weights]`, then list.
@@ -517,6 +653,14 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
                     let _ = store.allow_adopter(&name, None, false);
                 }
             }
+            // Nor may it publish its sign-ins as secrets.
+            if role.is_none_or(|r| r == Role::Machine)
+                && dir.join(crate::fleet::server::sync::DB_FILE).exists()
+            {
+                if let Ok(store) = crate::fleet::server::sync::SyncStore::open(&dir) {
+                    let _ = store.allow_secret_adopter(&name, false, crate::util::now_ms());
+                }
+            }
             Ok(0)
         }
         ServerCmd::Service(ServiceCmd::Install(args)) => {
@@ -530,6 +674,10 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             ];
             for a in &args.advertise {
                 argv.extend(["--advertise".to_string(), a.clone()]);
+            }
+            if let Some(p) = &args.pool {
+                crate::fleet::server::local_pool::LocalPool::new(p)?;
+                argv.extend(["--pool".to_string(), p.clone()]);
             }
             let job = service::Job::new(service::Role::Server);
             let at = match service::install(&job, &argv, paths, Default::default())? {
@@ -556,6 +704,11 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             Ok(0)
         }
         ServerCmd::Weights { set, clear, apply } => weights(paths, set, clear, apply),
+        ServerCmd::Cleanup {
+            machine,
+            set,
+            clear,
+        } => cleanup_times(paths, machine, set, clear),
         ServerCmd::PushTest { view } => {
             // The same file the fleet server reads (`push_cfg`), but a broken one is an error here.
             let cfg = crate::config::Config::load_file(paths)?.fleet.push;
@@ -572,6 +725,7 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             }
         }
         ServerCmd::Secret(cmd) => secret(&dir, cmd),
+        ServerCmd::SecretsLogin(cmd) => secrets_login(&dir, cmd),
         ServerCmd::Mcp(cmd) => mcp(&dir, cmd).await,
         ServerCmd::Sync { cmd: None } => sync_status(&dir),
         ServerCmd::Sync {
@@ -664,7 +818,36 @@ fn secret(dir: &std::path::Path, cmd: SecretCmd) -> anyhow::Result<i32> {
                 } else {
                     r.machines.join(", ")
                 };
-                println!("{:<40} set {}  for {to}", r.name, when(r.updated_ms));
+                let from = match &r.adopted {
+                    Some((m, tool)) => format!("  adopted from {m} ({tool})"),
+                    None => String::new(),
+                };
+                println!("{:<40} set {}  for {to}{from}", r.name, when(r.updated_ms));
+            }
+            let adopters = store.secret_adopters()?;
+            if !adopters.is_empty() {
+                println!("may adopt their own sign-ins: {}", adopters.join(", "));
+            }
+            Ok(0)
+        }
+        SecretCmd::AllowAdopt { machine, off } => {
+            anyhow::ensure!(
+                off || open_auth(dir)?
+                    .active_names(Role::Machine)?
+                    .contains(&machine),
+                "no machine named {machine} holds an active token (pooltime server tokens)"
+            );
+            store.allow_secret_adopter(&machine, !off, crate::util::now_ms())?;
+            if off {
+                println!("{machine} may no longer publish its sign-ins as secrets");
+            } else {
+                println!(
+                    "{machine} may publish its own command-line sign-ins as secrets for every \
+                     machine (pooltime agent credentials adopt there), hand its MCP sign-ins to \
+                     the broker (pooltime agent mcp adopt there) and share its Bitwarden login \
+                     (pooltime secrets share there), the one every machine's deploys use. \
+                     Anyone holding its token can do the same; revoking it takes this away"
+                );
             }
             Ok(0)
         }
@@ -674,6 +857,80 @@ fn secret(dir: &std::path::Path, cmd: SecretCmd) -> anyhow::Result<i32> {
                 Ok(0)
             } else {
                 eprintln!("no secret named {name}");
+                Ok(1)
+            }
+        }
+    }
+}
+
+/// `pooltime server secrets-login …`: works on `sync.db` directly; the running server hands the
+/// login out.
+fn secrets_login(dir: &std::path::Path, cmd: SecretsLoginCmd) -> anyhow::Result<i32> {
+    let store = crate::fleet::server::sync::SyncStore::open(dir)?;
+    match cmd {
+        SecretsLoginCmd::Set { stdin } => {
+            use std::io::IsTerminal;
+            let creds = if stdin {
+                super::secrets::read_lines(&mut std::io::stdin().lock())?
+            } else if std::io::stdin().is_terminal() {
+                println!(
+                    "The fleet account's Bitwarden API key and master password (nothing is shown \
+                     as you type):"
+                );
+                super::secrets::prompt()?
+            } else {
+                anyhow::bail!(
+                    "pooltime server secrets-login set asks for the login on a terminal; without \
+                     one, pass --stdin and give three lines: client_id, client_secret, master \
+                     password"
+                );
+            };
+            let login = crate::fleet::proto::SecretsLogin {
+                client_id: creds.client_id.into_inner(),
+                client_secret: creds.client_secret.into_inner(),
+                password: creds.password.into_inner(),
+            };
+            if store.set_secrets_login(&login, "", crate::util::now_ms())? {
+                println!(
+                    "Bitwarden login set; every machine that takes it saves it within a minute"
+                );
+            } else {
+                println!("the server already has this Bitwarden login");
+            }
+            Ok(0)
+        }
+        SecretsLoginCmd::Status => {
+            match store.secrets_login_info()? {
+                None => println!(
+                    "no Bitwarden login: pooltime server secrets-login set, or pooltime secrets \
+                     share on a machine that has one"
+                ),
+                Some((ms, source)) if source.is_empty() => {
+                    println!("Bitwarden login set {} (here)", when(ms))
+                }
+                Some((ms, source)) => {
+                    println!("Bitwarden login set {} (shared by {source})", when(ms))
+                }
+            }
+            let fetched = store.login_fetched_by()?;
+            if !fetched.is_empty() {
+                println!("fetched by: {}", fetched.join(", "));
+            }
+            let adopters = store.secret_adopters()?;
+            if !adopters.is_empty() {
+                println!("may share theirs: {}", adopters.join(", "));
+            }
+            Ok(0)
+        }
+        SecretsLoginCmd::Rm => {
+            if store.remove_secrets_login()? {
+                println!(
+                    "Bitwarden login removed; machines take out the copy their agent saved within \
+                     a minute"
+                );
+                Ok(0)
+            } else {
+                eprintln!("no Bitwarden login to remove");
                 Ok(1)
             }
         }
@@ -701,6 +958,7 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
             client_secret,
             scope,
             repo,
+            callback_port,
         } => {
             let repo = repo.as_deref().map(broker::repo_key_arg).transpose()?;
             let client_secret = if client_secret {
@@ -709,7 +967,9 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
                 None
             };
             let base = public_base(dir)?;
-            if !base.starts_with("https://") || base.contains("127.0.0.1") {
+            if callback_port.is_none()
+                && (!base.starts_with("https://") || base.contains("127.0.0.1"))
+            {
                 eprintln!(
                     "note: the browser comes back to {base}; set the public URL first if that \
                      isn't reachable from your browser (pooltime server join-url URL --trust system)"
@@ -724,22 +984,101 @@ async fn mcp(dir: &std::path::Path, cmd: McpCmd) -> anyhow::Result<i32> {
                 client_secret,
                 scope,
                 repo,
+                callback_port,
             };
             let b = broker::Broker::open(dir)?;
             keep_owner(dir);
+            let redirect = match callback_port {
+                Some(port) => broker::local_redirect_uri(port),
+                None => broker::redirect_uri(&base),
+            };
+            let replaces_url = store
+                .grant_at(&profile, &name, req.repo.as_deref().unwrap_or(""))?
+                .map(|g| g.url);
             let (link, expires) =
-                broker::start_login(&b, &profile, &name, &req, &broker::redirect_uri(&base))
-                    .await?;
-            print_login_link(&name, &link, expires);
+                broker::start_login(&b, &profile, &name, &req, &redirect, replaces_url).await?;
+            if callback_port.is_some() {
+                println!(
+                    "Open this link in a browser to sign the fleet server in to {name} (until {}):\n\n{link}\n",
+                    when(expires)
+                );
+                println!(
+                    "The browser then ends on {redirect}?code=… (a page that doesn't load here): \
+                     copy that whole address and run `pbpaste | pooltime server mcp finish` (or \
+                     paste it when it asks), within 10 minutes.\n\
+                     (On a machine with the browser, `pooltime agent mcp login {name}` does all \
+                     of this in one step.)"
+                );
+            } else {
+                print_login_link(&name, &link, expires);
+            }
             Ok(0)
+        }
+        McpCmd::Finish => {
+            let pasted = super::agent::read_pasted_address()?;
+            let p = broker::parse_callback(&pasted)?;
+            let b = broker::Broker::open(dir)?;
+            keep_owner(dir);
+            match broker::finish_login(&b, &p.state, p.code.as_deref(), p.error.as_deref()).await {
+                broker::Callback::SignedIn {
+                    profile,
+                    name,
+                    repo,
+                } => {
+                    let at = if repo.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (repo {repo})")
+                    };
+                    println!(
+                        "signed in to {name}{at} for {profile}; machines using the broker have it within a minute"
+                    );
+                    Ok(0)
+                }
+                broker::Callback::UnknownState => {
+                    eprintln!("this sign-in is unknown, already used or expired: start it again");
+                    Ok(1)
+                }
+                broker::Callback::Failed(why) => {
+                    eprintln!("the sign-in failed: {why}");
+                    Ok(1)
+                }
+            }
         }
         McpCmd::List => {
             print_brokered(&store.list(None, true)?);
             let adopters = store.adopters()?;
-            if !adopters.is_empty() {
-                let list: Vec<String> =
-                    adopters.iter().map(|(m, p)| format!("{m} ({p})")).collect();
+            let mut list: Vec<String> =
+                adopters.iter().map(|(m, p)| format!("{m} ({p})")).collect();
+            // The machine the owner signs in on (`secret allow-adopt`) may add names of every
+            // profile.
+            if let Ok(sync) = crate::fleet::server::sync::SyncStore::open(dir) {
+                for m in sync.secret_adopters().unwrap_or_default() {
+                    list.push(format!("{m} (the profiles it serves: secret allow-adopt)"));
+                }
+            }
+            if !list.is_empty() {
                 println!("may adopt their own sign-ins: {}", list.join(", "));
+            }
+            // Names added under the sign-in machine's grant alone (no `mcp allow-adopt`).
+            if let Ok(sync) = crate::fleet::server::sync::SyncStore::open(dir) {
+                let signs_in = sync.secret_adopters().unwrap_or_default();
+                let by_grant: Vec<String> = store
+                    .list(None, true)?
+                    .iter()
+                    .filter_map(|r| {
+                        let m = r.adopted_from.as_ref()?;
+                        (signs_in.contains(m)
+                            && !adopters.iter().any(|(am, ap)| am == m && *ap == r.profile))
+                        .then(|| format!("{} ({}, from {m})", r.name, r.profile))
+                    })
+                    .collect();
+                if !by_grant.is_empty() {
+                    println!(
+                        "added by the sign-in machine (secret allow-adopt): {}",
+                        by_grant.join(", ")
+                    );
+                }
             }
             Ok(0)
         }
@@ -842,34 +1181,39 @@ pub(crate) fn print_brokered(rows: &[crate::fleet::proto::McpBrokered]) {
         println!("no MCP servers brokered (pooltime server mcp login NAME --url URL)");
     }
     for r in rows {
-        let expires = if r.expires_ms == 0 {
-            "expiry unknown".to_owned()
-        } else {
-            format!("token until {}", when(r.expires_ms))
-        };
-        let why = r
-            .error
-            .as_deref()
-            .filter(|_| r.status != "ok")
-            .map(|e| format!(" ({e})"))
-            .unwrap_or_default();
-        let mut repo = r
-            .repo
-            .as_deref()
-            .map(|k| format!("  repo {k}"))
-            .unwrap_or_default();
-        if let Some(m) = &r.adopted_from {
-            repo.push_str(&format!("  adopted from {m}"));
-        }
-        println!(
-            "{:<20} {:<16} {:<12}{why}  {expires}, refreshed {}  {}{repo}",
-            r.name,
-            r.profile,
-            r.status,
-            when(r.updated_ms),
-            r.url
-        );
+        println!("{}", brokered_line(r));
     }
+}
+
+/// One `mcp list` line. The URL is shown without its query or user info (either may hold a key).
+fn brokered_line(r: &crate::fleet::proto::McpBrokered) -> String {
+    let expires = if r.expires_ms == 0 {
+        "expiry unknown".to_owned()
+    } else {
+        format!("token until {}", when(r.expires_ms))
+    };
+    let why = r
+        .error
+        .as_deref()
+        .filter(|_| r.status != "ok")
+        .map(|e| format!(" ({e})"))
+        .unwrap_or_default();
+    let mut repo = r
+        .repo
+        .as_deref()
+        .map(|k| format!("  repo {k}"))
+        .unwrap_or_default();
+    if let Some(m) = &r.adopted_from {
+        repo.push_str(&format!("  adopted from {m}"));
+    }
+    format!(
+        "{:<20} {:<16} {:<12}{why}  {expires}, refreshed {}  {}{repo}",
+        r.name,
+        r.profile,
+        r.status,
+        when(r.updated_ms),
+        crate::fleet::agent::mcp_login::shown(&r.url)
+    )
 }
 
 /// A secret's value from stdin: a hidden prompt on a terminal, else everything piped in (one
@@ -889,7 +1233,7 @@ pub(crate) fn read_secret_value(name: &str) -> anyhow::Result<String> {
 }
 
 /// `ms` since the epoch as an RFC 3339 UTC time.
-fn when(ms: u64) -> String {
+pub(crate) fn when(ms: u64) -> String {
     time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
         .ok()
         .and_then(|t| {
@@ -1138,7 +1482,7 @@ fn add(
             crate::fleet::setup::one_liner(&url, &secret, spki, name)
         );
         eprintln!("the link is the join secret until the machine joins: paste it with the leading space, which keeps it out of shell history (bash with HISTCONTROL=ignorespace, zsh with HIST_IGNORE_SPACE)");
-        eprintln!("before `| sh` you can add POOLTIME_SETUP_YES=1 (approve the sudo step), POOLTIME_SETUP_NO_SERVICE=1 (skip the service), POOLTIME_SETUP_NO_BREW=1 (no Homebrew: pooltime goes into ~/.local/bin), POOLTIME_SETUP_NO_SHARE=1 (no config sync) or POOLTIME_SETUP_NO_SECRETS=1 (no secrets)");
+        eprintln!("before `| sh` you can add POOLTIME_SETUP_YES=1 (approve the sudo step), POOLTIME_SETUP_NO_SERVICE=1 (skip the service), POOLTIME_SETUP_NO_BREW=1 (no Homebrew: pooltime goes into ~/.local/bin), POOLTIME_SETUP_NO_SHARE=1 (no config sync), POOLTIME_SETUP_NO_SECRETS=1 (no secrets) or POOLTIME_SETUP_SECRETS=1 (the fleet's secrets, without asking)");
         eprintln!("or from an admin view: {}", onboard_hint(name, setup));
     }
     Ok(())
@@ -1226,18 +1570,21 @@ fn qr_text(code: &str) -> anyhow::Result<String> {
         .build())
 }
 
-/// `[fleet.push]` from `config.toml`; a broken config only turns pushes off.
-/// The config file's `[fleet]`, for its push and assistant sections. An unreadable file turns
-/// both off rather than failing the server.
-fn file_fleet_cfg(paths: &Paths) -> FleetCfg {
-    match crate::config::Config::load_file(paths) {
-        Ok(c) => c.fleet,
-        Err(e) => {
-            tracing::warn!(error = %format!("{e:#}"), "config unreadable; fleet push notifications and the assistant are off");
-            Default::default()
-        }
-    }
+/// The config file's `[fleet]`, for its push section and more. An unreadable file turns pushes
+/// off rather than failing the server.
+fn file_fleet_cfg(paths: &Paths) -> Option<FleetCfg> {
+    crate::config::Config::load_file(paths)
+        .map(|c| c.fleet)
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "config unreadable; fleet push notifications are off");
+        })
+        .ok()
 }
+
+/// How long a stopping standalone server waits for relayed inference answers to end: within
+/// systemd's default stop timeout (90 s), short enough that a restart (an update) keeps the
+/// fleet's downtime brief. Machines' relays retry while it is down, then Claude Code does.
+const STANDALONE_DRAIN: std::time::Duration = std::time::Duration::from_secs(60);
 
 async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
     use std::io::IsTerminal;
@@ -1250,7 +1597,9 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
         .with_writer(std::io::stderr)
         .try_init();
     let file = file_fleet_cfg(paths);
-    let hosted = Hosted::open(
+    let unreadable = file.is_none();
+    let file = file.unwrap_or_default();
+    let mut hosted = Hosted::open(
         &paths.fleet_dir(),
         &FleetCfg {
             enabled: true,
@@ -1261,22 +1610,62 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             // A standalone server runs no pool.
             pool_mcp: crate::config::PoolMcp::Off,
             push: file.push,
-            assistant: file.assistant,
             weights: file.weights,
+            start_on: file.start_on,
+            machines: file.machines,
+            mcp_adopt_refuse: file.mcp_adopt_refuse,
         },
     )?
     .with_config(paths);
+    if unreadable {
+        hosted = hosted.with_machines_unknown();
+    }
+    // Machines' inference goes to the pool on this host (or over https), never in plain text
+    // across the network. Without `--pool`, the pool this host runs is looked for (again while
+    // it doesn't answer).
+    use crate::fleet::server::local_pool::LocalPool;
+    let pool = match &args.pool {
+        Some(url) => LocalPool::new(url)?,
+        None => LocalPool::on_this_host(paths),
+    };
+    match pool.url() {
+        Some(url) => println!("relaying machines' inference to the pool at {url}"),
+        None => println!(
+            "no pool found on this host yet: machines' inference is relayed once one answers"
+        ),
+    }
+    let hosted = hosted.with_local_pool(pool, file.inference_url.clone());
+    let in_flight = hosted.relays_in_flight();
     let addr = hosted.addr;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind {addr}"))?;
     println!("fleet server on https://{addr}");
     println!("certificate fingerprint {}", hosted.fingerprint);
+    let signals =
+        crate::server::shutdown::install_signals().context("installing signal handlers")?;
     tokio::select! {
         r = hosted.serve_on(listener) => {
             r.context("fleet server stopped")?;
+            return Ok(0);
         }
-        _ = tokio::signal::ctrl_c() => {}
+        _ = signals.first() => {}
+    }
+    // The accept loop and the port are gone: open connections finish what they serve and take
+    // nothing new. Relayed answers get a bounded time to end: until this process exits, the
+    // service manager can't start the next server, so the whole fleet waits on it.
+    if in_flight.count() > 0 {
+        tracing::info!(
+            relayed = in_flight.count(),
+            "stopping: waiting for relayed inference to finish (signal again to stop now)"
+        );
+        tokio::select! {
+            _ = in_flight.idle() => {}
+            _ = tokio::time::sleep(STANDALONE_DRAIN) => {
+                tracing::warn!(relayed = in_flight.count(), "drain timeout reached, stopping");
+            }
+            _ = signals.second() => {}
+        }
     }
     Ok(0)
 }
@@ -1284,6 +1673,54 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_times_are_cleared_before_others_are_set() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        std::fs::create_dir_all(paths.fleet_dir()).unwrap();
+        let go = |set: &[&str], clear: &[&str]| {
+            let set = set.iter().map(|s| parse_time(s).unwrap()).collect();
+            let clear = clear.iter().map(|s| s.to_string()).collect();
+            cleanup_times(&paths, Some("mini".into()), set, clear).unwrap();
+            let cfg = crate::config::Config::load_file(&paths).unwrap().fleet;
+            let one = cfg.machines.get("mini").copied().unwrap_or_default();
+            one.cleanup.to_string()
+        };
+        let both = go(&["unclaimed_hours=1", "old_days=1"], &[]);
+        assert_eq!(both, "unclaimed_hours=1, old_days=1");
+        assert_eq!(go(&["old_days=2"], &["all"]), "old_days=2");
+        assert_eq!(go(&[], &["old_days"]), "");
+        for bad in ["old_days", "old_days=x", "old_days=0", "mode=1"] {
+            assert!(parse_time(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_config_that_cant_be_read_is_told_from_one_that_sets_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        assert!(file_fleet_cfg(&paths).is_some());
+        std::fs::write(&paths.config, "[fleet").unwrap();
+        assert!(file_fleet_cfg(&paths).is_none());
+    }
+
+    #[test]
+    fn mcp_list_never_shows_a_key_in_a_url() {
+        let r = crate::fleet::proto::McpBrokered {
+            profile: "claude-personal".into(),
+            name: "keyed".into(),
+            url: "https://user:pw@k.example/mcp?key=placeholder".into(),
+            status: "ok".into(),
+            ..Default::default()
+        };
+        let line = brokered_line(&r);
+        assert!(line.contains("https://k.example/mcp?…"), "{line}");
+        assert!(
+            !line.contains("placeholder") && !line.contains("pw@"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn the_onboard_hint_carries_the_codes_options() {

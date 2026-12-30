@@ -1,6 +1,6 @@
 //! The screen as text, from a fixed fleet.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
@@ -14,11 +14,21 @@ use crate::fleet::proto::{
     FleetSession, MachineInfo, PrInfo, Repo, SessionInfo, SessionState, SessionStatus, Snapshot,
 };
 
+mod allow;
+mod flags;
+mod lists;
+mod news;
+mod replies;
+mod restart;
+mod upgrade;
+
 const NOW: u64 = 1_800_000_000_000;
 
 fn machine(name: &str, host: &str, online: bool) -> MachineInfo {
     MachineInfo {
         update: None,
+        ssh_open: None,
+        restart: None,
         name: name.into(),
         host: host.into(),
         user: "x".into(),
@@ -129,9 +139,13 @@ fn fleet() -> Snapshot {
 }
 
 fn screen(app: &App, w: u16, h: u16) -> String {
+    screen_at(app, Instant::now(), w, h)
+}
+
+fn screen_at(app: &App, now: Instant, w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| {
-        render(f, app, Instant::now(), NOW);
+        render(f, app, now, NOW);
     })
     .unwrap();
     let buf = term.backend().buffer();
@@ -159,7 +173,7 @@ fn app() -> App {
 fn list_screen_at_120x30() {
     let expected = r#"
  ▐▛███▛█   Claude Code fleet · pooltime vVERSION · Claude Code v2.1.333
-▝▜██████▀  New sessions: placed automatically
+▝▜██████▀  New sessions: any machine
  ▝▝   ▝▝   1 awaiting input · 2 working · 8 completed
 
   mini-04 offline
@@ -393,7 +407,7 @@ fn input_picks_the_placement_and_offline_machines_are_noted() {
     let mut a = app();
     a.input.set("fix it @mini-1");
     let text = screen(&a, 100, 24);
-    assert!(text.contains("New sessions: on mini-1"));
+    assert!(text.contains("on mini-1 (@mention)"));
     assert!(text.contains("❯ fix it @mini-1"));
     a.connected = false;
     assert!(screen(&a, 100, 24).contains("reconnecting…"));
@@ -751,7 +765,7 @@ fn sessions_doing_nothing_list_apart_from_working_and_say_why() {
         .any(|l| l.contains("fan out") && l.contains("waiting on 2 subagents · Reviewing")));
     assert!(at("Idle") > at("Working"));
     assert!(lines[at("Idle") + 1].starts_with("◦ stalled"));
-    assert!(lines[at("Idle") + 1].contains("idle · Ran the tests"));
+    assert!(lines[at("Idle") + 1].contains("  Ran the tests  "));
     assert!(lines[at("Idle") + 1].ends_with("20m"));
     assert!(at("Scheduled") > at("Idle"));
     assert!(lines[at("Scheduled") + 1].starts_with("↻ nightly check"));
@@ -796,9 +810,12 @@ fn profiled_fleet() -> Snapshot {
     ];
     Snapshot {
         offline_sessions: Vec::new(),
+        owner_active: false,
+        ssh_sessions: Vec::new(),
+        start_on: None,
+        update_problem: None,
         machines: vec![laptop, machine("mini-1", "mini-1.local", true)],
         server_capabilities: vec![],
-        assistant: None,
         sessions: vec![
             in_profile(
                 sess(
@@ -1088,6 +1105,36 @@ fn attach_prefers_the_sessions_command() {
 }
 
 #[test]
+fn a_pasted_image_goes_through_the_fleet_server_before_the_machines_own_ssh() {
+    use super::relay::ImageRoute;
+    use std::path::Path;
+    let exe = Path::new("/Users/me/bin/pooltime");
+    let mut m = machine("mini-1", "mini-1", true);
+    m.capabilities = vec![capability::SSH.into()];
+    let server = [server_capability::SSH.to_string()];
+    let direct = ImageRoute::Direct {
+        mux: super::relay::ssh_mux_opts(),
+        target: "x@mini-1".into(),
+    };
+    let fleet = ImageRoute::Fleet {
+        exe: exe.into(),
+        machine: "mini-1".into(),
+    };
+    assert_eq!(
+        super::image_routes(&server, &m, exe),
+        [fleet.clone(), direct.clone()]
+    );
+    // An older server, or no binary to run: the machine's own target, as before.
+    assert_eq!(
+        super::image_routes(&[], &m, exe),
+        std::slice::from_ref(&direct)
+    );
+    assert_eq!(super::image_routes(&server, &m, Path::new("")), [direct]);
+    m.ssh = None;
+    assert_eq!(super::image_routes(&server, &m, exe), [fleet]);
+}
+
+#[test]
 fn remote_launch_prefers_attach_then_ssh() {
     use super::relay;
     use std::path::Path;
@@ -1225,2470 +1272,50 @@ fn the_pool_line_shows_for_pooled_or_unknown_profiles() {
     assert!(a.pool_shown());
 }
 
-// ---- the assistant: list additions and Assistant mode ----
-
-mod assistant {
-    use std::collections::BTreeMap;
-
-    use serde_json::{json, Value};
-
-    use super::*;
-    use crate::config::{Care, Level};
-    use crate::fleet::proto::AssistantBrief;
-    use crate::fleet::view::app::Action;
-    use crate::fleet::view::assistant::{CardFetched, Fetched, Overview, ProjectRow, Scope};
-    use crate::fleet::view::model::ViewMode;
-
-    fn press(a: &mut App, code: KeyCode) -> Action {
-        a.handle_key(KeyEvent::new(code, KeyModifiers::NONE), Instant::now())
-    }
-
-    fn ch(a: &mut App, c: char) -> Action {
-        let mods = if c.is_uppercase() {
-            KeyModifiers::SHIFT
-        } else {
-            KeyModifiers::NONE
-        };
-        a.handle_key(KeyEvent::new(KeyCode::Char(c), mods), Instant::now())
-    }
-
-    fn ctrl_s(a: &mut App) {
+/// The Assistant was removed: whatever a server that still runs it says, the view shows what it
+/// shows without it, and `ctrl+n` changes nothing.
+#[test]
+fn an_older_servers_assistant_is_not_shown() {
+    let ctrl = |a: &mut App, c| {
         a.handle_key(
-            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
             Instant::now(),
         );
-    }
-
-    fn brief(version: u64, needs_you: u32) -> AssistantBrief {
-        AssistantBrief {
-            version,
-            needs_you,
-            judging: vec![],
-            paused: false,
-            levels: BTreeMap::new(),
-        }
-    }
-
-    /// The fleet with the assistant on: a brief and the capability.
-    fn on_app() -> App {
-        let mut a = app();
-        let mut snap = a.snap.clone();
-        snap.server_capabilities = vec!["assistant".into()];
-        snap.assistant = Some(brief(1, 2));
-        a.set_snapshot(snap);
-        a
-    }
-
-    fn with_brief(a: &mut App, f: impl FnOnce(&mut AssistantBrief)) {
-        let mut snap = a.snap.clone();
-        f(snap.assistant.as_mut().unwrap());
-        a.set_snapshot(snap);
-    }
-
-    fn item(
-        id: i64,
-        session: &str,
-        project: &str,
-        name: &str,
-        kind: &str,
-        question: &str,
-    ) -> Value {
-        json!({
-            "id": id, "profile": "default", "text_stored": true, "session_id": session,
-            "machine": "laptop", "project": project, "name": name, "level": "shadow",
-            "care": "normal", "kind": kind, "stall": "question", "question": question,
-            "steps": [], "suggested_answers": [], "reply": null, "reason": "",
-            "precedent": null, "confidence": null, "always_ask": false, "decision_key": null,
-            "fingerprint": "f", "created_at": NOW - 12 * 60_000, "resolved_at": null,
-            "resolution": null, "owner_text": null, "outcome": null
-        })
-    }
-
-    fn overview(needs: Vec<Value>, check: Vec<Value>, handled: Vec<Value>) -> Overview {
-        serde_json::from_value(json!({
-            "enabled": true, "paused": false, "needs_you": needs, "to_check": check,
-            "handled": handled, "judging": [],
-            "budgets": [{"profile": "default", "used_share": 0.04, "allowance": 0.15,
-                         "runs_today": 3, "cap": 100, "state": "ok"}],
-            "rules_paths": {}
-        }))
-        .unwrap()
-    }
-
-    fn project(profile: &str, name: &str, level: &str, care: &str, figures: Value) -> ProjectRow {
-        serde_json::from_value(json!({
-            "profile": profile, "project": name, "level": level, "care": care,
-            "explicit": true, "figures": figures, "suggestion": null, "sessions": 1
-        }))
-        .unwrap()
-    }
-
-    fn figures(f: Value) -> Value {
-        let mut base = json!({
-            "shadow_matched": 0, "shadow_differed": 0, "differed_always_ask": 0,
-            "sent": 0, "kept": 0, "undone": 0, "wrong": 0
-        });
-        for (k, v) in f.as_object().unwrap() {
-            base[k] = v.clone();
-        }
-        base
-    }
-
-    fn load(a: &mut App, overview: Overview, projects: Vec<ProjectRow>) {
-        let version = a.snap.assistant.as_ref().map_or(0, |b| b.version);
-        a.assistant_loaded(Fetched {
-            version,
-            profile: a.profile.id().map(str::to_owned),
-            overview,
-            projects: Some(projects),
-        });
-    }
-
-    /// The Assistant mode with the sketches' kind of data.
-    fn mode_app() -> App {
-        let mut a = on_app();
-        let ov = overview(
-            vec![item(
-                1,
-                "laptop-SSE:RVRoutes",
-                "shop-app",
-                "checkout-v2",
-                "held",
-                "Deploy deletes 1,204 old orders: OK to run?",
-            )],
-            vec![item(
-                2,
-                "laptop-api refactor",
-                "shop-site",
-                "seo-fixes",
-                "would_reply",
-                "Fix the typos?",
-            )],
-            vec![],
-        );
-        let mut homelab = project(
-            "default",
-            "homelab",
-            "safe",
-            "relaxed",
-            figures(json!({"sent": 11, "kept": 11})),
-        );
-        homelab.suggestion = serde_json::from_value(json!({"raise": "autopilot"})).unwrap();
-        let shop = project(
-            "default",
-            "shop-app",
-            "shadow",
-            "strict",
-            figures(json!({"shadow_matched": 18, "shadow_differed": 2})),
-        );
-        load(&mut a, ov, vec![shop, homelab]);
-        ctrl_s(&mut a);
-        ctrl_s(&mut a);
-        ctrl_s(&mut a);
-        assert_eq!(a.mode, ViewMode::Assistant);
-        a
-    }
-
-    fn lines_of(a: &App, w: u16, h: u16) -> Vec<String> {
-        screen(a, w, h).lines().map(str::to_owned).collect()
-    }
-
-    fn row_with(lines: &[String], text: &str) -> usize {
-        lines
-            .iter()
-            .position(|l| l.contains(text))
-            .unwrap_or_else(|| panic!("{text:?} not on screen:\n{}", lines.join("\n")))
-    }
-
-    #[test]
-    fn assistant_mode_hidden_without_server_capability() {
-        let mut a = app();
-        let mut seen = vec![a.mode];
+    };
+    for (w, h) in [(120, 30), (49, 30)] {
+        let (mut plain, mut a) = (app(), app());
+        // As it comes from such a server.
+        let mut snap = serde_json::to_value(&a.snap).unwrap();
+        snap["server_capabilities"] = serde_json::json!(["assistant", "assistant_dialog"]);
+        snap["assistant"] = serde_json::json!({"version": 4, "needs_you": 5, "paused": true,
+            "judging": ["laptop-api refactor"], "levels": {"laptop-api refactor": "autopilot"}});
+        a.set_snapshot(serde_json::from_value(snap).unwrap());
+        assert_eq!(rendered(&a, w, h), rendered(&plain, w, h));
         for _ in 0..3 {
-            ctrl_s(&mut a);
-            seen.push(a.mode);
+            ctrl(&mut a, 'n');
+            assert_eq!(a.mode, plain.mode);
+            assert!(a.status.is_none());
+            assert_eq!(rendered(&a, w, h), rendered(&plain, w, h));
+            ctrl(&mut a, 's');
+            ctrl(&mut plain, 's');
         }
-        assert_eq!(
-            seen,
-            [
-                ViewMode::State,
-                ViewMode::Folder,
-                ViewMode::Machines,
-                ViewMode::State
-            ]
-        );
-        // A brief without the capability (or the capability without a brief) is still off.
-        let mut snap = a.snap.clone();
-        snap.assistant = Some(brief(1, 0));
-        a.set_snapshot(snap);
-        assert!(!a.assistant_on());
-        for _ in 0..3 {
-            ctrl_s(&mut a);
+        // The table of keys, and what is typed.
+        for a in [&mut a, &mut plain] {
+            press(a, KeyCode::Char('?'));
+            assert!(a.help);
         }
-        assert_eq!(a.mode, ViewMode::State);
-        let mut snap = a.snap.clone();
-        snap.assistant = None;
-        snap.server_capabilities = vec!["assistant".into()];
-        a.set_snapshot(snap);
-        assert!(!a.assistant_on());
-    }
-
-    #[test]
-    fn assistant_mode_offered_with_capability() {
-        let mut a = on_app();
-        assert!(a.assistant_on());
-        let mut seen = vec![a.mode];
-        for _ in 0..4 {
-            ctrl_s(&mut a);
-            seen.push(a.mode);
-        }
-        assert_eq!(
-            seen,
-            [
-                ViewMode::State,
-                ViewMode::Folder,
-                ViewMode::Machines,
-                ViewMode::Assistant,
-                ViewMode::State
-            ]
-        );
-    }
-
-    #[test]
-    fn the_server_turning_the_assistant_off_leaves_its_mode() {
-        let mut a = mode_app();
-        let mut snap = a.snap.clone();
-        snap.assistant = None;
-        snap.server_capabilities.clear();
-        a.set_snapshot(snap);
-        assert_eq!(a.mode, ViewMode::State);
-        assert!(a.assistant_wanted(Instant::now()).is_none());
-    }
-
-    fn third_line(a: &App) -> String {
-        lines_of(a, 140, 12)[3].clone()
-    }
-
-    #[test]
-    fn list_header_gains_need_you_clause_only_when_on_and_nonzero() {
-        let off = third_line(&app());
-        assert_eq!(
-            off.trim(),
-            "▝▝   ▝▝   1 awaiting input · 2 working · 8 completed"
-        );
-        // On, but nothing to say: the line is as before.
-        let mut a = on_app();
-        with_brief(&mut a, |b| b.needs_you = 0);
-        assert_eq!(third_line(&a), off);
-        // Needs-you alone.
-        with_brief(&mut a, |b| b.needs_you = 3);
-        assert_eq!(third_line(&a), format!("{off} · 3 need you"));
-        // With handled items: both parts, with the clock time of `since`.
-        a.assistant.since = NOW - 3600 * 1000;
-        let handled: Vec<Value> = (10..17)
-            .map(|i| item(i, "laptop-api refactor", "shop-app", "x", "handled", "q"))
-            .collect();
-        load(&mut a, overview(vec![], vec![], handled), vec![]);
-        let offset = crate::analytics::local_offset(
-            time::OffsetDateTime::from_unix_timestamp(((NOW - 3600 * 1000) / 1000) as i64).unwrap(),
-        );
-        let t = time::OffsetDateTime::from_unix_timestamp(((NOW - 3600 * 1000) / 1000) as i64)
-            .unwrap()
-            .to_offset(offset);
-        let clock = format!("{:02}:{:02}", t.hour(), t.minute());
-        assert_eq!(
-            third_line(&a),
-            format!("{off} · 3 need you · 7 handled since {clock}")
-        );
-        // Handled alone.
-        with_brief(&mut a, |b| b.needs_you = 0);
-        assert_eq!(third_line(&a), format!("{off} · 7 handled since {clock}"));
-    }
-
-    #[test]
-    fn judging_and_levels_show_on_rows_only_when_on() {
-        let mut a = on_app();
-        // s1 = "api refactor" (working), s2 = "mac studio speedup" (working), s3 = "old-0".
-        with_brief(&mut a, |b| {
-            b.judging = vec!["laptop-api refactor".into()];
-            b.levels = BTreeMap::from([("mini-1-mac studio speedup".to_owned(), Level::Safe)]);
-        });
-        let lines = lines_of(&a, 120, 30);
-        let s1 = &lines[row_with(&lines, "api refactor")];
-        assert!(s1.contains("answering…"), "{s1}");
-        assert!(!s1.contains("Running the backend tests"), "{s1}");
-        let s2 = &lines[row_with(&lines, "mac studio speedup")];
-        assert!(s2.contains("Writing ~/tmp/capture.py"), "{s2}");
-        assert!(s2.ends_with("safe"), "level at the right edge: {s2}");
-        let s3 = &lines[row_with(&lines, "old-0")];
-        assert!(!s3.contains("answering") && !s3.ends_with("safe"), "{s3}");
-        // The level is grey.
-        let buf = rendered(&a, 120, 30);
-        let (x, y) = find(&buf, "safe");
-        assert_eq!(buf[(x, y)].fg, Color::Rgb(0x99, 0x99, 0x99));
-
-        // Answered in the last 10 minutes says so; older ones don't.
-        let mut recent = item(
-            5,
-            "mini-1-Docs: tidy README",
-            "shop-app",
-            "d",
-            "handled",
-            "q",
-        );
-        recent["created_at"] = json!(NOW - 2 * 60_000);
-        let mut old = item(6, "laptop-flaky test hunt", "shop-app", "f", "handled", "q");
-        old["created_at"] = json!(NOW - 11 * 60_000);
-        load(&mut a, overview(vec![], vec![], vec![recent, old]), vec![]);
-        let lines = lines_of(&a, 120, 30);
-        let done = &lines[row_with(&lines, "Docs: tidy README")];
-        assert!(done.contains("answered 2m ago"), "{done}");
-        let flaky = &lines[row_with(&lines, "flaky test hunt")];
-        assert!(flaky.contains("Gave up after 3 reruns"), "{flaky}");
-    }
-
-    #[test]
-    fn with_no_brief_or_no_capability_the_list_renders_exactly_as_before() {
-        let plain = rendered(&app(), 120, 30);
-        // The existing list render, cell for cell, whatever the assistant data says.
-        let mut a = app();
-        let mut snap = a.snap.clone();
-        snap.assistant = Some(AssistantBrief {
-            levels: BTreeMap::from([("laptop-api refactor".to_owned(), Level::Autopilot)]),
-            judging: vec!["laptop-api refactor".into()],
-            ..brief(4, 5)
-        });
-        a.set_snapshot(snap);
-        assert_eq!(
-            rendered(&a, 120, 30),
-            plain,
-            "a brief without the capability"
-        );
-        let mut snap = a.snap.clone();
-        snap.assistant = None;
-        snap.server_capabilities = vec!["assistant".into()];
-        a.set_snapshot(snap);
-        assert_eq!(
-            rendered(&a, 120, 30),
-            plain,
-            "the capability without a brief"
-        );
+        let help = screen(&a, w, h);
+        assert_eq!(help, screen(&plain, w, h));
         assert!(
-            a.assistant_wanted(Instant::now()).is_none(),
-            "no request when off"
+            !help.contains("ctrl+n") && !help.contains("Assistant"),
+            "{help}"
         );
-        assert_eq!(screen(&app(), 120, 30), screen(&a, 120, 30));
-    }
-
-    #[test]
-    fn needs_you_first_then_to_check_then_projects() {
-        let a = mode_app();
-        let lines = lines_of(&a, 120, 30);
-        let needs = row_with(&lines, "Needs you");
-        let check = row_with(&lines, "To check");
-        let handled = row_with(&lines, "Handled since");
-        let projects = row_with(&lines, "Projects");
-        assert!(
-            needs < check && check < handled && handled < projects,
-            "{lines:#?}"
-        );
-        // One line per item: project · session, what it needs, level, age.
-        let held = &lines[row_with(&lines, "shop-app · checkout-v2")];
-        assert!(
-            held.contains("Deploy deletes 1,204 old orders: OK to run?")
-                && held.contains("shadow")
-                && held.trim_end().ends_with("12m"),
-            "{held}"
-        );
-        assert!(row_with(&lines, "shop-site · seo-fixes") > check);
-        assert!(row_with(&lines, "shop-site · seo-fixes") < handled);
-        // The header carries the counts and the budget.
-        let head = &lines[row_with(&lines, "Assistant ·")];
-        // With every profile shown the count is the server's own (the brief's).
-        assert!(head.contains("2 need you"), "{head}");
-        assert!(head.contains("budget 4% of 15% this week"), "{head}");
-        // Collapsed counts of handled and working sessions.
-        let counts = &lines[handled];
-        assert!(
-            counts.contains("Handled since") && counts.contains("0"),
-            "{counts}"
-        );
-        assert!(counts.contains("Working  2"), "{counts}");
-    }
-
-    #[test]
-    fn projects_show_level_care_figures_and_suggestion() {
-        let a = mode_app();
-        let lines = lines_of(&a, 120, 30);
-        let home = &lines[row_with(&lines, "homelab")];
-        assert!(home.contains("safe") && home.contains("relaxed"), "{home}");
-        assert!(
-            home.contains("11 sent · 11 kept · move to autopilot?"),
-            "{home}"
-        );
-        let shop = lines
-            .iter()
-            .find(|l| l.contains("shop-app ") && l.contains("strict"))
-            .expect("the shop-app project row");
-        assert!(shop.contains("18 of 20 matched · 2 differed"), "{shop}");
-    }
-
-    #[test]
-    fn l_cycles_project_level_and_c_cycles_care() {
-        let mut a = mode_app();
-        // On the first row, an item of project shop-app: l cycles that project's level (the
-        // resolved one, shadow) to safe.
-        let act = ch(&mut a, 'l');
-        assert_eq!(
-            act,
-            Action::AssistantSetting {
-                scope: Scope::Project {
-                    profile: "default".into(),
-                    project: "shop-app".into()
-                },
-                level: Some(Level::Safe),
-                care: None,
-            }
-        );
-        // Down past the handled line to the projects: shop-app (shadow, strict), then homelab
-        // (safe, relaxed).
-        for _ in 0..4 {
-            press(&mut a, KeyCode::Down);
+        for a in [&mut a, &mut plain] {
+            press(a, KeyCode::Esc);
+            typed(a, "fix the build");
         }
-        let act = ch(&mut a, 'l');
-        assert_eq!(
-            act,
-            Action::AssistantSetting {
-                scope: Scope::Project {
-                    profile: "default".into(),
-                    project: "homelab".into()
-                },
-                level: Some(Level::Autopilot),
-                care: None,
-            }
-        );
-        let act = ch(&mut a, 'c');
-        assert_eq!(
-            act,
-            Action::AssistantSetting {
-                scope: Scope::Project {
-                    profile: "default".into(),
-                    project: "homelab".into()
-                },
-                level: None,
-                care: Some(Care::Strict),
-            }
-        );
-        // The cycle wraps from autopilot to off.
-        let mut b = mode_app();
-        for _ in 0..3 {
-            press(&mut b, KeyCode::Down);
-        }
-        let mut level = Level::Shadow;
-        let mut order = vec![];
-        for _ in 0..5 {
-            let Action::AssistantSetting {
-                level: Some(next), ..
-            } = ch(&mut b, 'l')
-            else {
-                panic!("l sets a level")
-            };
-            order.push(next);
-            // Pretend the server confirmed it.
-            let ov = b.assistant.overview.clone().unwrap();
-            load(
-                &mut b,
-                ov,
-                vec![
-                    project(
-                        "default",
-                        "shop-app",
-                        next.as_str(),
-                        "strict",
-                        figures(json!({})),
-                    ),
-                    project("default", "homelab", "safe", "relaxed", figures(json!({}))),
-                ],
-            );
-            level = next;
-        }
-        assert_eq!(
-            order,
-            [
-                Level::Safe,
-                Level::Autopilot,
-                Level::Off,
-                Level::Watch,
-                Level::Shadow
-            ]
-        );
-        assert_eq!(level, Level::Shadow);
-    }
-
-    #[test]
-    fn shift_l_sets_the_session_override_on_an_item() {
-        let mut a = mode_app();
-        with_brief(&mut a, |b| {
-            b.levels = BTreeMap::from([("laptop-SSE:RVRoutes".to_owned(), Level::Safe)]);
-        });
-        let act = ch(&mut a, 'L');
-        assert_eq!(
-            act,
-            Action::AssistantSetting {
-                scope: Scope::Session("laptop-SSE:RVRoutes".into()),
-                level: Some(Level::Autopilot),
-                care: None,
-            }
-        );
-        // On a project row there is no session to override.
-        for _ in 0..3 {
-            press(&mut a, KeyCode::Down);
-        }
-        assert_eq!(ch(&mut a, 'L'), Action::None);
-        assert!(a.status_now(Instant::now()).is_some_and(|s| s.error));
-    }
-
-    /// `project()` with what a newer server adds: the stored level and the profile's cap.
-    fn capped(name: &str, level: &str, stored: Option<&str>, max: &str) -> ProjectRow {
-        serde_json::from_value(json!({
-            "profile": "default", "project": name, "level": level, "care": "normal",
-            "explicit": stored.is_some(), "stored_level": stored, "max_level": max,
-            "figures": figures(json!({})), "suggestion": null, "sessions": 1
-        }))
-        .unwrap()
-    }
-
-    fn level_sent(a: &mut App, key: char) -> Option<Level> {
-        match ch(a, key) {
-            Action::AssistantSetting { level, .. } => level,
-            _ => None,
-        }
-    }
-
-    /// The Assistant mode on the shop-app item, its project as `row`.
-    fn on_item_with(row: ProjectRow) -> App {
-        let mut a = mode_app();
-        let ov = a.assistant.overview.clone().unwrap();
-        load(&mut a, ov, vec![row]);
-        a
-    }
-
-    #[test]
-    fn l_steps_from_the_stored_level_and_wraps_at_the_cap() {
-        // At the cap: the next step wraps to off, never past the cap.
-        let mut a = on_item_with(capped("shop-app", "safe", Some("safe"), "safe"));
-        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Off));
-        // Stored above the cap (shown capped): it steps from what is stored, so it can come down.
-        let mut a = on_item_with(capped("shop-app", "safe", Some("autopilot"), "safe"));
-        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Off));
-        // Nothing stored: from the level in effect.
-        let mut a = on_item_with(capped("shop-app", "watch", None, "autopilot"));
-        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Shadow));
-        // Capped at off: nothing to step through, and it says why.
-        let mut a = on_item_with(capped("shop-app", "off", Some("safe"), "off"));
-        assert_eq!(ch(&mut a, 'l'), Action::None);
-        let status = a.status_now(Instant::now()).unwrap();
-        assert!(
-            status.error && status.text.contains("max_level"),
-            "{}",
-            status.text
-        );
-        // A server that sends neither (older): as before, from the level shown.
-        let mut a = on_item_with(project(
-            "default",
-            "shop-app",
-            "shadow",
-            "strict",
-            figures(json!({})),
-        ));
-        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
-    }
-
-    #[test]
-    fn a_second_l_before_the_refetch_steps_from_the_level_just_sent() {
-        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
-        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
-        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Autopilot));
-        // The server's answer lands (a newer version): it counts from what it says again.
-        with_brief(&mut a, |b| b.version += 1);
-        let ov = a.assistant.overview.clone().unwrap();
-        load(
-            &mut a,
-            ov,
-            vec![capped("shop-app", "watch", Some("watch"), "autopilot")],
-        );
-        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Shadow));
-    }
-
-    #[test]
-    fn a_failed_level_change_leaves_no_pending_step() {
-        let mut a = on_item_with(capped("shop-app", "shadow", Some("shadow"), "autopilot"));
-        let scope = Scope::Project {
-            profile: "default".into(),
-            project: "shop-app".into(),
-        };
-        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
-        // The PUT failed: nothing was stored and no version will bump.
-        a.assistant_level_failed(&scope);
-        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Safe));
-        // Another scope's failure leaves this one's step alone.
-        a.assistant_level_failed(&Scope::Session("other".into()));
-        assert_eq!(level_sent(&mut a, 'l'), Some(Level::Autopilot));
-    }
-
-    /// `mode_app()` with the overview's per-session levels set to `sessions`.
-    fn with_sessions(sessions: Value) -> App {
-        let mut a = mode_app();
-        let mut ov = a.assistant.overview.clone().unwrap();
-        ov.sessions = serde_json::from_value(sessions).unwrap();
-        let projects = a.assistant.projects.clone();
-        load(&mut a, ov, projects);
-        a
-    }
-
-    #[test]
-    fn a_session_below_shadow_shows_and_steps_from_its_own_level() {
-        // Its project is at shadow, the session itself at watch (not in the brief's levels).
-        let mut a = with_sessions(json!({
-            "laptop-SSE:RVRoutes": {"level": "watch", "stored": "watch", "max_level": "autopilot"}
-        }));
-        let lines = lines_of(&a, 120, 30);
-        let held = &lines[row_with(&lines, "shop-app · checkout-v2")];
-        assert!(held.contains("watch") && !held.contains("shadow"), "{held}");
-        assert_eq!(level_sent(&mut a, 'L'), Some(Level::Shadow));
-    }
-
-    #[test]
-    fn shift_l_steps_a_capped_session_from_its_stored_level() {
-        let mut a = with_sessions(json!({
-            "laptop-SSE:RVRoutes": {"level": "safe", "stored": "autopilot", "max_level": "safe"}
-        }));
-        assert_eq!(level_sent(&mut a, 'L'), Some(Level::Off));
-        let mut a = with_sessions(json!({
-            "laptop-SSE:RVRoutes": {"level": "shadow", "max_level": "autopilot"}
-        }));
-        assert_eq!(level_sent(&mut a, 'L'), Some(Level::Safe));
-    }
-
-    #[test]
-    fn the_setting_status_says_the_level_in_effect() {
-        use crate::fleet::view::assistant::setting_words;
-        let w = |v: Value| setting_words("shop-app", &v);
-        assert_eq!(
-            w(json!({"level": "autopilot", "care": null, "effective": "safe"})),
-            "shop-app: level autopilot (capped at safe), care default"
-        );
-        assert_eq!(
-            w(json!({"level": "safe", "care": "strict", "effective": "safe"})),
-            "shop-app: level safe, care strict"
-        );
-        assert_eq!(
-            w(json!({"level": null, "care": null, "effective": "watch"})),
-            "shop-app: level default (watch), care default"
-        );
-        // An older server says only what it stored.
-        assert_eq!(
-            w(json!({"level": "safe", "care": null})),
-            "shop-app: level safe, care default"
-        );
-    }
-
-    #[test]
-    fn shift_p_toggles_pause_and_banner_shows() {
-        let mut a = mode_app();
-        assert!(!screen(&a, 120, 30).contains("Paused"));
-        assert_eq!(ch(&mut a, 'P'), Action::AssistantPause(true));
-        with_brief(&mut a, |b| b.paused = true);
-        assert!(
-            screen(&a, 120, 30).contains("Paused: nothing is sent"),
-            "{}",
-            screen(&a, 120, 30)
-        );
-        assert_eq!(ch(&mut a, 'P'), Action::AssistantPause(false));
-    }
-
-    #[test]
-    fn p_still_cycles_profile_and_filters_items() {
-        let mut a = profiled_app(ProfileFilter::All);
-        let mut snap = a.snap.clone();
-        snap.server_capabilities.push("assistant".into());
-        snap.assistant = Some(brief(1, 2));
-        a.set_snapshot(snap);
-        let mut personal = item(
-            1,
-            "laptop-home-chores",
-            "home",
-            "home-chores",
-            "held",
-            "Pick one?",
-        );
-        personal["profile"] = json!("claude-personal");
-        let mut work = item(
-            2,
-            "laptop-work-ticket",
-            "work-app",
-            "work-ticket",
-            "held",
-            "Merge?",
-        );
-        work["profile"] = json!("claude-work");
-        let ov = overview(vec![personal, work], vec![], vec![]);
-        let projects = vec![
-            project(
-                "claude-personal",
-                "home",
-                "safe",
-                "normal",
-                figures(json!({})),
-            ),
-            project(
-                "claude-work",
-                "work-app",
-                "off",
-                "strict",
-                figures(json!({})),
-            ),
-        ];
-        load(&mut a, ov, projects);
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
-        assert_eq!(a.mode, ViewMode::Assistant);
-        let all = screen(&a, 120, 30);
-        assert!(all.contains("home · home-chores") && all.contains("work-app · work-ticket"));
-        // With two profiles shown, projects are grouped by profile.
-        assert!(all.contains("Personal") && all.contains("Work"), "{all}");
-        assert!(all.contains("2 need you"), "{all}");
-
-        assert_eq!(ch(&mut a, 'p'), Action::None);
-        assert_eq!(a.profile, only("claude-personal"));
-        let personal_only = screen(&a, 120, 30);
-        assert!(
-            personal_only.contains("home · home-chores"),
-            "{personal_only}"
-        );
-        assert!(!personal_only.contains("work-app"), "{personal_only}");
-        assert!(personal_only.contains("1 need you"), "{personal_only}");
-        // The next fetch asks the server for that profile only.
-        let req = a.assistant_wanted(Instant::now()).expect("a refetch");
-        assert_eq!(req.profile.as_deref(), Some("claude-personal"));
-        assert!(req.projects);
-
-        ch(&mut a, 'p');
-        assert_eq!(a.profile, only("claude-work"));
-        let work_only = screen(&a, 120, 30);
-        assert!(work_only.contains("work-app · work-ticket"), "{work_only}");
-        assert!(!work_only.contains("home-chores"), "{work_only}");
-        assert!(a.input.is_empty(), "p switched, it didn't type");
-    }
-
-    #[test]
-    fn list_mode_letters_still_type_a_prompt() {
-        let mut a = on_app();
-        for c in ['l', 'r', 'x', 'P', 'u'] {
-            assert_eq!(ch(&mut a, c), Action::None);
-        }
-        assert_eq!(
-            a.input.text, "lrxPu",
-            "in State mode the letters are a prompt"
-        );
-        // The same in the folder and machines lists.
-        for _ in 0..2 {
-            ctrl_s(&mut a);
-            ch(&mut a, 'l');
-        }
-        assert_eq!(a.input.text, "lrxPull");
-        assert!(a
-            .assistant_wanted(Instant::now())
-            .is_some_and(|r| !r.projects));
-    }
-
-    #[test]
-    fn bare_letters_in_assistant_mode_are_commands_not_a_prompt() {
-        let mut a = mode_app();
-        ch(&mut a, 'z');
-        ch(&mut a, 'q');
-        assert!(a.input.is_empty());
-    }
-
-    #[test]
-    fn r_sends_free_text_answer() {
-        let mut a = mode_app();
-        assert_eq!(ch(&mut a, 'r'), Action::None);
-        assert!(screen(&a, 120, 30).contains("reply to shop-app · checkout-v2"));
-        for c in "use region B".chars() {
-            ch(&mut a, c);
-        }
-        assert_eq!(a.assistant.draft.text, "use region B");
-        assert!(
-            a.input.is_empty(),
-            "the list prompt is not the reply's buffer"
-        );
-        assert_eq!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantAnswer {
-                id: 1,
-                text: "use region B".into(),
-                force: false
-            }
-        );
-        assert!(a.input.is_empty());
-        // Esc cancels a reply; an empty one sends nothing.
-        ch(&mut a, 'r');
-        press(&mut a, KeyCode::Enter);
-        assert!(a.status_now(Instant::now()).is_some());
-        ch(&mut a, 'x');
-        press(&mut a, KeyCode::Esc);
-        assert!(a.input.is_empty());
-        assert_eq!(a.mode, ViewMode::Assistant, "esc only cancelled the reply");
-    }
-
-    #[test]
-    fn a_409_asks_before_sending_anyway_and_never_forces_silently() {
-        let mut a = mode_app();
-        let now = Instant::now();
-        ch(&mut a, 'r');
-        for c in "go ahead".chars() {
-            ch(&mut a, c);
-        }
-        let Action::AssistantAnswer { id, text, force } = press(&mut a, KeyCode::Enter) else {
-            panic!("a reply")
-        };
-        assert!(!force);
-        // The server said the session moved on.
-        let why = crate::fleet::view::assistant::force_reason(
-            "the session has moved on: send with \"force\": true to answer anyway",
-        )
-        .expect("this 409 can be forced");
-        assert_eq!(why, "the session has moved on");
-        a.assistant_conflict(id, text.clone(), why, now);
-        let foot = screen(&a, 140, 30);
-        assert!(
-            foot.contains(
-                "shop-app · checkout-v2: the session has moved on — y to send anyway, n or esc to cancel"
-            ),
-            "{foot}"
-        );
-        // Only `y` sends. Enter (meant for something else) and other keys do not.
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        assert_eq!(ch(&mut a, 'P'), Action::None);
-        assert!(a.assistant.confirming());
-        assert_eq!(
-            ch(&mut a, 'y'),
-            Action::AssistantAnswer {
-                id,
-                text: "go ahead".into(),
-                force: true
-            }
-        );
-        assert!(!a.assistant.confirming());
-        // `n` and Esc decline.
-        for decline in [KeyCode::Char('n'), KeyCode::Esc] {
-            a.assistant_conflict(
-                id,
-                "go ahead".into(),
-                "couldn't check the session".into(),
-                now,
-            );
-            assert!(a.assistant.confirming());
-            assert_eq!(press(&mut a, decline), Action::None);
-            assert!(!a.assistant.confirming());
-            assert_eq!(a.mode, ViewMode::Assistant);
-        }
-        // A 409 that is not about the check (already resolved) can't be forced.
-        assert_eq!(
-            crate::fleet::view::assistant::force_reason("that item is already resolved"),
-            None
-        );
-    }
-
-    #[test]
-    fn a_late_409_never_lets_an_enter_meant_for_another_reply_force_the_first() {
-        let mut a = mode_app();
-        let now = Instant::now();
-        // Reply B is being typed when A's 409 lands.
-        ch(&mut a, 'r');
-        for c in "answer B".chars() {
-            ch(&mut a, c);
-        }
-        a.assistant_conflict(1, "answer A".into(), "the session has moved on".into(), now);
-        assert!(!a.assistant.confirming(), "no confirm over a draft");
-        let status = a.status_now(now).expect("said so");
-        assert!(
-            status.error && status.text.contains("shop-app · checkout-v2"),
-            "{}",
-            status.text
-        );
-        assert!(status
-            .text
-            .contains("Answer it again from the Assistant mode"));
-        assert_eq!(a.assistant.draft.text, "answer B", "B's draft is intact");
-        // Enter sends B, as typed, not A.
-        assert_eq!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantAnswer {
-                id: 1,
-                text: "answer B".into(),
-                force: false
-            }
-        );
-        // A pending question is never replaced by a second one: the first is kept.
-        a.assistant_conflict(1, "first".into(), "the session has moved on".into(), now);
-        a.assistant_conflict(2, "second".into(), "couldn't check".into(), now);
-        assert!(a.status_now(now).is_some_and(|s| s.error));
-        assert_eq!(
-            ch(&mut a, 'y'),
-            Action::AssistantAnswer {
-                id: 1,
-                text: "first".into(),
-                force: true
-            }
-        );
-    }
-
-    #[test]
-    fn a_409_outside_the_mode_is_an_error_and_leaves_no_question_behind() {
-        let mut a = mode_app();
-        let now = Instant::now();
-        ctrl_s(&mut a);
-        assert_eq!(a.mode, ViewMode::State);
-        a.assistant_conflict(1, "answer A".into(), "the session has moved on".into(), now);
-        assert!(!a.assistant.confirming());
-        assert!(a
-            .status_now(now)
-            .is_some_and(|s| s.error && s.text.contains("shop-app")));
-        // Into the mode: Enter forces nothing.
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
-        assert_eq!(a.mode, ViewMode::Assistant);
-        // (Enter on an item opens its card; esc comes back to the list.)
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        press(&mut a, KeyCode::Esc);
-        assert_eq!(ch(&mut a, 'y'), Action::None);
-        // A question open when the mode is left is gone on return.
-        a.assistant_conflict(1, "x".into(), "the session has moved on".into(), now);
-        assert!(a.assistant.confirming());
-        ctrl_s(&mut a);
-        assert!(!a.assistant.confirming());
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-    }
-
-    #[test]
-    fn replies_have_their_own_buffer_and_the_list_prompt_draft_survives() {
-        let mut a = on_app();
-        let now = Instant::now();
-        for c in "fix the docs".chars() {
-            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
-        }
-        // Something in the prompt's yank slot, too.
-        a.handle_key(
-            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
-            now,
-        );
-        for c in "docs".chars() {
-            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
-        }
-        let before = a.input.clone();
-        let load_data = |a: &mut App| {
-            let ov = overview(
-                vec![item(
-                    1,
-                    "laptop-SSE:RVRoutes",
-                    "shop-app",
-                    "checkout-v2",
-                    "held",
-                    "Q?",
-                )],
-                vec![],
-                vec![],
-            );
-            load(a, ov, vec![]);
-        };
-        load_data(&mut a);
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
-        ch(&mut a, 'r');
-        for c in "my reply".chars() {
-            ch(&mut a, c);
-        }
-        assert_eq!(a.input, before, "typing the reply left the draft alone");
-        press(&mut a, KeyCode::Esc);
-        // Sending and cancelling a note ("w") leave it alone too.
-        ch(&mut a, 'r');
-        ch(&mut a, 'x');
-        assert!(matches!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantAnswer { .. }
-        ));
-        assert_eq!(a.input, before);
-        ctrl_s(&mut a);
-        assert_eq!(a.mode, ViewMode::State);
-        assert_eq!(
-            a.input, before,
-            "the draft, cursor and yank slot are as typed"
-        );
-        assert_eq!(a.input.text, "fix the docs");
-    }
-
-    fn ctrl_c(a: &mut App) -> Action {
-        a.handle_key(
-            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            Instant::now(),
-        )
-    }
-
-    #[test]
-    fn ctrl_c_in_the_mode_clears_the_reply_not_the_hidden_list_draft() {
-        let mut a = on_app();
-        let now = Instant::now();
-        for c in "fix the docs".chars() {
-            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), now);
-        }
-        let before = a.input.clone();
-        let ov = overview(
-            vec![item(
-                1,
-                "laptop-SSE:RVRoutes",
-                "shop-app",
-                "checkout-v2",
-                "held",
-                "Q?",
-            )],
-            vec![],
-            vec![],
-        );
-        load(&mut a, ov, vec![]);
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
-        assert_eq!(a.mode, ViewMode::Assistant);
-        // A reply being typed from the list: the first ctrl+c clears it, the second ends it.
-        ch(&mut a, 'r');
-        for c in "my reply".chars() {
-            ch(&mut a, c);
-        }
-        assert_eq!(ctrl_c(&mut a), Action::None);
-        assert!(a.assistant.draft.is_empty());
-        assert!(
-            a.assistant.composing(),
-            "still replying, with the line cleared"
-        );
-        assert_eq!(a.input, before, "the list's draft is untouched");
-        assert_eq!(ctrl_c(&mut a), Action::None);
-        assert!(!a.assistant.composing());
-        assert_eq!(a.mode, ViewMode::Assistant);
-        // On a card: the typed reply goes first, then the writing ends, then nothing is left.
-        press(&mut a, KeyCode::Enter);
-        assert!(a.assistant.card_open());
-        ch(&mut a, 'r');
-        for c in "on the card".chars() {
-            ch(&mut a, c);
-        }
-        assert_eq!(ctrl_c(&mut a), Action::None);
-        assert!(a.assistant.draft.is_empty() && a.assistant.card_open());
-        assert_eq!(ctrl_c(&mut a), Action::None);
-        assert_eq!(a.input, before);
-        // Nothing typed: ctrl+c asks for a second press, which quits.
-        assert_eq!(ctrl_c(&mut a), Action::None);
-        assert_eq!(ctrl_c(&mut a), Action::Quit);
-        assert_eq!(a.input, before);
-    }
-
-    #[test]
-    fn ctrl_c_cancels_a_send_anyway_question() {
-        let mut a = mode_app();
-        a.assistant_conflict(
-            1,
-            "go".into(),
-            "the session has moved on".into(),
-            Instant::now(),
-        );
-        assert!(a.assistant.confirming());
-        assert_eq!(ctrl_c(&mut a), Action::None);
-        assert!(!a.assistant.confirming());
-    }
-
-    #[test]
-    fn a_find_left_open_does_not_swallow_the_replies_typing() {
-        let mut a = mode_app();
-        ctrl_s(&mut a); // State
-        a.handle_key(
-            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
-            Instant::now(),
-        );
-        assert!(a.finding);
-        for c in "abc".chars() {
-            ch(&mut a, c);
-        }
-        assert_eq!(a.filter_text.text, "abc");
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
-        assert_eq!(a.mode, ViewMode::Assistant);
-        assert!(
-            !a.finding && a.filter_text.is_empty(),
-            "entering clears the find"
-        );
-        ch(&mut a, 'r');
-        for c in "use region B".chars() {
-            ch(&mut a, c);
-        }
-        assert_eq!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantAnswer {
-                id: 1,
-                text: "use region B".into(),
-                force: false
-            }
-        );
-    }
-
-    #[test]
-    fn keys_that_act_wait_when_the_row_under_the_cursor_vanishes() {
-        let mut a = mode_app();
-        let t0 = Instant::now();
-        let key_at = |a: &mut App, c: char, at: Instant| {
-            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), at)
-        };
-        // Item 1 is under the cursor; it is resolved elsewhere and item 2 takes its place.
-        let ov = overview(
-            vec![],
-            vec![item(
-                2,
-                "laptop-api refactor",
-                "shop-site",
-                "seo-fixes",
-                "would_reply",
-                "C?",
-            )],
-            vec![],
-        );
-        load(&mut a, ov, vec![]);
-        for c in ['x', 'u', 't', 'l', 'c'] {
-            assert_eq!(key_at(&mut a, c, t0), Action::None, "{c} is held back");
-        }
-        assert!(a.status_now(t0).is_some());
-        // A moment later it acts, on what is there now.
-        let later = t0 + std::time::Duration::from_secs(3);
-        assert_eq!(key_at(&mut a, 'x', later), Action::AssistantDismiss(2));
-        // Moving the cursor yourself ends the wait at once.
-        let ov = overview(vec![], vec![], vec![]);
-        load(&mut a, ov, vec![]);
-        let ov = overview(
-            vec![item(
-                3,
-                "laptop-api refactor",
-                "shop-site",
-                "seo-fixes",
-                "held",
-                "D?",
-            )],
-            vec![],
-            vec![],
-        );
-        load(&mut a, ov, vec![]);
-        press(&mut a, KeyCode::Down);
-        press(&mut a, KeyCode::Up);
-        assert_eq!(
-            key_at(&mut a, 'x', Instant::now()),
-            Action::AssistantDismiss(3)
-        );
-    }
-
-    #[test]
-    fn shift_l_is_refused_while_paused() {
-        let mut a = mode_app();
-        with_brief(&mut a, |b| {
-            b.paused = true;
-            b.levels = BTreeMap::from([("laptop-SSE:RVRoutes".to_owned(), Level::Shadow)]);
-        });
-        assert_eq!(ch(&mut a, 'L'), Action::None);
-        let st = a.status_now(Instant::now()).expect("said why");
-        assert!(st.error && st.text.contains("paused"), "{}", st.text);
-        // The project's level is not pause-capped: `l` still works.
-        assert!(matches!(ch(&mut a, 'l'), Action::AssistantSetting { .. }));
-    }
-
-    #[test]
-    fn the_mouse_wheel_moves_the_assistant_cursor() {
-        use crossterm::event::MouseEventKind;
-        let mut a = mode_app();
-        let sel_before = a.selected.clone();
-        let now = Instant::now();
-        a.handle_mouse(
-            MouseEventKind::ScrollDown,
-            super::super::app::Pointer::Nothing,
-            now,
-        );
-        assert_eq!(
-            ch(&mut a, 'x'),
-            Action::AssistantDismiss(2),
-            "the cursor moved to item 2"
-        );
-        a.handle_mouse(
-            MouseEventKind::ScrollUp,
-            super::super::app::Pointer::Nothing,
-            now,
-        );
-        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(1));
-        assert_eq!(
-            a.selected, sel_before,
-            "the hidden list's cursor did not move"
-        );
-    }
-
-    #[test]
-    fn the_fetch_reaches_back_ten_minutes_but_handled_counts_from_since() {
-        let mut a = on_app();
-        let real = crate::util::now_ms();
-        // A "since" long ago is asked for as it is.
-        a.assistant.since = real - 3_600_000;
-        let req = a.assistant_wanted(Instant::now()).unwrap();
-        assert_eq!(req.since, real - 3_600_000);
-        // A recent one is pulled back to about ten minutes ago.
-        let mut a = on_app();
-        a.assistant.since = real;
-        let req = a.assistant_wanted(Instant::now()).unwrap();
-        assert!(
-            req.since <= real - 600_000 + 5_000 && req.since + 5_000 >= real - 600_000,
-            "{}",
-            req.since
-        );
-        // The header counts only what was handled since `since`.
-        let mut early = item(10, "laptop-api refactor", "shop-app", "x", "handled", "q");
-        early["created_at"] = json!(NOW - 20 * 60_000);
-        let mut late = item(11, "laptop-api refactor", "shop-app", "x", "handled", "q");
-        late["created_at"] = json!(NOW - 2 * 60_000);
-        a.assistant.since = NOW - 10 * 60_000;
-        load(&mut a, overview(vec![], vec![], vec![early, late]), vec![]);
-        with_brief(&mut a, |b| b.needs_you = 0);
-        assert!(
-            third_line(&a).contains(" · 1 handled since "),
-            "{}",
-            third_line(&a)
-        );
-        // ... while the 20-minute-old answer still counts for "answered Nm ago" (not for being
-        // old: 10 minutes is the window), and the 2-minute-old one does.
-        assert!(screen(&a, 120, 30).contains("answered 2m ago"));
-    }
-
-    #[test]
-    fn x_dismisses_u_undoes_w_marks_wrong_t_takes_over_o_opens() {
-        let mut a = mode_app();
-        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(1));
-        // Take over, then hand back (the server answers with the state it holds).
-        assert_eq!(
-            ch(&mut a, 't'),
-            Action::AssistantDriving {
-                session_id: "laptop-SSE:RVRoutes".into(),
-                on: true
-            }
-        );
-        a.assistant_driving("laptop-SSE:RVRoutes", true);
-        assert_eq!(
-            ch(&mut a, 't'),
-            Action::AssistantDriving {
-                session_id: "laptop-SSE:RVRoutes".into(),
-                on: false
-            }
-        );
-        // Open the session: the existing attach.
-        let Action::Attach(s) = ch(&mut a, 'o') else {
-            panic!("o attaches")
-        };
-        assert_eq!(s.info.session_id, "laptop-SSE:RVRoutes");
-        // Undo and wrong need a sent reply: open the handled line first.
-        assert_eq!(ch(&mut a, 'u'), Action::None);
-        assert!(a.status_now(Instant::now()).is_some_and(|s| s.error));
-        let sent = item(
-            9,
-            "laptop-api refactor",
-            "shop-site",
-            "seo-fixes",
-            "handled",
-            "Fix?",
-        );
-        let ov = overview(vec![], vec![], vec![sent]);
-        load(&mut a, ov, vec![]);
-        press(&mut a, KeyCode::Enter);
-        press(&mut a, KeyCode::Down);
-        assert!(screen(&a, 120, 30).contains("shop-site · seo-fixes"));
-        assert_eq!(ch(&mut a, 'u'), Action::AssistantUndo(9));
-        assert_eq!(ch(&mut a, 'w'), Action::None);
-        for c in "it was the wrong page".chars() {
-            ch(&mut a, c);
-        }
-        assert_eq!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantWrong {
-                id: 9,
-                text: Some("it was the wrong page".into())
-            }
-        );
-        // The text is optional.
-        ch(&mut a, 'w');
-        assert_eq!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantWrong { id: 9, text: None }
-        );
-    }
-
-    #[test]
-    fn the_mode_asks_for_data_on_entry_and_again_when_the_version_changes() {
-        let mut a = on_app();
-        let now = Instant::now();
-        // In a list mode, only the overview (for the header's counts).
-        let req = a.assistant_wanted(now).expect("the first fetch");
-        assert!(!req.projects && req.profile.is_none() && req.version == 1);
-        assert!(a.assistant_wanted(now).is_none(), "one request at a time");
-        a.assistant_loaded(Fetched {
-            version: 1,
-            profile: None,
-            overview: overview(vec![], vec![], vec![]),
-            projects: None,
-        });
-        assert!(a.assistant_wanted(now).is_none(), "nothing changed");
-        // Entering the mode wants the projects too.
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
-        let req = a.assistant_wanted(now).expect("projects on entry");
-        assert!(req.projects);
-        a.assistant_loaded(Fetched {
-            version: 1,
-            profile: None,
-            overview: overview(vec![], vec![], vec![]),
-            projects: Some(vec![]),
-        });
-        assert!(a.assistant_wanted(now).is_none());
-        // A new version asks again.
-        with_brief(&mut a, |b| b.version = 2);
-        assert_eq!(a.assistant_wanted(now).map(|r| r.version), Some(2));
-        // A failure is shown and retried later, not in a loop.
-        a.assistant_failed("could not reach the server".into(), now);
-        assert!(a.assistant_wanted(now).is_none());
-        assert!(a.status_now(now).is_some_and(|s| s.error));
-        let later = now + std::time::Duration::from_secs(10);
-        assert!(a.assistant_wanted(later).is_some());
-    }
-
-    #[test]
-    fn the_cursor_stays_on_its_item_when_data_refreshes() {
-        let mut a = mode_app();
-        press(&mut a, KeyCode::Down);
-        // The second row is the to-check item; a refresh with a new item above keeps it.
-        let ov = overview(
-            vec![
-                item(
-                    7,
-                    "laptop-SSE:RVRoutes",
-                    "shop-app",
-                    "checkout-v2",
-                    "held",
-                    "A?",
-                ),
-                item(
-                    1,
-                    "laptop-SSE:RVRoutes",
-                    "shop-app",
-                    "checkout-v2",
-                    "held",
-                    "B?",
-                ),
-            ],
-            vec![item(
-                2,
-                "laptop-api refactor",
-                "shop-site",
-                "seo-fixes",
-                "would_reply",
-                "C?",
-            )],
-            vec![],
-        );
-        load(&mut a, ov, vec![]);
-        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(2));
-    }
-
-    fn refused(status: u16, message: &str) -> anyhow::Error {
-        crate::fleet::retry::Refused {
-            status: reqwest::StatusCode::from_u16(status).unwrap(),
-            retry_after: None,
-            message: message.into(),
-        }
-        .into()
-    }
-
-    #[test]
-    fn only_a_conflict_about_the_session_becomes_a_question() {
-        use super::super::{answer_refused, Msg};
-        let moved = "the session has moved on: send with \"force\": true to answer anyway";
-        let msg = answer_refused(4, "go".into(), false, &refused(409, moved));
-        assert!(
-            matches!(&msg, Msg::AssistantConflict { id: 4, text, reason }
-                if text == "go" && reason == "the session has moved on"),
-            "a 409 about the session asks first"
-        );
-        // Already forced: the refusal is shown, never asked again.
-        let msg = answer_refused(4, "go".into(), true, &refused(409, moved));
-        assert!(matches!(&msg, Msg::Done { error: true, text, .. } if text.contains("moved on")));
-        // Other refusals show the server's words as an error.
-        for e in [
-            refused(409, "that item is already resolved"),
-            refused(404, "no such item"),
-            anyhow::anyhow!("reach the fleet server"),
-        ] {
-            let msg = answer_refused(4, "go".into(), false, &e);
-            assert!(
-                matches!(&msg, Msg::Done { error: true, text, .. }
-                    if text.starts_with("could not send the answer: ")
-                        && text.contains(&format!("{e:#}"))),
-                "{e:#}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn an_answer_that_timed_out_may_still_be_delivered() {
-        use super::super::{answer_refused, Msg};
-        use anyhow::Context;
-        // A server on this machine that takes the request and never answers.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hold = tokio::spawn(async move {
-            let (_conn, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        });
-        let e = reqwest::Client::new()
-            .post(format!("http://{addr}/fleet/v1/assistant/items/4/answer"))
-            .timeout(std::time::Duration::from_millis(200))
-            .send()
-            .await
-            .context("reach the fleet server")
-            .unwrap_err();
-        hold.abort();
-        let msg = answer_refused(4, "go".into(), false, &e);
-        assert!(
-            matches!(&msg, Msg::Done { error: true, text, .. }
-                if text.contains("may still be delivered") && !text.contains("could not send")),
-            "a timeout is not a failure to send"
-        );
-    }
-
-    #[test]
-    fn esc_leaves_the_mode_and_ctrl_s_goes_on() {
-        let mut a = mode_app();
-        press(&mut a, KeyCode::Esc);
-        assert_eq!(a.mode, ViewMode::State);
-        let mut a = mode_app();
-        ctrl_s(&mut a);
-        assert_eq!(a.mode, ViewMode::State);
-    }
-
-    // ---- the item card ----
-
-    const ANSWERS: [&str; 3] = [
-        "Run it now",
-        "Hold until Monday",
-        "Deploy without the purge",
-    ];
-    const DEPLOY_Q: &str = "Deploy runs migration 0042, which deletes 1,204 orders older than 2 \
-                            years. OK to run it?";
-
-    /// An item as the server sends it, with `f` applied.
-    fn card_item(id: i64, kind: &str, f: impl FnOnce(&mut Value)) -> Value {
-        let mut v = item(
-            id,
-            "laptop-api refactor",
-            "shop-app",
-            "checkout-v2",
-            kind,
-            DEPLOY_Q,
-        );
-        v["suggested_answers"] = json!(ANSWERS);
-        v["reason"] = json!("deletes data (always asked)");
-        f(&mut v);
-        v
-    }
-
-    fn card_app_with(needs: Vec<Value>, check: Vec<Value>, handled: Vec<Value>) -> App {
-        let mut a = on_app();
-        load(&mut a, overview(needs, check, handled), vec![]);
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
-        assert_eq!(a.mode, ViewMode::Assistant);
-        a
-    }
-
-    /// The Assistant mode with one held item, its card open.
-    fn card_app() -> App {
-        let mut a = card_app_with(vec![card_item(1, "held", |_| {})], vec![], vec![]);
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        a
-    }
-
-    /// A card on a reply the assistant sent (the Handled row opened, the item under it).
-    fn sent_card(kind: &str, level: &str) -> App {
-        let item = card_item(5, kind, |v| {
-            v["level"] = json!(level);
-            v["reply"] = json!("Run it now");
-        });
-        let mut a = card_app_with(vec![], vec![], vec![item]);
-        press(&mut a, KeyCode::Enter); // opens Handled
-        press(&mut a, KeyCode::Down);
-        press(&mut a, KeyCode::Enter);
-        a
-    }
-
-    fn type_text(a: &mut App, text: &str) {
-        for c in text.chars() {
-            ch(a, c);
-        }
-    }
-
-    fn fetched_item(v: Value) -> crate::fleet::view::assistant::AItem {
-        serde_json::from_value(v).unwrap()
-    }
-
-    #[test]
-    fn card_shows_question_answers_and_why() {
-        let a = card_app();
-        let lines = lines_of(&a, 120, 34);
-        let head = &lines[row_with(&lines, "shop-app · checkout-v2")];
-        assert!(
-            head.contains("shadow · normal · held 12m"),
-            "level, care and how long it was held on the header: {head}"
-        );
-        assert!(lines.join("\n").contains("OK to run it?"));
-        let answers = &lines[row_with(&lines, "1  Run it now")];
-        assert!(
-            answers.contains("2  Hold until Monday")
-                && answers.contains("3  Deploy without the purge"),
-            "the answers sit on one row when they fit: {answers}"
-        );
-        let waits = row_with(&lines, "If you don't answer: the session waits");
-        let why = row_with(&lines, "Why it came to you: deletes data (always asked)");
-        assert!(waits < why);
-        assert!(
-            lines.join("\n").contains("❯"),
-            "the reply line is on screen"
-        );
-        // The list is not drawn behind the card.
-        assert!(!lines.join("\n").contains("Projects"));
-    }
-
-    #[test]
-    fn card_consequence_is_fixed_by_the_kind_of_stall() {
-        for (stall, want) in [
-            ("question", "the session waits"),
-            ("permission", "the session waits"),
-            ("offer", "nothing more happens"),
-            ("loose_ends", "the loose ends stay open"),
-        ] {
-            let item = card_item(1, "held", |v| v["stall"] = json!(stall));
-            let mut a = card_app_with(vec![item], vec![], vec![]);
-            press(&mut a, KeyCode::Enter);
-            let text = screen(&a, 120, 34);
-            assert!(
-                text.contains(&format!("If you don't answer: {want}")),
-                "{stall}: {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn card_shows_would_have_said_only_with_a_would_reply() {
-        let open = |kind: &str, reply: Value| {
-            let item = card_item(1, kind, |v| v["reply"] = reply);
-            let mut a = card_app_with(vec![item], vec![], vec![]);
-            press(&mut a, KeyCode::Enter);
-            screen(&a, 120, 34)
-        };
-        assert!(open("would_reply", json!("Deploy without the purge"))
-            .contains("I would have said: Deploy without the purge"));
-        assert!(open("would_hold", json!("Hold until Monday"))
-            .contains("I would have said: Hold until Monday"));
-        // A shadow item with no reply, and an item that only waits for you, say nothing of it.
-        assert!(!open("would_hold", Value::Null).contains("I would have said"));
-        assert!(!open("held", json!("never shown")).contains("I would have said"));
-    }
-
-    #[test]
-    fn number_key_fills_but_does_not_send() {
-        let mut a = card_app();
-        assert_eq!(ch(&mut a, '2'), Action::None);
-        assert_eq!(a.assistant.draft.text, "Hold until Monday");
-        assert!(a.input.is_empty(), "the list prompt is not the reply line");
-        assert!(screen(&a, 120, 34).contains("❯ Hold until Monday"));
-        // Another number swaps an unedited suggestion; a number with no answer is not a command.
-        assert_eq!(ch(&mut a, '3'), Action::None);
-        assert_eq!(a.assistant.draft.text, "Deploy without the purge");
-        // Only enter sends.
-        assert_eq!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantAnswer {
-                id: 1,
-                text: "Deploy without the purge".into(),
-                force: false
-            }
-        );
-        assert!(a.assistant.draft.is_empty());
-    }
-
-    #[test]
-    fn a_number_with_no_such_answer_is_typed_and_r_starts_a_reply_with_a_command_key() {
-        let mut a = card_app();
-        type_text(&mut a, "7 days");
-        assert_eq!(a.assistant.draft.text, "7 days");
-        press(&mut a, KeyCode::Esc);
-        assert!(a.assistant.draft.is_empty());
-        // `o`, `t`, a digit with an answer: commands, unless `r` says "I'm writing".
-        assert_eq!(ch(&mut a, 'r'), Action::None);
-        type_text(&mut a, "ok, 2 it is");
-        assert_eq!(a.assistant.draft.text, "ok, 2 it is");
-        assert_eq!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantAnswer {
-                id: 1,
-                text: "ok, 2 it is".into(),
-                force: false
-            }
-        );
-    }
-
-    #[test]
-    fn enter_sends_typed_text_over_suggestion() {
-        let mut a = card_app();
-        ch(&mut a, '1');
-        assert_eq!(a.assistant.draft.text, "Run it now");
-        // Typing after a suggestion edits it: what is on the line is what is sent.
-        type_text(&mut a, ", but not on Friday");
-        assert_eq!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantAnswer {
-                id: 1,
-                text: "Run it now, but not on Friday".into(),
-                force: false
-            }
-        );
-        // An empty line sends nothing and says so.
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        assert!(a.status_now(Instant::now()).is_some_and(|s| s.error));
-    }
-
-    #[test]
-    fn esc_returns_to_the_list_with_selection_kept() {
-        let mut a = card_app_with(
-            vec![card_item(1, "held", |_| {})],
-            vec![item(
-                2,
-                "laptop-api refactor",
-                "shop-site",
-                "seo-fixes",
-                "would_reply",
-                "Fix the typos?",
-            )],
-            vec![],
-        );
-        press(&mut a, KeyCode::Down);
-        press(&mut a, KeyCode::Enter);
-        assert!(screen(&a, 120, 34).contains("Fix the typos?"));
-        assert!(
-            !screen(&a, 120, 34).contains("Projects"),
-            "the card, not the list"
-        );
-        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
-        assert_eq!(
-            a.mode,
-            ViewMode::Assistant,
-            "esc leaves the card, not the mode"
-        );
-        let text = screen(&a, 120, 34);
-        assert!(
-            text.contains("Needs you") && text.contains("Projects"),
-            "{text}"
-        );
-        // The cursor is still on item 2.
-        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(2));
-    }
-
-    #[test]
-    fn a_typed_reply_survives_one_esc() {
-        let mut a = card_app();
-        type_text(&mut a, "hold it");
-        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
-        assert!(
-            a.assistant.draft.is_empty(),
-            "the first esc clears the line"
-        );
-        assert!(
-            screen(&a, 120, 34).contains("OK to run it?"),
-            "and the card stays open"
-        );
-        press(&mut a, KeyCode::Esc);
-        let text = screen(&a, 120, 34);
-        assert!(text.contains("Projects"), "the second esc leaves: {text}");
-        assert_eq!(a.mode, ViewMode::Assistant);
-    }
-
-    #[test]
-    fn narrow_terminal_wraps_question_and_keeps_reply_line() {
-        let mut a = card_app();
-        ch(&mut a, '2');
-        let lines = lines_of(&a, 60, 30);
-        assert!(lines.iter().all(|l| l.chars().count() <= 60));
-        let first = row_with(&lines, "Deploy runs migration");
-        assert!(
-            lines[first + 1].contains("years") || lines[first + 1].contains("orders"),
-            "the question wraps onto the next row: {lines:#?}"
-        );
-        let answers: Vec<&String> = lines
-            .iter()
-            .filter(|l| ANSWERS.iter().any(|ans| l.contains(ans)))
-            .collect();
-        assert!(
-            answers.len() >= 2,
-            "three answers need more rows at 60: {answers:?}"
-        );
-        // The reply line stays at the bottom: only its rule and the footer are under it.
-        let reply = row_with(&lines, "❯ Hold until Monday");
-        assert_eq!(reply, lines.len() - 3, "{lines:#?}");
-        assert!(lines
-            .iter()
-            .take(reply)
-            .any(|l| l.contains("If you don't answer")));
-    }
-
-    #[test]
-    fn a_no_store_item_says_its_text_is_not_kept() {
-        let item = card_item(1, "held", |v| {
-            v["text_stored"] = json!(false);
-            v["question"] = Value::Null;
-            v["suggested_answers"] = json!([]);
-            v["reason"] = json!("");
-            v["name"] = json!("");
-        });
-        let mut a = card_app_with(vec![item.clone()], vec![], vec![]);
-        press(&mut a, KeyCode::Enter);
-        let text = screen(&a, 120, 34);
-        assert!(
-            text.contains("(text isn't kept for this profile)"),
-            "{text}"
-        );
-        assert!(!text.contains("OK to run it?"));
-        assert!(
-            !text.contains("Why it came to you"),
-            "no reason to show when none is kept: {text}"
-        );
-        // GET items/{id} may bring the live question: it replaces the placeholder, and the
-        // answers typed still go to the same item.
-        let mut live = item;
-        live["question"] = json!("Which region should the deploy go to?");
-        a.assistant_card_loaded(CardFetched {
-            id: 1,
-            item: Some(fetched_item(live)),
-            recent: vec![],
-        });
-        let text = screen(&a, 120, 34);
-        assert!(
-            text.contains("Which region should the deploy go to?"),
-            "{text}"
-        );
-        assert!(!text.contains("text isn't kept"), "{text}");
-        // The session moved on: no live question, so the placeholder stays.
-        let mut a = card_app_with(
-            vec![card_item(1, "held", |v| {
-                v["text_stored"] = json!(false);
-                v["question"] = Value::Null;
-            })],
-            vec![],
-            vec![],
-        );
-        press(&mut a, KeyCode::Enter);
-        a.assistant_card_loaded(CardFetched {
-            id: 1,
-            item: None,
-            recent: vec![],
-        });
-        assert!(screen(&a, 120, 34).contains("(text isn't kept for this profile)"));
-    }
-
-    #[test]
-    fn a_stored_item_with_no_question_names_its_stall_not_a_missing_store() {
-        let item = card_item(1, "held", |v| {
-            v["question"] = Value::Null;
-            v["stall"] = json!("permission");
-        });
-        let mut a = card_app_with(vec![item], vec![], vec![]);
-        press(&mut a, KeyCode::Enter);
-        let text = screen(&a, 120, 34);
-        assert!(text.contains("Needs a permission"), "{text}");
-        assert!(!text.contains("Projects"), "the card, not the list: {text}");
-        assert!(!text.contains("text isn't kept"), "{text}");
-    }
-
-    #[test]
-    fn recent_shows_the_last_lines_with_the_ask_marked() {
-        use crate::fleet::view::assistant::Act;
-        let mut a = card_app();
-        let act = |at_min: u64, text: &str, item_id: Option<i64>, by_owner: bool| Act {
-            at: NOW - at_min * 60_000,
-            text: text.into(),
-            item_id,
-            by_owner,
-        };
-        // Newest first, as the route gives them; seven of them, five are shown.
-        let recent = vec![
-            act(
-                12,
-                "Held for you: Deploy runs migration 0042",
-                Some(1),
-                false,
-            ),
-            act(20, "You took this session over", None, true),
-            act(30, "Answered \"yes\"", Some(9), false),
-            act(40, "line four", None, false),
-            act(50, "line five", None, false),
-            act(60, "line six (cut)", None, false),
-            act(70, "line seven (cut)", None, false),
-        ];
-        a.assistant_card_loaded(CardFetched {
-            id: 1,
-            item: None,
-            recent,
-        });
-        let lines = lines_of(&a, 120, 34);
-        let recent_at = row_with(&lines, "Recent");
-        let ask = row_with(&lines, "▸");
-        assert!(ask > recent_at);
-        assert!(lines[ask].contains("Held for you: Deploy runs migration 0042"));
-        let text = lines.join("\n");
-        assert!(!text.contains("cut"), "only the last five: {text}");
-        let owner = &lines[row_with(&lines, "You took this session over")];
-        assert!(owner.contains("you"), "{owner}");
-        let session = &lines[row_with(&lines, "line five")];
-        assert!(session.contains("assistant"), "{session}");
-        // Oldest first, so the ask (the newest) is the last of them.
-        assert!(row_with(&lines, "line five") < row_with(&lines, "line four"));
-        assert!(row_with(&lines, "line four") < ask);
-        assert_eq!(text.matches('▸').count(), 1, "one ask is marked");
-    }
-
-    #[test]
-    fn o_opens_the_session_and_t_takes_it_over_from_the_card() {
-        let mut a = card_app();
-        let Action::Attach(s) = ch(&mut a, 'o') else {
-            panic!("o opens the session");
-        };
-        assert_eq!(s.info.session_id, "laptop-api refactor");
-        assert_eq!(
-            ch(&mut a, 't'),
-            Action::AssistantDriving {
-                session_id: "laptop-api refactor".into(),
-                on: true
-            }
-        );
-        a.assistant_driving("laptop-api refactor", true);
-        assert_eq!(
-            ch(&mut a, 't'),
-            Action::AssistantDriving {
-                session_id: "laptop-api refactor".into(),
-                on: false
-            }
-        );
-        // Typing a reply, o and t are text.
-        type_text(&mut a, "so");
-        assert_eq!(ch(&mut a, 't'), Action::None);
-        assert_eq!(a.assistant.draft.text, "sot");
-    }
-
-    #[test]
-    fn u_and_w_are_offered_only_for_a_reply_the_assistant_sent() {
-        // Sent, at a level that sends: both shown and working.
-        for (kind, level) in [("handled", "safe"), ("guessed", "autopilot")] {
-            let mut a = sent_card(kind, level);
-            let text = screen(&a, 140, 34);
-            assert!(
-                text.contains("u undo") && text.contains("w wrong"),
-                "{kind}: {text}"
-            );
-            assert_eq!(ch(&mut a, 'u'), Action::AssistantUndo(5), "{kind}");
-            assert_eq!(ch(&mut a, 'w'), Action::None);
-            assert!(
-                screen(&a, 140, 34).contains("what was wrong with shop-app · checkout-v2"),
-                "w asks what was wrong"
-            );
-            type_text(&mut a, "wrong region");
-            assert_eq!(
-                press(&mut a, KeyCode::Enter),
-                Action::AssistantWrong {
-                    id: 5,
-                    text: Some("wrong region".into())
-                }
-            );
-            assert!(
-                screen(&a, 140, 34).contains("OK to run it?"),
-                "still on the card"
-            );
-        }
-        // Not sent (a held item) or not at a sending level: neither offered, and the letters
-        // are just text. (A shadow reply has `k`/`w` but no `u`: below.)
-        let mut held = card_app();
-        let mut shadow_level = sent_card("handled", "shadow");
-        for a in [&mut held, &mut shadow_level] {
-            let text = screen(a, 140, 34);
-            assert!(
-                !text.contains("u undo") && !text.contains("w wrong"),
-                "{text}"
-            );
-            assert_eq!(ch(a, 'u'), Action::None);
-            assert_eq!(ch(a, 'w'), Action::None);
-            assert_eq!(ch(a, 'k'), Action::None);
-            assert_eq!(a.assistant.draft.text, "uwk", "typed, not run");
-        }
-    }
-
-    #[test]
-    fn k_keeps_a_sent_reply_and_calls_a_would_reply_right() {
-        for (kind, level) in [("handled", "safe"), ("guessed", "autopilot")] {
-            let mut a = sent_card(kind, level);
-            let text = screen(&a, 140, 34);
-            assert!(text.contains("k keep"), "{kind}: {text}");
-            assert_eq!(ch(&mut a, 'k'), Action::AssistantConfirm(5), "{kind}");
-        }
-        // A shadow reply: right or wrong by hand, nothing to undo.
-        let mut shadow = card_app_with(
-            vec![card_item(1, "would_reply", |v| v["reply"] = json!("yes"))],
-            vec![],
-            vec![],
-        );
-        press(&mut shadow, KeyCode::Enter);
-        let text = screen(&shadow, 140, 34);
-        assert!(
-            text.contains("k would've been right")
-                && text.contains("w wrong")
-                && !text.contains("u undo"),
-            "{text}"
-        );
-        assert_eq!(ch(&mut shadow, 'u'), Action::None);
-        shadow.assistant.draft.clear();
-        assert_eq!(ch(&mut shadow, 'k'), Action::AssistantConfirm(1));
-        assert_eq!(ch(&mut shadow, 'w'), Action::None);
-        type_text(&mut shadow, "A is cheaper");
-        assert_eq!(
-            press(&mut shadow, KeyCode::Enter),
-            Action::AssistantWrong {
-                id: 1,
-                text: Some("A is cheaper".into())
-            }
-        );
-        // In the list, `k` on an item under the cursor does the same; on a held item it says so.
-        let mut list = mode_app();
-        assert_eq!(ch(&mut list, 'k'), Action::None, "the first row is held");
-        press(&mut list, KeyCode::Down);
-        assert_eq!(ch(&mut list, 'k'), Action::AssistantConfirm(2));
-    }
-
-    #[test]
-    fn x_on_a_project_dismisses_its_suggestion() {
-        let mut a = mode_app();
-        // Down past the items and the handled line to shop-app (no suggestion), then homelab.
-        for _ in 0..3 {
-            press(&mut a, KeyCode::Down);
-        }
-        assert_eq!(ch(&mut a, 'x'), Action::None, "shop-app has none");
-        press(&mut a, KeyCode::Down);
-        assert_eq!(
-            ch(&mut a, 'x'),
-            Action::AssistantDismissSuggestion {
-                profile: "default".into(),
-                project: "homelab".into()
-            }
-        );
-    }
-
-    #[test]
-    fn figures_say_what_is_unreviewed() {
-        let p = project(
-            "default",
-            "homelab",
-            "safe",
-            "relaxed",
-            figures(json!({"sent": 11, "kept": 4, "unreviewed": 7})),
-        );
-        assert_eq!(
-            crate::fleet::view::assistant::figures_text(&p),
-            "11 sent · 4 kept · 7 unreviewed"
-        );
-    }
-
-    #[test]
-    fn a_409_on_the_card_asks_and_only_y_sends_anyway() {
-        let mut a = card_app();
-        let now = Instant::now();
-        ch(&mut a, '1');
-        let Action::AssistantAnswer { id, text, force } = press(&mut a, KeyCode::Enter) else {
-            panic!("enter sends");
-        };
-        assert!(!force);
-        a.assistant_conflict(id, text.clone(), "the session has moved on".into(), now);
-        assert!(a.assistant.confirming());
-        let screen_text = screen(&a, 140, 34);
-        assert!(
-            screen_text.contains("y to send anyway")
-                && screen_text.contains("the session has moved on"),
-            "{screen_text}"
-        );
-        assert!(screen_text.contains("OK to run it?"), "on the card");
-        // Enter never confirms; neither do other keys.
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        assert_eq!(ch(&mut a, '2'), Action::None);
-        assert!(a.assistant.confirming());
-        assert_eq!(
-            ch(&mut a, 'y'),
-            Action::AssistantAnswer {
-                id: 1,
-                text,
-                force: true
-            }
-        );
-        assert!(!a.assistant.confirming());
-        // `n` and esc cancel, and the card stays open.
-        for key in [KeyCode::Char('n'), KeyCode::Esc] {
-            a.assistant_conflict(
-                1,
-                "Run it now".into(),
-                "the session has moved on".into(),
-                now,
-            );
-            assert!(a.assistant.confirming());
-            assert_eq!(press(&mut a, key), Action::None);
-            assert!(!a.assistant.confirming());
-            assert!(screen(&a, 140, 34).contains("OK to run it?"), "{key:?}");
-        }
-        // A reply being typed on the card is never taken over by a late question.
-        type_text(&mut a, "something else");
-        a.assistant_conflict(
-            1,
-            "Run it now".into(),
-            "the session has moved on".into(),
-            now,
-        );
-        assert!(!a.assistant.confirming());
-        assert_eq!(a.assistant.draft.text, "something else");
-        assert!(a
-            .status_now(now)
-            .is_some_and(|s| s.error && s.text.contains("the session has moved on")));
-    }
-
-    #[test]
-    fn the_cards_footer_lists_its_keys() {
-        let a = card_app();
-        let lines = lines_of(&a, 140, 34);
-        let foot = lines.last().unwrap();
-        assert!(
-            foot.contains("enter send")
-                && foot.contains("o open")
-                && foot.contains("t take over")
-                && foot.contains("esc back"),
-            "{foot}"
-        );
-        let hint = &lines[row_with(&lines, "❯")];
-        assert!(hint.contains("your answer, or 1-3"), "{hint}");
-    }
-
-    #[test]
-    fn up_and_down_move_within_a_multi_line_reply_in_the_mode() {
-        // `r` in the list, and the card's reply line: the arrows act on the reply, not on the
-        // list prompt (which is empty and untouched).
-        let mut list = mode_app();
-        ch(&mut list, 'r');
-        let mut card = card_app();
-        type_text(&mut card, "one");
-        for a in [&mut list, &mut card] {
-            a.assistant.draft.set("one\ntwo");
-            assert_eq!(a.assistant.draft.cursor, 7);
-            press(a, KeyCode::Up);
-            assert_eq!(a.assistant.draft.cursor, 3, "up went to the first line");
-            press(a, KeyCode::Down);
-            assert_eq!(a.assistant.draft.cursor, 7, "and down to the second");
-            assert!(a.input.is_empty() && a.input.cursor == 0);
-        }
-    }
-
-    #[test]
-    fn an_image_cannot_be_pasted_into_a_reply_in_the_mode() {
-        for mut a in [
-            {
-                let mut a = mode_app();
-                ch(&mut a, 'r');
-                a
-            },
-            card_app(),
-        ] {
-            type_text(&mut a, "see");
-            let (draft, input) = (a.assistant.draft.clone(), a.input.clone());
-            a.add_image(std::path::PathBuf::from("/tmp/shot.png"), Instant::now());
-            assert_eq!(a.assistant.draft, draft, "no [Image #n] in the reply");
-            assert_eq!(a.input, input, "none in the list prompt either");
-            let st = a.status_now(Instant::now()).expect("said why");
-            assert!(st.error && st.text.contains("image"), "{}", st.text);
-        }
-    }
-
-    #[test]
-    fn pasted_text_goes_into_the_cards_reply_line() {
-        let mut a = card_app();
-        a.paste("use region B", Instant::now());
-        assert_eq!(a.assistant.draft.text, "use region B");
-        assert!(a.input.is_empty());
-    }
-
-    #[test]
-    fn leaving_the_mode_closes_the_card_and_drops_its_reply() {
-        let mut a = card_app();
-        type_text(&mut a, "half a reply");
-        ctrl_s(&mut a);
-        assert_eq!(a.mode, ViewMode::State);
-        assert!(a.assistant.draft.is_empty());
-        for _ in 0..3 {
-            ctrl_s(&mut a);
-        }
-        let text = screen(&a, 120, 34);
-        assert!(
-            text.contains("Projects"),
-            "back on the list, not the card: {text}"
-        );
-    }
-
-    #[test]
-    fn the_card_asks_for_its_item_once() {
-        let mut a = card_app();
-        let req = a
-            .assistant_card_wanted()
-            .expect("a fetch for the open card");
-        assert_eq!(req.id, 1);
-        assert_eq!(req.session_id, "laptop-api refactor");
-        assert_eq!(req.profile.as_deref(), Some("default"));
-        assert!(a.assistant_card_wanted().is_none(), "once");
-        // Not for a card that is not open, and a late answer for another card is ignored.
-        press(&mut a, KeyCode::Esc);
-        assert!(a.assistant_card_wanted().is_none());
-        a.assistant_card_loaded(CardFetched {
-            id: 1,
-            item: None,
-            recent: vec![],
-        });
-        press(&mut a, KeyCode::Enter);
-        assert!(
-            a.assistant_card_wanted().is_some(),
-            "a fresh card fetches afresh"
-        );
-    }
-
-    #[test]
-    fn an_item_that_is_gone_says_so_and_esc_still_goes_back() {
-        let mut a = card_app();
-        load(&mut a, overview(vec![], vec![], vec![]), vec![]);
-        let text = screen(&a, 120, 34);
-        assert!(
-            text.contains("no longer open") || text.contains("moved on"),
-            "{text}"
-        );
-        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
-        assert!(screen(&a, 120, 34).contains("Projects"));
-    }
-
-    // ---- the card: fix round 1 ----
-
-    /// A card on a handled item the server has already resolved.
-    fn resolved_card() -> App {
-        let item = card_item(5, "handled", |v| {
-            v["level"] = json!("safe");
-            v["reply"] = json!("Run it now");
-            v["resolution"] = json!("answered");
-        });
-        let mut a = card_app_with(vec![], vec![], vec![item]);
-        press(&mut a, KeyCode::Enter);
-        press(&mut a, KeyCode::Down);
-        press(&mut a, KeyCode::Enter);
-        a
-    }
-
-    #[test]
-    fn enter_on_a_resolved_item_keeps_the_reply_and_sends_nothing() {
-        let mut a = resolved_card();
-        assert!(screen(&a, 120, 34).contains("OK to run it?"), "on the card");
-        type_text(&mut a, "hello there");
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        assert_eq!(
-            a.assistant.draft.text, "hello there",
-            "the words are still there"
-        );
-        let st = a.status_now(Instant::now()).expect("said why");
-        assert!(
-            st.error && st.text.contains("already resolved"),
-            "{}",
-            st.text
-        );
-    }
-
-    #[test]
-    fn enter_after_the_item_was_resolved_elsewhere_keeps_the_reply() {
-        let now = Instant::now();
-        // Resolved elsewhere and now listed as handled with its resolution.
-        let mut a = card_app();
-        type_text(&mut a, "use region B");
-        let done = card_item(1, "handled", |v| {
-            v["level"] = json!("safe");
-            v["resolution"] = json!("answered");
-        });
-        load(&mut a, overview(vec![], vec![], vec![done]), vec![]);
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        assert_eq!(a.assistant.draft.text, "use region B");
-        assert!(a.status_now(now).is_some_and(|s| s.error));
-        // Or gone from the lists altogether.
-        let mut a = card_app();
-        type_text(&mut a, "use region B");
-        load(&mut a, overview(vec![], vec![], vec![]), vec![]);
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        assert_eq!(a.assistant.draft.text, "use region B");
-        assert!(a.status_now(now).is_some_and(|s| s.error));
-    }
-
-    #[test]
-    fn a_refused_answer_puts_the_words_back() {
-        use super::super::{answer_failed, Msg};
-        // A refusal that is no question comes as the error and then the words.
-        let e = refused(409, "that item is already resolved");
-        let mut msgs = answer_failed(1, "Run it now".into(), false, &e);
-        assert!(matches!(
-            msgs.remove(0),
-            Msg::Done { error: true, text, .. } if text.contains("already resolved")
-        ));
-        let Msg::AssistantRestore { id, text } = msgs.remove(0) else {
-            panic!("the words come back");
-        };
-        assert_eq!((id, text.as_str()), (1, "Run it now"));
-        assert!(msgs.is_empty());
-        // A question keeps the words in the question instead.
-        let moved = "the session has moved on: send with \"force\": true to answer anyway";
-        let msgs = answer_failed(1, "Run it now".into(), false, &refused(409, moved));
-        assert!(matches!(msgs.as_slice(), [Msg::AssistantConflict { .. }]));
-
-        // On the card the words return to the reply line...
-        let mut a = card_app();
-        ch(&mut a, '1');
-        assert!(matches!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantAnswer { .. }
-        ));
-        assert!(a.assistant.draft.is_empty());
-        a.assistant_restore(1, "Run it now".into());
-        assert_eq!(a.assistant.draft.text, "Run it now");
-        assert!(screen(&a, 120, 34).contains("❯ Run it now"));
-        // ...unless something else is typed by then, or another card is open.
-        a.assistant_restore(1, "late".into());
-        assert_eq!(a.assistant.draft.text, "Run it now", "typed text wins");
-        let mut other = card_app();
-        other.assistant_restore(2, "not this card's".into());
-        assert!(other.assistant.draft.is_empty());
-
-        // From the list, the reply is back in its box.
-        let mut a = mode_app();
-        ch(&mut a, 'r');
-        type_text(&mut a, "use region B");
-        assert!(matches!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantAnswer { id: 1, .. }
-        ));
-        assert!(!a.assistant.composing() && a.assistant.draft.is_empty());
-        a.assistant_restore(1, "use region B".into());
-        assert!(a.assistant.composing());
-        assert_eq!(a.assistant.draft.text, "use region B");
-        assert!(screen(&a, 120, 30).contains("use region B"));
-        assert_eq!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantAnswer {
-                id: 1,
-                text: "use region B".into(),
-                force: false
-            }
-        );
-    }
-
-    #[test]
-    fn a_late_409_for_another_item_while_a_card_is_open_is_an_error_not_a_question() {
-        let mut a = card_app();
-        let now = Instant::now();
-        a.assistant_conflict(
-            2,
-            "elsewhere".into(),
-            "the session has moved on".into(),
-            now,
-        );
-        assert!(!a.assistant.confirming());
-        let st = a.status_now(now).expect("said so");
-        assert!(
-            st.error && st.text.contains("the session has moved on"),
-            "{}",
-            st.text
-        );
-        // For the card's own item it asks, and the question shows the words it would send.
-        a.assistant_conflict(
-            1,
-            "Run it now".into(),
-            "the session has moved on".into(),
-            now,
-        );
-        assert!(a.assistant.confirming());
-        let foot = lines_of(&a, 160, 34).pop().unwrap();
-        assert!(
-            foot.contains("\"Run it now\"") && foot.contains("y to send anyway"),
-            "{foot}"
-        );
-        // A long answer is cut to fit the line, the question still readable.
-        ch(&mut a, 'n');
-        let long = "x".repeat(300);
-        a.assistant_conflict(1, long, "the session has moved on".into(), now);
-        let foot = lines_of(&a, 160, 34).pop().unwrap();
-        assert!(
-            foot.contains('…') && foot.contains("y to send anyway"),
-            "{foot}"
-        );
-        assert!(foot.chars().count() <= 160);
-    }
-
-    /// The card opened on a short terminal, with a long history under it.
-    fn tall_card() -> App {
-        use crate::fleet::view::assistant::Act;
-        let mut a = card_app();
-        let recent = (0..5)
-            .map(|n| Act {
-                at: NOW - (n + 1) * 60_000,
-                text: format!("history line {n}"),
-                item_id: (n == 0).then_some(1),
-                by_owner: false,
-            })
-            .collect();
-        a.assistant_card_loaded(CardFetched {
-            id: 1,
-            item: None,
-            recent,
-        });
-        a.width = 60;
-        a.page = crate::fleet::view::ui::hit(
-            &a,
-            ratatui::layout::Rect::new(0, 0, 60, 17),
-            Instant::now(),
-            NOW,
-        )
-        .list_rows()
-        .saturating_sub(1)
-        .max(1);
-        a
-    }
-
-    #[test]
-    fn page_keys_scroll_the_card_and_the_reply_line_stays_put() {
-        let mut a = tall_card();
-        let top = lines_of(&a, 60, 17);
-        assert!(top.iter().any(|l| l.contains("shop-app · checkout-v2")));
-        assert!(
-            !top.iter().any(|l| l.contains("history line 0")),
-            "the end of the card doesn't fit: {top:#?}"
-        );
-        assert_eq!(press(&mut a, KeyCode::PageDown), Action::None);
-        let first = lines_of(&a, 60, 17);
-        assert!(!first.iter().any(|l| l.contains("shop-app · checkout-v2")));
-        // To the end: the ask is there, and it stops (more presses change nothing).
-        for _ in 0..6 {
-            press(&mut a, KeyCode::PageDown);
-        }
-        let end = lines_of(&a, 60, 17);
-        assert!(end
-            .iter()
-            .any(|l| l.contains("▸") && l.contains("history line 0")));
-        press(&mut a, KeyCode::PageDown);
-        assert_eq!(lines_of(&a, 60, 17), end);
-        // The reply line (and its rule and footer) are where they were.
-        assert_eq!(row_with(&end, "❯"), row_with(&top, "❯"));
-        assert_eq!(row_with(&end, "❯"), end.len() - 3);
-        // PageUp comes back to the top.
-        for _ in 0..7 {
-            press(&mut a, KeyCode::PageUp);
-        }
-        assert_eq!(lines_of(&a, 60, 17), top);
-        // A single row at a time with the arrows; a typed reply is untouched by it.
-        type_text(&mut a, "hold");
-        press(&mut a, KeyCode::Down);
-        assert_eq!(a.assistant.card_scroll(), 1);
-        press(&mut a, KeyCode::Up);
-        assert_eq!(a.assistant.card_scroll(), 0);
-        assert_eq!(a.assistant.draft.text, "hold");
-    }
-
-    #[test]
-    fn the_mouse_wheel_scrolls_the_card_not_the_list_under_it() {
-        use crossterm::event::MouseEventKind;
-        let mut a = tall_card();
-        let now = Instant::now();
-        let wheel = |a: &mut App, kind| {
-            a.handle_mouse(kind, crate::fleet::view::app::Pointer::Nothing, now);
-        };
-        wheel(&mut a, MouseEventKind::ScrollDown);
-        assert_eq!(a.assistant.card_scroll(), 1);
-        wheel(&mut a, MouseEventKind::ScrollDown);
-        assert_eq!(a.assistant.card_scroll(), 2);
-        wheel(&mut a, MouseEventKind::ScrollUp);
-        wheel(&mut a, MouseEventKind::ScrollUp);
-        wheel(&mut a, MouseEventKind::ScrollUp);
-        assert_eq!(a.assistant.card_scroll(), 0, "not below the top");
-        // Back on the list the cursor is where the card found it.
-        press(&mut a, KeyCode::Esc);
-        assert_eq!(ch(&mut a, 'x'), Action::AssistantDismiss(1));
-    }
-
-    #[test]
-    fn esc_after_r_with_an_empty_line_ends_the_writing_and_commands_work_again() {
-        let mut a = card_app();
-        ch(&mut a, 'r');
-        ch(&mut a, 'a');
-        press(&mut a, KeyCode::Backspace);
-        assert!(a.assistant.draft.is_empty());
-        // `o` is text while writing.
-        ch(&mut a, 'o');
-        assert_eq!(a.assistant.draft.text, "o");
-        press(&mut a, KeyCode::Backspace);
-        // The first esc ends the writing; the card stays.
-        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
-        assert!(screen(&a, 120, 34).contains("OK to run it?"));
-        assert!(matches!(ch(&mut a, 'o'), Action::Attach(_)));
-        // And the next leaves.
-        press(&mut a, KeyCode::Esc);
-        assert!(screen(&a, 120, 34).contains("Projects"));
-    }
-
-    #[test]
-    fn ctrl_v_on_the_card_asks_for_an_image_that_is_then_refused() {
-        let mut a = card_app();
-        type_text(&mut a, "see");
-        let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
-        assert_eq!(a.handle_key(ctrl_v, Instant::now()), Action::PasteImage);
-        a.add_image(std::path::PathBuf::from("/tmp/shot.png"), Instant::now());
-        assert_eq!(
-            a.assistant.draft.text, "see",
-            "no [Image #n] in the reply line"
-        );
-        assert!(a.input.is_empty());
-        let st = a.status_now(Instant::now()).expect("said why");
-        assert!(st.error && st.text.contains("image"), "{}", st.text);
+        ctrl(&mut a, 'n');
+        assert_eq!(rendered(&a, w, h), rendered(&plain, w, h));
     }
 }
 
@@ -3920,9 +1547,209 @@ fn moving_row_shows_step() {
     let (x, y) = find(&buf, "moving → mini-2");
     assert_eq!(
         buf[(x, y)].fg,
-        rgb(0xff, 0xc1, 0x07),
-        "a detail is a warning"
+        rgb(0xb1, 0xb9, 0xf9),
+        "progress under way is busy, not a warning"
     );
+}
+
+/// `api refactor` (on the laptop, this machine) with `m` as its move, held by `machine`.
+fn with_move(a: &mut App, machine: &str, m: Option<crate::fleet::proto::Moving>) {
+    let mut snap = a.snap.clone();
+    let s = snap
+        .sessions
+        .iter_mut()
+        .find(|s| s.info.session_id == "laptop-api refactor")
+        .unwrap();
+    s.machine = machine.into();
+    s.info.moving = m;
+    a.set_snapshot(snap);
+}
+
+fn listed(a: &App, id: &str) -> FleetSession {
+    a.snap
+        .sessions
+        .iter()
+        .find(|s| s.info.session_id == id)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn machine_column_shows_both_ends_while_moving() {
+    use crate::fleet::proto::MoveStep;
+    let mut a = movable();
+    let mut m = moving("mini-1", MoveStep::Downloading);
+    m.detail = Some("40% (20/50 MiB)".into());
+    with_move(&mut a, "laptop", Some(m));
+    let shown = screen(&a, 140, 30);
+    let row = shown.lines().find(|l| l.contains("api refactor")).unwrap();
+    assert!(row.contains("laptop → mini-1"), "{row}");
+    assert!(
+        row.contains("moving → mini-1 · downloading · 40% (20/50 MiB)"),
+        "{row}"
+    );
+    // Landed: just the machine it is on.
+    with_move(&mut a, "mini-1", Some(moving("mini-1", MoveStep::Running)));
+    let shown = screen(&a, 140, 30);
+    let row = shown.lines().find(|l| l.contains("api refactor")).unwrap();
+    assert!(!row.contains("laptop →"), "{row}");
+    assert!(row.contains("moved from laptop"), "{row}");
+    assert!(row.trim_end().contains("mini-1"), "{row}");
+}
+
+#[test]
+fn opening_a_moving_session_waits_and_opens_it_on_its_new_machine() {
+    use super::app::Action;
+    use crate::fleet::proto::MoveStep;
+    let mut a = movable();
+    with_move(&mut a, "laptop", Some(moving("mini-1", MoveStep::Packing)));
+    a.select(&RowId::session("laptop-api refactor"));
+    let now = Instant::now();
+    // Not opened on this machine (it runs `claude attach` here otherwise).
+    assert_eq!(
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now),
+        Action::None
+    );
+    let text = a.status_now(now).expect("says why").text.clone();
+    assert_eq!(
+        text,
+        "api refactor is moving to mini-1 · packing: opens there once it is running · esc stops waiting"
+    );
+    assert!(a.take_pending_attach(now).is_none());
+    // The status follows the move.
+    let mut m = moving("mini-1", MoveStep::Downloading);
+    m.detail = Some("40%".into());
+    with_move(&mut a, "laptop", Some(m));
+    assert!(a.take_pending_attach(now).is_none());
+    let text = a.status_now(now).unwrap().text.clone();
+    assert!(text.contains("· downloading · 40%: opens there"), "{text}");
+    // Committed, not running yet: still waiting (a long move has no time limit).
+    let later = now + super::app::WAIT_OPEN_FOR * 2;
+    with_move(&mut a, "mini-1", Some(moving("mini-1", MoveStep::Resuming)));
+    assert!(a.take_pending_attach(later).is_none());
+    // Running on mini-1: opened there, once.
+    with_move(&mut a, "mini-1", Some(moving("mini-1", MoveStep::Running)));
+    let opened = a
+        .take_pending_attach(later)
+        .expect("opened on its new machine");
+    assert_eq!(opened.machine, "mini-1");
+    assert_eq!(opened.info.session_id, "laptop-api refactor");
+    assert!(a.take_pending_attach(later).is_none(), "once");
+    assert!(a.status_now(later + Duration::from_secs(60)).is_none());
+}
+
+#[test]
+fn a_stale_open_of_a_moving_session_waits_too() {
+    use crate::fleet::proto::MoveStep;
+    let mut a = movable();
+    let stale = listed(&a, "laptop-api refactor");
+    with_move(
+        &mut a,
+        "laptop",
+        Some(moving("mini-1", MoveStep::WindingDown)),
+    );
+    let now = Instant::now();
+    assert!(a.wait_if_moving(&stale, now));
+    assert!(a.status_now(now).unwrap().text.contains("winding down"));
+    // Not moving: opened as usual.
+    assert!(!a.wait_if_moving(&listed(&a, "laptop-SSE:RVRoutes"), now));
+}
+
+#[test]
+fn esc_stops_waiting_for_a_moving_session() {
+    use crate::fleet::proto::MoveStep;
+    let mut a = movable();
+    with_move(
+        &mut a,
+        "laptop",
+        Some(moving("mini-1", MoveStep::Uploading)),
+    );
+    a.select(&RowId::session("laptop-api refactor"));
+    let now = Instant::now();
+    a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+    a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), now);
+    assert_eq!(a.status_now(now).unwrap().text, "stopped waiting for it");
+    with_move(&mut a, "mini-1", Some(moving("mini-1", MoveStep::Running)));
+    assert!(a.take_pending_attach(now).is_none());
+}
+
+#[test]
+fn an_aborted_move_opens_the_session_where_it_is_or_says_why() {
+    use crate::fleet::proto::MoveStep;
+    let now = Instant::now();
+    let mut a = movable();
+    with_move(&mut a, "laptop", Some(moving("mini-1", MoveStep::Cloning)));
+    a.select(&RowId::session("laptop-api refactor"));
+    a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+    with_move(&mut a, "laptop", Some(moving("mini-1", MoveStep::Aborted)));
+    let opened = a.take_pending_attach(now).expect("running: opened here");
+    assert_eq!(opened.machine, "laptop");
+
+    // Failed, and the session is stopped: not opened, the status says why.
+    let mut a = movable();
+    with_move(&mut a, "laptop", Some(moving("mini-1", MoveStep::Cloning)));
+    a.select(&RowId::session("laptop-api refactor"));
+    a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+    let mut failed = moving("mini-1", MoveStep::Failed);
+    failed.error = Some("the clone failed".into());
+    let mut snap = a.snap.clone();
+    let s = snap
+        .sessions
+        .iter_mut()
+        .find(|s| s.info.session_id == "laptop-api refactor")
+        .unwrap();
+    s.info.state = SessionState::Stopped;
+    s.info.moving = Some(failed);
+    a.set_snapshot(snap);
+    assert!(a.take_pending_attach(now).is_none());
+    let st = a.status_now(now).unwrap();
+    assert!(st.error);
+    assert_eq!(st.text, "the move of api refactor failed: the clone failed");
+}
+
+#[test]
+fn a_move_that_closes_an_open_session_waits_to_reopen_it() {
+    use crate::fleet::proto::MoveStep;
+    let now = Instant::now();
+    // The move shows already when the attach ends.
+    let mut a = movable();
+    with_move(
+        &mut a,
+        "laptop",
+        Some(moving("mini-1", MoveStep::WindingDown)),
+    );
+    a.attach_ended(&listed(&a, "laptop-api refactor"), now);
+    assert!(a
+        .status_now(now)
+        .unwrap()
+        .text
+        .contains("is moving to mini-1"));
+    with_move(&mut a, "mini-1", Some(moving("mini-1", MoveStep::Running)));
+    assert_eq!(a.take_pending_attach(now).unwrap().machine, "mini-1");
+
+    // It shows in the next snapshot, a moment later.
+    let mut a = movable();
+    a.attach_ended(&listed(&a, "laptop-api refactor"), now);
+    assert!(a.take_pending_attach(now).is_none());
+    assert!(a.status_now(now).is_none(), "left as usual");
+    with_move(&mut a, "laptop", Some(moving("mini-1", MoveStep::Stopping)));
+    let soon = now + Duration::from_secs(3);
+    assert!(a.take_pending_attach(soon).is_none());
+    assert!(a
+        .status_now(soon)
+        .unwrap()
+        .text
+        .contains("is moving to mini-1"));
+
+    // Long after leaving, a move is not a reason to open it.
+    let mut a = movable();
+    a.attach_ended(&listed(&a, "laptop-api refactor"), now);
+    with_move(&mut a, "laptop", Some(moving("mini-1", MoveStep::Stopping)));
+    let late = now + super::app::LEFT_INTO_MOVE + Duration::from_secs(1);
+    assert!(a.take_pending_attach(late).is_none());
+    assert!(a.status_now(late).is_none());
+    with_move(&mut a, "mini-1", Some(moving("mini-1", MoveStep::Running)));
+    assert!(a.take_pending_attach(late).is_none());
 }
 
 #[test]
@@ -3988,15 +1815,1106 @@ fn a_session_of_an_offline_machine_shows_under_offline_with_its_machine_and_sinc
     assert!(text.contains("2 working"), "{text}");
 }
 
+/// On the offline machine itself nothing on screen calls it offline, and what to run fits.
+#[test]
+fn the_machine_the_view_runs_on_is_not_listed_as_offline() {
+    let mut snap = fleet();
+    snap.machines = vec![machine("mini-04", "mini-04.local", false)];
+    snap.sessions.clear();
+    let mut gone = sess("mini-04", "slack watcher", SessionState::Working, 3600, "");
+    gone.offline_since = Some(NOW - 2 * 3600 * 1000);
+    snap.offline_sessions = vec![gone];
+    for (local, own) in [(Some("mini-04"), true), (None, false)] {
+        let mut a = App::new(local.map(str::to_owned));
+        a.set_snapshot(snap.clone());
+        for w in [80, 120] {
+            let text = screen(&a, w, 30);
+            assert_eq!(text.contains("mini-04 offline"), !own, "{text}");
+            assert_eq!(text.contains("run pooltime agent doctor"), own, "{text}");
+            assert_eq!(text.contains("agent not connected for 2h"), own, "{text}");
+        }
+        let page: String = super::machines::machine_lines(&a, 80, NOW)
+            .iter()
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(page.contains("agent not connected"), own, "{page}");
+        assert_eq!(page.contains("offline"), !own, "{page}");
+    }
+}
+
 #[test]
 fn nothing_is_sent_to_a_session_whose_machine_is_offline() {
+    use super::app::Action;
+    let mut a = App::new(None);
     let mut s = sess("mini-04", "slack watcher", SessionState::Working, 60, "");
-    assert!(matches!(
-        super::refuse_offline(super::app::Action::Stop(s.clone())),
-        Ok(super::app::Action::Stop(_))
-    ));
+    assert_eq!(super::refuse_offline(&Action::Stop(s.clone()), &a), None);
     s.offline_since = Some(NOW);
-    let why = super::refuse_offline(super::app::Action::Stop(s.clone())).unwrap_err();
+    let why = super::refuse_offline(&Action::Stop(s.clone()), &a).unwrap();
     assert!(why.starts_with("mini-04 is offline"), "{why}");
-    assert!(super::refuse_offline(super::app::Action::Reply(s, "hi".into(), vec![])).is_err());
+    a = App::new(Some("mini-04".into()));
+    let why = super::refuse_offline(&Action::Reply(s, "hi".into(), vec![]), &a).unwrap();
+    assert!(why.starts_with("this machine's agent is not"), "{why}");
+}
+
+#[test]
+fn a_session_whose_machine_is_offline_can_be_removed_with_a_server_that_does_it_later() {
+    use super::app::Action;
+    let mut a = App::new(None);
+    let mut s = sess("mini-04", "slack watcher", SessionState::Done, 60, "");
+    s.offline_since = Some(NOW);
+    let why = super::refuse_offline(&Action::Remove(vec![s.clone()]), &a).unwrap();
+    assert!(why.starts_with("mini-04 is offline"), "{why}");
+    let mut snap = fleet();
+    snap.server_capabilities = vec!["remove_away".into()];
+    a.set_snapshot(snap);
+    assert!(super::refuse_offline(&Action::Remove(vec![s.clone()]), &a).is_none());
+    // The first ctrl+x has nothing to stop there; the second removes.
+    s.info.status = Some(crate::fleet::proto::SessionStatus::Busy);
+    let mut snap = fleet();
+    snap.sessions.clear();
+    snap.server_capabilities = vec!["remove_away".into()];
+    snap.offline_sessions = vec![s];
+    let mut a = App::new(None);
+    a.set_snapshot(snap);
+    let now = std::time::Instant::now();
+    let x = || crossterm::event::KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    a.handle_key(KeyEvent::from(KeyCode::Down), now);
+    assert!(matches!(a.handle_key(x(), now), Action::None));
+    assert!(matches!(a.handle_key(x(), now), Action::Remove(v) if v.len() == 1));
+}
+
+#[test]
+fn the_hint_line_shows_a_new_folder_before_enter() {
+    let mut a = app();
+    let mut snap = fleet();
+    snap.server_capabilities = vec![crate::fleet::proto::server_capability::HOME_FOLDER.into()];
+    let m = snap
+        .machines
+        .iter_mut()
+        .find(|m| m.name == "mini-1")
+        .unwrap();
+    m.capabilities
+        .push(crate::fleet::proto::capability::HOME_FOLDER.into());
+    // Two repos and none named: a new folder.
+    m.repos.push(Repo {
+        name: "web".into(),
+        path: "/r/web".into(),
+        project: None,
+    });
+    a.set_snapshot(snap);
+    for c in "@mini-1 sketch an idea".chars() {
+        a.handle_key(
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            Instant::now(),
+        );
+    }
+    let shown = screen(&a, 120, 30);
+    let hint = shown.lines().last().unwrap();
+    assert!(
+        hint.ends_with("on mini-1 (@mention) in a new folder (@home) · ctrl+o"),
+        "{hint}"
+    );
+}
+
+#[test]
+fn a_passing_pointer_is_not_input() {
+    use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+    let mouse = |kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 3,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    assert!(!super::is_input(&mouse(MouseEventKind::Moved)));
+    assert!(super::is_input(&mouse(MouseEventKind::Down(
+        MouseButton::Left
+    ))));
+    assert!(super::is_input(&mouse(MouseEventKind::Drag(
+        MouseButton::Left
+    ))));
+    assert!(super::is_input(&mouse(MouseEventKind::ScrollDown)));
+    assert!(super::is_input(&Event::Key(KeyEvent::new(
+        KeyCode::Char('j'),
+        KeyModifiers::NONE
+    ))));
+    assert!(!super::is_input(&Event::FocusGained));
+}
+
+/// `mini-1`'s update to 1.71.0 failed (or it never came back), and two machines wait.
+fn with_failed_update(offline: bool) -> Snapshot {
+    use crate::fleet::proto::{RolloutStatus, UpdateProblem, OFFLINE_SINCE_UPDATE};
+    let mut snap = fleet();
+    snap.machines.push(machine("mini-2", "mini-2.local", true));
+    for m in &mut snap.machines {
+        m.pooltime_version = Some("1.70.0".into());
+        m.cc_version = Some("2.1.333".into());
+        m.load.cores = 10;
+    }
+    let m = snap.machines.iter_mut().find(|m| m.name == "mini-1");
+    m.unwrap().online = !offline;
+    let why = "1.71.0 did not work here: the fleet server took no report from it for 3 minutes; \
+               still on 1.70.0";
+    let r = RolloutStatus {
+        target: "1.71.0".into(),
+        stopped: Some("mini-1".into()),
+        why: Some(if offline { OFFLINE_SINCE_UPDATE } else { why }.into()),
+        away: offline,
+        ..Default::default()
+    };
+    let waiting = vec!["laptop".into(), "mini-2".into()];
+    snap.update_problem = UpdateProblem::of(&r, &snap.machines, waiting);
+    snap
+}
+
+fn machines_page(a: &App, width: usize) -> Vec<String> {
+    let lines = super::machines::machine_lines(a, width, NOW);
+    lines.iter().map(|l| l.to_string()).collect()
+}
+
+#[test]
+fn a_failed_update_is_said_once_with_what_to_do() {
+    let line = |a: &App, w: u16, has: &str| {
+        let s = screen(a, w, 30);
+        let l: Vec<&str> = s.lines().filter(|l| l.contains(has)).collect();
+        assert_eq!(l.len(), 1, "{s}");
+        l[0].trim().to_owned()
+    };
+    let mut a = app();
+    a.set_snapshot(with_failed_update(false));
+    assert_eq!(
+        line(&a, 120, "mini-1:"),
+        "mini-1: update to 1.71.0 failed, still on 1.70.0 · 2 other machines wait · run pooltime \
+         fleet update to try again"
+    );
+    assert_eq!(
+        line(&a, 80, "mini-1:"),
+        "mini-1: update to 1.71.0 failed, still on 1.70.0 · run pooltime fleet update"
+    );
+    assert_eq!(
+        line(&a, 62, "mini-1:"),
+        "mini-1: update to 1.71.0 failed · run pooltime fleet update"
+    );
+    assert!(line(&a, 60, "failed").contains("…: update to 1.71.0 failed · run"));
+    let page = machines_page(&a, 120).join("\n");
+    assert!(
+        page.contains("update to 1.71.0 failed, still on 1.70.0"),
+        "{page}"
+    );
+    let why = "    the fleet server took no report from it for 3 minutes\n    2 other machines \
+               wait · run pooltime fleet update to try again";
+    assert!(page.contains(why), "{page}");
+    assert_eq!(
+        page.matches("waits for mini-1 to update").count(),
+        2,
+        "{page}"
+    );
+    // It went away in its update: one line says both.
+    a.set_snapshot(with_failed_update(true));
+    for w in [80, 120] {
+        assert!(!screen(&a, w, 30).contains("mini-1 offline"));
+    }
+    assert_eq!(
+        line(&a, 80, "mini-1:"),
+        "mini-1: offline since its update to 1.71.0 · run pooltime agent doctor on it"
+    );
+    let page = machines_page(&a, 80).join("\n");
+    assert!(
+        page.contains("offline since its update to 1.71.0"),
+        "{page}"
+    );
+    let next = "check that it is on, then run pooltime agent doctor on it";
+    assert!(page.contains(next), "{page}");
+    // The view's own machine.
+    let mut own = App::new(Some("mini-1".into()));
+    own.connected = true;
+    own.set_snapshot(with_failed_update(true));
+    for w in [80, 120] {
+        let l = line(&own, w, "since its update");
+        assert!(l.ends_with("1.71.0 · run pooltime agent doctor"), "{l}");
+    }
+}
+
+/// The screens of a failed update as text, to look at: `cargo test failed_update_pictures --
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn failed_update_pictures() {
+    for offline in [false, true] {
+        let mut a = app();
+        a.set_snapshot(with_failed_update(offline));
+        for w in [120, 80] {
+            println!("== list {offline} {w}\n{}", screen(&a, w, 16));
+            println!(
+                "== machines {offline} {w}\n{}",
+                machines_page(&a, w.into()).join("\n")
+            );
+        }
+    }
+}
+
+#[test]
+fn the_machines_screen_shows_open_shells() {
+    let mut a = app();
+    let mut snap = a.snap.clone();
+    snap.ssh_sessions = vec![crate::fleet::proto::SshSessionInfo {
+        machine: "mini-1".into(),
+        from: "machine laptop".into(),
+        since_ms: NOW - 5 * 60_000,
+    }];
+    a.set_snapshot(snap);
+    a.mode = super::model::ViewMode::Machines;
+    let s = screen(&a, 120, 30);
+    let lines: Vec<&str> = s.lines().collect();
+    let mini = lines.iter().position(|l| l.contains("mini-1")).unwrap();
+    let shell = lines
+        .iter()
+        .position(|l| l.contains("ssh from machine laptop · 5m"))
+        .unwrap_or_else(|| panic!("{s}"));
+    assert!(shell > mini, "{s}");
+    // Only under the machine the shell is on.
+    assert_eq!(s.matches("ssh from").count(), 1, "{s}");
+}
+
+/// One machine with `free` of its 1000 GB disk free, and what takes the rest.
+fn with_disk(free: u64) -> App {
+    use crate::fleet::proto::{Cleanup, DiskUse};
+    let mut a = app();
+    let mut snap = a.snap.clone();
+    snap.machines.truncate(1);
+    let m = &mut snap.machines[0];
+    m.online = true;
+    let r = &mut m.resources;
+    r.worktrees.clear();
+    r.disk_total_bytes = Some(1000 << 30);
+    r.disk_free_bytes = Some(free << 30);
+    let used = |name: &str, gb: u64, trimmed: bool| DiskUse {
+        name: name.into(),
+        bytes: gb << 30,
+        trimmed,
+    };
+    r.disk_use = vec![
+        used("Worktrees", 126, true),
+        used("Gradle", 129, true),
+        used("Android emulators", 29, false),
+        used("Claude Code conversations", 20, false),
+        used("Android SDK", 15, false),
+        used("Rust", 2, false),
+        used("Unused", 0, false),
+    ];
+    let gone = |path: &str, hours: u64, mb: u64| Cleanup {
+        at: NOW - hours * 3_600_000,
+        path: path.into(),
+        bytes: mb << 20,
+        reason: "5130 entries not written to for 3 days".into(),
+    };
+    r.cleaned = vec![
+        gone("~/.gradle/caches/build-cache-1", 2, 21 << 10),
+        gone("~/git/app/.claude/worktrees/fix-login", 5, 3174),
+        gone("~/git/app/.claude/worktrees/old", 30, 9 << 10),
+    ];
+    a.set_snapshot(snap);
+    a
+}
+
+#[test]
+fn machines_say_what_takes_the_disk_under_half_free() {
+    let page = machines_page(&with_disk(460), 130);
+    let text = page.join("\n");
+    assert!(page[0].contains("disk 460 GB free (46%)"), "{text}");
+    let at = page.iter().position(|l| l.contains("pooltime clears"));
+    let at = at.unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(
+        page[at..at + 3],
+        [
+            "    pooltime clears  Gradle 129 GB · Worktrees 126 GB",
+            "    pooltime keeps   Android emulators 29 GB · Claude Code conversations 20 GB · \
+             Android SDK 15 GB · Rust 2 GB",
+            "    cleaned 24 GB in 24h · build-cache-1 2h ago (21 GB, 5130 entries not written to \
+             for 3 days)",
+        ]
+    );
+    // Names that don't fit are added up, and the reason goes.
+    let page = machines_page(&with_disk(460), 72);
+    let text = page.join("\n");
+    assert!(
+        text.contains("keeps   Android emulators 29 GB · + 3 smaller 37 GB\n"),
+        "{text}"
+    );
+    assert!(text.contains("build-cache-1 2h ago (21 GB)"), "{text}");
+    assert!(page[at..].iter().all(|l| l.chars().count() <= 72), "{text}");
+}
+
+#[test]
+fn sizes_round_once() {
+    let gb = |v: f64| super::machines::short_bytes((v * f64::from(1 << 30)) as u64);
+    assert_eq!(gb(15.46), "15 GB");
+    assert_eq!(gb(3.1), "3.1 GB");
+    assert_eq!(gb(5.0), "5 GB");
+}
+
+#[test]
+fn a_half_free_disk_adds_no_lines_and_a_full_one_is_amber() {
+    let text = machines_page(&with_disk(500), 130).join("\n");
+    assert!(text.contains("disk 500 GB free"), "{text}");
+    assert!(
+        !text.contains('%') && !text.contains("pooltime clears"),
+        "{text}"
+    );
+    assert!(text.contains("cleaned 24 GB in 24h"), "{text}");
+    // Just under the limits never reads as the limit.
+    let text = machines_page(&with_disk(499), 130).join("\n");
+    assert!(text.contains("free (49%)"), "{text}");
+    let text = machines_page(&with_disk(99), 130).join("\n");
+    assert!(text.contains("disk 99 GB free (9%)"), "{text}");
+
+    let color = |free: u64, has: &str| {
+        let lines = super::machines::machine_lines(&with_disk(free), 130, NOW);
+        let spans = lines.into_iter().flat_map(|l| l.spans);
+        let of: Vec<_> = spans.filter(|s| s.content.contains(has)).collect();
+        assert_eq!(of.len(), 1, "{has}");
+        of[0].style.fg
+    };
+    assert_eq!(color(460, "GB free"), Some(super::ui::GREY));
+    assert_eq!(color(460, "(46%)"), None);
+    assert_eq!(color(460, "Android emulators"), Some(super::ui::GREY));
+    assert_eq!(color(60, "GB free"), Some(super::ui::AMBER));
+    assert_eq!(color(60, "Android emulators"), Some(super::ui::AMBER));
+    assert_eq!(color(60, "Worktrees 126"), Some(super::ui::GREY));
+
+    // Not measured yet, or an older agent.
+    let mut a = with_disk(460);
+    let mut snap = a.snap.clone();
+    snap.machines[0].resources.disk_use.clear();
+    a.set_snapshot(snap);
+    let text = machines_page(&a, 130).join("\n");
+    assert!(
+        !text.contains("pooltime clears") && !text.contains("pooltime keeps"),
+        "{text}"
+    );
+}
+
+/// Two minis and a laptop: one busy, one on an agent too old to say, one offline.
+fn machines_with_usage() -> super::app::App {
+    use crate::fleet::proto::{Usage, UsageGroup};
+    let mut a = app();
+    let mut snap = a.snap.clone();
+    let session = snap
+        .sessions
+        .iter()
+        .find(|s| s.machine == "mini-1")
+        .expect("a session on mini-1")
+        .info
+        .session_id
+        .clone();
+    let group = |kind: &str, detail: &str, cores: f64, gb: u64| UsageGroup {
+        kind: kind.into(),
+        detail: (!detail.is_empty()).then(|| detail.into()),
+        project: Some("app".into()),
+        worktree: Some("nav".into()),
+        cores,
+        mem_bytes: gb << 30,
+        procs: 1,
+        pid: 48211,
+        age_secs: 2100,
+        ..UsageGroup::default()
+    };
+    for m in &mut snap.machines {
+        m.online = true;
+        m.load.cores = 18;
+        m.load.load1 = Some(4.0);
+        m.load.mem_free = Some(0.5);
+        m.resources.mem_total_bytes = Some(64 << 30);
+        m.pooltime_version = Some("1.58.0".into());
+        m.load.usage = None;
+        if m.name == "mini-1" {
+            m.load.load1 = Some(105.4);
+            m.load.usage = Some(Usage {
+                cores: 21.7,
+                secs: 60,
+                other_cores: 1.6,
+                groups: vec![
+                    UsageGroup {
+                        session: Some(session.clone()),
+                        warning: Some("draws on the CPU: started without -gpu host".into()),
+                        ..group("emulator", "driver", 12.5, 2)
+                    },
+                    UsageGroup {
+                        worktree: Some("b".into()),
+                        ..group("gradle daemon", "", 3.0, 5)
+                    },
+                    group("gradle daemon", "", 1.5, 4),
+                    UsageGroup {
+                        session: Some("gone".into()),
+                        left_behind: true,
+                        ..group("emulator", "old", 0.1, 1)
+                    },
+                    group("zsh", "", 0.2, 0),
+                    group("node", "", 0.1, 1),
+                ],
+            });
+        }
+    }
+    a.set_snapshot(snap);
+    a.mode = super::model::ViewMode::Machines;
+    a
+}
+
+#[test]
+fn the_machines_screen_says_what_uses_a_busy_machine() {
+    let a = machines_with_usage();
+    for width in [80, 120] {
+        let s = screen(&a, width, 60);
+        eprintln!("{s}");
+        let at = |what: &str| {
+            s.lines()
+                .position(|l| l.contains(what))
+                .unwrap_or_else(|| panic!("no {what:?} at {width}:\n{s}"))
+        };
+        assert!(
+            s.contains("cpu 21.7/18 cores · load 105 · mem 32/64 GB"),
+            "{s}"
+        );
+        assert!(at("by project  app 17.4 cores 13.0 GB") < at("emulator driver"));
+        // The two daemons are one row, under the emulator that takes more.
+        assert!(at("emulator driver") < at("gradle daemon ×2"));
+        assert!(at("app · 2 worktrees") == at("gradle daemon ×2"));
+        assert_eq!(at("draws on the CPU"), at("emulator driver") + 1);
+        // Ten cores and more keep the columns and the age.
+        let row = s.lines().nth(at("emulator driver")).unwrap();
+        assert!(
+            row.contains("    12.5 cores") && row.trim_end().ends_with(" 35m"),
+            "{s}"
+        );
+        // Small, but left behind: shown, with what stops it.
+        assert_eq!(at("no live session"), at("emulator old"));
+        at("left behind in app · stop it: pooltime ssh mini-1 -- kill 48211");
+        at("+ 2 smaller · 0.3 cores · 1.0 GB");
+        at("1.6 cores           system and everything else");
+        // The others can't say.
+        at("what uses it is not reported by pooltime 1.58.0: update this machine");
+        assert!(s.lines().all(|l| l.chars().count() <= width as usize));
+    }
+}
+
+/// The commonest waste: a finished session's emulator. Its long name never hides that it is done.
+#[test]
+fn a_done_sessions_emulator_says_so_and_how_to_stop_it() {
+    let mut a = machines_with_usage();
+    let mut snap = a.snap.clone();
+    let m = snap
+        .machines
+        .iter()
+        .position(|m| m.name == "mini-1")
+        .unwrap();
+    let groups = &mut snap.machines[m].load.usage.as_mut().unwrap().groups;
+    let id = groups[0].session.clone();
+    // The same session started a daemon, which others use too, and a small shell.
+    for g in groups.iter_mut().filter(|g| g.kind != "emulator") {
+        g.session = id.clone();
+    }
+    for s in snap
+        .sessions
+        .iter_mut()
+        .filter(|s| Some(&s.info.session_id) == id.as_ref())
+    {
+        s.info.name = "a session with quite a long name to cut".into();
+        s.info.state = SessionState::Done;
+        s.info.activity = None;
+    }
+    a.set_snapshot(snap);
+    for width in [80, 120] {
+        let s = screen(&a, width, 60);
+        assert!(s.contains("… (done)"), "{s}");
+        let stop = "its session is done · stop it: pooltime ssh mini-1 -- kill 48211";
+        assert_eq!(s.matches(stop).count(), 1, "{s}");
+    }
+}
+
+/// Several sessions may use one simulator: the row names one still at work, and how it is stopped
+/// is never cut.
+#[test]
+fn a_simulator_says_who_uses_it_and_how_to_shut_it_down() {
+    use crate::fleet::proto::UsageGroup;
+    let device = "81124D84-ABB2-4158-8844-4BC3875B4860";
+    let shown = |ids: &[&str], left_behind: bool, width: u16| {
+        let mut a = machines_with_usage();
+        let mut snap = a.snap.clone();
+        let here = snap.sessions.iter().find(|s| s.machine == "mini-1");
+        let mut s = here.unwrap().clone();
+        for (id, state) in [
+            ("live", SessionState::Working),
+            ("done-1", SessionState::Done),
+            ("done-2", SessionState::Done),
+        ] {
+            s.info.session_id = id.into();
+            s.info.name = format!("web {id}");
+            s.info.state = state;
+            s.info.activity = None;
+            snap.sessions.push(s.clone());
+        }
+        let m = snap.machines.iter_mut().find(|m| m.name == "mini-1");
+        let groups = &mut m.unwrap().load.usage.as_mut().unwrap().groups;
+        *groups = vec![UsageGroup {
+            kind: "ios simulator".into(),
+            detail: Some("iPhone 17".into()),
+            device: Some(device.into()),
+            session: ids.first().map(|s| (*s).to_owned()),
+            shared_with: ids.iter().skip(1).map(|s| (*s).to_owned()).collect(),
+            left_behind,
+            cores: 1.0,
+            mem_bytes: 3 << 30,
+            procs: 200,
+            ..UsageGroup::default()
+        }];
+        a.set_snapshot(snap);
+        let s = screen(&a, width, 60);
+        assert!(s.lines().all(|l| l.chars().count() <= width as usize));
+        s
+    };
+    let stop = format!("xcrun simctl shutdown {device}");
+    for width in [80, 100, 140] {
+        let s = shown(&["done-1", "live"], false, width);
+        assert!(s.contains("web live +1") && !s.contains(&stop), "{s}");
+        let s = shown(&["done-1", "done-2"], false, width);
+        assert!(s.contains("web done-1 +1 (done)"), "{s}");
+        assert!(s.contains("its 2 sessions are done"), "{s}");
+        assert!(s.contains(&stop), "{s}");
+        // One nobody lists may be another profile's.
+        let s = shown(&["done-1", "x"], false, width);
+        assert!(s.contains("web done-1") && !s.contains(&stop), "{s}");
+        let s = shown(&["x", "y"], true, width);
+        assert!(s.contains("no live session") && s.contains(&stop), "{s}");
+        let s = shown(&[], false, width);
+        assert!(s.contains("no session known") && !s.contains(&stop), "{s}");
+    }
+}
+
+#[test]
+fn the_machines_screen_scrolls_to_its_end() {
+    use crossterm::event::KeyCode;
+    let mut a = machines_with_usage();
+    let area = ratatui::layout::Rect::new(0, 0, 100, 20);
+    let hit = crate::fleet::view::ui::hit(&a, area, Instant::now(), NOW);
+    assert!(hit.machines_overflow > 0);
+    a.set_machines_overflow(hit.machines_overflow);
+    let top = screen(&a, 100, 20);
+    assert!(top.contains(" more"), "{top}");
+    assert!(top.contains("↑/↓ to scroll"), "{top}");
+    let key = |a: &mut super::app::App, code| {
+        press(a, code);
+    };
+    key(&mut a, KeyCode::Down);
+    assert_eq!(a.machines_scroll, 1);
+    key(&mut a, KeyCode::End);
+    assert_eq!(a.machines_scroll, hit.machines_overflow);
+    key(&mut a, KeyCode::Down);
+    assert_eq!(a.machines_scroll, hit.machines_overflow);
+    let end = screen(&a, 100, 20);
+    assert!(!end.contains(" more"), "{end}");
+    key(&mut a, KeyCode::Home);
+    assert_eq!(a.machines_scroll, 0);
+    // A taller terminal leaves nothing below.
+    key(&mut a, KeyCode::End);
+    a.set_machines_overflow(0);
+    assert_eq!(a.machines_scroll, 0);
+}
+
+#[test]
+fn an_offline_machine_is_one_line_and_a_new_one_is_measuring() {
+    let mut a = machines_with_usage();
+    let mut snap = a.snap.clone();
+    let last = snap.machines.len() - 1;
+    snap.machines[last].online = false;
+    let name = snap.machines[last].name.clone();
+    for m in &mut snap.machines[..last] {
+        m.load.usage = Some(Default::default());
+    }
+    a.set_snapshot(snap);
+    let s = screen(&a, 100, 60);
+    assert!(s.contains("measuring what uses it…"), "{s}");
+    let lines: Vec<&str> = s.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains(&name) && l.contains("offline"))
+        .unwrap();
+    assert!(lines[at + 1].trim().is_empty(), "{s}");
+}
+
+#[test]
+fn the_automated_group_shows_folded_with_what_is_inside() {
+    let mut a = app();
+    let mut snap = a.snap.clone();
+    snap.server_capabilities = vec!["automated".into()];
+    let auto = |name: &str, state, text: &str| {
+        let mut s = sess("mini-1", name, state, 600, text);
+        s.info.automated = Some(Default::default());
+        s
+    };
+    snap.sessions.extend([
+        auto("item 1", SessionState::Blocked, "asked in the thread"),
+        auto("item 2", SessionState::Working, "fixing"),
+        auto("item 3", SessionState::Done, "fixed"),
+    ]);
+    a.set_snapshot(snap);
+    let text = screen(&a, 120, 40);
+    assert!(
+        text.contains("Automated 3 · 1 waiting · 1 working · 1 completed"),
+        "{text}"
+    );
+    assert!(text.contains(" · 3 automated"), "{text}");
+    assert!(!text.contains("item 1"), "{text}");
+    a.help = true;
+    assert!(screen(&a, 120, 40).contains("opt+a to mark automated"));
+    a.help = false;
+    a.collapsed.clear();
+    let open = screen(&a, 120, 40);
+    assert!(
+        open.contains("item 1") && open.contains("asked in the thread"),
+        "{open}"
+    );
+}
+
+/// A laptop at hand and two minis, one of them with a repo of its own, on a server that starts
+/// sessions on remote machines.
+fn remote_first() -> App {
+    use crate::fleet::proto::{MachineLocation, StartOn};
+    let repo = |name: &str| Repo {
+        name: name.into(),
+        path: format!("/r/{name}"),
+        project: Some(format!("acme/{name}")),
+    };
+    let mut snap = fleet();
+    snap.start_on = Some(StartOn::Remote);
+    snap.machines.truncate(2);
+    snap.machines[0].location = Some(MachineLocation::Local);
+    snap.machines[0].repos = vec![repo("app"), repo("notes")];
+    snap.machines[1].repos = vec![repo("app"), repo("web")];
+    let mut two = snap.machines[1].clone();
+    two.name = "mini-2".into();
+    two.repos = vec![repo("app")];
+    snap.machines.push(two);
+    for m in &mut snap.machines {
+        m.online = true;
+        m.capabilities.push(capability::DISPATCH.into());
+    }
+    snap.sessions.clear();
+    let mut a = app();
+    a.set_snapshot(snap);
+    a
+}
+
+fn typed(a: &mut App, text: &str) {
+    a.input.clear();
+    for c in text.chars() {
+        a.handle_key(
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            Instant::now(),
+        );
+    }
+}
+
+fn press(a: &mut App, code: KeyCode) -> Action {
+    a.handle_key(KeyEvent::new(code, KeyModifiers::NONE), Instant::now())
+}
+
+fn ctrl_o(a: &mut App) {
+    let k = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    a.handle_key(k, Instant::now());
+}
+
+/// Where the next session goes is said the same in the header, the hint and what is sent.
+#[test]
+fn every_place_a_new_session_can_go_is_said_before_enter() {
+    use crate::fleet::proto::{MachineLocation, StartOn};
+    struct Case {
+        what: &'static str,
+        set: fn(&mut crate::fleet::proto::Snapshot),
+        place: Option<&'static str>,
+        text: &'static str,
+        header: &'static str,
+        hint: &'static str,
+        warning: Option<&'static str>,
+        sent: Option<&'static str>,
+    }
+    let base = Case {
+        what: "the default",
+        set: |_| {},
+        place: None,
+        text: "fix it @app",
+        header: "New sessions: @remote",
+        hint: "on @remote → mini-1 in app",
+        warning: None,
+        sent: None,
+    };
+    let cases = [
+        Case {
+            what: "the laptop chosen by location",
+            place: Some("@local"),
+            header: "New sessions: @local (default @remote)",
+            hint: "on @local → laptop in app",
+            sent: Some("@local"),
+            ..base
+        },
+        Case {
+            what: "a machine chosen",
+            place: Some("mini-2"),
+            header: "New sessions: mini-2 (default @remote)",
+            hint: "on mini-2 in app",
+            sent: Some("mini-2"),
+            ..base
+        },
+        Case {
+            what: "a word typed wins over the choice",
+            place: Some("mini-2"),
+            text: "fix it @app @local",
+            header: "New sessions: mini-2 (default @remote)",
+            hint: "on @local → laptop in app",
+            sent: Some("@local"),
+            ..base
+        },
+        Case {
+            what: "a machine typed",
+            text: "fix it @app @laptop",
+            hint: "on laptop (@mention) in app",
+            sent: Some("laptop"),
+            ..base
+        },
+        Case {
+            what: "no remote online",
+            set: |s| s.machines[1..].iter_mut().for_each(|m| m.online = false),
+            header: "New sessions: @remote (none online)",
+            hint: "on laptop (no remote online) in app",
+            warning: Some("no remote machine is online: this starts on laptop"),
+            ..base
+        },
+        Case {
+            what: "no remote has the repo",
+            text: "fix it @notes",
+            hint: "on laptop (no remote can take it) in notes",
+            warning: Some("no remote machine has notes or can clone it: this starts on laptop"),
+            ..base
+        },
+        Case {
+            what: "the choice lacks the repo",
+            place: Some("mini-2"),
+            text: "fix it @web",
+            header: "New sessions: mini-2 (default @remote)",
+            hint: "on @remote → mini-1 (mini-2 can't take it) in web",
+            warning: Some("mini-2 doesn't have web: this starts on mini-1"),
+            ..base
+        },
+        Case {
+            what: "the location chosen lacks the repo",
+            place: Some("@local"),
+            text: "fix it @web",
+            header: "New sessions: @local (default @remote)",
+            hint: "on @remote → mini-1 (no local can take it) in web",
+            warning: Some("no local machine has web or can clone it: this starts on mini-1"),
+            ..base
+        },
+        Case {
+            what: "the choice went offline",
+            set: |s| s.machines[0].online = false,
+            place: Some("@local"),
+            header: "New sessions: @local (default @remote)",
+            hint: "on @remote → mini-1 (no local online) in app",
+            warning: Some("no local machine is online: this starts on mini-1"),
+            ..base
+        },
+        Case {
+            what: "the default is local",
+            set: |s| s.start_on = Some(StartOn::Local),
+            header: "New sessions: @local",
+            hint: "on @local → laptop in app",
+            ..base
+        },
+        Case {
+            what: "the default is any",
+            set: |s| s.start_on = Some(StartOn::Any),
+            header: "New sessions: any machine",
+            hint: "on any machine in app",
+            ..base
+        },
+        Case {
+            what: "an older server",
+            set: |s| s.start_on = None,
+            header: "New sessions: any machine",
+            hint: "on any machine in app",
+            ..base
+        },
+        Case {
+            what: "every machine is local",
+            set: |s| {
+                for m in &mut s.machines {
+                    m.location = Some(MachineLocation::Local);
+                }
+            },
+            header: "New sessions: any machine",
+            hint: "on any machine in app",
+            ..base
+        },
+        base,
+    ];
+    for c in cases {
+        let mut a = remote_first();
+        let mut snap = a.snap.clone();
+        (c.set)(&mut snap);
+        a.set_snapshot(snap);
+        a.place = c.place.map(str::to_owned);
+        typed(&mut a, c.text);
+        let shown = screen(&a, 150, 20);
+        assert!(
+            shown.lines().any(|l| l.ends_with(c.header)),
+            "{}: {shown}",
+            c.what
+        );
+        let last = shown.lines().last().unwrap();
+        assert!(
+            last.ends_with(&format!("{} · ctrl+o", c.hint)),
+            "{}: {last}",
+            c.what
+        );
+        assert_eq!(a.placement_warning().as_deref(), c.warning, "{}", c.what);
+        if let Some(w) = c.warning {
+            assert!(last.contains(w), "{}: {last}", c.what);
+        }
+        // Narrower, the line gives up detail, never overflows.
+        for width in [80, 90, 100, 120] {
+            let narrow = screen(&a, width, 20);
+            let last = narrow.lines().last().unwrap();
+            assert!(last.chars().count() <= width as usize, "{width}: {last}");
+            if let Some(w) = c.warning {
+                assert!(last.contains(w), "{} {width}: {last}", c.what);
+            } else {
+                assert!(last.ends_with(" · ctrl+o"), "{} {width}: {last}", c.what);
+            }
+        }
+        match press(&mut a, KeyCode::Enter) {
+            Action::Dispatch { machine, .. } => {
+                assert_eq!(machine.as_deref(), c.sent, "{}", c.what)
+            }
+            other => panic!("{}: {other:?}", c.what),
+        }
+    }
+}
+
+#[test]
+fn ctrl_o_picks_remote_local_or_a_machine() {
+    let mut a = remote_first();
+    typed(&mut a, "fix it @app");
+    ctrl_o(&mut a);
+    let (rows, at) = a.place_choices().unwrap();
+    let labels: Vec<_> = rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["@remote", "@local", "laptop", "mini-1", "mini-2"]);
+    assert_eq!(at, 0);
+    let shown = screen(&a, 120, 24);
+    for want in [
+        "❯ @remote          fleet default · → mini-1 (least loaded remote machine · busy 2/8",
+        "  @local           → laptop (least loaded local machine · busy 2/8",
+        "  laptop           local · busy 2/8",
+        "  mini-2           remote · busy 2/8",
+        "new sessions: ↑/↓ to choose · enter to set · esc to cancel",
+    ] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+    // Esc changes nothing, and the typed task is still there.
+    press(&mut a, KeyCode::Down);
+    press(&mut a, KeyCode::Esc);
+    assert!(a.place_pick.is_none() && a.place.is_none());
+    assert_eq!(a.input.text, "fix it @app");
+    // ctrl+o again moves on, as it did when it cycled.
+    ctrl_o(&mut a);
+    ctrl_o(&mut a);
+    press(&mut a, KeyCode::Enter);
+    assert_eq!(a.place.as_deref(), Some("@local"));
+    assert_eq!(
+        a.status.as_ref().unwrap().text,
+        "new sessions start on @local"
+    );
+    // It opens on the choice; a machine leaving doesn't move the row it is on.
+    ctrl_o(&mut a);
+    assert_eq!(a.place_choices().unwrap().1, 1);
+    press(&mut a, KeyCode::Up);
+    press(&mut a, KeyCode::Up);
+    assert_eq!(a.place_pick.as_ref().unwrap().on.as_deref(), Some("mini-2"));
+    let mut snap = a.snap.clone();
+    snap.machines[1].online = false;
+    a.set_snapshot(snap);
+    let (rows, at) = a.place_choices().unwrap();
+    assert_eq!(rows[at].label, "mini-2");
+    press(&mut a, KeyCode::Esc);
+    // The first row is back to the fleet's default.
+    ctrl_o(&mut a);
+    press(&mut a, KeyCode::Up);
+    press(&mut a, KeyCode::Enter);
+    assert_eq!(a.place, None);
+    assert_eq!(
+        a.status.as_ref().unwrap().text,
+        "new sessions start on the fleet default, @remote"
+    );
+}
+
+#[test]
+fn the_ctrl_o_picker_fits_the_fleet() {
+    use crate::fleet::proto::StartOn;
+    let labels = |a: &mut App| {
+        ctrl_o(a);
+        let rows = a.place_choices().map(|(rows, _)| rows);
+        rows.map(|r| r.into_iter().map(|r| r.label).collect::<Vec<_>>())
+    };
+    // Any machine by default: both locations can still be picked.
+    let mut a = remote_first();
+    let mut snap = a.snap.clone();
+    snap.start_on = Some(StartOn::Any);
+    a.set_snapshot(snap.clone());
+    let got = labels(&mut a).unwrap();
+    assert_eq!(got[..3], ["any machine", "@remote", "@local"]);
+    // All at one location: no locations to pick.
+    let mut a = remote_first();
+    snap.start_on = Some(StartOn::Remote);
+    snap.machines[0].location = None;
+    a.set_snapshot(snap.clone());
+    let got = labels(&mut a).unwrap();
+    assert_eq!(got, ["any machine", "laptop", "mini-1", "mini-2"]);
+    // One machine: said, nothing to pick.
+    let mut a = remote_first();
+    snap.machines.truncate(1);
+    a.set_snapshot(snap);
+    assert_eq!(labels(&mut a), None);
+    assert_eq!(
+        a.status.as_ref().unwrap().text,
+        "laptop is the only machine online"
+    );
+    // On the machines screen too.
+    let mut a = remote_first();
+    a.mode = crate::fleet::view::model::ViewMode::Machines;
+    assert!(labels(&mut a).is_some());
+    assert!(screen(&a, 120, 24).contains("❯ @remote"));
+}
+
+/// A remote machine that doesn't serve the profile shown is passed over, and that is why.
+#[test]
+fn the_default_goes_to_a_machine_that_serves_the_profile() {
+    let profile = |id: &str, label: &str| ProfileInfo {
+        id: id.into(),
+        label: label.into(),
+        ..ProfileInfo::default()
+    };
+    let (mine, work) = (profile("mine", "Mine"), profile("work", "Work"));
+    let mut a = remote_first();
+    let mut snap = a.snap.clone();
+    snap.server_capabilities = vec![server_capability::PROFILES.into()];
+    for m in &mut snap.machines {
+        m.capabilities.push(capability::PROFILES.into());
+        m.profiles = vec![mine.clone()];
+    }
+    snap.machines[0].profiles.push(work.clone());
+    a.set_snapshot(snap.clone());
+    a.profile = only("work");
+    typed(&mut a, "fix it @app");
+    let d = a.destination();
+    assert_eq!(d.place.as_deref(), Some("laptop"));
+    assert_eq!(
+        d.warning.as_deref(),
+        Some("no remote machine serves profile Work: this starts on laptop")
+    );
+    ctrl_o(&mut a);
+    let (rows, _) = a.place_choices().unwrap();
+    let mini = rows.iter().find(|r| r.label == "mini-1").unwrap();
+    assert_eq!(mini.detail, "remote · doesn't serve profile Work");
+    press(&mut a, KeyCode::Esc);
+    // One remote serves it: that one, though another has the repo too.
+    snap.machines[2].profiles.push(work);
+    a.set_snapshot(snap);
+    assert_eq!(a.destination().likely.as_deref(), Some("mini-2"));
+}
+
+#[test]
+fn closing_the_ctrl_o_picker_keeps_what_was_typed() {
+    let mut a = remote_first();
+    typed(&mut a, "fix it");
+    ctrl_o(&mut a);
+    let k = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    a.handle_key(k, Instant::now());
+    assert!(a.place_pick.is_none());
+    assert_eq!(a.input.text, "fix it");
+    // A peek box comes back with its half-typed reply.
+    let mut a = remote_first();
+    let mut snap = a.snap.clone();
+    snap.sessions = fleet().sessions;
+    a.set_snapshot(snap);
+    press(&mut a, KeyCode::Char(' '));
+    assert!(a.peek);
+    press(&mut a, KeyCode::Char('y'));
+    ctrl_o(&mut a);
+    assert!(a.place_pick.is_some() && !a.peek);
+    press(&mut a, KeyCode::Esc);
+    assert!(a.peek);
+    assert_eq!(a.reply.text, "y");
+    // Not on another row: the reply was for the session it was typed to.
+    ctrl_o(&mut a);
+    let was = a.selected.clone();
+    a.selected = a
+        .snap
+        .sessions
+        .iter()
+        .map(|s| super::model::RowId::session(&s.info.session_id))
+        .find(|id| Some(id) != was.as_ref());
+    press(&mut a, KeyCode::Esc);
+    assert!(!a.peek && a.reply.is_empty());
+}
+
+#[test]
+fn the_ctrl_o_choice_is_kept_between_runs() {
+    let d = tempfile::tempdir().unwrap();
+    for place in [Some("@local".to_owned()), Some("mini-1".into()), None] {
+        let state = super::ViewState {
+            place: place.clone(),
+        };
+        state.save(d.path());
+        let back = super::ViewState::load(d.path());
+        assert_eq!(back.place, place);
+    }
+}
+
+/// A second click, or a key meant for the session just left, must not act on the list that shows
+/// for a moment before a linked session opens.
+#[test]
+fn nothing_typed_acts_on_the_list_while_a_linked_session_opens() {
+    use super::app::Action;
+    use super::relay::End;
+    use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+    let size = ratatui::layout::Rect::new(0, 0, 120, 30);
+    let (mut a, now) = (app(), Instant::now());
+    let mut hit = super::ui::hit(&a, size, now, NOW);
+    let (_, row) = find(&rendered(&a, 120, 30), "api refactor");
+    let click = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 10,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+    let key = |c| Event::Key(KeyEvent::new(c, KeyModifiers::NONE));
+    let from = a.snap.sessions[1].clone();
+    let to = a.snap.sessions[2].info.session_id.clone();
+    a.follow(&from, &End::Open(to.clone()), Vec::new());
+    let selected = a.selected.clone();
+    for ev in [
+        click.clone(),
+        key(KeyCode::Enter),
+        key(KeyCode::Char('x')),
+        key(KeyCode::Esc),
+        Event::Paste("hello".into()),
+    ] {
+        let done = super::act_on(&mut a, ev.clone(), &mut hit, size, &mut false, now);
+        assert_eq!(done, Action::None, "{ev:?}");
+    }
+    assert_eq!(a.selected, selected);
+    assert!(a.input.is_empty());
+    assert!(matches!(a.open_linked(now), Action::Attach(s) if s.info.session_id == to));
+    // From then on the same click opens its row, as ever.
+    let done = super::act_on(&mut a, click, &mut hit, size, &mut false, now);
+    assert!(matches!(done, Action::Attach(s) if s.info.name == "api refactor"));
 }

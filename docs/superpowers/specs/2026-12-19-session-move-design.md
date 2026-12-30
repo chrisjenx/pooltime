@@ -2,14 +2,14 @@
 
 ## Why
 
-The owner starts many sessions on the laptop. Some of them are long-running and should keep
-going indefinitely, but they die whenever the laptop sleeps, goes offline or travels. They belong
-on the Mac minis. The reverse case happens too: something is built on a mini, then the owner
-wants it on the laptop to check out, build and keep working on locally. Today the only way across
-is to start a new session and re-explain everything.
+Sessions often start on a laptop. Some of them are long-running and should keep going indefinitely,
+but they die whenever the laptop sleeps or goes offline. They belong on an always-on machine such
+as a Mac mini. The reverse case happens too: something is built on a mini, then the owner wants it
+on the laptop to check out, build and keep working on locally. Today the only way across is to
+start a new session and re-explain everything.
 
-Separately, the owner targets machines by name (`@laptop`, `@mini-1`). Most of the time they
-only mean "somewhere remote", and placement should pick the mini.
+Separately, machines are targeted by name (`@laptop`, `@mini-1`). Most of the time that only means
+"somewhere remote", and placement should pick the mini.
 
 ## Goals
 
@@ -39,8 +39,8 @@ only mean "somewhere remote", and placement should pick the mini.
   running builds are stopped on the source. What the session still needs is started again on
   the target, from the handover (step 3) and the carried schedules (step 5), not copied as
   running processes.
-- Bulk moves ("everything on the laptop → @remote"). The owner expects them to be rare (long
-  work shouldn't start on the laptop at all). A later addition on top of single moves.
+- Bulk moves ("everything on the laptop → @remote"). They should be rare (long work shouldn't start
+  on the laptop at all). A later addition on top of single moves.
 - Build output, dependency folders and caches (`target/`, `node_modules/`, `build/`, `.gradle/`,
   DerivedData…). The target rebuilds them.
 - Rewind history from before the move. Claude Code's file snapshots stay on the source. On the
@@ -51,8 +51,7 @@ only mean "somewhere remote", and placement should pick the mini.
 
 ## Anti-goals (a failure even if it works)
 
-- Work-in-progress or `.env`-style files pushed to GitHub. Several of the owner's repos are
-  public.
+- Work-in-progress or `.env`-style files pushed to GitHub. A repo may be public.
 - The owner's own checkout on either machine changed under them. A move never rewrites files in
   a main checkout that already exists on the target, and never discards anything on the source.
 - Two copies of the same session running at once (on source and target), or a session silently
@@ -62,18 +61,16 @@ only mean "somewhere remote", and placement should pick the mini.
 
 ## Approaches considered
 
-- **A. Through the fleet server. Chosen by the owner.** The source agent packs a git bundle
-  (only the commits the target can't get from the repo's remote) plus a work-in-progress commit
-  and the conversation files. It uploads the pack with the existing chunked upload; the target
-  agent downloads it. This reuses connections that already work anywhere the fleet works, VPN
-  included. Nothing has to reach the laptop and nothing lands on GitHub. The cost is that packs go
-  through the small server LXC (about 8 GB disk), so they need a size cap and must be deleted
-  once used.
+- **A. Through the fleet server. Chosen by the owner.** The source agent packs a git bundle (only
+  the commits the target can't get from the repo's remote) plus a work-in-progress commit and the
+  conversation files. It uploads the pack with the existing chunked upload; the target agent
+  downloads it. This reuses connections that already work anywhere the fleet works, VPN included.
+  Nothing has to reach the laptop and nothing lands on GitHub. The cost is that packs go through
+  the fleet server, whose disk may be small, so they need a size cap and must be deleted once used.
 - **B. Through GitHub** (push a `pooltime/move/…` branch). Simplest, but it puts unfinished
   work, and possibly local config, on GitHub, some of it public. Ruled out.
-- **C. Machine to machine** (SSH or the port tunnel). Fastest on a LAN, but the laptop on VPN
-  is often unreachable from a mini, and it needs SSH trust between every pair of machines.
-  Ruled out.
+- **C. Machine to machine** (SSH or the port tunnel). Fastest on a LAN, but a laptop on a VPN is
+  often unreachable from a mini, and it needs SSH trust between every pair of machines. Ruled out.
 
 ## Design
 
@@ -156,10 +153,10 @@ mid-move resumes or fails cleanly, never forgets the move.
      calls (server, tool, arguments). They are listed in the resume note so the session can
      start again the ones it still needs (for example the same `gh run watch 123`). Only the
      session can own its shells and tasks, so pooltime lists them rather than starting them.
-   - **Ignored files** (owner's pick: everything except build output). Many of the owner's
-     repos git-ignore their plans, design docs, QA output and notes, which must travel with the
-     session. So every git-ignored file in the checkout is carried **unless** it is build,
-     dependency or cache output:
+   - **Ignored files** (owner's pick: everything except build output). Many repos git-ignore their
+     plans, design docs, QA output and notes, which must travel with the session. So every
+     git-ignored file in the checkout is carried **unless** it is build, dependency or cache
+     output:
      - **Skipped folders:** a built-in list (`target/`, `node_modules/`, `build/`, `dist/`,
        `out/`, `.gradle/`, `.kotlin/`, `DerivedData/`, `Pods/`, `.next/`, `.nuxt/`, `.turbo/`,
        `.cache/`, `.venv/`, `venv/`, `__pycache__/`, `.build/`, `.swiftpm/`, `.idea/`, `.DS_Store`

@@ -6,19 +6,23 @@ pub mod accounts;
 pub mod agent;
 pub mod client;
 pub mod connect;
+pub mod dialog_hook;
 pub mod doctor;
 pub mod fleet;
 pub mod fleet_update;
 pub mod import;
+pub mod keys;
 pub mod logs;
 pub mod models;
 pub mod open;
 pub mod overview;
 pub mod plugin;
 pub mod remote;
+pub mod secrets;
 pub mod server;
 pub mod service;
 pub mod setup;
+pub mod ssh;
 pub mod status;
 pub mod statusline;
 pub mod transfer;
@@ -159,10 +163,22 @@ pub enum Command {
     /// key, full admin).
     #[command(subcommand)]
     RemoteAdmin(remote::RemoteAdminCmd),
+    /// Keys that let something outside the fleet (a CI job, a script) use the pool: inference only,
+    /// each with a name, its own usage and an end when removed.
+    #[command(subcommand)]
+    Keys(keys::KeysCmd),
     /// Which pool management commands act on: this machine's, or one on another machine
     /// (`pool use-remote`).
     #[command(subcommand)]
     Pool(remote::PoolCmd),
+    /// Deploy keys from a Bitwarden collection: set this machine up, list key names, run a
+    /// command with the keys (macOS).
+    #[command(subcommand)]
+    Secrets(secrets::SecretsCmd),
+    /// A shell, a command, scp or rsync on another fleet machine, through the fleet server (no
+    /// port opened, no Remote Login needed): `pooltime ssh <machine> [-- cmd]`, `setup` for
+    /// plain `ssh <machine>`.
+    Ssh(ssh::SshArgs),
 }
 
 /// `pooltime serve` flags. `--port`/`--host` override `config.toml` and `POOLTIME_PORT`/`POOLTIME_HOST`.
@@ -241,6 +257,14 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             return Ok(0);
         }
         return Ok(statusline::run(&paths, wrap, project));
+    }
+    // Runs beside every question dialog, and says nothing on any trouble: no runtime, no setup.
+    if let Command::Agent(agent::AgentCmd::DialogHook { prompts }) = command {
+        return Ok(dialog_hook::run(&paths.home, prompts));
+    }
+    // Blocking `bw` and Keychain calls, then the command in the foreground: no runtime.
+    if let Command::Secrets(cmd) = command {
+        return secrets::run(&paths, cmd);
     }
     if let Command::Serve(ServeFlags {
         reexec_probe: true, ..
@@ -328,8 +352,12 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             Command::Update(args) => update::run(&paths, args).await,
             Command::Plugin(cmd) => plugin::run(&paths, cmd).await,
             Command::RemoteAdmin(cmd) => remote::run_admin(&paths, cmd).await,
+            Command::Keys(cmd) => keys::run(&paths, cmd).await,
             Command::Pool(cmd) => remote::run_pool(&paths, cmd).await,
-            Command::Statusline { .. } => unreachable!("handled before the runtime starts"),
+            Command::Ssh(args) => ssh::run(&paths, args).await,
+            Command::Statusline { .. } | Command::Secrets(_) => {
+                unreachable!("handled before the runtime starts")
+            }
         }
     })
 }
@@ -378,8 +406,9 @@ mod tests {
         assert_eq!((a.to.as_deref(), a.force), (Some("@remote"), true));
         let a = args(parse(&["fleet", "move", "--abort", "s1"]).unwrap());
         assert_eq!((a.session.as_str(), a.to, a.abort), ("s1", None, true));
-        // A target is needed to move, and has no place in an abort.
-        assert!(parse(&["fleet", "move", "s1"]).is_err());
+        // No target: the fleet picks one; a target has no place in an abort.
+        let a = args(parse(&["fleet", "move", "s1"]).unwrap());
+        assert_eq!((a.session.as_str(), a.to, a.abort), ("s1", None, false));
         assert!(parse(&["fleet", "move", "--abort", "s1", "mini-1"]).is_err());
         assert!(parse(&["fleet", "move", "--abort", "--force", "s1"]).is_err());
     }

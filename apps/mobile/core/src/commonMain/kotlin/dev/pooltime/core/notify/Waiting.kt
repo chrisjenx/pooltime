@@ -1,9 +1,19 @@
 package dev.pooltime.core.notify
 
+import dev.pooltime.core.board.boardAsks
+import dev.pooltime.core.board.boardLine
+import dev.pooltime.core.board.questionsOf
+import dev.pooltime.core.prompt.atPrompt
+import dev.pooltime.core.prompt.toolOf
+import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.SessionsState
+import dev.pooltime.core.sessions.asks
+import dev.pooltime.core.transcript.standsIn
+import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -18,8 +28,50 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
-/** A session that has just started waiting for an answer. */
-data class WaitingAlert(val sessionId: String, val title: String, val body: String)
+/**
+ * A session that has just started waiting for an answer, or raised a flag ([what]). [group] stacks
+ * it with the server's pushes for the same profile ([groupOf]); [profile] is the label shown beside
+ * it, if any.
+ */
+data class WaitingAlert(
+    val sessionId: String,
+    val title: String,
+    val body: String,
+    val group: String = DEFAULT_GROUP,
+    val profile: String? = null,
+    /** What its flag asks for, or how many questions stand on its board, when the alert is about that. */
+    val what: String? = null,
+) {
+    /** The words of the cue over the app's screen. */
+    val cue: String get() = "$title needs you" + what?.let { ": $it" }.orEmpty()
+}
+
+/** News a session has just told, for the banner over another screen. [at] names it ([dev.pooltime.core.proto.SessionNews.at]). */
+data class NewsAlert(val sessionId: String, val name: String, val text: String, val at: Long)
+
+/** The group (Android) / thread (iOS) of notifications not tied to a profile, as the server names it. */
+const val DEFAULT_GROUP = "pooltime"
+
+/**
+ * The notification group of [s], as the fleet server keys its pushes: the session's profile label
+ * when the fleet spans two or more profiles, else [DEFAULT_GROUP].
+ */
+fun groupOf(s: FleetSession, snap: Snapshot): String {
+    val label = s.profileLabel?.takeIf { it.isNotBlank() } ?: return DEFAULT_GROUP
+    val labels = snap.sessions.mapNotNullTo(HashSet()) { it.profileLabel?.takeIf(String::isNotBlank) }
+    return if (labels.size >= 2) label else DEFAULT_GROUP
+}
+
+/**
+ * Applies a `clear` data push (docs/push.md) to [notifier]: `session` removes that session's
+ * notifications, `scope: finished` every Finished one. False when [data] is no clear.
+ */
+fun applyClear(notifier: Notifier, data: Map<String, String?>): Boolean {
+    if (data["event"] != "clear") return false
+    data["session"]?.takeIf { it.isNotBlank() }?.let(notifier::clear)
+    if (data["scope"] == "finished") notifier.clearFinished()
+    return true
+}
 
 /** Shows a local notification; the platform decides how (and asks for permission once). */
 interface Notifier {
@@ -30,27 +82,188 @@ interface Notifier {
 
     /** Clears every notification of the app except those of the sessions in [waiting]. */
     fun clearAllBut(waiting: Set<String>)
+
+    /** Clears every Finished notification (the owner is at a view, which shows them). */
+    fun clearFinished()
+}
+
+/** What a session waits on, to tell one question from the next (the server's `Question`). */
+private class Question(val dialog: String?, val needs: String?) {
+    /**
+     * By the dialogs' ids where both are known; else by the words, as the id shows a little after the
+     * dialog came up, and may be another one once its call is in the conversation.
+     */
+    fun same(other: Question): Boolean =
+        if (dialog != null && other.dialog != null && standsIn(dialog) == standsIn(other.dialog)) dialog == other.dialog else needs == other.needs
 }
 
 /**
- * Turns the stream of snapshots into "started waiting" alerts: a session that is blocked now and
- * was not blocked (or not there) in the previous snapshot. The first snapshot after a (re)connect
- * only sets the baseline, so reconnecting never re-alerts sessions that were already waiting, and
- * a session that stops waiting clears its notification.
+ * Null while it asks nothing, also by a guess ([FleetSession.guess]). No id while nobody knows which
+ * dialog it shows: several are open, or two ids are given.
  */
-class WaitingWatcher {
-    private var known: Map<String, SessionState>? = null
+private fun questionOf(s: FleetSession): Question? {
+    if (!asks(s)) return s.guess?.let { Question(null, it) }
+    val dialog = if (s.dialogs || (s.dialog != null && s.dialogHook != null && s.dialog != s.dialogHook)) null else s.dialog ?: s.dialogHook
+    return Question(dialog, s.needs)
+}
+
+/** What was known of a session that is gone is kept this long: back unchanged, it is no news. */
+private const val FORGET_AFTER_MS = 60 * 60_000L
+
+/** A flag its agent raised this shortly before or after the first question came on its board is the same news. */
+private const val SAME_NEWS_MS = 2 * 60_000L
+
+/** A board that is stale or gone for less than this comes back with the questions it had, whatever became of it meanwhile. */
+private const val BOARD_AWAY_MS = 5 * 60_000L
+
+/**
+ * Turns the stream of snapshots into "started waiting" alerts, as the server's pushes go
+ * (`push/watch.rs`): a session that is blocked now and was not blocked (or not there) in the
+ * previous snapshot, that shows a flag it did not, or whose own live board went from no question to
+ * some. Several at once are one alert, the flag's before its question's before the board's. The
+ * first snapshot after a (re)connect only sets the baseline, so reconnecting never re-alerts
+ * sessions that were already waiting, and a session that waits for nothing any more clears its
+ * notification. An automated session never alerts (its answer comes from elsewhere), and untagging
+ * one that waits is no news. Nor does one whose question another session has on its board
+ * ([FleetSession.with]); when that lets go of it, it alerts, unless its owner was told of that very
+ * question before.
+ */
+class WaitingWatcher(private val clock: () -> Long = ::nowMs) {
+    /** The questions on a session's board: one wait, however many join. Kept while the board is away (stale or gone), to know them again. */
+    private class Asked(
+        /** When the first one came, where that was seen, until a flag shared the alert for it. */
+        val first: Long?,
+        /** The board they were on when it was last live, or first seen. */
+        val version: String,
+        val live: Boolean,
+        /** Since when the board is away, where that was seen. */
+        val away: Long? = null,
+    ) {
+        fun justAway(at: Long) = away != null && at - away < BOARD_AWAY_MS
+
+        /** Whether the board, live now with [version], is this one still. */
+        fun isKnown(version: String?, at: Long) = live || justAway(at) || this.version == version
+    }
+
+    private class Wait(
+        /** With a question of its own for its owner. */
+        val blocked: Boolean,
+        /**
+         * The flag it shows, last, after a shell's that the agent's own covers (that one shows again
+         * once the agent's is settled, which is no news).
+         */
+        val flags: List<NeedsYou>,
+        /** When the last flag came up, where that was seen. */
+        val flagUp: Long?,
+        /** Whether any of it is the owner's to hear of. */
+        val alerts: Boolean,
+        val board: Asked?,
+        /** Questions stand on its board, stale or not, or did until just now. */
+        val open: Boolean,
+        /** The question its owner was told of last, while the session still asks it. */
+        val told: Question?,
+        val at: Long,
+        /** It asked only by a guess, beside its live board. */
+        val guessed: Boolean = false,
+    ) {
+        val waits get() = alerts && (blocked || flags.isNotEmpty() || open)
+
+        /** Its session is in no list now: remembered, but nothing waits. */
+        fun away() = Wait(false, flags, flagUp, false, board, false, told, at)
+    }
+
+    private var known: Map<String, Wait>? = null
 
     /** Alerts for [snap], and the ids whose waiting ended. */
     fun next(snap: Snapshot): Pair<List<WaitingAlert>, List<String>> {
-        val now = snap.sessions.associate { it.sessionId to it.state }
+        val at = clock()
         val before = known
+        val now = HashMap<String, Wait>()
+        val started = mutableListOf<WaitingAlert>()
+        for (s in snap.sessions) {
+            val was = before?.get(s.sessionId)
+            val alerts = s.automated == null
+            val had = was?.board
+            val open = questionsOf(s)
+            val onBoard = boardAsks(s) > 0
+            val knownBoard = had?.takeIf { it.isKnown(s.board?.version, at) }
+            val boardFirst = onBoard && knownBoard == null
+            val blocked = s.state == SessionState.Blocked && s.with == null
+            val question = questionOf(s)
+            // Beside a live board only a guess doesn't count: a limit or a sign-in stopped it since, which may leave the words.
+            val stopped = was?.guessed == true && blocked && s.board?.live == true
+            val told = was?.told?.takeIf { !stopped && (s.unsettled || question?.same(it) == true) }
+            val flags = flagsOf(s, was)
+            val flag = flags.lastOrNull()?.takeIf { f -> was?.flags.orEmpty().none { sameAsk(it, f) } }
+            val flagUp = if (flag != null) at.takeIf { before != null } else was?.flagUp
+            val agents = flags.lastOrNull()?.let { it.source != FlagSource.Shell } == true
+            fun recent(t: Long?) = t != null && at - t <= SAME_NEWS_MS
+            // Its agent's flag just told the owner to look; and the other way round.
+            val flagTold = boardFirst && flag == null && agents && recent(flagUp)
+            val boardTold = onBoard && knownBoard != null && agents && recent(knownBoard.first)
+            val board = when {
+                onBoard -> Asked(
+                    first = (if (knownBoard == null) at.takeIf { before != null } else knownBoard.first).takeIf { flag == null && !flagTold },
+                    version = s.board?.version.orEmpty(),
+                    live = true,
+                )
+                open == 0 && s.board != null -> null
+                // Seen stale at the start, it is known as any other wait.
+                had == null -> s.board?.takeIf { before == null }?.let { Asked(first = null, it.version, live = false) }
+                else -> Asked(had.first, had.version, live = false, away = if (had.live) at else had.away)
+            }
+            val w = Wait(
+                blocked, flags, flagUp, alerts, board,
+                open = open > 0 || board?.justAway(at) == true,
+                // A guess speaks of what is on the live board, so the alert for that told of it.
+                told = if (alerts && (blocked || (onBoard && s.guess != null))) question else told,
+                at = at,
+                guessed = s.guess != null,
+            )
+            now[s.sessionId] = w
+            if (before == null || !alerts) continue
+            val ownNew = blocked && was?.blocked != true && told == null
+            val boardNew = boardFirst && !flagTold
+            when {
+                flag != null && (ownNew || !boardTold) -> started += alertOf(s, snap, flag)
+                ownNew -> started += alertOf(s, snap)
+                boardNew -> started += alertOf(s, snap, board = true)
+            }
+        }
+        // A flag stands while its session's machine is away, and so do the questions on its board;
+        // what it asked itself is not known then.
+        for (s in snap.offlineSessions) {
+            if (s.sessionId in now) continue
+            val was = before?.get(s.sessionId)?.takeIf { at - it.at < FORGET_AFTER_MS }
+            now[s.sessionId] = Wait(
+                false, flagsOf(s, before?.get(s.sessionId)), was?.flagUp, s.automated == null, was?.board,
+                open = questionsOf(s) > 0, told = was?.told, at = was?.at ?: at,
+            )
+        }
+        val ended = before.orEmpty().filter { (id, w) -> w.waits && now[id]?.waits != true }.keys.toList()
+        before.orEmpty().filter { (id, w) -> id !in now && at - w.at < FORGET_AFTER_MS }.forEach { (id, w) -> now[id] = w.away() }
         known = now
-        if (before == null) return emptyList<WaitingAlert>() to emptyList()
-        val started = snap.sessions.filter { it.state == SessionState.Blocked && before[it.sessionId] != SessionState.Blocked }
-        val ended = before.filter { (id, st) -> st == SessionState.Blocked && now[id] != SessionState.Blocked }.keys.toList()
-        return started.map(::alertOf) to ended
+        return started to ended
     }
+
+    /** The sessions of the last snapshot whose notification stays. */
+    val waiting: Set<String> get() = known.orEmpty().filterValues { it.waits }.keys
+
+    private fun flagsOf(s: FleetSession, was: Wait?): List<NeedsYou> {
+        // One dismissed here stands until the server has dropped it, so an undo is no news.
+        val flag = s.needsYou ?: s.dismissed ?: return emptyList()
+        val flags = was?.flags.orEmpty()
+        val i = flags.indexOfFirst { sameAsk(it, flag) }
+        if (i >= 0) return flags.take(i + 1)
+        return flags.filter { it.source == FlagSource.Shell && flag.source != FlagSource.Shell } + flag
+    }
+
+    /**
+     * Whether [a] and [b] are one flag as far as the owner cares (the server's `same_flag` for
+     * pushes): the agent's own keeps its start until it is settled, a script may be started over.
+     */
+    private fun sameAsk(a: NeedsYou, b: NeedsYou): Boolean =
+        a.what == b.what && (a.source == FlagSource.Shell || b.source == FlagSource.Shell || a.since == b.since)
 
     /** Forget the baseline (the stream reconnected; its first snapshot is the new baseline). */
     fun reset() {
@@ -58,17 +271,67 @@ class WaitingWatcher {
     }
 }
 
-fun alertOf(s: FleetSession): WaitingAlert {
-    val name = s.name.ifBlank { s.project.ifBlank { s.sessionId.take(8) } }
-    // `needs` is the question itself; `waiting_for` only says what kind of answer.
-    val what = s.needs?.takeIf { it.isNotBlank() } ?: when (s.waitingFor) {
+/**
+ * Turns the stream of snapshots into news that has just come: not seen anywhere, and newer than the
+ * last of its session. The first snapshot only sets the baseline.
+ */
+class NewsWatcher {
+    /** When the last news of each session was told, also of one that is away. */
+    private var known: Map<String, Long>? = null
+
+    fun next(snap: Snapshot): List<NewsAlert> {
+        val before = known
+        val now = HashMap(before.orEmpty())
+        val told = mutableListOf<NewsAlert>()
+        for (s in snap.sessions + snap.offlineSessions) {
+            val news = s.news ?: continue
+            if (news.at <= (before?.get(s.sessionId) ?: -1)) continue
+            now[s.sessionId] = news.at
+            if (before != null && !news.seen && s.automated == null && news.text.isNotBlank()) {
+                told += NewsAlert(s.sessionId, nameOf(s), news.text, news.at)
+            }
+        }
+        known = now
+        return told
+    }
+
+    fun reset() {
+        known = null
+    }
+}
+
+private fun nameOf(s: FleetSession) = s.name.ifBlank { s.project.ifBlank { s.sessionId.take(8) } }
+
+/**
+ * The alert for [s]: what its new [flag] asks for (as the server's push says it), else its question,
+ * or how many stand on its [board].
+ */
+fun alertOf(s: FleetSession, snap: Snapshot? = null, flag: NeedsYou? = null, board: Boolean = false): WaitingAlert {
+    val name = nameOf(s)
+    // `needs` is the question itself; `waiting_for` only says what kind of answer. Of a permission
+    // prompt only the tool is named: never what it is to do.
+    val what = if (atPrompt(s)) "Asks for a permission" + s.needs?.let(::toolOf)?.let { ": $it" }.orEmpty() else s.needs?.takeIf { it.isNotBlank() } ?: when (s.waitingFor) {
         "input" -> "Waiting for your answer"
         "permission", "approval" -> "Waiting for your approval"
         else -> "Waiting for you"
     }
+    val questions = if (board) boardLine(s) else null
     val line = what.lineSequence().firstOrNull() ?: what
     // Short: notifications can show on screens others see.
-    return WaitingAlert(s.sessionId, name, if (line.length > 100) line.take(99).trimEnd() + "…" else line)
+    val group = snap?.let { groupOf(s, it) } ?: DEFAULT_GROUP
+    return WaitingAlert(
+        s.sessionId,
+        name,
+        when {
+            flag != null -> "Needs you: ${flag.what}"
+            questions != null -> questions
+            line.length > 100 -> line.take(99).trimEnd() + "…"
+            else -> line
+        },
+        group = group,
+        profile = s.profileLabel.takeIf { group != DEFAULT_GROUP },
+        what = flag?.what ?: questions,
+    )
 }
 
 /**
@@ -95,6 +358,9 @@ object AppForeground {
  *   foreground clears the notifications of sessions that no longer wait (local ones and remote
  *   pushes alike), once the stream's first fresh snapshot says which still do.
  *
+ * - While the owner is at a pooltime view ([Snapshot.ownerActive]): no system notification either;
+ *   the fleet server holds its pushes then too, so the phone stays quiet whichever path would ping.
+ *
  * It sees what the stream sees, which runs while the app is open; remote push covers the rest.
  */
 class WaitingNotifications(
@@ -112,11 +378,17 @@ class WaitingNotifications(
     ) : this(sessions.state, { settings.settings.value.let { it.notifications && it.notify.needsInput } }, notifier, scope)
 
     private val watcher = WaitingWatcher()
+    private val newsWatcher = NewsWatcher()
     private var job: Job? = null
     private val cues = MutableSharedFlow<WaitingAlert>(extraBufferCapacity = 8)
 
     /** A session started waiting while the app is on screen (not the one open): a cue, not a notification. */
     val inApp: SharedFlow<WaitingAlert> = cues.asSharedFlow()
+
+    private val told = MutableSharedFlow<NewsAlert>(extraBufferCapacity = 8)
+
+    /** News that came while the app is on screen, of a session that isn't open. Never a notification from here: the server's push is that. */
+    val news: SharedFlow<NewsAlert> = told.asSharedFlow()
 
     /** The session on screen, if any: no notification for it. */
     @kotlin.concurrent.Volatile
@@ -143,15 +415,23 @@ class WaitingNotifications(
                     is Signal.Fresh -> {
                         val snap = sig.snapshot
                         val (started, ended) = watcher.next(snap)
+                        val news = newsWatcher.next(snap)
                         ended.forEach(notifier::clear)
                         val shown = foreground.value
                         if (shown && sweep) {
                             sweep = false
-                            notifier.clearAllBut(snap.sessions.filter { it.state == SessionState.Blocked }.map { it.sessionId }.toSet())
+                            notifier.clearAllBut(watcher.waiting)
                         }
                         if (!notificationsOn()) return@collect
                         val fresh = started.filter { it.sessionId != viewing }
-                        if (shown) fresh.forEach { cues.tryEmit(it) } else fresh.forEach(notifier::waiting)
+                        when {
+                            shown -> {
+                                fresh.forEach { cues.tryEmit(it) }
+                                // A question that comes with it has the banner; the row has both.
+                                news.filter { n -> n.sessionId != viewing && fresh.none { it.sessionId == n.sessionId } }.forEach { told.tryEmit(it) }
+                            }
+                            !snap.ownerActive -> fresh.forEach(notifier::waiting)
+                        }
                     }
                 }
             }
@@ -166,5 +446,6 @@ class WaitingNotifications(
     /** After leaving the fleet. */
     fun reset() {
         watcher.reset()
+        newsWatcher.reset()
     }
 }

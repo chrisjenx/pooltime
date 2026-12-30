@@ -118,6 +118,7 @@ pooltime update                       # latest release, service moved onto it wi
 | [Debugging](docs/debugging.md) | find and explain a failed request, debug mode, doctor |
 | [Configuration](docs/configuration.md) | every `config.toml` key and `POOLTIME_*` variable |
 | [Fleet](docs/fleet.md) | preview: sessions on several machines in one terminal (server, agents, view) |
+| [Deploy keys](docs/secrets.md) | run a deploy on any fleet machine with keys from a Bitwarden collection (`pooltime secrets`) |
 | [Fleet rollout](docs/fleet-rollout.md) | runbook and Ansible playbooks for adding Mac minis as fleet agents |
 | [Phone app](docs/mobile.md) | preview: the Android and iOS app; join, chat, pool status, building it |
 | [Remote access](docs/remote-access.md) | Tailscale or a reverse proxy (Traefik, Caddy, nginx); what is safe to expose |
@@ -129,8 +130,11 @@ pooltime update                       # latest release, service moved onto it wi
 
 ## Privacy
 
-No telemetry: pooltime talks only to the providers' APIs (and GitHub's release API from
-`pooltime doctor` and `pooltime update`). It never logs or stores prompts, responses, tokens or
+No telemetry: on its own, pooltime talks only to the providers' APIs and, for `pooltime doctor` and
+`pooltime update`, GitHub's releases. Features you turn on reach more, for example: fleet agents fetch their
+updates from GitHub, phone push goes through your Firebase project, brokered MCP servers and their
+sign-ins are reached through the fleet server, the Slack plugin talks to Slack, and
+`pooltime secrets` to Bitwarden. It never logs or stores prompts, responses, tokens or
 upstream error messages. The pool, dashboard, management API and MCP listen on 127.0.0.1, and
 changes need a local key. Fleet mode and plugins are off until you turn them on; the fleet server
 speaks only TLS and gives each machine and view its own revocable token. Chat on the phone stays on

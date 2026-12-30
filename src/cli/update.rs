@@ -4,8 +4,9 @@
 //! 1. **How it was installed**, from this binary's path ([`detect`]): a Homebrew keg
 //!    (`<prefix>/Cellar/pooltime/<version>/bin/pooltime`) upgrades with `brew upgrade
 //!    chrisjenx/tap/pooltime`; a standalone binary in a directory this user can write (where
-//!    `install.sh` puts it) gets the release's `install.sh` re-run for that directory and
-//!    version (download, sha256 check, atomic rename). A `cargo install` binary or a build
+//!    `install.sh` puts it) gets the release installed there ([`crate::release`]: its
+//!    `SHA256SUMS` must carry pooltime's Ed25519 and ML-DSA-65 signatures, the tarball must
+//!    match it and the new binary must run before an atomic rename). A `cargo install` binary or a build
 //!    under `target/` is not replaced: the command says what to run and exits 1.
 //! 2. **The latest release** comes from GitHub's releases API (`POOLTIME_RELEASES_API`, as for
 //!    `doctor`). `--check` reports it with the installed and service versions and changes
@@ -40,9 +41,6 @@ pub const FORMULA: &str = "chrisjenx/tap/pooltime";
 /// `cargo install` from source.
 pub const CARGO_INSTALL: &str =
     "cargo install --locked --git https://github.com/chrisjenx/pooltime pooltime";
-/// The release's own install script (`{tag}` replaced).
-const INSTALL_SCRIPT: &str =
-    "https://raw.githubusercontent.com/chrisjenx/pooltime/{tag}/install.sh";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Default, Args)]
@@ -151,7 +149,7 @@ pub trait Sys: Live + Send + Sync {
     async fn latest_tag(&self) -> anyhow::Result<String>;
     /// `brew upgrade chrisjenx/tap/pooltime` (output shown).
     async fn brew_upgrade(&self, brew: &Path) -> anyhow::Result<()>;
-    /// Re-run the release's install script for `dir` and `version`.
+    /// Install release `version` into `dir` (signed and checked, [`crate::release`]).
     async fn script_install(&self, dir: &Path, version: &str) -> anyhow::Result<()>;
     /// What `bin --version` says.
     async fn version_of(&self, bin: &Path) -> Option<String>;
@@ -483,16 +481,19 @@ fn service_line(sup: Option<&SupervisorState>, supervised: Option<bool>) -> Stri
 /// `pooltime update`.
 /// This binary (canonical path) and how it was installed.
 pub fn this_install() -> anyhow::Result<(PathBuf, Method)> {
-    let exe = std::env::current_exe()
-        .and_then(|p| p.canonicalize())
-        .context("locating the pooltime binary")?;
+    let exe = crate::fsutil::command_bin().context("locating the pooltime binary")?;
+    let method = install_method(&exe);
+    Ok((exe, method))
+}
+
+/// How the binary at `exe` (canonical path) was installed.
+pub fn install_method(exe: &Path) -> Method {
     let cargo_bin = std::env::var_os("CARGO_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| crate::config::home_dir().map(|h| h.join(".cargo")))
         .map(|c| c.join("bin"));
-    let method = detect(&exe, cargo_bin.as_deref(), &dir_writable);
-    Ok((exe, method))
+    detect(exe, cargo_bin.as_deref(), &dir_writable)
 }
 
 /// The latest release's tag (`v1.2.3`), from `POOLTIME_RELEASES_API` or GitHub.
@@ -595,61 +596,64 @@ impl Sys for RealSys {
     }
 
     async fn brew_upgrade(&self, brew: &Path) -> anyhow::Result<()> {
-        let brew = if brew.exists() {
+        let program = if brew.exists() {
             brew.to_path_buf()
         } else {
             PathBuf::from("brew")
         };
-        let st = tokio::process::Command::new(&brew)
+        if let (Some(prefix), Some(mine)) = (
+            crate::brew::prefix_of(brew),
+            Version::parse(env!("CARGO_PKG_VERSION")),
+        ) {
+            crate::brew::prune(&prefix, &mine);
+        }
+        let st = tokio::process::Command::new(&program)
             .args(["upgrade", FORMULA])
+            .envs(crate::brew::KEEP_OLD.iter().copied())
             .stdin(std::process::Stdio::null())
             .status()
             .await
-            .with_context(|| format!("running {}", brew.display()))?;
+            .with_context(|| format!("running {}", program.display()))?;
         if !st.success() {
-            return Err(anyhow!("`brew upgrade {FORMULA}` failed ({st})"));
+            let bin = brew.with_file_name("pooltime");
+            let back = tokio::task::spawn_blocking(move || crate::brew::relink_now(&bin)).await?;
+            let back = match back {
+                Ok(crate::brew::Relinked::To(v)) => format!("; pooltime {v} was linked back"),
+                Ok(crate::brew::Relinked::Fine) => String::new(),
+                Ok(crate::brew::Relinked::Busy) => {
+                    "; the `pooltime` command is gone while another brew runs".into()
+                }
+                Err(e) => format!("; the `pooltime` command is gone: {e:#}"),
+            };
+            return Err(anyhow!("`brew upgrade {FORMULA}` failed ({st}){back}"));
         }
         Ok(())
     }
 
     async fn script_install(&self, dir: &Path, version: &str) -> anyhow::Result<()> {
-        let url = INSTALL_SCRIPT.replace("{tag}", &format!("v{version}"));
-        let resp = http()?
-            .get(&url)
-            .header(http::header::USER_AGENT, USER_AGENT)
-            .send()
-            .await
-            .map_err(|e| {
-                anyhow!(
-                    "downloading the install script failed ({})",
-                    e.without_url()
-                )
-            })?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "downloading {url} failed: HTTP {}",
-                resp.status().as_u16()
-            ));
+        let version =
+            Version::parse(version).ok_or_else(|| anyhow!("unparsable version {version}"))?;
+        if let Some(why) = crate::release::unsigned_release(&version) {
+            return Err(anyhow!(why));
         }
-        let script = resp
-            .bytes()
-            .await
-            .context("downloading the install script")?;
-        // Its own fresh directory; removed afterwards.
-        let tmp = tempfile::tempdir().context("creating a temporary directory")?;
-        let path = tmp.path().join("install.sh");
-        std::fs::write(&path, &script).context("saving the install script")?;
-        let st = tokio::process::Command::new("sh")
-            .arg(&path)
-            .env("POOLTIME_INSTALL_DIR", dir)
-            .env("POOLTIME_VERSION", version)
-            .stdin(std::process::Stdio::null())
-            .status()
-            .await
-            .context("running the install script")?;
-        if !st.success() {
-            return Err(anyhow!("the install script failed ({st})"));
-        }
+        // The same signed, checked install fleet agents and `server self-update` use; the lock
+        // keeps an agent or the self-update timer from replacing the binary at the same time.
+        let _lock = crate::release::try_lock(dir, &self.paths.home)?.ok_or_else(|| {
+            anyhow!(
+                "another update of {} is running; try again shortly",
+                dir.display()
+            )
+        })?;
+        let fetch = crate::release::HttpFetch::new()?;
+        crate::release::install_release(
+            &fetch,
+            &crate::release::release_base(),
+            &crate::release::ReleaseKeys::official(),
+            dir,
+            &version,
+            &crate::release::probe_version,
+        )
+        .await?;
         Ok(())
     }
 
@@ -907,7 +911,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn script_install_reruns_the_script_and_no_service_means_binary_only() {
+    async fn a_standalone_binary_gets_the_release_and_no_service_means_binary_only() {
         let sys = Fake {
             latest: "v1.3.0".into(),
             installed: Some("1.3.0".into()),
