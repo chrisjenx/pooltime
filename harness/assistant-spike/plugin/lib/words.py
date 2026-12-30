@@ -1,7 +1,9 @@
 """What a session wrote, laid out as it wrote it: its question as rows for the pane, and question and text as HTML for the page."""
-import html, re, unicodedata
+import html, re, textwrap, unicodedata
 
 POINT = re.compile(r"(\s*)([-*•]|\d{1,2}[.)]|[A-Za-z]\))\s+(?=\S)")
+
+FENCE, RULE = r"\s*(```+|~~~+)", r"\s*([-*_])(\s*\1){2,}\s*"
 
 
 def width(text):
@@ -94,7 +96,7 @@ class Page:
 
     def inline(self, text):
         out, at = [], 0
-        for x in re.finditer(r"(`+)(.+?)(?<!`)\1(?!`)|!?\[([^\]]+)\]\(<?([^)>\n]+?)>?(?:\s+\"[^\"]*\")?\)|\*\*(?=\S)((?:`[^`]*`|.)+?)(?<=\S)\*\*|(?<![\w*])\*(?=[^\s*])([^*]+?)(?<=[^\s*])\*(?![\w*])", text):
+        for x in re.finditer(r"(`+)(.+?)(?<!`)\1(?!`)|!?\[([^\]]+)\]\(<?([^)>\n]+?)>?(?:\s+\"[^\"]*\")?\)|\*\*(?=\S)((?:`[^`]*`|[^`])+?)(?<=\S)\*\*|(?<![\w*])\*(?=[^\s*])([^*]+?)(?<=[^\s*])\*(?![\w*])", text):
             out.append(web(text[at:x.start()]))
             at = x.end()
             if x[1]:
@@ -112,7 +114,7 @@ class Page:
             if to not in self.used:
                 self.used.add(to)
                 self.waiting.append(found[1])
-            return f'<a href="{html.escape(found[0])}">{self.inline(words)}</a>'
+            return f'<a href="{html.escape(found[0])}">{self.inline(words)}</a>' if found[0] else self.inline(words)
         return f'<a href="{html.escape(to)}">{html.escape(words)}</a>' if re.match(r"https?://", to) else self.inline(words)
 
     def figures(self):
@@ -130,12 +132,13 @@ class Page:
             while len(open_) > 1 and indent < open_[-1][0]:
                 out.append(f"</li></{open_.pop()[1]}>")
             if not open_ or indent > open_[-1][0] + 1:
-                kind = "ol" if mark[0].isdigit() else "ul"
-                out.append(f"<{kind}{f' start={int(mark[:-1])}' if kind == 'ol' else ''}>")
+                kind = "ol" if mark[0].isalnum() else "ul"
+                out.append(f"<{kind}{'' if not mark[0].isalpha() else ' type=A' if mark[0].isupper() else ' type=a'}>")
                 open_.append((indent, kind))
             else:
                 out.append("</li>")
-            out.append(f"<li>{self.inline(text)}")
+            value = f" value={int(mark[:-1]) if mark[0].isdigit() else ord(mark[0].lower()) - 96}" if mark[0].isalnum() else ""  # as it wrote it: the question may name it
+            out.append(f"<li{value}>{self.inline(text)}")
         return "".join(out) + "".join(f"</li></{k}>" for _, k in reversed(open_)) + self.figures()
 
     @staticmethod
@@ -148,25 +151,31 @@ class Page:
         row = lambda cells, tag: "<tr>" + "".join(f"<{tag}>{self.inline(x)}</{tag}>" for x in (cells + [""] * len(head))[:max(len(head), len(cells))]) + "</tr>"  # noqa: E731
         return f"<div class=table><table>{row(head, 'th')}{''.join(row(x, 'td') for x in body)}</table></div>" + self.figures()
 
+    @staticmethod
+    def heads(lines, n):
+        """Whether a table starts there."""
+        return "|" in lines[n] and n + 1 < len(lines) and "|" in lines[n + 1] and re.fullmatch(r"[\s|:-]*-[\s|:-]*", lines[n + 1])
+
     def draw(self, text):
         lines, out, n = tidy(text).split("\n"), [], 0
         while n < len(lines):
             one, start = lines[n], n
             if not one.strip():
                 n += 1
-            elif fence := re.match(r"\s*(```+|~~~+)", one):
+            elif fence := re.match(FENCE, one):
                 n += 1
                 while n < len(lines) and not lines[n].strip().startswith(fence[1]):
                     n += 1
-                out.append(f"<pre>{html.escape(chr(10).join(lines[start + 1:n]))}</pre>")
+                inner = "\n".join(lines[start + 1:n])
+                out.append(f"<pre>{html.escape(textwrap.dedent(inner))}</pre>")
                 n += 1
             elif title := re.match(r"#{1,6}\s+(.+?)\s*#*$", one):
                 out.append(f"<h3>{self.inline(title[1])}</h3>" + self.figures())
                 n += 1
-            elif re.fullmatch(r"\s*([-*_])(\s*\1){2,}\s*", one):
+            elif re.fullmatch(RULE, one):
                 out.append("<hr>")
                 n += 1
-            elif "|" in one and n + 1 < len(lines) and re.fullmatch(r"\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*", lines[n + 1]) and "|" in lines[n + 1]:
+            elif self.heads(lines, n):
                 while n < len(lines) and "|" in lines[n]:
                     n += 1
                 out.append(self.table(lines[start:n]))
@@ -176,7 +185,7 @@ class Page:
                     point = POINT.match(lines[n])
                     if point:
                         items.append((len(point[1]), point[2], lines[n][point.end():]))
-                    elif items and lines[n].startswith("  ") and lines[n].strip():  # goes on under its point
+                    elif items and lines[n].startswith("  ") and lines[n].strip() and not re.match(FENCE, lines[n]):  # goes on under its point
                         items[-1] = (*items[-1][:2], items[-1][2] + " " + lines[n].strip())
                     elif not (not lines[n].strip() and n + 1 < len(lines) and POINT.match(lines[n + 1])):
                         break
@@ -185,10 +194,10 @@ class Page:
             elif one.lstrip().startswith(">"):
                 while n < len(lines) and lines[n].lstrip().startswith(">"):
                     n += 1
-                out.append(f"<blockquote>{self.draw(chr(10).join(re.sub(r'^ *> ?', '', x) for x in lines[start:n]))}</blockquote>")
+                out.append(f"<blockquote>{self.draw(chr(10).join(re.sub(r'^( *> ?)+', '', x) for x in lines[start:n]))}</blockquote>")
             else:
                 n += 1
-                while n < len(lines) and lines[n].strip() and not POINT.match(lines[n]) and not re.match(r"\s*(#{1,6}\s|```|~~~|>|\|)", lines[n]):
+                while n < len(lines) and lines[n].strip() and not POINT.match(lines[n]) and not re.match(r"\s*(#{1,6}\s|```|~~~|>|\|)", lines[n]) and not re.fullmatch(RULE, lines[n]) and not self.heads(lines, n):
                     n += 1
                 out.append(f"<p>{'<br>'.join(self.inline(x) for x in lines[start:n])}</p>" + self.figures())
         return "".join(out)

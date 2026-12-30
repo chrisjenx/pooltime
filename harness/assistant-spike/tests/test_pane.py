@@ -299,6 +299,19 @@ class Pane(unittest.TestCase):
         self.assertEqual(seen.count("Point "), 30)
         self.assertEqual(seen.count("Send it?"), 1)
 
+    def test_one_without_an_empty_line_folds_too_and_one_that_ended_keeps_its_words(self):
+        self.s.ask("\n".join(f"Line {n}" for n in range(1, 31)) + "\nGo?", ["Yes", "No"])
+        seen = text(screen(self.s, 70, rows=20))
+        for words in ("Line 6", "Show all of it (24 more lines)", "Go?"):
+            self.assertIn(words, seen)
+        self.assertNotIn("Line 7", seen)
+        self.s.ask("It is ready. Merge it now?", ["Yes"], who="cart")
+        self.s.turn_to("Q2")
+        asked = self.s.read("questions.json", [])
+        asked[1].update(open=False, settled="x", answered_at=now())
+        self.s.write("questions.json", asked)
+        self.assertRegex(text(screen(self.s, 70)), r"– It is ready\. Merge it now\?\n")
+
     def test_what_comes_later_moves_no_choice(self):
         self.s.ask("Which?", ["A", "B"], who="cart", key="c:toolu_1:0", more={"about_it": {"wrote": "x", "items": []}})
         at = lambda: [n for n, r in enumerate(screen(self.s, 70)) if (r.get("press") or {}).get("answer")]  # noqa: E731

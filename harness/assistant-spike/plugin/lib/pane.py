@@ -258,8 +258,8 @@ class Pane:
         """A question that ended without them keeps its rows for a while, so that nothing slides under their finger."""
         q = next(q for q in self.store.read("questions.json", []) if q["id"] == qid)
         was = self.question(q, whole)
-        rows = [r for r in was[0]["p"] if r["t"].strip()][1:]
-        out = [line(p("  – ", dim=True), p(rows[0]["t"] if rows else "", dim=True), turn=qid, **({"here": 1} if qid == self.place["at"] else {}))]
+        said = was[0]["p"][1:-3 if q["who"] != "assistant" and self.wide and not whole else -2]  # between its mark and the gap, the session and the age
+        out = [line(p("  – ", dim=True), p("".join(x["t"] for x in said), dim=True), turn=qid, **({"here": 1} if qid == self.place["at"] else {}))]
         if not whole:
             return out + [line(p("".join(x["t"] for x in r["p"]), dim=True)) for r in was[1:]]
         why = f"answered in its session: {self.plain(q['answer'])}" if q.get("answer") else "no longer needed"
@@ -313,10 +313,11 @@ class Pane:
         opens the rest: the choices are in view as it opens, and the middle of a text is no place to start reading."""
         text = tidy(q["text"])
         asks = asking(text)
-        body, first = laid(text, self.columns - 9, asks), text.partition("\n\n")[0]
-        short = laid(first, self.columns - 9, asks)
-        apart = asks[0] >= len(first)
-        ask = laid(text[asks[0]:asks[1]], self.columns - 9, (0, asks[1])) if apart and asks[1] else []
+        body = laid(text, self.columns - 9, asks)
+        short = body[:next((n for n, r in enumerate(body) if not r), len(body))]
+        short = short if len(short) <= 10 else body[:6]
+        ask, bold = text[asks[0]:asks[1]], "".join(t for r in short for t, b in r if b)
+        ask = [] if "".join(bold.split()) == "".join(ask.split()) else laid(ask, self.columns - 9, (0, len(ask)))  # it stands in the part that shows
         hidden = sum(bool(r) for r in body) - len(short) - len(ask)
         # what comes in later, as the reason for a pick, stands under the choices and is not counted: it must not fold what they are reading
         if len(body) + 1 + len(self.choices(q, True)) <= (self.rows or 45) or hidden < 4:

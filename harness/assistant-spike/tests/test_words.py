@@ -1,4 +1,4 @@
-import os, sys, unittest
+import os, sys, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "plugin", "lib"))
@@ -35,6 +35,17 @@ class Words(unittest.TestCase):
                      "<th>A</th><th>B</th>", "<td><code>x|y</code></td><td>&lt;b&gt;</td>", "<pre>a  &lt;b&gt;</pre>", '<a href="https://a.b/c_d">t</a> f'):
             self.assertIn(part, seen)
         self.assertNotIn("---", seen)
+
+    def test_its_marks_are_kept(self):
+        seen, _ = self.draw("a) Fast\nb) Slow\n\nThen:\n3. x\n   ```\n   one\n     two\n   ```\n5. y\nA | B\n--|--\n1 | 2\n\nend\n---")
+        for part in ("<ol type=a><li value=1>Fast</li><li value=2>Slow", "<li value=3>x", "<pre>one\n  two</pre>", "<li value=5>y", "<td>1</td><td>2</td>", "<p>end</p><hr>"):
+            self.assertIn(part, seen)
+
+    def test_no_text_takes_long(self):
+        for bad in ("**" + "`a` " * 700, "**a " * 700, "`" * 3000, "[" * 3000, "* a" * 1000, "> " * 1400 + "x", "|-" * 1500, "- " * 1500, "`a" * 1500, "](" * 1500):
+            began = time.time()
+            self.draw(bad), question(bad), rows(tidy(bad), 61, asking(tidy(bad)))
+            self.assertLess(time.time() - began, 2, bad[:20])
 
     def test_nothing_a_session_writes_becomes_a_script(self):
         for bad in ("<script>x</script>", "[a](javascript:x)", '[a](https://a.b/"onclick="x)', "`<img src=x>`", '# <b onclick="x">'):

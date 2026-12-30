@@ -84,7 +84,8 @@ def page(store, q, items, wrote="", links=()):
             figure.append(f"<div class=dim>{e(', '.join(shown_by))}</div>")
         if item.get("said"):
             figure.append(f"<blockquote>You: {e(item['said'])}</blockquote>")
-        figures.setdefault(item["path"], (name, f"<figure>{''.join(figure)}</figure>"))
+        had = figures.get(item["path"], ("", ""))  # the same path on two machines is two pictures
+        figures[item["path"]] = (had[0] or name, f"{had[1]}<figure>{''.join(figure)}</figure>")
     text = Page(figures.get)
     written = text.draw(wrote if len(wrote) < 3000 else f"…{wrote}") if wrote else ""
     apart = [f for path, (_, f) in figures.items() if path not in text.used]

@@ -238,8 +238,8 @@ export const register: Register = on => {
     const columns = Math.floor(e.props.bodyColumns)
     const rows = Math.floor(e.props.scroll.bodyRows)
     room = rows
-    // a long draft or a dialog under it makes it lower: what they read must not fold by that, only when they come in or open one
-    if (columns !== now.columns || rows > now.rows) void update($, shown, was => ({ ...was, columns, rows })).then(() => load($))
+    // a long draft or a dialog under it makes it lower and higher again: what they read must not fold or unfold by that, only when they come in or open one
+    if (columns !== now.columns || !now.rows || (!used && rows > now.rows)) void update($, shown, was => ({ ...was, columns, rows })).then(() => load($))
 
     const { first } = reach(now.lines)
     const press = async (what: Press, surface?: RenderSurface) => {
