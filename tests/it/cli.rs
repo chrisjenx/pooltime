@@ -1454,9 +1454,28 @@ fn keys_go_through_the_admin_view_whatever_other_gateway_a_profile_uses() {
         let (ok, out, err) = cli_with_input(&m, &["keys", "remove", &name, "--yes"], "");
         assert!(ok, "{out}{err}");
     }
+    // Not a fleet machine at all: only the view.
+    let bare = fleet_machine(&host, true, &server, free_port());
+    for f in ["fleet/agent.toml", "run/remote-profiles.json"] {
+        std::fs::remove_file(bare.pt().join(f)).unwrap();
+    }
+    let (ok, out, err) = cli_with_input(&bare, &["keys", "list"], "");
+    assert!(ok && out.contains("no client keys"), "{out}{err}");
+    let refused = |m: &Home, why: &str| {
+        let (ok, out, err) = cli_with_input(m, &["keys", "add", "ci"], "");
+        assert!(!ok && out.is_empty(), "{err}");
+        assert!(err.contains(why), "{err}");
+    };
     point_profile(&m, ".claude", "http://127.0.0.1:3460");
-    let (ok, out, err) = cli_with_input(&m, &["keys", "add", "ci"], "");
-    assert!(!ok && out.is_empty(), "{err}");
+    refused(&m, "uses another one, at http://127.0.0.1:3460");
+    // The relay leads to another fleet server than the view's.
+    let other = fleet_machine(&host, true, "https://fleet.example.com:3470", free_port());
+    refused(&other, "uses another one, at http://127.0.0.1:");
+    // A view that is no admin's.
+    let plain = fleet_machine(&host, false, &server, free_port());
+    refused(&plain, "can't manage client keys through the fleet server");
+    let out = stdout_of(&host.cli(&["keys", "list"]).success());
+    assert!(out.contains("no client keys"), "{out}");
 }
 
 /// The right fleet server, but it can't be used: say why, not only what to set up.

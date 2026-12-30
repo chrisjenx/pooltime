@@ -11,8 +11,9 @@
 //! key. A command that changes something calls [`Client::check_manage`] before it asks anything,
 //! and every refusal says how to fix it ([`manage_hint`]).
 //!
-//! A sign-in ([`find_for_signin`]) and `pooltime keys` ([`find_for_keys`]) also reach the pool in the fleet server, when this machine's
-//! Claude Code uses that pool and there is an admin view of the server here.
+//! A sign-in ([`find_for_signin`]) also reaches the pool in the fleet server, when this machine's
+//! Claude Code uses that pool and there is an admin view of the server here. `pooltime keys`
+//! ([`find_for_keys`]) does with the admin view alone, unless Claude Code uses another pool here.
 
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
@@ -201,13 +202,21 @@ async fn find_here_or_in_fleet(paths: &Paths, to: ThereFor) -> anyhow::Result<Op
     Ok(found)
 }
 
+/// Whether the pool at `url` is reached on this machine: on loopback, or where `own_pool` (which may
+/// be bound to one of its network addresses) is.
+fn on_this_machine(url: &str, own_pool: &str) -> bool {
+    url.trim_end_matches('/') == own_pool.trim_end_matches('/')
+        || reqwest::Url::parse(url).is_ok_and(|u| is_loopback(&u))
+}
+
 /// The pool in the fleet server and that server's URL, when the view may manage it (it is an
 /// admin's, and the server runs inside the pool). Says why when only that fails.
 ///
 /// To sign in, it must be certain that this machine's profiles use that pool: every one connected
 /// to a pool, here or elsewhere, points at the agent's relay now, and the agent and the view are on
 /// the same server. For the keys the view is enough, unless a profile uses a pool on this machine
-/// (one that is down now, say), whose keys may be the ones meant.
+/// (one that is down now, say) or the relay to another fleet server, whose keys may be the ones
+/// meant.
 async fn fleet_pool(paths: &Paths, to: ThereFor) -> Option<(String, Client)> {
     let dir = paths.fleet_dir();
     let view = ViewConfig::load(&dir).ok()?;
@@ -217,25 +226,34 @@ async fn fleet_pool(paths: &Paths, to: ThereFor) -> Option<(String, Client)> {
     let on_relay = |u: &str| relay.as_deref().is_some_and(|r| same(u, r));
     // Where each profile points now: a record, or an entry in `config.toml`, can be left over
     // from before the profile moved to or from a pool here.
-    let own = Config::load(paths).ok()?.profiles;
+    let cfg = Config::load(paths).ok()?;
+    let own_pool = crate::claude_code::pool_base_url(&cfg);
+    let own = cfg.profiles;
     let recorded = crate::claude_code::remote::records(paths);
     let urls: Vec<Option<String>> = (own.iter().map(|p| &p.settings_dir))
         .chain(recorded.iter().map(|r| &r.settings_dir))
         .map(|dir| crate::claude_code::remote::pool_url(dir))
         .collect();
-    let certain = match to {
+    let same_server = agent.is_some_and(|a| same(&a.server, &view.server));
+    match to {
         ThereFor::SignIn => {
-            !recorded.is_empty()
-                && urls.iter().all(|u| u.as_deref().is_some_and(on_relay))
-                && agent.is_some_and(|a| same(&a.server, &view.server))
+            let all = urls.iter().all(|u| u.as_deref().is_some_and(on_relay));
+            if recorded.is_empty() || !all || !same_server {
+                return None;
+            }
         }
-        ThereFor::Keys => !urls
-            .iter()
-            .flatten()
-            .any(|u| !on_relay(u) && reqwest::Url::parse(u).is_ok_and(|u| is_loopback(&u))),
-    };
-    if !certain {
-        return None;
+        ThereFor::Keys => {
+            // The relay to another fleet server is another pool too.
+            let here = |u: &&String| !(same_server && on_relay(u)) && on_this_machine(u, &own_pool);
+            if let Some(u) = urls.iter().flatten().find(here) {
+                eprintln!(
+                    "note: not using the pool in the fleet server at {}: Claude Code here uses \
+                     another one, at {u}",
+                    view.server
+                );
+                return None;
+            }
+        }
     }
     let c = super::view::pool_client(&view).ok()?;
     let status = tokio::time::timeout(Duration::from_secs(10), c.get("/api/v1/status"))
@@ -729,6 +747,25 @@ pub fn open_browser(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pool_here_is_known_by_loopback_or_its_own_address() {
+        let own = "http://192.0.2.7:3460";
+        for url in [
+            "http://127.0.0.1:3460",
+            "http://localhost:9",
+            "http://192.0.2.7:3460/",
+        ] {
+            assert!(on_this_machine(url, own), "{url}");
+        }
+        for url in [
+            "http://192.0.2.8:3460",
+            "https://gateway.example.com",
+            "junk",
+        ] {
+            assert!(!on_this_machine(url, own), "{url}");
+        }
+    }
 
     #[test]
     fn headless_rule() {
