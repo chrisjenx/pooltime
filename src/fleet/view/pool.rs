@@ -245,9 +245,9 @@ struct Part {
 /// The pool line as spans at most `room` characters wide, never wrapped: the least important
 /// parts shorten, then go, first (5-hour usage, then weekly, then the runway; the accounts
 /// last). Weekly usage is this week's consumption (it never drops within a week) beside the
-/// rolling headroom (which jumps up when an account's window resets): `week 3.7 subs used (on
-/// pace 3.7) · 5.0 left now`, short `wk 3.7 used · 5.0 left`; without a burn report the rolling
-/// share, `7d 16% used · 5.0 left now`. Grey, with the accounts in rose when one needs signing
+/// rolling headroom (which jumps up when an account's window resets): `week 2.4 subs used (on
+/// pace 2.8) · 2.6 left now`, short `wk 2.4 used · 2.6 left`; without a burn report the rolling
+/// share, `7d 35% used · 2.6 left now`. Grey, with the accounts in rose when one needs signing
 /// in and a part in amber when capacity is low.
 pub fn spans(p: &Pool, room: usize, grey: Color, amber: Color, rose: Color) -> Vec<Span<'static>> {
     let words: Vec<String> = p.states.iter().map(|(w, n)| format!("{n} {w}")).collect();

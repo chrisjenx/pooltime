@@ -135,8 +135,8 @@ started or talks to.
 ### Task 7: Ship, then the watcher
 
 - [ ] **Step 1:** Open the PR, titled `feat(fleet): automated sessions list in one folded group and are removed when done`. Get a review from a fresh agent given only the diff and spec; fix what it finds.
-- [ ] **Step 2:** Once CI is green, merge, release, and check the server, all three machines and the laptop's view run the new version.
-- [ ] **Step 3:** Ask the "uneven workload" session whether it has changed the watcher's playbook, and build on its version.
+- [ ] **Step 2:** Once CI is green, merge, release, and check the server, every machine and the view run the new version.
+- [ ] **Step 3:** Check whether the watcher's playbook changed in the meantime, and build on the newest version.
 - [ ] **Step 4:** Back up the playbook files on the watcher's machine. Then add: the watcher tags itself, tags each worker it starts, and workers set and clear `waiting_on`. Leave its own cleanup as it is.
 - [ ] **Step 5:** Tag the watcher and its running workers, with `waiting_on` for those waiting on a reply. Check that they list under Automated, and that a finished one goes after 30 minutes.
 - [ ] **Step 6:** Remove the worktree, branch and build output.

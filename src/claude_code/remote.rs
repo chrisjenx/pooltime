@@ -885,15 +885,15 @@ mod tests {
             at: 1000,
             ok,
             draining: false,
-            accounts: Some(6),
+            accounts: Some(4),
             available,
             error: error.map(str::to_string),
         };
-        cache.insert(url.to_string(), c(true, Some(5), None));
-        assert_eq!(segment(&cache, url, 1010), "pool 5/6 · remote");
+        cache.insert(url.to_string(), c(true, Some(3), None));
+        assert_eq!(segment(&cache, url, 1010), "pool 3/4 · remote");
         assert_eq!(segment(&cache, url, 1000 + 121), "remote pool ?");
         cache.insert(url.to_string(), c(true, Some(0), None));
-        assert_eq!(segment(&cache, url, 1010), "⚠ remote pool 0/6 ready");
+        assert_eq!(segment(&cache, url, 1010), "⚠ remote pool 0/4 ready");
         cache.insert(url.to_string(), c(false, None, Some("connection failed")));
         assert_eq!(segment(&cache, url, 1010), "⚠ remote pool unreachable");
         let mut d = c(false, None, None);

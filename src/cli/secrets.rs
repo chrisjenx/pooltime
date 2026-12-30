@@ -96,12 +96,12 @@ pub struct RunArgs {
 pub struct AddArgs {
     /// The collection, e.g. Deploy.
     pub collection: String,
-    /// Keys to type in, e.g. LINODE_TOKEN: each value is asked for at a hidden prompt, or, when
+    /// Keys to type in, e.g. FLY_API_TOKEN: each value is asked for at a hidden prompt, or, when
     /// stdin is not a terminal, read from it, one line per name in order (pbpaste | pooltime
-    /// secrets add Deploy LINODE_TOKEN).
+    /// secrets add Deploy FLY_API_TOKEN).
     #[arg(value_name = "NAME")]
     pub names: Vec<String>,
-    /// An env file and the keys of it to add (repeatable), e.g. '~/.infra.env:API_TOKEN,DB_URL'.
+    /// An env file and the keys of it to add (repeatable), e.g. '~/.app.env:API_TOKEN,DB_URL'.
     /// The file may be a pipe: --env <(printf 'STORE=%s' "$(base64 < upload.jks | tr -d '\n')"):STORE.
     #[arg(long = "env", value_name = "FILE:NAME,...")]
     pub env: Vec<String>,
@@ -1282,7 +1282,7 @@ mod tests {
         let Some(Command::Secrets(SecretsCmd::Add(a))) = parse(&[
             "add",
             "Deploy",
-            "LINODE_TOKEN",
+            "FLY_API_TOKEN",
             "B",
             "--env",
             "~/.x.env:C",
@@ -1298,7 +1298,7 @@ mod tests {
             (a.collection.as_str(), a.names, a.env, a.files),
             (
                 "Deploy",
-                vec!["LINODE_TOKEN".to_owned(), "B".to_owned()],
+                vec!["FLY_API_TOKEN".to_owned(), "B".to_owned()],
                 vec!["~/.x.env:C".to_owned()],
                 vec!["~/.k".to_owned()]
             )

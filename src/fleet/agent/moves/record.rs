@@ -466,7 +466,7 @@ mod tests {
         v["homes_note"] = "~/.st/ was renamed".into();
         v["deps_written"] = serde_json::json!({
             "kept_newer": 1, "replaced": 2, "copies": ["memory/a.from-laptop.md"],
-            "secret_files": [".st/signing"], "env_keys": [[".infra.env", ["A"]]],
+            "secret_files": [".st/signing"], "env_keys": [[".app.env", ["A"]]],
             "env_skipped": [[".x.env", "a link"]], "checkout_env": [[".env", ["B"]]],
         });
         let m: AgentMove = serde_json::from_value(v).unwrap();

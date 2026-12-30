@@ -1,18 +1,17 @@
 # Needs you: flags from sessions that keep working
 
-Status: approved 2026-12-24 (owner picked "build it, push once" and added the shell check).
+Status: approved 2026-12-24, with one push per flag and the shell check.
 
 ## Intent
 
-A session can need the owner while it still works. On 2026-12-24 an iOS session polled for the
-owner's phone from a background shell for about 7 h 25 min, beside other work. It mentioned the
-phone only at the end of status messages. pooltime knows "needs input" only as a stopped session
-or an open dialog, and the Assistant also looks for questions, so nothing was listed or pushed.
-Owner: "a script waiting for me to do something should flag as needs me (plug phone in, add key
-etc)".
+A session can need the owner while it still works. For example, a session can poll for a phone to be
+plugged in from a background shell for hours, beside other work, and mention the phone only at the end
+of status messages. pooltime knows "needs input" only as a stopped session or an open dialog, and the
+Assistant also looks for questions, so nothing was listed or pushed. A script that waits for the owner
+to do something (plug in a phone, add a key) should flag the session as needing them.
 
-A second case was live the same day: `mocks.py wait <name>`, which blocks until the owner sends
-feedback on a mock, showed as "waiting on 1 background shell".
+A second case: a script that blocks until the owner sends feedback on a mock shows as "waiting on 1
+background shell".
 
 ## Goals
 
@@ -113,5 +112,5 @@ ignore the field.
 
 - Flags: raise, replace, settle, dismiss, restart, move, automated sessions.
 - Push: once while working, reminders once blocked, held while the owner is at a view.
-- Shell check on real commands: the phone poll and `mocks.py wait` flag; `gh run view` loops, `ssh -N`
-  tunnels, builds and dev servers do not.
+- Shell check on real commands: the phone poll and the wait for mock feedback flag; `gh run view` loops,
+  `ssh -N` tunnels, builds and dev servers do not.

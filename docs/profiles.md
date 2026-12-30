@@ -128,7 +128,7 @@ points now, and change nothing.
 `pooltime doctor` checks each remote pool the profiles use (answers, accounts ready, takes each
 profile's key) and prints the commands back. On a machine whose profiles all use a remote pool
 (no accounts and no pool service here) it skips the local pool checks. The status line segment of
-a remote-pointed profile reads `pool 5/6 · remote`, `⚠ remote pool unreachable`, `remote pool
+a remote-pointed profile reads `pool 3/4 · remote`, `⚠ remote pool unreachable`, `remote pool
 restarting`, or `remote pool ?` (not checked in the last two minutes). The status line itself
 still makes no network call: every 30 seconds at most it starts a background
 `pooltime statusline --probe-remote` that checks the pool's `/health` and updates
@@ -172,14 +172,14 @@ with `POOLTIME_HOME=<dir>` when your data dir is not the default `~/.pooltime`),
 status line command (with Claude Code's stdin), then appends the pool segment:
 
 ```text
-pool 6/8 · wk 3.7 used · 5.0 left · ⚠ 2 need login
+pool 3/4 · wk 2.4 used · 2.6 left · ⚠ 1 need login
 ```
 
-`6/8` is accounts ready of all. `wk 3.7 used` is what the pool consumed since the week began, in
-subscriptions (it never drops within a week), and `5.0 left` the rolling headroom: the accounts'
+`3/4` is accounts ready of all. `wk 2.4 used` is what the pool consumed since the week began, in
+subscriptions (it never drops within a week), and `2.6 left` the rolling headroom: the accounts'
 7-day windows added up, which jumps up when an account's window resets. These are the figures of
 the pool line of `pooltime status`. When the usage history can't be read the segment shows the
-rolling share instead, `7d 59% used` (the accounts' 7-day usage added up, over the number of
+rolling share instead, `7d 35% used` (the accounts' 7-day usage added up, over the number of
 accounts).
 While the [runway forecast](relogin.md#runway-forecast) is at risk it adds `⚠ 7d out ~14h early`
 (`⚠ 7d out for ~20h` when the pool is already out); otherwise nothing.

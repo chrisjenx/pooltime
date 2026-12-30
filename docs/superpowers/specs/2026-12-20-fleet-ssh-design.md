@@ -4,8 +4,8 @@ Status: built in the PR that adds `pooltime ssh`, 2026-12-20.
 
 ## Intent
 
-The owner, 2026-12-20: "A reverse ssh via the proxy seems the most sensible; we're over-complicating this along with
-the emulator stuff. The session classifier should catch remote execution attacks."
+Decided 2026-12-20: a reverse SSH connection through the fleet server replaces the separate typed actions, the
+emulator ones included, because it is simpler. Remote execution attacks are for the session's classifier to catch.
 
 So a session (or the owner) gets a full shell as the owner's user on any other fleet machine, routed through the
 fleet server: no port is opened anywhere, and it works off the LAN, wherever the fleet server is reachable. `scp`,
@@ -158,14 +158,14 @@ from the server.
 - **The SSH layer's own auth:** `none`. Everything that decides who may connect has happened before a byte reaches
   the embedded server (the grant, the asker's token, the single-use pairing, the agent's own dial-out with its
   token); there is no other way to reach it. Keys or passwords on top would only add files to manage.
-- **Profiles and accounts:** a shell is per machine, not per Claude Code profile. Every profile on a machine
-  belongs to the same OS user, so a shell can read any of them, exactly as a terminal at that machine can; a
-  per-profile rule could not be enforced by a process running as that user. The work profile's separation (its
-  own account, never the pool; the assistant never reads its data; config sync never carries it) is about which
-  account sessions bill and which data pooltime moves, and SSH changes none of that: pooltime moves no profile data
-  over it. What does change is that a session in one profile could reach another profile's files on another
-  machine, so the classifier rules below treat another profile's credentials as secrets and starting Claude Code in
-  another profile over SSH as something only the user can ask for.
+- **Profiles and accounts:** a shell is per machine, not per Claude Code profile. Every profile on a machine belongs
+  to the same OS user, so a shell can read any of them, exactly as a terminal at that machine can; a per-profile
+  rule could not be enforced by a process running as that user. A profile kept apart (its own account, never the
+  pool; the assistant never reads its data; config sync never carries it) is about which account sessions bill and
+  which data pooltime moves, and SSH changes none of that: pooltime moves no profile data over it. What does change
+  is that a session in one profile could reach another profile's files on another machine, so the classifier rules
+  below treat another profile's credentials as secrets and starting Claude Code in another profile over SSH as
+  something only the user can ask for.
 
 ## Audit and the view
 

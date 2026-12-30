@@ -569,11 +569,11 @@ mod tests {
     fn parses_classes_and_numbers_and_ignores_the_rest() {
         let w = parse(
             "port = 3460\n[fleet]\nenabled = true\n[fleet.weights]\n\"mobile-app\" = \"heavy\"\n\
-             \"acme/route-planner\" = 2\npooltime = \"light\"\nodd = 1.5\n",
+             \"acme/report-tool\" = 2\npooltime = \"light\"\nodd = 1.5\n",
         )
         .unwrap();
         assert_eq!(w["mobile-app"], 3.0);
-        assert_eq!(w["acme/route-planner"], 2.0);
+        assert_eq!(w["acme/report-tool"], 2.0);
         assert_eq!(w["pooltime"], 1.0);
         assert_eq!(w["odd"], 1.5);
         assert!(parse("[fleet.weights]\nx = \"huge\"\n").is_err());
