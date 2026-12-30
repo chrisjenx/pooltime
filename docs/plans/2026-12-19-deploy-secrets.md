@@ -3,8 +3,8 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** `pooltime secrets setup | list | run` gives a command the keys from the owner's Bitwarden
-Families "Deploy" collection on an unattended machine. Values stay out of argv, disk, logs and the
-command's visible output.
+"Deploy" collection on an unattended machine. Values stay out of argv, disk, logs and the command's
+visible output.
 
 **Architecture:** A new `src/secrets/` module has four parts:
 - a `SecretSource` trait, with a `bw` implementation that runs Bitwarden's CLI in a private state

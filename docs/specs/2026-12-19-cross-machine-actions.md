@@ -8,14 +8,13 @@ Sessions run on any fleet machine, but some of what they need is on another one,
 owner's laptop:
 
 1. **A file.** A session on a mini needs a file that is on the laptop.
-2. **An app to try.** A session built an APK or an iOS simulator app on a mini. The owner says
-   "install it on an emulator on my laptop", and it should simply happen: the emulator or
-   simulator starts, the app installs and launches, and the owner plays with it.
+2. **An app to try.** A session built an APK or an iOS simulator app on a mini. The owner asks for
+   it on their laptop, and it should simply happen: the emulator or simulator starts, the app
+   installs and launches, and the owner can try it.
 3. **A secret.** A session needs a key that is in Bitwarden on the laptop.
 
-The owner wants this secure, safe and fast. They also want permission asking that is not
-annoying: "if we can add those permissions through the auto mode classifier, that'd be pretty
-cool."
+This must be secure, safe and fast, and asking for permission must not get in the way: where
+possible, the auto mode classifier decides.
 
 ## Goals, non-goals, anti-goals
 
@@ -39,8 +38,8 @@ cool."
 
 ## Owner decisions (2026-12-19)
 
-- **`fleet_start` stays open on every machine, the laptop included.** Background agents start work
-  from MCP and Slack listeners and need it. Fable suggested gating it; the owner declined.
+- **`fleet_start` stays open on every machine, the laptop included.** Sessions that react to outside
+  events start others and need it. Fable suggested gating it; the owner declined.
 - **App install is push, not a button.** When the owner asks for the app on their laptop, the
   session does it. Whether the owner asked is judged on the requesting session by Claude Code's
   auto mode classifier (rules below), not by an extra click. Fable suggested owner-pull; the owner

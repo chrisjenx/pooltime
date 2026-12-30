@@ -14,9 +14,11 @@ One Rust binary. `pooltime serve` is a tokio/axum daemon on `127.0.0.1:3460` tha
 | `GET /` | embedded dashboard (`web/`, compiled in) |
 | `POST /mcp` | MCP server (Streamable HTTP, its own token) |
 
-Every other CLI command is a thin client of the management API, except a few that work on files
-with no daemon (`logs`, `disconnect`, `statusline`, `import bro`, `doctor`, `secrets`, sign-in when
-no daemon runs).
+The CLI commands that show or change a running pool (`status`, `accounts`, `models`, `open`, bare
+`pooltime`, ...) are thin clients of the management API. Others are not: they work on files, the
+background service, releases or the fleet (`logs`, `disconnect`, `statusline`, `import bro`,
+`doctor`, `secrets`, `service`, `update`, `plugin`, `server`, `agent`, `view`, `fleet`, `ssh`,
+sign-in when no daemon runs).
 
 ## Module map (`src/`)
 
@@ -31,12 +33,12 @@ no daemon runs).
 | `health/` | display states on top of availability (`expiring`, `erroring`), alert events, desktop notifiers |
 | `routing/` | weighted account choice, in-flight reservations, sticky sessions, tuning |
 | `models/` | model table (`models.toml`), id resolution, family mappings to Codex routes |
-| `claude_code/` | Claude Code profiles: discover, connect/disconnect, guarded JSON writes, pins, snapshots, status line wrapper, MCP registration, profiles pointed at a pool on another machine and the way back (`remote.rs`: `connect --remote/--local/--direct`) |
+| `claude_code/` | Claude Code profiles: discover, connect/disconnect, guarded JSON writes, snapshots, status line wrapper, MCP registration, profiles pointed at a pool on another machine and the way back (`remote.rs`: `connect --remote/--local/--direct`) |
 | `store/` | SQLite (one writer thread): migrations, request journal, account timeline, usage history, retention |
 | `analytics/` | usage sampler, weekly burn report, runway forecast, usage attribution (a session's project) and usage by project/session |
 | `mcp/` | MCP JSON-RPC transport and the eight tools |
 | `plugins/` | the plugin host: `[plugins]` config, `plugin.toml` manifests, secret references and log masking, per-plugin KV store, session sources (`source/`: fleet server, joined fleet, local Claude Code), the snapshot differ and event hub, the connection router (capability checks), the supervisor (lock, restart backoff, status file) and built-ins; the protocol types live in `crates/pooltime-plugin` |
-| `secrets/` | deploy keys from a Bitwarden collection, read through `bw` in a private state folder (`bw.rs`) with the fleet account's login kept in a private file, `~/.pooltime/secrets/creds` (`store.rs`); `run.rs` runs a command with them, its output masked (`mask.rs`); `guard.rs` the guard rules for Claude Code profiles; `Secret`, the value type that never prints. The command is `pooltime secrets setup`, `list`, `run` and `guard` (`cli/secrets.rs`, no async runtime); see [Deploy keys](secrets.md) |
+| `secrets/` | deploy keys from a Bitwarden collection, read through `bw` in a private state folder (`bw.rs`) with the fleet account's login kept in a private file, `~/.pooltime/secrets/creds` (`store.rs`); `run.rs` runs a command with them, its output masked (`mask.rs`); `guard.rs` the guard rules for Claude Code profiles (kept current by the fleet agent, `fleet/agent/guard_rules.rs`); `home.rs` whose home that is (the user database's, never `$HOME` alone); `fleet_login.rs` saves the fleet server's login there (the fleet agent's side is `fleet/agent/secrets_login.rs`); `Secret`, the value type that never prints. The command is `pooltime secrets setup`, `share`, `list`, `run` and `guard` (`cli/secrets.rs`, no async runtime); see [Deploy keys](secrets.md) |
 | `service/` | launchd and systemd unit rendering and control; `service restart`; `service install`'s in-place vs full-restart decision (`install`); the shared in-place supervisor upgrade (`upgrade`) |
 | `supervisor/` | `serve --supervise`: owns the port, runs worker generations, hands over on `SIGHUP`, respawns crashed workers; `proto` (control messages, `run/supervisor.json`) |
 | `import/` | `bro.rs`: plan and apply a bro-cli import |
@@ -46,10 +48,14 @@ no daemon runs).
 | `fsutil.rs` | atomic writes, guarded read-modify-write, flock |
 | `logging.rs` | tracing setup, log pruning, request ids, header redaction, debug mode |
 | `errors.rs` | classified failure kinds (never upstream text) |
+| `fleet/` | fleet mode: `server/` (registry, placement, routes), `agent/` (the machine's side: reports, commands, moves, cleanup), `view/` (the `pooltime view` screen), `claude/` (reading and driving Claude Code), `proto.rs` (what they say to each other), `ssh/` and `tunnel/`; see [Fleet mode](fleet.md) |
 
 Outside `src/`: `web/` (dashboard), `harness/` (differential harness against bro; see
 [harness report](harness-report.md)), `tests/it/` (integration tests in one binary, in-process
-fake upstreams in `tests/support/`), `packaging/homebrew/`, `install.sh`.
+fake upstreams in `tests/support/`), `crates/` (the plugin protocol, the Slack plugin, release
+signing), `apps/mobile/` (the [phone app](mobile.md)), `plugins/` (pooltime's Claude Code plugin),
+`deploy/ansible/` ([fleet rollout](fleet-rollout.md)), `scripts/`, `packaging/homebrew/`,
+`install.sh`.
 
 ## Request flow (`POST /v1/messages`)
 
@@ -92,7 +98,7 @@ The background service runs `pooltime serve --supervise` instead
 ([design](specs/2026-11-13-seamless-restart.md)). The supervisor binds the port once and runs
 `pooltime serve --listen-fd N --control-fd M` workers that inherit the listening socket and an
 anonymous `socketpair` (no filesystem path, nothing another user can connect to). Protocol, one
-line each: worker `ready <version>` / `released`, supervisor `active` / `handoff` / `stop` /
+line each: worker `ready <version>` / `released` / `lingering`, supervisor `active` / `handoff` / `stop` /
 `force`. Workers ignore OS signals while the socket is open.
 
 1. `service restart` sends the supervisor `SIGHUP` (`launchctl kill SIGHUP`; `systemctl reload`,
@@ -105,6 +111,12 @@ line each: worker `ready <version>` / `released`, supervisor `active` / `handoff
    their blocking work (not a request's), flushes its database queue, stops persisting account
    state (rows still queued then are dropped, never committed later), answers
    `released`, serves its open connections for a 2 s grace and drains.
+   Drained, with every write on disk, it stays (`lingering`, for up to 12 hours) while its fleet
+   server still carries ssh connections or port tunnels: spliced sockets of that process, which
+   its exit would cut. It holds no fleet state by then (`Hosted::linger`), so the loops
+   that act for the fleet (moves, push) never run twice. The supervisor kills a draining worker after 12 minutes, a
+   lingering one after 12 hours more; a supervisor older than `lingering` ignores the line and
+   keeps to the 12 minutes. `stop` ends it at once.
 4. On `released` (or after 10 s) the new worker gets `active`: it reloads account state from the
    database and starts the background tasks.
 

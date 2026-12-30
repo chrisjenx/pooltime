@@ -34,7 +34,9 @@ only from loopback (or, with remote admin on, from addresses its allow list admi
 
 To end every dashboard session (e.g. on a shared machine), delete `~/.pooltime/run/mgmt.key` and
 run `pooltime service restart`: the new worker makes a fresh key, and old cookies stop working. Requests whose `Host`/`Origin` is not `127.0.0.1:<port>` or `localhost:<port>` are
-refused.
+refused. The one exception is a management API call with no `Origin` that carries the pool's
+[remote admin key](remote-access.md#manage-a-pool-on-another-machine) from an allowed source: that
+is `pooltime` on another machine, not a browser.
 
 ![Overview](img/dashboard-overview.png)
 
@@ -47,11 +49,12 @@ refused.
 | **Routing** | **Next request**: pick a model (defaults to the most requested Claude model this week) to see which account its next request goes to and why, in one line ("Next request for claude-opus-4-5 goes to personal: highest score (3.75, ahead of team-1 at 2.50), 7-day 37% used, resets in 4d 21h."), then one row per account: eligible or why not, 5-hour and 7-day used, 7-day reset, expiry share, taper, priority, weight (with any override), pinned sessions, score with a bar, and the **Next** marker. Below: priority, weight and temporary weight overrides ("until"); routing tuning (`min_headroom`, `five_hour_exp`, `headroom_taper_start`) |
 | **Mappings** | Map a Claude model family (e.g. `opus`) to a Codex route; on/off switch |
 | **Projects** | Usage by project and by session over the last 24 hours, 7 days or 30 days: requests, input / output / cache tokens, share of all tokens, estimated quota, the accounts that served them, sessions and last seen; both tables sort by any column (click a header, again to reverse), most usage first by default |
-| **Requests** | Recent requests (filter to errors), click one for its attempt chain; per-account error rate and p50/p95 latency over 24 h; storage used |
+| **Requests** | Recent requests (filter to errors, or to one client key), click one for its attempt chain; per-account error rate and p50/p95 latency over 24 h; storage used |
 | **Events** | Every account state change, newest first, with the reason |
+| **Keys** | [Client keys](remote-access.md#client-keys-for-ci-and-scripts) for programs outside the fleet (a CI job, a script): add one (shown once, with the base URL to use it with), see when each was last used and its requests, tokens and errors over 24 hours and 7 days, jump to its failed requests, remove it |
 | **Settings** | Connected Claude Code profiles (connect / disconnect); about: version, data dir, theme |
 
-Projects, Requests, Events, the weekly burn and the routing preview need the key (they are not in
+Projects, Requests, Events, Keys, the weekly burn and the routing preview need the key (they are not in
 the read-only view).
 
 ## Reading the Routing view

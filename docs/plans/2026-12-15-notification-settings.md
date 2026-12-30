@@ -57,7 +57,7 @@
 
 **Files:** `SettingsScreen.kt` (+ a Notifications sub-screen), view model + store for prefs, `push/prefs` call, "Sound & priority…" opening `Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS` (Android) / app settings (iOS); `docs/mobile.md`, `CHANGELOG.md`.
 - [ ] Tests (ui/core): `toggles_and_interval_round_trip_to_the_server`; `interval_options_are_off_5_10_15_30_60`; `sound_and_priority_opens_system_channel_settings`. FAIL → implement → PASS.
-- [ ] Emulator check (own emulator only) against a scratch server with a fake push sender: categories land in their channels, Finished is silent, reminders arrive at the set interval (short interval via test hook). Screenshots `$CLAUDE_JOB_DIR/tmp/screens/notif-*`.
+- [ ] Emulator check (own emulator only) against a scratch server with a fake push sender: categories land in their channels, Finished is silent, reminders arrive at the set interval (short interval via test hook). Screenshots `.scratch/screens/notif-*`.
 - [ ] Commit `feat(app): notification settings`.
 
 ## Suggested PRs

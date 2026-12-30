@@ -11,6 +11,9 @@ limits are `[retention]` keys in `config.toml` (see [Configuration](configuratio
 | Directory projects (Projects view: a working directory's project name and path hash) | as long as the journal holds a request that named the directory | hourly, right after the journal |
 | Usage history (weekly burn) | hourly 30 days → daily 1 year → weekly 2 years | hourly: hourly rows older than `history_hourly_days` roll up into daily rows, daily rows older than `history_daily_days` into weekly, weekly rows older than `history_weekly_days` are deleted |
 
+Claude Code's conversations of sessions that are gone are cleaned up by the fleet agent, on machines
+that run one, by `[cleanup]` in its `agent.toml`: see "Old conversations" in [Fleet](fleet.md).
+
 After pruning, the database is compacted (`VACUUM`) once more than 10% of it is free pages.
 
 ## Seeing disk use

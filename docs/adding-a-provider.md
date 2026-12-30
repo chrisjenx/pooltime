@@ -43,7 +43,7 @@ verify the signed-in identity against the account's baseline before saving.
 | `src/signin/<name>.rs` | the `SignInFlow` impl |
 | `src/config.rs` | a `[<name>]` section for URLs, client id, scopes, UA, with defaults and tests |
 | `src/server/daemon.rs` | construct the provider and add it to the `providers` map |
-| `src/server/mgmt.rs`, `src/cli/accounts.rs` | pick the sign-in flow for the new `ProviderId` (daemon and in-process paths) |
+| `src/server/mgmt/signins.rs`, `src/cli/accounts.rs` | pick the sign-in flow for the new `ProviderId` (daemon and in-process paths) |
 | `src/routing/reserve.rs`, `src/server/inference.rs`, `src/config.rs` `[routing]` | per-provider in-flight cap |
 | `src/routing/sessions.rs` | add it to `PROVIDERS` (sticky sessions are per provider) |
 | `src/models/` | default routes and any mapping rules |

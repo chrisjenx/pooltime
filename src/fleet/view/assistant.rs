@@ -2375,8 +2375,8 @@ mod tests {
     #[test]
     fn a_target_is_a_project_when_it_has_a_slash_or_is_known_else_a_session() {
         let projects = [
-            project("claude-personal", "homelab"),
-            project("claude-work", "homelab"),
+            project("claude-personal", "example"),
+            project("claude-work", "example"),
         ];
         let snap = snap_with(&["abc123"]);
         // A slash: a project, whatever is known.
@@ -2389,23 +2389,23 @@ mod tests {
         );
         // Known in one profile only: that profile.
         assert_eq!(
-            resolve_target("homelab", &projects[..1], &snap, None),
+            resolve_target("example", &projects[..1], &snap, None),
             Ok(Target::Project {
                 profile: Some("claude-personal".into()),
-                project: "homelab".into()
+                project: "example".into()
             })
         );
         // Known in two: the owner has to say which; a profile flag settles it.
-        let err = resolve_target("homelab", &projects, &snap, None).unwrap_err();
+        let err = resolve_target("example", &projects, &snap, None).unwrap_err();
         assert!(
             err.contains("claude-personal, claude-work") && err.contains("--profile"),
             "{err}"
         );
         assert_eq!(
-            resolve_target("homelab", &projects, &snap, Some("claude-work")),
+            resolve_target("example", &projects, &snap, Some("claude-work")),
             Ok(Target::Project {
                 profile: Some("claude-work".into()),
-                project: "homelab".into()
+                project: "example".into()
             })
         );
         // Not a project: a session id on the snapshot.
@@ -2437,15 +2437,15 @@ mod tests {
                 "state": "ok"}]
         }))
         .unwrap();
-        let mut homelab = project("default", "homelab");
-        homelab.level = Level::Safe;
-        homelab.figures = Figures {
+        let mut example = project("default", "example");
+        example.level = Level::Safe;
+        example.figures = Figures {
             sent: 11,
             kept: 11,
             ..Default::default()
         };
-        homelab.suggestion = Some(Suggest::Raise(Level::Autopilot));
-        let text = report(&ov, &[homelab], 1_000_000 + 12 * 60_000);
+        example.suggestion = Some(Suggest::Raise(Level::Autopilot));
+        let text = report(&ov, &[example], 1_000_000 + 12 * 60_000);
         let at = |s: &str| {
             text.find(s)
                 .unwrap_or_else(|| panic!("{s:?} missing:\n{text}"))
@@ -2459,7 +2459,7 @@ mod tests {
         assert!(text.contains("I would have said \"fix it\""), "{text}");
         assert!(text.contains("Handled: 1"), "{text}");
         assert!(
-            text.contains("homelab  safe       normal   11 sent · 11 kept · move to autopilot?"),
+            text.contains("example  safe       normal   11 sent · 11 kept · move to autopilot?"),
             "{text}"
         );
         assert!(

@@ -1366,14 +1366,14 @@ mod assistant {
             )],
             vec![],
         );
-        let mut homelab = project(
+        let mut example = project(
             "default",
-            "homelab",
+            "example",
             "safe",
             "relaxed",
             figures(json!({"sent": 11, "kept": 11})),
         );
-        homelab.suggestion = serde_json::from_value(json!({"raise": "autopilot"})).unwrap();
+        example.suggestion = serde_json::from_value(json!({"raise": "autopilot"})).unwrap();
         let shop = project(
             "default",
             "shop-app",
@@ -1381,7 +1381,7 @@ mod assistant {
             "strict",
             figures(json!({"shadow_matched": 18, "shadow_differed": 2})),
         );
-        load(&mut a, ov, vec![shop, homelab]);
+        load(&mut a, ov, vec![shop, example]);
         ctrl_s(&mut a);
         ctrl_s(&mut a);
         ctrl_s(&mut a);
@@ -1620,7 +1620,7 @@ mod assistant {
     fn projects_show_level_care_figures_and_suggestion() {
         let a = mode_app();
         let lines = lines_of(&a, 120, 30);
-        let home = &lines[row_with(&lines, "homelab")];
+        let home = &lines[row_with(&lines, "example")];
         assert!(home.contains("safe") && home.contains("relaxed"), "{home}");
         assert!(
             home.contains("11 sent · 11 kept · move to autopilot?"),
@@ -1650,7 +1650,7 @@ mod assistant {
                 care: None,
             }
         );
-        // Down past the handled line to the projects: shop-app (shadow, strict), then homelab
+        // Down past the handled line to the projects: shop-app (shadow, strict), then example
         // (safe, relaxed).
         for _ in 0..4 {
             press(&mut a, KeyCode::Down);
@@ -1661,7 +1661,7 @@ mod assistant {
             Action::AssistantSetting {
                 scope: Scope::Project {
                     profile: "default".into(),
-                    project: "homelab".into()
+                    project: "example".into()
                 },
                 level: Some(Level::Autopilot),
                 care: None,
@@ -1673,7 +1673,7 @@ mod assistant {
             Action::AssistantSetting {
                 scope: Scope::Project {
                     profile: "default".into(),
-                    project: "homelab".into()
+                    project: "example".into()
                 },
                 level: None,
                 care: Some(Care::Strict),
@@ -1707,7 +1707,7 @@ mod assistant {
                         "strict",
                         figures(json!({})),
                     ),
-                    project("default", "homelab", "safe", "relaxed", figures(json!({}))),
+                    project("default", "example", "safe", "relaxed", figures(json!({}))),
                 ],
             );
             level = next;
@@ -3198,7 +3198,7 @@ mod assistant {
     #[test]
     fn x_on_a_project_dismisses_its_suggestion() {
         let mut a = mode_app();
-        // Down past the items and the handled line to shop-app (no suggestion), then homelab.
+        // Down past the items and the handled line to shop-app (no suggestion), then example.
         for _ in 0..3 {
             press(&mut a, KeyCode::Down);
         }
@@ -3208,7 +3208,7 @@ mod assistant {
             ch(&mut a, 'x'),
             Action::AssistantDismissSuggestion {
                 profile: "default".into(),
-                project: "homelab".into()
+                project: "example".into()
             }
         );
     }
@@ -3217,7 +3217,7 @@ mod assistant {
     fn figures_say_what_is_unreviewed() {
         let p = project(
             "default",
-            "homelab",
+            "example",
             "safe",
             "relaxed",
             figures(json!({"sent": 11, "kept": 4, "unreviewed": 7})),

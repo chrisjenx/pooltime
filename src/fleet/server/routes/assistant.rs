@@ -1745,7 +1745,7 @@ mod tests {
             text_stored: stored,
             session_id: sid.into(),
             machine: "m1".into(),
-            project: "o/homelab".into(),
+            project: "o/example".into(),
             name: "fix login".into(),
             level: Level::Shadow,
             care: Care::Normal,
@@ -1983,7 +1983,7 @@ mod tests {
             (
                 "PUT",
                 "/fleet/v1/assistant/settings",
-                Some(json!({"project": "o/homelab", "level": "safe"})),
+                Some(json!({"project": "o/example", "level": "safe"})),
             ),
             (
                 "POST",
@@ -2027,20 +2027,20 @@ mod tests {
     async fn report_answer_lists_this_machines_settings() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        set_project(&state, "default", "o/homelab", Level::Shadow, Care::Strict);
+        set_project(&state, "default", "o/example", Level::Shadow, Care::Strict);
         // Another machine's session in the same project: not this machine's business.
         report(
             &state,
             "m2",
             vec![profile("default", true)],
-            vec![working("s2", "default", "o/homelab")],
+            vec![working("s2", "default", "o/example")],
         );
         let m = token(&state, Role::Machine, "m1");
         let r = machine_report(
             "m1",
             ALL,
             vec![profile("default", true)],
-            vec![working("s1", "default", "o/homelab")],
+            vec![working("s1", "default", "o/example")],
         );
         let (status, v) = send(
             &state,
@@ -2070,8 +2070,8 @@ mod tests {
         report_default(
             &state,
             vec![
-                blocked("s1", "default", "o/homelab"),
-                working("s2", "default", "o/homelab"),
+                blocked("s1", "default", "o/example"),
+                working("s2", "default", "o/example"),
             ],
         );
         let held = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
@@ -2179,7 +2179,7 @@ mod tests {
     async fn only_a_level_change_restarts_the_figures_window() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        report_default(&state, vec![working("s1", "default", "o/example")]);
         let view = token(&state, Role::View, "phone");
         let put = |body: Value| {
             let (state, view) = (state.clone(), view.clone());
@@ -2200,21 +2200,21 @@ mod tests {
                 .store()
                 .setting(&Scope::Project {
                     profile: "default".into(),
-                    project: "o/homelab".into(),
+                    project: "o/example".into(),
                 })
                 .unwrap()
                 .unwrap()
                 .set_at
         };
-        put(json!({"project": "o/homelab", "level": "shadow"})).await;
+        put(json!({"project": "o/example", "level": "shadow"})).await;
         let first = set_at();
         tokio::time::sleep(Duration::from_millis(5)).await;
-        put(json!({"project": "o/homelab", "care": "relaxed"})).await;
+        put(json!({"project": "o/example", "care": "relaxed"})).await;
         assert_eq!(set_at(), first, "a care change keeps the window");
-        put(json!({"project": "o/homelab", "level": "shadow", "care": "strict"})).await;
+        put(json!({"project": "o/example", "level": "shadow", "care": "strict"})).await;
         assert_eq!(set_at(), first, "the same level again keeps it too");
         tokio::time::sleep(Duration::from_millis(5)).await;
-        put(json!({"project": "o/homelab", "level": "safe"})).await;
+        put(json!({"project": "o/example", "level": "safe"})).await;
         assert!(set_at() > first, "a new level starts a new window");
     }
 
@@ -2225,8 +2225,8 @@ mod tests {
         report_default(
             &state,
             vec![
-                working("s1", "default", "o/homelab"),
-                working("s2", "default", "o/homelab"),
+                working("s1", "default", "o/example"),
+                working("s2", "default", "o/example"),
                 working("s3", "default", "o/shop-app"),
             ],
         );
@@ -2236,7 +2236,7 @@ mod tests {
             "PUT",
             "/fleet/v1/assistant/settings",
             &view,
-            Some(json!({"project": "o/homelab", "level": "safe", "care": "relaxed"})),
+            Some(json!({"project": "o/example", "level": "safe", "care": "relaxed"})),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{v}");
@@ -2244,17 +2244,17 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{v}");
         let projects = v.as_array().unwrap();
         assert_eq!(projects.len(), 2, "{v}");
-        let homelab = projects
+        let example = projects
             .iter()
-            .find(|p| p["project"] == "o/homelab")
+            .find(|p| p["project"] == "o/example")
             .unwrap();
-        assert_eq!(homelab["profile"], "default");
-        assert_eq!(homelab["level"], "safe");
-        assert_eq!(homelab["care"], "relaxed");
-        assert_eq!(homelab["explicit"], true);
-        assert_eq!(homelab["sessions"], 2);
-        assert_eq!(homelab["figures"]["sent"], 0);
-        assert_eq!(homelab["suggestion"], Value::Null);
+        assert_eq!(example["profile"], "default");
+        assert_eq!(example["level"], "safe");
+        assert_eq!(example["care"], "relaxed");
+        assert_eq!(example["explicit"], true);
+        assert_eq!(example["sessions"], 2);
+        assert_eq!(example["figures"]["sent"], 0);
+        assert_eq!(example["suggestion"], Value::Null);
         let shop = projects
             .iter()
             .find(|p| p["project"] == "o/shop-app")
@@ -2272,21 +2272,21 @@ mod tests {
             "PUT",
             "/fleet/v1/assistant/settings",
             &view,
-            Some(json!({"project": "o/homelab", "level": null})),
+            Some(json!({"project": "o/example", "level": null})),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         let (_, v) = send(&state, "GET", "/fleet/v1/assistant/projects", &view, None).await;
-        let homelab = v
+        let example = v
             .as_array()
             .unwrap()
             .iter()
-            .find(|p| p["project"] == "o/homelab")
+            .find(|p| p["project"] == "o/example")
             .unwrap()
             .clone();
-        assert_eq!(homelab["level"], "watch");
-        assert_eq!(homelab["explicit"], false);
-        assert_eq!(homelab["care"], "relaxed");
+        assert_eq!(example["level"], "watch");
+        assert_eq!(example["explicit"], false);
+        assert_eq!(example["care"], "relaxed");
         // A session override.
         let (status, _) = send(
             &state,
@@ -2412,8 +2412,8 @@ mod tests {
         report_default(
             &state,
             vec![
-                working("s1", "default", "o/homelab"),
-                working("s2", "default", "o/homelab"),
+                working("s1", "default", "o/example"),
+                working("s2", "default", "o/example"),
             ],
         );
         let set = |scope: Scope, level: Level| {
@@ -2432,7 +2432,7 @@ mod tests {
         set(
             Scope::Project {
                 profile: "default".into(),
-                project: "o/homelab".into(),
+                project: "o/example".into(),
             },
             Level::Safe,
         );
@@ -2462,15 +2462,15 @@ mod tests {
     async fn bad_level_is_400() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        report_default(&state, vec![working("s1", "default", "o/example")]);
         let view = token(&state, Role::View, "phone");
         for body in [
-            json!({"project": "o/homelab", "level": "turbo"}),
-            json!({"project": "o/homelab", "care": "wild"}),
+            json!({"project": "o/example", "level": "turbo"}),
+            json!({"project": "o/example", "care": "wild"}),
             json!({"level": "safe"}),
-            json!({"project": "o/homelab", "session_id": "s1", "level": "safe"}),
-            json!({"project": "o/homelab"}),
-            json!({"project": "o/homelab", "level": 3}),
+            json!({"project": "o/example", "session_id": "s1", "level": "safe"}),
+            json!({"project": "o/example"}),
+            json!({"project": "o/example", "level": 3}),
         ] {
             let (status, _) = send(
                 &state,
@@ -2499,8 +2499,8 @@ mod tests {
     async fn pause_caps_and_resumes() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        set_project(&state, "default", "o/homelab", Level::Safe, Care::Normal);
-        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        set_project(&state, "default", "o/example", Level::Safe, Care::Normal);
+        report_default(&state, vec![working("s1", "default", "o/example")]);
         let view = token(&state, Role::View, "phone");
         let before = a(&state).brief().version;
         let (status, v) = send(
@@ -2558,7 +2558,7 @@ mod tests {
     async fn answer_sends_owner_text_resolves_and_compares() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(
             &state,
             &item(
@@ -2625,7 +2625,7 @@ mod tests {
     async fn answer_that_differs_records_differed() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(
             &state,
             &item(
@@ -2657,7 +2657,7 @@ mod tests {
     async fn answer_without_would_reply_does_not_compare() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
         let f = fake(&state, "m1", agent(true));
         let view = token(&state, Role::View, "phone");
@@ -2682,7 +2682,7 @@ mod tests {
     async fn compare_is_skipped_without_a_question() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(
             &state,
             &Item {
@@ -2731,7 +2731,7 @@ mod tests {
             ..on()
         };
         let state = fleet(d.path(), cfg);
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(
             &state,
             &item(
@@ -2766,13 +2766,13 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let stale = Duration::from_secs(30);
         let state = fleet_with(d.path(), on(), |s| s.stale_after = stale);
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         // Another machine that can judge, with a session of its own.
         report(
             &state,
             "m2",
             vec![profile("default", true)],
-            vec![working("s2", "default", "o/homelab")],
+            vec![working("s2", "default", "o/example")],
         );
         let id = insert(
             &state,
@@ -2793,7 +2793,7 @@ mod tests {
                     &st,
                     "m1",
                     vec![profile("default", true)],
-                    vec![blocked("s1", "default", "o/homelab")],
+                    vec![blocked("s1", "default", "o/example")],
                     long_ago.expect("monotonic clock past the stale window"),
                 );
             }
@@ -2831,7 +2831,7 @@ mod tests {
         let state = fleet_with(d.path(), on(), |s| {
             s.command_wait = Duration::from_millis(150)
         });
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(
             &state,
             &item(
@@ -2999,7 +2999,7 @@ mod tests {
             "m1",
             vec![profile("default", true), profile("claude-work", false)],
             vec![
-                blocked("s1", "default", "o/homelab"),
+                blocked("s1", "default", "o/example"),
                 blocked("w1", "claude-work", "o/work-app"),
             ],
         );
@@ -3092,7 +3092,7 @@ mod tests {
     async fn blank_answer_is_400() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
         let f = fake(&state, "m1", agent(true));
         let view = token(&state, Role::View, "phone");
@@ -3131,7 +3131,7 @@ mod tests {
     async fn answer_to_resolved_item_is_409() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
         let f = fake(&state, "m1", agent(true));
         let view = token(&state, Role::View, "phone");
@@ -3210,7 +3210,7 @@ mod tests {
             "m1",
             vec![profile("default", true), profile("claude-work", false)],
             vec![
-                working("s1", "default", "o/homelab"),
+                working("s1", "default", "o/example"),
                 working("w1", "claude-work", "o/work-app"),
             ],
         );
@@ -3358,7 +3358,7 @@ mod tests {
     async fn driving_toggle_round_trips() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        report_default(&state, vec![working("s1", "default", "o/example")]);
         let view = token(&state, Role::View, "phone");
         let path = "/fleet/v1/assistant/sessions/s1/driving";
         let before = a(&state).brief().version;
@@ -3393,9 +3393,9 @@ mod tests {
         report_default(
             &state,
             vec![
-                blocked("s1", "default", "o/homelab"),
-                blocked("s2", "default", "o/homelab"),
-                blocked("s3", "default", "o/homelab"),
+                blocked("s1", "default", "o/example"),
+                blocked("s2", "default", "o/example"),
+                blocked("s3", "default", "o/example"),
             ],
         );
         let _f = fake(&state, "m1", |c| match c {
@@ -3437,7 +3437,7 @@ mod tests {
     async fn a_view_reply_is_noted_before_it_is_sent() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         // The agent looks at the mark while the reply is in flight.
         let st = state.clone();
         let seen = Arc::new(Mutex::new(None));
@@ -3465,7 +3465,7 @@ mod tests {
     async fn undo_then_wrong_then_undo_sends_one_undo() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        report_default(&state, vec![working("s1", "default", "o/example")]);
         let id = insert(
             &state,
             &item(
@@ -3525,7 +3525,7 @@ mod tests {
     async fn answer_to_a_session_that_moved_on_is_refused_unless_forced() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(
             &state,
             &item(
@@ -3570,7 +3570,7 @@ mod tests {
     async fn answer_refused_when_the_session_cant_be_checked() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
         let f = fake(&state, "m1", |c| match c {
             Command::Peek { .. } => CommandResult::err("no transcript"),
@@ -3667,7 +3667,7 @@ mod tests {
     async fn two_answers_at_once_send_one_reply() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
         let f = fake(&state, "m1", agent(true));
         let view = token(&state, Role::View, "phone");
@@ -3687,7 +3687,7 @@ mod tests {
     async fn answer_is_recorded_even_if_the_view_goes_away() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
         // An agent that answers peeks at once and keeps the reply's id to answer later.
         let reply_id: Arc<Mutex<Option<String>>> = Arc::default();
@@ -3733,7 +3733,7 @@ mod tests {
     async fn machine_token_is_refused_on_view_routes() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
         let m = token(&state, Role::Machine, "m1");
         let item_path = format!("/fleet/v1/assistant/items/{id}");
@@ -3752,7 +3752,7 @@ mod tests {
             (
                 "PUT",
                 "/fleet/v1/assistant/settings".into(),
-                Some(json!({"project": "o/homelab", "level": "safe"})),
+                Some(json!({"project": "o/example", "level": "safe"})),
             ),
             (
                 "POST",
@@ -3803,7 +3803,7 @@ mod tests {
     async fn a_generic_reply_to_a_shadow_session_resolves_and_compares_its_would_reply() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(
             &state,
             &item(
@@ -3855,7 +3855,7 @@ mod tests {
     async fn a_slow_peek_does_not_hold_up_the_owners_generic_reply() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(
             &state,
             &item(
@@ -3897,7 +3897,7 @@ mod tests {
     async fn a_generic_reply_after_the_session_moved_on_compares_nothing() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         // Made for an earlier stall: the session has said more since.
         let earlier = Peek {
             said: vec!["Which zone?".into()],
@@ -3939,7 +3939,7 @@ mod tests {
             &state,
             "m1",
             vec![profile("claude-work", false)],
-            vec![blocked("w1", "claude-work", "o/homelab")],
+            vec![blocked("w1", "claude-work", "o/example")],
         );
         // As after a restart: the item's text is in neither the db nor memory.
         let id = insert(
@@ -4000,7 +4000,7 @@ mod tests {
         }
         let figures = a(&state)
             .store()
-            .figures("claude-work", "o/homelab", 0)
+            .figures("claude-work", "o/example", 0)
             .unwrap();
         assert_eq!(figures.differed_always_ask, 1);
         assert_eq!(figures.safe_always_ask, 1);
@@ -4012,7 +4012,7 @@ mod tests {
     async fn a_compare_from_an_older_agent_leaves_the_ask_type_unknown() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(
             &state,
             &item(
@@ -4045,7 +4045,7 @@ mod tests {
     async fn confirm_keeps_a_sent_reply_and_matches_a_would_reply_by_hand() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![working("s1", "default", "o/homelab")]);
+        report_default(&state, vec![working("s1", "default", "o/example")]);
         let sent = insert(
             &state,
             &Item {
@@ -4080,7 +4080,7 @@ mod tests {
         assert!(f.compares().is_empty());
         let figures = a(&state)
             .store()
-            .figures("default", "o/homelab", 0)
+            .figures("default", "o/example", 0)
             .unwrap();
         assert_eq!((figures.kept, figures.unreviewed), (1, 0));
         assert_eq!(figures.shadow_matched, 1);
@@ -4097,7 +4097,7 @@ mod tests {
     async fn wrong_on_a_would_reply_is_the_owners_differed() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        report_default(&state, vec![blocked("s1", "default", "o/example")]);
         let id = insert(
             &state,
             &item("default", "s1", ItemKind::WouldReply, Some("B"), true),
@@ -4141,8 +4141,8 @@ mod tests {
     async fn a_dismissed_suggestion_stays_hidden_until_its_figures_grow() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![working("s1", "default", "o/homelab")]);
-        set_project(&state, "default", "o/homelab", Level::Shadow, Care::Normal);
+        report_default(&state, vec![working("s1", "default", "o/example")]);
+        set_project(&state, "default", "o/example", Level::Shadow, Care::Normal);
         let matched = |n: usize| {
             for k in 0..n {
                 a(&state)
@@ -4165,7 +4165,7 @@ mod tests {
                 v.as_array()
                     .unwrap()
                     .iter()
-                    .find(|p| p["project"] == "o/homelab")
+                    .find(|p| p["project"] == "o/example")
                     .unwrap()["suggestion"]
                     .clone()
             }
@@ -4178,7 +4178,7 @@ mod tests {
                     "POST",
                     "/fleet/v1/assistant/projects/suggestion/dismiss",
                     &view,
-                    Some(json!({"profile": "default", "project": "o/homelab"})),
+                    Some(json!({"profile": "default", "project": "o/example"})),
                 )
                 .await
             }

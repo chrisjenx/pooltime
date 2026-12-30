@@ -356,7 +356,7 @@ mod tests {
         json!({"projects": [
             {"project": "shop-app", "share": 0.5},
             {"project": WORK_DIR_NAME, "share": share},
-            {"project": "homelab", "share": 0.1},
+            {"project": "example", "share": 0.1},
         ]})
     }
 

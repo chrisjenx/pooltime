@@ -588,7 +588,7 @@ mod tests {
         assert_eq!(care, None, "care is left alone unless asked for");
 
         let AssistantSub::Level { level, care, .. } =
-            assistant(&["level", "me/homelab", "safe", "--care", "default"])
+            assistant(&["level", "me/example", "safe", "--care", "default"])
                 .cmd
                 .unwrap()
         else {

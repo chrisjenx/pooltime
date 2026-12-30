@@ -258,7 +258,7 @@ mod tests {
         let default = clause(dir.path(), "default", None, t0()).unwrap();
         assert!(default.contains("2 need you"), "{default}");
         // A profile with no items says nothing.
-        assert_eq!(clause(dir.path(), "homelab", None, t0()), None);
+        assert_eq!(clause(dir.path(), "example", None, t0()), None);
     }
 
     #[test]

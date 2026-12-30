@@ -1134,7 +1134,7 @@ mod tests {
     fn capacity_derives_from_hardware_and_halves_only_derived_light() {
         use crate::fleet::proto::MachineRole;
         const GIB: u64 = 1 << 30;
-        // An 18-core 64 GB mini: min(12, 12.8) = 12.
+        // min(12, 12.8) = 12.
         assert_eq!(
             derived_capacity(18, Some(64 * GIB), MachineRole::Heavy),
             Some(12)
