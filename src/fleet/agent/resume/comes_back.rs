@@ -17,8 +17,18 @@ pub struct Start {
     pub filevault: Option<bool>,
     /// Somebody is logged in by itself.
     pub auto_login: Option<bool>,
-    /// It turns itself on when the power is back.
-    pub power: Option<bool>,
+    /// What it does when the power is back.
+    pub power: Option<Power>,
+}
+
+/// What a Mac does when the power is back after a cut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Power {
+    ComesBack,
+    /// `on_connect`: it has the setting "Start up when power is connected" too.
+    StaysOff {
+        on_connect: bool,
+    },
 }
 
 fn said(program: &str, args: &[&str]) -> Option<String> {
@@ -35,6 +45,19 @@ fn pmset(text: &str, key: &str) -> Option<bool> {
     let mut lines = text.lines().map(str::split_whitespace);
     let mut its = lines.find(|l| l.clone().next() == Some(key))?;
     Some(its.nth(1)? != "0")
+}
+
+/// What the power settings in `pmset -g` come to. Either of the two brings a Mac back, and
+/// setting one to 1 sets the other to 0.
+fn power(text: &str) -> Option<Power> {
+    let on_connect = pmset(text, "autorestartatconnect");
+    let after_loss = pmset(text, "autorestart");
+    if on_connect == Some(true) || after_loss == Some(true) {
+        return Some(Power::ComesBack);
+    }
+    on_connect.or(after_loss).map(|_| Power::StaysOff {
+        on_connect: on_connect.is_some(),
+    })
 }
 
 /// Ask this machine. Blocking.
@@ -56,7 +79,7 @@ pub fn look() -> Start {
             headless: at.map(|at| at.starts_with("/Library/LaunchDaemons")),
             filevault: said("fdesetup", &["status"]).map(|s| s.contains("FileVault is On")),
             auto_login: Some(said("defaults", &user).is_some_and(|s| !s.trim().is_empty())),
-            power: said("pmset", &["-g"]).and_then(|s| pmset(&s, "autorestart")),
+            power: said("pmset", &["-g"]).and_then(|s| power(&s)),
         };
     }
     let user = std::env::var("USER").unwrap_or_default();
@@ -92,11 +115,16 @@ pub fn check(start: Start, location: Option<MachineLocation>) -> Vec<Check> {
         )),
         _ => {}
     }
-    if start.power == Some(false) {
-        lines.push(Check::warn(
+    if let Some(Power::StaysOff { on_connect }) = start.power {
+        let setting = if on_connect {
+            "autorestartatconnect"
+        } else {
+            "autorestart"
+        };
+        lines.push(Check::warn(format!(
             "after a power cut this Mac stays off until someone turns it on: sudo pmset -a \
-             autorestart 1",
-        ));
+             {setting} 1"
+        )));
     }
     if lines.is_empty() && start.headless.is_some() {
         lines.push(Check::ok(
@@ -143,7 +171,7 @@ mod tests {
             headless: Some(false),
             filevault: Some(false),
             auto_login: Some(true),
-            power: Some(true),
+            power: Some(Power::ComesBack),
         };
         let lines = |s: Start| -> Vec<String> {
             let all = check(s, Some(MachineLocation::Remote));
@@ -170,7 +198,7 @@ mod tests {
             ),
             (
                 Start {
-                    power: Some(false),
+                    power: Some(Power::StaysOff { on_connect: false }),
                     ..mac
                 },
                 "autorestart 1",
@@ -198,7 +226,7 @@ mod tests {
         assert_eq!(lines(Start::default()), Vec::<String>::new());
         assert!(check(
             Start {
-                power: Some(false),
+                power: Some(Power::StaysOff { on_connect: false }),
                 ..mac
             },
             Some(MachineLocation::Local)
@@ -212,5 +240,49 @@ mod tests {
         let text = " autorestartatconnect 1\n autorestart          0\n";
         assert_eq!(pmset(text, "autorestart"), Some(false));
         assert_eq!(pmset(" sleep 1\n", "autorestart"), None);
+    }
+
+    /// `pmset -g` of a desktop Mac that has "Start up when power is connected", cut down.
+    fn newer(on_connect: u8, autorestart: u8) -> String {
+        format!(
+            "System-wide power settings:\nCurrently in use:\n standby              0\n \
+             Sleep On Power Button 1\n autorestartatconnect {on_connect}\n autorestart          \
+             {autorestart}\n sleep                0 (sleep prevented by caffeinate)\n womp                 1\n"
+        )
+    }
+
+    /// What the doctor says of the power on a Mac whose `pmset -g` prints `text`.
+    fn said_of_the_power(text: &str) -> Vec<String> {
+        let start = Start {
+            macos: true,
+            power: power(text),
+            ..Start::default()
+        };
+        let lines = check(start, Some(MachineLocation::Remote));
+        lines.iter().map(Check::to_string).collect()
+    }
+
+    #[test]
+    fn either_setting_brings_a_mac_back_after_a_power_cut() {
+        assert_eq!(said_of_the_power(&newer(1, 0)), Vec::<String>::new());
+        assert_eq!(said_of_the_power(&newer(0, 1)), Vec::<String>::new());
+        assert_eq!(
+            said_of_the_power(" autorestart          1\n"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_mac_that_stays_off_is_given_the_setting_it_has() {
+        for (text, command) in [
+            (newer(0, 0), "sudo pmset -a autorestartatconnect 1"),
+            (
+                " autorestart          0\n".to_owned(),
+                "sudo pmset -a autorestart 1",
+            ),
+        ] {
+            let l = said_of_the_power(&text);
+            assert!(l.len() == 1 && l[0].ends_with(command), "{l:?}");
+        }
     }
 }

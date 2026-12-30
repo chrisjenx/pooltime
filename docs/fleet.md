@@ -822,7 +822,10 @@ Code's own to raise: it asks you whether to run it.
 **What a Mac needs** to come back with nobody there; the doctor warns of what is missing on a `remote`
 machine:
 
-- *Power:* `sudo pmset -a autorestart 1`, or a desktop Mac stays off after a power cut. Off by default.
+- *Power:* without it a desktop Mac stays off after a power cut. On a Mac that has
+  [Start up when power is connected](https://support.apple.com/en-us/125517) (macOS 26.5 or newer, newer
+  desktop Macs), set it to Always: System Settings, Energy, or `sudo pmset -a autorestartatconnect 1`. On
+  another, `sudo pmset -a autorestart 1`. Either one is enough, and setting one to 1 sets the other to 0.
 - *FileVault off*, or somebody has to unlock the disk after every restart
   ([Headless machines](#headless-machines)).
 - *Automatic login* (System Settings, Users & Groups), or the agent installed with `--headless`: the
