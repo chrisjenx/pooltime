@@ -690,3 +690,25 @@ fn what_came_of_a_reply_is_told_apart() {
     let ok = reply_end("Cards", Ok(("mini-2".into(), ok)));
     assert_eq!(ok, Ended::Arrived("sent to Cards".into(), false));
 }
+
+#[test]
+fn a_reply_that_comes_back_leaves_what_ctrl_y_brings_back_its_image() {
+    let ctrl = |a: &mut App, c| {
+        let k = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        a.handle_key(k, Instant::now());
+    };
+    let mut a = three();
+    types(&mut a, " one ");
+    a.add_image("/a.png".into(), Instant::now());
+    let n = sends(&mut a);
+    types(&mut a, "two ");
+    a.add_image("/b.png".into(), Instant::now());
+    ctrl(&mut a, 'u');
+    fails(&mut a, n);
+    types(&mut a, " ");
+    ctrl(&mut a, 'y');
+    let kept = a.replies_kept().remove("cards").unwrap();
+    assert_eq!(kept.text, "one [Image #2] two [Image #1] ");
+    let images = [(1, "/b.png".into()), (2, "/a.png".into())];
+    assert_eq!(kept.images, images);
+}

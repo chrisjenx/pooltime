@@ -28,7 +28,7 @@ pub struct Guard {
 enum Stands {
     Prompt,
     Clear,
-    /// It stood at one when its job was last written, and no process says anything.
+    /// It stood at one when that was written, if its process is still there.
     Before,
 }
 
@@ -52,6 +52,11 @@ impl Guard {
         let state = super::peek::read_state(&self.config_dir, &self.job_id);
         let of = |k: &str| state.as_ref().and_then(|s| s.get(k)?.as_str());
         let needs = of("needs").unwrap_or_default();
+        // Without a word of its process.
+        let before = || match state.is_none() || self.asked(needs) {
+            true => Stands::Before,
+            false => Stands::Clear,
+        };
         let ids = [
             Some(&*self.session_id),
             of("sessionId"),
@@ -65,10 +70,10 @@ impl Guard {
         let dir = self.config_dir.join("sessions");
         let files = match std::fs::read_dir(&dir) {
             Ok(files) => files,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return before(needs),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return before(),
             Err(_) => return Stands::Prompt,
         };
-        let (mut runs, mut unread) = (false, false);
+        let (mut runs, mut doubt, mut unread) = (false, false, false);
         for file in files {
             let Ok(path) = file.map(|f| f.path()) else {
                 unread = true;
@@ -77,22 +82,33 @@ impl Guard {
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
             }
+            let pid: Option<u32> = path.file_stem().and_then(|s| s.to_str()?.parse().ok());
+            // A machine that lost its power leaves files behind.
+            if pid.is_some_and(|p| !entry::pid_alive(p)) {
+                continue;
+            }
             match read(&path) {
-                Ok(Some(v)) if its(&v) && v.get("pooltimePeer").is_none() && lives(&path, &v) => {
+                Ok(Some(v)) if its(&v) && v.get("pooltimePeer").is_none() => {
                     runs = true;
                     if !self.takes_words(&v, needs) {
-                        return Stands::Prompt;
+                        match pid.is_none_or(|p| wrote(p, &v)) {
+                            true => return Stands::Prompt,
+                            false => doubt = true,
+                        }
                     }
                 }
                 Ok(_) => {}
                 Err(()) => unread = true,
             }
         }
+        if doubt {
+            return Stands::Before;
+        }
         match (runs, unread) {
             (true, _) => Stands::Clear,
             // It may be the session's own.
             (false, true) => Stands::Prompt,
-            (false, false) => before(needs),
+            (false, false) => before(),
         }
     }
 
@@ -102,10 +118,19 @@ impl Guard {
         if text("status") != Some("waiting") {
             return true;
         }
-        // Whether that very plan is the open one is asked beside this ([`super::reply::ForDialog`]).
-        let plan = self.dialog.as_ref().is_some_and(|d| !d.is_empty())
-            && needs.trim().eq_ignore_ascii_case(PLAN);
-        plan || text("waitingFor") == Some(QUESTION)
+        self.names_plan(needs) || text("waitingFor") == Some(QUESTION)
+    }
+
+    /// Whether the words are for the plan that the session shows. Whether that very one is open is asked
+    /// beside this ([`super::reply::ForDialog`]).
+    fn names_plan(&self, needs: &str) -> bool {
+        let named = self.dialog.as_ref().is_some_and(|d| !d.is_empty());
+        named && needs.trim().eq_ignore_ascii_case(PLAN)
+    }
+
+    /// Whether a job that `needs` this stands at a permission prompt, by itself.
+    fn asked(&self, needs: &str) -> bool {
+        crate::fleet::stall::asks_permission(needs) && !self.names_plan(needs)
     }
 }
 
@@ -123,14 +148,6 @@ impl Runs {
             (Some(false), _) | (None, Service::Gone) => Runs::No,
             _ => Runs::Maybe,
         }
-    }
-}
-
-/// By its job alone.
-fn before(needs: &str) -> Stands {
-    match crate::fleet::stall::asks_permission(needs) {
-        true => Stands::Before,
-        false => Stands::Clear,
     }
 }
 
@@ -153,21 +170,11 @@ fn read(path: &Path) -> Result<Option<Value>, ()> {
     Err(())
 }
 
-/// Whether the process that wrote `v` at `<pid>.json` still runs: a machine that lost its power leaves
-/// the files behind, and another process may have the number by now.
-fn lives(path: &Path, v: &Value) -> bool {
-    let pid = path.file_stem().and_then(|s| s.to_str()?.parse().ok());
-    let Some(pid) = pid else {
-        return true;
-    };
-    if !entry::pid_alive(pid) {
-        return false;
-    }
+/// Whether it was the process `pid`, for sure, that wrote `v`: after a crash another one may have its
+/// number. Only macOS has its start as `ps` says it: elsewhere this can't be told.
+fn wrote(pid: u32, v: &Value) -> bool {
     let began = v.get("procStart").and_then(Value::as_str);
-    match (began, entry::proc_start(pid)) {
-        (Some(then), Ok(now)) => then == now,
-        _ => true,
-    }
+    began.is_none_or(|then| entry::proc_start(pid).is_ok_and(|now| now == then))
 }
 
 #[cfg(test)]
@@ -300,26 +307,67 @@ mod tests {
     /// What a dead process left says nothing, so it doesn't keep the words for ever.
     #[test]
     fn a_process_that_is_gone_stands_nowhere() {
-        let mut waits =
-            json!({"jobId": JOB, "status": "waiting", "waitingFor": "permission prompt"});
-        let r = Rig::new("approve Bash: ls");
-        r.says(i32::MAX as u32, waits.clone());
-        assert_eq!(r.stands(None), Stands::Before);
-        // Another process has its number.
-        waits["procStart"] = json!("Mon Jan  1 00:00:00 2001");
+        let gone = i32::MAX as u32;
+        let waits = json!({"jobId": JOB, "status": "waiting", "waitingFor": "permission prompt"});
         let r = Rig::new("");
-        r.says(std::process::id(), waits);
+        r.says(gone, waits.clone());
         assert_eq!(r.stands(None), Stands::Clear);
+        let r = Rig::new("approve Bash: ls");
+        r.says(gone, waits);
+        assert_eq!(r.stands(None), Stands::Before);
+        // Nor does what can't be read of it.
+        let r = Rig::new("");
+        std::fs::write(r.0.path().join(format!("sessions/{gone}.json")), "").unwrap();
+        assert_eq!(r.stands(None), Stands::Clear);
+    }
+
+    /// Linux has another start in the file than `ps` says, and so has a process with a dead one's
+    /// number: the service knows.
+    #[test]
+    fn a_process_that_may_be_another_is_a_doubt() {
+        for (status, waits, needs, dialog, want) in [
+            (
+                "waiting",
+                Some("permission prompt"),
+                "",
+                None,
+                Stands::Before,
+            ),
+            ("waiting", Some("sandbox request"), "", None, Stands::Before),
+            (
+                "waiting",
+                Some("permission prompt"),
+                "approve plan",
+                Some("p1"),
+                Stands::Clear,
+            ),
+            ("waiting", Some("input needed"), "", None, Stands::Clear),
+            ("busy", None, "approve Bash: ls", None, Stands::Clear),
+        ] {
+            let r = Rig::new(needs);
+            let v = json!({"jobId": JOB, "status": status, "waitingFor": waits,
+                "procStart": "8123456"});
+            r.says(std::process::id(), v);
+            assert_eq!(r.stands(dialog), want, "{status} {waits:?} {needs}");
+        }
     }
 
     #[test]
     fn what_cannot_be_read_is_a_doubt() {
         let r = Rig::new("");
-        std::fs::write(r.0.path().join("sessions/7.json"), "{\"jobId\":").unwrap();
+        let me = std::process::id();
+        let other = r.0.path().join("sessions/x.json");
+        std::fs::write(&other, "{\"jobId\":").unwrap();
         assert_eq!(r.stands(None), Stands::Prompt);
         // Another session's, when its own says where it stands.
-        r.says(std::process::id(), json!({"jobId": JOB, "status": "busy"}));
+        r.says(me, json!({"jobId": JOB, "status": "busy"}));
         assert_eq!(r.stands(None), Stands::Clear);
+        // The job's own, and no process that says anything.
+        std::fs::remove_file(other).unwrap();
+        std::fs::remove_file(r.0.path().join(format!("sessions/{me}.json"))).unwrap();
+        let job = r.0.path().join("jobs").join(JOB).join("state.json");
+        std::fs::write(job, "{\"needs\":").unwrap();
+        assert_eq!(r.stands(None), Stands::Before);
     }
 
     #[tokio::test]

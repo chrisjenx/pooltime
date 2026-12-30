@@ -278,11 +278,19 @@ impl Outgoing<'_> {
         if !named && !self.prompts.list(self.session).is_empty() {
             bail!("{AT_PROMPT}");
         }
-        let text = super::images::attach(&self.image_dir, self.text, self.images)?;
+        let (text, files) = super::images::attach_saved(&self.image_dir, self.text, self.images)?;
         let left = until.saturating_duration_since(Instant::now());
-        self.cli
+        let sent = self
+            .cli
             .reply_with(self.session, &text, self.dialog.map(Into::into), left)
-            .await?;
+            .await;
+        if let Err(e) = sent {
+            // It is sent again and again while the prompt is open.
+            if e.to_string() == AT_PROMPT {
+                super::images::drop_saved(&files);
+            }
+            return Err(e);
+        }
         Ok(None)
     }
 
@@ -1133,6 +1141,19 @@ mod tests {
             let e = s.once("a", "Go on.", ago).await.unwrap_err();
             assert_eq!(e.to_string(), AT_PROMPT);
         }
+        let images = [PastedImage {
+            id: 1,
+            ext: "png".into(),
+            data: "aGk=".into(),
+        }];
+        let out = Outgoing {
+            images: &images,
+            ..s.out("[Image #1]", None)
+        };
+        let e = out.deliver(s.fleet.path(), None, None).await.unwrap_err();
+        assert_eq!(e.to_string(), AT_PROMPT);
+        let left = std::fs::read_dir(&out.image_dir).unwrap().count();
+        assert_eq!(left, 0, "no image stays of a reply that didn't go");
         assert!(s.sent().is_empty());
         stands(&s, None);
         for _ in 0..2 {

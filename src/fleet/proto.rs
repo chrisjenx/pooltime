@@ -2909,8 +2909,8 @@ pub const MOVED_ON: &str = "the session has moved on: that dialog is not the one
 /// words could count as its answer. Nothing was sent. The server knows by its last words that this
 /// passes.
 pub const AT_PROMPT: &str =
-    "the session waits at a permission prompt, and words could count as the \
-                             answer: try again when it is answered";
+    "the session waits at a permission prompt or another dialog, and words \
+                             could count as the answer: try again when it is answered";
 
 /// An agent's refusals of a [`Command::Answer`]; nothing went to the session but for
 /// [`ANSWER_UNSURE`]. No hook waits for the dialog, which is open: it takes one text.

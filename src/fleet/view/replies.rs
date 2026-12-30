@@ -334,7 +334,8 @@ impl App {
             }
         };
         if input.is_empty() {
-            images.clear();
+            // Ctrl+Y may bring those back too.
+            *images = referenced(input.killed(), std::mem::take(images));
         }
         let (text, its) = images::after(sent.text, sent.images, images);
         images.extend(its);
