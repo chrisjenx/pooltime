@@ -14,7 +14,8 @@ use pooltime::fleet::agent::profiles::ProfileSet;
 use pooltime::fleet::agent::AgentConfig;
 use pooltime::fleet::claude::ClaudeCli;
 use pooltime::fleet::dialog::DialogAnswer;
-use pooltime::fleet::proto::SessionInfo;
+use pooltime::fleet::prompt::Verdict;
+use pooltime::fleet::proto::{SessionInfo, MOVED_ON};
 use serde_json::{json, Value};
 
 use crate::support::procs;
@@ -68,7 +69,7 @@ impl Home {
         std::fs::write(job.join("state.json"), state.to_string()).unwrap();
         let toml = format!(
             "server = \"https://fleet.example\"\ntoken = \"t\"\nmachine = \"m\"\n\
-             cert = \"cert.pem\"\nclaude_config_dir = {profile:?}\n"
+             cert = \"cert.pem\"\nclaude_config_dir = {profile:?}\n[prompts]\nanswers = true\n"
         );
         std::fs::write(AgentConfig::path(&fleet), toml).unwrap();
         procs::with_pooltime(&root.join("bin"));
@@ -89,9 +90,15 @@ impl Home {
     fn agent(&self) -> Agent {
         let base = ClaudeCli::new(vec!["/nonexistent/claude".into()]);
         let profiles = Arc::new(ProfileSet::new(&self.cfg, &base, &self.root).unwrap());
+        // A fleet server that lists every prompt this agent has.
+        let prompts = profiles.prompts().clone();
+        let reach = move || {
+            let ids = prompts.list(SID).into_iter().map(|p| p.id).collect();
+            Box::pin(std::future::ready(Some(ids))) as futures_util::future::BoxFuture<'static, _>
+        };
         let on = Serves {
             dialogs: true,
-            prompts: None,
+            prompts: Some(Arc::new(reach)),
         };
         let fleet = self.root.join("fleet");
         let task = tokio::spawn(listen(profiles.clone(), fleet, on, Arc::default()));
@@ -101,6 +108,16 @@ impl Home {
     /// The hook as Claude Code runs it, beside the open question.
     fn hook(&self, questions: &Value) -> Hook {
         Hook(run_hook(&self.root, &self.input(questions)))
+    }
+
+    /// What Claude Code's process says of the session.
+    fn status(&self, status: &str) {
+        let v = json!({"pid": 7, "sessionId": SID, "status": status,
+            "waitingFor": "permission prompt", "unwatched": true});
+        let dir = self.root.join("claude/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("7.tmp"), v.to_string()).unwrap();
+        std::fs::rename(dir.join("7.tmp"), dir.join("7.json")).unwrap();
     }
 
     fn input(&self, questions: &Value) -> String {
@@ -113,8 +130,12 @@ impl Home {
 
 /// Run the plugin's own command line as Claude Code does: in a shell with a process group of its own.
 fn run_hook(home: &Path, input: &str) -> Child {
+    run(&procs::question_hook(), home, input)
+}
+
+fn run(command: &str, home: &Path, input: &str) -> Child {
     let mut c = Command::new("/bin/sh");
-    c.args(["-c", &procs::question_hook()])
+    c.args(["-c", command])
         .env(
             "PATH",
             format!("{}:/usr/bin:/bin", home.join("bin").display()),
@@ -218,6 +239,54 @@ async fn a_question_open_while_the_agent_restarts_is_answered_after_it() {
     let (r, ()) = tokio::join!(answer, session);
     assert!(r.ok, "{r:?}");
     last.stop().await;
+}
+
+/// The same beside a permission prompt, one that the session shows and one that the hook hides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permission_prompt_open_while_the_agent_restarts_is_answered_after_it() {
+    for subagent in [false, true] {
+        let home = Home::new();
+        home.row(json!({"type": "user", "message": {"content": "go"}}));
+        home.status(if subagent { "busy" } else { "waiting" });
+        let mut input = json!({"session_id": SID, "transcript_path": home.transcript, "cwd": "/w",
+            "hook_event_name": "PermissionRequest", "permission_mode": "default",
+            "tool_name": "Bash", "tool_input": {"command": "git push"}});
+        if subagent {
+            input["agent_id"] = json!("a1");
+            let its = home.transcript.with_extension("").join("subagents");
+            std::fs::create_dir_all(&its).unwrap();
+            std::fs::copy(&home.transcript, its.join("agent-a1.jsonl")).unwrap();
+        }
+        let list = |a: &Agent| a.profiles.prompts().list(SID);
+        let first = home.agent();
+        let command = procs::prompt_hook();
+        let hook = Hook(run(&command, &home.root, &input.to_string()));
+        until("the hook", || !list(&first).is_empty()).await;
+        let before = list(&first).remove(0);
+        first.stop().await;
+        let second = home.agent();
+        until("the hook again", || !list(&second).is_empty()).await;
+        assert_eq!(list(&second), std::slice::from_ref(&before));
+
+        let prompts = second.profiles.prompts().clone();
+        let yes = || Verdict {
+            allow: true,
+            digest: before.digest.clone(),
+            words: None,
+        };
+        let session = async {
+            let out: Value = serde_json::from_str(&printed(hook).await).unwrap();
+            let said = &out["hookSpecificOutput"]["decision"]["behavior"];
+            assert_eq!(said, "allow");
+            home.status("busy");
+        };
+        let answer = prompts.answer(SID, &before.id, yes());
+        let (r, ()) = tokio::join!(answer, session);
+        assert!(r.ok, "{r:?}");
+        let again = prompts.answer(SID, &before.id, yes()).await;
+        assert_eq!(again.error.as_deref(), Some(MOVED_ON), "once");
+        second.stop().await;
+    }
 }
 
 /// Answered in the session while no agent was there: the hook ends by itself.

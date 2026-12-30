@@ -404,7 +404,8 @@ impl ClaudeCli {
             bail!("invalid job id");
         }
         let dir = self.resolved_config_dir();
-        tokio::task::spawn_blocking(move || super::pins::set(&dir, &job_id, pinned)).await??;
+        tokio::task::spawn_blocking(move || super::keep::set_by_user(&dir, &job_id, pinned))
+            .await??;
         Ok(())
     }
 
@@ -434,7 +435,7 @@ impl ClaudeCli {
             bail!("invalid job id");
         }
         let dir = self.resolved_config_dir();
-        tokio::task::spawn_blocking(move || super::pins::move_to(&dir, &job_id, to as usize))
+        tokio::task::spawn_blocking(move || super::keep::move_to(&dir, &job_id, to as usize))
             .await??;
         Ok(())
     }

@@ -91,6 +91,7 @@ impl OpenDialogs {
             };
             s.dialog.take_if(|id| id.is_empty());
             s.dialogs = dialogs.open.len() > 1;
+            s.dialog_ended = s.dialog.is_some() && s.status.is_none() && s.pid.is_none();
         }
         read.retain(|path, _| there.contains(path));
     }
@@ -128,6 +129,7 @@ mod tests {
             let mut rows = [(s, Some(path.clone()))];
             dialogs.apply(dir.path(), &mut rows);
             let s = &rows[0].0;
+            assert_eq!(s.dialog_ended, s.dialog.is_some(), "no process");
             // Said where the one that is open is known.
             let said = s.asked.as_ref().map(|a| (a.text.as_str(), a.more));
             assert_eq!(said, s.dialog.is_some().then_some(("Which one?", 0)));
@@ -150,6 +152,31 @@ mod tests {
             assert_eq!(look(other, &[ask("d1")]), (None, false));
         }
         assert!(dialogs.read.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_dialog_whose_process_runs_has_not_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, ask("d1") + "\n").unwrap();
+        for (status, pid, ended) in [
+            (None, None, true),
+            (Some(SessionStatus::Waiting), Some(7), false),
+            (Some(SessionStatus::Unknown), None, false),
+            (None, Some(7), false),
+        ] {
+            let s = SessionInfo {
+                needs: Some("answer: Which one? (A / B)".into()),
+                status,
+                pid,
+                ..Default::default()
+            };
+            let mut rows = [(s, Some(path.clone()))];
+            OpenDialogs::default().apply(dir.path(), &mut rows);
+            let s = &rows[0].0;
+            assert_eq!(s.dialog.as_deref(), Some("d1"));
+            assert_eq!(s.dialog_ended, ended, "{status:?} {pid:?}");
+        }
     }
 
     #[test]

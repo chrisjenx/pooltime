@@ -1,7 +1,8 @@
 //! What the server tells sessions of its own accord, as pooltime and never as the owner: a
 //! project's assistant hears of the worktrees nobody works in any more
 //! ([`crate::fleet::proto::WorktreeInfo::abandoned`]), and a session that did nothing for 3 days
-//! is asked to save its work and remove itself. What was told is kept, so that a restart
+//! is asked to save its work and remove itself. One whose process ended with a question dialog open is
+//! told to ask again: nobody can answer that one any more. What was told is kept, so that a restart
 //! of the server doesn't say it again.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -332,8 +333,30 @@ fn about_idle(s: &SessionInfo, idle_ms: u64) -> String {
     )
 }
 
+/// The dialog of `s` that nobody can answer any more, where the session may ask again: not one that was
+/// stopped, or is about to move.
+fn ended_dialog(s: &FleetSession) -> Option<&str> {
+    let i = &s.info;
+    let stays = i.moving.is_some()
+        || matches!(i.state, SessionState::Failed | SessionState::Stopped)
+        || s.offline_since.is_some()
+        || i.degraded
+        || i.job_id.is_empty();
+    i.dialog.as_deref().filter(|_| i.dialog_ended && !stays)
+}
+
+/// The words to a session with such a dialog.
+const ASK_AGAIN: &str =
+    "[pooltime] This automatic notice is from pooltime, not from your user. Your process ended while \
+     your question dialog (AskUserQuestion) was open. That dialog is gone, and your user has not \
+     answered it: take nothing for their answer, this notice neither. If you still need the answer, \
+     ask the same again now with AskUserQuestion, and do nothing before it that waits for the answer. \
+     If you don't, go on with your work. No reply needed.";
+
 /// Tells them.
 struct Teller {
+    /// The dialogs that had ended at the last look, by their sessions.
+    ended: Mutex<HashMap<String, String>>,
     told: Told,
     wait: Duration,
     /// Per machine, the idle session asked last, and when.
@@ -343,6 +366,7 @@ struct Teller {
 impl Teller {
     fn new(told: Told, wait: Duration) -> Teller {
         Teller {
+            ended: Mutex::default(),
             told,
             wait,
             asked: Mutex::default(),
@@ -475,6 +499,48 @@ impl Teller {
         Ok(())
     }
 
+    /// Tell the sessions whose process ended with a dialog open to ask again: each once for a dialog,
+    /// and not twice within a day, as the next one may end the same way. Not at the first look: the
+    /// session may be about to go on, or its user to stop it.
+    async fn ask_again(&self, state: &FleetState, now_ms: u64) -> anyhow::Result<()> {
+        let ended = |snap: Snapshot| -> HashMap<String, String> {
+            let all = snap.sessions.iter();
+            all.filter_map(|s| Some((s.info.session_id.clone(), ended_dialog(s)?.to_owned())))
+                .collect()
+        };
+        let now = ended(state.snapshot());
+        let before = {
+            let mut last = self.ended.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *last, now.clone())
+        };
+        for (id, dialog) in now {
+            if before.get(&id) != Some(&dialog) {
+                continue;
+            }
+            let about = format!("dialog:{id}");
+            if let Some((last, at)) = self.told.get(&about)? {
+                if last == dialog || now_ms.saturating_sub(at) < DAY.as_millis() as u64 {
+                    continue;
+                }
+            }
+            // As it is now: telling the one before may have taken a while.
+            let snap = state.snapshot();
+            let mut its = snap.sessions.iter().filter(|s| s.info.session_id == id);
+            let Some(s) = its.find(|s| ended_dialog(s) == Some(&dialog)) else {
+                continue;
+            };
+            // Kept before it goes, as in [`Teller::look`].
+            let told = [(about, dialog)];
+            self.told.put(&told, now_ms)?;
+            if self.tell(state, s, ASK_AGAIN, true).await {
+                tracing::info!(session = %id, "told a session to ask again: its process ended with its dialog open");
+            } else {
+                self.told.forget(&told)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Send `text` to `to`, starting it if it sleeps and the notice `wakes`. Whether it arrived, or
     /// may have: it is never sent twice.
     async fn tell(&self, state: &FleetState, to: &FleetSession, text: &str, wakes: bool) -> bool {
@@ -539,6 +605,9 @@ pub fn spawn(state: &Arc<FleetState>) {
             let Some(state) = weak.upgrade() else { return };
             if let Err(e) = teller.look(&state, crate::util::now_ms()).await {
                 tracing::warn!("notices to sessions: {e:#}");
+            }
+            if let Err(e) = teller.ask_again(&state, crate::util::now_ms()).await {
+                tracing::warn!("notices to sessions whose dialog ended: {e:#}");
             }
             if let Err(e) = teller.ask_idle(&state, crate::util::now_ms()).await {
                 tracing::warn!("notices to idle sessions: {e:#}");

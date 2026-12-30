@@ -978,6 +978,22 @@ when the session went on with it, and `– Cards: sent, not confirmed, look ther
 the machine or the fleet server is too old for this, or the setting is off, no box shows by itself, the peek box is what
 it always was, and `Enter` opens the session.
 
+**When the agent restarts**, as for every update, a prompt that is open stays answerable: its hook goes to the next
+agent, which lists it again under the same id, usually within 2 s. Until then an answer is refused, and nothing was sent.
+
+- The agent gives the hook what it knows of the prompt: its id, when it came, and which results of the same call are
+  older. The next agent takes it up only where nothing says that it is over: the session stands at a permission prompt
+  right then, and the call has no result since. Else the hook is let go.
+- The hook of a prompt that the session shows looks for an agent for up to an hour, and ends when the session went on
+  meanwhile. One beside a subagent's prompt in the background hides that prompt: it goes 10 s after the last word of an
+  agent, and the prompt comes up in the session. So it does when the next agent stops within 30 s, too.
+- An agent says so when it lets a hook go. A hook of an older pooltime, or beside an older agent, ends with its agent:
+  the prompt is then answered in the session.
+- When the agent stops right after it handed over an answer, the sender is told that it isn't sure, and the prompt may
+  be left for the session.
+- A prompt that comes up while no agent runs, or in the moment before the agent has taken it up, has no hook: answer it
+  in the session.
+
 **For other views.** As for [question dialogs](#each-question-of-a-dialog-its-own-answer), the pooltime plugin's hook waits beside the
 prompt. (An older pooltime's is let go at once: it couldn't say whether it used an answer.) A session has
 `prompt_hooks` while one does: the ids of its prompts, the oldest first, and nothing of what they
@@ -1070,7 +1086,7 @@ again, ask what stands there now. Sent twice, the second one is `answered_first`
 done, so a hook that waits hides it in the session. The hook therefore waits only while the owner sees the prompt
 elsewhere: the fleet server lists it (the agent asks every 3 s), and nobody has the session open. Meanwhile the session
 is reported as one at a permission prompt, with push and reminders as for any other. The hook lets go, and the prompt
-comes up in the session, when somebody opens it, from a view or on the machine, when the server or the agent is gone,
+comes up in the session, when somebody opens it, from a view or on the machine, when the server is gone, or the agent for 10 s,
 when the agent hangs (it has to say every 3 s that it is there, and the hook goes after 10 s without), on any error, and
 when the session is stopped, restarted or moved. `claude agents` on the machine itself lists such a
 session as working until you open it.
@@ -1832,8 +1848,22 @@ asks in the same words by then.
 - A hook of an older pooltime ends when its agent does. Its dialog takes one text from then on.
 - When the agent stops right after it handed over an answer, nobody hears whether the session took it: the sender
   is told that it isn't sure.
-- The hook beside a [permission prompt](#allow-and-deny-from-a-view) ends with its agent, as the prompt may be
-  hidden for as long as the hook runs.
+- The hook beside a [permission prompt](#allow-and-deny-from-a-view) comes back too, within narrower bounds
+  ([below](#allow-and-deny-from-a-view), "When the agent restarts").
+
+**When its process ends.** Claude Code ends the process of a session that did nothing for an hour. It means to leave
+one that waits for you, but now and then ends that too (`docs/spikes.md`), and with it the dialog and its hook.
+
+- So the agent pins a session that has shown a dialog or a permission prompt for 20 minutes, which keeps its process, and
+  unpins it when it waits no more. Only `claude agents` on the machine shows that pin. The file `pooltime-kept` in the
+  job's folder marks it; an agent older than this one doesn't know it, and shows the pin as yours until it is updated again.
+- A pin of yours stays, from before the wait or from a view. In `claude agents` there you have to unpin the session first,
+  and give the agent a few seconds before you pin it: it can't tell a quick change from none. Only unpinned, it
+  isn't pinned again for that wait.
+- A dialog can still lose its process (a restart of the machine, a crash). The session then has `dialog_ended: true`
+  beside its `dialog`, where the transcript shows that one dialog open (not with several, nor with one that isn't there): nothing takes an answer into that one any more. The fleet server tells the session to ask again,
+  5 to 10 minutes later: once for each dialog and at most once a day, never one you stopped or one that failed. It says that
+  you haven't answered.
 
 The plugin also has a `PreToolUse` hook for the tool that does nothing. Claude Code (2.1.358)
 writes an open dialog to the transcript only where such a hook matches; otherwise it does so once
@@ -5454,7 +5484,7 @@ The caller hears one of these:
 | What it hears | When |
 |---|---|
 | the session took the answer | it is in the dialog; says how many questions were skipped |
-| nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or nothing can hand it to the dialog (above), which the reason says. Where part of the question is hidden (`•••`) or nothing can hand it over, open the session and answer there; for a dialog of several questions right after an update, try again in a minute first |
+| nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or nothing can hand it to the dialog (above, or its [process ended](#each-question-of-a-dialog-its-own-answer)), which the reason says. Where part of the question is hidden (`•••`) or nothing can hand it over, open the session and answer there; for a dialog of several questions right after an update, try again in a minute first |
 | it was answered already | you or another view were first; this answer was not used |
 | not sure | nothing confirmed it: look at the session before sending it again |
 

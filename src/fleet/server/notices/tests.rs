@@ -91,6 +91,21 @@ async fn run_with(
     answer: Option<CommandResult>,
     idle: bool,
 ) -> (Vec<(String, String)>, Vec<bool>) {
+    let look = async {
+        match idle {
+            true => teller.ask_idle(st, now).await.unwrap(),
+            false => teller.look(st, now).await.unwrap(),
+        }
+    };
+    heard(st, answer, look).await
+}
+
+/// The messages the machine is handed during `look`, and whether each may start its session.
+async fn heard(
+    st: &Arc<FleetState>,
+    answer: Option<CommandResult>,
+    look: impl std::future::Future<Output = ()>,
+) -> (Vec<(String, String)>, Vec<bool>) {
     let may_wake = Arc::new(Mutex::new(Vec::new()));
     let wakes_out = may_wake.clone();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -119,10 +134,7 @@ async fn run_with(
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     });
-    match idle {
-        true => teller.ask_idle(st, now).await.unwrap(),
-        false => teller.look(st, now).await.unwrap(),
-    }
+    look.await;
     task.abort();
     let seen = seen.lock().unwrap().clone();
     let wakes = may_wake.lock().unwrap().clone();
@@ -906,4 +918,86 @@ fn whoever_has_a_reason_to_stay_is_not_asked() {
         ..row(l())
     };
     assert_eq!(did_nothing_since(&offline, NOW), None);
+}
+
+/// Its process ended with the dialog `d` open.
+fn ended(id: &str, d: &str) -> SessionInfo {
+    SessionInfo {
+        state: SessionState::Blocked,
+        status: None,
+        job_id: format!("job-{id}"),
+        needs: Some("answer: Which one? (A / B)".into()),
+        dialog: Some(d.into()),
+        dialog_ended: true,
+        ..session(id, "a", "acme/app")
+    }
+}
+
+#[tokio::test]
+async fn a_session_whose_dialog_ended_is_told_to_ask_again_once() {
+    let d = tempfile::tempdir().unwrap();
+    let st = state(d.path());
+    let teller = || {
+        let told = Told::open(st.settings.fleet_db.as_deref(), NOW).unwrap();
+        Teller::new(told, Duration::from_millis(200))
+    };
+    let mut t = teller();
+    let look = async |t: &Teller, now: u64, answer: Option<CommandResult>| {
+        let look = async { t.ask_again(&st, now).await.unwrap() };
+        let (told, wakes) = heard(&st, answer, look).await;
+        assert!(wakes.iter().all(|w| *w), "it sleeps");
+        told
+    };
+    report(
+        &st,
+        vec![ended("s1", "d1"), session("s2", "a", "x/y")],
+        vec![],
+    );
+    assert!(look(&t, NOW, ok()).await.is_empty(), "not at once");
+    // It didn't arrive: the next look tries again.
+    let no = || Some(CommandResult::err("no"));
+    assert_eq!(look(&t, NOW + 1, no()).await.len(), 1);
+    let told = look(&t, NOW + 2, ok()).await;
+    assert_eq!(told[0].0, "s1");
+    for part in ["not from your user", "has not answered", "AskUserQuestion"] {
+        assert!(told[0].1.contains(part), "{part}: {}", told[0].1);
+    }
+    // Nor again, over restarts of the server and for months.
+    for now in [NOW + 3, NOW + 4, NOW + 30 * DAYS, NOW + 30 * DAYS + 1] {
+        assert!(look(&t, now, ok()).await.is_empty());
+        t = teller();
+    }
+    // Its next dialog ended too: not twice in a day.
+    report(&st, vec![ended("s1", "d2")], vec![]);
+    let t = teller();
+    for (now, n) in [(HOUR, 0), (2 * HOUR, 0), (25 * HOUR, 1), (26 * HOUR, 0)] {
+        assert_eq!(look(&t, NOW + now, ok()).await.len(), n, "{now}");
+    }
+}
+
+#[tokio::test]
+async fn one_that_was_stopped_or_goes_on_is_not_told_to_ask_again() {
+    let with = |f: fn(&mut SessionInfo)| {
+        let mut s = ended("s1", "d1");
+        f(&mut s);
+        s
+    };
+    for s in [
+        with(|s| s.dialog_ended = false),
+        with(|s| s.dialog = Some("d2".into())),
+        with(|s| s.state = SessionState::Stopped),
+        with(|s| s.state = SessionState::Failed),
+        with(|s| s.degraded = true),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let st = state(d.path());
+        let told = Told::open(None, NOW).unwrap();
+        let t = Teller::new(told, Duration::from_millis(200));
+        report(&st, vec![ended("s1", "d1")], vec![]);
+        t.ask_again(&st, NOW).await.unwrap();
+        let what = format!("{s:?}");
+        report(&st, vec![s], vec![]);
+        let look = async { t.ask_again(&st, NOW + 1).await.unwrap() };
+        assert!(heard(&st, ok(), look).await.0.is_empty(), "{what}");
+    }
 }
