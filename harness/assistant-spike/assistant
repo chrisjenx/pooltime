@@ -208,7 +208,7 @@ def main():
             copy = store.read("copy.json", {})
             print(f"{title}: {'on' if store.settings().get('on') else 'off'} · collected {beat}s ago · {sum(not r['done_at'] for r in data['requests'])} open · "
                   f"{len(store.unsorted())} unsorted · {len(store.lines('collect.log'))} errors · {how}, looked at {now() - kept.get('at', 0)}s ago"
-                  f"{' · safety copy on ' + copy['on'] + ' in ' + store.settings()['backup'] + ', ' + str((now() - copy['at']) // 60) + ' min old' if copy.get('at') else ''}")
+                  f"{' · safety copy on ' + copy['on'] + ' in ' + store.settings()['backup'] + ', ' + str((now() - copy['at']) // 60) + ' min old' if copy.get('at') and store.settings().get('backup') else ''}")
     else:
         print(__doc__)
 

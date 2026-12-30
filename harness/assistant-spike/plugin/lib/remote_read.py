@@ -427,7 +427,7 @@ def runs(running, since):
 def read(ask):
     home, out, known = os.path.expanduser(ask["profile"]), [], {}
     if not os.path.isdir(os.path.join(home, "projects")):
-        return {"error": f"no profile at {ask['profile']}"}
+        return {"sessions": [], "bare": True}  # it has no such profile
     told = tags() if ask.get("tags") else None  # before the conversations: a tag taken off in between is seen there first
     for state in glob.glob(os.path.join(home, "jobs/*/state.json")):
         try:

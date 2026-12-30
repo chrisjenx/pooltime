@@ -19,7 +19,7 @@ class Fleet(unittest.TestCase):
         self.s = Store(self.tmp.name)
         self.s.write("settings.json", {"assistant": "shop assistant", "project": "o/shop", "profile": "~/p", "since": "", "machines": [".", "m1"], "on": True,
                                        "backup": "~/copy", "backup_on": "m1", "model": "opus"})
-        self.t, self.there, self.runs, self.asked, self.full, self.copies = 1_800_000_000, {"m1": "K1"}, {".": [session()], "m1": [session("far")]}, 0, set(), []
+        self.t, self.there, self.runs, self.asked, self.full, self.bare, self.copies = 1_800_000_000, {"m1": "K1"}, {".": [session()], "m1": [session("far")]}, 0, set(), set(), []
         for where, name, fake in ((fleet, "listed", self.listed), (collect, "run_on", self.run_on), (collect, "send_copy", self.send_copy)):
             patch = mock.patch.object(where, name, fake)
             patch.start()
@@ -34,7 +34,7 @@ class Fleet(unittest.TestCase):
         return None if self.there is None else {n: {"key": k, "local": n == "laptop"} for n, k in self.there.items()}
 
     def run_on(self, machine, ask, limit=20):
-        return {"sessions": self.runs[machine]} if machine in self.runs else None
+        return {"sessions": self.runs[machine], **({"bare": True} if machine in self.bare else {})} if machine in self.runs else None
 
     def send_copy(self, store, machine):
         if machine in self.full or machine not in self.runs:
@@ -160,6 +160,24 @@ class Fleet(unittest.TestCase):
         self.look(4)
         self.assertEqual((self.events(), self.sessions()), (["m1 is no longer in the fleet, and what ran there is gone: far"], {"cart": ".", "two": "m1"}))
 
+    def test_one_that_joined_again_and_has_both_names_for_a_while(self):
+        self.look()
+        self.there, self.runs = {"m1": "K1", "new": "K1"}, {".": [session()], "new": [session("far")]}
+        self.look(5)
+        self.there = {"new": "K1"}
+        self.look(4)
+        self.assertEqual((self.events(), self.sessions()["far"]), (["can't reach m1: its sessions show as they were"], "new"))
+        self.assertEqual((self.machines(), collect.lies(self.s)["on"]), ([".", "new"], "new"))
+
+    def test_one_without_the_profile_is_not_out_of_reach(self):
+        self.there["light"], self.runs["light"] = "K5", []
+        self.bare = {"light"}
+        self.look(5)
+        self.assertEqual((self.events(), fleet.others(self.s, "m1")), ([], ["light"]))
+        self.runs["m1"], self.bare = [], {"light", "m1"}
+        self.look(5)
+        self.assertEqual((self.events(), self.sessions()["far"]), (["can't reach m1: its sessions show as they were"], "m1"))
+
     def test_a_look_up_that_fails_changes_nothing(self):
         self.there = None
         self.look(5)
@@ -191,15 +209,14 @@ class Listed(unittest.TestCase):
     def test_what_pooltime_says(self):
         with tempfile.TemporaryDirectory(prefix="with space ") as home:
             for name, text in (("config", "# Written by pooltime\n# pooltime fleet machines: a b me\n# pooltime local machines: b\n\nHost a a.pooltime\n"),
-                               ("known_hosts", "a.pooltime ssh-ed25519 KA\nb.pooltime ssh-ed25519 KB\nc.pooltime ssh-ed25519 KC\nd.pooltime ssh-ed25519 KC\n")):
+                               ("known_hosts", "a.pooltime ssh-ed25519 KA\nb.pooltime ssh-ed25519 KB\n")):
                 with open(f"{home}/{name}", "w") as f:
                     f.write(text)
             with open(f"{home}/pooltime", "w") as f:
                 f.write(f'#!/bin/sh\n[ "$1 $2" = "ssh config" ] || exit 9\n[ -e "{home}/down" ] && exit 1\necho "wrote {home}/config"\necho "  a: ssh a"\n')
             os.chmod(f"{home}/pooltime", 0o755)
             with mock.patch.dict(os.environ, {"PATH": f"{home}:{os.environ['PATH']}"}):
-                same = {"key": None, "local": False}  # copied from one disk: only the name tells them apart
-                self.assertEqual(fleet.listed(), {"a": {"key": "KA", "local": False}, "b": {"key": "KB", "local": True}, "c": same, "d": same})
+                self.assertEqual(fleet.listed(), {"a": {"key": "KA", "local": False}, "b": {"key": "KB", "local": True}})
                 open(f"{home}/down", "w").close()
                 self.assertIsNone(fleet.listed())
 

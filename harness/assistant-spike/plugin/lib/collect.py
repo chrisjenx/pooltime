@@ -392,7 +392,9 @@ class Collector:
                "looks": {sid: s["look"] for sid, s in seen["seen"].items() if s.get("look")}}
         machines = self.s["machines"]
         with concurrent.futures.ThreadPoolExecutor(len(machines)) as pool:
-            return dict(zip(machines, pool.map(lambda m: run_on(m, ask), machines)))
+            answers = dict(zip(machines, pool.map(lambda m: run_on(m, ask), machines)))
+        had = {s["machine"] for s in seen["seen"].values() if not s["gone"]}  # the profile can't just be gone where sessions of it ran
+        return {m: None if a and a.get("bare") and m in had else a for m, a in answers.items()}
 
     def same(self, state, old, new):
         """Whether a machine whose host key was never seen goes by another name now: most of its sessions are there, or the safety copy is."""

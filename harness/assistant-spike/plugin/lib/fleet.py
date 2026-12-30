@@ -18,8 +18,7 @@ def listed(limit=20):
             local = next((line.split(":", 1)[1].split() for line in f if line.startswith("# pooltime local machines:")), [])
         with open(os.path.join(os.path.dirname(wrote[1]), "known_hosts"), encoding="utf-8") as f:
             rows = [line.split() for line in f if line.strip()]
-        keys = [r[2] for r in rows]
-        return {r[0].removesuffix(".pooltime"): {"key": r[2] if keys.count(r[2]) == 1 else None, "local": r[0].removesuffix(".pooltime") in local} for r in rows}
+        return {name: {"key": r[2], "local": name in local} for r in rows for name in [r[0].removesuffix(".pooltime")]}
     except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
         return None
 
@@ -28,7 +27,11 @@ def match(known, there, same, gap):
     """What became of the machines: those to go on with, {old name: new name}, and the names of those that left."""
     free, now_called = dict(there), {}
     for n, k in enumerate(known):
-        new = next((name for name, t in free.items() if t["key"] and t["key"] == k.get("key")), None)
+        if k.get("key") and k["key"] == there.get(k["name"], {}).get("key"):
+            now_called[n] = k["name"]
+            free.pop(k["name"])
+    for n, k in enumerate(known):
+        new = None if n in now_called else next((name for name, t in free.items() if t["key"] == k.get("key")), None)
         if new:
             now_called[n] = new
             free.pop(new)
@@ -47,6 +50,8 @@ def match(known, there, same, gap):
             stay.append({"name": now_called[n], **there[now_called[n]]})
             if now_called[n] != k["name"]:
                 renamed[k["name"]] = now_called[n]
+        elif k.get("key") and any(t["key"] == k["key"] for t in there.values()):  # it joined under a new name, and had both for a while
+            renamed[k["name"]] = next(name for name, t in there.items() if t["key"] == k["key"])
         elif k["name"] in now_called.values() or k.get("lacking", 0) + gap >= LEFT:
             left.append(k["name"])
         else:
@@ -62,7 +67,7 @@ def rename(store, state, names):
         seen["machine"] = new(seen.get("machine"))
     state["missed"] = {new(m): n for m, n in state.get("missed", {}).items()}
     state["said"] = {f"away:{new(k[5:])}" if k.startswith("away:") else k: at for k, at in state["said"].items()}
-    state["met"] = sorted(map(new, state.get("met", [])))
+    state["met"] = sorted(set(map(new, state.get("met", []))))
     shown = store.read("sessions.json", None)
     if shown:
         store.write("sessions.json", {**shown, "sessions": [{**s, "machine": new(s["machine"])} for s in shown["sessions"]]})
