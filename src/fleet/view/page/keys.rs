@@ -779,7 +779,7 @@ impl App {
         let list = self.page().list.clone();
         let held = &mut self.lists.held;
         let i = held.iter().position(|h| h.question == n && h.list == list);
-        if let Some(words) = i.and_then(|i| held.remove(i).words) {
+        if let Some(words) = i.map(|i| held.remove(i)).and_then(|h| h.words.or(h.draft)) {
             self.page()
                 .words
                 .own

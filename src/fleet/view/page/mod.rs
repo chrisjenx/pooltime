@@ -122,6 +122,8 @@ struct Held {
     question: u64,
     picked: Option<usize>,
     words: Option<String>,
+    /// What they had begun to write there before they picked a choice instead.
+    draft: Option<String>,
     /// What the owner had before them.
     shown: serde_json::Value,
     for_good: bool,
@@ -377,8 +379,10 @@ impl App {
         let Some(page) = self.lists.page.take() else {
             return;
         };
-        self.lists.words.insert(page.list.clone(), page.words);
+        let mut words = page.words;
         // Only its page waits for the list to say so itself.
+        words.said.retain(|s| s.kept.is_none());
+        self.lists.words.insert(page.list.clone(), words);
         self.lists
             .held
             .retain(|h| !matches!(h.state, HeldState::Sent(_)));
@@ -533,13 +537,17 @@ impl App {
         };
         let over = |k: &Key| {
             let change = matches!(k, Key::Asked(n) if self.can_change(*n));
-            !change && !self.waits(k)
+            let held = matches!(k, Key::Asked(n) if self.held(*n).is_some());
+            !change && !held && !self.waits(k)
         };
         // One that was answered elsewhere, or that nobody needs any more, says so in its row.
         let closes = p.open_question().filter(|k| over(k)).cloned();
         // What the owner was writing there goes on in the field.
         let kept = p.words.own.iter().filter(|(_, i)| !i.is_empty());
-        let mut lost: Vec<Key> = kept.map(|(k, _)| k.clone()).filter(|k| over(k)).collect();
+        // Of another question only once that is in nobody's way.
+        let quiet = p.words.field.is_empty() && (p.open_question().is_none() || closes.is_some());
+        let goes = |k: &Key| over(k) && (quiet || closes.as_ref() == Some(k));
+        let mut lost: Vec<Key> = kept.map(|(k, _)| k.clone()).filter(goes).collect();
         lost.sort_by_key(|k| p.rows.iter().position(|r| r.key == *k));
         let p = self.lists.page.as_mut().expect("it is open");
         if let Some(key) = closes {
@@ -680,11 +688,13 @@ impl App {
         self.lists
             .held
             .retain(|h| h.question != n || h.list != p.list);
+        let draft = p.words.own.remove(&Key::Asked(n)).filter(|i| !i.is_empty());
         self.lists.held.push(Held {
             list: p.list.clone(),
             question: n,
             picked,
             words,
+            draft: draft.map(|i| i.text),
             shown,
             for_good,
             due: now + if for_good { HOLD_FOR_GOOD } else { HOLD },
@@ -774,7 +784,7 @@ impl App {
         let h = self.lists.held.remove(i);
         let text = format!("Your answer was not taken: {why}.");
         let words = self.words_of(&s.list);
-        if let Some(w) = h.words {
+        if let Some(w) = h.words.or(h.draft) {
             put_back(words.own.entry(Key::Asked(h.question)).or_default(), &w);
         }
         words.failed = Some(text.clone());

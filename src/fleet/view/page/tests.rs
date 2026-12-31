@@ -1131,6 +1131,62 @@ fn a_draft_is_not_lost_with_its_question() {
     assert_eq!(p.page().words.field.text, "only on sundays");
 }
 
+/// Begun in their own words, then a choice instead: what they had begun goes nowhere by itself.
+#[test]
+fn a_draft_that_was_given_up_stays_out_of_the_way() {
+    let given_up = || {
+        let mut p = Page_::open(&day(), (104, 52));
+        p.key(KeyCode::Char('4'));
+        p.write("only on sun");
+        p.quick(KeyCode::Up);
+        p.key(KeyCode::Enter);
+        assert_eq!(p.page().open_question(), Some(&Key::Asked(2)));
+        p
+    };
+    let mut p = given_up();
+    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    assert_eq!((sent.picked, sent.words.as_deref()), (Some(3), None));
+    p.app.page_sync();
+    assert!(p.page().words.field.is_empty());
+    p.app.answer_sent(&sent, Ok(6), p.now);
+    let mut now = day();
+    now["rev"] = json!(6);
+    now["questions"]["Q1"]["answer"] = json!({"picked": 3, "at": NOW, "source": "pressed"});
+    now["questions"]["Q1"]["taken_at"] = json!(NOW);
+    p.come(&now);
+    assert!(p.page().words.field.is_empty());
+    p.key(KeyCode::Char('2'));
+    assert_eq!(p.page().at, Spot::Choice(Key::Asked(2), 2));
+    // Changed in time, it is there again.
+    let mut p = given_up();
+    p.quick(KeyCode::Esc);
+    p.quick(KeyCode::Up);
+    p.key(KeyCode::Enter);
+    p.has("4 ✎ only on sun");
+}
+
+/// A kept draft of one question never comes between the owner and another.
+#[test]
+fn a_draft_waits_while_another_question_is_open() {
+    let mut p = Page_::open(&day(), (104, 52));
+    p.key(KeyCode::Char('4'));
+    p.write("later");
+    p.quick(KeyCode::Esc);
+    p.quick(KeyCode::Esc);
+    p.quick(KeyCode::Down);
+    p.key(KeyCode::Enter);
+    assert_eq!(p.page().open_question(), Some(&Key::Asked(2)));
+    let mut now = day();
+    now["rev"] = json!(6);
+    now["questions"]["Q1"]["settled_at"] = json!(NOW);
+    now["questions"]["Q1"]["settled"] = json!("not needed");
+    p.come(&now);
+    assert!(p.page().words.field.is_empty());
+    p.quick(KeyCode::Esc);
+    p.app.page_sync();
+    assert_eq!(p.page().words.field.text, "later");
+}
+
 /// It did arrive, only nobody heard: the same words later are new ones.
 #[test]
 fn words_that_arrived_after_all_are_not_offered_again() {
