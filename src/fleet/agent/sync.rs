@@ -1749,7 +1749,7 @@ impl Engine {
             }
         }
         // A profile that lost much may have been wiped, its memory with it: a folder that lost
-        // its only file waits too.
+        // its only file waits as long as the profile's own do.
         let wiped = over.contains("config");
         let (mut held, mut spread): (Vec<_>, Vec<_>) = dels.into_iter().partition(|(_, _, r)| {
             !self.confirmed && (over.contains(guard_of(r)) || (wiped && emptied.contains(r)))

@@ -1232,7 +1232,7 @@ fn notes_moved_into_an_archive_folder_move_on_the_other_machine_too() {
 }
 
 #[test]
-fn a_wiped_profile_does_not_take_a_one_note_memory_with_it() {
+fn an_only_note_gone_with_much_of_the_profile_waits_with_it() {
     let f = fx();
     let (mut a, mut b, [lap, mini]) = notes_on_both(&f, 1);
     let c0 = f.homes[0].join(".claude-personal");

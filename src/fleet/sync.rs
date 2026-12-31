@@ -595,12 +595,24 @@ fn secret_word(label: &str) -> bool {
     .any(|w| label.eq_ignore_ascii_case(w))
 }
 
-/// Where the line at byte `from` of `text` and the next one that isn't blank end.
-fn two_lines(text: &str, from: usize) -> usize {
+/// Where the text that may hold the value of what is named at byte `from` ends, and where that
+/// line does: with the next line that isn't blank, and up to three indented ones behind it (a
+/// YAML entry's `value:` further down).
+fn value_near(text: &str, from: usize) -> (usize, usize) {
     let eol = |at: usize| text[at..].find('\n').map_or(text.len(), |n| at + n);
-    let end = eol(from);
-    let blank = text[end..].len() - text[end..].trim_start().len();
-    eol(end + blank)
+    let line = eol(from);
+    let blank = text[line..].len() - text[line..].trim_start().len();
+    let mut end = eol(line + blank);
+    for _ in 0..3 {
+        if !text[end..]
+            .trim_start_matches('\n')
+            .starts_with([' ', '\t'])
+        {
+            break;
+        }
+        end = eol(end + 1);
+    }
+    (line, end)
 }
 
 /// Whether `v` is the name of a variable or CI secret (`APP_PROD_SERVICE_ACCOUNT_B64`), not a
@@ -773,6 +785,7 @@ pub fn each_secret(
     let offset = |w: &str| w.as_ptr() as usize - text.as_ptr() as usize;
     // The words before this one were looked at behind a secret's name: never twice.
     let mut looked = 0;
+    let mut near = (0, 0);
     for (i, w) in words.iter().copied().enumerate() {
         if w.contains("://") && text_url_password(w) && found("", w) {
             return Some("a password in a URL");
@@ -817,13 +830,16 @@ pub fn each_secret(
         if let Some(n) = named.filter(|n| !n.is_empty()) {
             let v = value_after(i + 1);
             let colon = w.ends_with(':') || at(i + 1) == ":";
-            if colon && secret_word(n) && strong_value(v) && names_a_secret(v) {
+            if colon && secret_word(n) && strong_value(v) && names_a_secret(v.trim_end_matches('.'))
+            {
                 // `CI secrets: APP_SIGNING_KEY_B64 - …` names one: the credential, if it is
-                // there too, is in the rest of that line or in the next.
+                // there too, is in the rest of that line or near below.
                 let from = offset(v) + v.len();
-                let end = two_lines(text, from);
+                if near.1 == 0 || from > near.0 {
+                    near = value_near(text, from);
+                }
                 let mut j = looked.max(i + 1);
-                while j < words.len() && offset(words[j]) < end {
+                while j < words.len() && offset(words[j]) < near.1 {
                     let v = words[j];
                     j += 1;
                     if offset(v) >= from
@@ -1132,6 +1148,7 @@ mod tests {
         for text in [
             "Put its prod keys in the CI secrets: `APP_FIREBASE_PROD_SERVICE_ACCOUNT_B64`, `APP_PROD_PROJECT_ID`",
             "secret: MY_APP_SIGNING_KEY_V2",
+            "It is in the CI secret: APP_PROD_SERVICE_ACCOUNT_B64.",
             "CI secrets: `APP_PROD_SERVICE_ACCOUNT_B64` `APP_TEST_SERVICE_ACCOUNT_B64` and that is all",
         ] {
             assert_eq!(text_has_secret(text), None, "{text}");
@@ -1180,6 +1197,7 @@ mod tests {
             "`. ",
             "\n",
             "\n\n- ",
+            "\n  env: prod\n  value: ",
             ", APP_PROD_PROJECT_ID, APP_PROD_API_KEY_V2 - ",
         ] {
             let text =
@@ -1187,8 +1205,12 @@ mod tests {
             assert!(text_has_secret(&text).is_some(), "{text}");
         }
         // Long lists of names take no time to speak of (quadratic: minutes).
-        for list in ["secret: A_B_KEY_V2 ", "secret : A_B_KEY_V2 : "] {
-            let list = list.repeat(20_000);
+        for list in [
+            "secret: APP_PROD_SERVICE_ACCOUNT_B64 ",
+            "secret : APP_PROD_SERVICE_ACCOUNT_B64 : ",
+            "  secret: APP_PROD_SERVICE_ACCOUNT_B64\n",
+        ] {
+            let list = list.repeat(5_000) + &"\n".repeat(200_000);
             let start = std::time::Instant::now();
             assert_eq!(text_has_secret(&list), None);
             assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
