@@ -3483,7 +3483,7 @@ again or what it waits for: another request, a pull request or issue on GitHub, 
 
 - that time has come, or what it waited for is closed or out; so is it of a decision it announced, once the 24 hours for your no are over;
 - nobody is on it and it has no next step, an hour after a session was first on it, a stage passed or you answered about it. A machine that has been away for a day
-  counts as nobody, and so does a session that ended a week ago and still says what it waits for;
+  counts as nobody, and so does a session that ended a week ago and still says what it waits for, or whose process ended at a question;
 - all of its stages passed and it is still open, or it stands at a stage of yours and no question asks you: after an hour too, the latter after a
   day while a session is on it;
 - its session has other requests too, and nothing was noted on it for a day.
