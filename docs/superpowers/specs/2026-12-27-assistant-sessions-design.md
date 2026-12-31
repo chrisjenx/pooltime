@@ -579,7 +579,7 @@ Made for the try-out or because of it, and of use without an assistant:
 ## The list's page in the view (#660)
 
 **Decided:** the owner approved pictures 1 to 10 on 30 December, with the chat over the whole window, and 11 to 14 right after. The pictures are the
-design; the text says what they can't show. The project in them is made up. After the yes, the names of levels and areas in 1, 2 and 11 to 14 were brought in line with
+design; the text says what they can't show. The project in them is made up. After the yes, the names of levels and areas were brought in line with
 the set-up's, and one example was replaced; the layout is the approved one. Not built yet: it follows the list in pooltime (#659).
 
 | | |
@@ -600,7 +600,7 @@ the set-up's, and one example was replaced; the layout is the approved one. Not 
 | 14 | [The same on the phone](assets/assistant-page/14-change-on-the-phone.png) |
 
 ```
-shop assistant                                                          8 to answer · 12 in work
+shop assistant                                               8 to answer · 1 change · 12 in work
 
  ? Show the delivery day in the cart like this?                                      cart    3h
    Today the cart says “2 to 4 days”. 9 customers asked for the day last month.
@@ -613,14 +613,18 @@ shop assistant                                                          8 to ans
 
  ? Which line for the empty cart?                                                    cart    2h
  ? Release now? 2 fixes, both checked                                                        1h
+ …
+
+ ⇄ What it decides: Releases   ●○○ ask me → ●●○ ask about some                               5m
 
 Since yesterday, 18:40
  ▸ went out  2   Postcode check, Faster search
  ▸ decided without you  2   merged Order mails go out twice, removed a finished session
 
 What you asked for
- stands still  1
+ stands still  2
    Search by colour             its session ended in the night, a new one starts now         6h
+   Slow product images          the tests failed 3 times, a second session looks at it       5h
  building  5
    Coupons can be combined      3 of 5 parts done                                            1d
  …
@@ -691,8 +695,11 @@ and their signs are those of the set-up (#658).
 - **Nothing is picked**, and a number and `enter` answer it. What was asked before the change stays theirs to answer.
 - **After the yes** the frame says what holds now, since when, and how to take it back, until they leave the page. For the first 10 seconds
   nothing has changed yet. Next time the change is a row of its own under *Since …*, with who made it.
-- **Each decision names its level or rule**, and offers to undo it and to be asked again.
-- **Down it goes by itself** after a decision they undid, with a row that says so. Up only by their yes.
+- **Each decision names its level or rule**, a clean-up the reason instead, and under its area in *What it decides* it needs neither. It offers to undo it and to be asked again.
+- **Down it goes by itself** after a decision they undid or an answer against its pick ("Suggestions, decisions and rules"), with a row that
+  says so. Up only by their yes.
+- **A rule they said yes to** may widen or narrow what the set-up's levels mean, such as what counts as a fix. The stricter area still counts.
+- What *ask about some* means for releases in the pictures is an example; the table in "Set-up (#658)" says what is decided.
 - **What it decides** is the one place for all of it: each area with its level, its rules (whose words, since when), what was decided by
   each in 30 days, and what isn't to be suggested again. A level can be changed there, a rule removed, a decision undone. It is reached from
   the page, from `ctrl+x` on the assistant, and on the phone from the menu.
@@ -728,7 +735,7 @@ The place in the list and the text in the field are kept. A wide window doesn't 
 ### Small windows
 
 - The open question comes first, whole, with its choices. Longer than the window: its start, *Show all of it*, what it asks, the choices.
-- Under 20 rows the other questions become one line, and the field has one rule instead of two. Under 60 columns the session's name goes,
+- Under 20 rows the other questions become one line, and the field has one rule instead of two. Under 60 columns the session's name and all counts but `to answer` go,
   and the reason for a pick stands with *Show all of it*.
 
 ### What it needs from the list (#659)
@@ -840,8 +847,8 @@ Ids are for the server; the words are what people see. A level that isn't descri
 - Releases and what can't be undone never start higher, whatever the scan shows; the page only suggests it. Money isn't even suggested.
 - What they ask for themselves starts at once, whatever the level of starting work.
 - Later it suggests a change, with the answers it follows from: yes, no, or don't suggest it again. **Decided** (on pictures): it isn't
-  one more question on the list but stands apart, see "A change of what the assistant decides" above, which counts where picture 5
-  still shows a question. A yes to it is one of those only the owner can give (#349).
+  one more question on the list but stands apart, see "A change of what the assistant decides" above, which counts where the set-up's
+  picture 5 still shows a question. A yes to it is one of those only the owner can give (#349).
 - **Proposed:** with cleaning up at *ask me*, the server's own removal of finished automated sessions (after 30 minutes) is off for
   the assistant's sessions. Today it knows no levels.
 - What holds for every level is under "Suggestions, decisions and rules". Nothing counts before the page is approved.
