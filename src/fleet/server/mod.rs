@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod automated;
 pub mod covers;
+pub mod direct;
 pub mod local_pool;
 pub mod machines;
 pub mod mcp;
@@ -62,6 +63,8 @@ pub struct Settings {
     /// The pool's inference URL as machines reach it: when set, a joining machine also gets its
     /// own proxy key (the daemon's `[fleet] inference_url`).
     pub inference_url: Option<String>,
+    /// Where machines in this server's own network reach it directly; `None` says nothing.
+    pub direct: Option<direct::Direct>,
     /// An idle `/events` stream sends an SSE comment this often, so clients that time out
     /// silent reads (the phone app, after a network switch) see the connection is alive.
     pub sse_keepalive: Duration,
@@ -250,6 +253,7 @@ impl Default for Settings {
             stale_after: Duration::from_secs(15),
             command_wait: Duration::from_secs(60),
             inference_url: None,
+            direct: None,
             sse_keepalive: SSE_KEEPALIVE,
             push: Default::default(),
             uploads: None,
@@ -1587,6 +1591,7 @@ impl Hosted {
             tls: tls::server_config(&material)?,
             settings: Settings {
                 inference_url: cfg.inference_url.clone(),
+                direct: (cfg.port != 0).then(|| direct::Direct::new(cfg, &material.fingerprint)),
                 push: cfg.push.clone(),
                 adopt_refused_profiles: cfg.mcp_adopt_refuse.clone(),
                 uploads: Some(uploads::UploadSettings::under(uploads::dir_under(

@@ -47,6 +47,7 @@ use serde_json::Value;
 
 use crate::claude_code::mcp_oauth::{self, McpCred};
 use crate::fleet::proto::{McpAdoptAnswer, McpAdoptRequest, McpBrokerList, McpBrokered};
+use crate::fleet::route::{Http, Req};
 use crate::fleet::server::mcp::{check_url, is_loopback_url, same_url, valid_name};
 
 /// A sign-in about to expire is left for this long around its expiry: Claude Code may be
@@ -629,7 +630,7 @@ pub struct Pass<'a> {
     /// ([`mcp_oauth::stores`]; tests give files only).
     pub stores: fn(&Path, &Path) -> Vec<Box<dyn mcp_oauth::Store>>,
     /// The HTTP client to the fleet server (default: the agent's own, as it trusts it).
-    pub client: Option<reqwest::Client>,
+    pub client: Option<Http>,
     /// The Claude Code processes using the profile ([`claude_processes`]; tests give none).
     /// They don't stop a pass: with any running, a sign-in taken out of the store is left
     /// [`SETTLE`]-long before it is handed over.
@@ -777,16 +778,11 @@ async fn json_of<T: serde::de::DeserializeOwned>(r: reqwest::Response) -> Result
     Ok(serde_json::from_slice(&r.bytes().await?)?)
 }
 
-fn http(cfg: &super::AgentConfig) -> Result<reqwest::Client> {
-    crate::fleet::tls::client_for(cfg.trust, &cfg.cert)
+fn http(cfg: &super::AgentConfig) -> Result<Http> {
+    Http::by_name_only(cfg)
 }
 
-fn req(
-    http: &reqwest::Client,
-    cfg: &super::AgentConfig,
-    method: reqwest::Method,
-    path: &str,
-) -> reqwest::RequestBuilder {
+fn req(http: &Http, cfg: &super::AgentConfig, method: reqwest::Method, path: &str) -> Req {
     use crate::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
     http.request(
         method,
@@ -952,12 +948,7 @@ fn in_keychain(p: &Pass<'_>, item: &Pending) -> bool {
 /// back there: handed to the broker (taken, or the broker has the name already: the held copy
 /// is dropped); a dead copy is dropped; one the broker refuses stays held and passes stop
 /// trying it (said once); no answer: asked again at the next pass.
-async fn settle_keychain_held(
-    p: &Pass<'_>,
-    http: &reqwest::Client,
-    item: &Pending,
-    report: &mut Report,
-) {
+async fn settle_keychain_held(p: &Pass<'_>, http: &Http, item: &Pending, report: &mut Report) {
     let label = item.record.label();
     let stuck = |why: String, report: &mut Report| {
         let why = match mark_stuck(p.state_dir, p.profile, &item.record, &why) {
@@ -1047,7 +1038,7 @@ pub fn unsettled_due(state_dir: &Path, profile: &str) -> bool {
 /// `adopt-check` (no Keychain involved): kept once the server says it took it, let go once it
 /// says it never used it. One it can't say for is asked again later on its own backoff, so other
 /// names keep moving.
-async fn settle_unsettled(p: &Pass<'_>, http: &reqwest::Client, report: &mut Report) {
+async fn settle_unsettled(p: &Pass<'_>, http: &Http, report: &mut Report) {
     let now = crate::util::now_ms();
     let due: Vec<AdoptedName> = adopted(p.state_dir, p.profile)
         .into_iter()
@@ -1216,14 +1207,14 @@ pub async fn restore(p: &Pass<'_>, force: bool) -> Report {
 
 /// Whether the fleet server took `c`'s sign-in from here (by its refresh token's hash); `None`
 /// when it can't say (unreachable, no answer, or a server too old to be asked).
-async fn check_taken(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Option<bool> {
+async fn check_taken(http: &Http, p: &Pass<'_>, c: &Candidate) -> Option<bool> {
     let hash = token_hash(c.cred.refresh_token.as_deref())?;
     check_hash(http, p, &c.name, c.repo.as_deref(), &hash).await
 }
 
 /// [`check_taken`] by the name and the refresh token's hash.
 async fn check_hash(
-    http: &reqwest::Client,
+    http: &Http,
     p: &Pass<'_>,
     name: &str,
     repo: Option<&str>,
@@ -2074,7 +2065,7 @@ enum Handed {
     NotAllowed(String),
 }
 
-async fn hand_over(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Handed {
+async fn hand_over(http: &Http, p: &Pass<'_>, c: &Candidate) -> Handed {
     let answer = |r: std::result::Result<String, String>| match r {
         Ok(o) => Handed::Outcome(o),
         Err(e) => Handed::Failed(e),
@@ -2107,13 +2098,13 @@ enum Sent {
     /// The authorization server refused the refresh token: the sign-in is dead.
     Refused(String),
     /// Nothing reached the server.
-    Unreachable(reqwest::Error),
+    Unreachable(crate::fleet::route::Error),
     /// Sent, and no answer to go by: none, a 5xx (the server, or a proxy in front of it, failed
     /// with the adopt maybe done), or a body that isn't an answer.
     NoAnswer(String),
 }
 
-async fn send_adopt(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Sent {
+async fn send_adopt(http: &Http, p: &Pass<'_>, c: &Candidate) -> Sent {
     let body = McpAdoptRequest {
         url: c.url.clone(),
         repo: c.repo.clone(),
@@ -2141,7 +2132,7 @@ async fn send_adopt(http: &reqwest::Client, p: &Pass<'_>, c: &Candidate) -> Sent
     let r = match sent {
         Ok(r) => r,
         Err(e) if e.is_connect() => return Sent::Unreachable(e),
-        Err(e) => return Sent::NoAnswer(e.to_string()),
+        Err(e) => return Sent::NoAnswer(e.without_url()),
     };
     if r.status() == reqwest::StatusCode::NOT_FOUND {
         return Sent::Answer(Err(

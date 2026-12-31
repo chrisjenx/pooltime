@@ -181,16 +181,8 @@ impl Trust {
     }
 }
 
-/// The HTTP client for a joined server: pinned to the certificate at `cert`, or the system
-/// trust store.
-pub fn client_for(trust: Trust, cert: &Path) -> anyhow::Result<reqwest::Client> {
-    client_builder_for(trust, cert)?
-        .build()
-        .context("build client")
-}
-
-/// [`client_for`]'s settings as a builder, for a client that needs more of its own (the
-/// inference relay's timeouts and keep-alives).
+/// The settings of the HTTP client that reaches a joined server by its name: pinned to the
+/// certificate at `cert`, or the system trust store. [`super::route::Http`] is that client.
 pub fn client_builder_for(trust: Trust, cert: &Path) -> anyhow::Result<reqwest::ClientBuilder> {
     match trust {
         Trust::Pinned => {
@@ -244,7 +236,7 @@ fn pinned_builder(pem: &str) -> anyhow::Result<reqwest::ClientBuilder> {
         .redirect(reqwest::redirect::Policy::none()))
 }
 
-/// The TLS settings of [`client_for`] for a connection made without reqwest (a port tunnel's
+/// The TLS settings of [`client_builder_for`] for a connection made without reqwest (a port tunnel's
 /// websocket): only the pinned certificate at `cert`, or the system trust store, with the host
 /// name checked either way. Speaks HTTP/1.1 only (websockets upgrade from it).
 pub fn rustls_client_for(trust: Trust, cert: &Path) -> anyhow::Result<Arc<ClientConfig>> {
@@ -270,6 +262,87 @@ pub fn rustls_client_for(trust: Trust, cert: &Path) -> anyhow::Result<Arc<Client
     };
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
+}
+
+/// The fingerprint of the certificate in `pem`.
+pub fn pem_fingerprint(pem: &str) -> anyhow::Result<String> {
+    Ok(fingerprint(&cert_der(pem)?))
+}
+
+/// Accepts one certificate only, by its fingerprint, and has the server prove that it holds its
+/// key. The name and the system's authorities don't come into it.
+struct ExactCert {
+    /// The fingerprint wanted now; `None`: nothing is accepted.
+    want: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl std::fmt::Debug for ExactCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExactCert")
+    }
+}
+
+impl ServerCertVerifier for ExactCert {
+    fn verify_server_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if (self.want)().is_some_and(|w| w == fingerprint(cert)) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::CertificateError::ApplicationVerificationFailure.into())
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algs = &self.provider.signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algs = &self.provider.signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// TLS that takes only a server with the certificate whose fingerprint `want` gives at that
+/// moment. TLS 1.3 only (the certificate isn't shown to who listens in), no server name sent (a
+/// stranger at the address learns nothing), and no resumption, so every connection checks it.
+pub fn exact_client(
+    want: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    alpn: &[&[u8]],
+) -> anyhow::Result<ClientConfig> {
+    let provider = provider();
+    let mut cfg = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(ExactCert { want, provider }))
+        .with_no_client_auth();
+    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    cfg.enable_sni = false;
+    cfg.resumption = rustls::client::Resumption::disabled();
+    Ok(cfg)
 }
 
 /// Accepts any certificate; only `fetch_server_cert` uses it, to read the certificate it will
@@ -558,20 +631,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_for_picks_the_trust_the_config_names() {
+    async fn the_client_has_the_trust_the_trust_the_config_names() {
         let d = tempfile::tempdir().unwrap();
         // Pinned: reads the saved certificate, the server's own self-signed one.
         let own = load_or_create(&d.path().join("tls"), None).unwrap();
         let own_url = format!("https://localhost:{}/", tls_echo(&own).await);
         let cert = d.path().join("server.pem");
         std::fs::write(&cert, &own.cert_pem).unwrap();
-        assert!(handshake_ok(&client_for(Trust::Pinned, &cert).unwrap(), &own_url).await);
+        assert!(
+            handshake_ok(
+                &client_builder_for(Trust::Pinned, &cert)
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+                &own_url
+            )
+            .await
+        );
         // System trust ignores that file and refuses the self-signed certificate.
-        assert!(!handshake_ok(&client_for(Trust::System, &cert).unwrap(), &own_url).await);
+        assert!(
+            !handshake_ok(
+                &client_builder_for(Trust::System, &cert)
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+                &own_url
+            )
+            .await
+        );
         // A missing certificate file is an error under pinned trust, ignored under system trust.
         let missing = d.path().join("none.pem");
-        assert!(client_for(Trust::Pinned, &missing).is_err());
-        assert!(client_for(Trust::System, &missing).is_ok());
+        assert!(client_builder_for(Trust::Pinned, &missing).is_err());
+        assert!(client_builder_for(Trust::System, &missing).is_ok());
     }
 
     /// An HTTPS server presenting `m` that answers everything with a 307 to `to`, and one at `to`

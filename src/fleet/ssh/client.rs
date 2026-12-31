@@ -17,6 +17,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::fleet::agent::config::AgentConfig;
 use crate::fleet::proto::{SshHosts, SshRequest, TunnelGrant, PROTOCOL_VERSION, VERSION_HEADER};
+use crate::fleet::route::Http;
 use crate::fleet::tls::Trust;
 use crate::fleet::tunnel::client::{Dialer, Ws};
 use crate::fleet::view::client::ViewConfig;
@@ -78,8 +79,8 @@ impl Creds {
         )
     }
 
-    fn http(&self) -> anyhow::Result<reqwest::Client> {
-        crate::fleet::tls::client_for(self.trust, &self.cert)
+    fn http(&self) -> anyhow::Result<Http> {
+        Http::new(&self.server, self.trust, &self.cert, &self.token, |b| b)
     }
 
     fn url(&self, path: &str) -> String {

@@ -58,6 +58,7 @@ use self::upgrade::{Newer, Tasks};
 use crate::config::Paths;
 use crate::fleet::agent::AgentConfig;
 use crate::fleet::proto::{CommandResult, FleetSession, MachineInfo};
+use crate::fleet::route;
 use crate::util::now_ms;
 
 pub use client::join;
@@ -225,9 +226,13 @@ pub async fn run(
     }
     let client = Client::new(&cfg)?;
     let heartbeat = presence::spawn_heartbeat(client.clone());
+    let asking = {
+        let client = client.clone();
+        tokio::spawn(async move { client.follow_route().await })
+    };
     let (tx, rx) = channel::<Msg>();
     let pool_task = pool::enabled(fleet_dir).then(|| {
-        let fleet = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)
+        let fleet = route::Http::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token, |b| b)
             .ok()
             .map(|http| {
                 crate::cli::client::Client::via_fleet(&cfg.server, http, cfg.token.clone())
@@ -317,6 +322,7 @@ pub async fn run(
     news::tell_last(&news, &last).await;
     follower.abort();
     heartbeat.abort();
+    asking.abort();
     if let Some(t) = pool_task {
         t.abort();
     }
@@ -1101,11 +1107,9 @@ fn may_have_arrived(e: &anyhow::Error) -> bool {
     if let Some(r) = crate::fleet::retry::refused(e) {
         return r.status.is_server_error();
     }
-    e.chain().any(|c| {
-        let sent = c.downcast_ref::<reqwest::Error>();
-        // An answer that can't be read is one.
-        sent.is_some_and(|e| !e.is_connect() && !e.is_builder()) || c.is::<serde_json::Error>()
-    })
+    // An answer that can't be read is one.
+    route::transport(e).any(|e| !e.is_connect() && !e.is_builder())
+        || e.chain().any(|c| c.is::<serde_json::Error>())
 }
 
 /// What the server said when it refused, else the error.

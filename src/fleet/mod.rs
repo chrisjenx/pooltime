@@ -21,6 +21,7 @@ pub mod prompt_kind;
 pub mod proto;
 pub mod retry;
 pub mod rewind;
+pub mod route;
 pub mod selfupdate;
 pub mod server;
 pub mod service;

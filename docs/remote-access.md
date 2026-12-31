@@ -294,6 +294,12 @@ The certificate always names `localhost` and `127.0.0.1`, so the proxy verifies 
   limit that is too tight shows as "the fleet server is busy (rate limited)" in the view; agents
   wait out the proxy's `Retry-After` and send a command's result again, so nothing runs twice.
 
+**In the server's own network**, have your DNS give the proxy's internal address for the name (split
+DNS: a record on your router, Pi-hole or the like). With only the public address, every machine there
+goes out to the router and back, and loses the server with the internet line or when the public address
+changes. `[fleet] direct = true` takes the proxy out of the way there as well
+([The direct path](fleet.md#the-direct-path)).
+
 Join codes:
 
 ```sh

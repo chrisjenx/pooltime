@@ -183,6 +183,44 @@ pool's host).
   "127.0.0.1"`, `pooltime service install`) and close the port in the firewall, keeping
   `inference_url`.
 
+#### The direct path
+
+Machines know the server by one URL, often a public name with a reverse proxy behind it. In the
+server's own network that is a detour, and one that ends with the internet line when the name gives
+the public address. With `direct` on, machines there connect straight to the server, and use the name
+everywhere else, by themselves and without joining again:
+
+```toml
+[fleet]
+direct = true
+# direct_addresses = ["192.0.2.10:3470"]   # only when the address isn't the one found
+```
+
+It works for `pooltime server run` too, from the same `config.toml`. The server has to listen in its
+network (`bind` its address there, or `0.0.0.0`), and machines have to reach its port (3470): open it in
+the host's firewall to that network only. What a proxy adds (rate limits, path rules) does not apply on
+this path; tokens do.
+
+- **How a machine learns it.** Its agent asks the server at start and every 5 minutes, always by the
+  name, and keeps the answer in `fleet/agent-server.direct.json`, so an agent that starts while the
+  internet line is down still finds the server. The direct path itself never teaches an address. A view
+  asks for itself (`view-server.direct.json`). Joining again starts over.
+- **Which certificate.** On this path only the server's own certificate counts, by its fingerprint, on
+  every connection; a machine that joined with a pinned code takes no other than its pin. Nothing is
+  sent before that, so a wrong address, or a stranger who has it in another network, costs at most a
+  second.
+- **Changing over.** New requests take the direct path as soon as it works, and the name as soon as it
+  doesn't; a laptop that changes networks is noticed by its own address. What is under way stays where
+  it is. A request on a connection that breaks fails as it always did, and Claude Code tries it again.
+- **What takes it.** Inference, the agent's reports and commands, moves and other file copies, shells,
+  opened sessions, tunnels, and `pooltime view`. Not the phone app, nor brokered MCP servers (Claude Code
+  opens the server's URL itself), nor a machine handing over a sign-in or the Bitwarden login.
+- **Seeing it.** `pooltime agent doctor` says which way is used. The agent's log has a line for each
+  change, and names the address dialed when a connection fails.
+
+With `direct` off too, the doctor and the view's machines screen say when the server answers in a
+machine's network while its name gives only public addresses: have the DNS there give the internal one.
+
 Then make a join code for each machine and each view. These commands work on the server's files
 directly, so the server need not be running:
 

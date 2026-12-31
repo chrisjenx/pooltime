@@ -1437,6 +1437,9 @@ pub struct MachineReport {
     /// agents.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restart: Option<RestartResult>,
+    /// The fleet server is in this machine's own network, but its name leads outside from here.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub server_outside: bool,
 }
 
 /// What a machine's last restart came to for the sessions it cut off.
@@ -1634,6 +1637,9 @@ pub struct MachineInfo {
     /// [`MachineReport::restart`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<RestartResult>,
+    /// [`MachineReport::server_outside`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_outside: bool,
 }
 
 /// Everything a view shows: machines (offline ones included) and the sessions of online ones.
@@ -2332,6 +2338,22 @@ pub struct ReportAnswer {
     /// servers and by one that can't read its config: the machine then keeps what it last heard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup: Option<CleanupTimes>,
+}
+
+/// Where a machine in the server's own network reaches it without its name (and the proxy
+/// behind that): `direct` in the answer to `GET /fleet/v1/whoami` ([`super::route`]). Left out by
+/// older servers and by one that only its own host reaches.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DirectPath {
+    /// `192.0.2.10:3470`; empty when the server can't tell right now.
+    pub addrs: Vec<String>,
+    /// SHA-256 of the server's own certificate (lowercase hex), the only one to accept there.
+    pub cert: String,
+    /// Requests may go there (`[fleet] direct`); else it is only for telling whether the
+    /// server's name leads outside.
+    #[serde(rename = "use")]
+    pub on: bool,
 }
 
 /// Cleanup times the fleet server sets for one machine (`[fleet.machines."NAME".cleanup]` in its
@@ -4250,6 +4272,7 @@ mod tests {
             ssh_allow_from: vec!["laptop".into()],
             ssh_open: Some(1),
             restart: None,
+            server_outside: false,
             protocol: PROTOCOL_VERSION,
             machine: "mini-1".into(),
             host: "mini-1.local".into(),

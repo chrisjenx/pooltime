@@ -73,8 +73,7 @@ pub fn retryable(e: &anyhow::Error) -> Option<Option<Duration>> {
         return (r.status == StatusCode::TOO_MANY_REQUESTS || r.status.is_server_error())
             .then_some(r.retry_after);
     }
-    e.chain()
-        .filter_map(|c| c.downcast_ref::<reqwest::Error>())
+    super::route::transport(e)
         .any(|e| e.is_connect() || e.is_timeout() || e.is_request())
         .then_some(None)
 }

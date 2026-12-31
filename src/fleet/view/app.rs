@@ -3794,6 +3794,7 @@ mod tests {
             update: None,
             ssh_open: None,
             restart: None,
+            server_outside: false,
             name: name.into(),
             host: host.into(),
             user: String::new(),

@@ -1607,6 +1607,8 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             port: args.port,
             advertise: args.advertise,
             inference_url: None,
+            direct: file.direct,
+            direct_addresses: file.direct_addresses.clone(),
             // A standalone server runs no pool.
             pool_mcp: crate::config::PoolMcp::Off,
             push: file.push,

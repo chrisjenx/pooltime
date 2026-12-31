@@ -482,6 +482,14 @@ pub struct FleetCfg {
     /// key and its Claude Code is pointed here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inference_url: Option<String>,
+    /// Machines in this server's own network connect to it directly instead of by its name, when
+    /// they can (`docs/fleet.md`, "The direct path").
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
+    /// The addresses for that (`192.0.2.10` or `192.0.2.10:3470`), when not the ones found:
+    /// `bind`, or with `bind = "0.0.0.0"` this host's address in its network.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub direct_addresses: Vec<DirectAddress>,
     /// Proxy this pool's own MCP (`pool_health`, `pool_usage`, …) to machines, so their
     /// sessions have it too (`/fleet/v1/pool-mcp`, machine tokens only): see [`PoolMcp`].
     #[serde(skip_serializing_if = "PoolMcp::is_default")]
@@ -504,6 +512,48 @@ pub struct FleetCfg {
     /// `[fleet.machines."NAME"]`: what the server sets for one machine.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub machines: BTreeMap<String, MachineCfg>,
+}
+
+/// One of `[fleet] direct_addresses`: an IP address, with a port or with the server's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectAddress {
+    pub ip: IpAddr,
+    pub port: Option<u16>,
+}
+
+impl std::str::FromStr for DirectAddress {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        if let Ok(a) = s.parse::<std::net::SocketAddr>() {
+            return Ok(DirectAddress {
+                ip: a.ip(),
+                port: Some(a.port()),
+            });
+        }
+        s.parse()
+            .map(|ip| DirectAddress { ip, port: None })
+            .map_err(|_| {
+                format!("direct_addresses: {s:?} is not an IP address, or one with a port")
+            })
+    }
+}
+
+impl Serialize for DirectAddress {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&match self.port {
+            Some(p) => std::net::SocketAddr::new(self.ip, p).to_string(),
+            None => self.ip.to_string(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for DirectAddress {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// `[fleet.machines."NAME"]`.
@@ -600,6 +650,8 @@ impl Default for FleetCfg {
             port: 3470,
             advertise: Vec::new(),
             inference_url: None,
+            direct: false,
+            direct_addresses: Vec::new(),
             pool_mcp: PoolMcp::Read,
             push: PushCfg::default(),
             weights: BTreeMap::new(),

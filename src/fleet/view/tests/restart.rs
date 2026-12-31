@@ -262,3 +262,24 @@ fn pictures() {
         }
     }
 }
+
+#[test]
+fn a_server_name_that_leads_outside_is_said_under_its_machine() {
+    let mut a = with(None);
+    a.snap.machines[1].server_outside = true;
+    for w in [60, 80, 140] {
+        let lines = machines_page(&a, w);
+        let said: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("leads outside"))
+            .collect();
+        assert_eq!(said.len(), 1, "{lines:#?}");
+        let at = lines.iter().position(|l| l.contains("● mini-1")).unwrap();
+        assert!(
+            lines[at + 1].contains("the fleet server is in its network"),
+            "{lines:#?}"
+        );
+        assert!(lines.join(" ").contains("agent doctor"), "{lines:#?}");
+        assert!(lines.iter().all(|l| l.chars().count() <= w));
+    }
+}

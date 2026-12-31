@@ -638,7 +638,8 @@ async fn update_now(
 
 /// `GET /fleet/v1/whoami` (any token): who the token is, the Claude Code profile ids the other
 /// machines serve, so a machine can check its own profile groups with theirs, and the fleet's
-/// version target (`update`, for `agent doctor`).
+/// version target (`update`, for `agent doctor`), and where the server is in its own network
+/// (`direct`, [`crate::fleet::route`]).
 async fn whoami(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -653,7 +654,7 @@ async fn whoami(
         .collect();
     ids.sort();
     ids.dedup();
-    Ok(Json(json!({
+    let mut said = json!({
         "name": p.name,
         "role": p.role,
         "fleet_profiles": ids,
@@ -662,7 +663,11 @@ async fn whoami(
         } else {
             state.fleet_update()
         },
-    })))
+    });
+    if let Some(d) = state.settings.direct.as_ref().and_then(|d| d.said()) {
+        said["direct"] = json!(d);
+    }
+    Ok(Json(said))
 }
 
 /// Record a machine's report. The answer is a [`ReportAnswer`]: the fleet's version target

@@ -1360,6 +1360,7 @@ impl Registry {
                 update: e.report.update.clone(),
                 ssh_open: e.report.ssh_open,
                 restart: e.report.restart.clone(),
+                server_outside: e.report.server_outside,
             })
             .collect()
     }

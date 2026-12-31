@@ -15,6 +15,7 @@ use crate::fleet::proto::{
     AttachRequest, CommandResult, PastedImage, Snapshot, TunnelGrant, PROTOCOL_VERSION,
     VERSION_HEADER,
 };
+use crate::fleet::route::{self, Http};
 use crate::fleet::server::moves::MoveRecord;
 use crate::fleet::tls;
 use crate::fsutil::atomic_write;
@@ -114,6 +115,7 @@ pub async fn join(fleet_dir: &Path, code: &str) -> anyhow::Result<ViewConfig> {
     }
     tls::create_private_dir(fleet_dir)?;
     let cert = fleet_dir.join(CERT_FILE);
+    route::forget(&cert)?;
     crate::fleet::agent::save_cert(&cert, joined.pem.as_deref())?;
     let cfg = ViewConfig {
         server: joined.server,
@@ -238,7 +240,7 @@ pub struct MoveAccepted {
 
 #[derive(Clone)]
 pub struct Client {
-    http: reqwest::Client,
+    http: Http,
     server: String,
     token: String,
     /// See [`Client::unreadable`]; one for all clones.
@@ -259,14 +261,14 @@ pub struct FilePart {
 impl Client {
     pub fn new(cfg: &ViewConfig) -> anyhow::Result<Client> {
         Ok(Client {
-            http: tls::client_for(cfg.trust, &cfg.cert)?,
+            http: Http::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token, |b| b)?,
             server: cfg.server.trim_end_matches('/').to_owned(),
             token: cfg.token.clone(),
             unreadable: Default::default(),
         })
     }
 
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+    fn request(&self, method: reqwest::Method, path: &str) -> route::Req {
         self.http
             .request(method, format!("{}/fleet/v1{path}", self.server))
             .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
@@ -295,6 +297,11 @@ impl Client {
     async fn decode<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> anyhow::Result<T> {
         let bytes = Self::check(resp).await?.bytes().await?;
         serde_json::from_slice(&bytes).context("decode the server's answer")
+    }
+
+    /// Keep asking the server where it can be reached directly ([`Http::follow`]).
+    pub async fn follow_route(&self) {
+        self.http.follow(&self.server, &self.token).await;
     }
 
     pub async fn snapshot(&self) -> anyhow::Result<Snapshot> {
@@ -830,8 +837,7 @@ impl Client {
             return Outcome::Taken;
         };
         let Some(r) = crate::fleet::retry::refused(&e) else {
-            let never = |e: &reqwest::Error| e.is_connect() || e.is_builder();
-            let never = (e.chain()).any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(never));
+            let never = route::transport(&e).any(|e| e.is_connect() || e.is_builder());
             return match never {
                 true => Outcome::NotSent("the fleet server can't be reached.".into()),
                 false => Outcome::Unsure,
@@ -1171,7 +1177,7 @@ pub(super) mod tests {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(listener, app).await });
         let client = Client {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::new().into(),
             server: format!("http://127.0.0.1:{port}"),
             token: "t".into(),
             unreadable: Default::default(),
@@ -1303,7 +1309,11 @@ pub(super) mod tests {
     pub(crate) fn at(server: String, token: String) -> Client {
         Client {
             // Loopback: never through a proxy the environment names.
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .into(),
             server,
             token,
             unreadable: Default::default(),
@@ -1336,7 +1346,7 @@ pub(super) mod tests {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(listener, app).await });
         let client = Client {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::new().into(),
             server: format!("http://127.0.0.1:{port}"),
             token: "t".into(),
             unreadable: Default::default(),

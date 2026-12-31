@@ -136,6 +136,7 @@ pub async fn join_within(
         );
     }
     let cert = fleet_dir.join(CERT_FILE);
+    super::route::forget(&cert)?;
     save_cert(&cert, joined.pem.as_deref())?;
     let cfg = AgentConfig::update_or_new_held(fleet_dir, &lock, |old| {
         Ok(joined_config(old, &joined, cert))

@@ -1,5 +1,5 @@
-//! Dialing a tunnel websocket on the fleet server, with the same trust (pinned certificate or
-//! system store) and token as the rest of the agent's calls.
+//! Dialing a tunnel websocket on the fleet server, on the same path ([`crate::fleet::route`]) and
+//! with the same trust and token as the rest of the agent's calls.
 
 use std::net::IpAddr;
 use std::path::Path;
@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
+use crate::fleet::route::Route;
 use crate::fleet::tls::{self, Trust};
 
 pub type Ws = WebSocketStream<TlsStream<TcpStream>>;
@@ -32,6 +33,7 @@ pub struct Dialer {
     host: String,
     port: u16,
     token: String,
+    route: Arc<Route>,
 }
 
 impl Dialer {
@@ -51,28 +53,53 @@ impl Dialer {
             port: url.port_or_known_default().unwrap_or(443),
             host,
             token: token.to_owned(),
+            route: Route::of(server, trust, cert, token)?,
         })
     }
 
-    /// Open the websocket at `path` (`/fleet/v1/tunnels/<id>/agent`).
-    pub async fn dial(&self, path: &str) -> anyhow::Result<Ws> {
+    async fn by_name(&self) -> anyhow::Result<TlsStream<TcpStream>> {
         let bare = self.host.trim_matches(['[', ']']);
         let name = match bare.parse::<IpAddr>() {
             Ok(ip) => ServerName::IpAddress(ip.into()),
             Err(_) => ServerName::try_from(bare.to_owned()).context("bad server host")?,
         };
-        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((bare, self.port)))
+        let connect = async {
+            let found = self.route.resolve().await?;
+            TcpStream::connect(&found[..]).await
+        };
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
-            .map_err(|_| anyhow!("connecting to the fleet server timed out"))?
-            .context("connect to the fleet server")?;
+            .map_err(|_| anyhow!("connecting to the fleet server timed out"))
+            .and_then(|r| r.context("connect to the fleet server"))
+            .with_context(|| format!("dialed {}", self.route.dialed()))?;
         let _ = tcp.set_nodelay(true);
-        let stream = tokio::time::timeout(
+        tokio::time::timeout(
             CONNECT_TIMEOUT,
             TlsConnector::from(self.tls.clone()).connect(name, tcp),
         )
         .await
-        .map_err(|_| anyhow!("TLS handshake timed out"))?
-        .context("TLS handshake")?;
+        .map_err(|_| anyhow!("TLS handshake timed out"))
+        .and_then(|r| r.context("TLS handshake"))
+        .with_context(|| format!("dialed {}", self.route.dialed()))
+    }
+
+    /// Open the websocket at `path` (`/fleet/v1/tunnels/<id>/agent`).
+    pub async fn dial(&self, path: &str) -> anyhow::Result<Ws> {
+        // Nothing has been sent when the direct path fails: the name is tried at once.
+        let mut direct = None;
+        if let Some(via) = self.route.choose().await {
+            match self.route.connect(via.at).await {
+                Ok(s) => direct = Some(s),
+                Err(e) => {
+                    tracing::debug!("fleet server, directly: {e:#}");
+                    via.lost();
+                }
+            }
+        }
+        let stream = match direct {
+            Some(s) => s,
+            None => self.by_name().await?,
+        };
         let mut req = format!("wss://{}:{}{path}", self.host, self.port)
             .into_client_request()
             .context("websocket request")?;

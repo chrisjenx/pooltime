@@ -8,6 +8,7 @@ use tower::ServiceExt;
 use super::*;
 use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
 use crate::fleet::server::{FleetState, Pool, Settings};
+use crate::fleet::tls;
 
 /// A fleet server on loopback over TLS, running in a stand-in pool (`pool`).
 struct Rig {

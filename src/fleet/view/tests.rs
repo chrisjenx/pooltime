@@ -30,6 +30,7 @@ fn machine(name: &str, host: &str, online: bool) -> MachineInfo {
         update: None,
         ssh_open: None,
         restart: None,
+        server_outside: false,
         name: name.into(),
         host: host.into(),
         user: "x".into(),

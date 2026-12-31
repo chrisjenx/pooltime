@@ -873,6 +873,12 @@ fn one_machine(
     if let Some(p) = failed {
         failed_lines(p, local, width, out);
     }
+    if m.server_outside {
+        let text =
+            "the fleet server is in its network, but the server's name leads outside there · \
+                    pooltime agent doctor on it says more";
+        wrapped(text, INDENT, amber, width, out);
+    }
     restart_lines(m, now_ms, width, out);
     out.extend(usage_lines(app, m, &s, width));
     let count = |g: Group| {

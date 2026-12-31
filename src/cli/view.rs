@@ -493,7 +493,8 @@ fn peek_text(p: &pooltime_plugin::Peek) -> String {
 
 /// The management API of the server's pool, reached with this view's token.
 pub(super) fn pool_client(cfg: &ViewConfig) -> anyhow::Result<crate::cli::client::Client> {
-    let http = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)?;
+    let http =
+        crate::fleet::route::Http::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token, |b| b)?;
     Ok(crate::cli::client::Client::via_fleet(
         &cfg.server,
         http,
