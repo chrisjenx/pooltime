@@ -563,7 +563,7 @@ impl Whole {
         if message.at <= asked_at {
             return refuse(format!("M{m} is no answer to R{n}: it is older"));
         }
-        if !matches!(uncovered(&message.text, &[said]), Ok(_)) {
+        if uncovered(&message.text, &[said]).is_err() {
             return refuse(format!(
                 "these words are not in M{m}: quote the owner exactly"
             ));
