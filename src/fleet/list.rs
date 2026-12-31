@@ -1,0 +1,557 @@
+//! An assistant's list (#659): what its owner said, what they asked for and how far it is, and what
+//! waits for their answer. The fleet server keeps it ([`super::server::lists`]), for one Claude Code
+//! profile and one project, so it outlives the assistant's session and machine.
+//!
+//! Here is what a list is made of and what follows from it: the stage a request stands at is worked
+//! out from what passed ([`stands_at`]), never kept.
+//!
+//! Each kind keeps the fields it doesn't know (`more`): a server that is a version behind writes them
+//! back as they were. A list with a value it doesn't know (a new [`Group`], say) it can't read, and
+//! leaves as it is.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// Whether an assistant works, as its owner set it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Running {
+    /// Not approved yet: it decides and starts nothing.
+    #[default]
+    SettingUp,
+    On,
+    Paused,
+    /// Its list is kept.
+    Off,
+}
+
+/// Where a stage belongs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Group {
+    /// Nobody has it yet.
+    Waiting,
+    Moving,
+    /// The owner's to pass.
+    Yours,
+    Done,
+}
+
+/// One of the stages a project's requests go through, in their order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stage {
+    pub name: String,
+    pub group: Group,
+    /// What can tell by itself that it passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    /// The kinds of request it is for; empty: all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<String>,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// What a list is, without what is on it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct About {
+    pub title: String,
+    /// The id of the assistant's session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant: Option<String>,
+    #[serde(default)]
+    pub running: Running,
+    #[serde(default)]
+    pub stages: Vec<Stage>,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// Where words that are the owner's come from. It decides what they are good for: only [`Pressed`] is
+/// their yes to something that can't be undone, or to what the assistant may do.
+///
+/// [`Pressed`]: Source::Pressed
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// A request with a joined view's token, noted by the server itself.
+    Pressed,
+    /// A machine read them in a conversation, where Claude Code marks them as typed by a person. A
+    /// program on that machine could have made them up.
+    Typed,
+    /// Another session, or a command, passed them on as theirs.
+    Relayed,
+    /// The first message of a session that another one started: maybe not the owner's at all.
+    Start,
+    /// From the files of a list kept elsewhere before.
+    Imported,
+}
+
+/// Part of a message that is no request, and why.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LeftOut {
+    /// The owner's words.
+    pub quote: String,
+    pub why: String,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// Something the owner said.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub text: String,
+    /// Unix milliseconds.
+    pub at: u64,
+    pub source: Source,
+    /// The sender's own id for it, or the id of its row in the conversation: kept once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The session they said it in, and its name then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    /// When the assistant said what became of all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sorted_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// Who says that a stage passed. A later one of these outweighs an earlier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum By {
+    /// A session said so.
+    Session,
+    /// The assistant read it in the owner's words.
+    Words,
+    /// pooltime looked.
+    Check,
+    /// The owner, in a view.
+    Owner,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Passed {
+    pub by: By,
+    pub proof: String,
+    pub at: u64,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// What comes next for a request that no session is on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Next {
+    pub what: String,
+    /// When it is looked at again at the latest, in Unix milliseconds.
+    pub look: u64,
+    /// What it waits for: another request (`R12`), a link, or `release`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// Something to get done.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    pub title: String,
+    /// The owner's own words, or the assistant's where it is its own.
+    pub words: String,
+    /// The message it comes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<u64>,
+    /// Why the assistant filed something that the owner did not ask for. Without it the request is
+    /// the owner's, whoever filed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<String>,
+    pub asked_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The request it is a part of. A part has no parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
+    /// The ids of the sessions on it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub who: Vec<String>,
+    /// When a session was first on it: it doesn't wait to be begun any more, also with none on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub begun_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
+    /// How it stands, in a line, and when that was last said to be so.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub line: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Next>,
+    /// What passed, by the name of the stage.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub passed: BTreeMap<String, Passed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<u64>,
+    /// At closing: what was done, and what came out other than the owner's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// The highest number given to each kind of thing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Last {
+    pub message: u64,
+    pub request: u64,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// The most of one message that is kept, in bytes.
+pub const MAX_TEXT: usize = 64 * 1024;
+
+/// A list with all that is on it. `M3` and `R12` are places in `messages` and `requests`; a number is
+/// never given twice.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Whole {
+    pub about: About,
+    pub messages: BTreeMap<u64, Message>,
+    pub requests: BTreeMap<u64, Request>,
+    pub last: Last,
+}
+
+impl Whole {
+    /// Keep something the owner said; its number, and whether it is new. One with a `key` that is
+    /// there already is that one.
+    pub fn hear(&mut self, said: Message) -> (u64, bool) {
+        let same = |m: &Message| m.key.is_some() && m.key == said.key;
+        if let Some((n, _)) = self.messages.iter().find(|(_, m)| same(m)) {
+            return (*n, false);
+        }
+        self.last.message += 1;
+        self.messages.insert(self.last.message, said);
+        (self.last.message, true)
+    }
+
+    /// The parts of request `n`.
+    pub fn parts(&self, n: u64) -> Vec<&Request> {
+        let its = |r: &&Request| r.parent == Some(n);
+        self.requests.values().filter(its).collect()
+    }
+
+    /// The stage that request `n` stands at ([`stands_at`]).
+    pub fn stage(&self, n: u64) -> Option<&Stage> {
+        let r = self.requests.get(&n)?;
+        stands_at(&self.about.stages, r, &self.parts(n))
+    }
+
+    /// Drop what is over: a request, with its parts, `requests` milliseconds after it closed, and a
+    /// message that nothing comes from any more `messages` milliseconds after it was sorted. The
+    /// numbers of what went.
+    pub fn forget(&mut self, now: u64, requests: u64, messages: u64) -> (Vec<u64>, Vec<u64>) {
+        let old = |at: Option<u64>, keep: u64| at.is_some_and(|at| now.saturating_sub(at) >= keep);
+        let goes = |n: &u64, r: &Request| {
+            old(r.closed_at, requests) && self.parts(*n).iter().all(|p| old(p.closed_at, requests))
+        };
+        // A part stays as long as what it is a part of.
+        let over: Vec<u64> = (self.requests.iter())
+            .filter(
+                |(n, r)| match r.parent.and_then(|p| Some((p, self.requests.get(&p)?))) {
+                    Some((p, whole)) => goes(&p, whole),
+                    None => goes(n, r),
+                },
+            )
+            .map(|(n, _)| *n)
+            .collect();
+        self.requests.retain(|n, _| !over.contains(n));
+        let used: Vec<u64> = self.requests.values().filter_map(|r| r.from).collect();
+        let read: Vec<u64> = (self.messages.iter())
+            .filter(|(n, m)| !used.contains(n) && old(m.sorted_at, messages))
+            .map(|(n, _)| *n)
+            .collect();
+        self.messages.retain(|n, _| !read.contains(n));
+        (over, read)
+    }
+}
+
+/// The stages that are for a request of `kind`. One without a kind goes through all of them.
+fn stages_for<'a>(stages: &'a [Stage], kind: Option<&str>) -> Vec<&'a Stage> {
+    let its = |s: &&Stage| match kind {
+        Some(k) if !s.kinds.is_empty() => s.kinds.iter().any(|x| x == k),
+        _ => true,
+    };
+    stages.iter().filter(its).collect()
+}
+
+/// The stages of `r` that nothing has passed, in their order.
+///
+/// What only leads up to a later stage goes with it: a merged change isn't being built any more, and
+/// one that a session was on, or that is a part of, doesn't wait to be begun. The owner's own stage
+/// never goes that way.
+fn left<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
+    let its = stages_for(stages, r.kind.as_deref());
+    let far = its.iter().rposition(|s| r.passed.contains_key(&s.name));
+    let begun = |r: &Request| r.begun_at.is_some() || !r.who.is_empty() || !r.passed.is_empty();
+    let begun = begun(r) || parts.iter().any(|p| begun(p) || p.closed_at.is_some());
+    let open = |(n, s): &(usize, &Stage)| {
+        let behind = far.is_some_and(|far| *n < far) && s.group != Group::Yours;
+        let waits = s.group == Group::Waiting && begun;
+        !(r.passed.contains_key(&s.name) || behind || waits)
+    };
+    its.iter()
+        .copied()
+        .enumerate()
+        .filter(open)
+        .map(|(_, s)| s)
+        .collect()
+}
+
+/// What is left of `r` itself. What one of its parts got past, it did for the whole, unless a session
+/// is or was on the whole too: then that has work of its own.
+fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
+    let past = |s: &Stage| {
+        parts.iter().any(|p| {
+            let named = |x: &&Stage| x.name == s.name;
+            stages_for(stages, p.kind.as_deref()).iter().any(named)
+                && !left(stages, p, &[]).iter().any(named)
+        })
+    };
+    let mut own = left(stages, r, parts);
+    let worked = r.begun_at.is_some() || !r.who.is_empty();
+    own.retain(|s| worked || !past(s));
+    own
+}
+
+/// The stage `r` stands at; `None` once it is closed, or has passed them all. With parts it stands
+/// where the open one that is furthest back does, and never past a stage of its own.
+pub fn stands_at<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Option<&'a Stage> {
+    if r.closed_at.is_some() {
+        return None;
+    }
+    let place = |s: &&Stage| stages.iter().position(|x| x.name == s.name);
+    // Once one of them was begun, the whole is: a part that waits holds it at the first step after.
+    let begun = !left(stages, r, parts)
+        .iter()
+        .any(|s| s.group == Group::Waiting);
+    let mut its = stages_for(stages, r.kind.as_deref()).into_iter();
+    let first = its.find(|s| s.group != Group::Waiting);
+    let open = parts.iter().filter(|p| p.closed_at.is_none());
+    // A part with nothing left only has to be closed.
+    let back = open
+        .filter_map(|p| left(stages, p, &[]).into_iter().next())
+        .map(|s| match s.group {
+            Group::Waiting if begun => first.unwrap_or(s),
+            _ => s,
+        });
+    let own = its_own(stages, r, parts).into_iter().next();
+    back.chain(own).min_by_key(place)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage(name: &str, group: Group) -> Stage {
+        Stage {
+            name: name.into(),
+            group,
+            check: None,
+            kinds: Vec::new(),
+            more: Map::new(),
+        }
+    }
+
+    fn stages() -> Vec<Stage> {
+        vec![
+            stage("asked", Group::Waiting),
+            stage("building", Group::Moving),
+            stage("your look", Group::Yours),
+            stage("merged", Group::Moving),
+            stage("out", Group::Done),
+        ]
+    }
+
+    /// A request that these stages passed.
+    fn request(passed: &[&str]) -> Request {
+        let by = |s: &&str| {
+            let p = Passed {
+                by: By::Check,
+                proof: "#1".into(),
+                at: 1,
+                more: Map::new(),
+            };
+            (s.to_string(), p)
+        };
+        Request {
+            title: "Paint it".into(),
+            words: "paint it".into(),
+            from: Some(1),
+            own: None,
+            asked_at: 1,
+            kind: None,
+            parent: None,
+            who: Vec::new(),
+            begun_at: None,
+            links: Vec::new(),
+            line: String::new(),
+            line_at: None,
+            next: None,
+            passed: passed.iter().map(by).collect(),
+            closed_at: None,
+            note: None,
+            more: Map::new(),
+        }
+    }
+
+    fn at(r: &Request, parts: &[&Request]) -> String {
+        stands_at(&stages(), r, parts).map_or("-".into(), |s| s.name.clone())
+    }
+
+    /// Each stage that the try-out had wrong, and the plain ones.
+    #[test]
+    fn a_stage_follows_from_what_passed() {
+        let begun = |passed: &[&str]| Request {
+            begun_at: Some(2),
+            ..request(passed)
+        };
+        let closed = Request {
+            closed_at: Some(3),
+            ..request(&[])
+        };
+        let new = request(&[]);
+        assert_eq!(at(&new, &[]), "asked");
+        assert_eq!(at(&begun(&[]), &[]), "building", "its session is gone");
+        assert_eq!(at(&request(&["building"]), &[]), "your look");
+        assert_eq!(at(&request(&["your look", "merged"]), &[]), "out");
+        assert_eq!(at(&request(&["merged"]), &[]), "your look", "never skipped");
+        assert_eq!(at(&request(&["your look", "out"]), &[]), "-");
+        assert_eq!(at(&closed, &[]), "-");
+        let (a, b) = (begun(&["building"]), begun(&[]));
+        assert_eq!(at(&new, &[&a, &b]), "building", "the one furthest back");
+        assert_eq!(at(&new, &[&a, &closed]), "your look");
+        assert_eq!(at(&new, &[&new, &a]), "building", "begun by a part");
+        assert_eq!(at(&new, &[&new]), "asked");
+        assert_eq!(at(&new, &[&closed]), "building", "a part that was dropped");
+        let done = Request {
+            closed_at: Some(3),
+            ..request(&["building", "your look", "merged"])
+        };
+        assert_eq!(at(&new, &[&done]), "out");
+        let on_it = Request {
+            who: vec!["s1".into()],
+            ..request(&[])
+        };
+        assert_eq!(at(&on_it, &[&done]), "building", "a side job is done");
+        assert_eq!(
+            at(&begun(&[]), &[&done]),
+            "building",
+            "also once its session is gone"
+        );
+        let merged = request(&["building", "your look", "merged"]);
+        assert_eq!(at(&merged, &[&new]), "building", "a new part");
+    }
+
+    #[test]
+    fn a_stage_is_only_for_its_kinds() {
+        let mut all = stages();
+        all[2].kinds = vec!["screen".into()];
+        let of = |kind: &str| Request {
+            kind: Some(kind.into()),
+            ..request(&["building"])
+        };
+        let at = |r: &Request| stands_at(&all, r, &[]).unwrap().name.clone();
+        assert_eq!(at(&of("screen")), "your look");
+        assert_eq!(at(&of("fix")), "merged");
+        assert_eq!(at(&request(&["building"])), "your look");
+        // The look at the whole is its own, whatever its parts passed.
+        let part = Request {
+            kind: Some("fix".into()),
+            ..request(&["merged"])
+        };
+        let mut closed = part.clone();
+        closed.closed_at = Some(3);
+        for p in [part, closed] {
+            let whole = stands_at(&all, &of("screen"), &[&p]).unwrap();
+            assert_eq!(whole.name, "your look");
+        }
+    }
+
+    fn message(key: &str, sorted_at: Option<u64>) -> Message {
+        Message {
+            text: "paint it".into(),
+            at: 1,
+            source: Source::Typed,
+            key: Some(key.into()),
+            session: None,
+            session_name: None,
+            sorted_at,
+            left_out: Vec::new(),
+            more: Map::new(),
+        }
+    }
+
+    #[test]
+    fn what_is_said_is_kept_once_and_never_numbered_twice() {
+        let mut l = Whole::default();
+        assert_eq!(l.hear(message("a", Some(10))), (1, true));
+        assert_eq!(l.hear(message("a", None)), (1, false));
+        assert_eq!(l.hear(message("b", None)), (2, true));
+        l.messages.remove(&2);
+        assert_eq!(l.hear(message("c", None)), (3, true));
+        let nameless = Message {
+            key: None,
+            ..message("", None)
+        };
+        assert_eq!(l.hear(nameless.clone()), (4, true));
+        assert_eq!(l.hear(nameless), (5, true), "the owner may say it twice");
+    }
+
+    #[test]
+    fn what_is_open_stays_and_the_rest_goes_in_its_time() {
+        let closed = |at, parent, from| Request {
+            closed_at: at,
+            parent,
+            from: Some(from),
+            ..request(&[])
+        };
+        let mut l = Whole::default();
+        for sorted in [Some(0), Some(0), Some(0), None, Some(95)] {
+            l.hear(message(&l.last.message.to_string(), sorted));
+        }
+        // 1 has an open part, 3 closed long ago with its part, 5 lately.
+        let all = [
+            closed(Some(0), None, 1),
+            closed(None, Some(1), 1),
+            closed(Some(0), None, 2),
+            closed(Some(0), Some(3), 2),
+            closed(Some(90), None, 3),
+        ];
+        l.requests = (1..).zip(all).collect();
+        assert_eq!(l.forget(100, 50, 20), (vec![3, 4], vec![2]));
+        let left: Vec<_> = l.messages.keys().copied().collect();
+        assert_eq!(left, [1, 3, 4, 5], "used, used, unsorted, sorted lately");
+        // A part closed long ago waits for the whole.
+        l.requests.get_mut(&2).unwrap().closed_at = Some(1);
+        l.requests.get_mut(&1).unwrap().closed_at = Some(80);
+        assert_eq!(l.forget(100, 50, 20).0, Vec::<u64>::new());
+        assert_eq!(l.forget(130, 50, 20).0, [1, 2]);
+    }
+
+    /// A server a version behind writes back what it doesn't know.
+    #[test]
+    fn unknown_fields_are_kept() {
+        let mut v = serde_json::to_value(request(&["building"])).unwrap();
+        v["mood"] = "good".into();
+        v["passed"]["building"]["seen"] = 3.into();
+        let r: Request = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(r).unwrap(), v);
+    }
+}

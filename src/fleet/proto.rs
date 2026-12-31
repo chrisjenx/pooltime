@@ -1852,6 +1852,8 @@ pub mod server_capability {
     pub const RESPAWN: &str = "respawn";
     /// Relays SSH connections to machines (`/fleet/v1/ssh`, `pooltime ssh`).
     pub const SSH: &str = "ssh";
+    /// Keeps assistants' lists (`/fleet/v1/lists`).
+    pub const LISTS: &str = "lists";
     /// Checks a move before its session is told anything (the `checking` step), and runs only
     /// that check for a move asked for with `"check": true` (an older server would move it).
     pub const MOVE_CHECK: &str = "move_check";

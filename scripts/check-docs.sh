@@ -311,6 +311,7 @@ while read -r struct key; do
     OpenAiCfg) heading='## `[anthropic]` and `[openai]`' prefix=openai. ;;
     # Its one key is a table, named with `machines` under [fleet].
     MachineCfg) continue ;;
+    ListsCfg) heading='### `[fleet.lists]`' ;;
     *)
         echo "check-docs: src/config.rs: $struct: say in scripts/check-docs.sh which section of docs/configuration.md names its keys" >&2
         failed=1

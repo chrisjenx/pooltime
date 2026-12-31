@@ -12,6 +12,7 @@ pub mod git;
 pub(crate) mod guess;
 pub mod join;
 pub mod launcher;
+pub mod list;
 pub mod looks;
 pub mod onboard;
 pub mod peers;

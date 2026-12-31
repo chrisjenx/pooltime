@@ -115,6 +115,15 @@ The fleet server inside the daemon. See [Fleet mode](fleet.md#running-the-server
 | `machines` | none | `[fleet.machines."NAME".cleanup]`: cleanup times for one machine, in place of the ones in its `agent.toml`: `unclaimed_hours`, `worktree_idle_hours`, `build_output_hours`, `old_days`. Set them with `pooltime server cleanup`; a running server re-reads them ([fleet.md](fleet.md#cleanup-times-from-the-fleet-server)) |
 | `mcp_adopt_refuse` | `[]` | profile ids that no machine may hand MCP sign-ins of to the broker, besides `claude-work`, which is always refused |
 
+### `[fleet.lists]`
+
+What [assistants' lists](fleet.md#assistants-lists) keep. Needs `pooltime service restart`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `refuse_profiles` | `[]` | profile ids whose text must not be kept, besides `claude-work`, which is always refused: they get no list. A list that such a profile has is shut at once and deleted after 7 days |
+| `keep_days` | `90` | how many days a request stays after it was closed; 0: for good |
+
 ### `[fleet.push]`
 
 Push notifications to the phone app through your own Firebase project. See
