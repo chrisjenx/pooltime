@@ -15,7 +15,7 @@ use serde::Serialize;
 use super::mcp::WORK_PROFILE;
 use super::FleetState;
 use crate::config::ListsCfg;
-use crate::fleet::list::{About, Message, Request, Whole};
+use crate::fleet::list::{About, Message, Question, Request, Whole};
 
 const DAY: u64 = 24 * 3600 * 1000;
 /// How long a message is kept that no request comes from, once it is sorted.
@@ -27,6 +27,7 @@ const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 /// The kinds of thing on a list, as their rows name them.
 const MESSAGE: &str = "message";
 const REQUEST: &str = "request";
+const QUESTION: &str = "question";
 
 /// Why a list isn't read or changed.
 #[derive(Debug)]
@@ -38,6 +39,8 @@ pub enum ListError {
     Taken,
     /// Something else was said with that id.
     Said,
+    /// The question isn't what the owner was shown.
+    NotShown,
     /// Not as the rules of a list have it; said to whoever asked, as it is.
     Bad(String),
     Failed(anyhow::Error),
@@ -204,6 +207,7 @@ impl ListStore {
         let rev = was_head.rev + 1;
         write(&tx, id, MESSAGE, &was.messages, &list.messages)?;
         write(&tx, id, REQUEST, &was.requests, &list.requests)?;
+        write(&tx, id, QUESTION, &was.questions, &list.questions)?;
         tx.execute(
             "UPDATE lists SET machine = ?2, about = ?3, rev = ?4, last = ?5 WHERE id = ?1",
             params![
@@ -226,6 +230,9 @@ impl ListStore {
         }
         for n in changed(&was.requests, &list.requests) {
             note(REQUEST, n)?;
+        }
+        for n in changed(&was.questions, &list.questions) {
+            note(QUESTION, n)?;
         }
         if was.about != list.about || was_head.machine != head.machine {
             note("list", 0)?;
@@ -285,11 +292,16 @@ impl ListStore {
                 0 => u64::MAX,
                 days => u64::from(days) * DAY,
             };
-            let (requests, messages) = list.forget(now, keep, KEEP_MESSAGES);
-            if !(requests.is_empty() && messages.is_empty()) {
+            let gone = list.forget(now, keep, KEEP_MESSAGES);
+            let gone = [
+                (REQUEST, gone.requests),
+                (MESSAGE, gone.messages),
+                (QUESTION, gone.questions),
+            ];
+            if gone.iter().any(|(_, all)| !all.is_empty()) {
                 tx.execute("UPDATE lists SET rev = rev + 1 WHERE id = ?1", [&id])?;
             }
-            for (kind, gone) in [(REQUEST, requests), (MESSAGE, messages)] {
+            for (kind, gone) in gone {
                 for n in gone {
                     drop_item(&tx, &id, kind, n)?;
                     tx.execute(
@@ -336,6 +348,7 @@ fn load(tx: &Transaction<'_>, id: &str) -> Result<(Head, Whole), ListError> {
         about: serde_json::from_str(&about)?,
         messages: items::<Message>(tx, id, MESSAGE)?,
         requests: items::<Request>(tx, id, REQUEST)?,
+        questions: items::<Question>(tx, id, QUESTION)?,
         last: serde_json::from_str(&last)?,
     };
     Ok((head, whole))
@@ -403,13 +416,44 @@ fn erase(tx: &Transaction<'_>, id: &str) -> Result<bool, ListError> {
     Ok(tx.execute("DELETE FROM lists WHERE id = ?1", [id])? > 0)
 }
 
-/// Drop what is over, now and once an hour. Needs a tokio runtime.
+/// Write down where the assistants' sessions moved to: the records of the moves go after some days.
+pub(super) fn follow(state: &FleetState, lists: &ListStore) -> Result<(), ListError> {
+    for (head, about) in lists.all()? {
+        let to = (about.assistant.as_deref())
+            .and_then(|s| state.registry().moved_to(s).map(str::to_owned));
+        if to.is_none() || to == head.machine {
+            continue;
+        }
+        let moved = lists.change(
+            &head.id,
+            ("server", "moved"),
+            crate::util::now_ms(),
+            |h, l| {
+                // Not when the owner chose another session just now.
+                if l.about.assistant == about.assistant {
+                    h.machine = to;
+                }
+                Ok(())
+            },
+        );
+        // One that can't be read keeps no other from being followed.
+        if let Err(e) = moved {
+            tracing::warn!(list = %head.id, error = ?kind_of(&e), "a list did not follow its assistant");
+        }
+    }
+    Ok(())
+}
+
+/// Drop what is over, and note the moves, now and once an hour. Needs a tokio runtime.
 pub fn spawn(state: &Arc<FleetState>) {
     let weak: Weak<FleetState> = Arc::downgrade(state);
     tokio::spawn(async move {
-        while let Some(lists) = weak.upgrade().and_then(|s| s.lists.clone()) {
-            let swept =
-                tokio::task::spawn_blocking(move || lists.sweep(crate::util::now_ms())).await;
+        while let Some((state, lists)) = weak
+            .upgrade()
+            .and_then(|s| Some((s.clone(), s.lists.clone()?)))
+        {
+            let work = move || follow(&state, &lists).and(lists.sweep(crate::util::now_ms()));
+            let swept = tokio::task::spawn_blocking(work).await;
             if let Ok(Err(e)) = swept {
                 tracing::warn!(error = ?kind_of(&e), "the assistants' lists were not swept");
             }

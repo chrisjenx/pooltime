@@ -30,6 +30,7 @@ mod answers;
 mod elsewhere;
 mod fleet_mcp;
 pub(crate) mod inference;
+mod list_tools;
 mod lists;
 mod mcp;
 mod moves;
@@ -225,6 +226,14 @@ pub fn router(state: Shared) -> Router {
             get(lists::read).post(lists::set).delete(lists::delete),
         )
         .route("/fleet/v1/lists/{id}/messages", post(lists::say))
+        .route(
+            "/fleet/v1/lists/{id}/questions/{question}/answer",
+            post(lists::answer),
+        )
+        .route(
+            "/fleet/v1/lists/{id}/requests/{request}/drop",
+            post(lists::drop_request),
+        )
         .route("/fleet/v1/assistant", any(old_assistant))
         .route("/fleet/v1/assistant/{*rest}", any(old_assistant))
         .merge(sync::routes())

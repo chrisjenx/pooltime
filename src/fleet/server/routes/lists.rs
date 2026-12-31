@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 
 use super::{authorize, ApiError, Shared};
 use crate::fleet::claude::peek::redact;
+use crate::fleet::list::work::number;
 use crate::fleet::list::{Message, Running, Source, Whole, MAX_TEXT};
 use crate::fleet::proto::valid_github_project;
 use crate::fleet::server::auth::{Principal, Role};
@@ -32,6 +33,10 @@ impl From<ListError> for ApiError {
             ListError::Said => (
                 StatusCode::CONFLICT,
                 "something else was said with that send_id: take a new one".into(),
+            ),
+            ListError::NotShown => (
+                StatusCode::CONFLICT,
+                "the question isn't just what you were shown: look at it again".into(),
             ),
             ListError::Bad(why) => (StatusCode::BAD_REQUEST, why),
             // Never what it says: it could be the owner's words.
@@ -92,6 +97,13 @@ fn shown(head: &Head, list: &Whole) -> Value {
             .map(|s| json!({"name": s.name, "group": s.group})));
         (*n, v)
     });
+    let questions = list.questions.iter().map(|(n, q)| {
+        let mut v = json!(q);
+        v["open"] = json!(q.open());
+        v["answered"] = json!(list.answered(q));
+        (*n, v)
+    });
+    v["questions"] = numbered('Q', questions.collect()).into();
     v["messages"] = numbered('M', messages.collect()).into();
     v["requests"] = numbered('R', requests.collect()).into();
     v
@@ -284,7 +296,9 @@ pub(super) async fn say(
         key: Some(format!("view:{}:{}", p.name, req.send_id)),
         session: None,
         session_name: None,
+        to: None,
         sorted_at: None,
+        read_at: None,
         left_out: Vec::new(),
         more: Map::new(),
     };
@@ -301,6 +315,74 @@ pub(super) async fn say(
     })
     .await?;
     Ok(Json(json!({ "message": format!("M{n}"), "rev": rev })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Answers {
+    /// What the owner had before them: [`Question::asks`](crate::fleet::list::Question::asks).
+    shown: Value,
+    /// Which option, from 1.
+    #[serde(default)]
+    picked: Option<usize>,
+    #[serde(default)]
+    words: Option<String>,
+}
+
+/// `POST /fleet/v1/lists/{id}/questions/{question}/answer`: the owner answers a question of the
+/// assistant's, or changes their answer while the assistant hasn't got it. Refused when it isn't just
+/// what they were shown.
+pub(super) async fn answer(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((id, question)): Path<(String, String)>,
+    Json(req): Json<Answers>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let n = number('Q', &question).map_err(bad)?;
+    let words = req.words.as_deref().map(redact);
+    if words.as_ref().is_some_and(|w| w.len() > MAX_TEXT) {
+        return Err(bad(format!("at most {} KB of text", MAX_TEXT / 1024)));
+    }
+    let (who, now) = (format!("view {}", p.name), now_ms());
+    let ((), rev) = with(&state, move |l| {
+        l.change(&id, (&who, "answered"), now, |_, list| {
+            let its = list.questions.get(&n);
+            if its.is_some_and(|q| q.asks() != req.shown) {
+                return Err(ListError::NotShown);
+            }
+            let own = words.as_deref();
+            let done = list.answer(n, req.picked, own, Source::Pressed, now);
+            done.map_err(ListError::Bad)
+        })
+    })
+    .await?;
+    Ok(Json(json!({ "rev": rev })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Drop {
+    why: String,
+}
+
+/// `POST /fleet/v1/lists/{id}/requests/{request}/drop`: the owner doesn't want it any more.
+pub(super) async fn drop_request(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((id, request)): Path<(String, String)>,
+    Json(req): Json<Drop>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let (who, now) = (format!("view {}", p.name), now_ms());
+    let (_, rev) = with(&state, move |l| {
+        l.change(&id, (&who, "dropped"), now, |_, list| {
+            let done = list.drop_request(&request, &redact(&req.why), true, now);
+            done.map_err(ListError::Bad)
+        })
+    })
+    .await?;
+    Ok(Json(json!({ "rev": rev })))
 }
 
 #[cfg(test)]
