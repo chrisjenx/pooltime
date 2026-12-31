@@ -1,7 +1,11 @@
 //! The page of an assistant's list in the built `pooltime view`, against the in-process fleet
-//! server: the owner answers, asks and wishes without opening the chat, and the assistant gets it.
+//! server: the owner answers, asks and wishes without opening the chat, and the assistant gets it, or
+//! the session that asked.
 
-use pooltime::fleet::proto::{ProfileInfo, SessionInfo, SessionState, SESSION_HEADER};
+use pooltime::fleet::proto::{
+    capability, Asked, Command, CommandResult, MachineReport, PermissionPrompt, ProfileInfo,
+    PromptField, QueuedCommand, SessionInfo, SessionState, SessionStatus, SESSION_HEADER,
+};
 use pooltime::fleet::server::auth::{CodeTrust, Role, JOIN_TTL};
 use pooltime::fleet::server::Settings;
 use serde_json::{json, Value};
@@ -33,8 +37,94 @@ async fn tool(f: &Fleet, token: &str, name: &str, args: Value) -> String {
     got["result"]["content"][0]["text"].as_str().unwrap().into()
 }
 
+/// The machine with `token`: it says what its sessions ask, takes the answers, and tells of each.
+async fn machine_of(
+    f: &Fleet,
+    token: &str,
+    report: &MachineReport,
+    told: std::sync::Arc<std::sync::Mutex<Vec<Command>>>,
+) {
+    let mut report = report.clone();
+    let question = |text: &str, several, options: &[&str]| pooltime_plugin::Question {
+        question: text.into(),
+        header: None,
+        multi_select: several,
+        options: (options.iter())
+            .map(|l| pooltime_plugin::QuestionOption {
+                label: (*l).into(),
+                description: None,
+                preview: None,
+            })
+            .collect(),
+    };
+    loop {
+        let at = "/fleet/v1/commands?wait=5";
+        let got = f.req("GET", at, Some(token), None).await;
+        let all: Vec<QueuedCommand> = got.json().await.unwrap_or_default();
+        for q in all {
+            let mut r = CommandResult {
+                ok: true,
+                ..Default::default()
+            };
+            match &q.command {
+                Command::Peek { session_id, .. } => {
+                    r.peek = Some(pooltime_plugin::Peek {
+                        session_id: session_id.clone(),
+                        question: (session_id == "s2").then(|| pooltime_plugin::OpenQuestion {
+                            tool_use_id: "toolu_1".into(),
+                            questions: vec![
+                                question("Which go into the note?", true, &["Mails", "Totals"]),
+                                question("Which colour?", false, &["Red", "Green"]),
+                            ],
+                            at: None,
+                        }),
+                        ..Default::default()
+                    });
+                }
+                Command::Prompts { .. } => {
+                    r.prompts = Some(vec![PermissionPrompt {
+                        id: "p-1".into(),
+                        digest: "d-1".into(),
+                        tool: "Bash".into(),
+                        input: vec![PromptField {
+                            name: "command".into(),
+                            text: "npm install sharp".into(),
+                            length: 17,
+                            lines: 1,
+                            ..Default::default()
+                        }],
+                        allowable: true,
+                        ..Default::default()
+                    }]);
+                }
+                c @ (Command::Answer { .. } | Command::AnswerPrompt { .. }) => {
+                    told.lock().unwrap().push(c.clone());
+                    let id = match c {
+                        Command::Answer { session_id, .. } => session_id,
+                        Command::AnswerPrompt { session_id, .. } => session_id,
+                        _ => unreachable!(),
+                    };
+                    let its = report.sessions.iter_mut().find(|s| s.session_id == *id);
+                    let its = its.unwrap();
+                    (its.state, its.status) = (SessionState::Working, Some(SessionStatus::Busy));
+                    (its.waiting_for, its.asked) = (None, None);
+                    (its.dialog, its.dialog_hook) = (None, None);
+                    its.prompt_hooks.clear();
+                }
+                _ => {}
+            }
+            let at = format!("/fleet/v1/commands/{}/result", q.id);
+            let r = serde_json::to_value(&r).unwrap();
+            f.req("POST", &at, Some(token), Some(r)).await;
+            f.report(token, &report).await;
+        }
+    }
+}
+
+/// A dialog's questions one by one, several choices among them, and a permission prompt: each answer
+/// reaches the session that asked, once, with what was shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
+async fn what_other_sessions_wait_for_is_answered_on_the_page() {
     let f = start_in(|dir| Settings {
         fleet_db: Some(dir.join("fleet.db")),
         stale_after: std::time::Duration::from_secs(3600),
@@ -42,6 +132,123 @@ async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
     })
     .await;
     let m = f.join(Role::Machine, "mini").await;
+    let mut report = the_assistants_machine();
+    report.capabilities = [
+        "peek",
+        "reply",
+        "dialog_answers",
+        capability::SHOWN_ANSWERS,
+        capability::PROMPT_ANSWERS,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let waits = |id: &str, name: &str| SessionInfo {
+        session_id: id.into(),
+        name: name.into(),
+        profile: Some("claude".into()),
+        project: "acme/shop".into(),
+        state: SessionState::Blocked,
+        status: Some(SessionStatus::Waiting),
+        started_at: Some(1),
+        ..SessionInfo::default()
+    };
+    report.sessions.extend([
+        SessionInfo {
+            waiting_for: Some("input needed".into()),
+            dialog: Some("toolu_1".into()),
+            dialog_hook: Some("toolu_1".into()),
+            asked: Some(Asked {
+                text: "Which go into the note?".into(),
+                more: 1,
+            }),
+            ..waits("s2", "Shop: release")
+        },
+        SessionInfo {
+            waiting_for: Some("permission prompt".into()),
+            prompt_hooks: vec!["p-1".into()],
+            started_at: Some(2),
+            ..waits("s3", "Shop: images")
+        },
+    ]);
+    f.report(&m, &report).await;
+    let v = f.join(Role::View, "owner").await;
+    a_list(&f, &v).await;
+    let told = std::sync::Arc::default();
+    let serve = machine_of(&f, &m, &report, std::sync::Arc::clone(&told));
+    let owner = async {
+        let mut view = the_page(&f, 3, "2 to answer").await;
+        view.shows("1 of 2").await;
+        view.shows("Mails").await;
+        let a_while = || tokio::time::sleep(std::time::Duration::from_secs(2));
+        a_while().await;
+        view.keys(b"1");
+        view.shows("enter to answer: 1").await;
+        view.keys(b"2");
+        view.shows("enter to answer: 1 and 2").await;
+        view.keys(b"\r");
+        view.shows("2 of 2").await;
+        a_while().await;
+        view.keys(b"2");
+        view.shows("enter to answer: Green").await;
+        view.keys(b"\r");
+        view.shows("goes to release").await;
+        view.shows("npm install sharp").await;
+        assert!(told.lock().unwrap().is_empty(), "held for a moment");
+        a_while().await;
+        view.keys(b"\x1b[B");
+        view.shows("enter to allow once").await;
+        view.keys(b"\r");
+        view.shows("images wants to run a command  allowed").await;
+        crate::support::until(
+            "both answers",
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_millis(100),
+            async || (told.lock().unwrap().len() == 2).then_some(()),
+        )
+        .await;
+        // Nothing goes twice, also not as the view ends.
+        a_while().await;
+        view.keys(&[0x1a]);
+        a_while().await;
+    };
+    tokio::select! {
+        () = serve => unreachable!(),
+        () = owner => {}
+    }
+    let told = told.lock().unwrap();
+    assert_eq!(told.len(), 2, "{told:?}");
+    for c in told.iter() {
+        match c {
+            Command::Answer {
+                session_id,
+                dialog,
+                answers,
+                shown,
+                send_id,
+                ..
+            } => {
+                assert_eq!((session_id.as_str(), dialog.as_str()), ("s2", "toolu_1"));
+                assert_eq!(answers[0].picked, ["Mails", "Totals"]);
+                assert_eq!(answers[1].picked, ["Green"]);
+                assert_eq!(shown.as_ref().unwrap().len(), 2);
+                assert!(send_id.is_some());
+            }
+            Command::AnswerPrompt {
+                session_id,
+                prompt,
+                digest,
+                ..
+            } => {
+                let its = (session_id.as_str(), prompt.as_str(), digest.as_str());
+                assert_eq!(its, ("s3", "p-1", "d-1"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// `mini` with the assistant's session on it.
+fn the_assistants_machine() -> MachineReport {
     let mut report = machine("mini", &["shop"], 0);
     report.profiles = vec![ProfileInfo {
         id: "claude".into(),
@@ -55,27 +262,24 @@ async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
         state: SessionState::Working,
         ..SessionInfo::default()
     }];
-    f.report(&m, &report).await;
+    report
+}
 
-    let v = f.join(Role::View, "owner").await;
+/// The list of that assistant, made by the view with token `v`: its path.
+async fn a_list(f: &Fleet, v: &str) -> String {
     let lists = "/fleet/v1/lists";
     let new = json!({"profile": "claude", "project": "acme/shop", "title": "shop"});
-    let made: Value = f
-        .req("POST", lists, Some(&v), Some(new))
-        .await
-        .json()
-        .await
-        .unwrap();
+    let made = f.req("POST", lists, Some(v), Some(new)).await;
+    let made: Value = made.json().await.unwrap();
     let list = format!("{lists}/{}", made["id"].as_str().unwrap());
     let set = json!({"assistant": "a1", "running": "on"});
-    assert_eq!(
-        f.req("POST", &list, Some(&v), Some(set)).await.status(),
-        200
-    );
-    let ask = json!({"text": "Show the old price?", "kind": "look",
-        "options": [{"label": "Yes"}, {"label": "Only in the sale"}]});
-    tool(&f, &m, "list_ask", ask).await;
+    assert_eq!(f.req("POST", &list, Some(v), Some(set)).await.status(), 200);
+    list
+}
 
+/// The built view with the assistant's page open, which shows `shows`; it is
+/// `down` rows from the first session.
+async fn the_page(f: &Fleet, down: usize, shows: &str) -> View {
     let home = tempfile::tempdir().unwrap();
     let code = f
         .auth
@@ -96,6 +300,9 @@ async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
     cmd.env("NO_PROXY", "127.0.0.1");
     let mut view = View::start_by(cmd, home, &f.base);
     view.shows("Shop: assistant").await;
+    for _ in 0..down {
+        view.keys(b"\x1b[B");
+    }
     // Until the view knows of the list this tries to open the session, which no machine here has.
     crate::support::until(
         "the page",
@@ -103,7 +310,7 @@ async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
         std::time::Duration::from_secs(2),
         async || {
             view.read();
-            let there = view.screen.screen().contents().contains("1 to answer");
+            let there = view.screen.screen().contents().contains(shows);
             if !there {
                 view.keys(b"\r");
             }
@@ -111,6 +318,27 @@ async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
         },
     )
     .await;
+    view
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
+    let f = start_in(|dir| Settings {
+        fleet_db: Some(dir.join("fleet.db")),
+        stale_after: std::time::Duration::from_secs(3600),
+        ..Settings::default()
+    })
+    .await;
+    let m = f.join(Role::Machine, "mini").await;
+    f.report(&m, &the_assistants_machine()).await;
+
+    let v = f.join(Role::View, "owner").await;
+    let list = a_list(&f, &v).await;
+    let ask = json!({"text": "Show the old price?", "kind": "look",
+        "options": [{"label": "Yes"}, {"label": "Only in the sale"}]});
+    tool(&f, &m, "list_ask", ask).await;
+
+    let mut view = the_page(&f, 0, "1 to answer").await;
     view.shows("1 to answer").await;
     view.shows("2 Only in the sale").await;
     // Not taken as an answer within 1.5 seconds.

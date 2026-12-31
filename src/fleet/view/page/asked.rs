@@ -143,6 +143,12 @@ impl Asks {
         (self.step + 1, self.questions.len())
     }
 
+    /// Whether another question opens after this one: the answers go together after the last.
+    pub fn more(&self) -> bool {
+        let mut all = self.steps.iter().enumerate();
+        all.any(|(i, s)| i != self.step && s.given.is_none())
+    }
+
     fn open(&self) -> &Question {
         &self.questions[self.step]
     }

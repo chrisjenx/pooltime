@@ -322,6 +322,8 @@ fn a_dialog_with_several_questions_goes_step_by_step_with_one_reply() {
     ]);
     p.has("? Which colour for the sale banner?   1 of 3");
     p.key(KeyCode::Char('1'));
+    let says = "enter to answer: Red · all go after the last question";
+    assert!(p.says().starts_with(says));
     p.key(KeyCode::Enter);
     assert!(p.app.lists.held.is_empty());
     p.has("✓ Which colour for the sale banner?  Red");
@@ -352,6 +354,7 @@ fn a_dialog_with_several_questions_goes_step_by_step_with_one_reply() {
     assert!(p.app.lists.held.is_empty());
     p.has("3 ✎ until june");
     p.key(KeyCode::Char('1'));
+    assert!(!p.says().contains("last question"));
     p.key(KeyCode::Enter);
     let sent = p.held();
     assert_eq!(

@@ -12,8 +12,8 @@ use super::super::model::plain;
 use super::super::ui::input_room;
 use super::rows::Part;
 use super::{
-    asked, attach, data, pictures, put_back, Digit, Do, Fold, HeldState, Key, Open, Page, Said,
-    Spot, TOO_SOON,
+    asked, attach, data, pictures, put_back, Asks, Digit, Do, Fold, HeldState, Key, Open, Page,
+    Said, Spot, TOO_SOON,
 };
 use crate::fleet::list::MAX_TEXT;
 use crate::fleet::prompt::MAX_WORDS;
@@ -110,6 +110,11 @@ impl Page {
             return vec![say("enter to try again", "enter: again")];
         }
         let typed = self.typed().is_some();
+        // A dialog's answers go together.
+        let later = |k: &Key, or: String| match self.asks(k).is_some_and(Asks::more) {
+            true => say("all go after the last question", "then the next"),
+            false => or,
+        };
         match self.typing() {
             Typing::Find => return vec!["↑↓ to choose, enter to open".into()],
             Typing::Own(Key::Prompt(_, id)) => {
@@ -118,7 +123,7 @@ impl Page {
             }
             Typing::Own(k) if self.chosen(&k).is_some() => {
                 let all = self.chosen(&k).unwrap_or_default();
-                return vec![format!("enter to answer: {all}"), line];
+                return vec![format!("enter to answer: {all}"), later(&k, line)];
             }
             Typing::Own(k) if typed => {
                 let to = self
@@ -130,7 +135,7 @@ impl Page {
                     .filter(|w| !w.is_empty() && !short)
                     .map(|w| format!(" {w}"));
                 let to = to.unwrap_or_default();
-                return vec![format!("enter to answer{to} with this"), line];
+                return vec![format!("enter to answer{to} with this"), later(&k, line)];
             }
             Typing::Own(_) => return vec!["type your answer, then enter".into(), chat],
             Typing::Tell(_) if typed => return vec!["enter to tell the assistant".into(), line],
@@ -197,7 +202,7 @@ impl Page {
             Spot::Choice(k, _) if self.several(k) => match self.chosen(k) {
                 Some(all) => vec![
                     format!("enter to answer: {all}"),
-                    say("space to tick or untick", "space: tick"),
+                    later(k, say("space to tick or untick", "space: tick")),
                 ],
                 None => with(vec!["enter to tick it".into()]),
             },
@@ -211,7 +216,11 @@ impl Page {
                 };
                 let label = label.unwrap_or_default();
                 let label = super::super::model::truncate(&label, if short { 24 } else { 40 });
-                with(vec![format!("enter to answer: {label}")])
+                let first = format!("enter to answer: {label}");
+                match later(k, String::new()) {
+                    l if l.is_empty() => with(vec![first]),
+                    l => vec![first, l],
+                }
             }
             Spot::Question(k) if self.open_question() == Some(k) => match self.options(k) {
                 Some(n) => with(vec![match n {
