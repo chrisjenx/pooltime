@@ -15,6 +15,7 @@ use super::{
     left, stages_for, Answer, By, Choice, Group, Leaves, LeftOut, Message, Next, Passed, Picture,
     Question, Request, Source, Stage, ToRun, Who, Whole,
 };
+use crate::fleet::claude::pulls::item;
 
 /// Characters of a title.
 pub(super) const MAX_TITLE: usize = 40;
@@ -540,9 +541,7 @@ impl Whole {
         let mut after = Vec::new();
         for a in &step.after {
             let a = a.trim();
-            let link = a.starts_with("https://github.com/")
-                && (a.contains("/pull/") || a.contains("/issues/"));
-            if link || a == "release" {
+            if item(a).is_some() || a == "release" {
                 after.push(a.to_owned());
                 continue;
             }
@@ -873,22 +872,32 @@ impl Whole {
         }
     }
 
-    /// Leave pull request `pull` (`#12`, or its link) of the list's project as it is, until somebody does
+    /// Leave pull request `pull` (`#12`, or its link) of the list's `project` as it is, until somebody does
     /// something on it. Its name.
-    pub fn leave(&mut self, pull: &str, why: &str, now: u64) -> Done<String> {
-        let digits = pull.trim().rsplit(['#', '/']).next().unwrap_or_default();
-        let n: u64 = match digits.parse() {
-            Ok(n) if n > 0 => n,
-            _ => return refuse(format!("{pull:?} is no pull request: give its number, #12")),
+    pub fn leave(&mut self, project: &str, pull: &str, why: &str, now: u64) -> Done<String> {
+        let pull = pull.trim();
+        let n = match item(pull).filter(|_| pull.contains("/pull/")) {
+            Some((of, n)) => {
+                let own = project.split('/').take(2).collect::<Vec<_>>().join("/");
+                if !of.eq_ignore_ascii_case(&own) {
+                    return refuse(format!("{pull:?} is no pull request of this project"));
+                }
+                Some(n)
+            }
+            None => pull.strip_prefix('#').unwrap_or(pull).parse().ok(),
+        };
+        let Some(n) = n.filter(|n| *n > 0) else {
+            return refuse(format!("{pull:?} is no pull request: give its number, #12"));
         };
         let why = short("the reason", why, MAX_LINE)?;
         let more = Map::new();
         let name = format!("#{n}");
         let new = !self.about.leaves.contains_key(&name);
         if new && self.about.leaves.len() >= MAX_LEFT {
-            return refuse(format!(
-                "{MAX_LEFT} are left already: close those nobody needs"
-            ));
+            // The oldest may long be closed; if not, it comes up again.
+            let all = self.about.leaves.iter();
+            let oldest = all.min_by_key(|(_, l)| l.at).map(|(name, _)| name.clone());
+            self.about.leaves.remove(&oldest.unwrap_or_default());
         }
         let leaves = Leaves { why, at: now, more };
         self.about.leaves.insert(name.clone(), leaves);

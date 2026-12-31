@@ -6,13 +6,17 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::pr_status::{ask_gh, failure_reason};
+use super::pr_status::{ask_gh, failure_reason, FAILED, NOT_SEEN};
 use super::state::parse_iso_ms;
 use crate::fleet::proto::{valid_github_project, OpenPull, Pulls};
 use crate::secrets::Secret;
 
 /// How many links are asked about at most.
 pub const MOST_LINKS: usize = 50;
+
+/// How many pull requests are asked for, and how many when GitHub gives up on that: it does where many of
+/// them are long.
+const PAGES: [usize; 2] = [100, 25];
 
 const WHO: &str = "{__typename login}";
 
@@ -32,7 +36,7 @@ fn repository(project: &str) -> String {
     format!("repository(owner:\"{owner}\",name:\"{name}\")")
 }
 
-fn query(project: &str, links: &[(String, u64)]) -> String {
+fn query(project: &str, links: &[(String, u64)], page: usize) -> String {
     let events: String = [
         "ReadyForReviewEvent",
         "ConvertToDraftEvent",
@@ -42,7 +46,7 @@ fn query(project: &str, links: &[(String, u64)]) -> String {
     .map(|e| format!(" ...on {e}{{createdAt actor{WHO}}}"))
     .concat();
     let mut q = format!(
-        "query{{{}{{latestRelease{{publishedAt}} pullRequests(states:OPEN,first:100,\
+        "query{{{}{{latestRelease{{publishedAt}} pullRequests(states:OPEN,first:{page},\
          orderBy:{{field:UPDATED_AT,direction:ASC}}){{pageInfo{{hasNextPage}} nodes{{\
          number isDraft isCrossRepository createdAt lastEditedAt editor{WHO} headRefName \
          commits(last:30){{nodes{{commit{{committedDate parents(first:2){{totalCount}} \
@@ -100,7 +104,7 @@ fn read(links: &[String], out: &str, err: &str) -> Result<Pulls, String> {
     let data = &v["data"];
     let Some(open) = data["repository"]["pullRequests"]["nodes"].as_array() else {
         return Err(match data["repository"].is_null() && data.is_object() {
-            true => "the project can't be seen on GitHub".into(),
+            true => NOT_SEEN.into(),
             false => failure_reason(&format!("{out}\n{err}")),
         });
     };
@@ -141,10 +145,16 @@ pub fn ask(
     }
     let known = links.iter().filter_map(|l| Some((l.clone(), item(l)?)));
     let (links, items): (Vec<_>, Vec<_>) = known.take(MOST_LINKS).unzip();
-    let q = format!("query={}", query(project, &items));
-    ask_gh(gh, &["api", "graphql", "-f", &q], signin, |out, err| {
-        read(&links, out, err)
-    })
+    let ask = |page| {
+        let q = format!("query={}", query(project, &items, page));
+        ask_gh(gh, &["api", "graphql", "-f", &q], signin, |out, err| {
+            read(&links, out, err)
+        })
+    };
+    match ask(PAGES[0]) {
+        Err(why) if why == FAILED => ask(PAGES[1]),
+        said => said,
+    }
 }
 
 #[cfg(test)]
@@ -233,6 +243,20 @@ mod tests {
             let gh = fake_gh(dir.path(), body);
             let got = ask(&gh, "acme/shop", &[], None).unwrap_err();
             assert!(got.contains(why), "{got}");
+        }
+        // One that GitHub gives up on is asked again for fewer; a sign-in that can't see it gives way.
+        let page = json!({"pageInfo": {"hasNextPage": true}, "nodes": []});
+        let answer = json!({"data": {"repository": {"pullRequests": page}}});
+        let unseen = r#"{"data":{"repository":null}}"#;
+        for body in [
+            format!("case \"$*\" in *first:25,*) echo '{answer}';; *) echo 'gh: HTTP 502' >&2; exit 1;; esac"),
+            format!("[ \"$GH_TOKEN\" = not-a-token ] && echo '{answer}' || echo '{unseen}'"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = fake_gh(dir.path(), &body);
+            let token = Secret::new("not-a-token");
+            assert!(!ask(&gh, "acme/shop", &[], Some(&token)).unwrap().all);
+            assert_eq!(calls(dir.path()).len(), 2);
         }
         let gh = Path::new("/nonexistent/gh");
         assert!(ask(gh, "~/shop", &[], None)

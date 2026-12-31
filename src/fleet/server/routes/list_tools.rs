@@ -33,6 +33,7 @@ const MAX_ASKED: usize = 600;
 /// The assistant that calls: its list, and its session.
 pub(super) struct Assistant {
     list: String,
+    project: String,
     session: FleetSession,
 }
 
@@ -65,6 +66,7 @@ pub(super) async fn assistant(
     let (head, _) = all.ok()?.into_iter().find(its)?;
     Some(Assistant {
         list: head.id,
+        project: head.project,
         session,
     })
 }
@@ -539,6 +541,8 @@ fn not_itself(mine: &FleetSession, who: &[Who]) -> Result<(), String> {
 struct Look {
     now: u64,
     there: HashSet<String>,
+    /// The list's own.
+    project: String,
 }
 
 fn work(
@@ -669,7 +673,7 @@ fn work(
         "list_leave" => {
             let a: Leave = read(args)?;
             let leave = move |l: &mut Whole| {
-                let name = l.leave(&a.pull, &a.why, now)?;
+                let name = l.leave(&look.project, &a.pull, &a.why, now)?;
                 Ok(format!(
                     "{name} is left as it is, until somebody does something on it."
                 ))
@@ -748,7 +752,12 @@ pub(super) async fn call(
     name: &str,
     mut args: Value,
 ) -> Value {
-    let Some(Assistant { list, session }) = who else {
+    let Some(Assistant {
+        list,
+        project,
+        session,
+    }) = who
+    else {
         return tool_error(
             "the list_ tools are only for the session that is a project's assistant, and this one \
              isn't, as far as the fleet server knows. Nothing was done.",
@@ -760,6 +769,7 @@ pub(super) async fn call(
     let look = Look {
         now,
         there: at_work(&here, now),
+        project,
     };
     let shows = name == "list_show";
     // All of it, not one thing on it.
@@ -1529,12 +1539,18 @@ mod tests {
     async fn a_pull_request_is_left_on_purpose() {
         let rig = Rig::new().await;
         let leave = |pull: &str| json!({"pull": pull, "why": "waits for the spring"});
-        for pull in ["#12", "https://github.com/o/shop/pull/12"] {
+        for pull in ["#12", "12", "https://github.com/O/shop/pull/12/files"] {
             let said = rig.tool("list_leave", leave(pull)).await.unwrap();
             assert!(said.starts_with("#12 is left"), "{said}");
         }
-        let why = rig.tool("list_leave", leave("the old one")).await;
-        assert!(why.unwrap_err().contains("give its number"));
+        for (pull, why) in [
+            ("the old one", "give its number"),
+            ("https://github.com/o/shop/issues/7", "give its number"),
+            ("https://github.com/o/other/pull/7", "of this project"),
+        ] {
+            let no = rig.tool("list_leave", leave(pull)).await.unwrap_err();
+            assert!(no.contains(why), "{no}");
+        }
         let said = rig.tool("list_show", json!({})).await.unwrap();
         assert!(said.contains("#12 left as it is on purpose, 0m ago: waits for the spring"));
     }

@@ -1169,6 +1169,10 @@ async fn a_pull_request_that_somebody_has_is_no_news() {
         worktree_branch: Some("b7".into()),
         ..works(vec![])
     };
+    let unknown = |number: u64| PrInfo {
+        state: String::new(),
+        ..at(number)
+    };
     let nothing = |_: &mut Whole| {};
     let linked = |l: &mut Whole| {
         let next = json!({"what": "x", "look": NOW + 9 * DAY});
@@ -1180,13 +1184,20 @@ async fn a_pull_request_that_somebody_has_is_no_news() {
         l.questions.insert(5, serde_json::from_value(q).unwrap());
     };
     let left = |l: &mut Whole| {
-        l.leave("#7", "waits for the spring", NOW - DAY).unwrap();
+        l.leave("acme/shop", "#7", "waits for the spring", NOW - DAY)
+            .unwrap();
     };
     type Has<'a> = &'a dyn Fn(&mut Whole);
-    let cases: [(&str, SessionInfo, Has, bool); 9] = [
+    let cases: [(&str, SessionInfo, Has, bool); 10] = [
         ("nobody", idle("w1"), &nothing, true),
         ("at it", works(vec![at(7), at(3)]), &nothing, false),
         ("on its branch", on_branch, &nothing, false),
+        (
+            "at it, as far as known",
+            works(vec![unknown(3), unknown(7)]),
+            &nothing,
+            false,
+        ),
         (
             "at another one now",
             works(vec![at(3), at(7)]),
@@ -1201,7 +1212,7 @@ async fn a_pull_request_that_somebody_has_is_no_news() {
             "left, and moved since",
             idle("w1"),
             &|l| {
-                l.leave("#7", "waits", NOW - 9 * DAY).unwrap();
+                l.leave("acme/shop", "#7", "waits", NOW - 9 * DAY).unwrap();
             },
             true,
         ),
@@ -1220,6 +1231,37 @@ async fn a_pull_request_that_somebody_has_is_no_news() {
         let named = told.iter().any(|(t, _)| t.contains("pull/7"));
         assert_eq!(named, news, "{why}: {told:?}");
     }
+}
+
+/// What was left goes once it moved, also where there are too many for one answer, and never fills up.
+#[tokio::test]
+async fn what_was_left_is_forgotten_once_it_moved() {
+    let rig = Rig::new(Running::On);
+    rig.report(vec![idle("a1")]);
+    rig.change(|_, l| {
+        for n in 1..=101 {
+            let at = NOW - 9 * DAY + n;
+            l.leave("acme/shop", &n.to_string(), "waits", at).unwrap();
+        }
+        assert_eq!(l.about.leaves.len(), 100);
+        assert!(!l.about.leaves.contains_key("#1"));
+    });
+    let left = |all: bool, now: u64| {
+        let said = Pulls {
+            open: vec![pull(7, NOW - DAY), pull(8, NOW - 20 * DAY)],
+            all,
+            ..Default::default()
+        };
+        let lists = rig.state.lists.clone().unwrap();
+        lists.see_over(&rig.id, &[], Some(&said), now).unwrap();
+        let mut left = Vec::new();
+        rig.change(|_, l| left = l.about.leaves.keys().cloned().collect());
+        left
+    };
+    let some = left(false, NOW);
+    assert_eq!(some.len(), 99);
+    assert!(!some.contains(&"#7".to_owned()));
+    assert_eq!(left(true, NOW), ["#8"]);
 }
 
 /// A request that waits for a merge or a release comes up when that is there.

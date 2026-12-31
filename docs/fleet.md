@@ -3509,7 +3509,8 @@ It is left out while
 
 GitHub is asked once an hour for each list that is `on`, with one call for all of it, also for what the requests wait for. The server has a machine do it
 that has the project and a pooltime that can (`gh api graphql`, with its own sign-in or the profile's), another one each time. A call that fails waits an hour too, and
-what was said more than three hours ago tells of nothing. Up to 100 open pull requests are looked at, those that stood longest first. Only
+what was said more than three hours ago tells of nothing. Up to 100 open pull requests are looked at, those that stood longest first; 25 where
+GitHub gives up on that many, which is a second call. Only
 numbers, times and branches come from there, no title or text: what others wrote never gets into a notice.
 
 What holds for all news:
