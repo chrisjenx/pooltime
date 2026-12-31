@@ -1366,6 +1366,7 @@ impl Work<'_> {
             verdict: None,
             reading: None,
             read_tries: 0,
+            read_tried_at: 0,
             taken_at: None,
             settled_at: None,
             settled: None,

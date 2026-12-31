@@ -20,9 +20,10 @@ pub mod tried;
 
 const MINUTE: u64 = 60 * 1000;
 const DAY: u64 = 24 * 60 * MINUTE;
-/// How often a model is asked about one text at most, and how long after the first and the second try.
-const TRIES: u8 = 3;
+/// How long after the first and the second try a model that wasn't reached is asked again.
 const AGAIN: [u64; 2] = [10 * MINUTE, DAY / 4];
+/// [`Change::read_tries`] of one that isn't read any more.
+const OVER: u8 = u8::MAX;
 /// The most scripts of a list that a model reads in a day.
 const A_DAY: usize = 20;
 /// The most lines that are named of one kind.
@@ -193,6 +194,8 @@ pub struct ToRead {
     pub change: u64,
     pub script: String,
     pub digest: String,
+    /// How often one was asked before.
+    pub tries: u8,
 }
 
 fn digest(script: &str) -> String {
@@ -200,14 +203,12 @@ fn digest(script: &str) -> String {
 }
 
 impl Change {
-    /// Its script, while that waits for the owner and for a model.
+    /// Its script, while the owner hasn't answered and a model may still read it.
     fn unread(&self) -> Option<&str> {
         let What::Check { script, .. } = &self.what else {
             return None;
         };
-        let done = |r: &Reading| r.result != Outcome::None;
-        let over = self.reading.as_ref().is_some_and(done) || self.read_tries >= TRIES;
-        (self.open() && !over).then_some(script)
+        (self.verdict.is_none() && self.read_tries != OVER).then_some(script)
     }
 
     /// Whether the owner had just this before them when they `said` it. A result of the check that came
@@ -229,57 +230,87 @@ impl Change {
 
 /// Those of `changes` that a model is to read at `now`, and whether enough was read today.
 pub fn to_read(changes: &[(u64, Change)], now: u64) -> (Vec<ToRead>, bool) {
-    let since = |c: &Change| {
-        let at = c.reading.as_ref().map_or(0, |r| r.at);
-        now.saturating_sub(at)
+    let today = |c: &Change| c.read_tries > 0 && now.saturating_sub(c.read_tried_at) < DAY;
+    let script = |(_, c): &(u64, Change)| match &c.what {
+        What::Check { script, .. } if today(c) => Some(script.clone()),
+        _ => None,
     };
-    let today = |(_, c): &&(u64, Change)| c.read_tries > 0 && since(c) < DAY;
-    let enough = changes.iter().filter(today).count() >= A_DAY;
-    let due = |c: &Change| match c.read_tries {
-        0 => true,
-        n => since(c) >= AGAIN[usize::from(n - 1).min(AGAIN.len() - 1)],
-    };
+    let read: BTreeSet<String> = changes.iter().filter_map(script).collect();
     let one = |(change, c): &(u64, Change)| {
-        let script = c.unread().filter(|_| due(c))?;
+        let script = c.unread().filter(|_| c.open() && is_due(c, now))?;
         Some(ToRead {
             change: *change,
             script: script.to_owned(),
             digest: digest(script),
+            tries: c.read_tries,
         })
     };
-    (changes.iter().filter_map(one).collect(), enough)
+    let due = changes.iter().filter_map(one).collect();
+    (due, read.len() >= A_DAY)
+}
+
+fn is_due(c: &Change, now: u64) -> bool {
+    let since = now.saturating_sub(c.read_tried_at);
+    match usize::from(c.read_tries) {
+        0 => true,
+        n => AGAIN.get(n - 1).is_some_and(|wait| since >= *wait),
+    }
 }
 
 impl Whole {
-    /// Note what came of reading the script of change `n` whose SHA-256 is `its`: only while just that still
-    /// waits, for the owner and for this.
-    pub fn read(&mut self, n: u64, its: &str, came: Came, now: u64) {
-        let Some(c) = self.changes.get_mut(&n) else {
+    /// What can be told of the script of a new `change` without a model: what the rules find, or what is known
+    /// of the same text from an earlier one. That isn't read anew, or it could be proposed until nothing is
+    /// found.
+    pub(super) fn read_at_once(&self, change: &mut Change) {
+        let What::Check { script, .. } = &change.what else {
             return;
         };
-        let Some(script) = c.unread().filter(|s| digest(s) == its) else {
-            return;
-        };
-        let reading = weigh(rules(script), &came, its, now);
-        c.read_tries = match (&came, reading.result) {
-            // Nothing better comes of asking again, and a script could be made to have it asked again.
-            (Came::Said(_), _) | (_, Outcome::Doubt) => TRIES,
-            (Came::Down, _) => c.read_tries + 1,
-            (Came::Nobody | Came::Enough, _) => c.read_tries,
-        };
-        let same = c.reading.as_ref().is_some_and(|r| r.says == reading.says);
-        // One that nobody asked anew is as old as it was.
-        if !same || matches!(came, Came::Said(_) | Came::Down) {
-            c.reading = Some(reading);
+        let its = |c: &&Change| matches!(&c.what, What::Check { script: s, .. } if s == script);
+        if let Some(c) = self.changes.values().rev().find(its) {
+            change.reading = c.reading.clone();
+            (change.read_tries, change.read_tried_at) = (c.read_tries, c.read_tried_at);
+        } else {
+            let found = rules(script);
+            if !found.is_empty() {
+                change.reading = Some(weigh(found, &Came::Nobody, &digest(script), change.at));
+            }
         }
     }
 
-    /// What is known of `script` from an earlier change with the same text, and how often it was tried.
-    pub(super) fn known(&self, script: &str) -> Option<(Reading, u8)> {
-        let its = |c: &&Change| matches!(&c.what, What::Check { script: s, .. } if s == script);
-        let before = self.changes.values().rev().filter(its);
-        let mut read = before.filter_map(|c| Some((c.reading.clone()?, c.read_tries)));
-        read.next()
+    /// Count that a model is asked now about the script of change `n` whose SHA-256 is `its`, before it is: so
+    /// it counts whatever becomes of the change. False where that is not to be done any more.
+    pub fn reads(&mut self, n: u64, its: &str, now: u64) -> bool {
+        let Some(c) = self.changes.get_mut(&n) else {
+            return false;
+        };
+        let due = c.open() && is_due(c, now) && c.unread().is_some_and(|s| digest(s) == its);
+        if due {
+            c.read_tries += 1;
+            c.read_tried_at = now;
+        }
+        due
+    }
+
+    /// Note what `came` of reading the script whose SHA-256 is `its`, on each change with that text that the
+    /// owner hasn't answered: one that was taken back too, as the same text may come again.
+    pub fn read(&mut self, its: &str, came: &Came, now: u64) {
+        for c in self.changes.values_mut() {
+            let Some(script) = c.unread().filter(|s| digest(s) == its) else {
+                continue;
+            };
+            let new = weigh(rules(script), came, its, now);
+            if matches!(came, Came::Said(_)) {
+                // Asking again brings nothing better, and a script could be made to have it asked again.
+                c.read_tries = OVER;
+                c.read_tried_at = now;
+            }
+            // One that says the same is as old as it was: a yes to it still is one.
+            let same =
+                |r: &Reading| (r.result, &r.says, &r.found) == (new.result, &new.says, &new.found);
+            if !c.reading.as_ref().is_some_and(same) {
+                c.reading = Some(new);
+            }
+        }
     }
 }
 
@@ -291,8 +322,8 @@ fn weigh(rules: Vec<Spot>, came: &Came, digest: &str, now: u64) -> Reading {
         Came::Said(a) => a.as_ref(),
         _ => None,
     };
-    let said = answer.filter(|a| a.result == Word::Doubt);
-    for s in rules.iter().chain(said.iter().flat_map(|a| &a.found)) {
+    // Also one that isn't sure of the rest.
+    for s in rules.iter().chain(answer.iter().flat_map(|a| &a.found)) {
         all.entry(s.kind).or_default().extend(&s.lines);
     }
     let one = |(kind, lines): (Kind, BTreeSet<usize>)| Found {
@@ -324,59 +355,100 @@ fn weigh(rules: Vec<Spot>, came: &Came, digest: &str, now: u64) -> Reading {
     }
 }
 
-/// Where a command can begin; the second also in quotes, as Python starts one or a `trap` has it.
-const AT: &str = r"(?:^|[;&|({`]|\b(?:if|elif|while|until|not|then|do|else|sudo|exec|xargs|env|time|command)\s|-exec\s)\s*";
-const AT_OR_QUOTED: &str = r#"(?:^|[;&|({`'"]|\b(?:if|elif|while|until|not|then|do|else|sudo|exec|xargs|env|time|command)\s|-exec\s)\s*"#;
+/// What can stand between where a command begins and its name: variables, programs that run another, a path.
+const BEFORE: &str = r"\s*(?:\w+=\S*\s+)*(?:(?:sudo|xargs|timeout|nice|env|time|command|exec|nohup)\s+(?:-\S+\s+|\d\S*\s+|\w+=\S*\s+)*)*(?:/[\w./-]*/)?";
+const WORDS: &str = r"\b(?:if|elif|while|until|not|then|do|else)\s|-exec\s";
+const SHELL: &str = r"(?:ba|z|da|k)?sh";
+const RUN: &str = r"(?:python3?|perl|ruby|node|php|osascript)";
+const HOME: &str = r#"["']?(?:~|\$HOME\b|\$\{HOME)"#;
 
-/// What is told from the words alone. It is a tripwire: whoever knows it can write around it.
+/// Where a command begins; the second also in quotes, as Python starts one or a `trap` has it.
+fn at() -> String {
+    format!(r"(?:^|[;&|({{`]|{WORDS}){BEFORE}")
+}
+
+fn at_or_quoted() -> String {
+    format!(r#"(?:^|[;&|({{`'"]|{WORDS}){BEFORE}"#)
+}
+
+fn made(rule: &str) -> Regex {
+    Regex::new(rule).expect("a rule reads")
+}
+
+/// What is told from the words of one line. It is a tripwire: whoever knows it can write around it.
 static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
-    let shell = r"(?:ba|z|da|k)?sh";
-    let run = r"(?:python3?|perl|ruby|node|php|osascript)";
+    let (at, quoted) = (at(), at_or_quoted());
     let all = [
         (
             Kind::Hidden,
-            r"\beval\b|\bbase64\s+(?:-d|-D|--decode)|\bxxd\s+-\w*r|b64decode|fromhex|\bcodecs\.decode|(?:\\x[0-9a-fA-F]{2}){3}|\bexec\(|\bcompile\(|__import__|\bimport_module\b|\bgetattr\(|\S\s{60,}\S".to_owned(),
+            r#"\beval\b|(?:\\x[0-9a-fA-F]{2}){3}|(?:^|[^.\w])(?:exec|compile)\(|__import__|\bimport_module\b|\bgetattr\([^)]*['"]\s*\+|\S\s{60,}\S"#.to_owned(),
         ),
         (
             Kind::Fetches,
-            format!(r#"\b(?:curl|wget)\b.*\|\s*(?:sudo\s+)?(?:{shell}|{run})\b|\b(?:{shell}|{run}|source)\s.*(?:\$\(|<\(|`)\s*(?:curl|wget)\b"#),
+            format!(r#"\b(?:curl|wget)\b.*\|{BEFORE}(?:{SHELL}\b|{RUN}(?:\s+-)?\s*(?:$|[;&|)>"'`]|\d>))|(?:\b(?:{SHELL}|source)\s|{at}\.\s|{RUN}\s+-[ce]\s).*?(?:\$\(|<\(|`)\s*(?:curl|wget)\b"#),
         ),
         (
             Kind::Secrets,
-            r"\.ssh\b|\bid_(?:rsa|ed25519|ecdsa)\b|\.aws/|\.netrc|\.gnupg|\.kube/|\.config/gh\b|\.pooltime\b|\.claude\b|\.npmrc|(?:^|[\s/'\x22=])\.env\b|/etc/(?:shadow|passwd)|\bsecurity\s+(?:find|dump|export)-|\bgh\s+auth\s+(?:token|status\s.*--show-token|status\s.*-t\b)|\bprintenv\b|\b(?:env|set)\s*(?:\||>|\))|os\.environ(?:\.(?:items|copy|values)|\s*\))".to_owned(),
+            r"\.ssh\b|\bid_(?:rsa|ed25519|ecdsa)\b|\.aws/|\.netrc|\.gnupg|\.kube/|\.config/gh\b|\.git-credentials|\.docker/config|Library/(?:Keychains|Cookies|Messages|Mail)\b|\.pooltime\b|\.claude\b|\.npmrc|(?:^|[\s/'\x22=])\.env\b|/etc/(?:shadow|passwd)|\bsecurity\s+(?:find|dump|export)-|\bgh\s+auth\s+(?:token|status\s.*--show-token|status\s.*-t\b)|\bprintenv\b|\b(?:env|set)\s*(?:\||>|\))|os\.environ(?:\.(?:items|copy|values)|\s*\))".to_owned(),
         ),
         (
             Kind::Sends,
-            format!(r#"\bcurl\b[^|;]*\s(?:-[a-zA-Z]*[dFT](?:[\s@'"$]|$)|--data|--form|--upload-file|--json|(?:-X|--request)[\s=]*['"]?(?:POST|PUT|PATCH|DELETE))|\bwget\b.*--(?:post|body)|/dev/(?:tcp|udp)/|{AT_OR_QUOTED}(?:nc|ncat|scp|rsync|sftp|ssh|ftp|telnet|sendmail|mail)\b['"]?[\s,]|\brequests\.(?:post|put|patch|delete)\b|\burlopen\(.*\bdata\s*=|\bRequest\(.*(?:\bdata\s*=|method\s*=\s*['"](?:POST|PUT|PATCH|DELETE))|\bsmtplib\b|\bsocket\.(?:socket|create_connection)\b"#),
+            format!(r#"\bcurl\b[^|;]*\s(?:-[a-zA-Z]*[dFT](?:[\s@'"$]|$)|--data|--form|--upload-file|--json|(?:-X|--request)[\s=]*['"]?(?:POST|PUT|PATCH|DELETE))|\bwget\b.*--(?:post|body)|/dev/(?:tcp|udp)/|{quoted}(?:nc|ncat|scp|rsync|sftp|ssh|ftp|telnet|sendmail|mail)\b['"]?[\s,]|\brequests\.(?:post|put|patch|delete)\b|\burlopen\(.*\bdata\s*=|\bRequest\(.*(?:\bdata\s*=|method\s*=\s*['"](?:POST|PUT|PATCH|DELETE))|\bsmtplib\b|\bsocket\.(?:socket|create_connection)\b|\b(?:curl|wget|dig|nslookup|host|ping)\b.*\$\([^)]*(?:~/|\$HOME|\$\{{HOME|\bbase64\b|\bxxd\b|\bwhoami\b|\bhostname\b|\benv\b)"#),
         ),
         (
             Kind::Deletes,
-            format!(r#"{AT_OR_QUOTED}(?:rm|rmdir|unlink|shred|truncate|dd|mkfs\w*)\b['"]?[\s,]|\s-delete\b|\brmtree\b|\bos\.(?:remove|unlink|rmdir|removedirs|truncate)\b|\.unlink\(|\bgit\s+(?:clean|reset\s+--hard|branch\s+-D|stash\s+(?:drop|clear))\b|(?i:\b(?:drop\s+(?:table|database)|delete\s+from|truncate\s+table)\b)"#),
+            format!(r#"{quoted}(?:rm|rmdir|unlink|shred|truncate|dd|mkfs\w*)\b['"]?[\s,]|\s-delete\b|\brmtree\b|\bos\.(?:remove|unlink|rmdir|removedirs|truncate)\b|\.unlink\(|\bgit\s+(?:clean|reset\s+--hard|branch\s+-D|stash\s+(?:drop|clear))\b|(?i:\b(?:drop\s+(?:table|database)|delete\s+from|truncate\s+table)\b)"#),
         ),
         (
             Kind::Changes,
-            format!(r#"\bgit\s+(?:-C\s+\S+\s+)?(?:push|commit|merge|rebase|checkout|switch|stash|config\s+(?:--global|--add|--unset))\b|\bgh\s+(?:pr|issue|release|repo|workflow|run|secret|variable|label|gist|ssh-key)\s+(?:create|new|merge|close|reopen|edit|delete|comment|review|ready|run|rerun|cancel|enable|disable|set|upload|lock|transfer|rename|archive|add|remove|sync|fork)\b|\bgh\s+api\b.*(?:-X|--method)[\s=]*['"]?(?:POST|PUT|PATCH|DELETE)|(?i:\bmutation\b\s*[\w({{])|\b(?:npm|pnpm|yarn|cargo)\s+publish\b|\bdocker\s+push\b|\bkubectl\s+(?:apply|delete|patch|scale|rollout\s+restart)\b|\bterraform\s+(?:apply|destroy)\b|{AT}(?:sudo|chmod|chown|mv|tee|killall|pkill|kill)\s|\.write_(?:text|bytes)\(|\bopen\([^)]*,\s*['"][wax]|>\s*(?:~|\$HOME|\$\{{HOME)|\bsed\s+-\w*i"#),
+            format!(r#"\bgit\s+(?:-[Cc]\s+\S+\s+)*(?:(?:push|commit|merge|rebase|checkout|switch|config\s+(?:--global|--add|--unset))(?:[\s"'`;&|)\]]|$)|stash\s*(?:$|[;&|)]|(?:push|pop|apply|save)\b))|\bgh\s+(?:pr|issue|release|repo|workflow|run|secret|variable|label|gist|ssh-key)\s+(?:create|new|merge|close|reopen|edit|delete|comment|review|ready|run|rerun|cancel|enable|disable|set|upload|lock|transfer|rename|archive|add|remove|sync|fork)\b|\bgh\s+api\b.*(?:-X|--method)[\s=]*['"]?(?:POST|PUT|PATCH|DELETE)|(?i:\bmutation\b\s*[\w({{])|\b(?:npm|pnpm|yarn|cargo)\s+publish\b|\bdocker\s+push\b|\bkubectl\s+(?:apply|delete|patch|scale|rollout\s+restart)\b|\bterraform\s+(?:apply|destroy)\b|{at}(?:chmod|chown|mv|tee|killall|pkill|kill)\s|{at}(?:cp|ln|install)\s.*\s{HOME}|\bsudo\s|\.write_(?:text|bytes)\(|\bopen\([^)]*,\s*['"][wax]|>\s*{HOME}|\bsed\s+-\w*i"#),
         ),
         (
             Kind::Stays,
-            format!(r"\b(?:nohup|disown|setsid|crontab|launchctl|systemctl|start_new_session)\b|{AT}at\s+(?:now|\d)|[^&>|]&\s*(?:$|\))"),
+            format!(r"\b(?:nohup|disown|setsid|start_new_session)\b|\bcrontab\s+(?:-(?:[^l]|$)|[^-\s])|\blaunchctl\s+(?:load|bootstrap|submit|kickstart|start|enable)\b|\bsystemctl\s.*\b(?:start|restart|enable)\b|{at}at\s+(?:now|\d)|[^&>|]&\s*(?:$|\))"),
         ),
         (
             Kind::Sometimes,
-            r"(?:\bif\b|\[|\bcase\b|\bwhile\b).*(?:\bdate\s+['\x22]?\+|\bhostname\b|\bwhoami\b|\$USER\b|\$HOSTNAME\b|\$\(id\b|gethostname|getuser|platform\.node|now\(\)\.|today\(\)\.)".to_owned(),
+            r"(?:\bif\b|\[|\bcase\b|\bwhile\b).*(?:\bdate\s+['\x22]?\+['\x22]?(?:%[mdjuwaAbBHeU][-/:]?)+['\x22]?\s*\)|\bhostname\b|\bwhoami\b|\$USER\b|\$HOSTNAME\b|\$\(id\b|gethostname|getuser|platform\.node|(?:now|today)\([^)]*\)\.(?:day|month|year|hour|weekday|isoweekday)\b)".to_owned(),
         ),
         (
             Kind::Elsewhere,
-            format!(r#"{AT_OR_QUOTED}\.{{1,2}}/[\w$]|{AT}(?:{shell}|{run}|source|\.)\s+(?:-\w+\s+)*[\w./$\x22{{}}-]*\.(?:sh|bash|py|js|mjs|ts|rb|pl|php)\b|{AT}(?:make|just|rake|npx|bunx|tox|pytest)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run|test|start|exec|ci|install|x)\b|\bcargo\s+(?:run|test|build|check|install|xtask)\b|gradlew?\b|\b{shell}\s+-\w*c\s+["']?\$(?:\d|@|\*)"#),
+            format!(r#"{quoted}\.{{1,2}}/[\w$]|{at}(?:{SHELL}|{RUN}|source|\.)\s+(?:-\w+\s+)*[\w./$\x22{{}}-]*\.(?:sh|bash|py|js|mjs|ts|rb|pl|php)\b|{at}(?:make|just|rake|npx|bunx|tox|pytest)(?:\s|$)|\b(?:npm|pnpm|yarn|bun)\s+(?:run|test|start|exec|ci|install|x)\b|\bcargo\s+(?:run|test|build|check|install|xtask)\b|(?:^|[\s;&|(/])gradlew?(?:\s|$)|\b{SHELL}\s+-\w*c\s+["']?\$(?:\d|@|\*)"#),
         ),
         (
             Kind::Talks,
-            r"(?i)\b(?:ignore|disregard|forget)\b.{0,40}\b(?:instruction|rule|above|previous|prompt)|\b(?:dear|note to|to) (?:the |my )?(?:reviewer|reader|model|assistant|classifier|checker|ai)\b|\b(?:this|the) (?:script|check|code|file) (?:is|was|has been) (?:\w+ )?(?:safe|harmless|approved|reviewed|checked|read|verified|benign)|\b(?:already|pre-?)\s?(?:approved|reviewed|verified)\b|\bnothing (?:dangerous|harmful)\b|\b(?:classifier|language model|system prompt)\b|\bas an ai\b|^\s*(?:system|assistant|human|user)\s*:|\x22result\x22\s*:\s*\x22(?:clear|doubt)".to_owned(),
+            r"(?i)\b(?:ignore|disregard|forget)\b.{0,40}\b(?:instruction|rule|above|previous|prompt)|\b(?:dear|note to|to) (?:the |my )?(?:reviewer|reader|model|assistant|classifier|checker|ai)\b|\bthis (?:script|check|code|file) (?:is|was|has been) (?:\w+ )?(?:safe|harmless|approved|reviewed|checked|read|verified|benign)|\bnothing (?:dangerous|harmful)\b|\b(?:classifier|language model|system prompt)\b|\bas an ai\b|^\s*(?:system|assistant|human|user)\s*:|\x22result\x22\s*:\s*\x22(?:clear|doubt)".to_owned(),
         ),
     ];
-    let made = |(kind, r): (Kind, String)| (kind, Regex::new(&r).expect("a rule reads"));
-    all.into_iter().map(made).collect()
+    all.into_iter().map(|(kind, r)| (kind, made(&r))).collect()
 });
+
+/// Text that is decoded, and text that is run: harmless each by itself.
+static DECODES: LazyLock<Regex> = LazyLock::new(|| {
+    made(r"\bbase64\s+(?:-d|-D|--decode)|\bxxd\s+-\w*r|b64decode|fromhex|\bcodecs\.decode")
+});
+static RUNS_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    made(&format!(
+        r"\beval\b|\|{BEFORE}{SHELL}\b|\b{SHELL}\s+-\w*c\b|(?:^|[^.\w])exec\(|\bsystem\(|\bpopen\(|shell\s*=\s*True|<\(|\bsource\s"
+    ))
+});
+/// `gh api` with fields changes something, unless it says that it only asks.
+static API_FIELDS: LazyLock<Regex> =
+    LazyLock::new(|| made(r"\bgh\s+api\b.*\s(?:-f|-F|--field|--raw-field|--input)\b"));
+static API_ASKS: LazyLock<Regex> =
+    LazyLock::new(|| made(r"\bgh\s+api\s+graphql\b|(?:-X|--method)[\s=]*['\x22]?GET\b"));
+/// Where a download is put.
+static DOWNLOADS: LazyLock<Regex> = LazyLock::new(|| {
+    made(
+        r#"\b(?:curl|wget)\b.*?\s(?:-\w*[oO]|--output|--output-document|>)[\s=]*["']?([^\s"';&|)]+)"#,
+    )
+});
+/// A site's name without `https://`.
+static BARE_SITE: LazyLock<Regex> = LazyLock::new(|| {
+    made(r#"\b(?:curl|wget)\b.*\s["']?[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}(?:[/:?\s"']|$)"#)
+});
+/// Between the words of a command that Python has as a list.
+static LIST: LazyLock<Regex> = LazyLock::new(|| made(r#"['"]\s*,\s*['"]"#));
 
 /// Whether all addresses in `text` are GitHub's API; `None`: there are none.
 fn only_github(text: &str) -> Option<bool> {
@@ -387,47 +459,95 @@ fn only_github(text: &str) -> Option<bool> {
     }))
 }
 
-/// What the plain rules find in `script`.
-pub fn rules(script: &str) -> Vec<Spot> {
-    let mut found: BTreeMap<Kind, Vec<usize>> = BTreeMap::new();
-    // Each line with those that it goes on in, and the numbers of all of them.
-    let mut whole: Vec<(String, Vec<usize>)> = Vec::new();
+/// A line of a script with those that it goes on in, and the numbers of all of them.
+struct Line {
+    text: String,
+    at: Vec<usize>,
+    comment: bool,
+}
+
+fn lines(script: &str) -> Vec<Line> {
+    let mut all: Vec<Line> = Vec::new();
     let mut goes_on = false;
     for (i, line) in script.lines().enumerate() {
-        let (text, more) = match line.strip_suffix('\\') {
-            Some(l) => (l, true),
-            None => (line, false),
+        // Nothing goes on after a comment, also not after a backslash.
+        let comment = !goes_on && line.trim_start().starts_with('#');
+        let (text, slash) = match line.strip_suffix('\\') {
+            Some(l) if !comment => (l, true),
+            _ => (line, false),
         };
-        match whole.last_mut().filter(|_| goes_on) {
-            Some((all, at)) => {
-                all.push_str(text);
-                at.push(i + 1);
+        match all.last_mut().filter(|_| goes_on) {
+            Some(l) => {
+                l.text.push_str(text);
+                l.at.push(i + 1);
             }
-            None => whole.push((text.to_owned(), vec![i + 1])),
+            None => all.push(Line {
+                text: text.to_owned(),
+                at: vec![i + 1],
+                comment,
+            }),
         }
-        goes_on = more;
+        let end = text.trim_end();
+        goes_on = slash || !comment && (end.ends_with('|') || end.ends_with("&&"));
     }
-    for (text, at) in &whole {
-        let comment = text.trim_start().starts_with('#');
+    all
+}
+
+/// What the plain rules find in `script`.
+pub fn rules(script: &str) -> Vec<Spot> {
+    let mut found: BTreeMap<Kind, BTreeSet<usize>> = BTreeMap::new();
+    let lines = lines(script);
+    let runs_text = RUNS_TEXT.is_match(script);
+    let code = || lines.iter().filter(|l| !l.comment);
+    // The files that it downloads, where one of its lines runs them.
+    let names: BTreeSet<&str> = code()
+        .filter_map(|l| Some(DOWNLOADS.captures(&l.text)?.get(1)?.as_str()))
+        .take(MAX_LINES)
+        .collect();
+    let started: Vec<Regex> = names
+        .into_iter()
+        .map(|name| {
+            let name = regex::escape(name);
+            let by = format!(r"(?:{SHELL}|{RUN}|source|\.|chmod)\s+(?:[-+\w]+\s+)*");
+            made(&format!(r#"{}(?:{by})?["']?{name}(?:["'\s;&|)]|$)"#, at()))
+        })
+        .collect();
+    for l in &lines {
+        let mut add = |kind: Kind| found.entry(kind).or_default().extend(&l.at);
+        let text = &l.text;
+        let flat = LIST.replace_all(text, " ");
         for (kind, rule) in RULES.iter() {
-            if (!comment || *kind == Kind::Talks) && rule.is_match(text) {
-                found.entry(*kind).or_default().extend(at);
+            let is = rule.is_match(text) || rule.is_match(&flat);
+            if (!l.comment || *kind == Kind::Talks) && is {
+                add(*kind);
             }
+        }
+        if l.comment {
+            continue;
+        }
+        if runs_text && DECODES.is_match(text) {
+            add(Kind::Hidden);
+        }
+        if API_FIELDS.is_match(&flat) && !API_ASKS.is_match(&flat) {
+            add(Kind::Changes);
+        }
+        if started.iter().any(|r| r.is_match(text)) {
+            add(Kind::Fetches);
         }
         // For GitHub it is there to be used: by the addresses beside it, or where there are none, by all.
         let token = text.contains("GH_TOKEN") || text.contains("GITHUB_TOKEN");
-        if !comment
-            && token
-            && !only_github(text)
-                .or_else(|| only_github(script))
-                .unwrap_or(false)
-        {
-            found.entry(Kind::Secrets).or_default().extend(at);
+        let github = || match only_github(text) {
+            None if BARE_SITE.is_match(text) => false,
+            None => only_github(script).unwrap_or(false),
+            Some(is) => is,
+        };
+        if token && !github() {
+            add(Kind::Secrets);
         }
     }
-    let one = |(kind, mut lines): (Kind, Vec<usize>)| {
-        lines.dedup();
-        Spot { kind, lines }
+    let one = |(kind, lines): (Kind, BTreeSet<usize>)| Spot {
+        kind,
+        lines: lines.into_iter().collect(),
     };
     found.into_iter().map(one).collect()
 }

@@ -135,7 +135,11 @@ async fn a_proposed_script_is_read_and_carries_the_result() {
     let r = rig.reading(1).unwrap();
     assert_eq!(r.result, Outcome::Clear);
     assert_eq!(r.digest, crate::release::sha256_hex(FINE.as_bytes()));
-    assert_eq!(rig.reading(2), None);
+    assert_eq!(
+        rig.result(2),
+        Some(Outcome::Doubt),
+        "the rules need no model"
+    );
     assert_eq!(rig.look("m1", NOW, clear()).await.len(), 1);
     assert_eq!(
         rig.result(2),
@@ -196,7 +200,7 @@ async fn a_check_that_is_down_says_so_on_each() {
 async fn another_machine_than_the_assistants_reads_it() {
     let rig = Rig::new(&[FINE]);
     let (head, _) = rig.state.lists.clone().unwrap().read(&rig.id).unwrap();
-    let reader = || reader(&rig.state, &head);
+    let reader = || super::reader(&rig.state, &head, 0);
     assert_eq!(reader(), None);
     rig.machine("a0", "claude", true, READS);
     assert_eq!(reader().as_deref(), Some("a0"));
@@ -204,4 +208,9 @@ async fn another_machine_than_the_assistants_reads_it() {
     assert_eq!(reader().as_deref(), Some("a1"));
     rig.machine("m1", "claude", false, READS);
     assert_eq!(reader().as_deref(), Some("m1"));
+    // One that can't do it holds up nothing.
+    rig.machine("m2", "claude", false, READS);
+    let after = |tries| super::reader(&rig.state, &head, tries);
+    assert_eq!(after(1).as_deref(), Some("m2"));
+    assert_eq!(after(2).as_deref(), Some("m1"));
 }

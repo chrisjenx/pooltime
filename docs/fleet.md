@@ -3364,7 +3364,7 @@ that runs as your user on a machine with a view could use that view's token:
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
 | `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/drop` `{why}` | you don't want it any more |
-| `POST /fleet/v1/lists/{id}/changes/{C2}/answer` `{shown, said, words}` | your answer to a change of how it works: `yes`, `no`, `never` (nor propose it again) or `words`. `shown` is the change as the list has it: `what`, `why`, `examples`, `counted`, `said`, `said_in` and, for a script, `reading`, those it has. Anything else is refused (409), but another `reading` only for a yes. A SHA-256 of it is kept with your answer |
+| `POST /fleet/v1/lists/{id}/changes/{C2}/answer` `{shown, said, words}` | your answer to a change of how it works: `yes`, `no`, `never` (nor propose it again) or `words`. `shown` is the change as the list has it: `what`, `why`, `examples`, `counted`, `said`, `said_in` and, for a script, `reading`, those it has. Anything else is refused (409), but another `reading` only for a yes. A SHA-256 of the change as it is then is kept with your answer |
 | `POST /fleet/v1/lists/{id}/levels` `{area, level, from, does, limit}` | how much it decides in an [area](#how-much-an-assistant-decides). To raise one, `from` (the level it is at) and `does` (what the new one lets it do) have to be what the list's `areas` says |
 | `POST /fleet/v1/lists/{id}/rules` `{area, text}` | a rule in your own words |
 | `POST /fleet/v1/lists/{id}/rules/{L1}/end` | a rule holds no longer |
@@ -3525,7 +3525,7 @@ A program that has a machine's token can answer for a run that this machine was 
 environment. A file of the checkout that it starts is not a part of what you approved, and sessions can change that. `POST …/checks/end` takes a script back;
 a stage that names it then waits until you approve one of that name or other stages.
 
-**A proposed script is checked by itself**, seconds to minutes after it was proposed. That lets nothing happen: you are asked as before, and what was found stands on
+**A proposed script is checked by itself**: by rules at once, by a model seconds to minutes later. That lets nothing happen: you are asked as before, and what was found stands on
 the change (`reading`), beside the script.
 
 - **Plain rules** on the fleet server look for words that delete, send, download and run, read keys, change something elsewhere, and so on. They are a tripwire: they know
@@ -3541,9 +3541,9 @@ the change (`reading`), beside the script.
 | `found` | all of it: `kind`, `says` and `lines` |
 | `digest`, `at` | the SHA-256 of the script that was read, and when |
 
-Without `reading`, nothing has looked yet. It is for exactly that text: another one is another change, without a result, and the same text proposed again keeps the one it had. It is a part of
+Without `reading`, the rules found nothing and no model has looked yet. It is for exactly that text: another one is another change, without a result, and the same text proposed again keeps the one it had. It is a part of
 what you say yes to, so a yes to a screen that had another result is refused. When the model can't be reached it is asked twice more, after ten minutes and six
-hours; an answer that doesn't count isn't asked for again, nor are more than 20 scripts of a list read in a day. The assistant isn't told the result.
+hours, on another machine if there is one; an answer that doesn't count isn't asked for again, nor are more than 20 scripts of a list read in a day. The assistant isn't told the result.
 
 It **can be wrong**, and is no evidence against somebody who means harm: a text can be changed until nothing is found. It reads what the script says, not what happens
 when it runs. A program that runs as you on the machine that asks could make up the model's part. A pool whose `models.toml` maps Opus to another model has that one read.

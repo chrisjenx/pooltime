@@ -11,6 +11,7 @@ use super::{Head, ListError, ListStore, CHANGE};
 use crate::fleet::agent::reads::LIMIT;
 use crate::fleet::list::levels::Change;
 use crate::fleet::list::reading::{to_read, Answer, Came, ToRead};
+use crate::fleet::list::Whole;
 use crate::fleet::proto::{capability, Command, CommandResult, MachineLocation};
 use crate::fleet::server::FleetState;
 
@@ -92,35 +93,42 @@ impl Reads {
 }
 
 async fn one(state: &FleetState, head: &Head, due: Vec<ToRead>, enough: bool, now: u64) {
-    let machine = reader(state, head);
-    let came = match &machine {
-        _ if enough => Came::Enough,
-        None => Came::Nobody,
-        Some(machine) => {
-            let Some(first) = due.into_iter().next() else {
-                return;
-            };
-            let came = ask(state, head, machine, &first).await;
-            return note(state, head, vec![first], came, machine, now).await;
-        }
+    let Some(first) = due.first().cloned() else {
+        return;
     };
-    note(state, head, due, came, "none", now).await;
+    let digests = |all: &[ToRead]| all.iter().map(|w| w.digest.clone()).collect::<Vec<_>>();
+    let machine = match reader(state, head, first.tries) {
+        _ if enough => return note(state, head, digests(&due), Came::Enough, now).await,
+        None => return note(state, head, digests(&due), Came::Nobody, now).await,
+        Some(m) => m,
+    };
+    let (n, its) = (first.change, first.digest.clone());
+    let begun = on_list(state, head, now, move |l| l.reads(n, &its, now)).await;
+    if begun == Some(true) {
+        let came = ask(state, head, &machine, &first).await;
+        note(state, head, digests(&[first]), came, now).await;
+    }
 }
 
 /// The machine that has a script of list `head` read: not the owner's own, nor the one with the assistant,
-/// which may have written it, as long as there is another.
-fn reader(state: &FleetState, head: &Head) -> Option<String> {
+/// which may have written it, as long as there is another. After `tries` that failed the next one, if there are
+/// several like it.
+fn reader(state: &FleetState, head: &Head, tries: u8) -> Option<String> {
     let reg = state.registry();
     let all = reg.online_reports(Instant::now()).into_iter();
-    all.filter(|r| r.capabilities.iter().any(|c| c == capability::SCRIPT_READS))
+    let mut all: Vec<_> = all
+        .filter(|r| r.capabilities.iter().any(|c| c == capability::SCRIPT_READS))
         .filter(|r| r.profiles.iter().any(|p| p.id == head.profile))
         .map(|r| {
             let own = r.location == Some(MachineLocation::Local);
             let its = head.machine.as_deref() == Some(r.machine.as_str());
             (own, its, r.machine.clone())
         })
-        .min()
-        .map(|(.., name)| name)
+        .collect();
+    all.sort();
+    let (own, its, _) = all.first()?.clone();
+    all.retain(|m| (m.0, m.1) == (own, its));
+    Some(all.swap_remove(usize::from(tries) % all.len()).2)
 }
 
 async fn ask(state: &FleetState, head: &Head, machine: &str, what: &ToRead) -> Came {
@@ -144,24 +152,28 @@ fn said(answer: Option<CommandResult>, id: &str, what: &ToRead) -> Came {
     }
 }
 
-async fn note(
+async fn note(state: &FleetState, head: &Head, digests: Vec<String>, came: Came, now: u64) {
+    on_list(state, head, now, move |l| {
+        for its in &digests {
+            l.read(its, &came, now);
+        }
+    })
+    .await;
+}
+
+/// Change list `head` with `apply`; what that answered.
+async fn on_list<T: Send + 'static>(
     state: &FleetState,
     head: &Head,
-    what: Vec<ToRead>,
-    came: Came,
-    machine: &str,
     now: u64,
-) {
-    let (list, who) = (head.id.clone(), format!("machine {machine}"));
-    let changed = on_lists(state, move |l| {
-        l.change(&list, (&who, "read a script"), now, |_, l| {
-            for w in &what {
-                l.read(w.change, &w.digest, came.clone(), now);
-            }
-            Ok(())
-        })
+    apply: impl FnOnce(&mut Whole) -> T + Send + 'static,
+) -> Option<T> {
+    let list = head.id.clone();
+    let done = on_lists(state, move |l| {
+        let who = ("pooltime", "read a script");
+        l.change(&list, who, now, |_, l| Ok(apply(l)))
     });
-    changed.await;
+    done.await.map(|(answered, _)| answered)
 }
 
 #[cfg(test)]

@@ -389,8 +389,8 @@ pub struct Counted {
     pub others: usize,
 }
 
-fn never(n: &u8) -> bool {
-    *n == 0
+fn is_zero<N: Default + PartialEq>(n: &N) -> bool {
+    *n == N::default()
 }
 
 fn none_of_them(n: &usize) -> bool {
@@ -445,9 +445,11 @@ pub struct Change {
     /// For a script: what an automatic check found in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reading: Option<Reading>,
-    /// How often a model was asked about it.
-    #[serde(default, skip_serializing_if = "never")]
+    /// How often a model was asked about it, or [`u8::MAX`] once that is over, and when it last was.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub read_tries: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub read_tried_at: u64,
     /// When the assistant got the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_at: Option<u64>,
@@ -1044,6 +1046,7 @@ impl Whole {
             verdict: None,
             reading: None,
             read_tries: 0,
+            read_tried_at: 0,
             taken_at: None,
             settled_at: None,
             settled: None,
@@ -1072,12 +1075,7 @@ impl Whole {
 
     /// Lay `change` before the owner; its number.
     pub(super) fn put_forward(&mut self, mut change: Change) -> u64 {
-        if let What::Check { script, .. } = &change.what {
-            // The same text is not read anew: it could be proposed until nothing is found.
-            if let Some((reading, tries)) = self.known(script) {
-                (change.reading, change.read_tries) = (Some(reading), tries);
-            }
-        }
+        self.read_at_once(&mut change);
         self.last.change += 1;
         self.changes.insert(self.last.change, change);
         self.last.change
