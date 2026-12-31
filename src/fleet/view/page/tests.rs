@@ -521,10 +521,8 @@ shop assistant                         8 to answer
 #[test]
 fn a_number_and_enter_answer_and_the_next_question_opens() {
     let mut p = Page_::open(&day(), (104, 52));
-    assert!(matches!(
-        p.key(KeyCode::Enter),
-        Action::Page(Do::Pictures(_))
-    ));
+    // Its pictures open with the question, which can be answered there too.
+    assert!(matches!(p.key(KeyCode::Enter), Action::Answer(_)));
     assert!(p.app.lists.held.is_empty());
     p.key(KeyCode::Char('1'));
     p.has(" ❯ 1 Yes");

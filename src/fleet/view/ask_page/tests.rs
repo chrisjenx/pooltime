@@ -22,6 +22,8 @@ const HOLD: Duration = Duration::from_millis(150);
 struct Fake {
     snapshot: Arc<Mutex<Value>>,
     dialog: Arc<Mutex<Value>>,
+    /// What its session said that belongs to it.
+    belongs: Arc<Mutex<Value>>,
     board: Arc<Mutex<Value>>,
     list: Arc<Mutex<Value>>,
     /// Each write, with where it went.
@@ -31,7 +33,15 @@ struct Fake {
 }
 
 fn machine(name: &str) -> Value {
-    json!({"name": name, "online": true, "capabilities": ["shown_answers", "reply_once", "uploads"]})
+    let info = crate::fleet::proto::MachineInfo {
+        name: name.into(),
+        online: true,
+        capabilities: ["shown_answers", "reply_once", "uploads"]
+            .map(str::to_owned)
+            .into(),
+        ..Default::default()
+    };
+    serde_json::to_value(info).unwrap()
 }
 
 fn cards() -> Value {
@@ -55,6 +65,7 @@ impl Fake {
         let f = Fake::default();
         *f.snapshot.lock().unwrap() = json!({"machines": [machine("mini-1"), machine("mini-2")],
             "sessions": [cards(), lead()], "server_capabilities": ["reply_as_shown", "reply_once", "uploads"]});
+        *f.belongs.lock().unwrap() = json!([]);
         *f.dialog.lock().unwrap() = json!([one("Build the card like this?")]);
         f
     }
@@ -74,8 +85,9 @@ impl Fake {
         let peek = async move |Path(id): Path<String>| {
             let q =
                 json!({"tool_use_id": "toolu_1", "questions": f.dialog.lock().unwrap().clone()});
+            let belongs = f.belongs.lock().unwrap().clone();
             Json(json!({"machine": "mini-1", "result": {"ok": true,
-                "peek": {"session_id": id, "question": q}}}))
+                "peek": {"session_id": id, "question": q, "belongs": belongs}}}))
         };
         let f = self.clone();
         let reply = async move |Path(id): Path<String>, Json(b): Json<Value>| {
@@ -758,4 +770,31 @@ fn a_page_allows_its_one_script_and_shows_what_hides() {
         question::visible("Yes\u{202e}oN\u{200b}\n\t✓"),
         "Yes\u{fffd}oN\u{fffd}\n\t✓"
     );
+}
+
+/// What its session said that belongs to a question stands above it, with its pictures and files.
+#[tokio::test]
+async fn a_dialogs_question_has_the_one_message_that_belongs_to_it() {
+    let f = Fake::new();
+    let its = json!({"said": "The card is **built**.\u{202e}", "shown": [
+        {"label": "After", "target": "/w/shop/after.png", "from": "message"},
+        {"label": "prices.md", "target": "~/shop/prices.md", "from": "message"},
+        {"label": "Pull request", "target": "https://example.com/12", "from": "message"},
+        {"label": "Odd", "target": "javascript://x", "from": "message"}]});
+    *f.belongs.lock().unwrap() = json!([its, its]);
+    let t = Tab::dialog(&f).await;
+    let ask = &t.now().await["ask"];
+    let said = ask["wrote"].as_str().unwrap();
+    assert!(said.starts_with("The card is **built**."), "{said}");
+    assert!(!said.contains('\u{202e}') && said.matches("built").count() == 1);
+    let all = ask["pictures"].as_array().unwrap();
+    assert_eq!(all.len(), 4, "{all:?}");
+    let link = |i: usize| all[i]["link"].as_str();
+    assert_eq!((link(0), link(3)), (None, None));
+    assert!(
+        link(1).unwrap().ends_with("/~/shop/prices.md"),
+        "{:?}",
+        link(1)
+    );
+    assert_eq!(link(2), Some("https://example.com/12"));
 }

@@ -174,10 +174,18 @@ impl Loaded {
                 (true, Some((_, _, path))) => name(path),
                 _ => caption,
             };
-            let link = its
-                .as_ref()
-                .filter(|(_, _, p)| page::picture_kind(p).is_none());
-            let link = link.and_then(|(m, s, p)| links.target(m, s, "")?.url(p.as_bytes(), None));
+            // What is no picture on its session's machine opens in a tab of its own.
+            let link = its.as_ref().and_then(|(m, s, p)| {
+                if p.contains("://") {
+                    return Some(p.clone()).filter(|p| p.starts_with("https://"));
+                }
+                let file = page::picture_kind(p).is_none();
+                let at = links.target(m, s, "").filter(|_| file)?;
+                match p.starts_with('~') {
+                    true => Some(super::super::links::address(p, &at)?.0),
+                    false => at.url(p.as_bytes(), None),
+                }
+            });
             ask.pictures.push(Look {
                 caption: visible(&caption),
                 link,
@@ -198,6 +206,32 @@ impl Loaded {
             to,
         }
     }
+}
+
+/// What `s` said that belongs to the questions of its dialog, once each: the text, and its pictures and files.
+fn belonging(
+    s: &FleetSession,
+    all: &[pooltime_plugin::Belongs],
+) -> (String, Vec<(String, Option<From>)>) {
+    let mut said: Vec<String> = Vec::new();
+    let mut shown: Vec<(String, Option<From>)> = Vec::new();
+    for b in all {
+        let text = visible(&b.said);
+        if !text.trim().is_empty() && !said.contains(&text) {
+            said.push(text);
+        }
+        for f in &b.shown {
+            let from = Some((
+                s.machine.clone(),
+                s.info.session_id.clone(),
+                f.target.clone(),
+            ));
+            if shown.iter().all(|(_, have)| *have != from) {
+                shown.push((f.label.clone(), from));
+            }
+        }
+    }
+    (said.join("\n\n"), shown)
 }
 
 /// Read what `of` asks now. An error is one that may pass.
@@ -363,25 +397,31 @@ async fn dialog_question(
             None => return over("It was answered in its session, or isn't needed any more."),
         }
     }
+    let mut ask = of_session(s);
+    // A board has what belongs to its question; else the session's machine says it.
     let known = s.info.question.clone().filter(|q| q.tool_use_id == id);
-    let (questions, context) = match known {
-        Some(q) => (q.questions, None),
-        None => {
-            let (_, peek) = client.peek(&s.info.session_id, None).await?;
-            let q = peek.question.filter(|q| q.tool_use_id == id);
-            (
-                q.context("its session doesn't show it yet")?.questions,
-                None::<String>,
-            )
+    let (questions, pictures) = match (&on_board, known) {
+        (Some((b, q)), Some(open)) => {
+            ask.wrote = visible(q.detail.as_deref().unwrap_or_default());
+            (open.questions, b.pictures(q))
+        }
+        (on_board, _) => {
+            let (_, peek) = client.peek(&s.info.session_id, Some(0)).await?;
+            let open = peek.question.filter(|q| q.tool_use_id == id);
+            let open = open.context("its session doesn't show it yet")?;
+            let (said, shown) = belonging(s, &peek.belongs);
+            match on_board {
+                Some((b, q)) => {
+                    ask.wrote = visible(q.detail.as_deref().unwrap_or_default());
+                    (open.questions, b.pictures(q))
+                }
+                None => {
+                    ask.wrote = said;
+                    (open.questions, shown)
+                }
+            }
         }
     };
-    let mut ask = of_session(s);
-    ask.wrote = context.unwrap_or_default();
-    let mut pictures = Vec::new();
-    if let Some((b, q)) = &on_board {
-        ask.wrote = visible(q.detail.as_deref().unwrap_or_default());
-        pictures = b.pictures(q);
-    }
     ask.questions = (questions.iter())
         .map(|q| {
             let (text, more) = page::title_of(&q.question);

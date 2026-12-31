@@ -4,6 +4,7 @@
 use super::*;
 use crate::fleet::proto::{Command, PermissionPrompt, PromptField, PromptGap};
 use crate::fleet::view::allow::Outcome;
+use crate::fleet::view::ask_page::Of;
 use pooltime_plugin::{Belongs, OpenQuestion, Peek, Question, QuestionOption, Shown as File};
 
 /// Session `name` of `f`.
@@ -1520,8 +1521,6 @@ fn a_long_message_opens_on_a_press_and_leaves_the_choices_in_sight() {
 #[test]
 fn its_pictures_and_files_open_in_the_browser() {
     let mut p = at_prices((104, 52), vec![prices().1]);
-    let links = crate::fleet::view::links::Links::fixed("http://127.0.0.1:9/t");
-    p.app.links = Some(links);
     let there = (0..5).any(|_| {
         let there = matches!(p.page().at, Spot::Pictures(_));
         if !there {
@@ -1530,22 +1529,13 @@ fn its_pictures_and_files_open_in_the_browser() {
         there
     });
     assert!(there, "{:?}", p.page().at);
-    let Action::Page(Do::Pictures(show)) = p.key(KeyCode::Enter) else {
+    let Action::Answer(Of::Dialog {
+        session, dialog, ..
+    }) = p.key(KeyCode::Enter)
+    else {
         panic!("nothing opens");
     };
-    let sale = data::session(&p.app, "s-sale").unwrap();
-    let from = (sale.machine.clone(), "s-sale".to_owned());
-    assert_eq!(show.pictures.len(), 1);
-    assert_eq!(show.pictures[0].from, Some(from));
-    assert_eq!(show.pictures[0].path, "/w/shop/sale.png");
-    assert!(show.message.contains("Running shoes  89.00   69.00  140"));
-    let (name, link) = &show.files[0];
-    assert_eq!((name.as_str(), show.files.len()), ("prices.md", 1));
-    assert!(
-        link.as_ref()
-            .is_some_and(|l| l.contains("/w/shop/prices.md")),
-        "{link:?}"
-    );
+    assert_eq!((session.as_str(), dialog.as_str()), ("s-sale", "d1"));
 }
 
 /// The fleet's list has a question that is not written yet: what belongs to it is asked for too.

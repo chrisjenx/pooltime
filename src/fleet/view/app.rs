@@ -2522,7 +2522,7 @@ impl App {
                 self.switch_view();
                 Action::None
             }
-            KeyCode::Char('p') if ctrl => return self.in_browser(now),
+            KeyCode::Char('p') if ctrl => self.in_browser(now),
             KeyCode::Char('f') if ctrl => {
                 self.finding = true;
                 self.help = false;

@@ -87,13 +87,16 @@ impl Page {
         let r = (self.http.post(url))
             .header("origin", origin)
             .header("x-pooltime-key", &self.key)
-            .header("x-pooltime-page", "one")
+            .header("x-pooltime-page", "the-only-page")
             .body(body)
             .send()
             .await
             .unwrap();
         let status = r.status().as_u16();
-        (status, r.json().await.unwrap_or(Value::Null))
+        (status, {
+            let t = r.text().await.unwrap();
+            serde_json::from_str(&t).unwrap_or(json!(t))
+        })
     }
 }
 

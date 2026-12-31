@@ -15,11 +15,7 @@ const MAX: usize = 60 << 20;
 pub struct Show {
     pub title: String,
     pub text: String,
-    /// What a session wrote about it, laid out.
-    pub message: String,
     pub pictures: Vec<Picture>,
-    /// Other files: what each is called, and where the browser finds it.
-    pub files: Vec<(String, Option<String>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,7 +45,7 @@ pub async fn open(client: &Client, show: Show) -> Result<(), String> {
         }
         all.push(got.map(|(bytes, _)| bytes));
     }
-    if show.files.is_empty() && all.iter().all(Result::is_err) {
+    if all.iter().all(Result::is_err) {
         let why = all.into_iter().find_map(Result::err).unwrap_or_default();
         return Err(format!("The pictures can't be shown: {why}"));
     }
@@ -109,12 +105,11 @@ fn page(show: &Show, all: &[Result<bytes::Bytes, String>]) -> String {
          content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\">\
          <meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title><style>\
          body{{font:16px/1.5 system-ui;margin:2rem;background:#141414;color:#ddd}}\
-         h1{{font-size:1.3rem;color:#fff}}p,pre{{white-space:pre-wrap;max-width:62rem}}\
+         h1{{font-size:1.3rem;color:#fff}}p{{white-space:pre-wrap;max-width:48rem}}\
          main{{display:flex;flex-wrap:wrap;gap:2rem}}figure{{margin:0}}\
-         a{{color:#7bf}}img{{max-width:min(100%,60rem);border:1px solid #444}}figcaption{{color:#999}}\
-         </style><h1>{title}</h1><p>{}</p><pre>{}</pre><main>",
-        escaped(&show.text),
-        escaped(&show.message)
+         img{{max-width:min(100%,60rem);border:1px solid #444}}figcaption{{color:#999}}\
+         </style><h1>{title}</h1><p>{}</p><main>",
+        escaped(&show.text)
     );
     for (p, got) in show.pictures.iter().zip(all) {
         let name = match p.caption.is_empty() {
@@ -135,15 +130,7 @@ fn page(show: &Show, all: &[Result<bytes::Bytes, String>]) -> String {
             (Err(why), _) => write!(out, "<figure>{name}: {}</figure>", escaped(why)),
         };
     }
-    out += "</main>";
-    for (name, link) in &show.files {
-        let name = escaped(name);
-        let _ = match link {
-            Some(link) => write!(out, "<p><a href=\"{}\">{name}</a></p>", escaped(link)),
-            None => write!(out, "<p>{name}: can't be opened from here</p>"),
-        };
-    }
-    out
+    out + "</main>"
 }
 
 #[cfg(test)]
@@ -160,11 +147,6 @@ mod tests {
         let show = Show {
             title: "Like <this>?".into(),
             text: "Today & new".into(),
-            message: "What it <wrote>".into(),
-            files: vec![
-                ("prices.md".into(), Some("http://127.0.0.1:9/a?b&c".into())),
-                ("other.md".into(), None),
-            ],
             pictures: vec![
                 one("/a/today.png", "today"),
                 one("/a/new.svg", "\"new\""),
@@ -178,8 +160,6 @@ mod tests {
         assert!(html.contains("src=\"data:image/png;base64,cG5n\""));
         assert!(html.contains("&quot;new&quot;") && html.contains("data:image/svg+xml"));
         assert!(html.contains("run.html: not a picture") && html.contains("gone.png: gone"));
-        assert!(html.contains("default-src 'none'") && html.contains("What it &lt;wrote&gt;"));
-        assert!(html.contains("<a href=\"http://127.0.0.1:9/a?b&amp;c\">prices.md</a>"));
-        assert!(html.contains("other.md: can't be opened from here"));
+        assert!(html.contains("default-src 'none'"));
     }
 }
