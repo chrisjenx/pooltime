@@ -4654,6 +4654,8 @@ mod tests {
         sid: String,
         /// `claude respawn` takes this long (and then starts the session, unless it `fails`).
         slow: Option<Duration>,
+        /// The session is up only this long after `claude respawn` answered.
+        up_after: Option<Duration>,
         /// Something else starts the session: this only waits for it.
         another: bool,
         /// Its own per test: restarts are marked for the whole process.
@@ -4674,6 +4676,7 @@ mod tests {
                 fails,
                 sid: ASLEEP_SID.into(),
                 slow: None,
+                up_after: None,
                 another: false,
                 lock_key: tmp.0.display().to_string(),
                 wakes: AtomicU32::new(0),
@@ -4708,12 +4711,19 @@ mod tests {
             }
             let up = self.start();
             let (slow, fails) = (self.slow.unwrap_or_default(), self.fails);
+            let up_after = self.up_after;
             woken.restart = Some(tokio::spawn(async move {
                 tokio::time::sleep(slow).await;
                 if fails {
                     bail!("claude respawn failed: its folder is gone");
                 }
-                up();
+                match up_after {
+                    None => up(),
+                    Some(t) => drop(tokio::spawn(async move {
+                        tokio::time::sleep(t).await;
+                        up();
+                    })),
+                }
                 Ok(())
             }));
             Ok(Some(woken))
@@ -4894,13 +4904,14 @@ mod tests {
         assert_eq!(why(5000), None);
     }
 
-    /// Claude Code's service, started with the session, first calls every one `failed` that was killed.
-    #[tokio::test]
-    async fn a_killed_session_called_failed_while_it_starts_gets_its_message() {
+    /// Wake a killed session that Claude Code's service calls `failed` before `claude respawn` answers,
+    /// and that is up `up_after` that.
+    async fn wake_a_killed_one(up_after: Duration) -> anyhow::Result<()> {
         let tmp = Tmp::new();
         let p = some_process();
         let mut waker = FakeWaker::new(&tmp, p.0.id(), ASLEEP_SID, false);
-        Arc::get_mut(&mut waker).unwrap().slow = Some(Duration::from_millis(400));
+        let f = Arc::get_mut(&mut waker).unwrap();
+        (f.slow, f.up_after) = (Some(Duration::from_millis(300)), Some(up_after));
         let (m, _) = with_a_sleeper(&tmp, waker.clone()).await;
         let job = tmp.sub(&format!("default/jobs/{ASLEEP_JOB}"));
         let line = peer_line(Path::new(REMOTE_SOCK), "m1", "hi", None);
@@ -4913,8 +4924,22 @@ mod tests {
             std::fs::write(job.join("state.json"), v.to_string()).unwrap();
         };
         let (sent, ()) = tokio::join!(m.deliver(&a), killed);
-        sent.unwrap();
         assert_eq!(waker.wakes.load(Ordering::SeqCst), 1);
+        sent.map(drop)
+    }
+
+    /// Claude Code's service, started with the session, first calls every one `failed` that was killed.
+    #[tokio::test]
+    async fn a_killed_session_called_failed_while_it_starts_gets_its_message() {
+        let sent = wake_a_killed_one(Duration::from_millis(1200)).await;
+        sent.unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_called_failed_that_does_not_come_up_did_not_start() {
+        let sent = wake_a_killed_one(Duration::from_secs(60)).await;
+        let why = sent.unwrap_err().to_string();
+        assert!(why.contains("did not start: ok"), "{why}");
     }
 
     /// A slow waker, its session under an id of its own (its restart mark is the whole

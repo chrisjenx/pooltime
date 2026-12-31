@@ -570,7 +570,10 @@ pub(super) async fn call(
         })?;
         let ((said, looked), rev) = done;
         if looked {
-            lists.shown(&list, now)?;
+            // What it was given counts as handed over by now, so it gets that all the same.
+            if let Err(e) = lists.shown(&list, now) {
+                tracing::warn!(error = ?crate::fleet::server::lists::kind_of(&e), "a look at a list was not noted");
+            }
         }
         Ok::<_, ListError>((said, rev))
     })

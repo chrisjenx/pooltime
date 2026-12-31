@@ -267,6 +267,33 @@ async fn a_pause_takes_back_what_no_machine_fetched_yet() {
     assert!(rig.hears(NOW + SECOND).await);
 }
 
+/// So that an old notice is not kept as told when it wasn't.
+#[tokio::test]
+async fn what_a_machine_fetched_before_a_pause_is_as_the_machine_says() {
+    let rig = Rig::new(Running::On);
+    let to = || rig.state.registry().listed("a1", Instant::now()).unwrap();
+    for ok in [true, false] {
+        let answers = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let fetched = rig.state.registry().take_commands("m1");
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let answer = match ok {
+                true => CommandResult {
+                    ok,
+                    ..Default::default()
+                },
+                false => CommandResult::err("it did not start"),
+            };
+            rig.state.complete("m1", &fetched[0].id, answer);
+        };
+        let still = || std::future::ready(false);
+        let s = to();
+        let sent = send(&rig.state, &s, "x", true, Duration::from_secs(10), still);
+        let (sent, ()) = tokio::join!(sent, answers);
+        assert_eq!(sent.is_ok(), ok, "{sent:?}");
+    }
+}
+
 #[tokio::test]
 async fn at_a_dialog_in_a_turn_or_on_its_way_it_isnt_disturbed() {
     let busy = session("a1", SessionState::Working, Some(SessionStatus::Busy));
@@ -424,6 +451,71 @@ async fn one_that_doesnt_start_is_tried_again_and_its_owner_told_once() {
     let holds = "refused: that profile holds messages for its owner to accept";
     rig.look(NOW, Takes::No(holds)).await;
     assert_eq!(rig.flag().as_deref(), Some(HOLDS));
+}
+
+#[tokio::test]
+async fn one_that_did_not_start_is_told_at_once_when_it_is_back_another_way() {
+    // As the store notes a try that failed.
+    let now = now_ms();
+    let fails = Takes::No("that session is asleep and did not start: x");
+    let gone = || vec![without_process("a1", SessionState::Failed)];
+    for looks in [true, false] {
+        let rig = Rig::new(Running::On);
+        rig.report(gone());
+        rig.say(now);
+        for m in [1, 5, 9] {
+            rig.look(now + m * MINUTE, fails.clone()).await;
+        }
+        assert_eq!(rig.flag().as_deref(), Some(DOESNT_START));
+        assert!(!rig.hears(now + 12 * MINUTE).await, "seldom");
+        // Its owner opened it.
+        rig.report(vec![idle("a1")]);
+        if looks {
+            rig.shown(now + 13 * MINUTE);
+        } else {
+            assert!(!rig.hears(now + 13 * MINUTE).await);
+            assert!(!rig.hears(now + 14 * MINUTE).await, "seen to be up");
+        }
+        rig.say(now + 14 * MINUTE + SECOND);
+        assert!(rig.hears(now + 14 * MINUTE + 5 * SECOND).await, "{looks}");
+        rig.shown(now + 15 * MINUTE);
+        rig.look(now + 16 * MINUTE, Takes::Yes).await;
+        assert_eq!(rig.flag(), None);
+    }
+    // Also where the server was started again meanwhile.
+    let mut rig = Rig::new(Running::On);
+    rig.report(gone());
+    rig.say(now);
+    for m in [1, 5, 9] {
+        rig.look(now + m * MINUTE, fails.clone()).await;
+    }
+    rig.teller = Arc::new(Teller::new(Duration::from_millis(200)));
+    rig.report(vec![idle("a1")]);
+    assert!(!rig.hears(now + 10 * MINUTE).await);
+    assert!(!rig.hears(now + 11 * MINUTE).await);
+    assert!(rig.hears(now + 11 * MINUTE + 5 * SECOND).await);
+    // One that crashes again and again is not: it would be started without end.
+    let rig = Rig::new(Running::On);
+    rig.report(gone());
+    rig.say(now);
+    for m in [1, 5, 9] {
+        rig.look(now + m * MINUTE, fails.clone()).await;
+    }
+    for n in 0..20 {
+        let up = n % 2 == 0;
+        rig.report(if up { vec![idle("a1")] } else { gone() });
+        assert!(!rig.hears(now + 10 * MINUTE + n * 30 * SECOND).await);
+    }
+    // Nor does a look change that its profile takes no messages, and its owner hears that once.
+    let rig = Rig::new(Running::On);
+    rig.say(now);
+    let holds = Takes::No("refused: that profile holds messages for its owner to accept");
+    rig.look(now, holds.clone()).await;
+    rig.state.settle_flag("a1").unwrap();
+    rig.shown(now + SECOND);
+    rig.say(now + 5 * MINUTE);
+    rig.look(now + 5 * MINUTE, holds).await;
+    assert_eq!(rig.flag(), None);
 }
 
 #[tokio::test]

@@ -18,7 +18,7 @@ use crate::fleet::list::{Running, Whole};
 use crate::fleet::proto::{
     ActivityKind, FleetSession, Job, SessionInfo, SessionState, SessionStatus, Snapshot,
 };
-use crate::fleet::server::notices::{plain, send, NO_MESSAGES, WAIT};
+use crate::fleet::server::notices::{plain, send, NOT_FETCHED, NO_MESSAGES, WAIT};
 use crate::fleet::server::registry::Whereabouts;
 use crate::fleet::server::{covers, FleetState};
 use crate::util::now_ms;
@@ -66,6 +66,14 @@ const DOESNT_READ: &str = "Look at your assistant: it doesn't react to its news"
 const HOLDS: &str =
     "Let your assistant's profile take messages from other sessions: news can't reach it";
 const ELSEWHERE: &str = "Move your assistant to another machine: news can't reach it on this one";
+
+/// How long it has to be up again before what failed while it was down is forgotten: one that crashes
+/// again and again never is.
+const UP: u64 = 60 * 1000;
+/// It works again, so the next news goes at once: not where its profile or its machine takes no
+/// messages, as that is so whatever it does.
+const WORKS: &str = "failed = CASE WHEN flag IN (?3, ?4) THEN failed ELSE 0 END,
+    tried_at = CASE WHEN flag IN (?3, ?4) THEN tried_at ELSE 0 END";
 
 pub(super) fn sweep(tx: &Transaction<'_>, now: u64) -> Result<(), ListError> {
     let old = |keep: u64| now.saturating_sub(keep) as i64;
@@ -250,11 +258,18 @@ impl ListStore {
 
     /// The assistant of list `id` was shown all of it at `now`.
     pub fn shown(&self, id: &str, now: u64) -> Result<(), ListError> {
-        self.conn().execute(
+        let sql = format!(
             "INSERT INTO list_desk (list, shown_at) VALUES (?1, ?2)
-             ON CONFLICT (list) DO UPDATE SET shown_at = ?2, unread = 0",
-            params![id, now as i64],
-        )?;
+             ON CONFLICT (list) DO UPDATE SET shown_at = ?2, unread = 0, {WORKS}"
+        );
+        (self.conn()).execute(&sql, params![id, now as i64, HOLDS, ELSEWHERE])?;
+        Ok(())
+    }
+
+    /// The assistant of list `id`, which didn't start, is up since `at`.
+    fn is_up(&self, id: &str, at: u64) -> Result<(), ListError> {
+        let sql = format!("UPDATE list_desk SET {WORKS} WHERE list = ?1 AND tried_at <= ?2");
+        (self.conn()).execute(&sql, params![id, at as i64, HOLDS, ELSEWHERE])?;
         Ok(())
     }
 
@@ -323,10 +338,14 @@ impl Assistants {
     }
 }
 
-pub(in crate::fleet::server) async fn assistants(state: &FleetState) -> Assistants {
-    let all = on_lists(state, |l| l.all()).await.unwrap_or_default();
+/// `None`: the lists can't be read, so any session may be one that is not to be woken.
+pub(in crate::fleet::server) async fn assistants(state: &FleetState) -> Option<Assistants> {
+    if state.lists.is_none() {
+        return Some(Assistants::default());
+    }
+    let all = on_lists(state, |l| l.all()).await?;
     let one = |(_, a): (Head, crate::fleet::list::About)| Some((a.assistant?, a.running));
-    Assistants(all.into_iter().filter_map(one).collect())
+    Some(Assistants(all.into_iter().filter_map(one).collect()))
 }
 
 /// Run `work` on the lists, off the async threads. `None`: there are none, or it failed.
@@ -637,6 +656,10 @@ struct Teller {
     stopped: Mutex<HashMap<String, u64>>,
     /// The lists and their changes when the sessions' jobs were last read.
     revs: Mutex<Vec<(String, u64, Running)>>,
+    /// The assistants that had no process when they couldn't be told, by list; since when each has one.
+    down: Mutex<HashMap<String, Option<u64>>>,
+    /// The lists looked at since the server started: what failed before that is in `down` no more.
+    met: Mutex<HashSet<String>>,
     /// The lists whose assistant is being told something.
     busy: Mutex<HashSet<String>>,
     wait: Duration,
@@ -748,6 +771,25 @@ impl Teller {
                 return;
             }
         };
+        if locked(&self.met).insert(id.clone()) && o.desk.failed > 0 {
+            locked(&self.down).insert(id.clone(), None);
+        }
+        let up = match locked(&self.down).get_mut(&id) {
+            Some(since) if to.info.status.is_some() => Some(*since.get_or_insert(now)),
+            Some(since) => {
+                *since = None;
+                None
+            }
+            None => None,
+        };
+        if let Some(at) = up.filter(|at| now.saturating_sub(*at) >= UP) {
+            let list = id.clone();
+            if on_lists(state, move |l| l.is_up(&list, at)).await.is_some() {
+                locked(&self.down).remove(&id);
+            }
+            // The next look goes by it.
+            return;
+        }
         if o.desk.unread >= UNREAD && o.desk.unread_now() {
             self.flag(state, &o, &to, DOESNT_READ).await;
         } else if o.desk.failed == 0 && !o.desk.unread_now() {
@@ -787,7 +829,19 @@ impl Teller {
             }
             Err(why) => {
                 let off = !still().await;
-                tracing::info!(%list, off, "an assistant's news did not arrive: {why}");
+                let holds = why.contains("holds messages for its owner");
+                // Never `why` itself: it can end with what the session was at.
+                let kind = match why.as_str() {
+                    _ if off => "it is not on any more",
+                    NO_MESSAGES => "its machine takes no messages",
+                    NOT_FETCHED => "its machine did not fetch it",
+                    _ if holds => "its profile holds messages",
+                    _ => "it did not start or take it",
+                };
+                tracing::info!(%list, "an assistant's news did not arrive: {kind}");
+                if to.info.status.is_none() && !off {
+                    locked(&self.down).insert(list.clone(), None);
+                }
                 on_lists(state, move |l| {
                     let (id, _, desk, picked) = &*its;
                     l.unclaim(id, desk, &picked.iter().collect::<Vec<_>>(), now, !off)
@@ -797,7 +851,7 @@ impl Teller {
                     _ if off => None,
                     // Trying again changes nothing.
                     NO_MESSAGES => Some(ELSEWHERE),
-                    w if w.contains("holds messages for its owner") => Some(HOLDS),
+                    _ if holds => Some(HOLDS),
                     _ => (o.desk.failed + 1 >= UNREAD).then_some(DOESNT_START),
                 };
                 if let Some(what) = what {
