@@ -156,7 +156,9 @@ pub struct Limits {
     pub subagent: Duration,
     /// At most this for one in Claude's worktree folder.
     pub stale: Duration,
-    /// One in Claude's worktree folder that no session has ([`Worktree::claimed`]).
+    /// One in Claude's worktree folder whose work landed, had only by sessions that are done or by
+    /// subagents. One that no session has ([`Worktree::claimed`]) waits
+    /// [`UNCLAIMED_QUIET`].
     pub unclaimed: Duration,
 }
 
@@ -170,8 +172,9 @@ impl Limits {
         }
     }
 
-    /// How long `wt` must sit untouched. One of Claude's that no session has needs no long wait.
-    /// A subagent's does, as its session may yet take the work over, unless that landed.
+    /// How long `wt` must sit untouched. One of Claude's that no session has goes soon: who has
+    /// one is asked, not guessed from the time ([`super::cleanup::claims`]). A subagent's waits longer while
+    /// its session is there and may yet take the work over, unless that landed.
     fn for_worktree(self, wt: &Worktree, tier: Tier) -> Duration {
         let limit = self.of(tier);
         if !made_by_claude(&wt.path) {
@@ -187,7 +190,7 @@ impl Limits {
             By::Done => wt.work_done(),
             // Also when nothing was done in it: a reviewer's, say.
             By::Subagent => landed,
-            By::Nobody => landed || !subagent_unpushed(wt),
+            By::Nobody => return UNCLAIMED_QUIET,
         };
         limit.min(if left { self.unclaimed } else { self.stale })
     }
@@ -257,6 +260,13 @@ fn left_by_move(wt: &Worktree) -> bool {
     wt.locked && wt.lock_reason.as_deref() == Some(crate::fleet::agent::moves::git::LEFT_LOCK)
 }
 
+/// One that no session is known to have goes once nothing in it changed for this long. Claude Code
+/// locks the ones it makes, and who works in one is seen; but whoever made one by hand shows only once
+/// they work in it, and a name that a script puts together is never in the conversation. A new
+/// worktree and a commit in it are all there is to see then, and they say nothing of what comes next:
+/// hence a time, as short as a big checkout or a pause between two commands.
+pub const UNCLAIMED_QUIET: Duration = Duration::from_secs(10 * 60);
+
 /// Why the policy keeps a worktree; empty means it may be removed.
 pub fn keep_reasons(
     wt: &Worktree,
@@ -275,7 +285,7 @@ pub fn keep_reasons(
         // Also when who has it can't be told.
         let limit = match wt.claimed {
             true => limits.stale,
-            false => limits.unclaimed,
+            false => UNCLAIMED_QUIET,
         };
         match idle {
             None => why.push("idle time unknown".to_owned()),
@@ -1477,7 +1487,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_worktree_no_session_has_goes_after_hours() {
+    fn a_worktree_no_session_has_goes_within_minutes() {
         let own = |name: &str| Worktree {
             path: Path::new("/r/app/.claude/worktrees").join(name),
             claimed: false,
@@ -1493,9 +1503,17 @@ pub(crate) mod tests {
             ..pushed.clone()
         };
         let hours = |h: u64| Some(Duration::from_secs(h * 3600));
-        for wt in [own("w"), pushed.clone(), local.clone()] {
-            assert!(keep_reasons(&wt, false, hours(4), &limits()).is_empty());
-            assert_eq!(keep_reasons(&wt, false, hours(2), &limits()).len(), 1);
+        // A subagent's, never pushed: its session is gone too, or it wrote nothing for days.
+        let sub = Worktree {
+            path: own("agent-a834c138fe4670dd8").path,
+            has_upstream: Some(false),
+            ..local.clone()
+        };
+        for wt in [own("w"), pushed.clone(), local.clone(), sub] {
+            assert!(keep_reasons(&wt, false, Some(UNCLAIMED_QUIET), &limits()).is_empty());
+            // Just made, or somebody committed.
+            assert_eq!(keep_reasons(&wt, false, hours(0), &limits()).len(), 1);
+            assert_eq!(keep_reasons(&wt, false, None, &limits()).len(), 1);
             // A session has it, or it was made by hand: the wait of its tier.
             let claimed = Worktree {
                 claimed: true,
@@ -1508,14 +1526,6 @@ pub(crate) mod tests {
             assert_eq!(keep_reasons(&claimed, false, hours(4), &limits()).len(), 1);
             assert_eq!(keep_reasons(&by_hand, false, hours(4), &limits()).len(), 1);
         }
-        // A subagent's keeps its two days, merged or not.
-        let sub = Worktree {
-            path: own("agent-a834c138fe4670dd8").path,
-            has_upstream: Some(false),
-            ..local.clone()
-        };
-        assert_eq!(keep_reasons(&sub, false, hours(40), &limits()).len(), 1);
-        assert!(keep_reasons(&sub, false, hours(49), &limits()).is_empty());
         // Nothing else about it changes: detached work and changes stay.
         let detached = Worktree {
             branch: None,

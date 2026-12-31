@@ -221,7 +221,7 @@ pub fn set_former_ids(config_dir: &Path, job_id: &str, ids: &[String]) -> Result
 }
 
 /// The ids [`set_former_ids`] kept in the job folder `job` (none when there are none).
-pub(super) fn former_ids(job: &Path) -> Vec<String> {
+pub(crate) fn former_ids(job: &Path) -> Vec<String> {
     std::fs::read(job.join(FORMER_IDS))
         .ok()
         .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
