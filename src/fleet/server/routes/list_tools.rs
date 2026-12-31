@@ -18,8 +18,8 @@ use crate::fleet::claude::peek::redact;
 use crate::fleet::list::levels::{Area, Decide, Level, Moved, Mover, Propose, Said, What};
 use crate::fleet::list::work::{number, Ask, New, Set, Step, SHOWN};
 use crate::fleet::list::{By, Group, LeftOut, Message, Request, Running, Source, Who, Whole};
-use crate::fleet::proto::{FleetSession, SessionState, SESSION_HEADER};
-use crate::fleet::server::lists::{Head, ListError};
+use crate::fleet::proto::{FleetSession, SESSION_HEADER};
+use crate::fleet::server::lists::{at_work, Head, ListError};
 use crate::fleet::server::FleetState;
 use crate::util::now_ms;
 
@@ -183,7 +183,7 @@ pub(super) fn tools() -> Vec<Value> {
                     "description": "What comes next while no session is on it; {} takes it away",
                     "properties": {
                         "what": { "type": "string", "description": "In plain words that the user reads" },
-                        "look": { "type": "string", "description": "When you look at it again: 4h, 3d or 2w from now" },
+                        "look": { "type": "string", "description": "When you look at it again: 4h, 3d or 2w from now. You are told then, by day, and again until it moved" },
                         "after": { "type": "array", "items": { "type": "string" }, "description": "What it waits for: a request (R12), the link of a pull request or issue, or `release`. `look` is then the latest (a week without it)" },
                     },
                     "additionalProperties": false,
@@ -730,18 +730,14 @@ pub(super) async fn call(
     };
     mask(&mut args);
     let here = state.snapshot();
-    let there = (here.sessions.iter().chain(&here.offline_sessions))
-        .filter(|s| !s.info.finished() && s.info.state != SessionState::Failed)
-        .map(|s| s.info.session_id.clone())
-        .collect();
+    let now = now_ms();
     let look = Look {
-        now: now_ms(),
-        there,
+        now,
+        there: at_work(&here, now),
     };
     let shows = name == "list_show";
     // All of it, not one thing on it.
     let all = shows && args.get("request").is_none() && args.get("message").is_none();
-    let now = look.now;
     let (deed, work) = match work(state, profile, &session, name, args, look) {
         Ok(w) => w,
         Err(e) => return tool_error(e),

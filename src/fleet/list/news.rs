@@ -29,6 +29,8 @@ const AN_HOUR: usize = 6;
 const A_DAY: usize = 40;
 /// And how often with that.
 const OWNER_AN_HOUR: usize = 30;
+/// What only follows up comes so long after other news at least: what is due then goes together.
+const GATHER: u64 = 30 * MINUTE;
 /// Lines in one piece of news.
 const LINES: usize = 12;
 
@@ -46,6 +48,12 @@ pub enum Kind {
     Gone,
     Done,
     Idle,
+    /// A run of its schedule didn't happen.
+    Missed,
+    /// The next step of a request: the time that the assistant set has come, or what it waited for is over.
+    Time,
+    /// A request stands still.
+    Due,
     /// A sign that it left the one job it is for.
     Strays,
 }
@@ -54,10 +62,19 @@ impl Kind {
     /// How long it has to be so.
     fn hold(self) -> u64 {
         match self {
-            Kind::Said | Kind::Idle => 0,
+            Kind::Said | Kind::Idle | Kind::Time | Kind::Due => 0,
             Kind::Failed | Kind::Done => MINUTE,
+            // A machine that is back runs what is overdue first.
+            Kind::Missed => 10 * MINUTE,
             Kind::Heard | Kind::Waits | Kind::Gone | Kind::Strays => 3 * MINUTE,
         }
+    }
+}
+
+impl Kind {
+    /// Whether it can wait: until the night is over, and for more of it.
+    pub fn follows_up(self) -> bool {
+        matches!(self, Kind::Missed | Kind::Time | Kind::Due)
     }
 }
 
@@ -142,6 +159,8 @@ fn due(item: &Item, desk: &Desk, now: u64) -> bool {
             let seen = if shown { desk.shown_at } else { 0 };
             past(t.at.max(seen)) >= after(&AGAIN, t.times.saturating_sub(1))
         }
+        // Never sooner than it asked for itself.
+        Some(_) if item.kind == Kind::Time => true,
         Some(t) if past(t.at) < DAY => past(t.at) >= after(&NEXT, t.times),
         _ if shown => past(desk.shown_at) >= AGAIN[0],
         _ => true,
@@ -171,10 +190,11 @@ pub fn pick(items: &[Item], desk: &Desk, seat: Seat, now: u64) -> Vec<usize> {
         && due
             .iter()
             .any(|i| said(i) && (seat == Seat::Free || past(items[*i].since) >= IN_TURN));
+    let rests = |i: &usize| items[*i].kind.follows_up() && past(desk.told_at) < GATHER;
     let for_others = seat == Seat::Free
         && lately(HOUR, false) < AN_HOUR
         && lately(DAY, false) < A_DAY
-        && due.iter().any(|i| !said(i) && ripe(i));
+        && due.iter().any(|i| !said(i) && ripe(i) && !rests(i));
     if !for_owner && !for_others {
         return Vec::new();
     }
@@ -425,6 +445,7 @@ mod tests {
             (Kind::Waits, 3 * MINUTE),
             (Kind::Gone, 3 * MINUTE),
             (Kind::Done, MINUTE),
+            (Kind::Missed, 10 * MINUTE),
         ] {
             let at = |now| pick(&[item("x", kind, NOW)], &Desk::default(), Seat::Free, now);
             assert_eq!(at(NOW + wait).len(), 1, "{kind:?}");

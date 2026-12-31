@@ -368,6 +368,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
             .then_some(true),
         compacted: 0,
         compacted_at: None,
+        runs_at: None,
         job: None,
         session_id,
         other_ids: Vec::new(),

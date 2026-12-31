@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::Map;
 
 use super::levels::{named_areas, Decision};
+use super::steps::{Due, Why};
 use super::{
     left, stages_for, Answer, By, Choice, Group, LeftOut, Message, Next, Passed, Picture, Question,
     Request, Source, Stage, ToRun, Who, Whole,
@@ -1126,7 +1127,8 @@ impl Whole {
 
     /// What the assistant has to do about request `n` now; `None`: it goes its way. `alive` says
     /// whether a session is there and has not ended.
-    pub fn due(&self, n: u64, now: u64, alive: impl Fn(&str) -> bool) -> Option<String> {
+    pub fn due(&self, n: u64, now: u64, alive: impl Fn(&str) -> bool) -> Option<Due> {
+        let due = |why, text: String, since| Some(Due { why, text, since });
         let r = self.requests.get(&n).filter(|r| r.closed_at.is_none())?;
         let waits = |(_, q): &(u64, &Question)| q.open();
         let parts = self.parts(n);
@@ -1137,37 +1139,51 @@ impl Whole {
         if self.asked_about(n).iter().any(waits) || parts.iter().any(|p| p.closed_at.is_none()) {
             return None;
         }
+        // With a next step it goes its way until then, whoever is on it.
+        if let Some(next) = &r.next {
+            let other = |a: &String| number('R', a).ok().map(|n| self.requests.get(&n));
+            let over =
+                |a: &String| other(a).is_some_and(|r| r.is_none_or(|r| r.closed_at.is_some()));
+            if !next.after.is_empty() && next.after.iter().all(over) {
+                let closed = |a: &String| other(a).flatten()?.closed_at;
+                let last = next.after.iter().filter_map(closed).max();
+                let text = format!("what it waited for is over; next: {}", next.what);
+                return due(Why::Happened, text, last.unwrap_or(0));
+            }
+            let text = || format!("it is time to look; next: {}", next.what);
+            return match next.look <= now {
+                true => due(Why::Time, text(), next.look),
+                false => None,
+            };
+        }
+        let moved = self.got_on(n);
         if self.keeps_open(n).is_none() && !self.about.stages.is_empty() {
-            return Some("everything passed: close it".into());
+            return due(Why::Close, "everything passed: close it".into(), moved);
         }
         if let Some(s) = self.stage(n).filter(|s| s.group == Group::Yours) {
             // After a no it is worked on again, until something passed since.
             let built = r.passed.values().map(|p| p.at).max().unwrap_or(0);
             let again = self.turned_down(n, &s.name).filter(|(_, at)| *at >= built);
             if again.is_none() {
-                return Some("it waits for the owner, and no question asks them".into());
+                let text = "it waits for the owner, and no question asks them";
+                return due(Why::Yours, text.into(), moved);
             }
         }
         if r.who.iter().any(|w| alive(&w.id)) {
-            return None;
+            let since = self.beside(n, now, alive)?;
+            let text =
+                "its session has others too, and nothing was noted on it for a day: say how it \
+                stands (`line`), or what comes next";
+            return due(Why::Beside, text.into(), since);
         }
-        let Some(next) = &r.next else {
-            return Some(match r.who.first() {
-                Some(w) => format!(
-                    "its session has ended ({}), and it has no next step",
-                    w.name
-                ),
-                None => "nobody is on it, and it has no next step".into(),
-            });
+        let text = match r.who.first() {
+            Some(w) => format!(
+                "its session has ended ({}), and it has no next step",
+                w.name
+            ),
+            None => "nobody is on it, and it has no next step".into(),
         };
-        let over = |a: &String| {
-            let other = number('R', a).ok().map(|n| self.requests.get(&n));
-            other.is_some_and(|r| r.is_none_or(|r| r.closed_at.is_some()))
-        };
-        if !next.after.is_empty() && next.after.iter().all(over) {
-            return Some(format!("what it waited for is over; next: {}", next.what));
-        }
-        (next.look <= now).then(|| format!("it is time to look; next: {}", next.what))
+        due(Why::Nobody, text, moved)
     }
 
     /// The assistant is told what came since: the owner can't change those answers any more.
@@ -1549,7 +1565,7 @@ mod tests {
         assert_eq!(l.due(1, 28, |_| true), None);
         refused(l.close(&r, "x", Some("nothing"), 28), "your look");
         l.pass(&r, "building", "y", 29).unwrap();
-        assert!(l.due(1, 30, |_| true).unwrap().contains("no question"));
+        assert_eq!(l.due(1, 30, |_| true).unwrap().why, Why::Yours);
         // Nor does another kind get past them, or past a check.
         let code = request(&mut l, "Fence", "code");
         let wording = Set {
@@ -1805,7 +1821,10 @@ mod tests {
             request(&mut l, "Shed", "code"),
             request(&mut l, "Fence", "screen"),
         );
-        let due = |l: &Whole, n: u64, now: u64| l.due(n, now, |id| id == "s1");
+        let due = |l: &Whole, n: u64, now: u64| {
+            let due = l.due(n, now, |id| id == "s1");
+            due.map(|d| d.text)
+        };
         let has = |d: Option<String>, part: &str| {
             assert!(d.clone().is_some_and(|d| d.contains(part)), "{d:?}")
         };

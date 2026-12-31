@@ -14,9 +14,11 @@ use crate::fleet::list::news::{
     jobs, links_to, of_the_owner, pick, sessions_on, told, waits, Desk, Item, Kind, Seat, Since,
     Told, IDLE, UNREAD,
 };
+use crate::fleet::list::steps::{is_night, Why};
 use crate::fleet::list::{Running, Whole};
 use crate::fleet::proto::{
-    capability, ActivityKind, FleetSession, Job, SessionInfo, SessionState, SessionStatus, Snapshot,
+    capability, Activity, ActivityKind, FleetSession, Job, SessionInfo, SessionState,
+    SessionStatus, Snapshot,
 };
 use crate::fleet::server::notices::{plain, send, NOT_FETCHED, NO_MESSAGES, WAIT};
 use crate::fleet::server::registry::Whereabouts;
@@ -60,6 +62,18 @@ const STOPPED: u64 = 10 * 60 * 1000;
 
 /// How long a session may go on after its request was closed: it cleans up.
 const AFTER: u64 = 15 * 60 * 1000;
+
+/// Before what a request that stands still is about, and a schedule that didn't run.
+const DUE: &str = "due:";
+const MISSED: &str = "missed:";
+/// How late a run may be: Claude Code itself starts some a while after their time.
+const LATE: u64 = 3600 * 1000;
+/// How long the sessions of a machine that is away count as at work.
+const AWAY: u64 = DAY;
+/// How long a request has to be seen with nobody on it.
+const SEEN: u64 = 3 * 60 * 1000;
+/// How long one that has ended counts as at work for something it named that it waits for.
+const NAMED: u64 = 7 * DAY;
 
 /// What the owner is told on the assistant's row. Nothing of what is on the list.
 const START_IT: &str =
@@ -423,6 +437,50 @@ fn place(state: &FleetState, snap: &Snapshot, o: &Office) -> Place {
     }
 }
 
+/// Whether `i` waits for something it named itself: an ended one not for ever.
+fn named(i: &SessionInfo, now: u64) -> bool {
+    let named = i.automated.as_ref().is_some_and(|a| a.waiting_on.is_some());
+    let last = i.activity.as_ref().and_then(|a| a.since);
+    let ended = (i.finished_at.or(last)).filter(|_| i.finished() || i.status.is_none());
+    named && ended.is_none_or(|at| now.saturating_sub(at) < NAMED)
+}
+
+/// Whether somebody stopped `i`, and it has no process.
+fn stopped(i: &SessionInfo) -> bool {
+    i.state == SessionState::Stopped && i.status.is_none()
+}
+
+/// Whether something is still to come for `i` that it goes on with by itself.
+fn to_come(i: &SessionInfo, now: u64) -> bool {
+    let wakes = i.activity.as_ref().is_some_and(|a| a.wake.is_some());
+    // Without its process only a repeating one says when it is to run ([`missed`]): a wake-up that is over
+    // counts as set, and one to come goes with the process.
+    let to_run = !stopped(i) && i.runs_at.is_some();
+    // With one, its activity knows of a wake-up to come; one that is done and has nothing to come has none.
+    let pending = |a: &Activity| a.kind != ActivityKind::Idle;
+    let pending = i.status.is_some() && i.activity.as_ref().is_some_and(pending);
+    let scheduled = i.scheduled == Some(true) && pending;
+    named(i, now) || wakes || to_run || scheduled || i.with.is_some()
+}
+
+/// The sessions of `snap` that have not ended, by their ids: a request with one of them has somebody on it.
+pub(in crate::fleet::server) fn at_work(snap: &Snapshot, now: u64) -> HashSet<String> {
+    let works = |s: &&FleetSession| {
+        let i = &s.info;
+        let away = s
+            .offline_since
+            .is_some_and(|at| now.saturating_sub(at) >= AWAY);
+        // No answer can go into its dialog any more.
+        let lost = i.dialog_ended && i.status.is_none();
+        let ended = i.finished() || i.state == SessionState::Failed || lost;
+        !away && (i.moving.is_some() || !ended || to_come(i, now))
+    };
+    let all = snap.sessions.iter().chain(&snap.offline_sessions);
+    all.filter(works)
+        .map(|s| s.info.session_id.clone())
+        .collect()
+}
+
 /// How a session on a request is.
 enum How {
     /// It is there, or its machine is away.
@@ -449,9 +507,7 @@ fn how(i: &SessionInfo, now: u64) -> How {
             "asks something in its text",
         );
     }
-    let named = i.automated.as_ref().is_some_and(|a| a.waiting_on.is_some());
-    let wakes = i.activity.as_ref().is_some_and(|a| a.wake.is_some());
-    if named || wakes || i.scheduled == Some(true) || i.with.is_some() {
+    if to_come(i, now) {
         return How::Fine;
     }
     if i.finished() {
@@ -481,6 +537,7 @@ fn how(i: &SessionInfo, now: u64) -> How {
 /// All that is news on the list of `o` now, and what was told of its sessions that is over.
 fn gather(
     state: &FleetState,
+    snap: &Snapshot,
     o: &Office,
     last_on: &HashMap<String, String>,
     since: &mut Since,
@@ -491,6 +548,8 @@ fn gather(
     let mine = |id: &str| id == me || listed.as_ref().is_some_and(|s| s.info.is(id));
     let mut out = of_the_owner(&o.list, mine);
     let (mut over, mut keys) = (Vec::new(), HashSet::new());
+    // The requests that are told of with their session.
+    let mut told_with = HashSet::new();
     for (id, name, of) in sessions_on(&o.list) {
         if mine(&id) {
             continue;
@@ -545,8 +604,8 @@ fn gather(
         let key = format!("{sort}:{id}:{which}");
         let seen = since.of(&key, now);
         keys.insert(key);
-        let title = |n: &u64| format!("R{n} \"{}\"", plain(&o.list.requests[n].title));
-        let of: Vec<_> = of.iter().map(title).collect();
+        told_with.extend(of.iter().copied());
+        let of: Vec<_> = of.iter().map(|n| titled(&o.list, *n)).collect();
         out.push(Item {
             about: format!("{sort}:{id}"),
             which,
@@ -560,8 +619,138 @@ fn gather(
         keys.insert(key);
         out.push(Item { since, ..item });
     }
+    for (key, item) in missed(snap, &o.list, mine, now) {
+        told_with.extend(jobs(&o.list).get(&item.about[MISSED.len()..]));
+        let since = since.of(&key, now);
+        keys.insert(key);
+        out.push(Item { since, ..item });
+    }
+    let there = at_work(snap, now);
+    // The requests that are due, told or not yet.
+    let mut stands = HashSet::new();
+    for (n, r) in &o.list.requests {
+        let Some(due) = o.list.due(*n, now, |id| there.contains(id)) else {
+            continue;
+        };
+        if due.why == Why::Nobody && told_with.contains(n) {
+            continue;
+        }
+        let (about, which) = (
+            format!("{DUE}{n}"),
+            match due.why.timed() {
+                true => format!("{:?} {}", due.why, due.since),
+                false => format!("{:?}", due.why),
+            },
+        );
+        stands.insert(about.clone());
+        let on = r.who.iter().any(|w| there.contains(&w.id));
+        let told = o.desk.told.get(&about).is_some_and(|t| t.which == which);
+        // Told already, it isn't new for something noted since.
+        if !told && now.saturating_sub(due.since) < due.why.grace(on) {
+            continue;
+        }
+        // Not for a moment without anybody.
+        if !told && due.why == Why::Nobody {
+            let seen = since.of(&about, now);
+            keys.insert(about.clone());
+            if now.saturating_sub(seen) < SEEN {
+                continue;
+            }
+        }
+        out.push(Item {
+            about,
+            which,
+            kind: match due.why {
+                Why::Time | Why::Happened => Kind::Time,
+                _ => Kind::Due,
+            },
+            since: due.since,
+            line: format!("{}: {}", titled(&o.list, *n), due.why.line()),
+        });
+    }
+    for (n, d) in o.list.decisions.iter().filter(|(_, d)| d.waits(now)) {
+        let Some(at) = d.not_before.filter(|at| *at <= now) else {
+            continue;
+        };
+        out.push(Item {
+            about: format!("{DUE}D{n}"),
+            which: at.to_string(),
+            kind: Kind::Time,
+            since: at,
+            line: format!("D{n}: the day for your user's no to it is over"),
+        });
+    }
+    let follows = |a: &String| a.starts_with(DUE) || a.starts_with(MISSED);
+    let still = |a: &String| stands.contains(a) || out.iter().any(|i| i.about == *a);
+    let told = o.desk.told.iter().filter(|(_, t)| t.which != OVER);
+    over.extend(
+        told.map(|(a, _)| a)
+            .filter(|a| follows(a) && !still(a))
+            .cloned(),
+    );
     since.only(&keys);
     (out, over)
+}
+
+fn titled(l: &Whole, n: u64) -> String {
+    format!("R{n} \"{}\"", plain(&l.requests[&n].title))
+}
+
+/// The sessions with a job whose schedule should have run, and did not: their process ended, the schedule
+/// ran out, or the machine is away. Not one that somebody stopped, nor one that waits for an answer: that
+/// is told as such. Each with a key that is another one once its machine is back.
+fn missed(
+    snap: &Snapshot,
+    l: &Whole,
+    mine: impl Fn(&str) -> bool,
+    now: u64,
+) -> Vec<(String, Item)> {
+    let jobs = jobs(l);
+    let all = snap.sessions.iter().chain(&snap.offline_sessions);
+    let one = |s: &FleetSession| {
+        let i = &s.info;
+        let (id, n) = jobs.get_key_value(&i.session_id)?;
+        let at = i.runs_at.filter(|at| now >= at + LATE)?;
+        let dialog = (i.dialog.is_some() || i.dialogs) && !i.dialog_ended;
+        let prompt = !i.prompt_hooks.is_empty() || i.status == Some(SessionStatus::Waiting);
+        // What it asks in its text is told only of an open request.
+        let told = covers::asks(i) && covers::read_in_text(i);
+        let asks = told && l.requests[n].closed_at.is_none();
+        let waits = dialog || prompt || asks;
+        if mine(id) || i.moving.is_some() || stopped(i) || waits {
+            return None;
+        }
+        let why = match (s.offline_since, i.status) {
+            (Some(_), _) => "its machine is away",
+            (_, None) => "its process has ended: a message starts it again",
+            _ => "look at what keeps it, or whether the schedule ran out",
+        };
+        let item = Item {
+            about: format!("{MISSED}{id}"),
+            which: at.to_string(),
+            kind: Kind::Missed,
+            since: at + LATE,
+            line: format!(
+                "{}: \"{}\" was to run on its schedule {} ago and did not; {why}. Not needed any more: \
+                 remove that session",
+                titled(l, *n),
+                plain(&i.name),
+                hours(now - at),
+            ),
+        };
+        let away = s.offline_since.is_some();
+        Some((format!("{MISSED}{id}:{at}:{away}"), item))
+    };
+    all.filter_map(one).collect()
+}
+
+/// `3 hours` or `2 days`.
+fn hours(ms: u64) -> String {
+    match ms / (3600 * 1000) {
+        0..2 => "an hour".into(),
+        h @ 2..48 => format!("{h} hours"),
+        h => format!("{} days", h / 24),
+    }
 }
 
 /// The signs that sessions left the one job they are for, each with a key of its own.
@@ -679,12 +868,30 @@ fn text(items: &[&Item]) -> String {
     for i in items {
         out.push_str(&format!("- {}\n", i.line));
     }
+    let request = |a: &str| a.starts_with(DUE) && !a[DUE.len()..].starts_with('D');
+    if items.iter().any(|i| request(&i.about)) {
+        out.push_str(
+            "Every open request has a session on it, a question to your user, or a next step with a time \
+             (list_set, `next`). One that has none of these comes up again.\n",
+        );
+    }
     out.push_str(
         "Call list_show first: it has your user's words and answers, and what is to do. Then do that, \
          and end your turn: you are told when there is more, so don't wait or look by yourself. No reply \
          needed.",
     );
     out
+}
+
+/// Whether it is night where the owner is: by the machine they work at, else by the server's own clock.
+fn night(state: &FleetState, now: u64) -> bool {
+    let hours = state.lists.as_ref().and_then(|l| l.cfg.night());
+    let offset = state.registry().owner_offset().unwrap_or_else(|| {
+        let at = time::OffsetDateTime::from_unix_timestamp((now / 1000) as i64);
+        let at = at.unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+        crate::analytics::local_offset(at).whole_seconds()
+    });
+    is_night(now, offset, hours)
 }
 
 /// Tells them.
@@ -786,15 +993,19 @@ impl Teller {
             locked(&self.stopped).remove(&id);
             return self.settle(state, &o, &assistant).await;
         }
-        let (items, over) = {
+        let snap = state.snapshot();
+        let (mut items, over) = {
             let mut all = locked(&self.since);
-            gather(state, &o, last_on, all.entry(id.clone()).or_default(), now)
+            let since = all.entry(id.clone()).or_default();
+            gather(state, &snap, &o, last_on, since, now)
         };
+        if night(state, now) {
+            items.retain(|i| !i.kind.follows_up());
+        }
         if !over.is_empty() {
             let list = id.clone();
             on_lists(state, move |l| l.over(&list, &over)).await;
         }
-        let snap = state.snapshot();
         let at = place(state, &snap, &o);
         if !matches!(at, Place::Stopped(_)) {
             locked(&self.stopped).remove(&id);

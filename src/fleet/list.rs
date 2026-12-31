@@ -11,6 +11,7 @@
 
 pub mod levels;
 pub mod news;
+pub mod steps;
 pub mod work;
 
 use std::collections::BTreeMap;
