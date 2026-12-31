@@ -20,14 +20,22 @@ pub(super) type Begun = (String, String);
 pub(super) struct Told(Arc<Mutex<HashSet<Begun>>>);
 
 impl App {
-    /// The dialogs of the sessions that have a reply here which isn't empty.
+    /// The dialogs of the sessions that have a reply here which isn't empty, and those that something was
+    /// picked or written for on the page of an assistant's list.
     pub(super) fn answers_begun(&self) -> Vec<Begun> {
         let typed = self.replies_begun();
         let its = |id: &&str| {
             let s = self.snap.sessions.iter().find(|s| s.info.is(id))?;
             Some((s.info.session_id.clone(), covers::dialog(&s.info)?))
         };
-        typed.iter().filter_map(its).collect()
+        let mut all: Vec<Begun> = typed.iter().filter_map(its).collect();
+        let on_page = self.page_begun();
+        let its = self.snap.sessions.iter().filter_map(|s| {
+            let id = covers::dialog(&s.info).filter(|id| on_page.contains(id))?;
+            Some((s.info.session_id.clone(), id))
+        });
+        all.extend(its);
+        all
     }
 }
 

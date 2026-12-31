@@ -2,6 +2,7 @@ package dev.pooltime.core.machines
 
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.Starts
 import dev.pooltime.core.proto.UsageGroup
 import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.stateGroup
@@ -41,8 +42,8 @@ fun cpuMeter(m: MachineInfo): Meter? {
     val usage = m.load.usage?.takeIf { it.secs > 0 } ?: return null
     val share = (usage.cores / cores).coerceIn(0.0, 1.0)
     val percent = percent(share, BUSY)
-    // With cores to spare the load says something else holds it up, a slow disk say.
-    val more = overload(m)?.let { if (share >= BUSY) ", more waiting" else " · load $it" }.orEmpty()
+    // With cores to spare the load alone reads as trouble where there may be none.
+    val more = overload(m)?.let { if (share >= BUSY) ", more waiting" else if (slow(m) != null) " · load$NBSP$it" else "" }.orEmpty()
     return Meter(
         share = percent,
         amount = "$percent · ${tenthsText(share * cores)} of $cores cores$more",
@@ -79,9 +80,28 @@ fun diskMeter(m: MachineInfo): Meter? = diskView(m)?.let { Meter("${it.usedPerce
 /** Why a machine needs a look, a word or two each, the lasting ones first. */
 fun strains(m: MachineInfo): List<String> = listOfNotNull(
     "disk low".takeIf { diskView(m)?.low == true },
+    "slow to respond".takeIf { slow(m) != null },
     "memory low".takeIf { memoryMeter(m)?.high == true },
-    if (cpuMeter(m)?.high == true) "CPU busy" else overload(m)?.let { "high load" },
+    "CPU busy".takeIf { cpuMeter(m)?.high == true },
 )
+
+private fun slow(m: MachineInfo): Starts? = m.load.starts?.takeIf { m.online && it.slow }
+
+/** Why a machine is slow to respond, when its other strains don't say it; the same words as the view's (`slow_text`). */
+fun slowReason(m: MachineInfo): String? {
+    val starts = slow(m) ?: return null
+    return when {
+        memoryMeter(m)?.high == true -> null
+        starts.perSec != null -> starts.project?.let { "$it starts ${starts.perSec} programs a second" } ?: "${starts.perSec} programs start a second"
+        cpuMeter(m)?.high == true -> null
+        else -> "No cause found"
+    }
+}
+
+/** The same in full: with cores to spare, what the programs wait for. */
+fun slowReasonInFull(m: MachineInfo): String? = slowReason(m)?.let {
+    if (slow(m)?.perSec != null && cpuMeter(m)?.high != true) "$it. They queue in macOS, not for cores." else it
+}
 
 private fun gb(bytes: Double): Long = (bytes / (1L shl 30)).roundToLong()
 
@@ -134,7 +154,8 @@ fun usageView(m: MachineInfo, sessions: List<FleetSession>): UsageView? {
 
 /** `Top CPU: Gradle daemon ×4, 9.2 cores`, for a machine whose processor or memory is under strain. */
 fun topUse(m: MachineInfo, sessions: List<FleetSession>): String? {
-    if (cpuMeter(m)?.high != true && overload(m) == null && memoryMeter(m)?.high != true) return null
+    if (cpuMeter(m)?.high != true && slow(m) == null && memoryMeter(m)?.high != true) return null
+    slowReason(m)?.let { return it }
     val usage = usageView(m, sessions) ?: return null
     val top = usage.rows.firstOrNull()
     if (usage.byMemory) return top?.let { "Top memory: ${it.what}, ${memoryText(it.memBytes).replace(' ', NBSP)}" }

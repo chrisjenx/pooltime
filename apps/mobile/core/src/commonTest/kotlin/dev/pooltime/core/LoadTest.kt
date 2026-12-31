@@ -5,6 +5,8 @@ import dev.pooltime.core.machines.cpuMeter
 import dev.pooltime.core.machines.diskMeter
 import dev.pooltime.core.machines.memoryMeter
 import dev.pooltime.core.machines.noUsage
+import dev.pooltime.core.machines.slowReason
+import dev.pooltime.core.machines.slowReasonInFull
 import dev.pooltime.core.machines.strains
 import dev.pooltime.core.machines.topUse
 import dev.pooltime.core.machines.usageView
@@ -14,6 +16,7 @@ import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.Resources
 import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.proto.Starts
 import dev.pooltime.core.proto.Usage
 import dev.pooltime.core.proto.UsageGroup
 import kotlin.test.Test
@@ -57,11 +60,10 @@ class LoadTest {
         assertFalse(cpuMeter(machine(cores = 8.4))!!.high)
         assertTrue(cpuMeter(machine(cores = 8.5))!!.high)
         assertEquals("90% · 9.0 of 10 cores, more waiting", cpuMeter(machine(cores = 9.0, load = 30.0))!!.amount)
-        // Cores to spare, and still more to run than cores: the load needs a look, the processor doesn't.
-        assertFalse(cpuMeter(machine(load = 30.0))!!.high)
-        assertEquals("40% · 4.0 of 10 cores · load 30", cpuMeter(machine(load = 30.0))!!.amount)
-        assertEquals(listOf("high load"), strains(machine(load = 30.0)))
-        assertEquals("40% · 4.0 of 10 cores · load 11", cpuMeter(machine(load = 10.1))!!.amount)
+        // A high load alone is nothing anybody notices.
+        assertEquals("40% · 4.0 of 10 cores", cpuMeter(machine(load = 30.0))!!.amount)
+        assertEquals(emptyList(), strains(machine(load = 30.0)))
+        assertNull(topUse(machine(group("node", 3.0), load = 30.0), emptyList()))
         // Just under a limit never reads as the limit.
         assertEquals(listOf("84%", "89%"), machine(cores = 8.46, free = 0.104).let { listOf(cpuMeter(it)!!.share, memoryMeter(it)!!.share) })
         assertFalse(memoryMeter(machine(free = 0.11))!!.high)
@@ -69,6 +71,34 @@ class LoadTest {
         assertTrue(memoryMeter(machine(pressure = true))!!.high)
         val all = machine(cores = 9.0, free = 0.05).let { it.copy(resources = it.resources.copy(diskFreeBytes = 50 * GB)) }
         assertEquals(listOf("disk low", "memory low", "CPU busy"), strains(all))
+    }
+
+    private fun MachineInfo.slow(perSec: Int? = null, project: String? = null) = copy(load = load.copy(starts = Starts(true, perSec, project)))
+
+    /** The same causes as the view's (`slow_text` in `view/machines.rs`). */
+    @Test
+    fun aMachineThatIsSlowToRespondSaysWhy() {
+        val queue = ". They queue in macOS, not for cores."
+        val node = group("node", 3.0, 2)
+        fun check(m: MachineInfo, strains: List<String>, reason: String?, inFull: String?, card: String?) {
+            assertEquals(strains, strains(m))
+            assertEquals(reason, slowReason(m))
+            assertEquals(inFull, slowReasonInFull(m))
+            assertEquals(card, topUse(m, emptyList()))
+        }
+        val many = "webshop starts 620 programs a second"
+        val slow = "slow to respond"
+        check(machine(node).slow(620, "webshop"), listOf(slow), many, many + queue, many)
+        "620 programs start a second".let { check(machine(node).slow(620), listOf(slow), it, it + queue, it) }
+        // With no core free that would be wrong.
+        check(machine(node, cores = 9.0).slow(620, "webshop"), listOf(slow, "CPU busy"), many, many, many)
+        check(machine(node, cores = 9.0).slow(), listOf(slow, "CPU busy"), null, null, "Top CPU: node, 3.0\u00A0cores")
+        check(machine(node, free = 0.05).slow(620, "webshop"), listOf(slow, "memory low"), null, null, "Top memory: node, 2\u00A0GB")
+        "No cause found".let { check(machine(node).slow(), listOf(slow), it, it, it) }
+        check(machine(node).slow(620, "webshop").copy(online = false), emptyList(), null, null, null)
+        assertEquals("40% · 4.0 of 10 cores · load\u00A030", cpuMeter(machine(load = 30.0).slow())!!.amount)
+        assertEquals("40% · 4.0 of 10 cores · load\u00A011", cpuMeter(machine(load = 10.1).slow())!!.amount)
+        assertEquals("40% · 4.0 of 10 cores", cpuMeter(machine(load = 3.0).slow())!!.amount)
     }
 
     @Test
@@ -94,7 +124,7 @@ class LoadTest {
         assertEquals("Measuring what uses it…", noUsage(fresh))
         // The load is known without it.
         val loaded = old.copy(load = old.load.copy(load1 = 46.0))
-        assertEquals(listOf("high load"), strains(loaded))
+        assertEquals(emptyList(), strains(loaded))
         assertEquals("Load 46 on 10 cores. Update pooltime on this machine to see what uses it.", noUsage(loaded))
         assertNull(noUsage(machine()))
         assertNull(noUsage(MachineInfo("bare", online = true)))
@@ -125,7 +155,6 @@ class LoadTest {
         assertEquals("Top memory: java, 20\u00A0GB", topUse(machine(*groups, free = 0.05), emptyList()))
         // Short of both: the processor is what makes it slow.
         assertEquals("Top CPU: node, 3.0\u00A0cores", topUse(machine(*groups, free = 0.05, cores = 9.0), emptyList()))
-        assertEquals("Top CPU: node, 3.0\u00A0cores", topUse(machine(*groups, load = 30.0), emptyList()))
     }
 
     @Test

@@ -6,6 +6,7 @@ use ratatui::buffer::Buffer;
 use ratatui::Terminal;
 use serde_json::{json, Value};
 
+mod asked;
 mod shots;
 
 use super::*;
@@ -553,7 +554,7 @@ fn a_number_and_enter_answer_and_the_next_question_opens() {
     let t = p.now + HOLD;
     let sent = p.app.answers_due(t, false, false);
     assert_eq!(sent.len(), 1);
-    assert_eq!((sent[0].question, sent[0].picked), (1, Some(3)));
+    assert_eq!((&sent[0].key, sent[0].picked), (&Key::Asked(1), Some(3)));
     assert_eq!(
         sent[0].shown["text"],
         "Show the delivery day in the cart like this?"
@@ -1076,7 +1077,7 @@ fn numbers_and_a_paste_go_into_the_own_words() {
     p.quick(KeyCode::Esc);
     let mut p = Page_::open(&day(), (104, 52));
     p.key(KeyCode::Char('4'));
-    p.app.page_paste("as pasted");
+    p.app.page_paste("as pasted", p.now);
     p.has("4 ✎ as pasted");
     assert!(p.page().words.field.is_empty());
 }

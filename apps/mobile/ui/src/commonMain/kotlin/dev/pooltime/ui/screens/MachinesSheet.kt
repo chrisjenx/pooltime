@@ -64,6 +64,7 @@ import dev.pooltime.core.machines.memoryText
 import dev.pooltime.core.machines.noUsage
 import dev.pooltime.core.machines.restartView
 import dev.pooltime.core.machines.sentence
+import dev.pooltime.core.machines.slowReasonInFull
 import dev.pooltime.core.machines.strains
 import dev.pooltime.core.machines.topUse
 import dev.pooltime.core.machines.usageView
@@ -202,6 +203,7 @@ private fun MachineDetail(m: MachineInfo, sessions: List<FleetSession>, now: Lon
     }
     Column(Modifier.padding(horizontal = Spacing.l).fillMaxWidth()) {
         if (!beside) Strains(strains, Modifier)
+        slowReasonInFull(m)?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = LocalStatusColors.current.needsInput) }
         cpuMeter(m)?.let { MeterLine("CPU", it) }
         memoryMeter(m)?.let { MeterLine("Memory", it) }
         diskMeter(m)?.let { MeterLine("Disk", it) }
