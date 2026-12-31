@@ -2779,6 +2779,33 @@ class BoardViewModelTest {
         assertEquals("Yes" to AnswerStep.Sent, vm.answer("Q7")?.let { it.label to it.step })
     }
 
+    /** Once the board names no dialog, the same number and words may be another question. */
+    @Test
+    fun anAnswerIsNotAnotherQuestionsThatTookItsNumber() = runTest {
+        val sessions = listOf("a1", "a2")
+        for (what in listOf("held", "waits", "is taken")) for (from in sessions) for (at in listOf(100, 200)) {
+            if (from == "a1" && at == 100) continue // The very same question.
+            val case = "$what, $from, $at"
+            val f = Fleet(this)
+            f.asks(asked("Q1", text = "Proceed?"))
+            if (what == "waits") f.askerOnline = false
+            val vm = f.open()
+            vm.yes("Q1")
+            if (what != "held") vm.leave()
+            runCurrent()
+            val new = asked("Q1", text = "Proceed?").replace("\"at\":100", "\"at\":$at").replace("\"session\":\"a1\"", "\"session\":\"$from\"")
+            f.file = f.dialogBoard("t1", new).replace("\"covers\"", "\"was\"")
+            f.push()
+            advanceTimeBy(300_000)
+            runCurrent()
+            assertEquals(listOf("Q1"), vm.now.asks.map { it.id }, case)
+            assertEquals(emptyList(), f.replies.filter { it.startsWith("Q1:") }, case)
+            if (what != "is taken") assertNotNull(vm.now.notice, case)
+            f.close(vm)
+            Dispatchers.resetMain()
+        }
+    }
+
     /** Whatever the board calls its questions, each keeps its answer: none is lost, sent twice or another's. */
     @Test
     fun numbersThatAreShuffledChangeNothing() = runTest {

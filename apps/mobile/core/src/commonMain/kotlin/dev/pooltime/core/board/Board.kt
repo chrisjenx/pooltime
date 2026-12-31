@@ -68,10 +68,10 @@ data class Board(
 
     /**
      * Whether [q] is what [ref] answers. A dialog's question is known by its words there, whatever
-     * number the board gives it; by that number too only while the board names no dialog for it.
+     * number the board gives it. While the board names no dialog for it, it has to be the same in all.
      */
     fun same(ref: BoardRef, q: BoardQuestion): Boolean =
-        if (ref.dialog == null) ref.sameAs(q) else q.text == ref.asked && (dialogOf(q)?.let { it == ref.dialog } ?: (q.id == ref.question))
+        if (ref.dialog == null) ref.sameAs(q) else q.text == ref.asked && (dialogOf(q)?.let { it == ref.dialog } ?: (ref.sameAs(q) && q.from?.session == ref.asker))
 
     /** The open question that [ref] answers, or that stands in its place under the same id; one of a dialog has no such place. */
     fun find(ref: BoardRef): BoardQuestion? = if (ref.dialog == null) open(ref.question) else questions.firstOrNull { it.open && same(ref, it) }
