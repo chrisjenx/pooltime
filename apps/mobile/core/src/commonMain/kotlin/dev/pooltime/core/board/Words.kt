@@ -61,6 +61,9 @@ private fun turnedAway(item: BoardItem, name: String): String = "${askerOf(item.
 /** Said of a question that its owner sees less of than the session wrote; null when all of it shows. */
 fun hiddenLine(q: BoardQuestion): String? = if (q.hides) "••• hides what looks like a key or password" else null
 
+/** Said of an answer that can't go to the session that asks [q] as it is, while others can: [name] passes it on. */
+fun throughLine(q: BoardQuestion, name: String): String = "Goes through $name: ${askerOf(q)} may ask you again"
+
 /** When [s] reads what it was sent, as far as its row tells; null for one that is quiet, or that nothing is known of now. */
 fun readsWhen(s: FleetSession?): String? = when {
     s == null -> null
@@ -95,6 +98,7 @@ fun noticeLine(n: BoardNotice): String {
         Dropped.Closed -> "$what, the app was closed first: $asked"
         Dropped.NotKept -> "$what, this phone's storage is full: $asked"
         Dropped.Before -> "$what, your answer before it may have arrived: $asked"
+        Dropped.WentOn -> "$what, the session has gone on since: $asked"
         Dropped.Options -> "$kept. The answers to this have changed: $asked"
     }
 }

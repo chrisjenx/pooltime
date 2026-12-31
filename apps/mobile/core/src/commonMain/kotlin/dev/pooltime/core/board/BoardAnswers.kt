@@ -3,9 +3,12 @@ package dev.pooltime.core.board
 import dev.pooltime.core.drafts.Draft
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
+import dev.pooltime.core.outbox.After
 import dev.pooltime.core.outbox.BoardRef
+import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.sessions.FOLLOW_GRACE_MS
 import dev.pooltime.core.sessions.isQuiet
+import dev.pooltime.core.sessions.runningTurn
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -70,9 +73,11 @@ data class BoardAnswer(
     val read: Boolean = false,
     /** [AnswerStep.Waiting] here for the other questions of its dialog: nothing of it is in the outbox yet. */
     val rest: Boolean = false,
+    /** Unix ms it was first sent, when that may have arrived and it goes again. */
+    val tried: Long? = null,
 ) {
     /** It goes to the session that asked, not to the board's. */
-    val straight: Boolean get() = to.dialog != null
+    val straight: Boolean get() = to.straight
 
     val question: String get() = to.question
 
@@ -82,17 +87,17 @@ data class BoardAnswer(
     /** Given and not known to have failed: the question needs nothing from its owner now. */
     val underWay: Boolean get() = step != AnswerStep.Unsure && step != AnswerStep.Failed
 
-    /** The owner may have it sent again: the session is not known to have it. What an asker took is over: its dialog takes one answer. */
+    /** The owner may have it sent again: the session is not known to have it. What an asker took is over: its dialog, or its message, takes one answer. */
     val mayGoAgain: Boolean get() = !underWay || (step == AnswerStep.NotSeen && !straight)
 
     /** The session has it, or may. */
     val mayBeThere: Boolean get() = maybe || step == AnswerStep.Sent || step == AnswerStep.AtMachine || step == AnswerStep.NotSeen || step == AnswerStep.Unsure
 }
 
-/** Words typed for a question, one of [dialog]'s where the board named that: they stand in no other's field. */
+/** Words typed for a question, and what that is known by under any number ([Board.waitOf], [dialog]), where the board said: they stand in no other's field. */
 @Serializable
 data class Typed(val question: String, val asked: String, val at: Long? = null, val words: String, val dialog: String? = null) {
-    /** [on]: the dialog that [q] is of now. */
+    /** [on]: what [q] is known by now. */
     fun isFor(q: BoardQuestion, on: String?) = q.text == asked && ((dialog != null && dialog == on) || (q.id == question && q.at == at))
 }
 
@@ -100,9 +105,9 @@ data class Typed(val question: String, val asked: String, val at: Long? = null, 
 @Serializable
 data class Unsent(val question: String, val asked: String, val words: String)
 
-/** Why an answer was not sent: its question went, or is another now, or takes other answers now; the app was closed first, or it couldn't be kept; or the one before it may be there, and it could only go another way. */
+/** Why an answer was not sent: its question went, or is another now, or takes other answers now; the app was closed first, or it couldn't be kept; the one before it may be there, and it could only go another way; or the session it was for went on before it left. */
 @Serializable
-enum class Dropped { Gone, Changed, Options, Closed, NotKept, Before }
+enum class Dropped { Gone, Changed, Options, Closed, NotKept, Before, WentOn }
 
 /** An answer that was given and not sent: its owner is told until they have seen it. */
 @Serializable
@@ -140,6 +145,10 @@ data class SessionAnswers(
  * whatever the board's own session does: the machine there holds it against what was shown. A dialog
  * takes one answer to all its questions, so each waits here until they all have one ([gather]).
  *
+ * What another session asked in its text is answered with its owner's next message there, and only
+ * with one that they saw finished, under all that the session said last ([finish]). It is for that
+ * message of the session alone: once that isn't its last any more, nothing goes.
+ *
  * Boards are known by their session's job ([boardKey]). Everything here runs on one thread
  * ([scope]'s, the main one), as the drafts do.
  */
@@ -149,6 +158,7 @@ class BoardAnswers(
     private val reader: BoardReader,
     private val drafts: DraftStore,
     private val scope: CoroutineScope,
+    private val last: LastSaid,
     private val clock: () -> Long = ::nowMs,
     /** Counts ms, whatever the wall clock does. */
     private val ticks: () -> Long = TimeSource.Monotonic.markNow().let { { it.elapsedNow().inWholeMilliseconds } },
@@ -166,6 +176,9 @@ class BoardAnswers(
     /** For each board and dialog that answers wait for here, since when ([ticks]) its session can't be reached though the fleet is known. */
     private val strays = HashMap<String, Long>()
 
+    /** For each question of a session that took an answer to its text: which reading of what it said last tells whether it is that one ([LastSaid.ask]). */
+    private val asked = HashMap<String, Int>()
+
     init {
         sender.connect(mayGo = ::mayGo, onShown = ::shown)
         reader.needed = { sender.waiting().mapTo(HashSet()) { it.board } + states.filterValues { s -> s.value.holding != null || s.value.answers.any { it.rest } }.keys }
@@ -173,6 +186,7 @@ class BoardAnswers(
             settle(key)
             sender.recheck()
         }
+        last.onRead = { states.keys.toList().forEach(::settle) }
         scope.launch {
             // What waits here, and what no board asks again, counts before its screen opens.
             for (key in drafts.keys()) {
@@ -182,6 +196,8 @@ class BoardAnswers(
                 if (board in states) change(board) { s -> s.copy(took = s.took.filter(::recent)) }
             }
             sender.changes.collect {
+                // What one says when it is done is another thing, whatever its row looks like then.
+                for (id in last.sessions) if (sender.session(id)?.let(::busy) == true) last.stale(id)
                 (states.keys + sender.waiting().map { it.board }).forEach(::settle)
                 reader.look()
             }
@@ -195,10 +211,13 @@ class BoardAnswers(
     private fun mayGo(ref: BoardRef): Boolean {
         val given = states[ref.board]?.value?.of(ref)
         if (given != null && (given.to.answer != ref.answer || given.step == AnswerStep.Holding)) return false
-        // Its own dialog is what counts, not whether someone keeps the board: only a list that no longer asks it stops it.
-        if (ref.dialog != null) return reader.known(ref.board)?.asks(ref) != false
+        // Its own dialog or message is what counts, not whether someone keeps the board: only a list that no longer asks it stops it.
+        if (ref.straight) return reader.known(ref.board)?.asks(ref) != false
         return reader.current(ref.board)?.asks(ref) == true
     }
+
+    /** What a session said last was read ([said]). */
+    val heard: StateFlow<Int> get() = last.changes
 
     fun of(board: String): StateFlow<SessionAnswers> {
         if (board !in states) settle(board)
@@ -233,7 +252,11 @@ class BoardAnswers(
      * may have that, and then its owner is told of [a] apart ([notices]).
      */
     private fun notSent(a: BoardAnswer, why: Dropped, notices: MutableList<BoardNotice>): BoardAnswer {
-        val said = if (why == Dropped.Closed) CLOSED_FIRST else NOT_KEPT
+        val said = when (why) {
+            Dropped.Closed -> CLOSED_FIRST
+            Dropped.WentOn -> sender.goneOn(a.to.asker?.let(sender::session)?.name.orEmpty())
+            else -> NOT_KEPT
+        }
         val before = a.before?.let(::located)
         val failed = a.copy(step = AnswerStep.Failed, at = clock(), why = said, maybe = false, before = null, rest = false)
         if (before == null) return if (a.maybe) failed.copy(step = AnswerStep.Unsure, maybe = true) else failed
@@ -327,12 +350,12 @@ class BoardAnswers(
     private fun given(board: String, q: BoardQuestion): BoardAnswer? = reader.known(board)?.let { state(board).value.of(it, q) }
 
     /** The words typed for [q], as they are now. */
-    fun words(board: String, q: BoardQuestion): String = state(board).value.typed.firstOrNull { it.isFor(q, reader.known(board)?.dialogOf(q)) }?.words.orEmpty()
+    fun words(board: String, q: BoardQuestion): String = state(board).value.typed.firstOrNull { it.isFor(q, reader.known(board)?.waitOf(q)) }?.words.orEmpty()
 
     /** Written a moment later, as every draft is. */
     fun type(board: String, q: BoardQuestion, words: String) {
         val s = state(board)
-        val dialog = reader.known(board)?.dialogOf(q)
+        val dialog = reader.known(board)?.waitOf(q)
         s.value = s.value.copy(typed = s.value.typed.filterNot { it.isFor(q, dialog) } + listOfNotNull(Typed(q.id, q.text, q.at, words, dialog).takeIf { words.isNotEmpty() }))
         store(board, s.value)
     }
@@ -346,6 +369,77 @@ class BoardAnswers(
         if (words.isBlank()) return false
         type(board, q, words)
         return give(board, aim(BoardRef(board, newId(), q.id, q.text, q.at, q.look, words = words.trim(), send = q.reply(words)), q))
+    }
+
+    /**
+     * The session that waits with [q] in its text, where an answer can go to it from here: one of the
+     * board's own profile, of which this is the only open question, and that asks in no other way.
+     */
+    private fun asker(board: String, q: BoardQuestion): FleetSession? = inText(board, q)?.takeUnless(::busy)
+
+    /** That session, whatever it does now. */
+    private fun inText(board: String, q: BoardQuestion): FleetSession? {
+        val newest = reader.known(board) ?: return null
+        val id = q.from?.session?.ifBlank { null } ?: return null
+        val s = reader.session(board)?.let { sender.inText(it, id) } ?: return null
+        fun its(x: String?) = x == s.sessionId || x in s.otherIds
+        val named = newest.texts.any(::its) && newest.covers.none { its(it.session) }
+        return s.takeIf { q.open && named && newest.questions.count { it.open && its(it.from?.session) } == 1 && sender.there(s) }
+    }
+
+    /** [s] does not wait with what it said last: it works, or stands at a dialog or a permission. */
+    private fun busy(s: FleetSession): Boolean = runningTurn(s) || s.dialogHook != null || s.dialog != null || s.dialogs || s.promptHooks.isNotEmpty()
+
+    /** What the session said last that asks [q] in its text, where an answer can go to just that. */
+    fun said(board: String, q: BoardQuestion): SaidLast? {
+        val s = asker(board, q) ?: return null
+        val read = last.of(s.sessionId) ?: return null
+        return read.last?.let { m -> read.line?.let { SaidLast(q.from!!.session, m.id, m.text, it) } }
+    }
+
+    /** That isn't known yet, and is in a moment. */
+    fun reading(board: String, q: BoardQuestion): Boolean = asker(board, q)?.let { last.reading(it.sessionId) } == true
+
+    /** [q] is shown: read what its session said last, where it asks in its text. [now]: also when nothing says that it changed. False when it doesn't. */
+    fun look(board: String, q: BoardQuestion, now: Boolean = false): Boolean {
+        val s = inText(board, q) ?: return false
+        if (busy(s)) return false
+        last.look(s, now && !last.reading(s.sessionId))
+        return true
+    }
+
+    /** The finished message that answers [q] with [option] or [words], for its owner to see before they [send] it; null when that answer goes no such way. */
+    fun finish(board: String, q: BoardQuestion, option: BoardOption?, words: String?): Finished? {
+        val said = said(board, q) ?: return null
+        if (if (option != null) !picksFrom(said, q, option) else !sayable(words.orEmpty())) return null
+        val send = if (option != null) q.reply(option) else q.reply(words.orEmpty())
+        val ref = BoardRef(board, newId(), q.id, q.text, q.at, q.look, option = option?.label, words = words?.trim().takeIf { option == null }, send = send, asker = said.asker, after = After(said.id, said.line))
+        return Finished(ref, said.text)
+    }
+
+    /** Give the answer that its owner saw [finished], as it was then. */
+    fun send(board: String, finished: Finished): Boolean {
+        val ref = finished.answer
+        // The number it has on the board by now; what goes is the same.
+        return give(board, reader.known(board)?.find(ref)?.let { ref.under(it) } ?: ref)
+    }
+
+    /** The session that [ref] is for has gone on since it said what that answers. */
+    fun gone(ref: BoardRef): Boolean {
+        val after = ref.after ?: return false
+        val s = ref.asker?.let(sender::session)?.takeIf(sender::there) ?: return false
+        return busy(s) || last.of(s.sessionId)?.let { it.last?.id != after.id } == true
+    }
+
+    /** What is held for a session that has gone on doesn't go. */
+    private fun stopGone(board: String) {
+        val a = state(board).value.holding?.takeIf { it.to.after != null } ?: return
+        a.to.asker?.let(sender::session)?.takeIf { sender.there(it) && !busy(it) }?.let { last.look(it) }
+        if (!gone(a.to)) return
+        timers.remove(board)?.cancel()
+        val notices = state(board).value.notices.toMutableList()
+        val left = notSent(a, Dropped.WentOn, notices)
+        change(board) { s -> s.without(a).with(left).copy(notices = notices.distinct()) }
     }
 
     /** Whether an answer to [q] goes straight to the session that asks, also while the board's own is away. */
@@ -370,11 +464,12 @@ class BoardAnswers(
     private fun aim(ref: BoardRef, q: BoardQuestion): BoardRef {
         val dialog = dialogOf(ref.board, q)
         // It may be there already: no other way, or it would arrive twice.
-        val before = given(ref.board, q)?.let(::located)?.takeIf { it.straight && it.mayBeThere }?.to
+        val before = given(ref.board, q)?.let(::located)?.takeIf { it.to.dialog != null && it.mayBeThere }?.to
         return when {
-            dialog != null -> ref.copy(dialog = dialog, asker = q.from?.session, shown = q.shown, through = false)
-            before != null -> ref.copy(dialog = before.dialog, asker = before.asker, shown = q.shown)
-            else -> ref.copy(dialog = null, asker = null, shown = null)
+            dialog != null -> ref.copy(dialog = dialog, asker = q.from?.session, shown = q.shown, through = false, after = null)
+            before != null -> ref.copy(dialog = before.dialog, asker = before.asker, shown = q.shown, after = null)
+            // Into its text it goes only as its owner saw it finished ([send]).
+            else -> ref.copy(dialog = null, asker = null, shown = null, after = null)
         }
     }
 
@@ -384,15 +479,21 @@ class BoardAnswers(
         val now = state(board).value.of(ref)?.let(::located)
         // A second tap, or an answer on its way: not another one.
         if (now != null && now.underWay && !asksAgain(board, now)) return false
+        if (now?.to?.after != null && now.mayBeThere && !ref.straight) {
+            // What may be there already doesn't go another way.
+            change(board) { it.copy(notices = (it.notices + BoardNotice(ref.question, ref.asked, ref.option ?: ref.words.orEmpty(), ref.words != null, Dropped.Before)).distinct()) }
+            return false
+        }
         return hold(board, BoardAnswer(ref, before = now))
     }
 
     /** Send again the answer to [q], as its owner reads that now: one that failed, or that the session does not seem to have. */
     fun again(board: String, q: BoardQuestion): Boolean {
         val a = given(board, q)?.let(::located)?.takeIf { it.mayGoAgain } ?: return false
-        val to = aim(a.to.under(q), q)
+        // The very message that may have arrived: its owner saw it finished, and its machine knows it.
+        val to = if (a.to.after != null && a.mayBeThere) a.to.under(q) else aim(a.to.under(q), q)
         // Another way it is another answer: what is known of one, or kept of it to send, says nothing of the other.
-        if (a.to.dialog != to.dialog) return hold(board, BoardAnswer(to.copy(answer = newId()), rows = a.rows, before = a))
+        if (a.to.wait != to.wait) return hold(board, BoardAnswer(to.copy(answer = newId()), rows = a.rows, before = a))
         return hold(board, a.copy(to = to, why = null, maybe = a.maybe || a.step != AnswerStep.Failed, before = a))
     }
 
@@ -459,8 +560,10 @@ class BoardAnswers(
         if (a.straight) {
             // An earlier try of it, or what it takes the place of.
             val before = a.before?.let(::located)
+            // Its machine looks for the same message, as old as it is.
+            val tried = before?.takeIf { it.to.answer == a.to.answer && it.mayBeThere }?.let { sender.firstTry(it.to.answer) ?: it.tried }
             before?.let { release(board, it.to.answer) }
-            put(board, a.copy(step = AnswerStep.Waiting, rest = true, at = clock(), why = null, before = before?.takeIf { it.straight && it.mayBeThere && it.to.answer != a.to.answer }))
+            put(board, a.copy(tried = tried, step = AnswerStep.Waiting, rest = true, at = clock(), why = null, before = before?.takeIf { it.straight && it.mayBeThere && it.to.answer != a.to.answer }))
             settle(board)
             reader.look()
             return
@@ -495,13 +598,15 @@ class BoardAnswers(
     private fun gather(board: String) {
         for (a in state(board).value.answers) if (sender.turnedAway(a.to.answer)) through(board, sender.together(a.to.answer), refused = true)
         val waits = state(board).value.answers.filter { it.rest }
-        strays.keys.removeAll { key -> key.startsWith("$board ") && waits.none { key == "$board ${it.to.dialog}" } }
+        strays.keys.removeAll { key -> key.startsWith("$board ") && waits.none { key == "$board ${it.to.wait}" } }
         if (waits.isEmpty()) return
         val newest = reader.known(board) ?: return
-        for ((dialog, its) in waits.groupBy { it.to.dialog.orEmpty() }) {
-            val all = newest.questionsOf(dialog)
+        for ((dialog, its) in waits.groupBy { it.to.wait.orEmpty() }) {
+            // A message has one question, and one answer.
+            val inText = its.first().to.after != null
+            val all = if (inText) listOfNotNull(newest.find(its.first().to)) else newest.questionsOf(dialog)
             if (its.any { a -> newest.find(a.to) == null }) continue // [settle] says what becomes of it.
-            val asker = its.first().to.asker?.let { reader.session(board)?.let { s -> sender.straight(s, it) } }
+            val asker = its.first().to.asker?.let { reader.session(board)?.let { s -> if (inText) sender.inText(s, it) else sender.straight(s, it) } }
             val now = state(board).value
             val missing = all.filter { q -> its.none { newest.same(it.to, q) } }
             // The board names no dialog for it any more, or several.
@@ -522,7 +627,7 @@ class BoardAnswers(
                 else -> {
                     val order = all.mapNotNull { q -> its.firstOrNull { newest.same(it.to, q) } }
                     try {
-                        sender.sendStraight(asker, order.map { it.to }, order.any { unsure(it) != null })
+                        sender.sendStraight(asker, order.map { it.to }, order.any { unsure(it) != null }, order.firstNotNullOfOrNull { it.tried })
                     } catch (e: Exception) {
                         order.forEach { notKept(board, it.copy(rest = false)) }
                         continue
@@ -561,7 +666,7 @@ class BoardAnswers(
             // The board's session knows the question by the number it has there now.
             val now = newest?.find(ref)?.let { ref.under(it) } ?: ref
             // Another id: nobody takes what is known of the first for this one.
-            val to = now.copy(answer = newId(), dialog = null, asker = null, shown = null, through = refused)
+            val to = now.copy(answer = newId(), dialog = null, asker = null, shown = null, after = null, through = refused)
             val out = a.copy(to = to, step = AnswerStep.Sending, at = clock(), why = null, maybe = false, rest = false, before = null)
             if (session == null) {
                 change(board) { it.without(a).with(out.copy(step = AnswerStep.Failed, why = "the session is gone")) }
@@ -588,6 +693,7 @@ class BoardAnswers(
      * isn't, and its owner is told. Words typed for a question that went are kept as [Unsent].
      */
     private fun settle(board: String) {
+        stopGone(board)
         compare(board)
         gather(board)
     }
@@ -647,7 +753,7 @@ class BoardAnswers(
         val unsent = now.unsent.toMutableList()
         val typed = now.typed.filter { t ->
             val q = newest.open(t.question)
-            val asked = newest.questions.any { it.open && t.isFor(it, newest.dialogOf(it)) }
+            val asked = newest.questions.any { it.open && t.isFor(it, newest.waitOf(it)) }
             // Without a board there is no list to keep them in: they stay as they are.
             if (gone || asked || (q == null && newest.mayHide(t.question))) return@filter true
             // What the session has isn't unsent.
@@ -680,15 +786,24 @@ class BoardAnswers(
 
     /** This answer to [q] as the board has that now: its number, what there is to see, and the reply that says it there. */
     private fun BoardRef.under(q: BoardQuestion) =
-        copy(question = q.id, at = q.at, look = q.look, send = if (option == null) q.reply(words.orEmpty()) else q.options.firstOrNull { it.label == option }?.let(q::reply) ?: send)
+        copy(question = q.id, asked = q.text, at = q.at, look = q.look, send = if (option == null) q.reply(words.orEmpty()) else q.options.firstOrNull { it.label == option }?.let(q::reply) ?: send)
 
     /** What [newest] asks though the session that asks has its answer from here, given on this board or another. */
     private fun adopt(board: String, newest: Board) {
         val taken = states.values.flatMap { s -> s.value.answers.map(::located) + s.value.took }.filter { it.asTaken }
         for (q in newest.questions) {
             val dialog = newest.dialogOf(q)
-            if (!q.open || dialog == null || given(board, q)?.underWay == true) continue
-            val a = taken.firstOrNull { it.to.dialog == dialog && it.to.shown == q.shown } ?: continue
+            if (!q.open || given(board, q)?.underWay == true) continue
+            val a = (if (dialog != null) taken.firstOrNull { it.to.dialog == dialog && it.to.shown == q.shown } else {
+                // Known by the session and its message, whatever words the board has for it now.
+                val s = inText(board, q) ?: continue
+                val its = taken.filter { it.to.after != null && it.to.asker?.let(sender::session)?.sessionId == s.sessionId }
+                if (its.isEmpty()) continue
+                // Only by what it said last since this question is here: what was read before may be older than the question.
+                val since = asked.getOrPut("$board ${q.id}@${q.at}:${q.text}") { last.ask(s) }
+                val id = last.since(s.sessionId, since)?.last?.id
+                its.firstOrNull { it.to.after?.id == id }?.let { it.copy(to = it.to.copy(asker = q.from?.session)) }
+            }) ?: continue
             put(board, a.copy(to = a.to.under(q).copy(board = board), before = null))
         }
     }
@@ -712,6 +827,8 @@ class BoardAnswers(
         (timers.values + looks.values).forEach { it.cancel() }
         timers.clear()
         looks.clear()
+        last.clear()
+        asked.clear()
         strays.clear()
         states.clear()
     }

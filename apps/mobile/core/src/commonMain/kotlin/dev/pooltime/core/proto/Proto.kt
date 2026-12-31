@@ -743,7 +743,16 @@ data class CommandResult(
     val rewind: RewindOutcome? = null,
     /** A model change's answer: `applied`, `next_start` or `after_turn` ([ModelChange]). */
     @SerialName("model_change") val modelChange: String? = null,
+    val peek: Peek? = null,
 )
+
+/** What a session shows right now, as far as this app asks for it (`types::Peek`). */
+@Serializable
+data class Peek(val last: LastMessage? = null)
+
+/** A session's last message whole, by the id of its last row in the transcript (`types::LastMessage`). */
+@Serializable
+data class LastMessage(val id: String = "", val text: String = "")
 
 @Serializable
 data class CommandOutcome(
@@ -779,6 +788,9 @@ object Capability {
 
     /** The machine holds an answer's `shown` against its dialog. */
     const val SHOWN_ANSWERS = "shown_answers"
+
+    /** Takes an answer to what a session asked in its text, while that is the last thing it said. Only where the server lists it too. */
+    const val REPLY_AFTER = "reply_after"
     const val IMAGES = "images"
     const val REWIND = "rewind"
     /** Opens tunnels to the ports its sessions listen on. */

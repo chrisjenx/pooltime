@@ -11,8 +11,10 @@ import dev.pooltime.core.outbox.WaitsOn
 import dev.pooltime.core.outbox.Why
 import dev.pooltime.core.outbox.deliveryOf
 import dev.pooltime.core.outbox.heldByQuestion
+import dev.pooltime.core.outbox.takesAfter
 import dev.pooltime.core.outbox.takesShown
 import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.SessionsState
 import dev.pooltime.core.sessions.offlineMark
@@ -50,20 +52,45 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
      * straight into a dialog of it: another session of the same profile, on a machine and a server
      * that hold the answer against what was shown.
      */
-    fun straight(keeper: FleetSession, asker: String): FleetSession? {
+    fun straight(keeper: FleetSession, asker: String): FleetSession? = beside(keeper, asker, ::takesShown)
+
+    /** The same for an answer to what [asker] asked in its text. */
+    fun inText(keeper: FleetSession, asker: String): FleetSession? = beside(keeper, asker, ::takesAfter)
+
+    private fun beside(keeper: FleetSession, asker: String, takes: (Snapshot, FleetSession) -> Boolean): FleetSession? {
         val snap = fleet.value.snapshot ?: return null
-        val s = (snap.sessions + snap.offlineSessions).let { all -> all.firstOrNull { it.sessionId == asker } ?: all.firstOrNull { asker in it.otherIds } }
-        return s?.takeIf { it.sessionId != keeper.sessionId && it.profile != null && it.profile == keeper.profile && takesShown(snap, it) }
+        return find(asker, snap)?.takeIf { it.sessionId != keeper.sessionId && it.profile != null && it.profile == keeper.profile && takes(snap, it) }
     }
+
+    /** Session [id], by any id it goes by, as the fleet lists it. */
+    fun session(id: String): FleetSession? = fleet.value.snapshot?.let { find(id, it) }
+
+    private fun find(id: String, snap: Snapshot): FleetSession? =
+        (snap.sessions + snap.offlineSessions).let { all -> all.firstOrNull { it.sessionId == id } ?: all.firstOrNull { id in it.otherIds } }
+
+    /** Whether [s] is there to be asked: its machine is not away, and what is known of it is current. */
+    fun there(s: FleetSession): Boolean = fresh() && offlineMark(fleet.value.snapshot, s.sessionId) == null
 
     /** What is known of the fleet is the server's, and current. */
     fun fresh(): Boolean = fleet.value.let { it.link == Link.Live && !it.cached }
 
-    /** Keep the answers [refs] to all the questions of one dialog of [asker], in its order, and send them there as one. [maybe]: an earlier try may have arrived. Throws when they can't be kept. */
-    fun sendStraight(asker: FleetSession, refs: List<BoardRef>, maybe: Boolean) {
+    /** Keep the answers [refs] to all the questions of one dialog of [asker], in its order, and send them there as one. [maybe]: an earlier try may have arrived, first sent at [tried]. Throws when they can't be kept. */
+    fun sendStraight(asker: FleetSession, refs: List<BoardRef>, maybe: Boolean, tried: Long? = null) {
         val one = refs.first()
         val at = clock()
         fun said(r: BoardRef) = r.option ?: r.words.orEmpty()
+        val after = one.after
+        if (after != null) {
+            // Its machine puts the same text together, so its conversation shows this message as any other.
+            outbox.add(
+                OutMessage(
+                    // Given again it is the same message there: under another id it would be a second answer.
+                    one.answer, asker.sessionId, asker.jobId, asker.name, messageOf(after, said(one)), createdAt = at, firstTry = (tried ?: at).takeIf { maybe }, maybe = maybe,
+                    answers = listOf(DialogAnswer(after.line, listOfNotNull(one.option), one.words)), board = one, follows = after,
+                ),
+            )
+            return
+        }
         outbox.add(
             OutMessage(
                 outbox.id(), asker.sessionId, asker.jobId, asker.name, refs.singleOrNull()?.let(::said) ?: refs.joinToString("\n") { "${it.asked} ${said(it)}" },
@@ -83,7 +110,7 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
     /** Send answer [ref] again; false when no message of it is kept. Throws when it can't be kept. */
     fun again(ref: BoardRef, known: Set<String>): Boolean {
         // One for the session that asked stays one for it ([Outbox.again]).
-        outbox.again((find(ref.answer)?.takeIf { it.shown.isEmpty() } ?: return false).id, known, board = ref)
+        outbox.again((find(ref.answer)?.takeIf { !it.checked } ?: return false).id, known, board = ref)
         return true
     }
 
@@ -92,6 +119,9 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
 
     /** Whether answer [id] is kept and surely never left this device. */
     fun unsent(id: String): Boolean = find(id)?.let { !it.maybe && (it.state == OutState.Waiting || it.state == OutState.Refused) } == true
+
+    /** When answer [id] was first sent, where that may have arrived (Unix ms). */
+    fun firstTry(id: String): Long? = find(id)?.firstTry
 
     /** Whether answer [id] would go by itself. */
     fun waiting(id: String): Boolean = find(id)?.state == OutState.Waiting
@@ -133,7 +163,7 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
             })
             is Delivery.Refused -> when (val why = d.why) {
                 Why.Gone -> "the session is gone"
-                Why.QuestionOver, Why.NotAsked -> "it moved on"
+                Why.QuestionOver, Why.NotAsked -> if (m.follows != null) goneOn(m.name) else "it moved on"
                 is Why.Said -> why.text
             }.let { Where(AnswerStep.Failed, it, maybe = m.maybe) }
             is Delivery.Unsure -> Where(AnswerStep.Unsure, maybe = true)
@@ -145,6 +175,9 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
             }
         }
     }
+
+    /** Why an answer to what session [name] said last didn't go: that isn't the last any more. */
+    fun goneOn(name: String): String = "${name.ifBlank { "the session" }} has gone on since"
 
     /** The newest message of answer [id]: sent again it is another one. */
     private fun find(id: String): OutMessage? = outbox.messages.value.lastOrNull { m -> m.refs.any { it.answer == id } }

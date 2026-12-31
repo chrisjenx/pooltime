@@ -11,15 +11,19 @@ import dev.pooltime.core.board.BoardOption
 import dev.pooltime.core.board.BoardPicture
 import dev.pooltime.core.board.BoardQuestion
 import dev.pooltime.core.board.Boards
+import dev.pooltime.core.board.Finished
 import dev.pooltime.core.board.PictureKey
 import dev.pooltime.core.board.PictureSource
 import dev.pooltime.core.board.PictureState
+import dev.pooltime.core.board.SaidLast
 import dev.pooltime.core.board.SessionAnswers
 import dev.pooltime.core.board.Unsent
 import dev.pooltime.core.board.boardKey
 import dev.pooltime.core.board.boardOf
 import dev.pooltime.core.board.noticeLine
+import dev.pooltime.core.board.picksFrom
 import dev.pooltime.core.board.readsWhen
+import dev.pooltime.core.board.sayable
 import dev.pooltime.core.prompt.PromptStep
 import dev.pooltime.core.prompt.Prompts
 import dev.pooltime.core.prompt.SessionPrompts
@@ -114,7 +118,20 @@ data class BoardUi(
     val machine: String = "",
     /** The last answer to a permission prompt that a session took, for a while. */
     val taken: PromptAt? = null,
+    /** What the session that asks [current] in its text said last: an answer can go to just that. */
+    val said: SaidLast? = null,
+    /** The finished answer to [current], for its owner to send or not. */
+    val finished: Finished? = null,
+    /** They answered [current], and what its session said last is on its way: then [finished] shows. */
+    val finishing: Boolean = false,
 ) {
+    /** Picking [option] of [current] goes through the board's session, though an answer can go to the one that asks. */
+    fun through(option: BoardOption): Boolean = said != null && current?.question?.let { !picksFrom(said, it, option) } == true
+
+    /** So do [words]. */
+    fun through(words: String): Boolean = said != null && words.isNotBlank() && !sayable(words)
+
+
     val asks: List<BoardItem> get() = items.filter { it.waits }
 
     /** How many need an answer; what the row says until the list is read. */
@@ -176,6 +193,14 @@ class BoardViewModel(
     private var restored = false
     private var later: Job? = null
 
+    /** What [BoardUi.finished] shows, and since when ([ticks]). */
+    private var finished: Finished? = null
+    private var finishedAt = 0L
+
+    /** An answer they gave before it was known what the session that asks said last. */
+    private class Tap(val q: BoardQuestion, val option: BoardOption?, val words: String?)
+    private var tap: Tap? = null
+
     /** The sessions it looks after, each with its prompts' follower. */
     private val managed = HashMap<String, Job>()
 
@@ -202,7 +227,7 @@ class BoardViewModel(
         key = next
         board = null
         reader.watch(key)
-        following = viewModelScope.launch { merge(reader.reading(key), answers.of(key)).collect { refresh() } }
+        following = viewModelScope.launch { merge(reader.reading(key), answers.of(key), answers.heard).collect { refresh() } }
     }
 
     private fun onFleet(s: SessionsState) {
@@ -330,6 +355,10 @@ class BoardViewModel(
         if (own) changed = null else if (shows != showing && shows != null) changed = ticks()
         showing = shows
         askLater(items)
+        val open = current?.question?.takeIf { current.stand == Stand.Asks }
+        open?.let { answers.look(key, it) }
+        keepFinished(open)
+        val said = open?.let { answers.said(key, it) }
         val info = boardOf(session)
         val snap = repo.state.value.snapshot
         val link = repo.state.value.link
@@ -343,7 +372,7 @@ class BoardViewModel(
             at = reading.at,
             error = reading.error,
             // Connecting is not offline: an answer waits its 5 seconds first.
-            offline = link is Link.Reconnecting || link is Link.Failed || (away && current?.question?.let { answers.straight(key, it) } != true),
+            offline = link is Link.Reconnecting || link is Link.Failed || (away && said == null && finished?.gone != false && current?.question?.let { answers.straight(key, it) } != true),
             away = away,
             notice = answers.of(key).value.notices.firstOrNull()?.let(::noticeLine) ?: notice,
             unread = board?.unread?.size ?: 0,
@@ -352,7 +381,22 @@ class BoardViewModel(
             machine = session?.machine.orEmpty(),
             taken = snap?.let(::listed).orEmpty().filter { it.sessionId in managed }
                 .mapNotNull { s -> prompts?.of(s.sessionId)?.value?.takeIf { it.taken != null }?.let { PromptAt(s, it) } }.maxByOrNull { it.prompts.taken!!.at },
+            said = said,
+            finished = finished,
+            finishing = tap != null,
         )
+        tap?.takeIf { open != null && !answers.reading(key, open) }?.let {
+            tap = null
+            give(open!!, it.option, it.words, wait = false)
+        }
+    }
+
+    /** What they see finished stays as it is while [open], the question shown, is the one it answers. */
+    private fun keepFinished(open: BoardQuestion?) {
+        finished = finished?.let { f ->
+            f.takeIf { open != null && board?.find(f.answer)?.id == open.id && board?.asks(f.answer) == true }?.copy(gone = f.gone || answers.gone(f.answer))
+        }
+        tap = tap?.takeIf { it.q.id == open?.id && it.q == open }
     }
 
     /** Look again when the session has had an answer for so long that its owner is asked again. */
@@ -390,10 +434,52 @@ class BoardViewModel(
         items.getOrNull(at + by)?.let { select(it.id) }
     }
 
-    /** Answer [q] with [option]; false when that wasn't taken ([answered]). */
-    fun pick(q: BoardQuestion, option: BoardOption): Boolean = answered(q.id) { answers.pick(key, q, option) }
+    /** Answer [q] with [option]; false when that wasn't taken ([answered]), or not yet ([BoardUi.finished], [BoardUi.finishing]). */
+    fun pick(q: BoardQuestion, option: BoardOption): Boolean = !blocked() && give(q, option, null)
 
-    fun say(q: BoardQuestion, words: String): Boolean = words.isNotBlank() && answered(q.id) { answers.say(key, q, words) }
+    fun say(q: BoardQuestion, words: String): Boolean {
+        if (words.isBlank() || blocked()) return false
+        // What they typed is there again when they go back.
+        answers.type(key, q, words)
+        return give(q, null, words)
+    }
+
+    /** Nothing can go now, or the question came under their finger this very moment. */
+    private fun blocked(): Boolean = _ui.value.offline || changed?.let { ticks() - it < SETTLE_MS } == true
+
+    /** What answers a session's text is shown finished first, and only [send] gives it. */
+    private fun give(q: BoardQuestion, option: BoardOption?, words: String?, wait: Boolean = true): Boolean {
+        if (wait && answers.look(key, q, now = true) && answers.reading(key, q)) {
+            tap = Tap(q, option, words)
+            refresh()
+            return false
+        }
+        answers.finish(key, q, option, words)?.let {
+            finished = it
+            finishedAt = ticks()
+            refresh()
+            return false
+        }
+        // The board's own machine is away: only what goes past it can go.
+        if (_ui.value.away && !answers.straight(key, q)) return false
+        return answered(q.id) { if (option != null) answers.pick(key, q, option) else answers.say(key, q, words.orEmpty()) }
+    }
+
+    /** Send what is shown [BoardUi.finished]; false when it can't go (any more), or came up this very moment. */
+    fun send(): Boolean {
+        refresh()
+        val f = finished?.takeIf { !it.gone && ticks() - finishedAt >= SETTLE_MS && !blocked() } ?: return false
+        return answered(f.answer.question) {
+            answers.send(key, f).also { finished = null }
+        }
+    }
+
+    /** Back from what is shown finished to its question: nothing goes. */
+    fun back() {
+        finished = null
+        tap = null
+        refresh(own = true)
+    }
 
     /**
      * The next question shows at once, while this answer can still be taken back. False when it
@@ -401,7 +487,7 @@ class BoardViewModel(
      * came under their finger this very moment.
      */
     private fun answered(question: String, give: () -> Boolean): Boolean {
-        if (_ui.value.offline || changed?.let { ticks() - it < SETTLE_MS } == true) return false
+        if (blocked()) return false
         val order = _ui.value.items
         notice = null
         val taken = give()
@@ -429,6 +515,12 @@ class BoardViewModel(
         val q = item?.question ?: return false
         val typed = words(q).trim()
         val said = item.answer?.to?.words
+        // It surely isn't there, and what it answered may be over: they see what goes now.
+        if (item.stand == Stand.Asks && item.answer?.step == AnswerStep.Failed && !item.answer.maybe && answers.look(key, q)) {
+            val option = item.answer.to.option
+            if (option == null) return say(q, typed.ifEmpty { said.orEmpty() })
+            q.options.firstOrNull { it.label == option }?.let { return pick(q, it) }
+        }
         return if (item.stand == Stand.Asks && said != null && typed.isNotEmpty() && typed != said) say(q, typed)
         else answered(question) { answers.again(key, q) }
     }

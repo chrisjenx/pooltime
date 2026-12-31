@@ -40,6 +40,10 @@ data class DialogAnswer(
     val words: String? = null,
 )
 
+/** The last message of a session by its id, and the line of it that asks what is answered (`after::After`). */
+@Serializable
+data class After(val id: String, val line: String)
+
 /** A question of a dialog as its owner had it on screen, its texts whole and as they came (`dialog::Shown`). */
 @Serializable
 data class ShownQuestion(val question: String, val options: List<ShownOption> = emptyList())
@@ -78,9 +82,19 @@ data class BoardRef(
     val shown: ShownQuestion? = null,
     /** [asker] didn't take it, so it goes through the board's session. */
     val through: Boolean = false,
+    /** What session [asker] asked in its text: the answer goes there as its owner's next message, while that is still the last thing it said. */
+    val after: After? = null,
 ) {
+    /** It goes to the session that asked, not to the board's. */
+    val straight: Boolean get() = dialog != null || after != null
+
+    /** The wait of [asker] it is for: its dialog, or its message. */
+    val wait: String? get() = dialog ?: after?.id
+
     /** Whether both answer one question: a dialog's by its words there, any other by its id on the board. */
     fun sameQuestion(o: BoardRef): Boolean = when {
+        after != null && o.after != null -> asker == o.asker && (after.id == o.after.id || (asked == o.asked && at == o.at && (at != null || question == o.question)))
+        after != null || o.after != null -> asked == o.asked && (question == o.question || (at != null && at == o.at && dialog == null && o.dialog == null))
         dialog != null && o.dialog != null -> dialog == o.dialog && asked == o.asked
         dialog == null && o.dialog == null -> question == o.question
         else -> question == o.question && asked == o.asked
@@ -138,7 +152,12 @@ data class OutMessage(
     val also: List<BoardRef> = emptyList(),
     /** The questions of [dialog] as their owner saw them: it goes into that dialog, asking exactly this, or nowhere. */
     val shown: List<ShownQuestion> = emptyList(),
+    /** What its session said last and this answers: it goes while that is so, or nowhere. */
+    val follows: After? = null,
 ) {
+    /** The machine holds it against what its owner saw, so whatever its session does, it is for that machine to say whether it goes. */
+    val checked: Boolean get() = shown.isNotEmpty() || follows != null
+
     /** All that it answers on a board. */
     val refs: List<BoardRef> get() = listOfNotNull(board) + also
 }
