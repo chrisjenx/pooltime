@@ -1675,6 +1675,11 @@ impl Registry {
             .or_else(|| named(&self.offline_sessions(now), &[], id).cloned())
     }
 
+    /// The sessions of the machines that are there.
+    pub fn there(&self, now: Instant) -> Vec<FleetSession> {
+        self.sessions(now)
+    }
+
     /// An SSH connection `id` is open (shown in snapshots until [`Registry::ssh_closed`]).
     pub fn ssh_opened(&mut self, id: &str, info: crate::fleet::proto::SshSessionInfo) {
         self.ssh_sessions.insert(id.to_owned(), info);

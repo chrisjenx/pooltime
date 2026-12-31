@@ -916,9 +916,13 @@ pub struct SessionInfo {
     /// agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<bool>,
-    /// How often its conversation was compacted. 0 from an older agent.
+    /// How often its conversation was compacted, as its present transcript has it: one that went on in a
+    /// new file may have been more often. 0 from an older agent.
     #[serde(skip_serializing_if = "none_yet")]
     pub compacted: u32,
+    /// When it last was, in Unix milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compacted_at: Option<u64>,
     /// What it is for: the request on an assistant's list that names it. The server's to say: what an
     /// agent reports here is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1043,6 +1047,7 @@ impl Default for SessionInfo {
             only_shell: false,
             scheduled: None,
             compacted: 0,
+            compacted_at: None,
             job: None,
             pid: None,
             background: Default::default(),

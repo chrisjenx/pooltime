@@ -3426,12 +3426,15 @@ schedule, or for something it named (`waiting_on`). A notice says which request 
 what you wrote is not in it.
 
 **One session, one job.** What a session is for is the open request that names it, or else the one closed last. The fleet server says so
-to views and the app with each session (`job`). The assistant is told, once each, when such a session
+to views and the app with each session (`job`), unless the list is off. The assistant is told, once each, when such a session
 
-- has an open pull request that no request of the list links;
+- works on an open pull request that no request of the list links;
 - had its conversation cut down because it got too long (compacted), at each time;
-- works on 15 minutes after its request was closed;
-- stands among your own sessions, not tagged automated, though you never wrote in it. One whose tag you took off is left alone.
+- works on 15 minutes after its request was closed, and you wrote nothing in it since;
+- stands among your own sessions, not tagged automated, though you never wrote in it. That is only said in its first day, of a session
+  of the list's project that is newer than the list and whose machine sends what you write. One whose tag you took off is left alone.
+
+What holds for all news:
 
 - **Only while the list is `on`.** One that you paused or turned off is not told and not started, by this or by any other notice of
   pooltime's; what came up meanwhile it hears once it goes on. What its machine had fetched when you paused it may

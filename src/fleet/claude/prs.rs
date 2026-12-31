@@ -175,8 +175,9 @@ struct FileScan {
     crons: super::activity::CronTracker,
     /// Model API errors since the last output.
     stall: super::api_stall::ApiStall,
-    /// How often the conversation was compacted.
+    /// How often the conversation was compacted, and when it last was.
     compacted: u32,
+    compacted_at: Option<u64>,
     /// Who sent the newest prompt: `human` (the owner) or `peer` (another session).
     turn_origin: Option<&'static str>,
 }
@@ -345,6 +346,7 @@ impl PrScanner {
                 info.activity = Some(scan.stall.activity(since));
             }
             info.compacted = scan.compacted;
+            info.compacted_at = scan.compacted_at;
             info.turn_origin = scan.turn_origin.map(str::to_owned);
             if scan.urls.is_empty() {
                 continue;
@@ -557,7 +559,10 @@ impl FileScan {
                     } else {
                         self.crons.feed(&line);
                         self.stall.feed(&line, now);
-                        self.compacted += u32::from(super::transcript::is_compaction(&line));
+                        if super::transcript::is_compaction(&line) {
+                            self.compacted += 1;
+                            self.compacted_at = super::transcript::written_at(&line);
+                        }
                         if let Some(origin) = prompt_origin(&line) {
                             self.turn_origin = Some(origin);
                         }
@@ -757,7 +762,7 @@ mod tests {
     fn compactions_of_the_sessions_own_conversation_are_counted() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.jsonl");
-        let row = r#"{"type":"system","subtype":"compact_boundary","isSidechain":false}"#;
+        let row = r#"{"type":"system","subtype":"compact_boundary","isSidechain":false,"timestamp":"1970-01-01T00:00:07.000Z"}"#;
         let agents = row.replace("false", "true");
         let text = r#"{"type":"user","message":{"content":"say \"compact_boundary\""}}"#;
         let scanner = PrScanner::default();
@@ -766,6 +771,7 @@ mod tests {
             append(&path, &format!("{add}\n"));
             scanner.apply(dir.path(), &mut s);
             assert_eq!(s[0].0.compacted, want);
+            assert_eq!(s[0].0.compacted_at, (want > 0).then_some(7000));
         }
     }
 

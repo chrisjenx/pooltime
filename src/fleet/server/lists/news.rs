@@ -11,12 +11,12 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::{load, Head, ListError, ListStore, DAY};
 use crate::fleet::list::news::{
-    jobs, of_the_owner, pick, sessions_on, told, waits, Desk, Item, Kind, Seat, Since, Told, IDLE,
-    UNREAD,
+    jobs, links_to, of_the_owner, pick, sessions_on, told, waits, Desk, Item, Kind, Seat, Since,
+    Told, IDLE, UNREAD,
 };
 use crate::fleet::list::{Running, Whole};
 use crate::fleet::proto::{
-    ActivityKind, FleetSession, Job, SessionInfo, SessionState, SessionStatus, Snapshot,
+    capability, ActivityKind, FleetSession, Job, SessionInfo, SessionState, SessionStatus, Snapshot,
 };
 use crate::fleet::server::notices::{plain, send, NOT_FETCHED, NO_MESSAGES, WAIT};
 use crate::fleet::server::registry::Whereabouts;
@@ -50,6 +50,9 @@ pub(super) const TABLES: &str = "
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// How long what was told is kept: longer than it takes to be told again.
 const KEEP: u64 = 30 * DAY;
+/// Before what a [`Kind::Strays`] is about. Those are told once, so they are kept longer.
+const STRAYS: &str = "off:";
+const KEEP_STRAYS: u64 = 365 * DAY;
 /// The `which` of something that is over: the next one is news of its own.
 const OVER: &str = "over";
 /// How long news waits for an assistant that was stopped before its owner hears of it.
@@ -77,7 +80,10 @@ const WORKS: &str = "failed = CASE WHEN flag IN (?3, ?4) THEN failed ELSE 0 END,
 
 pub(super) fn sweep(tx: &Transaction<'_>, now: u64) -> Result<(), ListError> {
     let old = |keep: u64| now.saturating_sub(keep) as i64;
-    tx.execute("DELETE FROM list_news WHERE at < ?1", [old(KEEP)])?;
+    tx.execute(
+        "DELETE FROM list_news WHERE at < CASE WHEN about LIKE ?1 || '%' THEN ?2 ELSE ?3 END",
+        params![STRAYS, old(KEEP_STRAYS), old(KEEP)],
+    )?;
     tx.execute("DELETE FROM list_news_times WHERE at < ?1", [old(DAY)])?;
     Ok(())
 }
@@ -297,7 +303,7 @@ impl ListStore {
         let all = self.all()?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let mut out = HashMap::new();
+        let mut out: HashMap<String, (u64, Job)> = HashMap::new();
         for (head, _) in all.iter().filter(|(_, a)| a.running != Running::Off) {
             let Ok((_, l)) = load(&tx, &head.id) else {
                 continue;
@@ -308,10 +314,14 @@ impl ListStore {
                     request: format!("R{n}"),
                     title: l.requests[&n].title.clone(),
                 };
-                out.insert(session, job);
+                // On two lists: an open request before a closed one here too.
+                let last = l.requests[&n].closed_at.unwrap_or(u64::MAX);
+                if out.get(&session).is_none_or(|(held, _)| last > *held) {
+                    out.insert(session, (last, job));
+                }
             }
         }
-        Ok(out)
+        Ok(out.into_iter().map(|(s, (_, job))| (s, job)).collect())
     }
 
     /// The machine that last had `session`.
@@ -545,7 +555,7 @@ fn gather(
             line: format!("{}: its session \"{}\" {line}", of.join(", "), plain(&name)),
         });
     }
-    for (key, item) in strays(state, &o.list, mine, now) {
+    for (key, item) in strays(state, &o.head, &o.list, mine, now) {
         let since = since.of(&key, now);
         keys.insert(key);
         out.push(Item { since, ..item });
@@ -557,36 +567,56 @@ fn gather(
 /// The signs that sessions left the one job they are for, each with a key of its own.
 fn strays(
     state: &FleetState,
+    head: &Head,
     l: &Whole,
     mine: impl Fn(&str) -> bool,
     now: u64,
 ) -> Vec<(String, Item)> {
-    let mut out = Vec::new();
-    for (id, n) in jobs(l).into_iter().filter(|(id, _)| !mine(id)) {
-        let Some(s) = state.registry().listed(&id, Instant::now()) else {
+    let jobs = jobs(l);
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    // Once for all: there can be many of both.
+    let there: Vec<_> = {
+        let reg = state.registry();
+        let all = reg.there(Instant::now()).into_iter();
+        all.map(|s| {
+            let sends = reg.has_capability(&s.machine, capability::OWNER_WORDS);
+            (s.info, sends)
+        })
+        .collect()
+    };
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    for (i, sends) in &there {
+        let ids = std::iter::once(&i.session_id).chain(&i.other_ids);
+        let Some((id, n)) = ids.into_iter().find_map(|id| jobs.get_key_value(id)) else {
             continue;
         };
-        let (i, r) = (&s.info, &l.requests[&n]);
-        if s.offline_since.is_some() || i.moving.is_some() {
+        if mine(id) || i.moving.is_some() {
             continue;
         }
+        let r = &l.requests[n];
         let (job, name) = (format!("R{n} \"{}\"", plain(&r.title)), plain(&i.name));
         let mut sign = |about: String, which: String, line: String| {
             let item = Item {
-                about: about.clone(),
+                about: format!("{STRAYS}{about}"),
                 which: which.clone(),
                 kind: Kind::Strays,
                 since: now,
                 line,
             };
-            out.push((format!("{about}:{which}"), item));
+            out.push((format!("{STRAYS}{about}:{which}"), item));
+        };
+        let wrote_after = |at: u64| {
+            let there = |s: &Option<String>| s.as_deref().is_some_and(|s| i.is(s));
+            (l.messages.values()).any(|m| there(&m.session) && m.at >= at)
         };
         if let Some(at) = r.closed_at {
             let active = i.activity.as_ref().map(|a| a.kind) == Some(ActivityKind::Active);
-            if active && now.saturating_sub(at) >= AFTER {
+            if active && now.saturating_sub(at) >= AFTER && !wrote_after(at) {
                 let line = format!(
-                    "{job} is closed, and \"{name}\" works on. Only what that job broke is still its own: \
-                     else have it push, note the rest in an issue and stop"
+                    "{job} is closed, and \"{name}\" works on. Only what that job broke is still its own, and \
+                     what your user asks it for there: else have it push, note the rest in an issue and stop"
                 );
                 sign(format!("beyond:{id}"), at.to_string(), line);
             }
@@ -594,36 +624,46 @@ fn strays(
         }
         if i.compacted > 0 {
             let line = format!(
-                "{job}: the conversation of \"{name}\" got too long and was cut down, {} so far. Close to \
-                 its end, let it finish: else have it push and note what is left, and give that to a new session",
+                "{job}: the conversation of \"{name}\" got too long and was cut down{}. Close to its end, let it \
+                 finish: else have it push and note what is left, and give that to a new session",
                 match i.compacted {
-                    1 => "once".into(),
-                    n => format!("{n} times"),
+                    1 => String::new(),
+                    n => format!(", at least {n} times by now"),
                 }
             );
-            sign(format!("long:{id}"), i.compacted.to_string(), line);
+            // By when it was: the count begins again in a new transcript.
+            let which = i.compacted_at.unwrap_or(i.compacted.into());
+            sign(format!("long:{id}"), which.to_string(), line);
         }
-        let linked = |url: &str| {
-            let same = |l: &String| l.trim_end_matches('/').eq_ignore_ascii_case(url);
-            l.requests.values().any(|r| r.links.iter().any(same))
-        };
+        let linked = |url: &str| l.requests.values().any(|r| links_to(&r.links, url));
         let open = |state: &str| matches!(state, "open" | "draft");
         for pr in i.prs.iter().filter(|p| open(&p.state) && !linked(&p.url)) {
+            // Two sessions can have the same one.
+            if !seen.insert(&pr.url) {
+                continue;
+            }
             let line = format!(
-                "{job}: \"{name}\" opened {}, which no request links. A part of that job: link it. If not, \
-                 the session is off its job",
+                "{job}: \"{name}\" works on {}, which no request links. A part of that job: link it. If not, \
+                 the session may be off its job",
                 plain(&pr.url)
             );
             sign(format!("pr:{}", pr.url), String::new(), line);
         }
-        let theirs = l
-            .messages
-            .values()
-            .any(|m| m.session.as_deref() == Some(id.as_str()));
-        if i.automated.is_none() && !theirs && !state.is_owned(&id) {
+        // Only where what they write in it would be known, and while that is not forgotten.
+        let here = !head.project.is_empty()
+            && i.project == head.project
+            && i.profile.as_deref() == Some(head.profile.as_str());
+        let known = |at: u64| at >= head.made_at && now.saturating_sub(at) < DAY;
+        if i.automated.is_none()
+            && *sends
+            && here
+            && i.created_at.is_some_and(known)
+            && !wrote_after(0)
+            && !state.is_owned(id)
+        {
             let line = format!(
-                "{job}: \"{name}\" stands among your user's own sessions, and they never wrote in it. Do they \
-                 only want its result? Tag it automated (fleet_tag). Else leave it"
+                "{job}: \"{name}\" stands among your user's own sessions, and nothing they wrote in it is known. \
+                 If you started it and they only want its result, tag it automated (fleet_tag). Else leave it"
             );
             sign(format!("tag:{id}"), String::new(), line);
         }

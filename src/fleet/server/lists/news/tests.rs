@@ -174,7 +174,13 @@ fn state(dir: &Path) -> Arc<FleetState> {
 fn report(st: &FleetState, sessions: &[SessionInfo]) {
     let r = MachineReport {
         machine: "m1".into(),
-        capabilities: vec![capability::PEERS.into(), capability::PEERS_INBOUND.into()],
+        capabilities: [
+            capability::PEERS,
+            capability::PEERS_INBOUND,
+            capability::OWNER_WORDS,
+        ]
+        .map(Into::into)
+        .to_vec(),
         sessions: sessions.to_vec(),
         ..Default::default()
     };
@@ -608,6 +614,7 @@ async fn a_session_that_leaves_its_job_is_told_once() {
     let with = |prs: Vec<PrInfo>, compacted| SessionInfo {
         prs,
         compacted,
+        created_at: Some(NOW),
         ..works()
     };
     let tag = || Some(Automated::default());
@@ -623,9 +630,9 @@ async fn a_session_that_leaves_its_job_is_told_once() {
             with(vec![], 2),
             tag(),
             false,
-            Some("cut down, 2 times so far"),
+            Some("cut down, at least 2 times by now"),
         ),
-        (works(), None, false, Some("Tag it automated")),
+        (with(vec![], 0), None, false, Some("tag it automated")),
         (works(), tag(), false, None),
         (works(), tag(), true, Some("is closed, and")),
         (idle("w1"), tag(), true, None),
@@ -646,7 +653,7 @@ async fn a_session_that_leaves_its_job_is_told_once() {
             None => assert!(told.is_empty(), "{told:?}"),
         }
     }
-    // Linked, or the owner took the tag off, or wrote there: all is well.
+    // Linked, and the owner took the tag off: all is well.
     let rig = Rig::new(Running::On);
     rig.report(vec![idle("a1"), with(vec![pr("open")], 0)]);
     rig.request("w1");
@@ -657,4 +664,110 @@ async fn a_session_that_leaves_its_job_is_told_once() {
     });
     rig.look(NOW, Takes::Yes).await;
     assert!(!rig.hears(NOW + 4 * MINUTE).await);
+
+    // Not again when a month has passed, but each time it is compacted: also where its new transcript
+    // counts from one again.
+    let rig = Rig::new(Running::On);
+    let cut = |at| SessionInfo {
+        compacted_at: Some(at),
+        ..with(vec![pr("open")], 1)
+    };
+    rig.report(vec![idle("a1"), cut(NOW)]);
+    rig.state.tag("w1", tag()).unwrap();
+    rig.request("w1");
+    rig.look(NOW, Takes::Yes).await;
+    let told = rig.look(NOW + 4 * MINUTE, Takes::Yes).await;
+    assert!(told[0].0.contains("cut down"), "{told:?}");
+    assert!(told[0].0.contains("pull/7"), "{told:?}");
+    rig.shown(NOW + 5 * MINUTE);
+    let lists = rig.state.lists.clone().unwrap();
+    lists.sweep(NOW + 40 * DAY).unwrap();
+    assert!(!rig.hears(NOW + 40 * DAY).await);
+    rig.report(vec![idle("a1"), cut(NOW + 40 * DAY)]);
+    rig.look(NOW + 40 * DAY, Takes::Yes).await;
+    let told = rig.look(NOW + 40 * DAY + 4 * MINUTE, Takes::Yes).await;
+    assert!(told[0].0.contains("cut down"), "{told:?}");
+    assert!(!told[0].0.contains("pull/7"), "{told:?}");
+}
+
+/// That the owner never wrote in a session is only said where it is known, and what they do there after
+/// its request closed is their own.
+#[tokio::test]
+async fn what_the_owner_does_in_a_session_is_not_taken_for_straying() {
+    let new = || SessionInfo {
+        created_at: Some(NOW),
+        activity: Some(Activity {
+            kind: ActivityKind::Active,
+            ..Default::default()
+        }),
+        ..session("w1", SessionState::Working, Some(SessionStatus::Busy))
+    };
+    let older = SessionInfo {
+        created_at: Some(NOW - 1),
+        ..new()
+    };
+    let unknown = SessionInfo {
+        created_at: None,
+        ..new()
+    };
+    let elsewhere = SessionInfo {
+        project: "acme/other".into(),
+        ..new()
+    };
+    let profile = SessionInfo {
+        profile: Some("work".into()),
+        ..new()
+    };
+    for (s, closed, wrote, line) in [
+        (new(), false, false, Some("tag it automated")),
+        (new(), false, true, None),
+        (older, false, false, None),
+        (unknown, false, false, None),
+        (elsewhere, false, false, None),
+        (profile, false, false, None),
+        (new(), true, false, Some("works on")),
+        (new(), true, true, None),
+    ] {
+        let rig = Rig::new(Running::On);
+        rig.change(|h, _| h.made_at = NOW);
+        rig.report(vec![idle("a1"), s]);
+        rig.request("w1");
+        rig.change(|_, l| {
+            l.requests.get_mut(&1).unwrap().closed_at = closed.then_some(NOW - HOUR);
+            if wrote {
+                let m = json!({"text": "x", "at": NOW, "source": "typed", "session": "w1"});
+                l.hear(serde_json::from_value(m).unwrap());
+            }
+        });
+        rig.look(NOW, Takes::Yes).await;
+        let told = rig.look(NOW + 4 * MINUTE, Takes::Yes).await;
+        let all = format!("{told:?}");
+        match line {
+            Some(line) => assert!(all.contains(line), "{all}"),
+            None => assert!(
+                !all.contains("automated (") && !all.contains("works on"),
+                "{all}"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_open_request_on_one_list_goes_before_a_closed_one_on_another() {
+    for (first, second) in [("acme/a", "acme/z"), ("acme/z", "acme/a")] {
+        let rig = Rig::new(Running::On);
+        let lists = rig.state.lists.clone().unwrap();
+        for (project, title, closed) in [(first, "open", None), (second, "closed", Some(NOW))] {
+            let id = lists.make("claude", project, "Shop", NOW).unwrap().id;
+            let r = json!({"title": title, "words": "x", "asked_at": 1, "closed_at": closed,
+                "who": [{"id": "w1", "name": "w1"}]});
+            let put = |_: &mut Head, l: &mut Whole| {
+                l.about.running = Running::On;
+                l.requests.insert(1, serde_json::from_value(r).unwrap());
+                Ok(())
+            };
+            lists.change(&id, ("x", "y"), NOW, put).unwrap();
+        }
+        assert_eq!(lists.jobs().unwrap()["w1"].title, "open");
+    }
 }

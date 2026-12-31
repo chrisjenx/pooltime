@@ -268,6 +268,33 @@ pub fn sessions_on(l: &Whole) -> Vec<(String, String, Vec<u64>)> {
     out
 }
 
+/// Whether one of `links`, as an assistant wrote them, is the pull request at `url`: by its address or
+/// a page of it, `owner/repo#7`, or `#7`.
+pub fn links_to(links: &[String], url: &str) -> bool {
+    let bare = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        let s = s
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
+        s.trim_start_matches("www.").to_owned()
+    };
+    let page = bare(url);
+    let page = page.trim_end_matches('/');
+    let Some((repo, number)) = page.split_once("/pull/") else {
+        return links.iter().any(|l| bare(l).trim_end_matches('/') == page);
+    };
+    let repo = repo.split_once('/').map_or(repo, |(_, r)| r);
+    let short = [format!("{repo}#{number}"), format!("#{number}")];
+    let word = |w: &str| {
+        let w = bare(w.trim_matches(|c: char| !c.is_alphanumeric() && c != '#'));
+        let more = |rest: &str| !rest.starts_with(|c: char| c.is_ascii_digit());
+        w.strip_prefix(page).is_some_and(more) || short.contains(&w)
+    };
+    links
+        .iter()
+        .any(|l| l.split([' ', ',', '(', ')']).any(word))
+}
+
 /// What each session named on the list is for: the request that names it, an open one first, then the
 /// one closed last.
 pub fn jobs(l: &Whole) -> HashMap<String, u64> {
@@ -509,6 +536,31 @@ mod tests {
     fn a_sign_that_a_session_strays_is_told_once() {
         let strays = |_| vec![item("pr:x", Kind::Strays, NOW - HOUR)];
         assert_eq!(times(8 * DAY, strays), 1);
+    }
+
+    #[test]
+    fn a_link_names_a_pull_request_in_many_ways() {
+        let url = "https://github.com/acme/shop/pull/7";
+        for (link, is) in [
+            (url, true),
+            ("https://github.com/Acme/Shop/pull/7/", true),
+            ("https://github.com/acme/shop/pull/7/files", true),
+            ("https://github.com/acme/shop/pull/7#issuecomment-1", true),
+            ("github.com/acme/shop/pull/7", true),
+            ("acme/shop#7", true),
+            ("#7", true),
+            ("the fix (#7), merged", true),
+            ("https://github.com/acme/shop/pull/71", false),
+            ("https://github.com/acme/shop/issues/7", false),
+            ("https://github.com/acme/other/pull/7", false),
+            ("acme/other#7", false),
+            ("#71", false),
+            ("7", false),
+            ("", false),
+        ] {
+            assert_eq!(links_to(&[link.to_owned()], url), is, "{link}");
+        }
+        assert!(!links_to(&[], url));
     }
 
     #[test]
