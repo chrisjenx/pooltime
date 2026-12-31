@@ -10,7 +10,9 @@ use super::super::input::Input;
 use super::super::model::plain;
 use super::super::ui::input_room;
 use super::rows::Part;
-use super::{attach, data, pictures, Do, Fold, HeldState, Key, Open, Page, Said, Spot, TOO_SOON};
+use super::{
+    attach, data, pictures, put_back, Do, Fold, HeldState, Key, Open, Page, Said, Spot, TOO_SOON,
+};
 use crate::fleet::list::MAX_TEXT;
 use crate::util::now_ms;
 
@@ -57,20 +59,25 @@ impl Page {
         }
     }
 
+    /// Whether words stand in the field, so that `enter` sends them.
+    pub fn writes(&self) -> bool {
+        !self.words.field.is_empty() && self.typing() == Typing::Field
+    }
+
     fn input(&mut self) -> &mut Input {
         match self.typing() {
-            Typing::Field => &mut self.field,
-            Typing::Own(k) => self.own.entry(k).or_default(),
-            Typing::Tell(n) => self.tell.entry(n).or_default(),
+            Typing::Field => &mut self.words.field,
+            Typing::Own(k) => self.words.own.entry(k).or_default(),
+            Typing::Tell(n) => self.words.tell.entry(n).or_default(),
             Typing::Find => self.find.as_mut().expect("it is what is typed in"),
         }
     }
 
-    fn typed(&self) -> Option<&Input> {
+    pub fn typed(&self) -> Option<&Input> {
         let input = match self.typing() {
-            Typing::Field => Some(&self.field),
-            Typing::Own(k) => self.own.get(&k),
-            Typing::Tell(n) => self.tell.get(&n),
+            Typing::Field => Some(&self.words.field),
+            Typing::Own(k) => self.words.own.get(&k),
+            Typing::Tell(n) => self.words.tell.get(&n),
             Typing::Find => self.find.as_ref(),
         };
         input.filter(|i| !i.is_empty())
@@ -142,7 +149,7 @@ impl Page {
             ]),
             Spot::Copy(k) => with(vec![say("enter to copy it", "enter: copy"), choose(k)]),
             Spot::All(k) => with(vec![
-                say("enter to show all of it", "enter: all"),
+                say("enter to show all of it", "enter: show all"),
                 choose(k),
             ]),
             Spot::Choice(k, n) => {
@@ -232,7 +239,9 @@ impl Page {
             let at = spots.iter().position(|(s, _)| *s == self.at);
             let to = match at {
                 Some(at) => at.saturating_add_signed(by).min(last),
-                None => 0,
+                None if self.at == Spot::Nowhere => 0,
+                // Its row is gone: what stands there now.
+                None => self.view.index.get().min(last),
             };
             spots[to].0.clone()
         };
@@ -273,14 +282,16 @@ impl Page {
 
     /// A typed character. A number goes to that choice; typing on makes it text again.
     fn type_char(&mut self, c: char) {
-        self.failed = None;
+        self.words.failed = None;
         // After the number of their own words, what follows is those words.
         let own = matches!(self.typing(), Typing::Own(_)) && !c.is_whitespace();
-        if let Some((d, was)) = self.digit.take().filter(|_| !own) {
+        let mut before = String::new();
+        if let Some((digits, was)) = self.digit.take().filter(|_| !own) {
             let again = c.is_ascii_digit() && self.choice(c).is_some();
             self.at = was;
-            if !again {
-                self.input().insert(d);
+            match again {
+                true => before = digits,
+                false => digits.chars().for_each(|d| self.input().insert(d)),
             }
         }
         let empty = self.typed().is_none();
@@ -291,7 +302,8 @@ impl Page {
             Some(to) => {
                 let was = self.at.clone();
                 self.go(to);
-                self.digit = Some((c, was));
+                before.push(c);
+                self.digit = Some((before, was));
             }
             None => {
                 self.view.loose.set(false);
@@ -313,6 +325,12 @@ impl Page {
         let key = self.open_question()?;
         let all = self.options(key)? + 1;
         (1..=all).contains(&n).then(|| Spot::Choice(key.clone(), n))
+    }
+
+    /// Finding ends where it began.
+    fn found_nothing(&mut self) {
+        self.find = None;
+        self.at = std::mem::replace(&mut self.found_from, Spot::Nowhere);
     }
 
     fn toggle(&mut self, f: Fold) {
@@ -339,13 +357,17 @@ impl App {
 
     pub(in crate::fleet::view) fn page_paste(&mut self, text: &str) {
         let p = self.page();
-        if let Some((d, was)) = p.digit.take() {
+        let own = matches!(p.typing(), Typing::Own(_));
+        if let Some((digits, was)) = p.digit.take().filter(|_| !own) {
             p.at = was;
-            p.input().insert(d);
+            digits.chars().for_each(|d| p.input().insert(d));
         }
-        p.failed = None;
+        p.words.failed = None;
         p.view.loose.set(false);
         p.input().paste(text, false);
+        if p.find.is_some() {
+            p.at = Spot::Nowhere;
+        }
     }
 
     pub(in crate::fleet::view) fn page_mouse(
@@ -404,6 +426,7 @@ impl App {
             };
         }
         p.note = None;
+        let finding = p.find.as_ref().map(|f| f.text.clone());
         let twice = within(p.esc.take(), now, ESC_TWICE);
         if is_newline(key) {
             p.input().insert('\n');
@@ -415,11 +438,14 @@ impl App {
         let typed = p.typed().is_some();
         match key.code {
             KeyCode::Char('f') if ctrl => {
-                match p.find.is_some() {
-                    true => p.find = None,
-                    false => p.find = Some(Input::default()),
-                }
                 p.digit = None;
+                match p.find.is_some() {
+                    true => p.found_nothing(),
+                    false => {
+                        p.find = Some(Input::default());
+                        p.found_from = std::mem::replace(&mut p.at, Spot::Nowhere);
+                    }
+                }
             }
             KeyCode::Char('v') if ctrl => {
                 p.note(
@@ -477,6 +503,11 @@ impl App {
                 }
             }
         }
+        let p = self.page();
+        if p.find.is_some() && p.find.as_ref().map(|f| &f.text) != finding.as_ref() {
+            // Other rows: the cursor is on none of them yet.
+            p.at = Spot::Nowhere;
+        }
         Action::None
     }
 
@@ -486,10 +517,12 @@ impl App {
         p.digit = None;
         let open = p.open_question().cloned();
         let own = open.and_then(|k| Some((p.options(&k)? + 1, k)));
-        if let Some((n, key)) = own.filter(|_| !p.field.is_empty() && p.typing() == Typing::Field) {
-            let text = std::mem::take(&mut p.field.text);
-            p.field = Input::default();
-            let own = p.own.entry(key.clone()).or_default();
+        if let Some((n, key)) =
+            own.filter(|_| !p.words.field.is_empty() && p.typing() == Typing::Field)
+        {
+            let text = std::mem::take(&mut p.words.field.text);
+            p.words.field = Input::default();
+            let own = p.words.own.entry(key.clone()).or_default();
             match own.is_empty() {
                 true => own.set(&text),
                 false => {
@@ -518,14 +551,15 @@ impl App {
     fn page_esc(&mut self, twice: bool, now: Instant) -> Action {
         let p = self.page();
         p.digit = None;
-        p.failed = None;
-        if p.find.take().is_some() {
+        p.words.failed = None;
+        if p.find.is_some() {
+            p.found_nothing();
             return Action::None;
         }
         if let Typing::Own(key) = p.typing() {
             if p.lifted.take().is_some() {
-                let own = p.own.remove(&key).unwrap_or_default();
-                p.field.set(&own.text);
+                let own = p.words.own.remove(&key).unwrap_or_default();
+                put_back(&mut p.words.field, &own.text);
                 p.at = Spot::Question(key);
                 return Action::None;
             }
@@ -545,8 +579,8 @@ impl App {
         match p.open.take() {
             Some(Open::Question(k)) => p.at = Spot::Question(k),
             Some(Open::Request(n)) => p.at = Spot::Request(n),
-            None if !p.field.is_empty() => match twice {
-                true => p.field.clear(),
+            None if !p.words.field.is_empty() => match twice {
+                true => p.words.field.clear(),
                 false => p.esc = Some(now),
             },
             None => self.leave_page(),
@@ -593,15 +627,19 @@ impl App {
             Typing::Tell(n) => Some(n),
             _ => None,
         };
-        p.failed = None;
+        p.words.failed = None;
         p.input().clear();
         if let Some(n) = about {
             p.at = Spot::Request(n);
         }
         // Words that may have arrived go under the id they had: they are kept once.
-        let again = p.retry.take().filter(|(t, a, _)| *t == text && *a == about);
-        let send_id = again.map_or_else(|| crate::util::random_hex(16), |(_, _, id)| id);
-        p.said.push(Said {
+        let retry = &mut p.words.retry;
+        let again = retry.iter().position(|(t, a, _)| *t == text && *a == about);
+        let send_id = match again {
+            Some(i) => retry.remove(i).2,
+            None => crate::util::random_hex(16),
+        };
+        p.words.said.push(Said {
             send_id: send_id.clone(),
             text: text.clone(),
             about,
@@ -631,8 +669,7 @@ impl App {
                 let Some(run) = self.question(n).and_then(|q| q.run.clone()) else {
                     return Action::None;
                 };
-                self.page().copied = Some((Key::Asked(n), now_ms()));
-                return Action::Page(Do::Copy(run.text));
+                return Action::Page(Do::Copy(n, run.text));
             }
             Spot::Choice(Key::Asked(n), picked) => {
                 let p = self.page();
@@ -678,11 +715,16 @@ impl App {
             Spot::Drop(n) => {
                 let p = self.page();
                 p.dropping = Some(n);
+                p.came_up = Some(now);
                 p.at = Spot::DropNo(n);
                 p.view.loose.set(false);
             }
             Spot::DropYes(n) => {
                 let p = self.page();
+                if within(p.came_up, now, TOO_SOON) {
+                    p.note("not dropped: enter again", now);
+                    return Action::None;
+                }
                 (p.dropping, p.open) = (None, None);
                 p.at = Spot::Request(n);
                 return Action::Page(Do::Drop {
@@ -725,7 +767,12 @@ impl App {
         let held = &mut self.lists.held;
         let i = held.iter().position(|h| h.question == n && h.list == list);
         if let Some(words) = i.and_then(|i| held.remove(i).words) {
-            self.page().own.entry(key.clone()).or_default().set(&words);
+            self.page()
+                .words
+                .own
+                .entry(key.clone())
+                .or_default()
+                .set(&words);
         }
         self.open_question(key, now);
     }
@@ -790,21 +837,24 @@ impl App {
         };
         let own = read.whole.about.assistant.as_deref();
         let one = |p: &crate::fleet::list::Picture| {
-            let s = data::session(self, p.session.as_deref().or(own)?)?;
-            Some(pictures::Picture {
-                machine: s.machine.clone(),
-                session: s.info.session_id.clone(),
+            let s = p
+                .session
+                .as_deref()
+                .or(own)
+                .and_then(|id| data::session(self, id));
+            pictures::Picture {
+                from: s.map(|s| (s.machine.clone(), s.info.session_id.clone())),
                 path: p.path.clone(),
                 caption: p.caption.clone(),
-            })
+            }
         };
-        let all: Vec<_> = q.pictures.iter().filter_map(one).collect();
+        let all: Vec<_> = q.pictures.iter().map(one).collect();
         let show = pictures::Show {
             title: q.text.clone(),
             text: q.detail.clone(),
             pictures: all,
         };
-        if show.pictures.is_empty() {
+        if show.pictures.iter().all(|p| p.from.is_none()) {
             self.page()
                 .note("the session that has the pictures is gone", now);
             return Action::None;

@@ -3364,8 +3364,8 @@ assistant without a list opens as any session. The bottom line always says what 
 | `Ctrl+F` | finds, also in what is done |
 | `Esc` | closes what is open, then clears typed text (twice), then goes back to the sessions |
 
-An answer goes out after 5 seconds, 10 for what can't be undone; until then `Enter` on it opens it again. Leaving the page or the view doesn't
-lose it: it goes at its time, or at once when the view ends. While the fleet server can't be reached it is tried again
+An answer goes out after 5 seconds, 10 for what can't be undone; until then `Enter` on it opens it again. Leaving the page
+doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. An answer still held then goes at once. While the fleet server can't be reached it is tried again
 every few seconds as long as the view runs. Pictures of a question open in your browser as one page from a private temporary folder; nothing in it runs or loads from the web.
 
 A permission prompt or a dialog of a session on the list's project stands among the questions, but is answered in that session: `→` opens it.

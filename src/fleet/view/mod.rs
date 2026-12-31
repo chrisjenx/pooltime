@@ -126,7 +126,7 @@ enum Msg {
     /// Which assistants' lists there are, or why that is not known.
     Lists(Result<Vec<page::Head>, String>),
     /// The list with this id, as it is now.
-    List(String, Box<Result<page::Read, String>>),
+    List(String, Box<Result<page::Read, page::NotRead>>),
     /// What came of an answer to a question on a list: the list's `rev` with it.
     ListAnswered(page::Send, anyhow::Result<u64>),
     /// What came of words for an assistant.
@@ -664,7 +664,10 @@ fn ui_turns(
                 let _ = tx.send(match want {
                     page::Want::Heads => Msg::Lists(c.lists().await.map_err(|e| page_trouble(&e))),
                     page::Want::List(id) => {
-                        let got = c.list(&id).await.map_err(|e| page_trouble(&e));
+                        let got = c.list(&id).await.map_err(|e| page::NotRead {
+                            why: page_trouble(&e),
+                            rev: None,
+                        });
                         let read = got.and_then(|v| page::Read::of(&v, now_ms()));
                         Msg::List(id, Box::new(read))
                     }
@@ -865,11 +868,10 @@ fn ui_turns(
                     let _ = tx.send(Msg::ListTold(page::open_pictures(&c, show).await.err()));
                 });
             }
-            Action::Page(page::Do::Copy(text)) => {
-                if !clipboard::copy(&text) {
-                    app.page_told(Some("It could not be copied here.".into()), now);
-                }
-            }
+            Action::Page(page::Do::Copy(n, text)) => match clipboard::copy(&text) {
+                true => app.page_copied(n, now_ms()),
+                false => app.page_told(Some("It could not be copied here.".into()), now),
+            },
             Action::OpenUrl(url) if !links::shows_here(&url) => {
                 app.set_status("not opened: that file could run something", true, now);
             }
@@ -1038,8 +1040,29 @@ fn send_answer(
 ) -> tokio::task::JoinHandle<()> {
     let (c, tx) = (client.clone(), tx.clone());
     rt.spawn(async move {
-        tokio::time::sleep(s.wait).await;
-        let got = c.list_answer(&s).await;
+        let mut go = s.go.clone();
+        let due = tokio::time::Instant::from_std(s.due);
+        let said = go.wait_for(|g| matches!(g, page::Go::Now | page::Go::Stop));
+        let _ = tokio::time::timeout_at(due, async {
+            if said.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
+        .await;
+        if *go.borrow() == page::Go::Stop {
+            return;
+        }
+        let got = loop {
+            let got = c.list_answer(&s).await;
+            let again = got.as_ref().is_err_and(|e| page::not_taken(e).is_none());
+            if !again || *go.borrow_and_update() != page::Go::Alone {
+                break got;
+            }
+            // Nobody sees that it waits: a session is open over the page.
+            if let Ok(Err(_)) = tokio::time::timeout(page::AGAIN, go.changed()).await {
+                break got;
+            }
+        };
         let _ = tx.send(Msg::ListAnswered(s, got));
     })
 }
@@ -1369,10 +1392,10 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
                 name,
                 outcome,
             } => app.ask_answered(&answer, &name, outcome, now),
-            Msg::Lists(got) => app.lists_came(got),
+            Msg::Lists(got) => app.lists_came(got, now),
             Msg::List(id, got) => app.list_came(&id, *got, now),
             Msg::ListAnswered(s, got) => app.answer_sent(&s, got, now),
-            Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got),
+            Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got, now),
             Msg::ListTold(why) => app.page_told(why, now),
             Msg::Started {
                 client_ref,

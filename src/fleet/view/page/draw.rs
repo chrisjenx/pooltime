@@ -46,7 +46,7 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     let failed = failed(page, width);
     let foot = field.len() + if height < SMALL { 2 } else { 3 } + failed.len();
     // A row stays free over the field, where there are enough.
-    let free = usize::from(height >= SMALL && failed.is_empty());
+    let free = usize::from(height >= SMALL);
     let room = height.saturating_sub(2 + foot + free);
     let rows = match &page.read {
         Some(read) => Builder::new(app, page, read, (width, room, height), now, at).build(),
@@ -69,6 +69,12 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
         spots.push(r.spot.clone());
     }
     let shown = (top, (top + room).min(rows.len()));
+    // No heading at the end, away from what it is of.
+    if shown.1 < rows.len() {
+        let of = spots.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+        lines.truncate(of.max(2));
+        spots.truncate(of.max(2));
+    }
     let end = height.saturating_sub(foot);
     lines.resize(end, Line::default());
     lines.extend(failed);
@@ -106,6 +112,9 @@ pub fn paint(frame: &mut Frame, app: &App, l: Layout) {
                     spots.push((s.clone(), r.part));
                 }
             }
+        }
+        if let Some(i) = spots.iter().position(|(s, _)| *s == page.at) {
+            page.view.index.set(i);
         }
         page.view.spots.replace(spots);
         let in_view = l.rows[l.shown.0..l.shown.1].iter();
@@ -185,7 +194,7 @@ fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
 }
 
 /// The open thing that a place in it belongs to.
-fn open_of(spot: &Spot) -> Option<super::Open> {
+pub(super) fn open_of(spot: &Spot) -> Option<super::Open> {
     use super::Open::{Question, Request};
     match spot {
         Spot::Question(k) | Spot::Pictures(k) | Spot::All(k) | Spot::Copy(k) => {
@@ -259,7 +268,7 @@ fn below(app: &App, page: &Page, rows: &[Row], (top, end): (usize, usize)) -> St
 
 /// Why something was not sent, over the field.
 fn failed(page: &Page, width: usize) -> Vec<Line<'static>> {
-    let Some(why) = &page.failed else {
+    let Some(why) = &page.words.failed else {
         return Vec::new();
     };
     let lines = super::super::model::wrap(why, width.saturating_sub(4));
@@ -274,8 +283,8 @@ fn failed(page: &Page, width: usize) -> Vec<Line<'static>> {
 fn field(page: &Page, width: usize, height: usize) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
     let typing = page.typing();
     let input = match &typing {
-        Typing::Find => page.find.as_ref().unwrap_or(&page.field),
-        _ => &page.field,
+        Typing::Find => page.find.as_ref().unwrap_or(&page.words.field),
+        _ => &page.words.field,
     };
     let hint = |text: String| {
         let text = super::super::news::cut(&text, width.saturating_sub(2));
@@ -289,7 +298,8 @@ fn field(page: &Page, width: usize, height: usize) -> (Vec<Line<'static>>, Optio
         Typing::Tell(_) => Some("you are typing about the request above".to_owned()),
         Typing::Field | Typing::Find => None,
     };
-    if let Some(text) = elsewhere.filter(|_| input.is_empty()) {
+    let begun = page.typed().is_some();
+    if let Some(text) = elsewhere.filter(|_| input.is_empty() && begun) {
         return (hint(text), None);
     }
     let on = matches!(typing, Typing::Field | Typing::Find);
@@ -299,7 +309,7 @@ fn field(page: &Page, width: usize, height: usize) -> (Vec<Line<'static>>, Optio
             (_, true) => "tell or ask the assistant",
             (_, false) => "tell the assistant what you want, or ask it something",
         };
-        return (hint(text.to_owned()), Some((0, 2)));
+        return (hint(text.to_owned()), on.then_some((0, 2)));
     }
     let (lines, at) = written(input, width);
     let most = FIELD.min((height / 4).max(1));

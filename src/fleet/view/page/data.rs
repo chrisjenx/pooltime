@@ -51,9 +51,17 @@ pub fn heads(v: &Value) -> Vec<Head> {
     all.into_iter().flatten().filter_map(one).collect()
 }
 
+/// Why there is no list to show.
+#[derive(Debug, PartialEq)]
+pub struct NotRead {
+    pub why: String,
+    /// The `rev` of one that came and that this pooltime can't read.
+    pub rev: Option<u64>,
+}
+
 impl Read {
     /// The answer of `GET /lists/{id}`, `at` this computer's time.
-    pub fn of(v: &Value, at: u64) -> Result<Read, String> {
+    pub fn of(v: &Value, at: u64) -> Result<Read, NotRead> {
         #[derive(Deserialize)]
         struct Its {
             profile: String,
@@ -65,7 +73,10 @@ impl Read {
             about: About,
         }
         // Never with what it says: that is the owner's.
-        let newer = || "This list was written by a newer pooltime: update this one.".to_owned();
+        let newer = || NotRead {
+            why: "This list was written by a newer pooltime: update this one.".into(),
+            rev: v["rev"].as_u64(),
+        };
         let its = Its::deserialize(v).map_err(|_| newer())?;
         let whole = Whole {
             about: its.about,

@@ -15,14 +15,13 @@ const MAX: usize = 60 << 20;
 pub struct Show {
     pub title: String,
     pub text: String,
-    /// Each with the machine and the session that have it.
     pub pictures: Vec<Picture>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Picture {
-    pub machine: String,
-    pub session: String,
+    /// The machine and the session that have it, unless that is gone.
+    pub from: Option<(String, String)>,
     pub path: String,
     pub caption: String,
 }
@@ -32,7 +31,11 @@ pub async fn open(client: &Client, show: Show) -> Result<(), String> {
     let mut all = Vec::new();
     let mut size = 0;
     for p in &show.pictures {
-        let got = client.file(&p.machine, &p.path, Some(&p.session)).await;
+        let Some((machine, session)) = &p.from else {
+            all.push(Err("the session that has it is gone".into()));
+            continue;
+        };
+        let got = client.file(machine, &p.path, Some(session)).await;
         let got = got.map_err(|e| {
             crate::fleet::retry::refused(&e).map_or_else(|| format!("{e:#}"), |r| r.message.clone())
         });
@@ -48,10 +51,10 @@ pub async fn open(client: &Client, show: Show) -> Result<(), String> {
     }
     let html = page(&show, &all);
     let dir = std::env::temp_dir().join("pooltime-view-pages");
-    let failed = |_| "The page with the pictures can't be written here.".to_owned();
+    const WRITE: &str = "The page with the pictures can't be written here.";
     tokio::task::spawn_blocking(move || {
         if !fsutil::ensure_private_dir(&dir) {
-            return Err(());
+            return Err(WRITE);
         }
         // The ones before this may still be open, but not for days.
         for old in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -62,16 +65,18 @@ pub async fn open(client: &Client, show: Show) -> Result<(), String> {
             }
         }
         let path = dir.join(format!("{}.html", crate::util::random_hex(8)));
-        fsutil::atomic_write(&path, html.as_bytes(), 0o600).map_err(|_| ())?;
+        fsutil::atomic_write(&path, html.as_bytes(), 0o600).map_err(|_| WRITE)?;
         let url = format!("file://{}", path.display());
-        crate::cli::client::open_browser(&url)
-            .then_some(())
-            .ok_or(())
+        if crate::cli::client::open_browser(&url) {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&path);
+        Err("There is no browser here to show the pictures in.")
     })
     .await
-    .map_err(|_| ())
+    .map_err(|_| WRITE)
     .and_then(|r| r)
-    .map_err(failed)
+    .map_err(str::to_owned)
 }
 
 fn escaped(text: &str) -> String {
@@ -135,8 +140,7 @@ mod tests {
     #[test]
     fn the_page_shows_each_picture_and_runs_nothing() {
         let one = |path: &str, caption: &str| Picture {
-            machine: "m".into(),
-            session: "s".into(),
+            from: Some(("m".into(), "s".into())),
             path: path.into(),
             caption: caption.into(),
         };

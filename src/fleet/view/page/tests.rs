@@ -1,6 +1,6 @@
 //! The page with the made-up shop of the approved pictures: its screens as text, and its keys.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::Terminal;
@@ -373,7 +373,7 @@ impl Page_ {
         let mut app = App::new(None);
         app.connected = true;
         app.set_snapshot(fleet());
-        app.lists_came(Ok(heads(&json!({"lists": [list]}))));
+        app.lists_came(Ok(heads(&json!({"lists": [list]}))), Instant::now());
         let own = app.snap.sessions[0].clone();
         assert!(app.open_page(&own));
         let mut p = Page_ {
@@ -485,17 +485,14 @@ shop assistant                                          8 to answer · 12 in wor
  ? Pay for the address service? About 12 € a month                           20m
  ? Show the old price beside the sale price?                          sale    5m
 
-Since yesterday, HH:MM
+
 
 ─────────────────────────────────────────────────────────────── ↓ 25 requests ──
 ❯ tell the assistant what you want, or ask it something
 ────────────────────────────────────────────────────────────────────────────────
   enter to see the pictures · 1–4 to choose · tab: chat              esc closes"#;
     let mut p = Page_::open(&day(), (80, 24));
-    let mut got = lines(&p.screen());
-    // The clock is the computer's own.
-    let since = got.iter_mut().find(|l| l.starts_with("Since ")).unwrap();
-    *since = "Since yesterday, HH:MM".into();
+    let got = lines(&p.screen());
     assert_eq!(got, lines(want), "\n{}", got.join("\n"));
 
     let want = r#"
@@ -571,7 +568,7 @@ fn a_number_and_enter_answer_and_the_next_question_opens() {
     now["questions"]["Q1"]["answer"] = json!({"picked": 3, "at": NOW, "source": "pressed"});
     p.come(&now);
     assert!(p.app.lists.held.is_empty());
-    p.has("✓ Show the delivery day in the cart like this?  No, leave it as it is");
+    p.has("✓ Show the delivery day in the cart like this?\n   No, leave it as it is");
 }
 
 #[test]
@@ -596,7 +593,7 @@ fn an_answer_that_can_not_be_handed_over_is_kept_and_one_that_is_refused_is_open
     let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
     assert_eq!(sent.words.as_deref(), Some("only on sundays"));
     p.app.answer_sent(&sent, Err(refused(502)), p.now);
-    p.has("waits for the fleet server");
+    p.has("waits for the server");
     let again = p.app.answers_due(p.now + AGAIN, false, false).remove(0);
     assert_eq!(again.words, sent.words);
     p.app.answer_sent(&again, Err(refused(409)), p.now);
@@ -623,7 +620,8 @@ fn after_what_can_not_be_undone_enter_changes_it() {
     p.key(KeyCode::Char('1'));
     p.quick(KeyCode::Enter);
     assert!(p.page().open.is_none());
-    p.has("❯✓ Delete the 340 test orders from la…  Delete the 340 orders for good");
+    p.has("❯✓ Delete the 340 test orders from last spring?");
+    p.has("\n   Delete the 340 orders for good\n");
     p.has("goes in 10s · enter to change it");
     assert!(p.app.answers_due(p.now + HOLD, false, false).is_empty());
     p.quick(KeyCode::Enter);
@@ -642,15 +640,14 @@ fn a_question_that_is_settled_elsewhere_closes() {
     now["questions"]["Q1"]["taken_at"] = json!(NOW);
     p.come(&now);
     assert_eq!(p.page().at, Spot::Question(Key::Asked(1)));
-    p.has("❯✓ Show the delivery day in the cart like this?  Yes, but only on phones");
+    p.has("❯✓ Show the delivery day in the cart like this?\n   Yes, but only on phones");
     p.key(KeyCode::Enter);
     assert!(p.app.lists.held.is_empty());
     now["rev"] = json!(7);
     now["questions"]["Q1"]["answer"]["source"] = json!("typed");
     p.come(&now);
-    p.has(
-        "– Show the delivery day in the cart like this?  answered in its session: Yes, but only on",
-    );
+    p.has("– Show the delivery day in the cart like this?");
+    p.has("\n   answered in its session: Yes, but only on phones\n");
 }
 
 /// A number is a choice until more is typed: then it was text.
@@ -666,30 +663,30 @@ fn typing_on_after_a_number_makes_it_text() {
         "another choice"
     );
     p.write(" new wishes");
-    assert_eq!(p.page().field.text, "3 new wishes");
+    assert_eq!(p.page().words.field.text, "23 new wishes");
     assert_eq!(p.page().at, Spot::Pictures(Key::Asked(1)));
     assert!(p.says().contains("tab to make it your answer to cart"));
     // Tab makes it the answer, Esc puts it back.
     p.quick(KeyCode::Tab);
-    p.has(" ❯ 4 ✎ 3 new wishes");
+    p.has(" ❯ 4 ✎ 23 new wishes");
     p.has("❯ you are typing in the question above");
     p.quick(KeyCode::Esc);
-    assert_eq!(p.page().field.text, "3 new wishes");
-    p.hasnt("✎ 3 new wishes");
+    assert_eq!(p.page().words.field.text, "23 new wishes");
+    p.hasnt("✎ 23 new wishes");
     // Esc closes the question, then clears at the second press, and ctrl+y brings it back.
     p.quick(KeyCode::Esc);
     assert!(p.page().open.is_none());
     p.quick(KeyCode::Esc);
     p.quick(KeyCode::Esc);
-    assert!(p.page().field.is_empty());
+    assert!(p.page().words.field.is_empty());
     p.ctrl('y');
-    assert_eq!(p.page().field.text, "3 new wishes");
+    assert_eq!(p.page().words.field.text, "23 new wishes");
     p.ctrl('u');
     // Only a number is never sent.
     p.write("7");
     p.key(KeyCode::Enter);
     assert!(p.says().starts_with("not sent: a number alone"));
-    assert_eq!(p.page().field.text, "7");
+    assert_eq!(p.page().words.field.text, "7");
 }
 
 #[test]
@@ -713,14 +710,14 @@ fn a_wish_is_there_at_once_and_becomes_what_it_is() {
     p.has("✻ on its way");
     // It didn't arrive: back in the field, and the same again under the same id.
     p.app
-        .said_sent("l1", &send_id, Err(anyhow::anyhow!("no route")));
+        .said_sent("l1", &send_id, Err(anyhow::anyhow!("no route")), p.now);
     p.has("Not sent: the fleet server doesn't answer. Enter tries again.");
-    assert_eq!(p.page().field.text, wish);
+    assert_eq!(p.page().words.field.text, wish);
     let Action::Page(Do::Say { send_id: again, .. }) = p.key(KeyCode::Enter) else {
         panic!("it was not sent again");
     };
     assert_eq!(again, send_id);
-    p.app.said_sent("l1", &send_id, Ok(6));
+    p.app.said_sent("l1", &send_id, Ok(6), p.now);
 
     let mut now = day();
     now["rev"] = json!(6);
@@ -768,8 +765,8 @@ fn a_request_opens_and_takes_words_and_is_dropped_only_after_a_question() {
     p.key(KeyCode::Enter);
     p.has(" ❯▾ Coupons can be combined".trim_start());
     p.has("You: “people should be able to use two coupons at once, but never below zero”");
-    p.has("✓ planned   building   ○ in review");
-    p.has("Done: two fields, the sum, never below zero. Left: mail, refund.");
+    p.has("✓ planned   building, 3 of 5   ○ in review");
+    p.has("Done: two fields ✓, the sum ✓, never below zero ✓. Left: mail, refund.");
     p.has("→ The session on it: coupons");
     p.has("▣ Pull request #229   in your browser");
     p.quick(KeyCode::Down);
@@ -841,7 +838,7 @@ fn the_chat_and_the_sessions_open_and_the_page_is_still_there() {
     // A question is open, so Tab would make the words its answer.
     p.quick(KeyCode::Esc);
     assert_eq!(opened(p.quick(KeyCode::Tab)), "s-assistant");
-    assert_eq!(p.page().field.text, "half a wish");
+    assert_eq!(p.page().words.field.text, "half a wish");
     p.ctrl('u');
     assert_eq!(opened(p.quick(KeyCode::Right)), "s-cart");
     assert_eq!(p.quick(KeyCode::Left), Action::None);
@@ -900,7 +897,7 @@ fn nothing_waits_and_nothing_is_left() {
     p.has("▾ not started  8");
     p.has("▸ done before  1");
     p.quick(KeyCode::Down);
-    p.has("❯▸ went out  2");
+    p.has("❯  Slow product images");
     for (_, r) in l["requests"].as_object_mut().unwrap() {
         r["closed_at"] = json!(NOW - DAY);
     }
@@ -930,6 +927,164 @@ fn trouble_with_the_assistant_stands_under_its_name() {
     p.come(&newer);
     assert!(second(&mut p).starts_with("This list was written by a newer pooltime"));
     p.has("Show the delivery day");
+}
+
+/// A double click on `Drop it…` lands on what stands there after the first one.
+#[test]
+fn nothing_is_dropped_by_a_second_click() {
+    let mut p = Page_::open(&day(), (104, 60));
+    p.quick(KeyCode::Esc);
+    p.app.lists.page.as_mut().unwrap().at = Spot::Request(8);
+    p.key(KeyCode::Enter);
+    let row = |p: &mut Page_, t: &str| p.screen().lines().position(|l| l.contains(t)).unwrap();
+    let click = |p: &mut Page_, y: usize| {
+        let area = ratatui::layout::Rect::new(0, 0, 104, 60);
+        let l = layout(&p.app, area, p.now, NOW).unwrap();
+        let kind = MouseEventKind::Down(MouseButton::Left);
+        p.app.page_mouse(kind, l.spots[y].clone(), p.now)
+    };
+    let y = row(&mut p, "Drop it…");
+    assert_eq!(click(&mut p, y), Action::None);
+    p.has("Drop it? It goes off the list");
+    for y in y..y + 6 {
+        assert_eq!(click(&mut p, y), Action::None, "row {y}");
+    }
+}
+
+/// What the owner wrote outlives the page: a wish that didn't arrive, and an answer kept for later.
+#[test]
+fn words_are_still_there_after_the_page_was_left() {
+    let mut p = Page_::open(&day(), (104, 52));
+    p.key(KeyCode::Char('4'));
+    p.write("kept for later");
+    p.quick(KeyCode::Esc);
+    p.quick(KeyCode::Esc);
+    p.write("a wish");
+    let Action::Page(Do::Say { send_id, .. }) = p.key(KeyCode::Enter) else {
+        panic!("it was not sent");
+    };
+    p.quick(KeyCode::Esc);
+    assert!(!p.app.on_page());
+    assert_eq!(p.app.answers_unsent().len(), 1, "it may not have arrived");
+    p.app
+        .said_sent("l1", &send_id, Err(anyhow::anyhow!("no route")), p.now);
+    p.has("Your assistant didn't get what you wrote");
+    let own = p.app.snap.sessions[0].clone();
+    assert!(p.app.open_page(&own));
+    p.come(&day());
+    assert_eq!(p.page().words.field.text, "a wish");
+    p.has("Not sent: the fleet server doesn't answer.");
+    p.has("4 ✎ kept for later");
+    // The same words again go under the same id, whatever was sent between.
+    p.quick(KeyCode::Esc);
+    p.ctrl('u');
+    p.write("another");
+    p.key(KeyCode::Enter);
+    p.write("a wish");
+    let Action::Page(Do::Say { send_id: again, .. }) = p.key(KeyCode::Enter) else {
+        panic!("it was not sent");
+    };
+    assert_eq!(again, send_id);
+}
+
+#[test]
+fn own_words_go_on_in_the_field_when_their_question_is_over() {
+    let mut p = Page_::open(&day(), (104, 52));
+    p.key(KeyCode::Char('4'));
+    p.write("leave it ");
+    let mut now = day();
+    now["rev"] = json!(6);
+    now["questions"]["Q1"]["settled_at"] = json!(NOW);
+    now["questions"]["Q1"]["settled"] = json!("not needed");
+    p.come(&now);
+    p.write("as it is");
+    assert_eq!(p.page().words.field.text, "leave it as it is");
+}
+
+/// After the number of their own words, digits and a paste are those words.
+#[test]
+fn numbers_and_a_paste_go_into_the_own_words() {
+    let mut p = Page_::open(&day(), (104, 52));
+    p.key(KeyCode::Char('4'));
+    p.write("12 days");
+    p.has("4 ✎ 12 days");
+    p.ctrl('u');
+    p.quick(KeyCode::Esc);
+    let mut p = Page_::open(&day(), (104, 52));
+    p.key(KeyCode::Char('4'));
+    p.app.page_paste("as pasted");
+    p.has("4 ✎ as pasted");
+    assert!(p.page().words.field.is_empty());
+}
+
+#[test]
+fn enter_while_finding_never_acts_on_where_the_cursor_was() {
+    let mut p = Page_::open(&day(), (104, 60));
+    p.quick(KeyCode::Esc);
+    p.app.lists.page.as_mut().unwrap().at = Spot::Drop(8);
+    p.ctrl('f');
+    p.write("post");
+    assert_eq!(p.key(KeyCode::Enter), Action::None);
+    assert!(p.page().dropping.is_none());
+    p.quick(KeyCode::Esc);
+    assert_eq!(p.page().at, Spot::Drop(8), "back where it was");
+}
+
+/// A list that could not be read is asked for again; one of a newer pooltime only when it changes.
+#[test]
+fn a_failed_read_is_tried_again() {
+    let mut p = Page_::open(&day(), (104, 40));
+    let mut newer = day();
+    newer["rev"] = json!(6);
+    let known = |p: &mut Page_| {
+        p.app
+            .lists_came(Ok(heads(&json!({"lists": [newer]}))), p.now)
+    };
+    known(&mut p);
+    assert_eq!(p.app.lists_wanted(p.now), Some(Want::List("l1".into())));
+    let lost = NotRead {
+        why: "The fleet server doesn't answer.".into(),
+        rev: None,
+    };
+    p.app.list_came("l1", Err(lost), p.now);
+    assert_eq!(p.app.lists_wanted(p.now), None, "not at once");
+    p.now += EVERY;
+    known(&mut p);
+    p.has("The fleet server doesn't answer.");
+    assert_eq!(p.app.lists_wanted(p.now), Some(Want::List("l1".into())));
+    let unread = NotRead {
+        why: "Update this one.".into(),
+        rev: Some(6),
+    };
+    p.app.list_came("l1", Err(unread), p.now);
+    p.now += EVERY;
+    known(&mut p);
+    p.has("Update this one.");
+    assert_eq!(p.app.lists_wanted(p.now), Some(Want::Heads));
+    // An answer from before what is shown changes nothing.
+    p.app.lists.flying = false;
+    p.come(&newer);
+    p.come(&day());
+    assert_eq!(p.page().read.as_ref().unwrap().rev, 6);
+}
+
+/// While a session is open an answer goes by itself; back in time, it can still be changed.
+#[test]
+fn an_answer_held_when_a_session_opens_is_held_again_when_it_closes() {
+    let mut p = Page_::open(&day(), (104, 52));
+    p.key(KeyCode::Char('1'));
+    p.quick(KeyCode::Enter);
+    let alone = p.app.answers_due(p.now, true, false).remove(0);
+    assert_eq!(*alone.go.borrow(), Go::Alone);
+    assert!(p.app.answers_due(p.now, false, false).is_empty());
+    assert_eq!(*alone.go.borrow(), Go::Stop);
+    p.has("goes to cart");
+    let alone = p.app.answers_due(p.now, true, false).remove(0);
+    assert!(
+        p.app.answers_due(p.now, true, true).is_empty(),
+        "never twice"
+    );
+    assert_eq!(*alone.go.borrow(), Go::Now);
 }
 
 /// Whatever the window's size and whatever is open: no panic, no row too wide, the bottom line last.

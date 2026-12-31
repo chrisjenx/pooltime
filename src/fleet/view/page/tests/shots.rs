@@ -128,6 +128,10 @@ fn shots() {
         s.take(tag, "You press 1", &mut p);
         p.key(KeyCode::Enter);
         s.take(tag, "You press enter", &mut p);
+        p.quick(KeyCode::Char('2'));
+        p.quick(KeyCode::Enter);
+        s.take(tag, "Enter again at once", &mut p);
+        p.quick(KeyCode::Up);
         p.key(KeyCode::Char('3'));
         p.write("Still empty. Have a look at what's new?");
         s.take(tag, "In my own words", &mut p);
@@ -151,8 +155,8 @@ fn shots() {
         p.key(KeyCode::Enter);
         l["messages"]["M2"] = said(wish, 0);
         l["rev"] = json!(6);
-        let id = p.page().said[0].send_id.clone();
-        p.app.said_sent("l1", &id, Ok(6));
+        let id = p.page().words.said[0].send_id.clone();
+        p.app.said_sent("l1", &id, Ok(6), p.now);
         p.come(&l);
         s.take(tag, "Enter: it is on the list", &mut p);
         l["rev"] = json!(7);
@@ -182,7 +186,15 @@ fn shots() {
     }
 
     for (w, h, tag) in [(wide, 50, "06"), (56, 48, "06-narrow")] {
-        let mut p = Page_::open(&day(), (w, h));
+        let mut l = day();
+        let stages = l["about"]["stages"].as_array_mut().unwrap();
+        stages.insert(1, json!({"name": "looks", "group": "waiting", "own": true}));
+        let coupons = &mut l["requests"]["R8"];
+        coupons["passed"]["looks"] = json!({"by": "owner", "proof": "x", "at": NOW - 2 * DAY});
+        coupons["line"] = json!("the mail is written, its tests are running");
+        coupons["line_at"] = json!(NOW - 2 * HOUR);
+        l["requests"]["R35"]["passed"]["planned"]["by"] = json!("session");
+        let mut p = Page_::open(&l, (w, h));
         p.quick(KeyCode::Esc);
         p.app.lists.page.as_mut().unwrap().at = Spot::Request(8);
         p.key(KeyCode::Enter);
@@ -210,7 +222,6 @@ fn shots() {
         l["requests"]["R18"]["line"] = json!("after the coupons: they change the same page");
         l["requests"]["R19"]["line"] = json!("after the release");
         let mut p = open(&l, f.clone(), (w, h));
-        p.quick(KeyCode::Down);
         s.take(tag, "Work goes on without you", &mut p);
         for (_, r) in l["requests"].as_object_mut().unwrap() {
             r["closed_at"] = json!(NOW - DAY);
@@ -271,8 +282,9 @@ fn shots() {
     p.quick(KeyCode::Esc);
     p.write("the receipt mail should show the delivery day too");
     p.key(KeyCode::Enter);
-    let id = p.page().said[0].send_id.clone();
-    p.app.said_sent("l1", &id, Err(anyhow::anyhow!("no route")));
+    let id = p.page().words.said[0].send_id.clone();
+    p.app
+        .said_sent("l1", &id, Err(anyhow::anyhow!("no route")), p.now);
     s.take("09", "What you typed couldn't be sent", &mut p);
 
     let (mut l, f) = less(&["Q5"]);
@@ -306,11 +318,9 @@ fn shots() {
     q["options"] = json!([{"label": "Done"}, {"label": "Not now"}]);
     q["pick"] = json!(null);
     q["run"] = json!({"text": "shipctl login --account shop", "on": "laptop"});
-    s.take(
-        "10",
-        "Something only you can run",
-        &mut open(&l, f.clone(), (wide, 30)),
-    );
+    let mut p = open(&l, f.clone(), (wide, 30));
+    p.app.page_copied(5, NOW);
+    s.take("10", "Something only you can run, copied", &mut p);
     s.take(
         "10-narrow",
         "Something only you can run",

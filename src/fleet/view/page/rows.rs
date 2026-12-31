@@ -48,6 +48,9 @@ fn bold() -> Style {
     Style::new().fg(Color::White).add_modifier(Modifier::BOLD)
 }
 
+/// So many lines of a question that is too long for the window stand there at first.
+const START: usize = 6;
+
 fn lit() -> Style {
     Style::new().fg(LAVENDER)
 }
@@ -140,7 +143,8 @@ impl<'a> Builder<'a> {
     }
 
     fn on(&self, spot: &Spot) -> bool {
-        self.page.at == *spot
+        // With words in the field `enter` sends those: no row is what it acts on.
+        self.page.at == *spot && !self.page.writes()
     }
 
     fn push(&mut self, line: impl Into<Line<'static>>, spot: Option<Spot>) {
@@ -198,10 +202,11 @@ impl<'a> Builder<'a> {
             true => String::new(),
             false => cut(who, 24),
         };
-        vec![Span::styled(
-            format!("{who}{:>6}", age(self.at, at)),
-            grey(),
-        )]
+        let ago = match age(self.at, at) {
+            s if s == "0s" => "now".into(),
+            s => s,
+        };
+        vec![Span::styled(format!("{who}{ago:>6}"), grey())]
     }
 
     fn text(&mut self, text: &str, indent: usize, style: Style, spot: Option<Spot>) {
@@ -288,22 +293,19 @@ impl<'a> Builder<'a> {
             },
             None => self.read.whole.answered(q),
         };
+        let right = |b: &Self| b.who(&r.who, r.at);
         let Some(answer) = answer.map(|a| plain(&a)) else {
             let why = plain(q.settled.as_deref().unwrap_or_default());
-            let mut left = self.sign(&spot, "–", grey());
-            let title = format!("{}  no longer needed: {why}", r.title);
-            left.push(Span::styled(title, self.style(&spot, grey())));
-            let line = ends(left, self.who(&r.who, r.at), self.width);
-            return self.push(line, Some(spot));
+            let how = format!("no longer needed: {why}");
+            let right = right(self);
+            return self.ended(&spot, ("–", grey()), &r.title, (how, grey()), right, 0);
         };
         let pressed = |a: &crate::fleet::list::Answer| a.source == Source::Pressed;
         if held.is_none() && !q.answer.as_ref().is_some_and(pressed) {
             // Not from a page like this one.
-            let mut left = self.sign(&spot, "–", grey());
-            let title = format!("{}  answered in its session: {answer}", r.title);
-            left.push(Span::styled(title, self.style(&spot, grey())));
-            let line = ends(left, self.who(&r.who, r.at), self.width);
-            return self.push(line, Some(spot));
+            let how = format!("answered in its session: {answer}");
+            let right = right(self);
+            return self.ended(&spot, ("–", grey()), &r.title, (how, grey()), right, 0);
         }
         let here = self.on(&spot);
         let change = if here {
@@ -330,20 +332,50 @@ impl<'a> Builder<'a> {
                 vec![Span::styled(format!("{goes} · {change}"), grey())]
             }
             Some(h) if h.state == HeldState::Waiting => vec![
-                Span::raw("waits for the fleet server"),
+                Span::raw("waits for the server"),
                 Span::styled(format!(" · {change}"), grey()),
             ],
+            Some(h) if h.state == HeldState::Sending => {
+                vec![Span::styled("on its way", grey())]
+            }
             None if q.taken_at.is_none() && here => vec![Span::styled(change, grey())],
             _ => Vec::new(),
         };
-        let mut left = self.sign(&spot, "✓", green());
-        // The answer is what counts here: the question gives way.
-        let answer = format!("  {answer}");
+        // As much as is said there at most, so that the row stays as it is once that is gone.
+        let to = if r.who.is_empty() {
+            "the assistant"
+        } else {
+            &r.who
+        };
+        let goes = format!("goes to {to} · ↑ enter to change it");
+        let most = goes.width().max(43);
+        let answer = (answer, Style::new());
+        self.ended(&spot, ("✓", green()), &r.title, answer, right, most);
+    }
+
+    /// The row of a question that waits no longer, with how it ended. Where `right`, or the `most`
+    /// that stands there at another time, leaves too little room, that goes under it, all of it.
+    fn ended(
+        &mut self,
+        spot: &Spot,
+        (sign, colour): (&'static str, Style),
+        title: &str,
+        (how, style): (String, Style),
+        right: Vec<Span<'static>>,
+        most: usize,
+    ) {
+        let mut left = self.sign(spot, sign, colour);
+        let beside = width(&right).max(most) + 2;
+        let one = 3 + title.width() + 2 + how.width() + beside <= self.width;
         let room = self.width.saturating_sub(3 + width(&right) + 2);
-        let title = cut(&r.title, room.saturating_sub(answer.width()).max(room / 2));
-        left.push(Span::styled(title, self.style(&spot, grey())));
-        left.push(Span::raw(answer));
-        self.push(ends(left, right, self.width), Some(spot));
+        left.push(Span::styled(cut(title, room), self.style(spot, grey())));
+        if one {
+            left.push(Span::styled(format!("  {how}"), style));
+        }
+        self.push(ends(left, right, self.width), Some(spot.clone()));
+        if !one {
+            self.text(&how, 3, style, Some(spot.clone()));
+        }
     }
 
     /// The open question: all it takes to answer it.
@@ -371,11 +403,16 @@ impl<'a> Builder<'a> {
                 _ => vec![Span::raw("   ")],
             };
             left.push(Span::styled(t, bold()));
-            if for_good && i == last {
-                left.push(Span::styled("   can't be undone", Style::new().fg(RED)));
-            }
             let right = if i == 0 { right.clone() } else { Vec::new() };
+            let red = Span::styled("   can't be undone", Style::new().fg(RED));
+            let fits = width(&left) + red.width() + 2 + width(&right) <= self.width;
+            if for_good && i == last && fits {
+                left.push(red.clone());
+            }
             self.push(ends(left, right, self.width), Some(head.clone()));
+            if for_good && i == last && !fits {
+                self.push(red, Some(head.clone()));
+            }
         }
         match q {
             Some(q) => self.asked_by_list(&r.key, &q, start),
@@ -426,7 +463,7 @@ impl<'a> Builder<'a> {
         let left = self.room.saturating_sub(used).max(1);
         let long = detail.len() > left;
         let shown = match long && !all {
-            true => left.saturating_sub(1).max(1),
+            true => left.saturating_sub(1).clamp(1, START),
             false => detail.len(),
         };
         let more = detail.len() - shown;
@@ -541,7 +578,7 @@ impl<'a> Builder<'a> {
             self.lead(&spot, 1, 3),
             Span::styled(format!("{n} ✎ "), style),
         ];
-        let typed = self.page.own.get(key);
+        let typed = self.page.words.own.get(key);
         self.typed(lead, typed, "In my own words", style, spot);
     }
 
@@ -604,7 +641,7 @@ impl<'a> Builder<'a> {
                 self.message(n);
             }
             if !went.is_empty() {
-                let names = self.names(&went);
+                let names = self.names(&went, self.width.saturating_sub(18));
                 self.fold(Fold::WentOut, "went out", Some(went.len()), &names);
                 if self.unfolded(Fold::WentOut) {
                     for n in went {
@@ -617,13 +654,13 @@ impl<'a> Builder<'a> {
             }
             // What was decided without them (#659, part 4) has its place here.
         }
-        if !new.is_empty() || !self.page.said.is_empty() {
+        if !new.is_empty() || !self.page.words.said.is_empty() {
             self.gap();
             self.push(Line::styled("Just now", bold()), None);
             for n in new {
                 self.message(n);
             }
-            for s in &self.page.said {
+            for s in &self.page.words.said {
                 let text = self.quoted(&s.text, s.about);
                 self.push(format!("   {text}"), None);
                 self.push(Line::styled("     ✻ on its way", grey()), None);
@@ -644,11 +681,26 @@ impl<'a> Builder<'a> {
         let m = &self.read.whole.messages[&n];
         if m.sorted_at.is_none() {
             let text = self.quoted(&m.text, m.about);
-            let line = vec![
-                self.lead(&spot, 0, 3),
-                Span::styled(text, self.style(&spot, Style::new())),
-            ];
-            self.push(line, Some(spot.clone()));
+            let style = self.style(&spot, Style::new());
+            let lines = wrap(&text, self.width.saturating_sub(4));
+            let most = if self.page.whole.contains(&n) {
+                usize::MAX
+            } else {
+                3
+            };
+            let more = lines.len() > most;
+            for (i, l) in lines.into_iter().take(most).enumerate() {
+                let lead = match i {
+                    0 => self.lead(&spot, 0, 3),
+                    _ => Span::raw("   "),
+                };
+                let mut line = vec![lead, Span::styled(l, style)];
+                if more && i + 1 == most {
+                    line = fit(line, self.width.saturating_sub(4));
+                    line.push(Span::styled("… ▸", grey()));
+                }
+                self.push(line, Some(spot.clone()));
+            }
             let state = self.sorting();
             return self.push(Line::styled(format!("     {state}"), grey()), Some(spot));
         }
@@ -729,9 +781,19 @@ impl<'a> Builder<'a> {
 
     // What they asked for.
 
-    fn names(&self, all: &[u64]) -> String {
+    /// The names of `all`, as many as fit in `room`.
+    fn names(&self, all: &[u64], room: usize) -> String {
         let of = |n: &u64| plain(&self.read.whole.requests[n].title);
-        all.iter().map(of).collect::<Vec<_>>().join(", ")
+        let mut out = String::new();
+        for (i, name) in all.iter().map(of).enumerate() {
+            let next = if i == 0 { name } else { format!(", {name}") };
+            // Never cut in a name, but for the first.
+            if i > 0 && out.width() + next.width() + 3 > room {
+                return out + ", …";
+            }
+            out += &next;
+        }
+        out
     }
 
     fn fold(&mut self, f: Fold, name: &str, count: Option<usize>, more: &str) {
@@ -842,7 +904,7 @@ impl<'a> Builder<'a> {
         );
         let waits = at(&Place::Waits);
         if !waits.is_empty() {
-            let names = self.names(&waits);
+            let names = self.names(&waits, self.width.saturating_sub(31));
             self.fold(
                 Fold::Waits,
                 "waits for your answer",
@@ -855,7 +917,7 @@ impl<'a> Builder<'a> {
         }
         let later = at(&Place::NotStarted);
         if !later.is_empty() {
-            let next = format!("next: {}", self.names(&later[..1]));
+            let next = format!("next: {}", self.names(&later[..1], self.width));
             self.fold(Fold::NotStarted, "not started", Some(later.len()), &next);
             if self.unfolded(Fold::NotStarted) {
                 self.requests(&later);
@@ -864,7 +926,10 @@ impl<'a> Builder<'a> {
         if done.is_empty() {
             return;
         }
-        let latest = format!("latest: {}", self.names(&done[..done.len().min(2)]));
+        let latest = format!(
+            "latest: {}",
+            self.names(&done[..done.len().min(2)], self.width.saturating_sub(23))
+        );
         if any && self.page.quiet {
             self.gap();
             self.push(Line::styled("Done", bold()), None);
@@ -927,7 +992,12 @@ impl<'a> Builder<'a> {
         let title = Span::styled(title, self.style(&spot, Style::new()));
         let left = [vec![self.lead(&spot, 0, 3), title], line].concat();
         let right = self.who("", Some(data::since(r)));
-        self.push(ends(left, right, self.width), Some(spot));
+        self.push(ends(left, right, self.width), Some(spot.clone()));
+        if self.width < NARROW && place == Place::Still {
+            // What happens next, which is what they look for here.
+            let said = data::line(self.app, self.read, n, &place);
+            self.text(&said, 5, Style::new().fg(Color::White), Some(spot));
+        }
     }
 
     /// The open request: their words, how far it is, who is on it, and what can be done.
@@ -1030,7 +1100,15 @@ impl<'a> Builder<'a> {
                     };
                     vec![sign, Span::raw(format!("{name}{yes}"))]
                 }
-                _ if Some(i) == here => vec![Span::styled(name, bold())],
+                _ if Some(i) == here => {
+                    let parts = l.parts(n);
+                    let done = parts.iter().filter(|p| p.closed_at.is_some()).count();
+                    let of = match parts.len() {
+                        0 => String::new(),
+                        all => format!(", {done} of {all}"),
+                    };
+                    vec![Span::styled(format!("{name}{of}"), bold())]
+                }
                 // It went past this one, and nobody says that it passed.
                 _ if here.is_none_or(|h| i < h) => vec![Span::styled(name, grey())],
                 _ => vec![Span::styled(format!("○ {name}"), grey())],
@@ -1058,9 +1136,23 @@ impl<'a> Builder<'a> {
     fn parts(&mut self, n: u64, head: &Spot) {
         let parts = self.read.whole.parts(n);
         let (done, left): (Vec<_>, Vec<_>) = parts.iter().partition(|p| p.closed_at.is_some());
+        // Whether pooltime or the owner looked, or a session only said so.
+        let sure = |r: &crate::fleet::list::Request| match r
+            .passed
+            .values()
+            .map(|p| p.by >= By::Check)
+            .reduce(|a, b| a && b)
+        {
+            None => "",
+            Some(true) => " ✓",
+            Some(false) => " ◐ its word only",
+        };
         let names = |all: &[&&crate::fleet::list::Request]| {
-            let all: Vec<_> = all.iter().map(|p| plain(&p.title)).collect();
-            all.join(", ")
+            let one = |p: &&&crate::fleet::list::Request| {
+                let mark = if p.closed_at.is_some() { sure(p) } else { "" };
+                format!("{}{mark}", plain(&p.title))
+            };
+            all.iter().map(one).collect::<Vec<_>>().join(", ")
         };
         let mut text = Vec::new();
         if !done.is_empty() {
@@ -1080,7 +1172,7 @@ impl<'a> Builder<'a> {
         let spot = Spot::Tell(n);
         let style = self.style(&spot, Style::new());
         let lead = vec![self.lead(&spot, 3, 5), Span::styled("✎ ", style)];
-        let typed = self.page.tell.get(&n);
+        let typed = self.page.words.tell.get(&n);
         self.typed(
             lead,
             typed,
@@ -1129,7 +1221,8 @@ impl<'a> Builder<'a> {
             ),
         };
         let text = format!("Drop it? It goes off the list{with}, and can't be put back.{rest}");
-        self.text(&text, 5, Style::new(), Some(Spot::DropYes(n)));
+        // A click on it is none: it stands where `Drop it…` was.
+        self.text(&text, 5, Style::new(), None);
         self.deed(Spot::DropYes(n), "1 Drop it".into(), "");
         self.deed(Spot::DropNo(n), "2 Keep it".into(), "");
     }
