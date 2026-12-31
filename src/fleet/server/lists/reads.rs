@@ -97,6 +97,9 @@ async fn one(state: &FleetState, head: &Head, due: Vec<ToRead>, enough: bool, no
         return;
     };
     let digests = |all: &[ToRead]| all.iter().map(|w| w.digest.clone()).collect::<Vec<_>>();
+    if first.is_over() {
+        return note(state, head, digests(&[first]), Came::Down, now).await;
+    }
     let machine = match reader(state, head, first.tries) {
         _ if enough => return note(state, head, digests(&due), Came::Enough, now).await,
         None => return note(state, head, digests(&due), Came::Nobody, now).await,

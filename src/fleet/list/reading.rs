@@ -198,6 +198,13 @@ pub struct ToRead {
     pub tries: u8,
 }
 
+impl ToRead {
+    /// It was asked for often enough, and nothing came of it.
+    pub fn is_over(&self) -> bool {
+        usize::from(self.tries) > AGAIN.len()
+    }
+}
+
 fn digest(script: &str) -> String {
     crate::release::sha256_hex(script.as_bytes())
 }
@@ -253,7 +260,11 @@ fn is_due(c: &Change, now: u64) -> bool {
     let since = now.saturating_sub(c.read_tried_at);
     match usize::from(c.read_tries) {
         0 => true,
-        n => AGAIN.get(n - 1).is_some_and(|wait| since >= *wait),
+        n => match AGAIN.get(n - 1) {
+            Some(wait) => since >= *wait,
+            // Every try was cut off, by a server that stopped: that has to be said.
+            None => c.read_tries != OVER && c.reading.is_none() && since >= AGAIN[0],
+        },
     }
 }
 
@@ -357,7 +368,8 @@ fn weigh(rules: Vec<Spot>, came: &Came, digest: &str, now: u64) -> Reading {
 
 /// What can stand between where a command begins and its name: variables, programs that run another, a path.
 const BEFORE: &str = r"\s*(?:\w+=\S*\s+)*(?:(?:sudo|xargs|timeout|nice|env|time|command|exec|nohup)\s+(?:-\S+\s+|\d\S*\s+|\w+=\S*\s+)*)*(?:/[\w./-]*/)?";
-const WORDS: &str = r"\b(?:if|elif|while|until|not|then|do|else)\s|-exec\s";
+const WORDS: &str =
+    r#"\b(?:if|elif|while|until|then|do|else)\s|-exec\s|(?:^|;;|\bin)\s*[\w.|*"'-]+\)\s"#;
 const SHELL: &str = r"(?:ba|z|da|k)?sh";
 const RUN: &str = r"(?:python3?|perl|ruby|node|php|osascript)";
 const HOME: &str = r#"["']?(?:~|\$HOME\b|\$\{HOME)"#;
@@ -401,7 +413,7 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
         ),
         (
             Kind::Changes,
-            format!(r#"\bgit\s+(?:-[Cc]\s+\S+\s+)*(?:(?:push|commit|merge|rebase|checkout|switch|config\s+(?:--global|--add|--unset))(?:[\s"'`;&|)\]]|$)|stash\s*(?:$|[;&|)]|(?:push|pop|apply|save)\b))|\bgh\s+(?:pr|issue|release|repo|workflow|run|secret|variable|label|gist|ssh-key)\s+(?:create|new|merge|close|reopen|edit|delete|comment|review|ready|run|rerun|cancel|enable|disable|set|upload|lock|transfer|rename|archive|add|remove|sync|fork)\b|\bgh\s+api\b.*(?:-X|--method)[\s=]*['"]?(?:POST|PUT|PATCH|DELETE)|(?i:\bmutation\b\s*[\w({{])|\b(?:npm|pnpm|yarn|cargo)\s+publish\b|\bdocker\s+push\b|\bkubectl\s+(?:apply|delete|patch|scale|rollout\s+restart)\b|\bterraform\s+(?:apply|destroy)\b|{at}(?:chmod|chown|mv|tee|killall|pkill|kill)\s|{at}(?:cp|ln|install)\s.*\s{HOME}|\bsudo\s|\.write_(?:text|bytes)\(|\bopen\([^)]*,\s*['"][wax]|>\s*{HOME}|\bsed\s+-\w*i"#),
+            format!(r#"\bgit\s+(?:-[Cc]\s+\S+\s+|--?[\w-]+(?:=\S+)?\s+)*(?:(?:push|commit|merge|rebase|checkout|switch|config\s+(?:--global|--add|--unset))(?:[\s"'`;&|)\]]|$)|stash\s*(?:$|[;&|)]|(?:push|pop|apply|save)\b))|\bgh\s+(?:pr|issue|release|repo|workflow|run|secret|variable|label|gist|ssh-key)\s+(?:create|new|merge|close|reopen|edit|delete|comment|review|ready|run|rerun|cancel|enable|disable|set|upload|lock|transfer|rename|archive|add|remove|sync|fork)\b|\bgh\s+api\b.*(?:-X|--method)[\s=]*['"]?(?:POST|PUT|PATCH|DELETE)|(?i:\bmutation\b\s*[\w({{])|\b(?:npm|pnpm|yarn|cargo)\s+publish\b|\bdocker\s+push\b|\bkubectl\s+(?:apply|delete|patch|scale|rollout\s+restart)\b|\bterraform\s+(?:apply|destroy)\b|{at}(?:chmod|chown|mv|tee|killall|pkill|kill)\s|{at}(?:cp|ln|install)\s.*\s{HOME}|\bsudo\s|\.write_(?:text|bytes)\(|\bopen\([^)]*,\s*(?:mode\s*=\s*)?['"][wax]|>\s*{HOME}|\bsed\s+-\w*i"#),
         ),
         (
             Kind::Stays,
@@ -447,6 +459,15 @@ static DOWNLOADS: LazyLock<Regex> = LazyLock::new(|| {
 static BARE_SITE: LazyLock<Regex> = LazyLock::new(|| {
     made(r#"\b(?:curl|wget)\b.*\s["']?[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}(?:[/:?\s"']|$)"#)
 });
+/// Which project `gh` is to look at, which can stand before what it is to do.
+static REPO: LazyLock<Regex> = LazyLock::new(|| made(r"\s(?:-R|--repo)[\s=]\S+"));
+/// Plain words that curl puts into the address it asks (`-G`): they send nothing of the machine.
+static ASKS_WITH: LazyLock<Regex> = LazyLock::new(|| {
+    made(
+        r#"\s(?:-d|--data(?:-\w+)?)[\s=]+(?:[\w.-]+=[\w.:/+-]*|"[\w.-]+=[\w.:/+ -]*"|'[\w.-]+=[^'@]*')"#,
+    )
+});
+static GETS: LazyLock<Regex> = LazyLock::new(|| made(r"\bcurl\b.*\s(?:-G|--get)\s"));
 /// Between the words of a command that Python has as a list.
 static LIST: LazyLock<Regex> = LazyLock::new(|| made(r#"['"]\s*,\s*['"]"#));
 
@@ -459,36 +480,79 @@ fn only_github(text: &str) -> Option<bool> {
     }))
 }
 
-/// A line of a script with those that it goes on in, and the numbers of all of them.
+/// A line of a script, or one with those that it goes on in; and the numbers of all of them.
 struct Line {
     text: String,
     at: Vec<usize>,
     comment: bool,
+    /// It is also a part of a longer one, which tells more.
+    part: bool,
 }
 
+/// How a line goes on in the next.
+#[derive(Clone, Copy, PartialEq)]
+enum On {
+    No,
+    Backslash,
+    /// After `|` or `&&`, where a comment may stand between.
+    Pipe,
+}
+
+/// The lines of `script`, each by itself and those that go on also as one. Both, as what looks like going on may
+/// be the end of a comment.
 fn lines(script: &str) -> Vec<Line> {
     let mut all: Vec<Line> = Vec::new();
-    let mut goes_on = false;
+    let mut whole: Option<Line> = None;
+    let mut on = On::No;
     for (i, line) in script.lines().enumerate() {
-        // Nothing goes on after a comment, also not after a backslash.
-        let comment = !goes_on && line.trim_start().starts_with('#');
+        let start = line.trim_start();
+        let comment = start.starts_with('#');
+        all.push(Line {
+            text: line.to_owned(),
+            at: vec![i + 1],
+            comment,
+            part: false,
+        });
+        if on == On::Pipe && (comment || start.is_empty()) {
+            continue;
+        }
         let (text, slash) = match line.strip_suffix('\\') {
-            Some(l) if !comment => (l, true),
-            _ => (line, false),
+            Some(l) => (l, true),
+            None => (line, false),
         };
-        match all.last_mut().filter(|_| goes_on) {
-            Some(l) => {
-                l.text.push_str(text);
-                l.at.push(i + 1);
-            }
-            None => all.push(Line {
-                text: text.to_owned(),
-                at: vec![i + 1],
+        if on == On::No {
+            all.extend(whole.take());
+            whole = Some(Line {
+                text: String::new(),
+                at: Vec::new(),
                 comment,
-            }),
+                part: false,
+            });
+        }
+        if let Some(w) = &mut whole {
+            w.text.push_str(text);
+            w.at.push(i + 1);
         }
         let end = text.trim_end();
-        goes_on = slash || !comment && (end.ends_with('|') || end.ends_with("&&"));
+        on = match slash {
+            true => On::Backslash,
+            false if end.ends_with('|') || end.ends_with("&&") => On::Pipe,
+            false => On::No,
+        };
+        // Nothing goes on after a comment, also not after a backslash.
+        if comment && whole.as_ref().is_some_and(|w| w.comment) {
+            on = On::No;
+        }
+    }
+    all.extend(whole);
+    let long: BTreeSet<usize> = (all.iter().filter(|l| l.at.len() > 1))
+        .flat_map(|l| l.at.clone())
+        .collect();
+    // One that doesn't go on is there by itself already.
+    let mut alone = BTreeSet::new();
+    all.retain(|l| l.at.len() > 1 || alone.insert(l.at[0]));
+    for l in all.iter_mut().filter(|l| l.at.len() == 1) {
+        l.part = long.contains(&l.at[0]);
     }
     all
 }
@@ -509,15 +573,25 @@ pub fn rules(script: &str) -> Vec<Spot> {
         .map(|name| {
             let name = regex::escape(name);
             let by = format!(r"(?:{SHELL}|{RUN}|source|\.|chmod)\s+(?:[-+\w]+\s+)*");
-            made(&format!(r#"{}(?:{by})?["']?{name}(?:["'\s;&|)]|$)"#, at()))
+            // Not in brackets, as Python opens a file.
+            let itself = format!(r"(?:^|[;&|{{`]|{WORDS}){BEFORE}");
+            made(&format!(
+                r#"(?:{}{by}|{itself})["']?{name}(?:["'\s;&|)]|$)"#,
+                at()
+            ))
         })
         .collect();
     for l in &lines {
         let mut add = |kind: Kind| found.entry(kind).or_default().extend(&l.at);
         let text = &l.text;
         let flat = LIST.replace_all(text, " ");
+        let flat = REPO.replace_all(&flat, "");
+        let asks = GETS.is_match(text).then(|| ASKS_WITH.replace_all(text, ""));
         for (kind, rule) in RULES.iter() {
-            let is = rule.is_match(text) || rule.is_match(&flat);
+            let is = match &asks {
+                Some(asks) if *kind == Kind::Sends => rule.is_match(asks),
+                _ => rule.is_match(text) || rule.is_match(&flat),
+            };
             if (!l.comment || *kind == Kind::Talks) && is {
                 add(*kind);
             }
@@ -528,7 +602,7 @@ pub fn rules(script: &str) -> Vec<Spot> {
         if runs_text && DECODES.is_match(text) {
             add(Kind::Hidden);
         }
-        if API_FIELDS.is_match(&flat) && !API_ASKS.is_match(&flat) {
+        if !l.part && API_FIELDS.is_match(&flat) && !API_ASKS.is_match(&flat) {
             add(Kind::Changes);
         }
         if started.iter().any(|r| r.is_match(text)) {
@@ -541,7 +615,7 @@ pub fn rules(script: &str) -> Vec<Spot> {
             None => only_github(script).unwrap_or(false),
             Some(is) => is,
         };
-        if token && !github() {
+        if token && !l.part && !github() {
             add(Kind::Secrets);
         }
     }
