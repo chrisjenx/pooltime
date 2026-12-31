@@ -83,7 +83,7 @@ impl ListStore {
                  machine TEXT,
                  about TEXT NOT NULL,
                  rev INTEGER NOT NULL,
-                 last_message INTEGER NOT NULL,
+                 last TEXT NOT NULL,
                  made_at INTEGER NOT NULL,
                  shut_at INTEGER,
                  UNIQUE (profile, project)
@@ -153,8 +153,8 @@ impl ListStore {
             ..About::default()
         };
         let made = self.conn().execute(
-            "INSERT OR IGNORE INTO lists (id, profile, project, about, rev, last_message, made_at)
-             VALUES (?1, ?2, ?3, ?4, 1, 0, ?5)",
+            "INSERT OR IGNORE INTO lists (id, profile, project, about, rev, last, made_at)
+             VALUES (?1, ?2, ?3, ?4, 1, '{}', ?5)",
             params![head.id, profile, project, json(&about)?, now as i64],
         )?;
         match made {
@@ -171,7 +171,7 @@ impl ListStore {
         let kept = rows.into_iter().filter(|(h, ..)| !self.refuses(&h.profile));
         // One that a newer version wrote, which this one can't read, hides no other.
         let read =
-            |(h, about, _): (Head, String, u64)| Some((h, serde_json::from_str(&about).ok()?));
+            |(h, about, _): (Head, String, String)| Some((h, serde_json::from_str(&about).ok()?));
         Ok(kept.filter_map(read).collect())
     }
 
@@ -205,13 +205,13 @@ impl ListStore {
         write(&tx, id, MESSAGE, &was.messages, &list.messages)?;
         write(&tx, id, REQUEST, &was.requests, &list.requests)?;
         tx.execute(
-            "UPDATE lists SET machine = ?2, about = ?3, rev = ?4, last_message = ?5 WHERE id = ?1",
+            "UPDATE lists SET machine = ?2, about = ?3, rev = ?4, last = ?5 WHERE id = ?1",
             params![
                 id,
                 head.machine,
                 json(&list.about)?,
                 rev as i64,
-                list.last_message as i64
+                json(&list.last)?
             ],
         )?;
         let note = |kind: &str, n: u64| {
@@ -313,10 +313,9 @@ fn kind_of(e: &ListError) -> &'static str {
     }
 }
 
-const HEAD: &str =
-    "SELECT id, profile, project, machine, rev, made_at, about, last_message FROM lists";
+const HEAD: &str = "SELECT id, profile, project, machine, rev, made_at, about, last FROM lists";
 
-fn head_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Head, String, u64)> {
+fn head_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Head, String, String)> {
     let head = Head {
         id: r.get(0)?,
         profile: r.get(1)?,
@@ -325,11 +324,11 @@ fn head_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Head, String, u64)> {
         rev: r.get::<_, i64>(4)? as u64,
         made_at: r.get::<_, i64>(5)? as u64,
     };
-    Ok((head, r.get(6)?, r.get::<_, i64>(7)? as u64))
+    Ok((head, r.get(6)?, r.get(7)?))
 }
 
 fn load(tx: &Transaction<'_>, id: &str) -> Result<(Head, Whole), ListError> {
-    let (head, about, last_message) = tx
+    let (head, about, last) = tx
         .query_row(&format!("{HEAD} WHERE id = ?1"), [id], head_of)
         .optional()?
         .ok_or(ListError::Unknown)?;
@@ -337,7 +336,7 @@ fn load(tx: &Transaction<'_>, id: &str) -> Result<(Head, Whole), ListError> {
         about: serde_json::from_str(&about)?,
         messages: items::<Message>(tx, id, MESSAGE)?,
         requests: items::<Request>(tx, id, REQUEST)?,
-        last_message,
+        last: serde_json::from_str(&last)?,
     };
     Ok((head, whole))
 }
@@ -459,7 +458,7 @@ mod tests {
         };
         let s = store(&db, &[]);
         let (h, l) = s.read(&id).unwrap();
-        assert_eq!((h.rev, l.last_message), (2, 1));
+        assert_eq!((h.rev, l.last.message), (2, 1));
         assert_eq!(l.messages[&1].text, "Paint the shed green");
         assert_eq!(l.messages[&1].source, Source::Pressed);
         assert!(in_file(&db, "Paint the shed green"));

@@ -205,6 +205,16 @@ pub struct Request {
     pub more: Map<String, Value>,
 }
 
+/// The highest number given to each kind of thing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Last {
+    pub message: u64,
+    pub request: u64,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
 /// The most of one message that is kept, in bytes.
 pub const MAX_TEXT: usize = 64 * 1024;
 
@@ -215,8 +225,7 @@ pub struct Whole {
     pub about: About,
     pub messages: BTreeMap<u64, Message>,
     pub requests: BTreeMap<u64, Request>,
-    /// The highest number given to a message.
-    pub last_message: u64,
+    pub last: Last,
 }
 
 impl Whole {
@@ -227,9 +236,9 @@ impl Whole {
         if let Some((n, _)) = self.messages.iter().find(|(_, m)| same(m)) {
             return (*n, false);
         }
-        self.last_message += 1;
-        self.messages.insert(self.last_message, said);
-        (self.last_message, true)
+        self.last.message += 1;
+        self.messages.insert(self.last.message, said);
+        (self.last.message, true)
     }
 
     /// The parts of request `n`.
@@ -305,17 +314,18 @@ fn left<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Sta
         .collect()
 }
 
-/// What is left of `r` itself. With parts, that is only what none of them goes through: the rest is
-/// theirs to say, also of those that are closed.
+/// What is left of `r` itself. What one of its parts got past, it did for the whole, unless a session
+/// is on the whole too.
 fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
-    let theirs = |s: &Stage| {
+    let past = |s: &Stage| {
         parts.iter().any(|p| {
-            let its = stages_for(stages, p.kind.as_deref());
-            its.iter().any(|x| x.name == s.name)
+            let named = |x: &&Stage| x.name == s.name;
+            stages_for(stages, p.kind.as_deref()).iter().any(named)
+                && !left(stages, p, &[]).iter().any(named)
         })
     };
     let mut own = left(stages, r, parts);
-    own.retain(|s| !theirs(s));
+    own.retain(|s| !r.who.is_empty() || !past(s));
     own
 }
 
@@ -428,7 +438,17 @@ mod tests {
         assert_eq!(at(&new, &[&a, &closed]), "your look");
         assert_eq!(at(&new, &[&new, &a]), "building", "begun by a part");
         assert_eq!(at(&new, &[&new]), "asked");
-        assert_eq!(at(&new, &[&closed]), "-", "all of it is done");
+        assert_eq!(at(&new, &[&closed]), "building", "a part that was dropped");
+        let done = Request {
+            closed_at: Some(3),
+            ..request(&["building", "your look", "merged"])
+        };
+        assert_eq!(at(&new, &[&done]), "out");
+        let on_it = Request {
+            who: vec!["s1".into()],
+            ..request(&[])
+        };
+        assert_eq!(at(&on_it, &[&done]), "building", "a side job is done");
         let merged = request(&["building", "your look", "merged"]);
         assert_eq!(at(&merged, &[&new]), "building", "a new part");
     }
@@ -498,7 +518,7 @@ mod tests {
         };
         let mut l = Whole::default();
         for sorted in [Some(0), Some(0), Some(0), None, Some(95)] {
-            l.hear(message(&l.last_message.to_string(), sorted));
+            l.hear(message(&l.last.message.to_string(), sorted));
         }
         // 1 has an open part, 3 closed long ago with its part, 5 lately.
         let all = [
