@@ -1266,4 +1266,34 @@ class BoardTest {
         tap("Dismiss")
         until("dismissed") { rule.onAllNodesWithText("Merge the new cart card?").fetchSemanticsNodes().isEmpty() }
     }
+
+    /** Its question is still there, and nothing sends the answer again: its owner can always get out. */
+    private fun mayHaveArrived(theme: ThemeMode) {
+        asksInText(theme)
+        server.refusal = "cut off"
+        tap("Yes")
+        tagged(FINISHED)
+        tap("Send")
+        rule.onNodeWithTag(CHAT_TAB).performClick()
+        until("tried") { replies.isNotEmpty() }
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
+        // An older server for a moment, which can't be asked.
+        server.push(dialog(version = 2))
+        shown("It may have arrived")
+        server.push(textual(version = 3))
+        rule.waitForIdle()
+        rule.onNodeWithText("Send again").assertIsDisplayed()
+        rule.onNodeWithText("Dismiss").assertIsDisplayed()
+        shot("text-may-have-arrived-${theme.name.lowercase()}")
+        tap("Dismiss")
+        until("dismissed") { rule.onAllNodesWithText("It may have arrived", substring = true).fetchSemanticsNodes().isEmpty() }
+        rule.onNodeWithText("Merge the new cart card?").assertIsDisplayed()
+        rule.onNodeWithText("Send again").assertDoesNotExist()
+    }
+
+    @Test
+    fun anAnswerThatMayHaveArrivedCanBeDismissed() = mayHaveArrived(ThemeMode.Light)
+
+    @Test
+    fun anAnswerThatMayHaveArrivedCanBeDismissedInTheDark() = mayHaveArrived(ThemeMode.Dark)
 }

@@ -235,8 +235,17 @@ private fun AnswerState(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions:
                     color = if (given.underWay) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
                     modifier = Modifier.weight(1f).padding(horizontal = Spacing.xs).testTag(STAND),
                 )
-                if (given.mayGoAgain) TextButton(onClick = { actions.onAgain(q.id) }, enabled = on) { Text(if (given.step == AnswerStep.Failed) "Try again" else "Send again", maxLines = 1) }
-                else TextButton(onClick = actions.onOpenChat) { Text("Open chat", maxLines = 1) }
+                when {
+                    // Its two buttons have a line of their own.
+                    given.step == AnswerStep.Unsure -> {}
+                    given.mayGoAgain -> TextButton(onClick = { actions.onAgain(q.id) }, enabled = on) { Text(if (given.step == AnswerStep.Failed) "Try again" else "Send again", maxLines = 1) }
+                    else -> TextButton(onClick = actions.onOpenChat) { Text("Open chat", maxLines = 1) }
+                }
+            }
+            // Nobody can say whether it arrived, and nothing sends it again by itself.
+            if (given.step == AnswerStep.Unsure) FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End)) {
+                TextButton(onClick = { actions.onForget(q.id) }) { Text("Dismiss", maxLines = 1) }
+                TextButton(onClick = { actions.onAgain(q.id) }, enabled = on) { Text("Send again", maxLines = 1) }
             }
         }
         if (!on) {
