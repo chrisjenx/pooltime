@@ -927,7 +927,7 @@ impl Work<'_> {
             let from = from.filter(|m| self.l.messages.contains_key(m));
             // `*` is all of the message, which a file could name again and again: once is enough.
             let all_of_it = r.words.trim() == "*";
-            let own = match all_of_it && !r.own && !whole_of.insert(from) {
+            let own = match all_of_it && !r.own && from.is_some() && !whole_of.insert(from) {
                 true => Some("another request has all of that message: "),
                 false => self.not_theirs(r, from, &said),
             };

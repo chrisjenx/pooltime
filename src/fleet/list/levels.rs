@@ -1327,7 +1327,10 @@ impl Whole {
                     let its = all.iter().find(|s| s.name == name);
                     its.and_then(|s| s.check.clone())
                 };
+                let has = |kind: &String| stages.iter().any(|s| s.kinds.contains(kind));
                 for r in self.requests.values_mut().filter(|r| r.closed_at.is_none()) {
+                    // A kind that none of them has would go past all that are for some kinds.
+                    r.kind = r.kind.take().filter(has);
                     r.passed.retain(|name, p| {
                         let new = theirs(&stages, name) && !theirs(&before, name);
                         let now = check(&stages, name);

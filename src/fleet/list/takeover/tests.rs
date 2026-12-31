@@ -603,6 +603,25 @@ fn an_unknown_kind_goes_past_nothing() {
     }
 }
 
+/// The stages that the owner says yes to may be others than the files had when a request came.
+#[test]
+fn a_kind_that_the_agreed_stages_dont_have_goes_past_nothing() {
+    let mut f = shop();
+    f.requests[1].kind = Some("zzz".into());
+    f.stages[1].kinds = vec!["screen".into(), "zzz".into()];
+    let mut rig = Rig::new();
+    rig.run(&f);
+    let kinds = |l: &Whole| [1, 2].map(|n| l.requests[&n].kind.clone());
+    let screen = || Some("screen".to_owned());
+    assert_eq!(kinds(&rig.l), [screen(), Some("zzz".into())]);
+    f.stages[1].kinds.clear();
+    rig.answer("site-live", Said::Yes);
+    rig.answer("mailed", Said::Yes);
+    rig.run(&f);
+    rig.answer("stages", Said::Yes);
+    assert_eq!(kinds(&rig.l), [screen(), None]);
+}
+
 /// The assistant and the page hear that an answer is only known from the files.
 #[test]
 fn an_imported_answer_makes_no_wish_of_theirs() {
