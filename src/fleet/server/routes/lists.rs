@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 
 use super::{authorize, ApiError, Shared};
 use crate::fleet::claude::peek::redact;
+use crate::fleet::list::levels::{Area, Level, Said};
 use crate::fleet::list::work::number;
 use crate::fleet::list::{Message, Running, Source, Whole, MAX_TEXT};
 use crate::fleet::proto::{capability, valid_github_project};
@@ -36,7 +37,7 @@ impl From<ListError> for ApiError {
             ),
             ListError::NotShown => (
                 StatusCode::CONFLICT,
-                "the question isn't just what you were shown: look at it again".into(),
+                "that isn't just what you were shown: look at it again".into(),
             ),
             ListError::Bad(why) => (StatusCode::BAD_REQUEST, why),
             // Never what it says: it could be the owner's words.
@@ -106,7 +107,36 @@ fn shown(head: &Head, list: &Whole) -> Value {
     v["questions"] = numbered('Q', questions.collect()).into();
     v["messages"] = numbered('M', messages.collect()).into();
     v["requests"] = numbered('R', requests.collect()).into();
+    let changes = list.changes.iter().map(|(n, c)| {
+        let mut v = json!(c);
+        v["open"] = json!(c.open());
+        (*n, v)
+    });
+    v["changes"] = numbered('C', changes.collect()).into();
+    let rules = list.rules.iter().map(|(n, r)| (*n, json!(r)));
+    v["rules"] = numbered('L', rules.collect()).into();
+    let decisions = list.decisions.iter().map(|(n, d)| (*n, json!(d)));
+    v["decisions"] = numbered('D', decisions.collect()).into();
+    v["areas"] = Area::ALL.iter().map(|a| area(list, *a)).collect();
     v
+}
+
+/// An area with its level and what each level lets the assistant do, in the words that a view shows.
+fn area(list: &Whole, a: Area) -> Value {
+    let offered = Level::ALL.into_iter().filter_map(|l| {
+        let (does, brief) = (a.does(l)?, a.brief(l)?);
+        Some(json!({ "level": l, "name": l.name(), "does": does, "brief": brief }))
+    });
+    let last = list.moved(a);
+    json!({
+        "area": a,
+        "name": a.name(),
+        "level": list.level(a),
+        "since": last.map(|m| m.at),
+        "by": last.map(|m| m.by),
+        "limit": list.limit().filter(|_| a == Area::Money).map(|l| l.to_string()),
+        "offered": offered.collect::<Vec<_>>(),
+    })
 }
 
 /// `GET /fleet/v1/lists`: which lists there are.
@@ -315,6 +345,7 @@ pub(super) async fn say(
         session: None,
         session_name: None,
         to: None,
+        change: None,
         asked: None,
         picked: false,
         pictures: 0,
@@ -424,6 +455,140 @@ pub(super) async fn answer(
     })
     .await?;
     Ok(Json(json!({ "rev": rev })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AnswersChange {
+    /// What the owner had before them: [`Change::asks`](crate::fleet::list::levels::Change::asks).
+    shown: Value,
+    said: Said,
+    #[serde(default)]
+    words: Option<String>,
+}
+
+/// `POST /fleet/v1/lists/{id}/changes/{change}/answer`: the owner's yes or no to something the
+/// assistant proposed. Refused when it isn't just what they were shown.
+pub(super) async fn answer_change(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((id, change)): Path<(String, String)>,
+    Json(req): Json<AnswersChange>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let n = number('C', &change).map_err(bad)?;
+    let words = req.words.as_deref().map(redact);
+    if words.as_ref().is_some_and(|w| w.len() > MAX_TEXT) {
+        return Err(bad(format!("at most {} KB of text", MAX_TEXT / 1024)));
+    }
+    let work = move |list: &mut Whole, view: &str, now| {
+        if (list.changes.get(&n)).is_some_and(|c| c.asks() != req.shown) {
+            return Err(ListError::NotShown);
+        }
+        let done = list.answer_change(n, req.said, words.as_deref(), view, now);
+        done.map_err(ListError::Bad)
+    };
+    let deed = match req.said {
+        Said::Yes => "said yes",
+        _ => "said no",
+    };
+    pressed(&state, p, id, deed, work).await
+}
+
+/// Change list `id` as its owner pressed in the view `p`.
+async fn pressed(
+    state: &Shared,
+    p: Principal,
+    id: String,
+    deed: &'static str,
+    work: impl FnOnce(&mut Whole, &str, u64) -> Result<(), ListError> + Send + 'static,
+) -> Result<Json<Value>, ApiError> {
+    let now = now_ms();
+    let ((), rev) = with(state, move |l| {
+        let who = format!("view {}", p.name);
+        l.change(&id, (&who, deed), now, |_, list| work(list, &p.name, now))
+    })
+    .await?;
+    Ok(Json(json!({ "rev": rev })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SetLevel {
+    area: Area,
+    level: Level,
+    /// The level it was at, and what the new one lets the assistant do, as the owner saw both. To
+    /// raise one they have to be right.
+    #[serde(default)]
+    from: Option<Level>,
+    #[serde(default)]
+    does: Option<String>,
+    /// For money: the most in 30 days, such as `50 €`.
+    #[serde(default)]
+    limit: Option<String>,
+}
+
+/// `POST /fleet/v1/lists/{id}/levels`: the owner sets how much the assistant decides in an area.
+pub(super) async fn set_level(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<SetLevel>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let work = move |list: &mut Whole, _: &str, now| {
+        let shown = req.from.zip(req.does.as_deref());
+        let done = list.set_level(req.area, req.level, shown, req.limit.as_deref(), now);
+        done.map_err(ListError::Bad)
+    };
+    pressed(&state, p, id, "set a level", work).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NewRule {
+    area: Area,
+    text: String,
+}
+
+/// `POST /fleet/v1/lists/{id}/rules`: the owner says how the assistant is to decide in an area.
+pub(super) async fn add_rule(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<NewRule>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let work = move |list: &mut Whole, _: &str, now| {
+        let done = list.add_rule(req.area, &redact(&req.text), now);
+        done.map(|_| ()).map_err(ListError::Bad)
+    };
+    pressed(&state, p, id, "made a rule", work).await
+}
+
+/// `POST /fleet/v1/lists/{id}/rules/{rule}/end`: a rule holds no longer.
+pub(super) async fn end_rule(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((id, rule)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let n = number('L', &rule).map_err(bad)?;
+    let work = move |list: &mut Whole, _: &str, now| list.end_rule(n, now).map_err(ListError::Bad);
+    pressed(&state, p, id, "removed a rule", work).await
+}
+
+/// `POST /fleet/v1/lists/{id}/decisions/{decision}/undo`: the owner takes back what the assistant
+/// decided, or says no to what it announced.
+pub(super) async fn undo(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((id, decision)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let n = number('D', &decision).map_err(bad)?;
+    let work = move |list: &mut Whole, _: &str, now| list.undo(n, now).map_err(ListError::Bad);
+    pressed(&state, p, id, "took back", work).await
 }
 
 #[derive(Deserialize)]

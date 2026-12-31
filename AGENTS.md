@@ -248,7 +248,7 @@ it is read by every session, in every project.
 | Paths rule (`rules/portable-paths.md`, written once) | `PATHS_RULE_TEXT`, same file |
 | Auto mode guard rules | `auto()`, `src/secrets/guard.rs` |
 | Fleet MCP instructions and tool descriptions | `src/fleet/server/routes/fleet_mcp.rs` |
-| What an assistant is told: its instructions and the `list_*` tools | `src/fleet/server/routes/list_tools.rs`; the refusals in `src/fleet/list/work.rs` |
+| What an assistant is told: its instructions and the `list_*` tools | `src/fleet/server/routes/list_tools.rs`; the refusals in `src/fleet/list/work.rs` and `levels.rs` |
 | Pool MCP instructions | `src/mcp/mod.rs` |
 | Plugin skills (`/pooltime:*`; `audit` checks projects against the fleet rule) | `plugins/pooltime/skills/` |
 | Notices of the fleet server (abandoned worktrees, idle sessions) | `about_worktrees`, `about_idle`, `src/fleet/server/notices.rs` |

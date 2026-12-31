@@ -9,12 +9,15 @@
 //! back as they were. A list with a value it doesn't know (a new [`Group`], say) it can't read, and
 //! leaves as it is.
 
+pub mod levels;
 pub mod work;
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use levels::{Area, Change, Check, Decision, Level, Moved, Rule};
 
 /// Whether an assistant works, as its owner set it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +59,10 @@ pub struct Stage {
     /// The kinds of request it is for; empty: all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<String>,
+    /// For one of the owner's: the area whose level can let the assistant pass it. Without one only
+    /// the owner does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<Area>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -74,6 +81,13 @@ pub struct About {
     /// When the owner last left the list's page, in Unix milliseconds: what came after it is new to them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_at: Option<u64>,
+    /// Each change of a level, the oldest first: an area is at the level that its last one says
+    /// ([`Whole::level`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<Moved>,
+    /// The checks that the owner approved, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checks: BTreeMap<String, Check>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -126,6 +140,9 @@ pub struct Message {
     /// The question that it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<u64>,
+    /// The change (`C3`) that it is their answer to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<u64>,
     /// What it answers, where that was asked in a session: the questions of a dialog, or what the
     /// owner quoted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,6 +199,9 @@ pub struct Passed {
     pub question: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<u64>,
+    /// The assistant decided it for the owner, within what they let it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<u64>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -355,6 +375,12 @@ pub struct Question {
     pub stage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yes: Option<usize>,
+    /// What it falls under, each with the level at which the assistant could decide it itself.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub areas: BTreeMap<Area, Level>,
+    /// The rule because of which it is asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<u64>,
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<Answer>,
@@ -398,6 +424,9 @@ pub struct Last {
     pub message: u64,
     pub request: u64,
     pub question: u64,
+    pub change: u64,
+    pub rule: u64,
+    pub decision: u64,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -411,16 +440,24 @@ pub struct Gone {
     pub requests: Vec<u64>,
     pub messages: Vec<u64>,
     pub questions: Vec<u64>,
+    pub changes: Vec<u64>,
+    pub rules: Vec<u64>,
+    pub decisions: Vec<u64>,
 }
 
 /// A list with all that is on it. `M3`, `R12` and `Q7` are places in `messages`, `requests` and
-/// `questions`; a number is never given twice.
+/// `questions`, `C2`, `L1` and `D4` in `changes`, `rules` and `decisions`; a number is never given twice.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Whole {
     pub about: About,
     pub messages: BTreeMap<u64, Message>,
     pub requests: BTreeMap<u64, Request>,
     pub questions: BTreeMap<u64, Question>,
+    /// What the assistant proposes about how it works, and what became of it.
+    pub changes: BTreeMap<u64, Change>,
+    pub rules: BTreeMap<u64, Rule>,
+    /// What the assistant decided without asking.
+    pub decisions: BTreeMap<u64, Decision>,
     pub last: Last,
 }
 
@@ -474,6 +511,7 @@ impl Whole {
             .map(|(n, _)| *n)
             .collect();
         self.requests.retain(|n, _| !over.contains(n));
+        let (changes, rules, decisions) = self.forget_decided(now, requests);
         let about = |n: &u64, q: &Question| {
             let its = q.request.is_some_and(|r| self.requests.contains_key(&r));
             its || self.requests.values().any(|r| r.answer == Some(*n))
@@ -490,6 +528,11 @@ impl Whole {
                     .values()
                     .filter_map(|q| q.answer.as_ref()?.message),
             )
+            .chain(
+                self.changes
+                    .values()
+                    .filter_map(|c| c.verdict.as_ref()?.message),
+            )
             .collect();
         let read: Vec<u64> = (self.messages.iter())
             .filter(|(n, m)| !used.contains(n) && old(m.sorted_at, messages))
@@ -500,6 +543,9 @@ impl Whole {
             requests: over,
             messages: read,
             questions: asked,
+            changes,
+            rules,
+            decisions,
         }
     }
 }
@@ -596,6 +642,7 @@ mod tests {
             check: None,
             words: false,
             kinds: Vec::new(),
+            area: None,
             more: Map::new(),
         }
     }
@@ -619,6 +666,7 @@ mod tests {
                 at: 1,
                 question: None,
                 message: None,
+                decision: None,
                 more: Map::new(),
             };
             (s.to_string(), p)
@@ -750,6 +798,7 @@ mod tests {
             session: None,
             session_name: None,
             to: None,
+            change: None,
             asked: None,
             picked: false,
             pictures: 0,
