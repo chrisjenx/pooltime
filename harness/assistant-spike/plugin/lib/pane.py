@@ -3,6 +3,7 @@ import os, re, time
 from urllib.parse import quote
 
 from store import DONE_FOR, UNSORTED_AMBER, about, now
+from steps import short, whole as next_step
 from words import asking, rows as laid, tidy, width
 
 AMBER, GREEN, RED = "warning", "success", "error"
@@ -410,22 +411,23 @@ class Pane:
         return out
 
     def state(self, r, parts):
-        """What stands beside the title: (mark, words, colour)."""
+        """What stands beside the title: (mark, words, colour). The next step where there is one: the state is among the details then."""
+        said = short(r["next"]) if r.get("next") else r["state"]
         if r["done_at"]:
             return "✓", " ".join((r.get("note") or "done").split()), None  # the last state may still say what it waited for
         if r["id"] in self.quiet:
-            return "", f"quiet {self.quiet[r['id']] // 3600}h · {r['state'] or (r['who'] or ['nobody has it'])[0]}", AMBER
+            return "", f"quiet {self.quiet[r['id']] // 3600}h · {said or (r['who'] or ['nobody has it'])[0]}", AMBER
         if self.waits(r):
             return "", f"{r['stage']} · for you" if self.many and not self.grouped else r["state"] or "waits for you", AMBER
         if parts:
-            return "", f"{sum(bool(x['done_at']) for x in parts)} of {len(parts)}" + (f" · {r['state']}" if r["state"] else ""), None
+            return "", f"{sum(bool(x['done_at']) for x in parts)} of {len(parts)}" + (f" · {said}" if said else ""), None
         mark = ""
         if self.many and not self.grouped:
             passed = [s for s in self.store.stages_for(self.data, r) if s["name"] in r["passed"]]
             mark = pressed(passed[-1], r) if passed else ""
-            words = r["stage"] + (f" · {r['state']}" if r["state"] else "")
+            words = r["stage"] + (f" · {said}" if said else "")
         else:
-            words = r["state"] or (f"with {r['who'][0]}" if r["who"] else "nobody has it yet")
+            words = said or (f"with {r['who'][0]}" if r["who"] else "nobody has it yet")
         return mark, words, None
 
     def request(self, r, deep=0):
@@ -463,6 +465,8 @@ class Pane:
             out.append(line(p(lead + f"{sum(bool(x['done_at']) for x in parts)} done", dim=True)))
         if r["words"]:
             out += [line(p(lead + w)) for w in wrap(f"\"{r['words']}\"", room, 5)]
+        if r.get("next") and not r["done_at"]:
+            out += [line(p(lead + w)) for w in wrap(next_step(r["next"]), room, 3)] + [line(p(lead + w, dim=True)) for w in wrap(f"now: {r['state']}" if r["state"] else "", room, 3)]
         far = [s["name"] for s in self.store.stages_for(self.data, r) if s["name"] in r["passed"]][-1:]
         behind = [s["name"] for s in self.store.stages_for(self.data, r)]
         behind = [x for x in behind[:behind.index(far[0])] if not any(s["name"] == x and s.get("check") for s in self.data["stages"])] if far else []

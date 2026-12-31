@@ -2,7 +2,7 @@
 import calendar, concurrent.futures, fcntl, json, os, queue, re, signal, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import board, fleet, prs  # noqa: E402
+import board, fleet, prs, steps  # noqa: E402
 from store import FREED, GONE, LONG, Store, now, speaks_of_pictures, their_words  # noqa: E402
 
 EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
@@ -118,9 +118,6 @@ class Collector:
                 shown += [old] if old else []
         state["met"] = sorted({*met, *(m for m, a in answers.items() if a is not None)})
         self.settle(state, latest, open_keys, set(latest) | {sid for sid, seen in state["seen"].items() if seen["gone"]})
-        for r, quiet in store.quiet():
-            self.event(state, f"quiet: {r['id']} {r['title']}: no sign of life for {quiet // 3600}h, with {', '.join(r['who']) or 'nobody'}",
-                       key=f"quiet:{r['id']}:{now() - quiet}")
         ruled = {r.get("kind") for r in store.rules()} | {q.get("kind") for q in store.read("questions.json", []) if q.get("rule")}
         for kind, (_, _, row) in store.learned().items():
             if row >= 3 and kind not in ruled:
@@ -129,6 +126,7 @@ class Collector:
         self.jobs(state, shown)
         state["looks"] += 1
         store.write("sessions.json", {"at": now(), "sessions": sorted(shown, key=lambda s: s["name"])})
+        self.follow_up(state)
         store.write("collect.json", state)
         return state
 
@@ -347,10 +345,21 @@ class Collector:
         if rows:
             self.event(state, "still on their jobs? Peek only at those where the two don't fit, and bring those back. " + " · ".join(rows), key=f"jobs:{now()}")
 
+    def unseen(self, state):
+        """Whether a machine was never reached yet, for an hour at most: a session there may be on what looks as if nobody were."""
+        return any(m not in state.get("met", []) and state["missed"].get(m, 0) < 60 for m in self.s["machines"])
+
+    def follow_up(self, state):
+        """The requests that are due, as one piece of news."""
+        text = None if self.unseen(state) else steps.news(self.store, state)
+        if text:
+            self.event(state, text, key=f"due:{now()}")
+            state["due_line"] = len(self.store.lines("events.jsonl"))
+
     def pull_requests(self, state, got):
         """Those that stand still with nobody on them."""
-        if any(m not in state.get("met", []) and state["missed"].get(m, 0) < 60 for m in self.s["machines"]):
-            return  # never reached yet, for an hour at most: a session there may be on one of them
+        if self.unseen(state):
+            return
         text = prs.news(self.store, state, got)
         if text:
             self.event(state, text, key=f"prs:{now()}:{text}")
@@ -486,8 +495,8 @@ def make_pages(store, told):
 
 
 def slow_part(store, told):
-    """The checks, the copy and the open pull requests, beside the looks: a `gh` that hangs must not stop those."""
-    for name, work in (("checks", store.check), ("copy", lambda: back_up(store)), ("prs", lambda: prs.look(store))):
+    """The checks, what requests wait for, the copy and the open pull requests, beside the looks: a `gh` that hangs must not stop those."""
+    for name, work in (("checks", store.check), ("steps", lambda: steps.look(store)), ("copy", lambda: back_up(store)), ("prs", lambda: prs.look(store))):
         try:
             told.put((name, work(), None))
         except Exception as why:  # noqa: BLE001
@@ -526,6 +535,8 @@ def main(folder):
                 elif name == "checks":
                     for n in got[0]:
                         c.event(state, n)
+                elif name == "steps":
+                    pass  # it is in the list; the next look tells of it
                 elif name == "prs":
                     if got:
                         c.pull_requests(state, got)

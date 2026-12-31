@@ -19,5 +19,9 @@ Throwaway. See `docs/superpowers/plans/2026-12-27-assistant-sessions-experiment.
 - `mender` in `settings.json` names the session that gets faults of these tools from another project (`start --mender NAME`, `sessions mender`). Rename that session: change it there.
 - The data is in `~/pooltime-sessions/assistants/<title>/` and never belongs in this repository.
 - Tests: `python3 -m unittest discover tests`
+- Requests are followed up (`lib/steps.py`): each open one has a session on it, an open question to the owner, or a next step (`next` in `list.json`, set with
+  `asks set R next="…" look=3d after=R12,#12,release`). What is due, has none, or stands at the owner's stage with no question comes up in `sessions next`: all in one, at
+  most every half hour, and again after four hours until it is dealt with. GitHub is asked every ten minutes, only for what is waited for. Not between 22 and 8, on this
+  machine's clock (`night` in `settings.json`, `[22, 8]`; `[]` is none), but for a time of the clock the assistant gave.
 - Open pull requests that stand still for a day with no session on them come up in `sessions next`, and again after four days (`lib/prs.py`). GitHub is asked once an hour,
   with one call per project. `prs.json` has when, what was told, and what the assistant left on purpose (`sessions leave-pr N "why"`, until it moves).

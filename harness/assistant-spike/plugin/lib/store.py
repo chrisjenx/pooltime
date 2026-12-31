@@ -515,18 +515,11 @@ class Store:
         return news, blind
 
     def quiet(self):
-        """Open requests without a sign of life, their own or their sessions'."""
-        data, busy = self.list(), {}
-        for s in self.read("sessions.json", {"sessions": []})["sessions"]:
-            busy[s["name"]] = now() if s.get("active") else s.get("last", 0)
-        waiting = {r for q in self.read("questions.json", []) if q.get("open") for r in about(q)}
-        out = []
-        for r in data["requests"]:
-            sign = max([r["last_sign"], *(busy.get(name, 0) for name in r["who"])])
-            if not r["done_at"] and r["id"] not in waiting and now() - sign > QUIET and not self.yours(data, r) \
-                    and not any(p["parent"] == r["id"] for p in data["requests"]):
-                out.append((r, now() - sign))
-        return out
+        """Open requests that nobody is on and that wait for nothing more, for hours now."""
+        from steps import Steps
+        steps = Steps(self)
+        due = [(r, steps.due(r)) for r in steps.open]
+        return [(r, now() - why[2]) for r, why in due if why and why[0] in ("nobody", "time", "happened") and now() - why[2] > QUIET]
 
     @staticmethod
     def yours(data, request):

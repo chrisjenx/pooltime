@@ -70,7 +70,7 @@ class Collect(unittest.TestCase):
             with mock.patch.dict(os.environ, {"PATH": f"{fake}:{os.environ['PATH']}"}):
                 collect.slow_part(self.s, told)
             self.assertLess(time.time() - began, 5)
-        self.assertEqual(told.get()[0], "checks")
+        self.assertEqual([told.get()[0], told.get()[0]], ["checks", "steps"])
         self.assertIn("no route", told.get()[2])
 
     def test_dead_collector_is_started_again_then_told_once(self):
@@ -123,20 +123,13 @@ class Collect(unittest.TestCase):
         self.took(session(), m2={"sessions": [session("far")]})
         self.assertEqual([e for e in self.events() if "far" in e], [])
 
-    def test_each_turn_end_is_news_and_quiet_only_once(self):
+    def test_each_turn_end_is_news(self):
         t = int(time.time())
         self.took(session())
         for n in range(3):
             self.took(session(tempo="idle", written=t + n))
             self.took(session(written=t + n))
         self.assertEqual(len([e for e in self.events() if e.startswith("idle")]), 3)
-        mid, _ = self.s.hear("x")
-        self.s.sort(mid, {"requests": [{"title": "X", "words": "x"}]})
-        self.s.change("old", lambda d: d["requests"][0].update(last_sign=t - 5 * 3600) or d["requests"][0])
-        for hours in (0, 1, 2):
-            with mock.patch("store.now", lambda h=hours: t + h * 3600), mock.patch("collect.now", lambda h=hours: t + h * 3600):
-                self.took(session(written=t))
-        self.assertEqual(len([e for e in self.events() if e.startswith("quiet")]), 1)
 
     def test_first_prompt_of_others_but_not_its_own(self):
         self.took(session())

@@ -4,6 +4,7 @@ import json, os, re, sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 from store import same_answer, BUILT_IN, Refused, Store, UNSORTED_AMBER, in_dialog, now, squash  # noqa: E402
+from steps import THEIRS, Steps, short, step, waits_for, whole  # noqa: E402
 
 OWN_YES = {"look", "build", "merge", "push", "release", "deploy", "install", "money", "spend", "delete", "clean-up", "data"}  # what a session does only on the owner's own yes
 
@@ -12,6 +13,10 @@ asks cards              the open questions as dialogs, one by one: for the owner
 asks sort M FILE        {"requests":[{"title","words","own"?,"parent"?,"kind"?}],"left_out":[{"quote","why"}]}
 asks add FILE           a request of your own finding: {"title","words","links"?,"parent"?}
 asks set R key=value .. title state who links kind parent (who and links: comma separated)
+asks set R next="switch the second app too" look=3d     its next step, when nobody is on it: what comes then, in 60 characters the owner reads, and when it is looked
+                        at again: 4h, 3d, 2w, 17:00, 2027-01-31. Or after=R12,#12,release: once that has happened (look= is then the latest, a week without it).
+                        It wakes you then, and again until it has a new time (look= alone), somebody on it, a question to the owner (--for R), or is closed.
+                        A session you put on it takes it away; next= does too
 asks note R TEXT        a line in its history
 asks pass R STAGE --by session --proof TEXT
 asks check [R]          runs the approved checks
@@ -80,7 +85,16 @@ def age(at):
 def line(store, data, r):
     marks = "".join({"check": "●", "owner": "●", "session": "◐"}.get(r["passed"].get(s["name"], {}).get("by"), "○")
                     for s in store.stages_for(data, r))
-    return f"{r['id']} {r['title']} · {r['stage']} {marks} · {r['state'] or '-'} · {', '.join(r['who']) or 'nobody'} · {age(r['asked_at'])}"
+    return f"{r['id']} {r['title']} · {r['stage']} {marks} · {r['state'] or '-'} · {', '.join(r['who']) or 'nobody'} · {age(r['asked_at'])}{' · ' + whole(r['next']) if r.get('next') else ''}"
+
+
+def lacking(store, *ids):
+    """Says which of these requests nobody is on and nothing brings up at its time."""
+    steps = Steps(store)
+    due = [(r, why) for r in steps.open if r["id"] in ids for why in [steps.due(r, grace=False)] if why]
+    if due:
+        print((f"{due[0][0]['id']}: {due[0][1][1]}." if len(due) == 1 else f"Without a next step: {', '.join(r['id'] for r, _ in due)}.")
+              + " Put a session on it (who=), or say what comes next and when: `asks set R next=\"…\" look=3d`, or after=R12, #12 or release.")
 
 
 def show(store, plain, named):
@@ -106,7 +120,9 @@ def show(store, plain, named):
     if named.get("short"):  # read on the phone, as Markdown
         print(brief(store, data, asked, [r for r in rows if not r["own"] and not r["parent"]]))
         return
-    out += [("QUIET " if r["id"] in quiet else "") + ("own " if r["own"] else "") + line(store, data, r) for r in rows]
+    steps = Steps(store)
+    due = {r["id"]: steps.due(r, grace=False) for r in steps.open}
+    out += [("TO FOLLOW UP " if due.get(r["id"]) else "") + ("own " if r["own"] else "") + line(store, data, r) for r in rows]
     limit = 400 if named.get("all") else 40
     print("\n".join(out[:limit]) or "Nothing is open.")
     if len(out) > limit:
@@ -129,7 +145,7 @@ def brief(store, data, asked, rows):
     for s in data["stages"]:
         here = sorted((r for r in rows if r["stage"] == s["name"]), key=lambda r: -r["last_sign"])
         if here:
-            out += ["", f"**{s['name']}** ({len(here)})", *(f"- {r['title']}" + (f": {r['state'][:70]}" if r["state"] else "") for r in here[:6])]
+            out += ["", f"**{s['name']}** ({len(here)})", *(f"- {r['title']}" + (f": {said[:70]}" if (said := short(r["next"]) if r.get("next") else r["state"]) else "") for r in here[:6])]
             out += [f"- and {len(here) - 6} more"] if len(here) > 6 else []
     return "\n".join(out)
 
@@ -153,12 +169,19 @@ def main():
     if command == "show":
         show(store, plain, named)
     elif command == "sort":
-        for r in store.sort(plain[0], file()):
+        made = store.sort(plain[0], file())
+        for r in made:
             print(r["id"], r["title"])
+        lacking(store, *(r["id"] for r in made))
     elif command == "add":
         given = {**file(), "own": True}
-        print(store.change("added", lambda data: store.new(data, given))["id"])
+        made = store.change("added", lambda data: store.new(data, given))["id"]
+        print(made)
+        lacking(store, made)
     elif command == "set":
+        steps = {k: v for k, _, v in (pair.partition("=") for pair in plain[1:]) if k in ("next", "look", "after")}
+        after = waits_for(store, store.list(), plain[0], steps["after"]) if "after" in steps else None  # asks GitHub: not while the list is held
+
         def apply(data):
             r = store.find(data, plain[0])
             before = list(r["who"])
@@ -176,15 +199,26 @@ def main():
                     r[key] = value or None
                 elif key in ("title", "state"):
                     r[key] = value
+                elif key in steps:
+                    continue
                 else:
                     raise Refused(f"{key} can't be set. A stage passes with `asks pass` or a check.")
             if not r["title"] or len(r["title"]) > 30:
                 raise Refused("A title has 1 to 30 characters.")
             store.one_job(data, r, [name for name in r["who"] if name not in before])
+            if steps:
+                r["next"] = step(store, r, steps, after)
+            elif set(r["who"]) - set(before):
+                r["next"] = None  # somebody has it now
             r["last_sign"] = now()
             store.move_on(data, r)
             return r
-        print(line(store, store.list(), store.change("set", apply)))
+        r = store.change("set", apply)
+        print(line(store, store.list(), r))
+        lacking(store, r["id"])
+        said = " ".join(v for k, _, v in (pair.partition("=") for pair in plain[1:]) if k in ("state", "next"))
+        if THEIRS.search(said) and not Steps(store).asked(r) and not r["done_at"]:
+            print(f"That waits for the owner, and nothing asks them. Now: `asks question … --for {r['id']}`, with options. Only later: next=\"ask them …\" and the day in look=.")
     elif command == "note":
         def apply(data):
             r = store.find(data, plain[0])

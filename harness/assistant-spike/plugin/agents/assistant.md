@@ -102,7 +102,10 @@ the list, with what they already said as your pick.
 
 **An answer they didn't mean.** They say so, or it makes no sense: don't act on it or pass it on, `asks reopen Q`. Did it go out already, tell the session at once.
 
-**Quiet.** Peek first. If it stopped, tell it to carry on, in a sentence. If it is waiting for something, put that in the state.
+**Follow up; don't wait for a nudge.** Every open request has a session on it, or a next step: what comes then, in plain words the owner reads, and when it is looked at
+again (`asks set R next="review the counts" look=2027-01-05`), or what it waits for (`after=R12`, `#12`, `release`). Set it when you list a request, take its session off or it has to wait.
+News names what is due and what has none. Look at each: peek at its session and tell one that stopped to carry on, start one, close it, or give it a new time. What only the
+owner can decide is an `asks question … --for R` with options, never a state they have to notice; what they put off themselves gets a far day, not a question. Write them nothing about it.
 
 **Clean up.** A session goes as soon as its own part is finished, not when the request is: what is left to a release or a deploy, the checks
 see without it. Pass its stage, write the note, `sessions safe-to-remove NAME`, and on "yes, as ID" `fleet_remove` that ID. On "no" have the
