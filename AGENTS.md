@@ -12,12 +12,18 @@ one local Anthropic-compatible endpoint for Claude Code. It replaces the pool in
 ```sh
 cargo build                                   # debug binary at target/debug/pooltime
 cargo test                                    # unit + integration tests (also the harness crate's unit tests)
-cargo nextest run                             # the same as CI runs them: a process per test, so none disturbs another
+cargo nextest run                             # the same as CI runs them: a process per test, so none disturbs another; heavier than `cargo test`
 cargo test --test it proxy_anthropic::        # one integration-test module (tests/it/proxy_anthropic.rs)
 claude plugin test plugins/pooltime           # the plugin's hooks module (needs Claude Code)
 cargo build --profile debugging               # full debug info for a debugger (dev builds keep line tables only)
 cargo run -q -p pooltime --bin pooltime -- --help
 ```
+
+On a Mac that others work on too, run only the tests your change touches (`cargo test <module>::`) and
+leave the whole suite to CI. `scripts/test-runner.sh`, which `cargo test` starts test programs
+through, gives local runs low priority. A test that starts a script makes it with
+`script()` (`tests/support/scripts.rs`; `crate::test_scripts` in unit tests): macOS checks each newly
+written executable for about 0.6 s, one at a time for the whole machine.
 
 Rust stable, edition 2021. Workspace members: the `pooltime` crate (`src/`, lib + bin),
 `harness/` and, under `crates/`, `pooltime-plugin` (the plugin protocol), `pooltime-plugin-slack` and
@@ -28,7 +34,7 @@ Rust stable, edition 2021. Workspace members: the `pooltime` crate (`src/`, lib 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test <module>::                         # what the change touches; CI runs the whole suite
 scripts/check-docs.sh                         # doc blocks tagged `sh run`, subcommands, links and anchors, config keys
 scripts/check-private-info.sh --staged        # no private IPs, home paths, emails, keys or private terms in added lines
 ```
@@ -252,6 +258,7 @@ it is read by every session, in every project.
 | Pool MCP instructions | `src/mcp/mod.rs` |
 | Plugin skills (`/pooltime:*`; `audit` checks projects against the fleet rule) | `plugins/pooltime/skills/` |
 | Notices of the fleet server (abandoned worktrees, idle sessions) | `about_worktrees`, `about_idle`, `src/fleet/server/notices.rs` |
+| An assistant's news | `text`, `src/fleet/server/lists/news.rs`; its lines there and in `src/fleet/list/news.rs` |
 | Move messages | `WIND_DOWN` (`src/fleet/agent/moves/source.rs`), `resume_note` (`moves/target.rs`) |
 | After a restart of the machine | `text`, `src/fleet/agent/resume/note.rs` |
 

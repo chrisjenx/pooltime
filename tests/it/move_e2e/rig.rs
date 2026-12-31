@@ -576,12 +576,15 @@ pub struct Setup {
     /// The mini has its own clone of the repo (else it has none, and the origin is no GitHub
     /// project it could clone).
     pub mini_has_repo: bool,
+    /// The laptop takes messages for its sessions, and the server keeps assistants' lists.
+    pub messages: bool,
 }
 
 impl Default for Setup {
     fn default() -> Self {
         Setup {
             mini_has_repo: true,
+            messages: false,
         }
     }
 }
@@ -652,7 +655,10 @@ impl Rig {
         });
 
         let dir = Arc::new(tempfile::tempdir_in(&root).unwrap());
+        let db = dir.path().join("fleet.db");
         let settings = Settings {
+            fleet_db: setup.messages.then_some(db),
+            lists: setup.messages.then(Default::default),
             stale_after: Duration::from_secs(30),
             uploads: Some(UploadSettings::under(dir.path().join("uploads"))),
             moves_dir: Some(dir.path().to_path_buf()),
@@ -663,7 +669,7 @@ impl Rig {
             ..Settings::default()
         };
         let server = Server::start_with(dir, 0, settings);
-        let laptop = machine(
+        let mut laptop = machine(
             &server,
             &root,
             "laptop",
@@ -683,6 +689,17 @@ impl Rig {
             &fake,
         )
         .await;
+        if setup.messages {
+            let exe = env!("CARGO_BIN_EXE_pooltime").into();
+            agent::peers::ProcessSpawner::run_with(exe);
+            laptop.cfg.peers.enabled = true;
+            // As `pooltime agent setup` leaves a profile.
+            let file = laptop.config.join("settings.json");
+            let mut v: Value = serde_json::from_str(&read(&file)).unwrap();
+            v["crossSessionInbound"] = json!("accept");
+            write(&file, &v.to_string());
+            pooltime::fleet::server::lists::spawn(&server.state);
+        }
         let view = View::new(&server).await;
         let mut rig = Rig {
             laptop,
@@ -710,6 +727,11 @@ impl Rig {
         )
         .await;
         rig
+    }
+
+    /// The server's lists.
+    pub fn lists(&self) -> Arc<pooltime::fleet::server::lists::ListStore> {
+        self._server.state.lists.clone().unwrap()
     }
 
     /// What the fleet's MCP server says to `call` from a session on the laptop.

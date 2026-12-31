@@ -3368,15 +3368,13 @@ mod tests {
 
     #[test]
     fn an_image_goes_by_the_first_route_that_works() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let png = tmp.path().join("a.png");
         std::fs::write(&png, b"\x89PNGdata").unwrap();
         // Stands in for `pooltime`: runs the command after `ssh mini --` here.
         let exe = |name: &str, body: &str| {
             let p = tmp.path().join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_scripts::script(&p, format!("#!/bin/sh\n{body}\n"));
             ImageRoute::Fleet {
                 exe: p,
                 machine: "mini".into(),

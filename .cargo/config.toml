@@ -1,0 +1,4 @@
+# `cargo test` starts the test programs through this script, which keeps them light enough to run
+# beside other work.
+[target.'cfg(unix)']
+runner = "scripts/test-runner.sh"

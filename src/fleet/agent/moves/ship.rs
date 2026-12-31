@@ -815,7 +815,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_that_turned_into_a_secret_while_rsync_ran_sends_the_pack() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let id = "m0123456789abcdef";
         let log = tmp.path().join("run.log");
@@ -830,8 +829,7 @@ mod tests {
         let inbox = tmp.path().join(format!("moves/{id}.in"));
         let script = |name: &str, body: String| {
             let p = tmp.path().join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_scripts::script(&p, format!("#!/bin/sh\n{body}\n"));
             p
         };
         let secret = format!("api_token={}", "A1b2C3d4E5".repeat(3));

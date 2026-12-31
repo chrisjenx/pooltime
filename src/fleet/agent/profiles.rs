@@ -760,7 +760,6 @@ esac
         }
 
         fn in_dir(tmp: tempfile::TempDir, names: &[&str]) -> FakeProfiles {
-            use std::os::unix::fs::PermissionsExt;
             let f = FakeProfiles {
                 tmp,
                 names: names.iter().map(|n| (*n).to_owned()).collect(),
@@ -772,8 +771,7 @@ esac
             std::fs::create_dir_all(f.root().join("bin")).unwrap();
             std::fs::create_dir_all(f.root().join("fleet")).unwrap();
             let bin = f.root().join("bin/claude");
-            std::fs::write(&bin, SCRIPT).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_scripts::script(&bin, SCRIPT);
             f
         }
 
@@ -827,20 +825,17 @@ esac
         /// A script named `claude` that always runs the fake in profile `i`'s dir, whatever
         /// it is given (an opaque wrapper).
         pub fn pinning_wrapper(&self, i: usize) -> String {
-            use std::os::unix::fs::PermissionsExt;
             let dir = self.root().join(format!("pin-{i}"));
             std::fs::create_dir_all(&dir).unwrap();
             let bin = dir.join("claude");
-            std::fs::write(
+            crate::test_scripts::script(
                 &bin,
                 format!(
                     "#!/bin/sh\nCLAUDE_CONFIG_DIR='{}' exec '{}' \"$@\"\n",
                     self.dir(i).display(),
                     self.argv()[0]
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             bin.to_string_lossy().into_owned()
         }
 

@@ -715,7 +715,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::plugins::hub::tests::FakeSource;
     use async_trait::async_trait;
-    use std::os::unix::fs::PermissionsExt;
 
     struct NoServices;
 
@@ -775,8 +774,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let run = dir.join("run");
-        std::fs::write(&run, format!("#!/bin/sh\n{script}")).unwrap();
-        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_scripts::script(&run, format!("#!/bin/sh\n{script}"));
         PluginEntry {
             enabled: true,
             path: Some(dir),

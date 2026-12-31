@@ -15,6 +15,8 @@ use crate::view_crash::{fleet, session};
 use crate::view_ends::View;
 
 const LINE: &str = "pooltime v99.0.0 is installed";
+/// Far longer than anything here takes on a busy machine.
+const LONG: Duration = Duration::from_secs(60);
 
 /// A view that runs an installed binary.
 struct Installed {
@@ -23,6 +25,7 @@ struct Installed {
     lists: broadcast::Sender<Snapshot>,
 }
 
+/// A file of its own, not a `script()`: an upgrade renames it over what is installed.
 fn executable(at: &Path, text: &str) {
     std::fs::write(at, text).unwrap();
     std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -56,7 +59,7 @@ impl Installed {
             std::fs::copy(built, &bin).unwrap();
         }
         let claude = home.path().join("claude");
-        executable(
+        crate::support::scripts::script(
             &claude,
             "#!/bin/sh\nstty raw -echo\nprintf '\\033[2J\\033[HTHE SESSION\\r\\n'\n\
              head -c 1 >/dev/null\n",
@@ -180,7 +183,9 @@ async fn the_view_starts_the_new_version_once_nothing_is_typed() {
     };
     let first = on(&i);
     i.v.keys(b"\x1b[B");
+    let asked = std::time::Instant::now();
     while on(&i) == first {
+        assert!(asked.elapsed() < LONG, "the cursor stays");
         i.v.read();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -229,7 +234,9 @@ async fn an_open_session_stays_open_and_the_list_after_it_is_the_new_versions() 
 async fn keys_pressed_meanwhile_reach_the_new_version() {
     let mut i = Installed::start().await;
     i.upgrade("true");
+    let asked = std::time::Instant::now();
     while i.started().is_empty() {
+        assert!(asked.elapsed() < LONG, "the new version never started");
         i.v.read();
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

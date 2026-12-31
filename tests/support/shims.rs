@@ -1,7 +1,6 @@
 //! PATH shims standing in for system tools in tests that run the binary.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// Stateful `launchctl` and `systemctl` shims in `root/shims`: they append their arguments to
@@ -34,16 +33,14 @@ exit 0"#,
     ];
     for (tool, body) in scripts {
         let script = dir.join(tool);
-        fs::write(
+        crate::support::scripts::script(
             &script,
             format!(
                 "#!/bin/sh\nSTATE=\"{}\"\necho \"{tool} $*\" >> \"{}\"\n{body}\n",
                 state.display(),
                 log.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
     (dir, log)
 }

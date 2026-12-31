@@ -19,6 +19,14 @@ pub fn spawn(c: &mut Command) -> Child {
     c.spawn().unwrap()
 }
 
+/// What `scripts/test-runner.sh` set to keep a run light, for a child that starts with an empty
+/// environment: without it a `pooltime` has a thread per core.
+pub fn light() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    ["TOKIO_WORKER_THREADS", "LC_MESSAGES", "LC_TIME"]
+        .into_iter()
+        .filter_map(|k| Some((k, std::env::var_os(k)?)))
+}
+
 /// `c.output()` through [`spawn`]: stdout and stderr captured (set stdin yourself).
 pub fn output(c: &mut Command) -> Output {
     spawn(c.stdout(Stdio::piped()).stderr(Stdio::piped()))

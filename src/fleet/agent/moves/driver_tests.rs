@@ -3779,12 +3779,10 @@ fn have_rsync() -> bool {
 
 /// A [`ship::Ship`] reaching `tgt` through `ssh_script` (an `ssh` stand-in) with the real rsync.
 fn local_ship(w: &World, tgt: &Machine, ssh_script: &str) -> ship::Ship {
-    use std::os::unix::fs::PermissionsExt;
     let bin = w.root.join("fake-bin");
     std::fs::create_dir_all(&bin).unwrap();
     for (name, body) in [("ssh", ssh_script), ("pooltime", FAKE_POOLTIME)] {
-        std::fs::write(bin.join(name), body).unwrap();
-        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_scripts::script(&bin.join(name), body);
     }
     ship::Ship {
         hosts: ship::Hosts::Fixed(
@@ -4485,12 +4483,10 @@ use crate::fleet::proto::GitWay;
 /// A [`ship::Ship`] reaching `other` through the `ssh` stand-in, whose `pooltime` there is the
 /// script `pooltime` (one that runs what the agent would: [`gitssh::tests::served_by`]).
 fn git_ship(w: &World, other: &str, pooltime: &str) -> ship::Ship {
-    use std::os::unix::fs::PermissionsExt;
     let bin = w.root.join(format!("git-bin-{other}"));
     std::fs::create_dir_all(&bin).unwrap();
     for (name, body) in [("ssh", gitssh::tests::FAKE_SSH), ("pooltime", pooltime)] {
-        std::fs::write(bin.join(name), body).unwrap();
-        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_scripts::script(&bin.join(name), body);
     }
     ship::Ship {
         hosts: ship::Hosts::Fixed(
@@ -4950,7 +4946,6 @@ async fn git_a_bundle_too_big_for_the_pack_goes_with_git_alone() {
 
 #[tokio::test]
 async fn git_an_abort_during_a_slow_push_deletes_the_branch_once_it_lands() {
-    use std::os::unix::fs::PermissionsExt;
     let w = World::new(true, false, Duration::from_secs(20)).await;
     w.git_first(GitWay::Fetch);
     let up = w.uploaded().await;
@@ -4975,9 +4970,7 @@ async fn git_an_abort_during_a_slow_push_deletes_the_branch_once_it_lands() {
             ),
         ),
     ] {
-        std::fs::write(hooks.join(name), body).unwrap();
-        std::fs::set_permissions(hooks.join(name), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        crate::test_scripts::script(&hooks.join(name), body);
     }
     // The target asked; the source's push hangs on the remote.
     source::git_push(&w.src.ctx, &id).unwrap();

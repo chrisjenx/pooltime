@@ -776,8 +776,7 @@ esac
         pub(crate) fn new() -> Stub {
             let tmp = tempfile::tempdir().unwrap();
             let bw = tmp.path().join("bw");
-            std::fs::write(&bw, STUB).unwrap();
-            std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_scripts::script(&bw, STUB);
             let s = Stub { tmp };
             s.put(
                 "collections.json",

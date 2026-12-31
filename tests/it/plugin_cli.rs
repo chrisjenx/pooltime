@@ -1,7 +1,6 @@
 //! `pooltime plugin …` against a temp `POOLTIME_HOME`: install, enable, disable, list, logs, and
 //! a foreground `run` of a tiny shell plugin over this machine's (fake) Claude Code.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -54,8 +53,7 @@ fn plugin_dir(root: &Path, manifest: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
     let run = dir.join("run");
-    std::fs::write(&run, SCRIPT).unwrap();
-    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::support::scripts::script(&run, SCRIPT);
     dir
 }
 
@@ -174,8 +172,7 @@ fn run_supervises_one_plugin_in_the_foreground_until_interrupted() {
     let bin = home.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let claude = bin.join("claude");
-    std::fs::write(&claude, "#!/bin/sh\necho '[]'\n").unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::support::scripts::script(&claude, "#!/bin/sh\necho '[]'\n");
     let (ok, _, err) = run(home.path(), &["install", &dir.to_string_lossy()]);
     assert!(ok, "{err}");
     let cfg = config(home.path());

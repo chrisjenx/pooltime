@@ -44,6 +44,7 @@ impl Home {
         let mut c = Command::new(env!("CARGO_BIN_EXE_pooltime"));
         c.args(args)
             .env_clear()
+            .envs(crate::support::procs::light())
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("TMPDIR", std::env::temp_dir())
             .env("HOME", self.dir.path())
