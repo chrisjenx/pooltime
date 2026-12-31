@@ -18,6 +18,8 @@ fn view(home: &std::path::Path, args: &[&str]) -> std::process::Output {
     procs::output(
         Command::new(env!("CARGO_BIN_EXE_pooltime"))
             .env("POOLTIME_HOME", home)
+            // The tests may run inside one.
+            .env_remove("CLAUDECODE")
             .arg("view")
             .args(args)
             .stdin(std::process::Stdio::null()),
@@ -324,6 +326,28 @@ fn view_bg(home: &std::path::Path, args: &[&str]) -> tokio::task::JoinHandle<std
 fn stdout_json(out: &std::process::Output) -> serde_json::Value {
     assert!(out.status.success(), "{out:?}");
     serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// It would send a session's words as its owner's.
+#[test]
+fn a_reply_from_inside_a_claude_code_session_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |inside: bool| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        c.env("POOLTIME_HOME", home.path())
+            .env_remove("CLAUDECODE")
+            .args(["view", "reply", "s1", "yes"])
+            .stdin(std::process::Stdio::null());
+        if inside {
+            c.env("CLAUDECODE", "1");
+        }
+        let out = procs::output(&mut c);
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).contains("inside a Claude Code session")
+    };
+    // The check comes before anything a view is needed for.
+    assert!(run(true));
+    assert!(!run(false));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
