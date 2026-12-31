@@ -441,7 +441,12 @@ impl Whole {
             r.line = short("the line", &l, MAX_LINE)?;
             r.line_at = Some(now);
         }
-        r.links = set.links.unwrap_or_else(|| std::mem::take(&mut r.links));
+        if let Some(links) = set.links.filter(|l| *l != r.links) {
+            r.links = links;
+            // What a check said was of the others, also one that is there no more.
+            r.passed.retain(|_, p| p.by != By::Check);
+            r.waiting.clear();
+        }
         r.kind = kind.unwrap_or_else(|| r.kind.take());
         r.parent = parent.unwrap_or(r.parent);
         if let Some(who) = who {
@@ -460,7 +465,6 @@ impl Whole {
         if let Some(next) = next {
             self.requests.get_mut(&n).expect("it is open").next = next;
         }
-        self.forget_old_runs();
         Ok(n)
     }
 

@@ -800,6 +800,13 @@ mod tests {
         other.set("R1", set(links), None, NOW).unwrap();
         assert_eq!(at(&other), Some("live"));
         assert_eq!(other.runs().len(), 1);
+        // Also once the owner took the script back.
+        let mut ended = l.clone();
+        ended.end_check("site").unwrap();
+        assert_eq!(at(&ended), None);
+        let links = json!({"links": [link("pull", 8)]});
+        ended.set("R1", set(links), None, NOW).unwrap();
+        assert_eq!(at(&ended), Some("live"));
         let p = json!({"why": "x", "check": {"name": "site", "does": "x", "script": "#!/bin/sh"}});
         l.propose(serde_json::from_value(p).unwrap(), 3).unwrap();
         assert_eq!(at(&l), None);
