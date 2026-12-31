@@ -1,7 +1,7 @@
 # The owner's answer goes straight to the session that asked
 
-Issue #509, part 1 of assistant sessions (#434, #435). Also #653. Status: reviewed for security twice and changed by it; the part marked
-**owner's decision** is not built before their yes.
+Issue #509, part 1 of assistant sessions (#434, #435). Also #653. Status: reviewed for security twice and changed by it. The dialogs come first; the
+part for questions in a session's text is a pull request of its own.
 
 ## Why
 
@@ -33,7 +33,7 @@ tap. The limits, said openly:
    keep sessions from the first; the system doesn't. New: `pooltime view reply` refuses inside a Claude Code session (`CLAUDECODE`).
    That guards against drift and is easily got round on purpose.
 3. **A list drawn inside a session** (the try-out's pane) can't prove a press, for the same reason. Its answers go on through its
-   session, until `pooltime view` itself takes the press (part 6 of #435).
+   session, until the list has its page in `pooltime view`, which takes the press itself.
 4. **What stands beside the question** (the board's detail, pictures, pick and reason) is its session's word. "Proceed?" can be the
    asker's exact question and the detail beside it still mislead. The dialog's header isn't on a board, so it isn't shown either.
 
@@ -99,20 +99,39 @@ for all of the owner's profiles.
 **Older servers** ignore `shown` and could fall back to a message. So the app needs the server capability `reply_as_shown` and the
 machine's `shown_answers`; without both it does what it does today.
 
-## A question in a session's text: owner's decision
+## A question in a session's text
 
-Where S asked without a dialog, pooltime can only deliver the press as the owner's **own next message** to S. If they say yes:
+Where S asked without a dialog, pooltime can only deliver the press as the owner's **own next message** to S. The owner agreed to that on
+30 December, within these limits: only words they typed or a choice that S itself wrote; only while that question is still the last
+thing S said; and they see the whole message before it goes.
 
-- Same credential. The question is known by the **id of S's message** that asks it, taken when it is shown. The agent checks right
-  before writing that this is still S's last message, that its turn is over and that no dialog or prompt is open. Into the session now
-  or nowhere: never queued for one that is stopped.
-- The owner's own typed words, or a choice that is a whole line or list item of S's message. A choice worded by the board's session doesn't go this
-  way.
-- The quote is one whole line of S's message, there once, at most 300 characters, without quotation marks or characters that don't
-  show. The app shows the whole message before it goes.
-- An answer that is a slash command, or has an `@` in front of a word, is refused until it is known what Claude Code does with it.
+**What they see.** The app looks at S (`peek`), which now also tells S's last message with its id. From it the app, not the board, takes
+the line that asks: the last line with a `?`. It stands under the board's question: `Shop: cards wrote: “Shall I merge #12?”`. The
+message is always that line and the answer:
 
-Without the yes, such answers go as today, and S asks again in a dialog.
+```
+You asked: “Shall I merge #12?”
+
+Yes
+```
+
+**Which answers go.** Words they typed. A choice that is a whole line or list item of S's message. And a choice that says just `Yes` or
+`No`: that is no wording of the board's, and S's own question stands beside it. Every other choice goes through the board's session as
+today, and the app says so under it.
+
+**What is sent.** The reply to S has `after: {id, line}` in place of `dialog`, and `text`, the answer alone. The same tokens may send it
+as `shown`, on a branch of its own. Capabilities: `reply_after` on the server and on the machine.
+
+**The agent checks**, on every try, right before it writes, and else sends nothing (`moved_on`):
+
+- S's last message is still the one with this id, the owner wrote nothing after it, its turn is over, it runs, and no dialog or
+  permission prompt is open. Never queued for a stopped session.
+- `line` is a whole line of that message, there once, at most 300 characters, without quotation marks, a masked part, or characters
+  that don't show or turn the text around.
+- The answer is no slash command and has no word that starts with `@`.
+
+Then it puts the message together itself and sends it once per `send_id`, as any reply. Between the last look and the write S could still
+start a turn of its own; the message names its question, so S can tell what it is for.
 
 ## #653: a dialog with a masked part
 
