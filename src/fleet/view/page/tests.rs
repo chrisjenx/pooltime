@@ -865,6 +865,58 @@ fn the_chat_and_the_sessions_open_and_the_page_is_still_there() {
     p.has("– images wants your permission  no longer waits for you");
 }
 
+/// A session's own question that the assistant closed: in its row while the owner is here, and else since
+/// they were last here, with who closed it and why.
+#[test]
+fn a_question_that_the_assistant_closed_says_who_and_why() {
+    let asks = |waits: bool| {
+        let mut f = fleet();
+        let s = f.sessions.iter_mut().find(|s| s.info.job_id == "login");
+        let s = &mut s.unwrap().info;
+        if waits {
+            (s.state, s.status) = (SessionState::Blocked, Some(SessionStatus::Waiting));
+            s.needs = Some("answer: Keep the old form?".into());
+        }
+        f
+    };
+    let closed = |sure: bool, ago: u64| {
+        json!([{"session": "s-login", "name": "Shop: login", "dialog": "t1", "sure": sure,
+            "asked": "Keep the old form?", "why": "the form was dropped", "at": NOW - ago}])
+    };
+    let by = "closed by the assistant, no longer needed: the form was dropped";
+    let mut p = Page_::open(&day(), (104, 60));
+    p.app.set_snapshot(asks(true));
+    p.hasnt("closed by the assistant");
+    p.app.set_snapshot(asks(false));
+    let mut now = day();
+    now["closed"] = closed(true, 0);
+    p.come(&now);
+    p.has(by);
+    p.hasnt("no longer waits for you");
+    let screen = p.screen();
+    assert_eq!(
+        screen.matches("closed by the assistant").count(),
+        1,
+        "{screen}"
+    );
+
+    // They come later.
+    now["closed"] = closed(true, MINUTE);
+    now["about"]["left_at"] = json!(NOW - HOUR);
+    let mut p = Page_::open(&now, (104, 60));
+    p.has("– Keep the old form?");
+    p.has(by);
+    now["closed"] = closed(false, MINUTE);
+    let mut p = Page_::open(&now, (104, 60));
+    p.has(
+        "the assistant tried to close it as no longer needed; nobody confirmed that: the form was",
+    );
+    // They were here since.
+    now["about"]["left_at"] = json!(NOW);
+    let mut p = Page_::open(&now, (104, 60));
+    p.hasnt("closed by the assistant");
+}
+
 #[test]
 fn finding_looks_in_what_is_done_too() {
     let mut p = Page_::open(&day(), (104, 30));

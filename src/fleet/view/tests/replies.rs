@@ -712,3 +712,25 @@ fn a_reply_that_comes_back_leaves_what_ctrl_y_brings_back_its_image() {
     let images = [(1, "/b.png".into()), (2, "/a.png".into())];
     assert_eq!(kept.images, images);
 }
+
+/// So that no assistant closes a question that the owner has begun to answer, also once they went on to
+/// another session.
+#[test]
+fn a_dialog_with_a_reply_begun_is_one_the_server_hears_of() {
+    let mut a = three();
+    let at = |a: &mut App, id: &str, dialog: &str| {
+        change(a, |s| {
+            let its = s.sessions.iter_mut().find(|s| s.info.session_id == id);
+            its.unwrap().info.dialog = Some(dialog.into());
+        });
+    };
+    at(&mut a, "cards", "t1");
+    at(&mut a, "search", "t2");
+    assert_eq!(a.answers_begun(), [], "only looked at");
+    types(&mut a, " blue");
+    let cards = ("cards".to_owned(), "t1".to_owned());
+    assert_eq!(a.answers_begun(), std::slice::from_ref(&cards));
+    go(&mut a, "checkout");
+    types(&mut a, "go on");
+    assert_eq!(a.answers_begun(), [cards], "that one has no dialog");
+}

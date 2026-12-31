@@ -3651,6 +3651,7 @@ async fn execute(
         Command::Dispatch { .. }
             | Command::Reply { .. }
             | Command::Answer { .. }
+            | Command::CloseDialog { .. }
             | Command::AnswerPrompt { .. }
             | Command::SetModel { .. }
             | Command::Tune { .. }
@@ -4528,6 +4529,26 @@ async fn handle(
                 ..r
             })
         }
+        Command::CloseDialog {
+            session_id,
+            dialog,
+            why,
+        } => {
+            let r = match cli.transcript_file(session_id, None).await {
+                Ok(at) => (profiles.dialogs().close(session_id, &at, dialog, why)).await,
+                Err(_) => CommandResult::err(crate::fleet::proto::NO_HOOK),
+            };
+            // Never why: that is of what the session asked.
+            tracing::info!(
+                session = %session_id,
+                outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },
+                "a dialog closed as no longer needed"
+            );
+            Ok(CommandResult {
+                session_id: Some(session_id.clone()),
+                ..r
+            })
+        }
         Command::Prompts { session_id } => Ok(CommandResult {
             ok: true,
             session_id: Some(session_id.clone()),
@@ -4825,6 +4846,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::CloseDialog { session_id, .. }
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
@@ -4875,6 +4897,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::CloseDialog { session_id, .. }
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
@@ -4954,6 +4977,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::SetOrder { .. } => "set_order",
         Command::Reply { .. } => "reply",
         Command::Answer { .. } => "answer",
+        Command::CloseDialog { .. } => "close_dialog",
         Command::Prompts { .. } => "prompts",
         Command::AnswerPrompt { .. } => "answer_prompt",
         Command::SetModel { .. } => "set_model",
@@ -5027,6 +5051,7 @@ fn target_of(command: &Command) -> &str {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::CloseDialog { session_id, .. }
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }

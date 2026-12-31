@@ -565,7 +565,7 @@ private fun ToolBody(call: ToolCall, onLink: LinkHandler, subagents: Subagents, 
                 QuestionText(q.question, onLink)
                 for (o in q.options) MarkdownText("• " + o.label + (o.description?.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""), onLink, style = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurfaceVariant))
             }
-            call.result?.let { LinkedText("Answer: " + it.text, onLink, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)) }
+            call.result?.let { LinkedText(if (it.isError) it.text else "Answer: " + it.text, onLink, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)) }
         }
         ToolKind.ExitPlanMode -> MarkdownText(call.str("plan"), onLink, style = MaterialTheme.typography.bodyMedium)
         ToolKind.Agent -> AgentBody(call, onLink, subagents, depth)

@@ -141,7 +141,8 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
 - Never log or persist prompt/response bodies, tokens, or upstream error messages: only error type,
   classified reason and upstream `request-id`. The exception is time-boxed debug mode, which logs
   redacted headers only, never bodies; and an assistant's list (`src/fleet/server/lists.rs`), which keeps
-  in `fleet.db` what its owner wrote to it and in its project's sessions (`src/fleet/agent/words.rs`), and never in a log or an error. No credential ever reaches a log, the journal, a
+  in `fleet.db` what its owner wrote to it and in its project's sessions (`src/fleet/agent/words.rs`), and what a session
+  asked whose question the assistant closed (`lists/closings.rs`), and never in a log or an error. No credential ever reaches a log, the journal, a
   notification or CLI output.
 - Anthropic SSE bytes are forwarded **unchanged** after commit; request bytes are forwarded
   unchanged unless Codex-thinking stripping removed something.
@@ -255,6 +256,7 @@ it is read by every session, in every project.
 | Auto mode guard rules | `auto()`, `src/secrets/guard.rs` |
 | Fleet MCP instructions and tool descriptions | `src/fleet/server/routes/fleet_mcp.rs` |
 | What an assistant is told: its instructions and the `list_*` tools | `src/fleet/server/routes/list_tools.rs`; the refusals in `src/fleet/list/work.rs` and `levels.rs` |
+| What a session reads when its assistant closes its question | `closed`, `src/fleet/dialog.rs`; the tool in `src/fleet/server/routes/close_dialog.rs` |
 | Pool MCP instructions | `src/mcp/mod.rs` |
 | Plugin skills (`/pooltime:*`; `audit` checks projects against the fleet rule) | `plugins/pooltime/skills/` |
 | Notices of the fleet server (abandoned worktrees, idle sessions) | `about_worktrees`, `about_idle`, `src/fleet/server/notices.rs` |

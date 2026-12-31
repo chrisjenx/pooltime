@@ -27,6 +27,7 @@ use crate::fleet::proto::{
 use crate::server::auth::{bearer_of, FleetClient};
 
 mod answers;
+mod close_dialog;
 mod elsewhere;
 mod fleet_mcp;
 pub(crate) mod inference;
@@ -218,6 +219,7 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/push/unregister", post(push_unregister))
         .route("/fleet/v1/push/prefs", post(push_prefs))
         .route("/fleet/v1/presence", post(presence))
+        .route("/fleet/v1/dialogs/begun", post(close_dialog::begun))
         .route("/fleet/v1/notify", post(notify))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
@@ -1741,6 +1743,15 @@ async fn session_action(
             ))
         }
     };
+    // Also where it doesn't arrive.
+    if let Command::Reply {
+        dialog: Some(dialog),
+        ..
+    }
+    | Command::Answer { dialog, .. } = &command
+    {
+        words::begun(&state, &session_id, dialog).await;
+    }
     let machine = {
         let reg = state.registry();
         let now = Instant::now();
@@ -1824,6 +1835,7 @@ async fn session_action(
                 let sent = answers::answer_as_shown(&st, &to, command, wait).await;
                 // Only what has arrived: one that was refused leaves its question open.
                 if let (Ok(_), Some((session, dialog, said))) = (&sent, its) {
+                    words::landed(&st, &session, &dialog).await;
                     words::pressed(&st, &by, session, dialog, said).await;
                 }
                 sent
@@ -1893,6 +1905,7 @@ async fn view_reply(
         };
         match answers::give_answers(state, &machine, session_id, (answers, images), its).await {
             Ok(true) => {
+                words::landed(state, session_id, dialog).await;
                 return Ok(Json(CommandOutcome {
                     machine,
                     result: CommandResult {
@@ -1901,7 +1914,7 @@ async fn view_reply(
                         ..CommandResult::default()
                     },
                     placement: None,
-                }))
+                }));
             }
             Ok(false) => {}
             // Unless it was their text that answered it: the machine knows.
