@@ -1205,6 +1205,46 @@ mod tests {
         assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 8);
     }
 
+    /// The assistant's machine is gone for good: its successor on another one has all of the list.
+    #[tokio::test]
+    async fn a_lost_machine_loses_nothing_of_the_list() {
+        let mut rig = Rig::new().await;
+        rig.say("Paint the shed").await;
+        let shed = json!([{"title": "Shed", "words": "Paint the shed"}]);
+        rig.tool("list_sort", json!({"message": "M1", "requests": shed}))
+            .await
+            .unwrap();
+        let next = json!({"what": "buy paint", "look": "2d"});
+        let set = json!({"request": "R1", "line": "sanded", "next": next});
+        rig.tool("list_set", set).await.unwrap();
+        let ask = json!({"text": "Which green?", "kind": "look", "request": "R1"});
+        rig.tool("list_ask", ask).await.unwrap();
+        rig.say("And the fence").await;
+        let before = rig.view("GET", "/ID", json!(null)).await.1;
+
+        // Neither machine nor session is ever heard of again, and the server starts anew.
+        rig.state = server(rig._dir.path());
+        report(&rig.state, "m2", &["a2", "w2"]);
+        let after = rig.view("GET", "/ID", json!(null)).await.1;
+        assert_eq!(after, before);
+        let heir = json!({"assistant": "a2"});
+        assert_eq!(rig.view("POST", "/ID", heir).await.0, 200);
+        let said = rig
+            .as_session(&rig.m2, "a2", "list_show", json!({}))
+            .await
+            .unwrap();
+        for part in [
+            "M2 NOT SORTED, 0m ago, from the user:\nAnd the fence",
+            "Q1 waits for the user since 0m (R1): Which green?",
+            "R1 Shed · open · sanded (said 0m ago) · next: buy paint",
+        ] {
+            assert!(said.contains(part), "{part:?} is not in {said}");
+        }
+        // Should it come back after all, it is the assistant no more.
+        report(&rig.state, "m1", &["a1"]);
+        assert!(tools_of(&rig, &rig.m1, Some("a1")).await.is_empty());
+    }
+
     #[tokio::test]
     async fn the_owner_drops_what_they_dont_want() {
         let rig = Rig::new().await;
