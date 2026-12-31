@@ -23,15 +23,19 @@ const FIELD: usize = 6;
 
 /// The page as it is drawn.
 pub struct Layout {
-    lines: Vec<Line<'static>>,
-    cursor: Option<(usize, usize)>,
+    pub(super) lines: Vec<Line<'static>>,
+    pub(super) cursor: Option<(usize, usize)>,
     /// What each row of the window is.
     pub spots: Vec<Option<Spot>>,
-    shown: (usize, usize),
-    rows: Vec<Row>,
+    pub(super) shown: (usize, usize),
+    pub(super) rows: Vec<Row>,
+    /// Rows under those that never scroll away.
+    pub(super) after: Vec<Row>,
+    /// What of a set-up's page is in view.
+    pub(super) saw: Option<super::setup::Saw>,
     /// The open prompt, as it is among them.
-    prompt: Option<Drawn>,
-    now: Instant,
+    pub(super) prompt: Option<Drawn>,
+    pub(super) now: Instant,
 }
 
 /// The server's clock, `now_ms` being this computer's.
@@ -46,6 +50,9 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     let page = app.lists.page.as_ref()?;
     let (width, height) = (area.width as usize, area.height as usize);
     let at = server_time(page, now_ms);
+    if let Some(how) = page.setting_up() {
+        return Some(super::setup::layout(app, page, how, area, now, at));
+    }
     let (field, field_cursor) = field(page, width, height);
     let failed = failed(page, width);
     let foot = field.len() + if height < SMALL { 2 } else { 3 } + failed.len();
@@ -100,6 +107,8 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
         spots,
         shown,
         rows,
+        after: Vec::new(),
+        saw: None,
         prompt,
         now,
     })
@@ -114,7 +123,7 @@ pub fn paint(frame: &mut Frame, app: &App, l: Layout) {
     }
     if let Some(page) = &app.lists.page {
         let mut spots: Vec<(Spot, Part)> = Vec::new();
-        for r in &l.rows {
+        for r in l.rows.iter().chain(&l.after) {
             if let Some(s) = &r.spot {
                 if spots.last().is_none_or(|(last, _)| last != s) {
                     spots.push((s.clone(), r.part));
@@ -126,6 +135,9 @@ pub fn paint(frame: &mut Frame, app: &App, l: Layout) {
         }
         page.view.spots.replace(spots);
         levels::was_read(page, &l.rows, l.shown);
+        if let Some(saw) = l.saw {
+            page.setup.saw(saw);
+        }
         // It was read only where all of it was in sight, with what it is for.
         let its = |r: &Row| r.spot.as_ref().and_then(open_of) == page.open && page.open.is_some();
         let whole = l
@@ -161,7 +173,7 @@ fn loading(page: &Page) -> Vec<Row> {
 
 /// The first of `rows` in the window: the cursor's row stays at its height there whatever comes in
 /// above it, and moves only as far as it has to.
-fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
+pub(super) fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
     let view = &page.view;
     let last = rows.len().saturating_sub(room);
     let its = |spot: &Spot| {
@@ -304,7 +316,7 @@ fn below(app: &App, page: &Page, rows: &[Row], (top, end): (usize, usize)) -> St
 }
 
 /// Why something was not sent, over the field.
-fn failed(page: &Page, width: usize) -> Vec<Line<'static>> {
+pub(super) fn failed(page: &Page, width: usize) -> Vec<Line<'static>> {
     let Some(why) = &page.words.failed else {
         return Vec::new();
     };

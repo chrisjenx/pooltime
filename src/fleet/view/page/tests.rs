@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 mod asked;
 mod levels;
+mod setup;
 mod shots;
 
 use super::*;

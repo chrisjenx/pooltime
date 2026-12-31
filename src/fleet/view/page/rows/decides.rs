@@ -14,8 +14,8 @@ use super::{bold, ends, fit, green, on_day, width, Builder, Part, LOW, NARROW};
 use crate::fleet::list::levels::{Area, Change, Decision, Level, Moved, Mover, Said, What, MONTH};
 
 /// The columns of a level's name with its sign, and of an area's.
-const LEVEL: usize = 20;
-const AREA: usize = 17;
+pub(super) const LEVEL: usize = 20;
+pub(super) const AREA: usize = 17;
 /// The rows of an area's decisions before the rest is one line.
 const LATEST: usize = 2;
 
@@ -24,7 +24,7 @@ fn white() -> Style {
 }
 
 /// `●●○ ask about some`
-fn level(l: Level) -> Vec<Span<'static>> {
+pub(super) fn level(l: Level) -> Vec<Span<'static>> {
     let n = 1 + Level::ALL.iter().position(|x| *x == l).unwrap_or(0);
     vec![
         Span::raw("●".repeat(n)),
@@ -33,7 +33,7 @@ fn level(l: Level) -> Vec<Span<'static>> {
     ]
 }
 
-fn fill(mut spans: Vec<Span<'static>>, to: usize) -> Vec<Span<'static>> {
+pub(super) fn fill(mut spans: Vec<Span<'static>>, to: usize) -> Vec<Span<'static>> {
     let gap = to.saturating_sub(width(&spans));
     spans.push(Span::raw(" ".repeat(gap)));
     spans
@@ -773,40 +773,46 @@ impl Builder<'_> {
     fn levels(&mut self, a: Area) {
         let offered = self.read.offered.get(&a).map_or(&[][..], |o| o);
         for (i, o) in offered.iter().enumerate() {
-            let spot = Spot::Level(a, o.level);
-            let number = match a {
-                // There a number is the limit.
-                Area::Money => String::new(),
-                _ => format!("{} ", i + 1),
-            };
-            let number = Span::styled(number, self.style(&spot, Style::new()));
-            let lead = [vec![self.lead(&spot, 3, 5), number], level(o.level)].concat();
-            let style = if self.on(&spot) { white() } else { grey() };
-            let (lead, indent) = match self.width >= NARROW {
-                true => (fill(lead, 7 + LEVEL), 7 + LEVEL),
-                false => {
-                    self.push(lead, Some(spot.clone()));
-                    (vec![Span::raw(" ".repeat(7))], 7)
-                }
-            };
-            let text = wrap(&plain(&o.does), self.width.saturating_sub(indent + 1));
-            for (i, t) in text.into_iter().enumerate() {
-                let lead = match i {
-                    0 => lead.clone(),
-                    _ => vec![Span::raw(" ".repeat(indent))],
-                };
-                let line = [lead, vec![Span::styled(t, style)]].concat();
-                self.push(line, Some(spot.clone()));
-            }
+            self.one_level(a, i + 1, o);
             if (a, o.level) == (Area::Money, Level::All) {
+                let indent = if self.width >= NARROW { 7 + LEVEL } else { 7 };
                 let lead = vec![Span::raw(" ".repeat(indent)), Span::raw("✎ ")];
                 let typed = Some(&self.page.words.limit);
                 let hint = match self.read.whole.limit() {
                     Some(most) => format!("now {most}: type another limit"),
                     None => "type the limit, such as 50 €".to_owned(),
                 };
-                self.typed(lead, typed, &hint, grey(), spot);
+                self.typed(lead, typed, &hint, grey(), Spot::Level(a, o.level));
             }
+        }
+    }
+
+    /// Level `n` of an area, with what it lets the assistant do.
+    pub(super) fn one_level(&mut self, a: Area, n: usize, o: &data::Offered) {
+        let spot = Spot::Level(a, o.level);
+        let number = match a {
+            // There a number is the limit.
+            Area::Money => String::new(),
+            _ => format!("{n} "),
+        };
+        let number = Span::styled(number, self.style(&spot, Style::new()));
+        let lead = [vec![self.lead(&spot, 3, 5), number], level(o.level)].concat();
+        let style = if self.on(&spot) { white() } else { grey() };
+        let (lead, indent) = match self.width >= NARROW {
+            true => (fill(lead, 7 + LEVEL), 7 + LEVEL),
+            false => {
+                self.push(lead, Some(spot.clone()));
+                (vec![Span::raw(" ".repeat(7))], 7)
+            }
+        };
+        let text = wrap(&plain(&o.does), self.width.saturating_sub(indent + 1));
+        for (i, t) in text.into_iter().enumerate() {
+            let lead = match i {
+                0 => lead.clone(),
+                _ => vec![Span::raw(" ".repeat(indent))],
+            };
+            let line = [lead, vec![Span::styled(t, style)]].concat();
+            self.push(line, Some(spot.clone()));
         }
     }
 }

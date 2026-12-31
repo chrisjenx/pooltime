@@ -206,6 +206,24 @@ impl Area {
         })
     }
 
+    /// What the words of its levels mean, and what holds at each of them; `None`: they say it all.
+    pub fn note(self) -> Option<&'static str> {
+        Some(match self {
+            Area::Merge => {
+                "A fix repairs what is broken and adds or changes nothing else. What the repository itself \
+                 demands, such as a review by somebody else, always holds."
+            }
+            Area::Release | Area::Start => {
+                "A fix repairs what is broken and adds or changes nothing else."
+            }
+            Area::Cleanup => {
+                "Removing takes a session off your list, with the copy of the code it made for itself, \
+                 never your own folder. One with work that isn't pushed stays."
+            }
+            Area::Look | Area::Money | Area::Irreversible => return None,
+        })
+    }
+
     /// The highest level below `level` that is offered.
     pub fn below(self, level: Level) -> Level {
         let lower = |l: &Level| *l < level && self.does(*l).is_some();
