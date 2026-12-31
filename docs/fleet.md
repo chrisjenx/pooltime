@@ -844,13 +844,26 @@ every 20 seconds (`running.json` in its folder), so nothing depends on a clean s
 and finds the processes gone, it reads each session's job file and the end of its conversation, decides,
 and keeps that in `resumes.json`: a second power cut in the middle goes on from there. A session that was
 started counts as going on once its conversation shows it: until it has read its message it looks idle, and
-if the power goes in that moment, it is resumed again for what it was at before. What was decided stays
+if the power goes or its process ends in that moment, it is resumed again for what it was at before. What was decided stays
 decided when only the agent starts again.
 
 **Only the processes ended**, and the machine stayed up (a logout, a crash of Claude Code's service): a
 session that was cut off at work while the agent was away too goes on the same way, and is told so. One
-that ended by itself, as idle sessions do, stays asleep, and so does one at a question that can still be
-answered. After an update of the agent the processes are all there, and nothing happens.
+that ended by itself, as idle sessions do, stays asleep, unless it still waits for something (next), and so
+does one at a question that can still be answered. After an update of the agent the processes are all there,
+and nothing happens.
+
+**Asleep with a command still running.** Claude Code ends the process of a session that says it is done
+after about an idle hour, also while a command that it had started in the background runs on (not one that
+says it still works, or that has a schedule; [spikes.md](spikes.md) has what was tried). The command
+is not stopped, but nothing would wake the session once it ends. The agent looks after those commands, also
+after a restart of its own, and starts the session as soon as one of them is over. Claude Code then tells it
+which, with its output, as if it had been awake; pooltime sends no message, and starts it once for that. A
+command that runs on for good (a dev server) wakes nobody. If the machine goes down first, the session goes
+on as in the table. One that waited for something that ends with its process (a watch, say) is
+started right away with the message, 3 times in a row at most unless somebody writes to it. A session that was
+stopped, before or while it slept, stays asleep; only a `claude stop` typed in a shell for one that sleeps
+already can't be seen.
 
 **One after the other.** They start once the fleet server answers, 5 seconds apart: turns first, then
 questions, then schedules.

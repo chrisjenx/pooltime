@@ -561,3 +561,35 @@ log of a machine that was shut down and came back. These are Claude Code interna
    when it was in one or at a dialog: `Continue from where you left off. Note: this session was automatically restarted
    after its process exited unexpectedly …`.
 7. After the boot the agent was up within 14 s, and names resolved 25 s later.
+
+## Which waiting sessions Claude Code ends, and what becomes of their commands: 2.1.358 (2026-12-31)
+
+Recorded for #718, in a temporary profile with a fake model: background sessions that ended their turn in different
+ways and were left alone for over an hour. These are Claude Code internals and may change in a release.
+
+1. What the session's job file says decides, once it was idle for an hour. All of these were 61 minutes old when the
+   service looked:
+
+   | `state` | what it had left running | after an hour |
+   |---|---|---|
+   | `done` | a background command | **ended** (`bg retire <job>: settled, idle 61m`) |
+   | `working` | a background command | there |
+   | `blocked` (it asked something in its text) | a background command | there |
+   | `done` | a schedule (`CronCreate`), alone or with a background command | there |
+   | `done` | nothing | ended (`settled`) |
+   | `working` | nothing | ended (`idle-prompt`), and its file says `done` from then on |
+
+   A session is `done` when its answer says so (`result: …`), whatever `inFlight` names. A `ScheduleWakeup` in an hour
+   fired in time. A `Monitor` didn't come that far: it ran out after 30 minutes, also with `persistent`, and that woke
+   its session. One with a background subagent stays `working` and `active`. pooltime's `waiting_on` is known to
+   its server only: it changes nothing here.
+2. The process of a background command is not ended with the session's. As the process exits it writes
+   `jobs/<id>/adopt.json`: `writtenAtMs` and, per command, `pid`, `procStart` and the output file. `state.json` stays as it
+   was, `inFlight` too. The next start takes the commands over and removes the file. The session is told of each that ends
+   (`<task-notification>`, `completed`, exit code -1) with a turn, also of one that ended before that start.
+   Until then nothing wakes it. A `Monitor` is not in that file: it is `stopped` in a notification without a turn.
+3. While a command that was taken over runs, `inFlight` doesn't name it. The next `adopt.json` does.
+4. `claude stop` leaves the same behind: a session that was `done` stays `done`, with `inFlight` and `adopt.json`. Only the
+   log differs: `bg settled <job> (killed)`, and after a `retire` `(done)`. For a session that sleeps it is noted nowhere.
+5. The process of a `done` session that is killed is not started again (`bg settled <job> (done)` without a `retire`), and
+   there is no `adopt.json`.
