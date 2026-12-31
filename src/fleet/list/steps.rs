@@ -31,8 +31,8 @@ pub struct Due {
     pub why: Why,
     /// In words for the assistant's list, with the assistant's own among them.
     pub text: String,
-    /// Since when, where the list says so.
-    pub since: Option<u64>,
+    /// Since when, by the list alone, so that a restart of the server changes nothing.
+    pub since: u64,
 }
 
 impl fmt::Display for Due {
@@ -42,6 +42,11 @@ impl fmt::Display for Due {
 }
 
 impl Why {
+    /// Whether [`Due::since`] says which one it is: another time is another one.
+    pub fn timed(self) -> bool {
+        matches!(self, Why::Happened | Why::Time | Why::Beside)
+    }
+
     /// How long the assistant has for it by itself before it is told. `on`: a session is on the request.
     pub fn grace(self, on: bool) -> u64 {
         match self {
@@ -77,14 +82,18 @@ impl Whole {
         if r.who.iter().any(|w| its_own(&w.id)) {
             return None;
         }
-        let answered = |(_, q): (u64, &super::Question)| q.answer.as_ref().map(|a| a.at);
-        let noted = (r.passed.values().map(|p| p.at))
-            .chain([r.asked_at])
-            .chain(r.begun_at)
-            .chain(r.line_at)
-            .chain(self.asked_about(n).into_iter().filter_map(answered))
-            .max()?;
+        let noted = self.moved(n).max(r.line_at.unwrap_or(0));
         (now.saturating_sub(noted) >= DAY).then_some(noted + DAY)
+    }
+
+    /// When request `n` last got on, or was answered about: not when its line was last said.
+    pub(super) fn moved(&self, n: u64) -> u64 {
+        let r = &self.requests[&n];
+        let answered = |(_, q): (u64, &super::Question)| q.answer.as_ref().map(|a| a.at);
+        (r.passed.values().map(|p| p.at))
+            .chain(r.begun_at)
+            .chain(self.asked_about(n).into_iter().filter_map(answered))
+            .fold(r.asked_at, u64::max)
     }
 }
 

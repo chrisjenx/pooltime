@@ -314,6 +314,8 @@ pub struct CronTracker {
     live: Vec<LiveCron>,
     /// It paces itself with `ScheduleWakeup`, and hasn't ended that.
     loops: bool,
+    /// When a live cron runs out, by its id: Claude Code drops it then without a word.
+    ends: std::collections::HashMap<String, u64>,
 }
 
 /// A cron a session scheduled and has not cancelled, as its `CronCreate` call asked for it.
@@ -359,9 +361,16 @@ impl CronTracker {
     /// When a repeating one is to run next after `last`, the time of the last sign of it. Not one kept in the
     /// project's file: another session there may run that.
     pub fn next_run(&self, last: u64) -> Option<u64> {
-        let its = self.live.iter().filter(|c| c.recurring && !c.durable);
-        its.filter_map(|c| super::cron::next_slot(&c.cron, last))
-            .min()
+        let its = |c: &&LiveCron| c.recurring && !c.durable;
+        let newest = self.live.iter().rposition(|c| its(&c));
+        let next = |(i, c): (usize, &LiveCron)| {
+            let at = super::cron::next_slot(&c.cron, last)?;
+            let ends = c.id.as_ref().and_then(|id| self.ends.get(id));
+            // One that ran out counts until another took its place.
+            (ends.is_none_or(|e| at <= *e) || Some(i) == newest).then_some(at)
+        };
+        let live = self.live.iter().enumerate().filter(|(_, c)| its(c));
+        live.filter_map(next).min()
     }
 
     /// The live crons, oldest first.
@@ -466,6 +475,12 @@ impl CronTracker {
                         .or_else(|| job_id_in(&body));
                     match call {
                         Call::Create(mut cron) => {
+                            let age = v.pointer("/toolUseResult/maxAgeMs");
+                            let age = age.and_then(|a| a.as_f64()).map(|a| a as u64);
+                            let made = super::transcript::written_at(line);
+                            if let (Some(id), Some(age), Some(made)) = (&job, age, made) {
+                                self.ends.insert(id.clone(), made.saturating_add(age));
+                            }
                             cron.id = job;
                             self.live.push(cron);
                             if self.live.len() > CRON_MAX {
@@ -902,6 +917,35 @@ pub(crate) mod tests {
         for l in ls {
             t.feed(l.as_bytes());
         }
+    }
+
+    #[test]
+    fn a_schedule_that_ran_out_gives_way_to_a_newer_one() {
+        use lines::*;
+        let start = 1_800_000_000_000;
+        let made = |use_id: &str, job: &str| {
+            let mut v: serde_json::Value =
+                serde_json::from_str(&result(use_id, "ok", Some(job), false)).unwrap();
+            v["timestamp"] = "2027-01-15T08:00:00.000Z".into();
+            v["toolUseResult"]["maxAgeMs"] = (3600 * 1000).into();
+            v.to_string()
+        };
+        let mut t = CronTracker::default();
+        feed(&mut t, &[create("u1", "*/10 * * * *"), made("u1", "aaaa")]);
+        let minute = 60_000;
+        assert_eq!(t.next_run(start), Some(start + 10 * minute));
+        // Nothing runs it any more, and nothing else does: that is a run that is missed.
+        let late = start + 120 * minute;
+        assert_eq!(t.next_run(late), Some(late + 10 * minute));
+        feed(
+            &mut t,
+            &[
+                create("u2", "0 0 * * *"),
+                result("u2", "ok", Some("bbbb"), false),
+            ],
+        );
+        assert!(t.next_run(late).unwrap() > late + 20 * minute);
+        assert_eq!(t.next_run(start), Some(start + 10 * minute), "both run");
     }
 
     #[test]

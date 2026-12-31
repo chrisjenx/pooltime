@@ -1092,9 +1092,6 @@ impl Whole {
         if self.asked_about(n).iter().any(waits) || parts.iter().any(|p| p.closed_at.is_none()) {
             return None;
         }
-        if self.keeps_open(n).is_none() && !self.about.stages.is_empty() {
-            return due(Why::Close, "everything passed: close it".into(), None);
-        }
         // With a next step it goes its way until then, whoever is on it.
         if let Some(next) = &r.next {
             let other = |a: &String| number('R', a).ok().map(|n| self.requests.get(&n));
@@ -1104,13 +1101,17 @@ impl Whole {
                 let closed = |a: &String| other(a).flatten()?.closed_at;
                 let last = next.after.iter().filter_map(closed).max();
                 let text = format!("what it waited for is over; next: {}", next.what);
-                return due(Why::Happened, text, last.or(Some(0)));
+                return due(Why::Happened, text, last.unwrap_or(0));
             }
             let text = || format!("it is time to look; next: {}", next.what);
             return match next.look <= now {
-                true => due(Why::Time, text(), Some(next.look)),
+                true => due(Why::Time, text(), next.look),
                 false => None,
             };
+        }
+        let moved = self.moved(n);
+        if self.keeps_open(n).is_none() && !self.about.stages.is_empty() {
+            return due(Why::Close, "everything passed: close it".into(), moved);
         }
         if let Some(s) = self.stage(n).filter(|s| s.group == Group::Yours) {
             // After a no it is worked on again, until something passed since.
@@ -1118,7 +1119,7 @@ impl Whole {
             let again = self.turned_down(n, &s.name).filter(|(_, at)| *at >= built);
             if again.is_none() {
                 let text = "it waits for the owner, and no question asks them";
-                return due(Why::Yours, text.into(), None);
+                return due(Why::Yours, text.into(), moved);
             }
         }
         if r.who.iter().any(|w| alive(&w.id)) {
@@ -1126,7 +1127,7 @@ impl Whole {
             let text =
                 "its session has others too, and nothing was noted on it for a day: say how it \
                 stands (`line`), or what comes next";
-            return due(Why::Beside, text.into(), Some(since));
+            return due(Why::Beside, text.into(), since);
         }
         let text = match r.who.first() {
             Some(w) => format!(
@@ -1135,7 +1136,7 @@ impl Whole {
             ),
             None => "nobody is on it, and it has no next step".into(),
         };
-        due(Why::Nobody, text, None)
+        due(Why::Nobody, text, moved)
     }
 
     /// The assistant is told what came since: the owner can't change those answers any more.

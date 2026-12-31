@@ -3421,7 +3421,7 @@ yours, and starts it for that when it sleeps or its process ended: with its conv
 | it is done, or did nothing for 20 minutes | after a minute; at once |
 | it leaves its job (below) | after 3 minutes, once |
 | a request stands still (below) | when it is due, by day |
-| a schedule did not run (below) | an hour after its time, by day |
+| a schedule did not run (below) | over an hour after its time, by day |
 
 Question dialogs and permission prompts are not news: they stand on the page by themselves. Nor is a session that waits for a
 schedule, or for something it named (`waiting_on`). A notice says which request and session it is about, by title and name, and to call `list_show`;
@@ -3440,18 +3440,20 @@ to views and the app with each session (`job`), unless the list is off. The assi
 again or which request it waits for. The assistant is told of a request, and started for it, when
 
 - that time has come, or what it waited for is closed;
-- nobody is on it and it has no next step, for an hour. A machine that has been away for a day counts as nobody;
-- it stands at a stage of yours and no question asks you, or all of its stages passed and it is still open, for an hour;
+- nobody is on it and it has no next step, an hour after a session was first on it, a stage passed or you answered about it. A machine that has been away for a day
+  counts as nobody, and so does a session that ended a week ago and still says what it waits for;
+- all of its stages passed and it is still open, or it stands at a stage of yours and no question asks you: after an hour too, the latter after a
+  day while a session is on it;
 - its session has other requests too, and nothing was noted on it for a day.
 
-It is told again, as below, until the request has one of the three. Saying anew how it stands isn't enough. What is due goes together, at
+It is told again, as below, until the request has one of the three. Saying anew how it stands isn't enough, but for the last of these. What is due goes together, at
 least half an hour after other news, and never between 22 and 8 o'clock: then it comes in the morning. The hours are yours, by the
 clock of the machine you work at (`location = "local"` in its `agent.toml`; with several, the one heard from last, also while it sleeps), or
 the fleet server's own where none has said. [`[fleet.lists] night`](configuration.md#fleetlists) changes them.
 
 **A schedule that did not run.** For a session with a repeating schedule the machine says when the next run is due, counted from
 what the session wrote last. An hour after that time without a run, the assistant hears of it, whatever the cause: the
-process ended, the schedule ran out, the machine is away. That holds for each session named on the list, also when its request is
+process ended, the schedule ran out, the machine is away. One that you stopped or that waits for an answer is left out. That holds for each session named on the list, also when its request is
 closed. A durable schedule isn't looked at, since another session of the project may run it.
 
 What holds for all news:
