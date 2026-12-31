@@ -397,6 +397,7 @@ async fn e2e_a_wake_up_comes_back_and_a_missed_one_runs_once() {
         kinds.contains("session_cron").then_some(())
     })
     .await;
+    assert_eq!((told(&rig.laptop, &wake), told(&rig.laptop, &cron)), (1, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

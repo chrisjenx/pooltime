@@ -1112,12 +1112,15 @@ fn talk(transcript: &Path, down: u64, up: u64) -> Talk {
             talk.said.push_str(line);
             talk.said.push('\n');
         }
-        if !matches!(kind, "user" | "assistant") || flag("isSidechain") {
-            continue;
-        }
-        if at >= down && ours && kind == "user" {
+        // One read in the middle of a turn is no row of its user's.
+        let within = row.pointer("/attachment/type").and_then(|t| t.as_str());
+        let read = kind == "user" || within == Some("queued_command");
+        if at >= down && ours && read && !flag("isSidechain") {
             talk.read.push_str(line);
             talk.read.push('\n');
+        }
+        if !matches!(kind, "user" | "assistant") || flag("isSidechain") {
+            continue;
         }
         talk.last = talk.last.max(at);
         if at < up {
@@ -1280,7 +1283,8 @@ fn find(
         let first = note::first_line(now.machine, r.down, r.up, r.rebooted);
         let arrived = |d: &Path| {
             let said = transcript_of(d, &r.was.job, &r.session);
-            said.is_some_and(|t| talk(&t, r.down, r.up).said.contains(&first))
+            // One that only waited in the process it had then is gone with that.
+            said.is_some_and(|t| talk(&t, r.down, r.up).read.contains(&first))
                 || queued(d, &r.was.job, &first)
         };
         let told = dir.is_some_and(arrived);
