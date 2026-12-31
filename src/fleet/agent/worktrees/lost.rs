@@ -81,7 +81,6 @@ pub(super) fn find(repo: &str, repo_path: &Path, entries: &[Entry]) -> Vec<Workt
                 hidden_work: None,
                 claimed: true,
                 by: By::Session,
-                just_made: just_made(touched),
                 by_hand: false,
                 lost: Some(holds),
             }

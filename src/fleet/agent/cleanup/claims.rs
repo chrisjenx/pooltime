@@ -38,6 +38,8 @@ pub struct Listing {
     /// The profiles whose list doesn't show that a session in a terminal is gone: it is empty, or
     /// has a session without an id.
     pub unsure: BTreeSet<PathBuf>,
+    /// The sessions in a terminal.
+    pub terminals: BTreeSet<String>,
     /// When the machine started.
     pub booted: Option<SystemTime>,
 }
@@ -364,24 +366,52 @@ fn in_background(path: &Path) -> bool {
     read().unwrap_or(false)
 }
 
-/// Whether the session that wrote `t`, in a profile whose list and jobs don't have it, may go on:
-/// started again a moment later, or after a restart of the machine that cut it off.
-fn may_go_on(
-    t: &live::Transcript,
+/// What says of a served profile whether a session on none of its lists is gone.
+struct Lists {
+    /// The list proves that a session in a terminal is gone.
     sure: bool,
+    /// A job's file can't be read as one.
     damaged: bool,
+    /// The project folders with a conversation of a background session whose id changed: its job names
+    /// the first and the current one, not those in between.
+    changed: BTreeSet<String>,
+    /// Those with one of a listed session in a terminal, which may have had another id before.
+    terminals: BTreeSet<String>,
     booted: Option<SystemTime>,
-    now: SystemTime,
-) -> bool {
-    let ago = now.duration_since(t.written).unwrap_or_default();
-    if ago > live::ACTIVITY_WINDOW {
-        return false;
+}
+
+impl Lists {
+    fn of(dir: &Path, listed: &Listing, jobs: &[Job], all: &[live::Transcript]) -> Lists {
+        let beside = |is: &dyn Fn(&str) -> bool| {
+            let those = all.iter().filter(|t| is(&t.session_id));
+            those.map(|t| t.project_dir.clone()).collect()
+        };
+        let changed = |id: &str| jobs.iter().any(|j| j.changed && j.text.contains(id));
+        Lists {
+            sure: !listed.unsure.contains(dir),
+            damaged: jobs.iter().any(|j| j.damaged),
+            changed: beside(&changed),
+            terminals: beside(&|id| listed.terminals.contains(id)),
+            booted: listed.booted,
+        }
     }
-    // It has a job file for as long as it exists; one that can't be read may be this one's.
-    if in_background(&t.path) {
-        return damaged;
+
+    /// Whether the session that wrote `t`, which is on no list and has no job, may go on: under
+    /// another id, started again a moment later, or after a restart of the machine cut it off.
+    fn may_go_on(&self, t: &live::Transcript, now: SystemTime) -> bool {
+        let ago = now.duration_since(t.written).unwrap_or_default();
+        if ago > live::ACTIVITY_WINDOW {
+            return false;
+        }
+        // It has a job file for as long as it exists.
+        if in_background(&t.path) {
+            return self.damaged || self.changed.contains(&t.project_dir);
+        }
+        !self.sure
+            || ago < RESTARTS_WITHIN
+            || self.terminals.contains(&t.project_dir)
+            || self.booted.is_none_or(|b| t.written < b)
     }
-    !sure || ago < RESTARTS_WITHIN || booted.is_none_or(|b| t.written < b)
 }
 
 /// The worktrees that the sessions of the `served` profiles that are `listed`, or may be about to be,
@@ -405,9 +435,9 @@ pub fn find(
             named_in(j.text.as_bytes(), &mut names);
             Claims::add(&mut claims.own, &j.session, names);
         }
-        let damaged = jobs.iter().any(|j| j.damaged);
-        let sure = !listed.unsure.contains(dir);
-        for t in live::transcripts(dir)? {
+        let all = live::transcripts(dir)?;
+        let lists = Lists::of(dir, listed, &jobs, &all);
+        for t in all {
             let ago = now.duration_since(t.written).unwrap_or_default();
             if t.subagent && ago > SUBAGENT_FOR {
                 // Too long ago for anything here to look at.
@@ -419,7 +449,7 @@ pub fn find(
                 None => match of_job() {
                     Some(j) => &j.session,
                     None if !served && ago <= UNSERVED_FOR => &t.session_id,
-                    None if served && may_go_on(&t, sure, damaged, listed.booted, now) => {
+                    None if served && lists.may_go_on(&t, now) => {
                         back.insert(t.session_id.clone());
                         &t.session_id
                     }
@@ -451,6 +481,7 @@ pub fn find(
 }
 
 /// The state file of a background session.
+#[derive(Default)]
 struct Job {
     /// Its folder's name: how its session's id starts.
     id: String,
@@ -458,6 +489,8 @@ struct Job {
     text: String,
     /// It can't be read as one: the power went while it was written, say.
     damaged: bool,
+    /// Its session goes by another id than at first.
+    changed: bool,
 }
 
 impl Job {
@@ -471,20 +504,35 @@ impl Job {
 fn jobs(profile: &Path) -> Option<Vec<Job>> {
     let mut out = Vec::new();
     for job in live::entries(&profile.join("jobs"))? {
+        let id = (job.file_name().unwrap_or_default())
+            .to_string_lossy()
+            .into_owned();
         match std::fs::read(job.join("state.json")) {
             Ok(text) => {
                 let state: Value = serde_json::from_slice(&text).unwrap_or_default();
                 let session = state["sessionId"].as_str().unwrap_or_default().to_owned();
+                let now = state["resumeSessionId"].as_str();
+                // Those from before a move of the session stand beside the file.
+                let former = crate::fleet::claude::jobfiles::former_ids(&job).join(" ");
                 out.push(Job {
-                    id: (job.file_name().unwrap_or_default())
-                        .to_string_lossy()
-                        .into(),
+                    id,
+                    changed: now.is_some_and(|n| n != session),
                     session,
-                    text: String::from_utf8_lossy(&text).into_owned(),
+                    text: format!("{} {former}", String::from_utf8_lossy(&text)),
                     damaged: !state.is_object(),
                 });
             }
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
+            // Lost with the power, say. Not in a folder that pooltime made before the job.
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                if job.is_dir() && !crate::fleet::claude::tune::alone_in(&job) {
+                    out.push(Job {
+                        id,
+                        damaged: true,
+                        ..Job::default()
+                    });
+                }
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {}
             Err(_) => return None,
         }
     }
@@ -653,6 +701,93 @@ mod tests {
         assert!(has("", 15, Some(10), false), "cut off by a restart");
         assert!(has("", 15, None, false));
         assert!(!has("", 200, Some(10), true));
+    }
+
+    /// Its job names the first and the current id: a worktree it made under one in between, and
+    /// works with by its path, is its own.
+    #[test]
+    fn a_session_whose_id_changed_twice_keeps_what_it_made_in_between() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".claude");
+        let said = |id: &str, project: &str, name: &str| {
+            let row = serde_json::json!({"type": "user", "sessionKind": "bg",
+                "cwd": format!("/r/app/.claude/worktrees/{name}"), "message": {"content": "x"}});
+            put(
+                &p.join(format!("projects/{project}/{id}.jsonl")),
+                &format!("{row}\n"),
+            );
+        };
+        said("id-b", "-r-app", "between");
+        said("id-c", "-r-app", "current");
+        said("id-x", "-r-other", "removed");
+        let look = |state: Value| {
+            put(&p.join("jobs/aaaaaaaa/state.json"), &state.to_string());
+            find(
+                std::slice::from_ref(&p),
+                &Listing::default(),
+                &[],
+                SystemTime::now(),
+            )
+            .unwrap()
+        };
+        let c = look(serde_json::json!({"sessionId": "id-a", "resumeSessionId": "id-c"}));
+        assert!(c.has(&wt("between")) && c.has(&wt("current")));
+        assert!(!c.has(&wt("removed")) && c.gone.contains_key("id-x"));
+        // One that kept its id: the other was a session of its own.
+        let c = look(serde_json::json!({"sessionId": "id-c", "resumeSessionId": "id-c"}));
+        assert!(!c.has(&wt("between")) && c.has(&wt("current")));
+        // Ids from before a move of the session.
+        put(
+            &p.join("jobs/aaaaaaaa/pooltime-former-ids.json"),
+            "[\"id-x\"]",
+        );
+        assert!(look(serde_json::json!({"sessionId": "id-c"})).has(&wt("removed")));
+    }
+
+    #[test]
+    fn a_job_folder_that_lost_its_file_still_counts() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".claude");
+        let row = serde_json::json!({"type": "user", "sessionKind": "bg",
+            "cwd": "/r/app/.claude/worktrees/w", "message": {"content": "x"}});
+        let t = p.join("projects/-r-app/aaaaaaaa-1.jsonl");
+        put(&t, &format!("{row}\n"));
+        let day = SystemTime::now() - Duration::from_secs(86_400);
+        filetime::set_file_mtime(&t, day.into()).unwrap();
+        let has = || {
+            let listed = Listing::default();
+            let c = find(std::slice::from_ref(&p), &listed, &[], SystemTime::now());
+            c.unwrap().has(&wt("w"))
+        };
+        assert!(!has());
+        put(&p.join("jobs/aaaaaaaa/timeline.jsonl"), "");
+        assert!(has());
+    }
+
+    #[test]
+    fn a_terminal_session_with_a_new_id_keeps_what_it_had_under_the_old_one() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".claude");
+        let now = SystemTime::now();
+        for (id, name) in [("old", "w"), ("new", "other")] {
+            let t = p.join(format!("projects/-r-app/{id}.jsonl"));
+            put(
+                &t,
+                &format!("{{\"type\":\"user\",\"cwd\":\"/r/app/.claude/worktrees/{name}\"}}\n"),
+            );
+            filetime::set_file_mtime(&t, (now - Duration::from_secs(1200)).into()).unwrap();
+        }
+        let has = |terminals: &[&str]| {
+            let listed = Listing {
+                terminals: terminals.iter().map(|t| (*t).to_owned()).collect(),
+                booted: Some(SystemTime::UNIX_EPOCH),
+                ..Listing::default()
+            };
+            find(std::slice::from_ref(&p), &listed, &[], now)
+                .unwrap()
+                .has(&wt("w"))
+        };
+        assert!(has(&["new"]) && !has(&[]));
     }
 
     #[test]

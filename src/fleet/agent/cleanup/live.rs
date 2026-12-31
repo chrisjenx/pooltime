@@ -428,6 +428,31 @@ mod tests {
         }
     }
 
+    /// Gone when the claims were read; what happened since counts.
+    #[test]
+    fn a_gone_session_that_wrote_again_or_is_listed_again_counts() {
+        let now = SystemTime::now();
+        let seen = |written, sessions| Snapshot {
+            sessions: Some(sessions),
+            transcripts: Some(vec![TranscriptHit {
+                session_id: "s1".into(),
+                project_dir: "-w".into(),
+                cwds: Some(vec!["/w/a".into()]),
+                written,
+            }]),
+            ..quiet()
+        };
+        let gone = [("s1".to_owned(), now - MIN)].into();
+        let live = |s: Snapshot| s.without_gone(&gone).why_live(Path::new("/w/a"), None, now);
+        assert_eq!(live(seen(now - MIN, vec![])), None);
+        assert!(live(seen(now, vec![])).is_some(), "it wrote again");
+        let back = session("s1", "/elsewhere", SessionState::Working);
+        assert!(live(seen(now - MIN, vec![back])).is_some(), "listed again");
+        let mut under_a_new_id = session("s2", "/elsewhere", SessionState::Working);
+        under_a_new_id.other_ids = vec!["s1".into()];
+        assert!(live(seen(now - MIN, vec![under_a_new_id])).is_some());
+    }
+
     #[test]
     fn nothing_running_means_not_live() {
         assert_eq!(

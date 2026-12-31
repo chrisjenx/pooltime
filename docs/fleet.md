@@ -3578,8 +3578,8 @@ One that no session has goes on the next run. How long another must sit untouche
 last change to its top folder, its last commit or checkout, or when a session that has it last worked with it,
 whichever is latest.
 
-**No session has it:** a worktree in a `.claude/worktrees/` goes on the next run, without a wait, merged or
-not. A session has a worktree when it is listed (sleeping, done or stopped ones too, and those open in a
+**No session has it:** a worktree in a `.claude/worktrees/` goes on the next run once nothing changed in
+it for 10 minutes, merged or not. A session has a worktree when it is listed (sleeping, done or stopped ones too, and those open in a
 terminal) and it, or a subagent of it, works in it or named it in a tool call (also by a relative path in a command with
 `git worktree add`); being in the output of a
 command, as in `git worktree list`, or in the news that a subagent or command ended doesn't count, and a
@@ -3592,12 +3592,17 @@ A session can also be on no list for a moment. It keeps its worktree:
 
 - while it starts: Claude Code locks the worktrees it makes for as long as the session's process runs, and a
   background session has its job file before it is listed. One made by hand (`git worktree add`) shows
-  nothing until somebody works in it, so a worktree stays for its first 10 minutes;
+  nothing until somebody works in it, and a name that a script or loop puts together (`fix-$i`) is never in the
+  conversation. So a worktree stays for 10 minutes after it was made and after each commit or checkout in it;
 - while it moves to or from this machine, by the agent's record of the move, and after a start that failed
-  here and can be tried again. When a record can't be read, no worktree goes early;
-- while it sleeps or waits to be resumed, by its job file. One that was damaged, by a power cut say, still
-  counts for the session it is named after, and while there is one, for 3 hours, for any background session
-  of the profile that is on no list;
+  here and can be tried again. When a record can't be read, no worktree goes early, for 7 days. This is for
+  the worktree it takes along; others that it made here have no session any more once it is gone;
+- while it sleeps or waits to be resumed, by its job file. One that was damaged or lost, by a power cut say,
+  still counts for the session its folder is named after, and while there is one, for 3 hours, for any
+  background session of the profile that is on no list;
+- when its id changed (`/clear`): the job file names only the first and the current id, so what a background
+  session on no list wrote beside such a one counts for 3 hours, and so does what one in a terminal wrote
+  beside a listed terminal session;
 - while it is started again in a terminal (`claude --resume`): nothing on the disk says that a closed terminal
   session will come back, so its worktree stays for 10 minutes after it last wrote. For 3 hours when a
   restart of the machine cut it off, or when `claude agents` lists nothing for the profile, or a session

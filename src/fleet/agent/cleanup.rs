@@ -1715,6 +1715,8 @@ struct Fresh {
     home: Option<PathBuf>,
     /// The agent's state folder, with the records of its moves.
     state_dir: Option<PathBuf>,
+    /// When the machine started.
+    booted: Option<SystemTime>,
     rt: tokio::runtime::Handle,
     transcripts: std::sync::Mutex<Option<(std::time::Instant, Vec<live::TranscriptHit>)>>,
 }
@@ -1724,6 +1726,7 @@ impl Fresh {
         Fresh {
             clis: clis.to_vec(),
             state_dir,
+            booted: (super::resume::this_boot().1).map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
             home: crate::config::home_dir(),
             rt: tokio::runtime::Handle::current(),
             transcripts: std::sync::Mutex::new(None),
@@ -1827,20 +1830,23 @@ impl Live for Fresh {
         }
         // Those open in a terminal too, which `sessions` leaves out.
         let mut unsure = std::collections::BTreeSet::new();
+        let mut terminals = std::collections::BTreeSet::new();
         for cli in &self.clis {
             let everyone = cli.listed();
             if everyone.is_empty() || everyone.iter().any(|l| l.id.is_empty()) {
                 unsure.insert(cli.resolved_config_dir());
             }
+            let in_terminals = everyone.iter().filter(|l| l.terminal);
+            terminals.extend(in_terminals.map(|l| l.id.clone()));
             for id in everyone.into_iter().map(|l| l.id) {
                 listed.entry(id.clone()).or_insert(id);
             }
         }
-        let booted = super::resume::this_boot().1;
         let listing = claims::Listing {
             ids: listed,
             unsure,
-            booted: booted.map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
+            terminals,
+            booted: self.booted,
         };
         let mut claims = claims::find(&served, &listing, &unserved, SystemTime::now())?;
         claims.moving = moving;
@@ -4443,6 +4449,8 @@ mod tests {
             let _in = self.rt.enter();
             let live = Fresh {
                 home: self.profile.parent().map(Path::to_path_buf),
+                // Not this machine's own: it may have started just now.
+                booted: Some(SystemTime::now() - 9 * DAY),
                 ..Fresh::new(&[cli], Some(self.state_dir()))
             };
             let pass = run_pass_with(
@@ -4484,7 +4492,7 @@ mod tests {
         // Claude Code writes the job's file before the session is listed.
         let at = serde_json::json!({"sessionId": "bbbbbbbb-1", "cwd": m.f.wt["job"]});
         m.job("bbbbbbbb", &at.to_string());
-        // Nothing says yet who made it.
+        // Nothing says yet who made it, or a script did and somebody just committed there.
         age(&m.f.wt["just-made"], 2 * MINUTE);
         assert_eq!(m.left(), ["job", "just-made"]);
     }
@@ -4518,6 +4526,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("odd.json"), "{").unwrap();
         assert_eq!(fresh.left(), ["w"]);
+        // Not for good: nobody goes on with a move that old.
+        let month = SystemTime::now() - 30 * DAY;
+        filetime::set_file_mtime(dir.join("odd.json"), month.into()).unwrap();
+        assert_eq!(fresh.left(), [""; 0]);
     }
 
     /// After a restart of the machine, or of the terminal session itself.
