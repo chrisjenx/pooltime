@@ -11,8 +11,9 @@ use super::super::setup::{said_of, How, Pick, Proposed};
 use super::super::{Fold, Spot};
 use super::decides::{fill, level, AREA, LEVEL};
 use super::{bold, ends, link_of, width, Builder, Row};
+use crate::fleet::list::checks::Fact;
 use crate::fleet::list::levels::{Area, Level};
-use crate::fleet::list::setup::Seen;
+use crate::fleet::list::setup::{names_the_owner, Seen};
 use crate::fleet::list::{Group, Stage};
 
 /// Where the text beside a level begins, and what it needs.
@@ -58,13 +59,11 @@ fn beside(s: &Stage) -> String {
     }
     // `your look` says whose it is, where that is so.
     let name = s.name.to_lowercase();
-    let mut words = name.split(|c: char| !c.is_alphanumeric());
-    let named = words.any(|w| w.starts_with("you") || w.starts_with("owner"));
     let mut whose: Vec<String> = Vec::new();
     match s.group {
         Group::Yours if name.starts_with("your ") => {}
         Group::Yours => whose.push("you".into()),
-        _ if named => whose.push("passes without you".into()),
+        _ if names_the_owner(&name) => whose.push("passes without you".into()),
         _ => {}
     }
     if s.words {
@@ -75,6 +74,37 @@ fn beside(s: &Stage) -> String {
     match out.is_empty() {
         true => String::new(),
         false => format!(" ({})", out.join("; ")),
+    }
+}
+
+/// What of the stages something checks, in the page's words: the names are the assistant's, and can say
+/// that of any.
+fn checked(all: &[Stage]) -> String {
+    let what = |s: &Stage| {
+        Some(match Fact::of(s.check.as_deref()?) {
+            Some(Fact::Green) => "checks green",
+            Some(Fact::Merged) => "merged",
+            Some(Fact::Closed) => "issue closed",
+            Some(Fact::Released) => "released",
+            None => "a script of yours",
+        })
+    };
+    let mut checks: Vec<&str> = all.iter().filter_map(what).collect();
+    checks.dedup();
+    let word = all
+        .iter()
+        .any(|s| s.group != Group::Yours && s.check.is_none());
+    let yours = all.iter().any(|s| s.group == Group::Yours);
+    let rest = match (word, yours) {
+        (true, true) => "a session's word, or yours",
+        (true, false) => "a session's word",
+        (false, true) => "yours",
+        (false, false) => "",
+    };
+    match (checks.is_empty(), rest.is_empty()) {
+        (true, _) => format!("nothing is checked on GitHub: it takes {rest}"),
+        (_, true) => format!("checked on GitHub: {}", checks.join(", ")),
+        _ => format!("checked on GitHub: {}; else {rest}", checks.join(", ")),
     }
 }
 
@@ -200,27 +230,7 @@ impl Builder<'_> {
         if let Some(how) = how {
             self.text(&how, 2, grey(), None);
         }
-        // A name can say that something was checked. This says where nothing is.
-        let moves = |s: &&Stage| matches!(s.group, Group::Moving | Group::Done);
-        let (checked, not): (Vec<_>, Vec<_>) = its
-            .stages
-            .iter()
-            .filter(moves)
-            .partition(|s| s.check.is_some());
-        let not: Vec<_> = not
-            .iter()
-            .map(|s| format!("“{}”", plain(&s.name)))
-            .collect();
-        if !not.is_empty() {
-            let text = match checked.is_empty() {
-                true => "nothing checks these steps: a session's word is enough".to_owned(),
-                false => format!(
-                    "pooltime checks each step; for {} a session's word is enough",
-                    not.join(", ")
-                ),
-            };
-            self.text(&text, 2, grey(), None);
-        }
+        self.text(&checked(&its.stages), 2, grey(), None);
     }
 
     /// Why an area is at its level, in the page's words.
@@ -282,18 +292,22 @@ impl Builder<'_> {
         if self.is_wide() {
             left.push(Span::styled(self.does(p.area, is), grey()));
         }
-        if let Some(l) = self
-            .suggests(p)
-            .filter(|_| self.is_wide() || !self.page.level_now(p).1)
-        {
-            let gap = if self.is_wide() { "   " } else { "" };
-            let text = Span::styled(format!("{gap}✦ it suggests “{}”", l.name()), grey());
-            if width(&left) + text.width() <= self.width {
-                left.push(text);
+        // What there is no room for stands under the area.
+        let beside = match (self.page.level_now(p).1, self.suggests(p)) {
+            (true, _) if !self.is_wide() && !self.on(&spot) => "you changed it".to_owned(),
+            (changed, Some(l)) if self.is_wide() || !changed => {
+                format!("✦ it suggests “{}”", l.name())
             }
-        }
-        if self.page.level_now(p).1 && !self.is_wide() && !self.on(&spot) {
-            left.push(Span::styled("you changed it", grey()));
+            _ => String::new(),
+        };
+        let gap = match (self.is_wide(), self.width < TEXT) {
+            (true, _) => 3,
+            (_, true) => 2,
+            _ => 0,
+        };
+        if !beside.is_empty() && width(&left) + gap + beside.width() <= self.width {
+            let text = format!("{}{beside}", " ".repeat(gap));
+            left.push(Span::styled(text, grey()));
         }
         self.push(left, Some(spot.clone()));
         if self.is_wide() || self.on(&spot) {

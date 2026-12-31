@@ -460,10 +460,104 @@ fn a_name_can_not_pose_as_what_the_page_says() {
         .has("merged (you) (passes without you)");
     // Nothing checks this one, whatever it is called.
     let mut p = with(json!({"name": "all checks pass", "group": "moving"}));
-    p.has("pooltime checks each step; for “all checks pass” a session's word is enough");
-    for name in ["asked → you look", "a -> b", "\u{2800}\u{3164}", "…"] {
+    p.has("checked on GitHub: checks green, merged, released; else a session's word");
+    for name in [
+        "asked → you look",
+        "a -> b",
+        "a ➜ b",
+        "\u{2800}\u{3164}",
+        "…",
+        "“b”",
+        "уоu",
+    ] {
         with(json!({"name": name, "group": "moving"})).has("written by a newer pooltime");
     }
+    for kind in ["fixes; you", "fixes) → tried (you", "you"] {
+        let v = json!({"name": "merged", "group": "moving", "kinds": [kind]});
+        with(v).has("written by a newer pooltime");
+    }
+}
+
+/// Every way a stage can pass is said, without the names that the assistant gave them.
+#[test]
+fn what_is_checked_is_said_as_it_is() {
+    let says = |stages: Value, want: &str| {
+        let mut v = page();
+        v["stages"] = stages;
+        Page_::open(&ready(v), (120, 30)).has(want);
+    };
+    let check =
+        |group: &str, check: &str| json!({"name": "2 checks pass", "group": group, "check": check});
+    let bare = |group: &str| json!({"name": "2 checks pass", "group": group});
+    says(
+        json!([bare("waiting"), check("done", "pr-merged")]),
+        "checked on GitHub: merged; else a session's word",
+    );
+    says(
+        json!([check("done", "issue-closed")]),
+        "checked on GitHub: issue closed\n",
+    );
+    says(
+        json!([bare("moving"), bare("yours")]),
+        "nothing is checked on GitHub: it takes a session's word, or yours",
+    );
+    says(
+        json!([bare("yours"), check("done", "in-release")]),
+        "checked on GitHub: released; else yours",
+    );
+    says(
+        json!([bare("moving")]),
+        "nothing is checked on GitHub: it takes a session's word\n",
+    );
+}
+
+#[test]
+fn a_changed_page_is_approved_at_every_width() {
+    // Under 30 columns a level can't be changed.
+    for w in 30..130 {
+        for (area, n) in [(1, '2'), (1, '3'), (0, '1')] {
+            let mut p = open((w, 60));
+            (0..area).for_each(|_| {
+                p.quick(KeyCode::Down)
+                    .eq(&Action::None)
+                    .then_some(())
+                    .unwrap()
+            });
+            p.key(KeyCode::Enter);
+            p.quick(KeyCode::Char(n));
+            p.key(KeyCode::Enter);
+            p.key(KeyCode::Tab);
+            let a = p.key(KeyCode::Enter);
+            assert!(matches!(a, Action::Page(_)), "{w}, {n}:\n{}", p.screen());
+        }
+    }
+}
+
+#[test]
+fn a_refusal_is_said_whatever_the_list_shows_by_then() {
+    // The start went under way, and then didn't come about.
+    let failed = |rev: u64| {
+        let mut l = list(json!({"state": "failed", "why": "its session is gone"}));
+        l["rev"] = json!(rev);
+        l
+    };
+    let mut p = Page_::open(&failed(5), (80, 24));
+    let ask = asked(p.key(KeyCode::Enter));
+    next(&mut p, json!({"state": "reading"}));
+    let why = refused(502, "the session did not start on mini-1: no disk space");
+    p.app.setup_told("l1", &ask, Err(why), p.now);
+    p.come(&failed(7));
+    p.has("Not started: the session did not start on mini-1: no disk space.");
+    // Somebody else's yes was first: theirs, with their level, didn't count.
+    let mut p = open((80, 24));
+    p.key(KeyCode::Tab);
+    let ask = asked(p.key(KeyCode::Enter));
+    let mut own = shop(&["Q2"]);
+    (own["setup"], own["rev"]) = (json!({"state": "approved"}), json!(6));
+    p.come(&own);
+    let why = refused(400, "this page was approved or replaced meanwhile");
+    p.app.setup_told("l1", &ask, Err(why), p.now);
+    p.has("Not approved: this page was approved or replaced meanwhile.");
 }
 
 #[test]

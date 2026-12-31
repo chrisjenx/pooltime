@@ -3428,7 +3428,7 @@ A yes counts only for the page you were shown: not within 1.5 seconds after it c
 in view, and not when it was changed meanwhile. What it found and the sessions may stay folded: you see how many there are. A page with something on it that
 this pooltime doesn't know can't be approved from it: update it first.
 
-Under how work gets done stands for which steps a session's word is enough, since nothing checks them. `(you)` behind a step: only you pass it.
+Under how work gets done stands what of it pooltime checks on GitHub; for all other steps a session's word is enough, but for yours. `(you)` behind a step: only you pass it.
 
 - **Paused**, it can only read again, on its machine and by the server, and the server removes none of its finished sessions. Turned on, it goes
   on with its conversation.

@@ -24,7 +24,7 @@ use super::keys::only_a_number;
 use super::rows::{ends, Builder, Row};
 use super::{Do, Page, Spot, SAID_FOR, TOO_SOON};
 use crate::fleet::list::levels::{Area, Level};
-use crate::fleet::list::setup::{is_a_name, Found, Seen};
+use crate::fleet::list::setup::{is_a_kind, is_a_name, Found, Seen};
 use crate::fleet::list::{Message, Running, Stage, MAX_TEXT};
 use crate::fleet::retry;
 
@@ -105,6 +105,8 @@ pub(super) struct Draft {
     wrong: Input,
     /// Words that may have arrived, and the id they went under.
     retry: Option<(String, String)>,
+    /// The page that was here when they saw it last.
+    saw: Option<Value>,
 }
 
 impl Draft {
@@ -132,6 +134,8 @@ pub(super) struct State {
     sent: Option<Option<u64>>,
     /// The page is another than the one they saw before.
     anew: Option<&'static str>,
+    /// The last thing they said got no answer: whether it arrived, the list says.
+    lost: bool,
     /// When it was last read.
     at: Option<Instant>,
 }
@@ -182,7 +186,10 @@ impl Proposed {
     /// doesn't know.
     fn is_known(&self) -> bool {
         let areas = self.levels.iter().map(|p| p.area);
-        let shows = |s: &Stage| s.more.is_empty() && is_a_name(&s.name);
+        let shows = |s: &Stage| {
+            let kinds = s.kinds.iter().all(|k| is_a_kind(k));
+            s.more.is_empty() && is_a_name(&s.name) && kinds
+        };
         areas.eq(Area::ALL) && self.stages.iter().all(shows)
     }
 }
@@ -492,9 +499,11 @@ impl App {
         let before = was.and_then(setting_up).cloned();
         let Some(how) = p.setting_up().cloned() else {
             if before.is_some() {
+                if p.setup.lost {
+                    p.words.failed = None;
+                }
                 p.setup_anew(now);
                 p.words.setup = Draft::default();
-                p.words.failed = None;
                 p.at = Spot::Nowhere;
             }
             return was.is_none() || before.is_some();
@@ -512,15 +521,23 @@ impl App {
             p.words.setup.said();
         }
         if before.as_ref() != Some(&how) {
-            // What went wrong before is no longer so.
-            p.words.failed = None;
+            if p.setup.lost {
+                p.words.failed = None;
+            }
             let corrected = was.is_some_and(|r| said_of(r).is_some());
             p.setup_anew(now);
+            let saw = p.words.setup.saw.take();
+            if let How::Ready(r) = &how {
+                p.words.setup.saw = Some(r.raw.clone());
+            }
             p.setup.anew = match (&before, &how) {
                 (Some(How::Reading(_)), How::Ready(_)) if corrected => {
                     Some("It corrected the page: read it again.")
                 }
                 (Some(How::Ready(_)), How::Ready(_)) => Some("The page changed: read it again."),
+                (None, How::Ready(r)) if saw.is_some_and(|s| s != r.raw) => {
+                    Some("The page changed: read it again.")
+                }
                 _ => None,
             };
         } else if matches!(p.setup.sent, Some(Some(sent)) if sent <= rev) {
@@ -558,12 +575,12 @@ impl App {
             }
             Err(e) => e,
         };
+        let refused = retry::refused(&e);
         // Its answer was lost, not what they said.
         let page = self.lists.page.as_ref().filter(|_| open);
-        if page.is_some_and(|p| p.has_done(ask)) {
+        if refused.is_none() && page.is_some_and(|p| p.has_done(ask)) {
             return;
         }
-        let refused = retry::refused(&e);
         let other = matches!(ask, Ask::Yes(_)) && refused.is_some_and(|r| r.status.as_u16() == 409);
         let text = match refused {
             _ if other => format!("{not}: the page changed meanwhile. Look at it again."),
@@ -575,11 +592,12 @@ impl App {
                 "Not confirmed: the fleet server doesn't answer. Look at the page again.".into()
             }
         };
+        let lost = refused.is_none();
         self.words_of(list).failed = Some(text.clone());
         match self.lists.page.as_mut().filter(|_| open) {
             Some(p) => {
-                p.setup.sent = None;
-                if other {
+                (p.setup.sent, p.setup.lost) = (None, lost);
+                if other && p.setting_up().is_some() {
                     p.setup.open = None;
                     p.at = Spot::Area(Area::Merge);
                 }
