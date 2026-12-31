@@ -265,7 +265,7 @@ const SETTLE_MS: u64 = if cfg!(test) { 300 } else { 15_000 };
 const CATCH_UP: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 2_000 });
 /// How long after a try that the background service never answered the reply goes again whatever
 /// the session does: what takes the replies may be stuck, and would deliver every copy later.
-const HUNG_MS: u64 = 10 * 60 * 1000;
+const HUNG_MS: u64 = crate::fleet::proto::GIVE_UP_MS;
 /// How long word is waited for of a reply to a plan that was approved, perhaps by that reply.
 const DOUBT_MS: u64 = 10 * 60 * 1000;
 /// The most that is waited for that here. Past it nobody can tell yet.

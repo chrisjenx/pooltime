@@ -772,6 +772,11 @@ async fn e2e_an_answer_to_a_message_is_the_next_one_of_its_user() {
         .await
     };
     let answer = |label: &str| format!("You asked: “Shall I merge #12?”\n\n{label}");
+    // After a `/clear` it runs another conversation: the question from before is over there.
+    let first = last().await;
+    let runs = super::clear(&rig, &rig.laptop, &s, "the kiwi conversation").await;
+    let (code, out) = press(&body("a-7", &first, "Wait")).await;
+    assert_eq!((code, &out["code"]), (409, &json!("moved_on")), "{out}");
     let mut before = last().await;
     for (n, tell) in ["WAIT-IT", "SHELL-IT"].into_iter().enumerate() {
         let (code, out) = reply(&rig, &s.sid, json!({ "text": tell })).await;
@@ -793,7 +798,7 @@ async fn e2e_an_answer_to_a_message_is_the_next_one_of_its_user() {
         let (code, out) = press(&body(&id, &asked, label)).await;
         assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
         rig.wait("the session to have it", rig::SESSION_WAIT, async |r| {
-            let t = rig::read(&r.laptop.transcript(&s.sid)?);
+            let t = rig::read(&r.laptop.transcript(&runs)?);
             let rows = t
                 .lines()
                 .filter_map(|l| serde_json::from_str::<Value>(l).ok());
@@ -831,6 +836,6 @@ async fn e2e_an_answer_to_a_message_is_the_next_one_of_its_user() {
     let (code, out) = press(&body("a-9", &before, "Wait")).await;
     assert_eq!((code, &out["code"]), (409, &json!("not_as_shown")), "{out}");
     assert_eq!(rig.laptop.job(&s.sid)["queuedPrompt"], Value::Null);
-    let t = rig::read(&rig.laptop.transcript(&s.sid).unwrap());
+    let t = rig::read(&rig.laptop.transcript(&runs).unwrap());
     assert!(!t.contains("\\n\\nWait\""), "{t}");
 }

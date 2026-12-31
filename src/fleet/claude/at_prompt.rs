@@ -150,8 +150,10 @@ impl Guard {
         Ok(out)
     }
 
-    /// Whether the session runs and does nothing: no turn, no prompt or dialog, and nothing queued.
-    pub(super) fn rests(&self) -> Rests {
+    /// Whether the session runs the conversation in `transcript` and does nothing: no turn, no prompt or
+    /// dialog, and nothing queued. The job's file may name the one from before for a moment, right after
+    /// a `/clear`.
+    pub(super) fn rests(&self, transcript: Option<&Path>) -> Rests {
         let state = super::peek::read_state(&self.config_dir, &self.job_id);
         let Ok(Processes { mut its, unread }) = self.processes(state.as_ref()) else {
             return Rests::No;
@@ -168,7 +170,9 @@ impl Guard {
         }
         // `shell`: the turn is over, and a command it left in the background runs on.
         let idle = |v: &Value| matches!(v["status"].as_str(), Some("idle" | "shell"));
-        let free = its.iter().all(|(_, v)| idle(v))
+        let runs = transcript.and_then(|t| t.file_stem()?.to_str());
+        let runs_it = |v: &Value| runs.is_some() && v["sessionId"].as_str() == runs;
+        let free = its.iter().all(|(_, v)| idle(v) && runs_it(v))
             && state.is_some_and(|s| {
                 let of = |k: &str| s.get(k).and_then(Value::as_str).unwrap_or_default();
                 of("queuedPrompt").trim().is_empty()
@@ -281,7 +285,7 @@ mod tests {
         }
 
         fn rests(&self) -> Rests {
-            self.guard().rests()
+            self.guard().rests(Some(Path::new("/p/s-2.jsonl")))
         }
     }
 
@@ -438,7 +442,7 @@ mod tests {
             r.says(me, v);
             r.rests()
         };
-        let idle = || json!({"jobId": JOB, "status": "idle"});
+        let idle = || json!({"jobId": JOB, "sessionId": "s-2", "status": "idle"});
         let state = |k: &str, v: Value| json!({"sessionId": "s-1", k: v});
         for (status, want) in [
             ("idle", Rests::Yes),
@@ -447,10 +451,10 @@ mod tests {
             ("waiting", Rests::No),
             ("something new", Rests::No),
         ] {
-            let v = json!({"jobId": JOB, "status": status});
+            let v = json!({"jobId": JOB, "sessionId": "s-2", "status": status});
             assert_eq!(at(v, state("needs", json!(""))), want, "{status}");
         }
-        let none = json!({"jobId": JOB});
+        let none = json!({"jobId": JOB, "sessionId": "s-2"});
         assert_eq!(at(none, state("needs", json!(""))), Rests::No);
         for (k, v, want) in [
             ("needs", json!("approval to merge #12"), Rests::Yes),
@@ -463,6 +467,11 @@ mod tests {
         ] {
             assert_eq!(at(idle(), state(k, v.clone())), want, "{k}: {v}");
         }
+        // It runs another conversation than the one that was looked at, or doesn't say.
+        for v in [json!("s-1"), json!(null)] {
+            let v = json!({"jobId": JOB, "sessionId": v, "status": "idle"});
+            assert_eq!(at(v, json!({})), Rests::No);
+        }
         let other = json!({"jobId": "other", "status": "idle"});
         assert_eq!(at(other, json!({})), Rests::Gone);
         // Two processes of it: both have to.
@@ -471,7 +480,7 @@ mod tests {
         assert_eq!(r.rests(), Rests::Yes);
         r.says(
             std::os::unix::process::parent_id(),
-            json!({"jobId": JOB, "status": "busy"}),
+            json!({"jobId": JOB, "sessionId": "s-2", "status": "busy"}),
         );
         assert_eq!(r.rests(), Rests::No);
         // One that can't be read is a doubt, and so is the job's file.

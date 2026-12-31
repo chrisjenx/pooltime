@@ -55,10 +55,10 @@ impl Seen {
 async fn seen(guard: &Guard) -> Result<Seen, No> {
     let g = guard.clone();
     let look = move || {
-        let rests = g.rests();
-        // Last: what reaches a session is in its transcript at once, before its status says so.
         let state = super::peek::read_state(&g.config_dir, &g.job_id);
         let path = super::peek::transcript_path(&g.config_dir, &g.session_id, state.as_ref());
+        let rests = g.rests(path.as_deref());
+        // Last: what reaches a session is in its transcript at once, before its status says so.
         let last = path.map_or(Ok(None), |p| last::read(&p));
         Seen { rests, last }
     };

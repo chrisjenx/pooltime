@@ -22,6 +22,8 @@ enum Does {
     GivesAndHangsUp,
     HangsUp,
     Says(&'static str),
+    /// Has another key by now, and then gives it.
+    ChangesKey,
 }
 
 /// A session that asked in its text and waits, with its process and its background service.
@@ -85,6 +87,7 @@ impl Asked {
         let (does, alive) = (self.does.clone(), self.alive.clone());
         let (given, meanwhile) = (self.given.clone(), self.meanwhile.clone());
         let transcript = self.rig.transcript.clone();
+        let key = self.config().join("daemon/control.key");
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let (read, mut write) = stream.into_split();
@@ -93,13 +96,19 @@ impl Asked {
                 let asked: Value = serde_json::from_str(&line).unwrap();
                 let says = if asked["op"] == "reply" {
                     let text = asked["text"].as_str().unwrap().to_owned();
-                    let does = *does.lock().unwrap();
+                    let now = *does.lock().unwrap();
                     given.lock().unwrap().push(text.clone());
-                    if matches!(does, Does::Gives | Does::GivesAndHangsUp) {
+                    if matches!(now, Does::Gives | Does::GivesAndHangsUp) {
                         append(&transcript, &queued(&text));
                     }
-                    match does {
+                    match now {
                         Does::Gives => json!({"ok": true}),
+                        Does::ChangesKey => {
+                            std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+                            std::fs::write(&key, "another").unwrap();
+                            *does.lock().unwrap() = Does::Gives;
+                            json!({"ok": false, "code": "EAUTH"})
+                        }
                         Does::Says(code) => json!({"ok": false, "code": code}),
                         _ => continue,
                     }
@@ -125,7 +134,12 @@ impl Asked {
 
     fn status(&self, status: Value) {
         std::fs::create_dir_all(self.config().join("sessions")).unwrap();
-        let v = json!({"jobId": "job1", "status": status});
+        self.runs(&self.rig.sid, status);
+    }
+
+    /// Its process says that it runs the conversation `id`.
+    fn runs(&self, id: &str, status: Value) {
+        let v = json!({"jobId": "job1", "sessionId": id, "status": status});
         std::fs::write(self.process(), v.to_string()).unwrap();
     }
 
@@ -415,7 +429,7 @@ async fn a_session_that_does_not_run_is_not_started() {
         assert!(a.given().is_empty(), "{what}");
     }
     // Its process ends just then, or Claude Code takes nothing.
-    for code in ["ENOJOB", "ERESPAWNING", "ENEW"] {
+    for code in ["ENOJOB", "ERESPAWNING", "ENEW", "EAUTH"] {
         let a = Asked::new().await;
         a.does(Does::Says(code));
         let r = a.yes("a", None).await;
@@ -424,6 +438,53 @@ async fn a_session_that_does_not_run_is_not_started() {
         let state = std::fs::read_to_string(a.rig.state_file()).unwrap();
         assert!(!state.contains("You asked"), "{state}");
     }
+}
+
+#[tokio::test]
+async fn an_answer_goes_with_the_services_new_key() {
+    let a = Asked::new().await;
+    a.does(Does::ChangesKey);
+    assert!(a.yes("a", None).await.ok);
+    assert_eq!(a.given().len(), 2);
+}
+
+/// Right after a `/clear` the job's file may still name the conversation from before, where the question
+/// is the last thing said for ever.
+#[tokio::test]
+async fn nothing_goes_by_a_conversation_that_the_process_does_not_run() {
+    let a = Asked::new().await;
+    a.state("linkScanPath", json!(a.rig.transcript));
+    a.runs("bbbbbbbb-0000-4000-8000-000000000002", json!("idle"));
+    assert!(is(&a.yes("a", None).await, NOT_NOW));
+    std::fs::write(a.process(), r#"{"jobId": "job1", "status": "idle"}"#).unwrap();
+    assert!(is(&a.yes("a", None).await, NOT_NOW), "nobody can say");
+    a.nothing("cleared");
+    a.runs(&a.rig.sid, json!("idle"));
+    assert!(a.yes("a", Some(5)).await.ok);
+}
+
+/// The session runs another conversation since (`/clear`, a compaction), whose transcript can't tell.
+#[tokio::test]
+async fn an_answer_that_cannot_be_looked_for_is_given_up_after_a_while() {
+    // Tried here.
+    let a = Asked::new().await;
+    a.does(Does::HangsUp);
+    assert!(is(&a.yes("a", None).await, ANSWER_UNSURE));
+    std::fs::write(&a.rig.transcript, "").unwrap();
+    a.rig.row(b::text(8, 7, "m8", "Hello."));
+    a.ended(HUNG_MS - 60_000);
+    assert!(is(&a.yes("a", Some(9)).await, ANSWER_UNSURE));
+    a.ended(HUNG_MS + 1);
+    assert!(is(&a.yes("a", Some(9)).await, MOVED_ON));
+    assert_eq!(a.given().len(), 1);
+    // And on another machine.
+    let a = Asked::new().await;
+    std::fs::write(&a.rig.transcript, "").unwrap();
+    let r = a.yes("a", Some(HUNG_MS - 60_000)).await;
+    assert!(is(&r, ANSWER_UNSURE), "{r:?}");
+    let r = a.yes("a", Some(HUNG_MS + 1)).await;
+    assert!(is(&r, MOVED_ON), "{r:?}");
+    a.nothing("elsewhere");
 }
 
 /// The service has it and nobody hears of that.

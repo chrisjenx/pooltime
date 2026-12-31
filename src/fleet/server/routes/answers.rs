@@ -12,7 +12,7 @@ use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::looks;
 use crate::fleet::proto::{
     Command, CommandResult, FleetSession, PastedImage, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER,
-    INTERRUPTED, MOVED_ON, NOT_AS_SHOWN, NOT_NOW, NO_HOOK, STOPPED_FOR_MOVE,
+    GIVE_UP_MS, INTERRUPTED, MOVED_ON, NOT_AS_SHOWN, NOT_NOW, NO_HOOK, STOPPED_FOR_MOVE,
 };
 use crate::fleet::server::registry::EnqueueError;
 use crate::fleet::server::CallError;
@@ -222,6 +222,16 @@ async fn send_answers(
 /// an earlier try.
 const NOT_SHOWN: &str = "not_as_shown";
 
+/// An answer that was first sent `ago` ms ago, and that nobody is there to be asked about: it may have
+/// arrived, but that is not waited for without end.
+pub(super) fn gone(ago: u64, why: &str) -> ApiError {
+    if ago < GIVE_UP_MS {
+        return super::unsure(why);
+    }
+    let said = format!("nobody can say any more what became of the answer: {why}");
+    ApiError::new(StatusCode::CONFLICT, said).coded(NOT_OPEN)
+}
+
 /// Send the owner's answers into the very dialog they were `shown`, or nowhere: its machine compares
 /// the words with the dialog's own, on every try. There is no way from here to a message.
 pub(super) async fn answer_as_shown(
@@ -230,13 +240,11 @@ pub(super) async fn answer_as_shown(
     command: Command,
     wait: std::time::Duration,
 ) -> Result<CommandResult, ApiError> {
-    let again = matches!(
-        command,
-        Command::Answer {
-            tried_ms_ago: Some(_),
-            ..
-        }
-    );
+    let tried = match command {
+        Command::Answer { tried_ms_ago, .. } => tried_ms_ago,
+        _ => None,
+    };
+    let again = tried.is_some();
     let refuse = |why: &str, code| ApiError::new(StatusCode::CONFLICT, why).coded(code);
     let r = match state.call(machine, command, wait).await {
         Ok(r) if r.ok => return Ok(r),
@@ -249,9 +257,9 @@ pub(super) async fn answer_as_shown(
         }
         // An agent that took a try before can be one that takes none now.
         Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => {
-            return Err(match again {
-                true => super::unsure("its machine takes no such answer now"),
-                false => refuse("its machine can't compare what you were shown", NOT_SHOWN),
+            return Err(match tried {
+                Some(ago) => gone(ago, "its machine takes no such answer now"),
+                None => refuse("its machine can't compare what you were shown", NOT_SHOWN),
             })
         }
         Err(CallError::Timeout) => return Err(super::unsure("the machine did not answer")),
@@ -282,29 +290,30 @@ pub(super) async fn answer_as_shown(
 }
 
 /// Send the owner's answer to what a session asked in its last message ([`Command::ReplyAfter`]).
-/// `again`: it was sent before. Its machine refuses for sure only what never arrived.
+/// `tried`: it was sent before, first that many ms ago. Its machine refuses for sure only what never arrived.
 pub(super) async fn answer_after(
     state: &Shared,
     machine: &str,
     command: Command,
-    again: bool,
+    tried: Option<u64>,
     wait: std::time::Duration,
 ) -> Result<CommandResult, ApiError> {
     let refuse = |why: &str, code| ApiError::new(StatusCode::CONFLICT, why).coded(code);
-    // What this server alone knows is sure only for a first try.
-    let first = |why: &str, code| match again {
-        true => super::unsure(why),
-        false => refuse(why, code),
-    };
     let r = match state.call(machine, command, wait).await {
         Ok(r) if r.ok => return Ok(r),
         Ok(r) => r,
         Err(CallError::Enqueue(EnqueueError::Offline(_))) => {
-            return Err(first(OFFLINE, TRY_AGAIN));
+            return Err(match tried {
+                Some(_) => super::unsure(OFFLINE),
+                None => refuse(OFFLINE, TRY_AGAIN),
+            });
         }
         Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => {
             let why = "its machine takes no answer to a session's text";
-            return Err(first(why, NOT_SHOWN));
+            return Err(match tried {
+                Some(ago) => gone(ago, why),
+                None => refuse(why, NOT_SHOWN),
+            });
         }
         Err(CallError::Timeout) => return Err(super::unsure("the machine did not answer")),
     };
@@ -1228,6 +1237,29 @@ mod tests {
             let (status, v, sent) = said_after(phone, body.clone(), Some(ok())).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {v}");
             assert!(sent.is_empty());
+        }
+    }
+
+    /// Sent again to a machine that doesn't take it any more, or for a session that none has: nobody
+    /// knows whether it arrived, and after a while nobody ever will.
+    #[tokio::test]
+    async fn an_answer_that_nobody_can_ask_about_is_given_up_after_a_while() {
+        let long = GIVE_UP_MS;
+        for (ago, code) in [(long - 60_000, Value::Null), (long + 1, json!("moved_on"))] {
+            let with = |mut body: Value| {
+                body["tried_ms_ago"] = json!(ago);
+                body
+            };
+            let (_, v, sent) = said_after(phone, with(an_answer_after()), None).await;
+            assert!(v["code"] == code && sent.is_empty(), "{ago}: {v}");
+            let (_, v, sent) = sent_as(phone, with(as_shown()), None).await;
+            assert!(v["code"] == code && sent.is_empty(), "{ago}: {v}");
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), HOUR);
+            let (path, who) = ("/fleet/v1/sessions/s1/reply", phone(&state));
+            let body = Some(with(an_answer_after()));
+            let (_, v) = send(&state, "POST", path, &who, body).await;
+            assert_eq!(v["code"], code, "{ago}: {v}");
         }
     }
 }

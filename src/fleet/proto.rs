@@ -3034,6 +3034,10 @@ pub const NOT_AS_SHOWN: &str = "the dialog is not as it was shown";
 /// The hook took it, and the session did not go on in time: it may have the answer.
 pub const ANSWER_UNSURE: &str = "the session did not confirm the answer";
 
+/// How long after a try whose end nobody knows it counts as one that may have arrived, where nobody can
+/// find out.
+pub const GIVE_UP_MS: u64 = 10 * 60 * 1000;
+
 /// An agent's refusal of a [`Command::ReplyAfter`] that passes: the session is at something, though
 /// nothing came in after the message. Nothing was sent, now or by a try before.
 pub const NOT_NOW: &str = "the session is at something: try again when it is done";

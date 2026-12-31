@@ -1995,7 +1995,7 @@ session wrote. A view that takes your answer there sends it to the session that 
   beside it. Nothing was delivered, now or by a try before. The others are those of any reply
   ([above](#a-reply-reaches-its-session-once)); `504` means that the session may have it, so send it again with the same id. That also
   holds for a try under another id while an earlier one may be in: for a minute where the dialog is seen to wait still, and for 10
-  minutes where nobody can see what became of it. After that it is `not_as_shown`, or `moved_on`.
+  minutes where nobody can see what became of it, or the machine lists no `shown_answers` any more. After that it is `not_as_shown`, or `moved_on`.
 - The server lists `reply_as_shown` and the machine `shown_answers`. Without both, leave `shown` out: an older one ignores it.
 
 #### An answer to a question in a session's text
@@ -2036,9 +2036,10 @@ Yes
 | `409`, `moved_on` | something came in after the message |
 | `409`, `answered_first` | the message had another answer |
 | `409`, `try_again` | the session is at something, or its machine is away |
-| `504` | it may have arrived: send it again with the same `send_id` |
+| `504` | it may have arrived: send it again with the same `send_id`. Where nobody can find out (the session was cleared, or its machine doesn't take such an answer any more) it is `moved_on` after 10 minutes |
 
-What is left is the time of that one request: a prompt that opens within it could get the words, as with any reply. The server and the
+What is left is the time of that one request: a prompt that opens within it could get the words, as with any reply. And a rewind
+in the session can't be seen until its next message: an answer sent before that goes to the conversation as it is after the rewind. The server and the
 machine both list `reply_after`.
 
 **What it needs.** The pooltime plugin in the session's Claude Code profile, an agent that serves

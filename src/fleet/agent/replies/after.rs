@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::super::dialogs::Dialogs;
 use super::super::prompts::Prompts;
-use super::{mark, past, Replies, Tried, CATCH_UP, LOOK, SETTLE_MS, SETTLE_WAIT};
+use super::{mark, past, Replies, Tried, CATCH_UP, HUNG_MS, LOOK, SETTLE_MS, SETTLE_WAIT};
 use crate::fleet::after::{self, After};
 use crate::fleet::claude::actions::REPLY_DEADLINE;
 use crate::fleet::claude::arrived::even;
@@ -165,6 +165,7 @@ impl Following<'_> {
     async fn before(&self, key: &str, t: &Tried, noted: bool) -> Before {
         let until = Instant::now() + SETTLE_WAIT;
         let here = !t.elsewhere;
+        let tried = if here { t.end() } else { t.at };
         let settled = if here { t.end() + SETTLE_MS } else { 0 };
         loop {
             // Asked before it looks, or what shows in between would be missed.
@@ -175,6 +176,8 @@ impl Following<'_> {
                 Ok(None) => {}
                 // Nothing went from here, so there is nothing to be found.
                 Err(_) if !here && noted => return Before::Nothing,
+                // The session runs another conversation since, say, and that will never tell.
+                Err(_) if now_ms() >= tried + HUNG_MS => return Before::Nothing,
                 Err(e) => {
                     tracing::info!(session = %self.session, "an answer can't be looked for: {e:#}");
                     return Before::Unknown;

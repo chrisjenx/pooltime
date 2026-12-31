@@ -380,9 +380,9 @@ impl super::ClaudeCli {
         let Ok(sock) = self.service_socket(config_dir) else {
             return Once::NotRunning;
         };
+        let key = control_key(config_dir);
         let body = json!({
-            "proto": PROTO, "op": "reply", "short": job_id, "text": text,
-            "auth": control_key(config_dir)
+            "proto": PROTO, "op": "reply", "short": job_id, "text": text, "auth": key
         });
         let v = match request(&sock, &body, REQUEST_TIMEOUT).await {
             Answer::Value(v) => v,
@@ -394,8 +394,9 @@ impl super::ClaudeCli {
         }
         match v.get("code").and_then(Value::as_str) {
             Some("ENOJOB" | "ERESPAWNING") => Once::NotRunning,
-            // The key is read anew each time: it may have changed.
-            Some("ESTARTING" | "ENOREPLY" | "EAUTH") => Once::NotYet,
+            Some("ESTARTING" | "ENOREPLY") => Once::NotYet,
+            // It may have changed since it was read: the next time has the new one.
+            Some("EAUTH") if control_key(config_dir) != key => Once::NotYet,
             code => Once::Refused(code.unwrap_or("no reason").to_owned()),
         }
     }

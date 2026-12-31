@@ -1792,7 +1792,7 @@ async fn reply_after(
             "`after` needs the message's id, and an answer to its `line`: one pick, or words",
         ));
     }
-    let again = req.tried_ms_ago.is_some();
+    let tried = req.tried_ms_ago;
     let command = Command::ReplyAfter {
         session_id: session_id.to_owned(),
         after,
@@ -1805,16 +1805,17 @@ async fn reply_after(
         let now = Instant::now();
         reg.holder(session_id, now).ok_or_else(|| {
             let e = no_holder(&reg, session_id, now);
-            match (again, reg.offline_holder(session_id, now).is_some()) {
-                (true, _) => unsure(e.message()),
-                (false, true) => e.coded(answers::TRY_AGAIN),
-                (false, false) => e,
+            match (tried, reg.offline_holder(session_id, now).is_some()) {
+                (Some(_), true) => unsure(e.message()),
+                (Some(ago), false) => answers::gone(ago, e.message()),
+                (None, true) => e.coded(answers::TRY_AGAIN),
+                (None, false) => e,
             }
         })?
     };
     let told = state.registry().news_at(session_id);
     let wait = state.settings.command_wait;
-    let sent = answers::answer_after(state, &machine, command, again, wait).await;
+    let sent = answers::answer_after(state, &machine, command, tried, wait).await;
     let outcome = match &sent {
         Ok(_) => "taken",
         Err(e) => e.code().unwrap_or("unsure"),
