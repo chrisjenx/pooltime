@@ -2,4 +2,6 @@
 <!-- Files handed to other apps from the file viewer (copies of files from a session's machine). -->
 <paths>
     <cache-path name="shared" path="shared/" />
+    <!-- The app's own update, for Android's installer. -->
+    <cache-path name="updates" path="updates/" />
 </paths>

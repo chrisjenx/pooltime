@@ -53,8 +53,6 @@ import dev.pooltime.ui.components.SectionLabel
 import dev.pooltime.ui.theme.Mono
 import org.koin.compose.viewmodel.koinViewModel
 
-const val APP_VERSION = "0.1.0"
-
 @Composable
 fun SettingsScreen(
     onBack: () -> Unit,
@@ -173,7 +171,7 @@ fun SettingsScreen(
                 Text("Leave this fleet", color = MaterialTheme.colorScheme.error)
             }
             Gap(24)
-            Text("pooltime $APP_VERSION", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("pooltime ${dev.pooltime.ui.platform.appVersion()}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
     if (confirmLeave) {

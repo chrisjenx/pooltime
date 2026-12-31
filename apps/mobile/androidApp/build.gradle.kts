@@ -11,6 +11,18 @@ if (file("google-services.json").exists()) {
     apply(plugin = libs.plugins.google.services.get().pluginId)
 }
 
+// The app's version is the release it is built from (the workspace's Cargo.toml, which release-please
+// writes), with the commit: builds between two releases share the number. A `+` marks uncommitted changes.
+val appRelease: String = providers.fileContents(layout.projectDirectory.file("../../../Cargo.toml")).asText.get()
+    .let { Regex("""(?m)^version = "(\d+\.\d+\.\d+)"""").find(it)?.groupValues?.get(1) ?: error("no version in Cargo.toml") }
+fun git(vararg args: String) = providers.exec {
+    commandLine("git", *args)
+    isIgnoreExitValue = true
+}.standardOutput.asText.map { it.trim() }.getOrElse("")
+val commit: String = git("rev-parse", "--short=7", "HEAD").let {
+    if (it.isEmpty() || git("status", "--porcelain", "--untracked-files=no").isEmpty()) it else "$it+"
+}
+
 android {
     namespace = "dev.pooltime.app"
     compileSdk {
@@ -22,8 +34,9 @@ android {
         applicationId = "dev.pooltime.app"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 1
-        versionName = "0.1.0"
+        // 1.86.0 is 1086000: Android installs only the same or a higher one over the app.
+        versionCode = appRelease.split('.').map(String::toInt).let { (major, minor, patch) -> major * 1_000_000 + minor * 1_000 + patch }
+        versionName = if (commit.isEmpty()) appRelease else "$appRelease ($commit)"
     }
     buildTypes {
         release {

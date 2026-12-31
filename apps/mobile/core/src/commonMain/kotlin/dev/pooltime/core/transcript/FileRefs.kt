@@ -37,6 +37,11 @@ fun fileKind(path: String): FileKind = when (val ext = path.substringAfterLast('
     else -> FileKind.Text
 }
 
+/** An Android app, by its name. */
+fun isApk(path: String): Boolean = path.substringAfterLast('/').substringAfterLast('.', "").equals("apk", ignoreCase = true)
+
+const val APK_MIME = "application/vnd.android.package-archive"
+
 /** A MIME type for [path] by extension (for sharing and data: URIs); `application/octet-stream` when unknown. */
 fun mimeOf(path: String): String = when (path.substringAfterLast('/').substringAfterLast('.', "").lowercase()) {
     "png" -> "image/png"
@@ -78,6 +83,7 @@ fun mimeOf(path: String): String = when (path.substringAfterLast('/').substringA
     "psd" -> "image/vnd.adobe.photoshop"
     "ai" -> "application/postscript"
     "zip" -> "application/zip"
+    "apk" -> APK_MIME
     else -> "application/octet-stream"
 }
 

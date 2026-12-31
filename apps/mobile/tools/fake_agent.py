@@ -41,6 +41,8 @@ Usage (a throwaway server; never point this at a real fleet):
                queued (a working session that was compacted, with a message handed over mid-turn;
                with --scenario live, a reply sent while it works waits in the queue for at least
                10 s and arrives with the next tool result, marked queued)
+  --link FILE  a session whose last message links this file (repeatable; an APK, say), served from
+               this disk in parts as the real agent does
   --profiles   serve these Claude Code profiles (comma-separated ids, the first the default, e.g.
                claude-personal,claude-work): reports the `profiles` capability and each profile,
                spreads the sessions over them, and starts a dispatch in the profile it names
@@ -377,8 +379,13 @@ PEN_JSON = json.dumps({"version": "2.1", "children": [{"type": "frame", "name": 
                        "children": [{"type": "text", "content": "Checkout"}, {"type": "rectangle", "fill": "#c96442"}]}]}, indent=2)
 
 
+LINKED_DIR = HOME + "/src/app/build/"
+
+
 class Files:
-    def __init__(self):
+    def __init__(self, linked=()):
+        # Files on this disk, by the made-up path a session links them at.
+        self.linked = {LINKED_DIR + os.path.basename(f): f for f in linked}
         self._png = None
         self.binary = {}
         self.text = {
@@ -425,6 +432,9 @@ class Files:
         if path == HOME + "/src/site/design/hero.psd":
             # Not a real PSD: a binary blob with its signature, as a stand-in.
             return b"8BPS\x00\x01" + bytes(range(256)) * 64, None
+        if path in self.linked:
+            with open(self.linked[path], "rb") as f:
+                return f.read(), None
         if path in self.text:
             return self.text[path].encode(), None
         return None, f"no file at {path}"
@@ -978,7 +988,7 @@ def profile_label(pid):
     return base[:1].upper() + base[1:]
 
 
-def catalogue(machine, which):
+def catalogue(machine, which, linked=()):
     """The sessions this fake machine reports."""
     now = now_ms()
     m, h = 60_000, 3_600_000
@@ -1001,6 +1011,14 @@ def catalogue(machine, which):
         s["transcript"] = transcript(id_, now - age)
         out.append(s)
 
+    if linked:
+        links = "\n".join(f"- `build/{os.path.basename(f)}`" for f in linked)
+        add("app-build", "build the phone app", "app", "done", 4 * m, "cyan",
+            lambda i, st: transcript_short(i, st, "Build the phone app so I can put it on my phone.", [
+                ("Bash", {"command": "./gradlew :androidApp:assembleDebug", "description": "Build the app"},
+                 "BUILD SUCCESSFUL in 59s"),
+            ], f"The build is ready. Open it on your phone to install it:\n\n{links}"),
+            finished_at=now - m, detail="Built the phone app")
     if which == "primary":
         add("fix-login-redirect", "fix login redirect", "app", "blocked", 52 * m, "blue",
             transcript_login, branch="fix/login-redirect", waiting_for="input",
@@ -1146,9 +1164,9 @@ class Machine:
         self.args = args
         self.lock = threading.RLock()
         self.wake = threading.Event()
-        self.files = Files()
+        self.files = Files(args.link)
         self.repos = REPOS if args.set == "primary" else {k: REPOS[k] for k in ("app", "site")}
-        self.sessions = {s["session_id"]: s for s in catalogue(self.name, args.set)}
+        self.sessions = {s["session_id"]: s for s in catalogue(self.name, args.set, args.link)}
         self.profiles = [p for p in (args.profiles or "").split(",") if p]
         for i, s in enumerate(self.sessions.values()):
             if self.profiles:
@@ -1307,6 +1325,10 @@ class Machine:
                 data, err = self.files.read(cmd.get("path", ""), self.roots())
                 if err:
                     return {"ok": False, "error": err}
+                if cmd.get("offset") is not None:
+                    at = cmd["offset"]
+                    part = data[at:at + min(cmd.get("len", 8 << 20), 8 << 20)]
+                    return ok(data=base64.b64encode(part).decode(), size=len(data))
                 return ok(data=base64.b64encode(data).decode())
             if kind == "list_files":
                 files, err = self.files.list(cmd.get("dir", ""), cmd.get("query", ""), self.repos)
@@ -1568,6 +1590,7 @@ def main():
                    help="answer each transcript page this much later (a real agent reading a big transcript, a slow link)")
     p.add_argument("--set", choices=["primary", "secondary", "choices", "big", "questions", "queued"], default=None,
                    help="session set (default: primary, or secondary for a name with 'studio')")
+    p.add_argument("--link", action="append", default=[], metavar="FILE", help="a file a session links, served from this disk")
     p.add_argument("--profiles", help="Claude Code profile ids to serve, comma-separated, the default first")
     p.add_argument("--rejoin", action="store_true", help="redeem --code even if the state file exists")
     args = p.parse_args()

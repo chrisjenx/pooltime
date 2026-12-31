@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.LaunchedEffect
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.platform.testTag
@@ -14,6 +15,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,7 +32,11 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Button
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -45,6 +52,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -57,6 +65,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.transcript.FileKind
 import dev.pooltime.core.transcript.basename
 import dev.pooltime.core.transcript.designKindLabel
+import dev.pooltime.core.transcript.isApk
 import dev.pooltime.core.transcript.looksLikeText
 import dev.pooltime.core.transcript.mimeOf
 import dev.pooltime.core.transcript.resolveFilePath
@@ -75,6 +84,10 @@ import dev.pooltime.ui.components.MediaIcons
 import dev.pooltime.ui.components.ZoomableImage
 import dev.pooltime.ui.platform.HtmlView
 import dev.pooltime.ui.platform.MediaPlayer
+import dev.pooltime.ui.platform.SAVE_LABEL
+import dev.pooltime.ui.platform.SaveSource
+import dev.pooltime.ui.platform.rememberAppInstaller
+import dev.pooltime.ui.platform.rememberFileSave
 import dev.pooltime.ui.platform.rememberDecodedImage
 import dev.pooltime.ui.platform.PdfView
 import dev.pooltime.ui.platform.rememberFileHandoff
@@ -87,11 +100,18 @@ import kotlin.io.encoding.Base64
  * A file on a session's machine: images (animated ones play; pinch or double-tap to zoom), video
  * and audio (played from an app-private copy), SVG, PDFs, Markdown, HTML (sandboxed, its own files
  * inlined, scripts off unless switched on, or its source), text, and for design and other files the
- * app cannot show, what it is and "Open with" another app. Every file can be opened with or shared
- * to another app. A file over the fleet agent's cap says so, with its size.
+ * app cannot show, what it is and "Save" or "Open with" another app. Every file can be saved to the
+ * device, and opened with or shared to another app. An APK is the app's own update, on Android
+ * ([AppFileScreen]). A file over the fleet agent's cap says so, with its size.
  */
 @Composable
 fun FileViewerScreen(machine: String, path: String, session: String, onBack: () -> Unit, onOpenFile: (String) -> Unit) {
+    val installer = rememberAppInstaller()
+    if (installer != null && isApk(path)) AppFileScreen(machine, path, session, installer, onBack) else AnyFileScreen(machine, path, session, onBack, onOpenFile)
+}
+
+@Composable
+private fun AnyFileScreen(machine: String, path: String, session: String, onBack: () -> Unit, onOpenFile: (String) -> Unit) {
     val vm: FileViewerViewModel = koinViewModel(key = "$machine:$path:$session") { parametersOf(machine, path, session) }
     val ui by vm.ui.collectAsStateWithLifecycle()
     // Where the file really is: the agent may find a name the session wrote in another folder.
@@ -101,6 +121,8 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
     val scripts by vm.scripts.collectAsStateWithLifecycle()
     val uri = LocalUriHandler.current
     val handoff = rememberFileHandoff()
+    val snackbar = remember { SnackbarHostState() }
+    val save = rememberSaveWithNote(snackbar)
     // A link inside the file: a web link to the browser, a file next to it (or anywhere on the
     // machine) to this viewer.
     val open: (String) -> Unit = remember(shown) {
@@ -135,6 +157,7 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
     val loaded = ui as? FileUi.Loaded
     val kind = loaded?.kind
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 title = { BarTitle(basename(shown), "$on · $shown") },
@@ -148,6 +171,10 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
                         IconButton(onClick = { handoff(basename(shown), loaded.bytes, mimeOf(shown), false) }) { Icon(Icons.Default.Share, "Share") }
                         IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
                         DropdownMenu(menu, { menu = false }) {
+                            DropdownMenuItem(text = { Text(SAVE_LABEL) }, onClick = {
+                                menu = false
+                                save(basename(shown), mimeOf(shown), SaveSource.Bytes(loaded.bytes))
+                            })
                             DropdownMenuItem(text = { Text("Open with…") }, onClick = {
                                 menu = false
                                 handoff(basename(shown), loaded.bytes, mimeOf(shown), true)
@@ -229,9 +256,10 @@ fun FileViewerScreen(machine: String, path: String, session: String, onBack: () 
                     }
                     (u.kind == FileKind.Design || u.kind == FileKind.Binary) && asText -> TextFile(u, shown, links, bottom)
                     u.kind == FileKind.Design || u.kind == FileKind.Binary -> OtherFile(
-                        u, shown, on,
+                        u, shown,
                         canText = remember(u) { looksLikeText(u.bytes) },
                         onText = { asText = true },
+                        onSave = { save(basename(shown), mimeOf(shown), SaveSource.Bytes(u.bytes)) },
                         onOpenWith = { handoff(basename(shown), u.bytes, mimeOf(shown), true) },
                         onShare = { handoff(basename(shown), u.bytes, mimeOf(shown), false) },
                     )
@@ -344,37 +372,49 @@ const val SCRIPTS_PILL = "scripts-pill"
 /** The menu item that runs or stops the page's scripts. */
 const val SCRIPTS_MENU = "scripts-menu"
 
-/** A design file (or another file the app can't show): what it is, and other apps to open it with. */
+/** A design file (or another file the app can't show): what it is, saving it, and other apps for it. */
 @Composable
-private fun OtherFile(
+internal fun OtherFile(
     u: FileUi.Loaded,
     path: String,
-    machine: String,
     canText: Boolean,
     onText: () -> Unit,
+    onSave: () -> Unit,
     onOpenWith: () -> Unit,
     onShare: () -> Unit,
 ) {
-    Box(Modifier.fillMaxSize().padding(Spacing.l), contentAlignment = Alignment.TopCenter) {
+    FileCard {
+        Text(
+            (if (u.kind == FileKind.Design) designKindLabel(path) else "A file this app can't show") + " · " + sizeOf(u.bytes.size),
+            style = MaterialTheme.typography.titleMedium,
+        )
+        Button(onClick = onSave, modifier = Modifier.fillMaxWidth()) { Text(SAVE_LABEL) }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+            OutlinedButton(onClick = onOpenWith) { Text("Open with…") }
+            OutlinedButton(onClick = onShare) { Text("Share") }
+            if (canText) TextButton(onClick = onText) { Text("View as text") }
+        }
+    }
+}
+
+/** What a file is and what to do with it, for one the viewer has nothing to show of. */
+@Composable
+internal fun FileCard(content: @Composable ColumnScope.() -> Unit) {
+    Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Spacing.l), contentAlignment = Alignment.TopCenter) {
         Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth()) {
-            Column(Modifier.padding(Spacing.l), verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
-                Text(basename(path), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Text(
-                    (if (u.kind == FileKind.Design) designKindLabel(path) else "A file this app can't show") + " · " + sizeOf(u.bytes.size),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text("$machine · $path", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(
-                    "Open it in an app on this device that knows the format, or share it.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
-                    FilledTonalButton(onClick = onOpenWith) { Text("Open with…") }
-                    OutlinedButton(onClick = onShare) { Text("Share") }
-                }
-                if (canText) TextButton(onClick = onText) { Text("View as text") }
-            }
+            Column(Modifier.padding(Spacing.l), verticalArrangement = Arrangement.spacedBy(Spacing.m), content = content)
+        }
+    }
+}
+
+/** [rememberFileSave], saying in [snackbar] how it went. */
+@Composable
+internal fun rememberSaveWithNote(snackbar: SnackbarHostState): (name: String, mime: String, source: SaveSource) -> Unit {
+    val scope = rememberCoroutineScope()
+    return rememberFileSave { saved ->
+        scope.launch {
+            val r = snackbar.showSnackbar(saved.message, saved.open?.let { "Open" }, duration = SnackbarDuration.Short)
+            if (r == SnackbarResult.ActionPerformed) saved.open?.invoke()
         }
     }
 }
