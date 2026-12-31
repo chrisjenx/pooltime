@@ -405,7 +405,7 @@ the suggestion is added when it comes.
 
 **Proposed**, how that works:
 
-- **The areas, their three levels and where each starts are under "Set-up (#658)"**, approved by the owner. "It removes finished
+- **The areas, their three levels and where each starts are under "Set-up (#658)"**, approved by the owner except what is marked *Proposed* there. "It removes finished
   sessions, also ones you started" is now the area cleaning up: *ask about some* is only its own, *don't ask* is all.
 - What the project's own instructions allow becomes a level, and from then on the level counts. What they require always holds.
 - **Up** only by the owner's yes, in the view or the app and never in a session (#349). The assistant may ask for it when their
@@ -730,8 +730,8 @@ any other question, and answers pushed the list down.
 ## Set-up (#658)
 
 **Decided** (30 December, on pictures): the way through, one assistant for each repository and set up one at a time, and a level for
-each area. The owner then asked for a pass that makes it clearer; names and wording are from that pass. What only the builder needs
-is marked **Proposed**. The project in the pictures is made up. The times on them are aims, not measured.
+each area. The owner then asked for a pass that makes it clearer, and for it to be built. The pictures here are the ones after that
+pass: the way is the approved one, names, wording and layout are from the pass. What is marked **Proposed** the owner hasn't decided. The project in the pictures is made up. The times on them are aims, not measured.
 
 It is for somebody who has just installed pooltime and knows nothing of assistants. They type nothing and make one decision: the page.
 
@@ -749,7 +749,9 @@ Besides: [something is missing at the start](assets/2026-12-30-assistant-setup/8
 [another repository](assets/2026-12-30-assistant-setup/11-another-one.png), and the phone:
 [start](assets/2026-12-30-assistant-setup/12-phone-start.png), [the page](assets/2026-12-30-assistant-setup/13-phone-page.png),
 [after the yes](assets/2026-12-30-assistant-setup/14-phone-after.png). The assistant's own page is only hinted at in these pictures:
-"The list's page in the view (#660)" above counts, and for its screens on the phone #662.
+"The list's page in the view (#660)" above counts, also for how a question is answered (nothing is picked when it opens), and for
+its screens on the phone #662. In picture 9 the assistant moves to another machine by itself: that is part 6 (#576). Until then its
+row only says that the machine is offline.
 
 ### The page
 
@@ -802,12 +804,18 @@ Ids are for the server; the words are what people see. A level that isn't descri
 | Spending money (`money`) | anything beyond their Claude plan | not offered | *Proposed:* only with a limit they type | ask me |
 | Can't be undone (`irreversible`) | before each | not offered | *Proposed:* says it first, and waits for a no | ask me |
 
-- **A fix** repairs what is broken and changes nothing that people see or use. When in doubt it is none.
+- **A fix** repairs what is broken and adds or changes nothing else. When in doubt it is none. Where people see the repair, the level
+  of visible changes counts too.
+- **A release** isn't by itself something that can't be undone: it has its own area. One that also deletes data, say, is both, and
+  the stricter counts.
 - The start follows from what they did (merged without a change, released right after a merge), and the page says what that was. With
   nothing to go by: *ask me*. Cleaning up starts higher for everybody, as decided on 28 December: what it started, it clears away.
 - Releases and what can't be undone never start higher, whatever the scan shows; the page only suggests it. Money isn't even suggested.
 - What they ask for themselves starts at once, whatever the level of starting work.
-- Later it suggests a change as a question on the list, with the answers it follows from: yes, no, or don't suggest it again.
+- **Proposed:** later it suggests a change as a question on the list, with the answers it follows from: yes, no, or don't suggest it
+  again. A yes to it is one of those only the owner can give (#349), so how it looks is drawn with #659; picture 5 shows the idea.
+- **Proposed:** with cleaning up at *ask me*, the server's own removal of finished automated sessions (after 30 minutes) is off for
+  the assistant's sessions. Today it knows no levels.
 - What holds for every level is under "Suggestions, decisions and rules". Nothing counts before the page is approved.
 
 ### What is found out, and what may be missing
@@ -817,8 +825,10 @@ Ids are for the server; the words are what people see. A level that isn't descri
 - **Repository:** of the folder the view was started in; on the phone the one worked in last. Else, and for a second assistant, a
   list of those they worked in. One repository for each assistant for now. A product in two repositories gets two; one for both
   was drawn, and put off.
-- **Machine:** one that is always on and has the repository, else one that can clone it, else this one, with a word on what happens
-  while it sleeps.
+- **Machine:** one that is always on and has the repository, else one that can clone it (pooltime clones from GitHub only), else this
+  one, with a word on what happens while it sleeps. Automated sessions don't start on a machine marked `local` today. With no
+  other machine, an assistant and its sessions may; the start screen's word on sleep covers it. A single machine on which set-up
+  turned fleet mode on has no location set, and counts as remote.
 - **How it merges and ships:** the project's instructions and docs, its rules for the main branch, its checks, its last merges and
   releases. Where the docs and what happened differ, what happened counts, and the page says so.
 - **What to put on the list:** at most about five of the open issues and pull requests, those that matter most or stand still.
@@ -828,6 +838,7 @@ Ids are for the server; the words are what people see. A level that isn't descri
 | Missing | What happens |
 |---|---|
 | No fleet mode, only the pool | `pooltime assistant` says what turning it on does and asks once. **Proposed:** it runs the fleet server in the pool's own process, on this machine only, joins this machine and a view with admin rights, and installs the agent as a service. `pooltime fleet off` undoes all of it, and is new |
+| Repository unknown to the machine's agent, or its folder not trusted in Claude Code | **Proposed:** added and trusted when they press Start, and the start screen says so. Without it no session starts there |
 | No plugin in the profile | installed with it, and said there |
 | Not a git repository, or no remote | it offers to make a private one on GitHub, or waits until they add one. Nothing is made without that press |
 | GitHub not signed in | it goes on, and says what it then can't see. A remote elsewhere is the same case without the sign-in |
@@ -839,7 +850,10 @@ Ids are for the server; the words are what people see. A level that isn't descri
 `ctrl+x` on its row, or the last line of its page, opens one box with the three choices. It never stops anything at the first press.
 
 - **Pause:** it starts, merges, releases and removes nothing. Its sessions finish; what they ask stands under Needs input. An answer to
-  a question from before the pause is kept, and acted on after it.
+  a question from before the pause is kept, and acted on after it. The same box, or its page, has *Go on* in place of *Pause*.
+  **Proposed**, since today automated sessions stay in their own group while they wait, push nothing, and are removed 30 minutes
+  after they finish: while the assistant is paused the server lists its waiting sessions under Needs input, pushes for them and
+  doesn't remove its finished ones. They keep the tag, as `fleet_tag` can't give it back once a view took it away.
 - **Turn off:** its session ends, and nothing wakes it (#661, #576). Its sessions lose the automated tag and are the owner's. Pull
   requests stay open. The list and the levels are kept; setting it up again offers them, or a fresh start.
 - Turned off while it reads: what it read is dropped.
@@ -853,7 +867,7 @@ Ids are for the server; the words are what people see. A level that isn't descri
 - **The owner's sessions stay in their groups.** Watching one changes nothing about it.
 - **No limit on sessions at once.** The start says that they count as the owner's own.
 - **Known weak spots:** `ctrl+x` opens a box here and stops elsewhere; the row for a new assistant stands above Needs input, so it can
-  be hidden, and goes when there is one for the repository; spending money looks like the other levels, but moves only by hand.
+  be hidden (for all repositories at once), and becomes "+ Set up another assistant" in the Assistants group once there is one; spending money looks like the other levels, but moves only by hand.
 
 ### Done when
 
@@ -899,7 +913,7 @@ The two assistants go on with today's tools until the part that replaces each of
 5. **Set-up** (#658). Role, hooks, limits and the board for the phone ship with the pooltime plugin. The assistant scans the
    project and its past sessions, tries its stages on finished work and shows one page to approve: stages and what came out wrong,
    sessions to watch, open requests found and a level for each area. Until the yes it starts nothing. Pausing it and turning it
-   off are part of it. The design is approved, with pictures of each step: "Set-up (#658)". Looks worth doing now and then come
+   off are part of it, and so is the group of assistants on top of the session list. The way is approved, with pictures of each step: "Set-up (#658)". Looks worth doing now and then come
    with routines (part 9).
    - *Needs* parts 2, 3 and 4. What an assistant costs has to be known by then.
    - *Done when* a third project runs on it, and somebody who knows nothing of the try-out has set one up without help, on one
@@ -909,8 +923,8 @@ The two assistants go on with today's tools until the part that replaces each of
      first.
    - *Done when* a real reboot and a lost machine have been tried, and there were never two of the same.
 7. **The phone, and all assistants in one place** (#662), each screen drawn and approved before it is built. The list of work on
-   the phone, the questions of all assistants together, assistants in a group of their own on top of the session list, and the
-   three points of #453.
+   the phone, the questions of all assistants together, assistants in a group of their own on the phone too, and the three
+   points of #453.
    - *Needs* part 2 for the work and part 5 for anyone to have an assistant.
    - *Done when* an owner with two assistants answers for both, and sees what each has under way, from the phone without opening a
      chat.
