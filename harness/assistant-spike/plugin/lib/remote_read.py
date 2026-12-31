@@ -23,8 +23,10 @@ def rows(data):
 
 
 # pooltime's own messages in a conversation, told as its src/fleet/ask.rs tells them (`without_pooltimes`); its restart note is from its
-# src/fleet/agent/resume/note.rs. Every one starts with the mark, also a kind added later; the two others are older than the mark.
-MARKS = ("[pooltime", "This session is about to move to another machine.", "Please undo the last step you took on my behalf")
+# src/fleet/agent/resume/note.rs. They start with the mark, also a kind added later; the move note and the undo request are older than it, and
+# the replies of a set-up page (src/fleet/server/routes/setup.rs, which its server knows by its own record) have none.
+MARKS = ("[pooltime", "This session is about to move to another machine.", "Please undo the last step you took on my behalf",
+         "pooltime: your user approved the page.", "pooltime: your user lets you go on after a pause.", "pooltime: your user says that something on the page is wrong.")
 # These quote others, or have more lines with no end of their own: nothing after them can be told apart.
 OPEN = ("[pooltime Assistant] This is from the owner's assistant, not from the owner.", "Please undo the last step you took on my behalf",
         "[pooltime] Your schedules did not come back", "[pooltime] This automatic notice ")

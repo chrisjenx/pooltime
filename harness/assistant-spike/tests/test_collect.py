@@ -617,7 +617,7 @@ class Collect(unittest.TestCase):
         for how in (typed, queued):
             for text in ("This session is about to move to another machine. Finish or stop the current step.", "[pooltime] This session moved from a to b. Your folder is `x`."):
                 self.assertIsNone(how(text))
-            for text in ("Why does [pooltime] say that?", "Is this session about to move to another machine?"):
+            for text in ("Why does [pooltime] say that?", "pooltime: your list is slow", "Is this session about to move to another machine?"):
                 self.assertEqual(how(text)[1], text)
 
     def test_a_restart_note_is_not_the_owners_and_their_words_beside_it_are(self):
@@ -629,9 +629,11 @@ class Collect(unittest.TestCase):
         moved = "[pooltime] This session moved from a to b. Your handover was: Running:\n- a build\n\nMerge it. Your whole work tree came with you, less its git-ignored build output, secrets."
         called_off = "[pooltime] The move to b was cancelled (no\nroom). Start again what you stopped and carry on."
         newer = "[pooltime] Something said in words of a later release."
+        set_up = ["pooltime: your user approved the page. You have all your tools now.", "pooltime: your user lets you go on after a pause. Call list_show.",
+                  "pooltime: your user says that something on the page is wrong. Call list_show."]
         rows = lambda texts: [{"type": "user", "uuid": str(n), "origin": {"kind": "human"}, "timestamp": "2026-03-03T10:0%d:00Z" % n, "message": {"content": t}} for n, t in enumerate(texts)]
         path = os.path.join(self.tmp.name, "r.jsonl")
-        for note in (down, ended, moved, called_off, newer):
+        for note in (down, ended, moved, called_off, newer, *set_up):
             with open(path, "w") as f:
                 f.writelines(json.dumps(r) + "\n" for r in rows(["start it", note, "yes, go on", note + "\npaint it\n\nand the roof"]))
             out, _ = remote_read.new_from_owner(path, None, "2026-01-01")
