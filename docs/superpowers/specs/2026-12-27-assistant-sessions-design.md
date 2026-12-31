@@ -579,7 +579,8 @@ Made for the try-out or because of it, and of use without an assistant:
 ## The list's page in the view (#660)
 
 **Decided:** the owner approved pictures 1 to 10 on 30 December, with the chat over the whole window, and 11 to 14 right after. The pictures are the
-design; the text says what they can't show. The project in them is made up. Not built yet: it follows the list in pooltime (#659).
+design; the text says what they can't show. The project in them is made up. After the yes, the names of levels and areas in 1, 2 and 11 to 14 were brought in line with
+the set-up's, and one example was replaced; the layout is the approved one. Not built yet: it follows the list in pooltime (#659).
 
 | | |
 |---|---|
@@ -684,7 +685,7 @@ and their signs are those of the set-up (#658).
 
 - **Apart from the questions**, under them, with the sign `⇄`, the area and the levels before and after. The top row counts it by itself
   (`1 change`). No session waits for it, so it never opens by itself, also not after the last answer.
-- **Open, it has a frame**, which nothing else on the page has: what the assistant does today, what from now on, why, and one or two of
+- **Open, it has a frame**, which no question has: what the assistant does today, what from now on, why, and one or two of
   their own past answers, each with what would have happened instead. An answer that doesn't fit the change is counted and shown too,
   and a yes with a condition is no plain yes. The step suggested is the largest that all of their answers bear out.
 - **Nothing is picked**, and a number and `enter` answer it. What was asked before the change stays theirs to answer.
@@ -838,8 +839,9 @@ Ids are for the server; the words are what people see. A level that isn't descri
   nothing to go by: *ask me*. Cleaning up starts higher for everybody, as decided on 28 December: what it started, it clears away.
 - Releases and what can't be undone never start higher, whatever the scan shows; the page only suggests it. Money isn't even suggested.
 - What they ask for themselves starts at once, whatever the level of starting work.
-- **Proposed:** later it suggests a change as a question on the list, with the answers it follows from: yes, no, or don't suggest it
-  again. A yes to it is one of those only the owner can give (#349), so how it looks is drawn with #659; picture 5 shows the idea.
+- Later it suggests a change, with the answers it follows from: yes, no, or don't suggest it again. **Decided** (on pictures): it isn't
+  one more question on the list but stands apart, see "A change of what the assistant decides" above, which counts where picture 5
+  still shows a question. A yes to it is one of those only the owner can give (#349).
 - **Proposed:** with cleaning up at *ask me*, the server's own removal of finished automated sessions (after 30 minutes) is off for
   the assistant's sessions. Today it knows no levels.
 - What holds for every level is under "Suggestions, decisions and rules". Nothing counts before the page is approved.
