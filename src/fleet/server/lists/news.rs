@@ -1,0 +1,729 @@
+//! Tells an assistant what happened, and starts it for that when it sleeps or its process ended
+//! ([`crate::fleet::list::news`] decides what and when). Only one whose list is `on`; one that was
+//! stopped stays so. What was told is kept by its id and time, never in words, and nothing of it is in a
+//! log.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+
+use super::{load, Head, ListError, ListStore, DAY};
+use crate::fleet::list::news::{
+    of_the_owner, pick, sessions_on, told, waits, Desk, Item, Kind, Seat, Since, Told, IDLE, UNREAD,
+};
+use crate::fleet::list::{Running, Whole};
+use crate::fleet::proto::{
+    ActivityKind, FleetSession, SessionInfo, SessionState, SessionStatus, Snapshot,
+};
+use crate::fleet::server::notices::{plain, send, NO_MESSAGES, WAIT};
+use crate::fleet::server::registry::Whereabouts;
+use crate::fleet::server::{covers, FleetState};
+use crate::util::now_ms;
+
+pub(super) const TABLES: &str = "
+    CREATE TABLE IF NOT EXISTS list_news (
+        list TEXT NOT NULL,
+        about TEXT NOT NULL,
+        which TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        times INTEGER NOT NULL,
+        PRIMARY KEY (list, about)
+    );
+    CREATE TABLE IF NOT EXISTS list_news_times (
+        list TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        owner INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS list_desk (
+        list TEXT PRIMARY KEY,
+        told_at INTEGER NOT NULL DEFAULT 0,
+        shown_at INTEGER NOT NULL DEFAULT 0,
+        unread INTEGER NOT NULL DEFAULT 0,
+        failed INTEGER NOT NULL DEFAULT 0,
+        tried_at INTEGER NOT NULL DEFAULT 0,
+        flag TEXT
+    );";
+
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// How long what was told is kept: longer than it takes to be told again.
+const KEEP: u64 = 30 * DAY;
+/// The `which` of something that is over: the next one is news of its own.
+const OVER: &str = "over";
+/// How long news waits for an assistant that was stopped before its owner hears of it.
+const STOPPED: u64 = 10 * 60 * 1000;
+
+/// What the owner is told on the assistant's row. Nothing of what is on the list.
+const START_IT: &str =
+    "Open your assistant to start it again: it was stopped, and news waits for it";
+const DOESNT_START: &str = "Look at your assistant: it doesn't start, and news waits for it";
+const DOESNT_READ: &str = "Look at your assistant: it doesn't react to its news";
+const HOLDS: &str =
+    "Let your assistant's profile take messages from other sessions: news can't reach it";
+const ELSEWHERE: &str = "Move your assistant to another machine: news can't reach it on this one";
+
+pub(super) fn sweep(tx: &Transaction<'_>, now: u64) -> Result<(), ListError> {
+    let old = |keep: u64| now.saturating_sub(keep) as i64;
+    tx.execute("DELETE FROM list_news WHERE at < ?1", [old(KEEP)])?;
+    tx.execute("DELETE FROM list_news_times WHERE at < ?1", [old(DAY)])?;
+    Ok(())
+}
+
+/// A list whose assistant has a session.
+struct Office {
+    head: Head,
+    /// Without what is on it unless it is `on`.
+    list: Whole,
+    desk: Desk,
+    /// What its owner was told of its assistant.
+    flag: Option<String>,
+}
+
+fn desk_of(tx: &Transaction<'_>, id: &str, now: u64) -> Result<(Desk, Option<String>), ListError> {
+    let sql =
+        "SELECT told_at, shown_at, unread, failed, tried_at, flag FROM list_desk WHERE list = ?1";
+    let ms = |r: &rusqlite::Row<'_>, i| Ok::<_, rusqlite::Error>(r.get::<_, i64>(i)? as u64);
+    let read = |r: &rusqlite::Row<'_>| {
+        let desk = Desk {
+            told_at: ms(r, 0)?,
+            shown_at: ms(r, 1)?,
+            unread: r.get(2)?,
+            failed: r.get(3)?,
+            tried_at: ms(r, 4)?,
+            ..Desk::default()
+        };
+        Ok((desk, r.get(5)?))
+    };
+    let (mut desk, flag) = (tx.query_row(sql, [id], read).optional()?).unwrap_or_default();
+    let mut q = tx.prepare("SELECT about, which, at, times FROM list_news WHERE list = ?1")?;
+    let rows = q.query_map([id], |r| {
+        let t = Told {
+            which: r.get(1)?,
+            at: ms(r, 2)?,
+            times: r.get(3)?,
+        };
+        Ok((r.get(0)?, t))
+    })?;
+    desk.told = rows.collect::<Result<_, _>>()?;
+    let mut q = tx.prepare("SELECT at, owner FROM list_news_times WHERE list = ?1 AND at > ?2")?;
+    let since = now.saturating_sub(DAY) as i64;
+    let rows = q.query_map(params![id, since], |r| Ok((ms(r, 0)?, r.get(1)?)))?;
+    desk.times = rows.collect::<Result<_, _>>()?;
+    Ok((desk, flag))
+}
+
+fn put(tx: &Transaction<'_>, id: &str, about: &str, t: &Told) -> Result<(), ListError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO list_news (list, about, which, at, times) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, about, t.which, t.at as i64, t.times],
+    )?;
+    Ok(())
+}
+
+impl ListStore {
+    /// The lists that have an assistant, and what was told to it.
+    fn offices(&self, now: u64) -> Result<Vec<Office>, ListError> {
+        let all = self.all()?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut out = Vec::new();
+        for (head, about) in all.into_iter().filter(|(_, a)| a.assistant.is_some()) {
+            let (desk, flag) = desk_of(&tx, &head.id, now)?;
+            let on = about.running == Running::On;
+            let bare = Whole {
+                about,
+                ..Whole::default()
+            };
+            // One that this build can't read hides no other.
+            let (head, list) = match on {
+                true => match load(&tx, &head.id) {
+                    Ok(read) => read,
+                    Err(_) => continue,
+                },
+                false => (head, bare),
+            };
+            out.push(Office {
+                head,
+                list,
+                desk,
+                flag,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Whether list `id` is on, with `assistant` as its assistant.
+    fn is_on(&self, id: &str, assistant: &str) -> Result<bool, ListError> {
+        let conn = self.conn();
+        let sql = "SELECT about FROM lists WHERE id = ?1";
+        let about: Option<String> = conn.query_row(sql, [id], |r| r.get(0)).optional()?;
+        let about: Option<crate::fleet::list::About> =
+            about.map(|a| serde_json::from_str(&a)).transpose()?;
+        Ok(about
+            .is_some_and(|a| a.running == Running::On && a.assistant.as_deref() == Some(assistant)))
+    }
+
+    /// Note that `items` are told now, before they are. False where they are not to be: the assistant
+    /// was turned off or is another one by now, or somebody else told it something meanwhile (a server that
+    /// is about to give way to this one).
+    fn claim(
+        &self,
+        id: &str,
+        assistant: &str,
+        was: &Desk,
+        items: &[&Item],
+        now: u64,
+    ) -> Result<bool, ListError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (_, list) = load(&tx, id)?;
+        let on = list.about.running == Running::On;
+        let (desk, _) = desk_of(&tx, id, now)?;
+        let same = (desk.told_at, desk.tried_at) == (was.told_at, was.tried_at);
+        if !on || !same || list.about.assistant.as_deref() != Some(assistant) {
+            return Ok(false);
+        }
+        for i in items {
+            put(&tx, id, &i.about, &told(i, desk.told.get(&i.about), now))?;
+        }
+        let owner = items.iter().any(|i| i.kind == Kind::Said);
+        let unread = if desk.unread_now() {
+            desk.unread + 1
+        } else {
+            0
+        };
+        tx.execute(
+            "INSERT INTO list_news_times (list, at, owner) VALUES (?1, ?2, ?3)",
+            params![id, now as i64, owner],
+        )?;
+        tx.execute(
+            "INSERT INTO list_desk (list, told_at, unread) VALUES (?1, ?2, ?3)
+             ON CONFLICT (list) DO UPDATE SET told_at = ?2, unread = ?3",
+            params![id, now as i64, unread],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// What was claimed at `now` did not arrive: all is as it `was`, and one more try failed (none, where
+    /// it only was not to go any more).
+    fn unclaim(
+        &self,
+        id: &str,
+        was: &Desk,
+        items: &[&Item],
+        now: u64,
+        failed: bool,
+    ) -> Result<(), ListError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for i in items {
+            match was.told.get(&i.about) {
+                Some(t) => put(&tx, id, &i.about, t)?,
+                None => {
+                    let sql = "DELETE FROM list_news WHERE list = ?1 AND about = ?2";
+                    tx.execute(sql, params![id, i.about])?;
+                }
+            }
+        }
+        let sql = "DELETE FROM list_news_times WHERE list = ?1 AND at = ?2";
+        tx.execute(sql, params![id, now as i64])?;
+        tx.execute(
+            "UPDATE list_desk SET told_at = ?2, unread = ?3, failed = failed + ?4,
+                 tried_at = CASE WHEN ?4 THEN ?5 ELSE tried_at END WHERE list = ?1",
+            params![id, was.told_at as i64, was.unread, failed, now_ms() as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn arrived(&self, id: &str) -> Result<(), ListError> {
+        let sql = "UPDATE list_desk SET failed = 0, tried_at = 0 WHERE list = ?1";
+        self.conn().execute(sql, [id])?;
+        Ok(())
+    }
+
+    /// The assistant of list `id` was shown all of it at `now`.
+    pub fn shown(&self, id: &str, now: u64) -> Result<(), ListError> {
+        self.conn().execute(
+            "INSERT INTO list_desk (list, shown_at) VALUES (?1, ?2)
+             ON CONFLICT (list) DO UPDATE SET shown_at = ?2, unread = 0",
+            params![id, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// What was told `about` these is over: the next one of each is another.
+    fn over(&self, id: &str, about: &[String]) -> Result<(), ListError> {
+        let conn = self.conn();
+        for a in about {
+            let sql = "UPDATE list_news SET which = ?3 WHERE list = ?1 AND about = ?2";
+            conn.execute(sql, params![id, a, OVER])?;
+        }
+        Ok(())
+    }
+
+    fn set_flag(&self, id: &str, flag: Option<&str>) -> Result<(), ListError> {
+        self.conn().execute(
+            "INSERT INTO list_desk (list, flag) VALUES (?1, ?2)
+             ON CONFLICT (list) DO UPDATE SET flag = ?2",
+            params![id, flag],
+        )?;
+        Ok(())
+    }
+
+    /// The machine that last had `session`.
+    fn last_on(&self, session: &str) -> Result<Option<String>, ListError> {
+        let conn = self.conn();
+        let sql = "SELECT machine FROM list_sessions WHERE session = ?1 ORDER BY at DESC LIMIT 1";
+        Ok(conn.query_row(sql, [session], |r| r.get(0)).optional()?)
+    }
+}
+
+/// The sessions that are assistants of lists, and whether each works.
+#[derive(Default)]
+pub(in crate::fleet::server) struct Assistants(Vec<(String, Running)>);
+
+impl Assistants {
+    pub fn has(&self, s: &SessionInfo) -> bool {
+        self.0.iter().any(|(id, _)| s.is(id))
+    }
+
+    /// Whether `s` is one that its owner paused or turned off: nothing of pooltime's own wakes it.
+    pub fn rests(&self, s: &SessionInfo) -> bool {
+        let rests = |r: &Running| matches!(r, Running::Paused | Running::Off);
+        self.0.iter().any(|(id, r)| rests(r) && s.is(id))
+    }
+}
+
+pub(in crate::fleet::server) async fn assistants(state: &FleetState) -> Assistants {
+    let all = on_lists(state, |l| l.all()).await.unwrap_or_default();
+    let one = |(_, a): (Head, crate::fleet::list::About)| Some((a.assistant?, a.running));
+    Assistants(all.into_iter().filter_map(one).collect())
+}
+
+/// Run `work` on the lists, off the async threads. `None`: there are none, or it failed.
+async fn on_lists<T: Send + 'static>(
+    state: &FleetState,
+    work: impl FnOnce(&ListStore) -> Result<T, ListError> + Send + 'static,
+) -> Option<T> {
+    let lists = state.lists.clone()?;
+    match tokio::task::spawn_blocking(move || work(&lists)).await {
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(e)) => {
+            tracing::warn!(error = ?super::kind_of(&e), "news for assistants: the lists can't be read or written");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Where an assistant is, for news.
+enum Place {
+    Here(Box<FleetSession>, Seat),
+    /// Somebody stopped it.
+    Stopped(Box<FleetSession>),
+    /// It can't take any now: its machine is away, it moves, or it is at a dialog.
+    Not,
+}
+
+fn place(state: &FleetState, snap: &Snapshot, o: &Office) -> Place {
+    let Some(id) = o.list.about.assistant.as_deref() else {
+        return Place::Not;
+    };
+    // By the server's own record of moves, as for its tools: the list follows once an hour.
+    let moved = state.registry().moved_to(id).map(str::to_owned);
+    let on = moved.or_else(|| o.head.machine.clone());
+    let its = |s: &&FleetSession| {
+        s.info.is(id)
+            && on.as_ref().is_none_or(|m| *m == s.machine)
+            && s.info.profile.as_deref() == Some(o.head.profile.as_str())
+    };
+    let Some(s) = snap.sessions.iter().find(its) else {
+        return Place::Not;
+    };
+    let i = &s.info;
+    if i.moving.is_some() || s.offline_since.is_some() {
+        return Place::Not;
+    }
+    let here = |seat| Place::Here(Box::new(s.clone()), seat);
+    match i.status {
+        None if i.state == SessionState::Stopped => Place::Stopped(Box::new(s.clone())),
+        // Whatever it was at when its process ended is gone.
+        None => here(Seat::Free),
+        Some(SessionStatus::Waiting) => Place::Not,
+        // A dialog of a process before this one is over.
+        Some(_) if i.dialogs || !i.prompt_hooks.is_empty() => Place::Not,
+        Some(_) if i.dialog.is_some() && !i.dialog_ended => Place::Not,
+        Some(status) => {
+            let active = i.activity.as_ref().map(|a| a.kind) == Some(ActivityKind::Active);
+            let turn = status == SessionStatus::Busy || active;
+            // A command left in the background is no turn.
+            match turn && !state.registry().only_waits(&s.machine, i) {
+                true => here(Seat::InTurn),
+                false => here(Seat::Free),
+            }
+        }
+    }
+}
+
+/// How a session on a request is.
+enum How {
+    /// It is there, or its machine is away.
+    Fine,
+    Gone,
+    /// The news of it, which one it is, and since when where its machine says so.
+    News(Kind, String, Option<u64>, &'static str),
+}
+
+fn how(i: &SessionInfo, now: u64) -> How {
+    if i.moving.is_some() {
+        return How::Fine;
+    }
+    let ended = |at: Option<u64>| at.unwrap_or_default().to_string();
+    if i.state == SessionState::Failed && i.status.is_none() {
+        let which = format!("failed {}", ended(i.finished_at));
+        return How::News(Kind::Failed, which, None, "ended before it was done");
+    }
+    if covers::asks(i) && covers::read_in_text(i) {
+        return How::News(
+            Kind::Waits,
+            String::new(),
+            None,
+            "asks something in its text",
+        );
+    }
+    let named = i.automated.as_ref().is_some_and(|a| a.waiting_on.is_some());
+    let wakes = i.activity.as_ref().is_some_and(|a| a.wake.is_some());
+    if named || wakes || i.scheduled == Some(true) || i.with.is_some() {
+        return How::Fine;
+    }
+    if i.finished() {
+        let line = match i.state {
+            SessionState::Stopped => "was stopped",
+            _ => "is done",
+        };
+        return How::News(
+            Kind::Done,
+            format!("done {}", ended(i.finished_at)),
+            None,
+            line,
+        );
+    }
+    let idle = i.activity.as_ref().filter(|a| a.kind == ActivityKind::Idle);
+    match idle.and_then(|a| a.since) {
+        Some(at) if !covers::asks(i) && now.saturating_sub(at) >= IDLE => How::News(
+            Kind::Idle,
+            format!("idle {at}"),
+            Some(at),
+            "has done nothing for 20 minutes",
+        ),
+        _ => How::Fine,
+    }
+}
+
+/// All that is news on the list of `o` now, and what was told of its sessions that is over.
+fn gather(
+    state: &FleetState,
+    o: &Office,
+    last_on: &HashMap<String, String>,
+    since: &mut Since,
+    now: u64,
+) -> (Vec<Item>, Vec<String>) {
+    let me = o.list.about.assistant.as_deref().unwrap_or_default();
+    let listed = state.registry().listed(me, Instant::now());
+    let mine = |id: &str| id == me || listed.as_ref().is_some_and(|s| s.info.is(id));
+    let mut out = of_the_owner(&o.list, mine);
+    let (mut over, mut keys) = (Vec::new(), HashSet::new());
+    for (id, name, of) in sessions_on(&o.list) {
+        if mine(&id) {
+            continue;
+        }
+        let found = {
+            let reg = state.registry();
+            let at = last_on.get(&id).map_or("", String::as_str);
+            match reg.whereabouts(&id, at, Instant::now()) {
+                Whereabouts::On(_, i) => {
+                    let mut i = i.clone();
+                    // The server's to say.
+                    i.automated = reg.automated(&id).cloned();
+                    Ok(i)
+                }
+                Whereabouts::Away => Err(How::Fine),
+                Whereabouts::Gone => Err(How::Gone),
+            }
+        };
+        let (name, news) = match &found {
+            Ok(i) => (i.name.clone(), how(i, now)),
+            Err(How::Gone) => (name, How::Gone),
+            Err(_) => (name, How::Fine),
+        };
+        let told_of = |sort: &str| o.desk.told.get(&format!("{sort}:{id}"));
+        let waiting = told_of("waits").is_some_and(|t| t.which != OVER);
+        if waiting && found.is_ok() && !matches!(news, How::News(Kind::Waits, ..)) {
+            over.push(format!("waits:{id}"));
+        }
+        let (kind, which, at, line) = match news {
+            How::Fine => continue,
+            // Not once more where it was told that it is done.
+            How::Gone => {
+                let which = told_of("ended").map_or("gone".into(), |t| t.which.clone());
+                (
+                    Kind::Gone,
+                    which,
+                    None,
+                    "is gone, and the request is still open",
+                )
+            }
+            How::News(kind, which, at, line) => (kind, which, at, line),
+        };
+        let sort = match kind {
+            Kind::Failed => "failed",
+            Kind::Waits => "waits",
+            _ => "ended",
+        };
+        let again = told_of(sort).is_some_and(|t| t.which == which);
+        if again && of.iter().all(|n| waits(&o.list, *n)) {
+            continue;
+        }
+        let key = format!("{sort}:{id}:{which}");
+        let seen = since.of(&key, now);
+        keys.insert(key);
+        let title = |n: &u64| format!("R{n} \"{}\"", plain(&o.list.requests[n].title));
+        let of: Vec<_> = of.iter().map(title).collect();
+        out.push(Item {
+            about: format!("{sort}:{id}"),
+            which,
+            kind,
+            since: at.unwrap_or(seen),
+            line: format!("{}: its session \"{}\" {line}", of.join(", "), plain(&name)),
+        });
+    }
+    since.only(&keys);
+    (out, over)
+}
+
+/// The words to an assistant.
+fn text(items: &[&Item]) -> String {
+    let mut out = String::from(
+        "[pooltime] This automatic notice is from pooltime, not from your user. News for your list:\n",
+    );
+    for i in items {
+        out.push_str(&format!("- {}\n", i.line));
+    }
+    out.push_str(
+        "Call list_show first: it has your user's words and answers, and what is to do. Then do that, \
+         and end your turn: you are told when there is more, so don't wait or look by yourself. No reply \
+         needed.",
+    );
+    out
+}
+
+/// Tells them.
+#[derive(Default)]
+struct Teller {
+    /// By list, since when each thing is so.
+    since: Mutex<HashMap<String, Since>>,
+    /// Since when each stopped assistant is, as seen.
+    stopped: Mutex<HashMap<String, u64>>,
+    /// The lists whose assistant is being told something.
+    busy: Mutex<HashSet<String>>,
+    wait: Duration,
+}
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Teller {
+    fn new(wait: Duration) -> Teller {
+        Teller {
+            wait,
+            ..Teller::default()
+        }
+    }
+
+    /// Look at each list, and tell its assistant what is due: each beside the others, as one that has to
+    /// be started takes a while.
+    async fn look(self: &Arc<Self>, state: &Arc<FleetState>, now: u64) -> tokio::task::JoinSet<()> {
+        let mut at_it = tokio::task::JoinSet::new();
+        let Some((offices, last_on)) = on_lists(state, move |l| {
+            let offices = l.offices(now)?;
+            let mut last_on = HashMap::new();
+            for (id, ..) in offices.iter().flat_map(|o| sessions_on(&o.list)) {
+                if let Some(m) = l.last_on(&id)? {
+                    last_on.insert(id, m);
+                }
+            }
+            Ok((offices, last_on))
+        })
+        .await
+        else {
+            return at_it;
+        };
+        let last_on = Arc::new(last_on);
+        for o in offices {
+            if !locked(&self.busy).insert(o.head.id.clone()) {
+                continue;
+            }
+            let (me, state, last_on) = (self.clone(), state.clone(), last_on.clone());
+            at_it.spawn(async move {
+                let id = o.head.id.clone();
+                me.one(&state, o, &last_on, now).await;
+                locked(&me.busy).remove(&id);
+            });
+        }
+        at_it
+    }
+
+    async fn one(
+        &self,
+        state: &Arc<FleetState>,
+        o: Office,
+        last_on: &HashMap<String, String>,
+        now: u64,
+    ) {
+        let (id, assistant) = (
+            o.head.id.clone(),
+            o.list.about.assistant.clone().unwrap_or_default(),
+        );
+        if o.list.about.running != Running::On {
+            locked(&self.stopped).remove(&id);
+            return self.settle(state, &o, &assistant).await;
+        }
+        let (items, over) = {
+            let mut all = locked(&self.since);
+            gather(state, &o, last_on, all.entry(id.clone()).or_default(), now)
+        };
+        if !over.is_empty() {
+            let list = id.clone();
+            on_lists(state, move |l| l.over(&list, &over)).await;
+        }
+        let snap = state.snapshot();
+        let at = place(state, &snap, &o);
+        if !matches!(at, Place::Stopped(_)) {
+            locked(&self.stopped).remove(&id);
+        }
+        let (to, seat) = match at {
+            Place::Here(s, seat) => (s, seat),
+            Place::Not => return,
+            Place::Stopped(s) => {
+                let since = *locked(&self.stopped).entry(id).or_insert(now);
+                let news = !pick(&items, &o.desk, Seat::Free, now).is_empty();
+                if news && now.saturating_sub(since) >= STOPPED {
+                    self.flag(state, &o, &s, START_IT).await;
+                }
+                return;
+            }
+        };
+        if o.desk.unread >= UNREAD && o.desk.unread_now() {
+            self.flag(state, &o, &to, DOESNT_READ).await;
+        } else if o.desk.failed == 0 && !o.desk.unread_now() {
+            self.settle(state, &o, &to.info.session_id).await;
+        }
+        let picked: Vec<Item> = (pick(&items, &o.desk, seat, now).into_iter())
+            .map(|i| items[i].clone())
+            .collect();
+        if picked.is_empty() {
+            return;
+        }
+        let shared = Arc::new((id, assistant, o.desk.clone(), picked));
+        let its = shared.clone();
+        let claimed = on_lists(state, move |l| {
+            let (id, assistant, desk, picked) = &*its;
+            l.claim(id, assistant, desk, &picked.iter().collect::<Vec<_>>(), now)
+        });
+        if claimed.await != Some(true) {
+            return;
+        }
+        let still = || {
+            let its = shared.clone();
+            async move {
+                on_lists(state, move |l| l.is_on(&its.0, &its.1))
+                    .await
+                    .unwrap_or(true)
+            }
+        };
+        let (list, .., picked) = &*shared;
+        let words = text(&picked.iter().collect::<Vec<_>>());
+        let sent = send(state, &to, &words, true, self.wait, still).await;
+        let its = shared.clone();
+        match sent {
+            Ok(()) => {
+                tracing::info!(%list, news = picked.len(), "told an assistant its news");
+                on_lists(state, move |l| l.arrived(&its.0)).await;
+            }
+            Err(why) => {
+                let off = !still().await;
+                tracing::info!(%list, off, "an assistant's news did not arrive: {why}");
+                on_lists(state, move |l| {
+                    let (id, _, desk, picked) = &*its;
+                    l.unclaim(id, desk, &picked.iter().collect::<Vec<_>>(), now, !off)
+                })
+                .await;
+                let what = match why.as_str() {
+                    _ if off => None,
+                    // Trying again changes nothing.
+                    NO_MESSAGES => Some(ELSEWHERE),
+                    w if w.contains("holds messages for its owner") => Some(HOLDS),
+                    _ => (o.desk.failed + 1 >= UNREAD).then_some(DOESNT_START),
+                };
+                if let Some(what) = what {
+                    self.flag(state, &o, &to, what).await;
+                }
+            }
+        }
+    }
+
+    /// Tell the owner `what` is wrong with their assistant: once, until it is all right again.
+    async fn flag(&self, state: &FleetState, o: &Office, s: &FleetSession, what: &'static str) {
+        // What it asks of them itself goes first.
+        if o.flag.is_some() || s.info.needs_you.is_some() {
+            return;
+        }
+        let list = o.head.id.clone();
+        if on_lists(state, move |l| l.set_flag(&list, Some(what)))
+            .await
+            .is_none()
+        {
+            return;
+        }
+        if let Err(e) = state.raise_flag(&s.info.session_id, what, true) {
+            tracing::warn!("an assistant's owner was not told of it: {e:#}");
+        }
+    }
+
+    /// Nothing is wrong with it any more.
+    async fn settle(&self, state: &FleetState, o: &Office, session: &str) {
+        let Some(flag) = &o.flag else { return };
+        let s = state.registry().listed(session, Instant::now());
+        if let Some(s) = s.filter(|s| s.info.needs_you.as_ref().is_some_and(|f| f.what == *flag)) {
+            if let Err(e) = state.settle_flag(&s.info.session_id) {
+                tracing::warn!("a flag of an assistant's stays: {e:#}");
+                return;
+            }
+        }
+        let list = o.head.id.clone();
+        on_lists(state, move |l| l.set_flag(&list, None)).await;
+    }
+}
+
+/// Look every [`LOOK_EVERY`] until the server goes. Needs a tokio runtime.
+pub(super) fn spawn(state: &Arc<FleetState>) {
+    if state.lists.is_none() {
+        return;
+    }
+    let weak = Arc::downgrade(state);
+    tokio::spawn(async move {
+        let teller = Arc::new(Teller::new(WAIT));
+        loop {
+            tokio::time::sleep(LOOK_EVERY).await;
+            let Some(state) = weak.upgrade() else { return };
+            teller.look(&state, now_ms()).await.detach_all();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests;

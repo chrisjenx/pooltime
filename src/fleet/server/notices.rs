@@ -30,7 +30,7 @@ const KEEP: Duration = Duration::from_secs(90 * 24 * 3600);
 /// How long a session did nothing before it is asked to go.
 const IDLE: Duration = Duration::from_secs(3 * 24 * 3600);
 /// How long the session's machine may take: other messages may go first, or it has to wake it.
-const WAIT: Duration = Duration::from_secs(90);
+pub(super) const WAIT: Duration = Duration::from_secs(90);
 /// Worktrees named in one notice.
 const MAX_NAMED: usize = 10;
 /// Characters of a path, branch or other name in a notice.
@@ -209,7 +209,7 @@ fn idle(s: &FleetSession, only_waits: bool) -> bool {
 
 /// `text` from a machine's report (a folder's or branch's name can hold anything), so that it can
 /// neither end the message or its code span nor start a line of its own.
-fn plain(text: &str) -> String {
+pub(super) fn plain(text: &str) -> String {
     let safe = |c: char| match c {
         '<' | '>' | '&' | '`' => '?',
         c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => '?',
@@ -391,6 +391,7 @@ impl Teller {
     /// Tell the assistants of the worktrees they haven't heard of. A project without exactly one
     /// assistant is left alone, and so is an assistant at work: the next look tries again.
     async fn look(&self, state: &FleetState, now_ms: u64) -> anyhow::Result<()> {
+        let of_lists = super::lists::assistants(state).await;
         // One notice each: whoever got one is at work now, though its machine hasn't said so yet.
         let mut had_one = HashSet::new();
         for (repo, left) in abandoned(&state.snapshot()) {
@@ -418,7 +419,8 @@ impl Teller {
                 continue;
             }
             // As it is now: telling the one before may have taken a while.
-            let Some(to) = free_assistant(state, &repo) else {
+            let Some(to) = free_assistant(state, &repo).filter(|to| !of_lists.rests(&to.info))
+            else {
                 continue;
             };
             if !had_one.insert(to.info.session_id.clone()) {
@@ -447,7 +449,9 @@ impl Teller {
         let day = DAY.as_millis() as u64;
         let snap = state.snapshot();
         let mut skip = self.at_it(&snap, now_ms);
+        let of_lists = super::lists::assistants(state).await;
         let mut quiet: Vec<(u64, FleetSession)> = (snap.sessions.into_iter())
+            .filter(|s| !of_lists.has(&s.info))
             .filter_map(|s| Some((did_nothing_since(&s, now_ms)?, s)))
             .collect();
         quiet.sort_by_key(|(since, _)| *since);
@@ -513,6 +517,7 @@ impl Teller {
             let mut last = self.ended.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::replace(&mut *last, now.clone())
         };
+        let of_lists = super::lists::assistants(state).await;
         for (id, dialog) in now {
             if before.get(&id) != Some(&dialog) {
                 continue;
@@ -529,6 +534,9 @@ impl Teller {
             let Some(s) = its.find(|s| ended_dialog(s) == Some(&dialog)) else {
                 continue;
             };
+            if of_lists.rests(&s.info) {
+                continue;
+            }
             // Kept before it goes, as in [`Teller::look`].
             let told = [(about, dialog)];
             self.told.put(&told, now_ms)?;
@@ -544,46 +552,80 @@ impl Teller {
     /// Send `text` to `to`, starting it if it sleeps and the notice `wakes`. Whether it arrived, or
     /// may have: it is never sent twice.
     async fn tell(&self, state: &FleetState, to: &FleetSession, text: &str, wakes: bool) -> bool {
-        let takes = state.snapshot().machines.iter().any(|m| {
-            m.name == to.machine
-                && m.capabilities
-                    .iter()
-                    .any(|c| c == capability::PEERS_INBOUND)
-        });
-        let to_session = state.registry().runs_as(&to.machine, &to.info);
-        let (Some(profile), Some(to_session), true) = (to.info.profile.clone(), to_session, takes)
-        else {
-            return false;
-        };
-        let command = Command::PeerDeliver {
-            profile,
-            to_session,
-            from_machine: to.machine.clone(),
-            from_session: FROM.to_owned(),
-            from_name: "pooltime".to_owned(),
-            hop: 1,
-            // The machine's agent fills in its own socket.
-            line: line::notice(Path::new("/pooltime"), "pooltime", "bypass", text),
-            wakes,
-        };
-        let queued = (state.registry()).enqueue(&to.machine, command, Instant::now());
-        let (id, answer) = match queued {
-            Ok(q) => q,
-            Err(e) => {
-                tracing::debug!(session = %to.info.session_id, "a notice can't be sent now: {e}");
-                return false;
-            }
-        };
-        match tokio::time::timeout(self.wait, answer).await {
-            Ok(Ok(r)) if r.ok => true,
-            Ok(Ok(r)) => {
-                let why = r.error.unwrap_or_default();
-                tracing::debug!(session = %to.info.session_id, "a notice didn't arrive: {why}");
-                why.contains("may still arrive")
-            }
-            // Its machine never fetched it, or has it and may still pass it on.
-            _ => !state.registry().cancel(&id),
+        let still = || std::future::ready(true);
+        let sent = send(state, to, text, wakes, self.wait, still).await;
+        if let Err(why) = &sent {
+            tracing::debug!(session = %to.info.session_id, "a notice didn't arrive: {why}");
         }
+        sent.is_ok()
+    }
+}
+
+/// Why nothing can be sent to a session: its machine takes no messages from others.
+pub(super) const NO_MESSAGES: &str = "its machine takes no messages for it";
+/// How often it is asked whether a notice that no machine fetched yet is still to go.
+const ASK_EVERY: Duration = Duration::from_secs(1);
+
+/// Send `text` to `to` as pooltime, starting it if it sleeps and `wakes`; within `wait`, and only while
+/// it is `still` to go. Fails where it surely did not arrive.
+pub(super) async fn send<F: std::future::Future<Output = bool>>(
+    state: &FleetState,
+    to: &FleetSession,
+    text: &str,
+    wakes: bool,
+    wait: Duration,
+    still: impl Fn() -> F,
+) -> Result<(), String> {
+    let takes = (state.registry()).has_capability(&to.machine, capability::PEERS_INBOUND);
+    let to_session = state.registry().runs_as(&to.machine, &to.info);
+    let (Some(profile), Some(to_session), true) = (to.info.profile.clone(), to_session, takes)
+    else {
+        return Err(NO_MESSAGES.into());
+    };
+    let command = Command::PeerDeliver {
+        profile,
+        to_session,
+        from_machine: to.machine.clone(),
+        from_session: FROM.to_owned(),
+        from_name: "pooltime".to_owned(),
+        hop: 1,
+        // The machine's agent fills in its own socket.
+        line: line::notice(Path::new("/pooltime"), "pooltime", "bypass", text),
+        wakes,
+    };
+    let queued = (state.registry()).enqueue(&to.machine, command, Instant::now());
+    let (id, mut answer) = queued.map_err(|e| e.to_string())?;
+    let until = tokio::time::Instant::now() + wait;
+    let answer = loop {
+        let step = until.min(tokio::time::Instant::now() + ASK_EVERY);
+        if let Ok(a) = tokio::time::timeout_at(step, &mut answer).await {
+            break a.ok();
+        }
+        if step == until {
+            break None;
+        }
+        if !still().await {
+            // Its machine has it already where it can't be taken back.
+            return match state.registry().cancel(&id) {
+                true => Err("it is not to go any more".into()),
+                false => Ok(()),
+            };
+        }
+    };
+    match answer {
+        Some(r) if r.ok => Ok(()),
+        Some(r) => {
+            let why = r.error.unwrap_or_default();
+            match why.contains("may still arrive") {
+                true => Ok(()),
+                false => Err(why),
+            }
+        }
+        // Its machine never fetched it, or has it and may still pass it on.
+        None => match state.registry().cancel(&id) {
+            true => Err("its machine did not fetch it".into()),
+            false => Ok(()),
+        },
     }
 }
 

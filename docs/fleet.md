@@ -3371,7 +3371,7 @@ every few seconds as long as the view runs. Pictures of a question open in your 
 A permission prompt or a dialog of a session on the list's project stands among the questions, but is answered in that session: `→` opens it.
 How much an assistant decides by itself is not on the page yet: it decides nothing.
 
-### What the assistant can do and what is kept
+### What the assistant can do
 
 **What the assistant can do.** Its session, and no other, is shown the `list_*` tools of the [`pooltime-fleet` MCP
 server](#starting-and-ending-sessions-fleet_start-fleet_machines-fleet_stop-fleet_remove): it sorts what you wrote into requests, asks you, says who is on what and what comes next, and closes
@@ -3406,6 +3406,39 @@ Never taken for yours: what another session or an assistant sent (`SendMessage`,
 what Claude Code itself writes. For that the server keeps a hash of what it passed on, until it is seen in the conversation or for 8 days:
 if it never gets there (it answered a permission prompt, say), one message of yours that says exactly the same within a day is taken for it. Only `pressed` is a yes of
 yours by itself; a program that types into your terminal can't be told from you.
+
+### News, and how an assistant is woken
+
+An assistant doesn't look by itself. The fleet server tells it what happened, in a notice marked as pooltime's and never as
+yours, and starts it for that when it sleeps or its process ended: with its conversation, as a message from another session does.
+
+| What | Told |
+|---|---|
+| you wrote to it, answered a question, or dropped a request | at once; into a running turn after 2 minutes |
+| you typed in another session of the project | after 3 minutes, or with other news |
+| a session on an open request ended before it was done | after a minute |
+| it asks something in its text, or is gone | after 3 minutes |
+| it is done, or did nothing for 20 minutes | after a minute; at once |
+
+Question dialogs and permission prompts are not news: they stand on the page by themselves. Nor is a session that waits for a
+schedule, or for something it named (`waiting_on`). A notice says which request and session it is about, by title and name, and to call `list_show`;
+what you wrote is not in it.
+
+- **Only while the list is `on`.** One that you paused or turned off is not told and not started, by this or by any other notice of
+  pooltime's; what came up meanwhile it hears once it goes on. What its machine had fetched when you paused it may
+  still arrive: then its tools refuse all but reading.
+- **One that was stopped stays stopped** (`claude stop`, `ctrl+x`), also while its list is `on`. If news waits for it for
+  10 minutes, its row says so, once.
+- **No loop.** What it does itself is no news. The next notice waits until it has looked at its list, or 15 minutes. What stays
+  as it is is told again after 4, 8 and 16 hours, then daily; a session that is done again and again ever more seldom.
+  At most 6 notices an hour and 40 a day, and 30 an hour with something you said.
+- **If it can't be told**, that is tried three times, then hourly, and its row says once what is wrong. While its machine is away the news waits.
+- **Macs only**, as [messages between sessions](#sessions-talking-across-machines) are: an assistant on a Linux machine can't be told anything, and
+  its row says so.
+
+What was told is kept as ids and times in `fleet.db`, without words, and goes with the list.
+
+### What is kept, and for how long
 
 **What is kept.** What you wrote to the assistant and in those sessions, with credentials masked as in [transcripts](#session-transcripts) (as far as
 they are recognised), the requests it became, questions with your answers, and who changed what when. Each message says where it came from;

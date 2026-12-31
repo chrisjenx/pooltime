@@ -3,8 +3,10 @@
 //! disagree. The text is the owner's own: it is in no log, and an error never repeats it.
 
 mod heard;
+pub(super) mod news;
 
 pub use heard::{Deed, Pressed, Speaker, Told};
+pub(super) use news::assistants;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -114,6 +116,7 @@ impl ListStore {
              CREATE INDEX IF NOT EXISTS list_history_of ON list_history (list, kind, n);",
         )?;
         conn.execute_batch(heard::TABLES)?;
+        conn.execute_batch(news::TABLES)?;
         Ok(ListStore {
             conn: Mutex::new(conn),
             cfg,
@@ -285,6 +288,7 @@ impl ListStore {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         heard::sweep(&tx, now)?;
+        news::sweep(&tx, now)?;
         for (id, profile, shut_at) in rows {
             match (self.refuses(&profile), shut_at) {
                 (true, None) => {
@@ -442,6 +446,9 @@ fn erase(tx: &Transaction<'_>, id: &str) -> Result<bool, ListError> {
         "list_heard",
         "list_sessions",
         "list_noting",
+        "list_news",
+        "list_news_times",
+        "list_desk",
     ] {
         tx.execute(&format!("DELETE FROM {table} WHERE list = ?1"), [id])?;
     }
@@ -476,8 +483,10 @@ pub(super) fn follow(state: &FleetState, lists: &ListStore) -> Result<(), ListEr
     Ok(())
 }
 
-/// Drop what is over, and note the moves, now and once an hour. Needs a tokio runtime.
+/// Drop what is over, and note the moves, now and once an hour; and tell the assistants their news
+/// ([`news`]). Needs a tokio runtime.
 pub fn spawn(state: &Arc<FleetState>) {
+    news::spawn(state);
     let weak: Weak<FleetState> = Arc::downgrade(state);
     tokio::spawn(async move {
         while let Some((state, lists)) = weak
