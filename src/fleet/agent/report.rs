@@ -483,6 +483,7 @@ mod tests {
             "owner_words",
             "pulls",
             "list_checks",
+            "script_reads",
             "assistants",
             "tunnel",
             "uploads",
