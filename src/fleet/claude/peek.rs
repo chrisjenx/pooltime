@@ -86,7 +86,7 @@ impl ClaudeCli {
             }
             if let Some((q, path)) = peek.question.as_ref().zip(path.as_deref()) {
                 let live = super::chain::open(path).ok();
-                peek.belongs = super::belongs::read(path, &q.questions, |uuid| {
+                peek.belongs = super::belongs::read(path, q, |uuid| {
                     live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
                 })
                 .unwrap_or_default();

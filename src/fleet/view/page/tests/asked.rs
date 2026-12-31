@@ -1548,6 +1548,26 @@ fn its_pictures_and_files_open_in_the_browser() {
     );
 }
 
+/// A picture that only GitHub has is opened there, not asked of the machine.
+#[test]
+fn a_picture_on_the_web_is_a_link() {
+    let mut its = prices().1;
+    its.shown.truncate(1);
+    let url = "https://github.com/shop/shop/blob/main/sale.png";
+    its.shown[0].target = url.into();
+    let mut p = at_prices((104, 52), vec![its]);
+    p.has("▣ See the file: the sale page");
+    p.key(KeyCode::Down);
+    let Action::Page(Do::Pictures(show)) = p.key(KeyCode::Enter) else {
+        panic!("nothing opens");
+    };
+    assert!(show.pictures.is_empty());
+    assert_eq!(
+        show.files,
+        [("the sale page".to_owned(), Some(url.to_owned()))]
+    );
+}
+
 /// The fleet's list has a question that is not written yet: what belongs to it is asked for too.
 #[test]
 fn what_belongs_comes_after_a_question_that_was_there_first() {
@@ -1566,6 +1586,9 @@ fn what_belongs_comes_after_a_question_that_was_there_first() {
     p.write("bl");
     let (s, id) = p.app.dialog_wanted(p.now).expect("it is asked for");
     p.app.dialog_read(&s, &id, Ok(peek(q, vec![its])), p.now);
+    // It moved the choices: an enter meant for what stood there before sends nothing.
+    p.quick(KeyCode::Enter);
+    assert!(p.app.lists.held.is_empty());
     p.write("ue");
     p.has("│ Here is what changes in the sale:");
     p.has("3 ✎ blue");

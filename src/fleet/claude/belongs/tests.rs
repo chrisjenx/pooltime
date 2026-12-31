@@ -79,8 +79,12 @@ fn of(rows: &[Value], asks: &[&str]) -> Vec<Belongs> {
     let path = dir.path().join("s.jsonl");
     let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
     std::fs::write(&path, text).unwrap();
-    let asks: Vec<Question> = asks.iter().map(|q| question(q)).collect();
-    read(&path, &asks, |_| true).unwrap()
+    let dialog = OpenQuestion {
+        tool_use_id: "d1".into(),
+        questions: asks.iter().map(|q| question(q)).collect(),
+        at: None,
+    };
+    read(&path, &dialog, |_| true).unwrap()
 }
 
 /// The message that belongs to `ask` after `rows`; empty: none.
@@ -260,4 +264,48 @@ fn a_credential_in_it_is_hidden() {
         got.contains(crate::fleet::claude::peek::HIDDEN) && !got.contains("a1B2a1B2"),
         "{got}"
     );
+}
+
+/// Two dialogs at once: the answer to the other one takes nothing away from the open one.
+#[test]
+fn it_ends_where_the_dialog_was_opened() {
+    let opens = |id: &str| {
+        json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": id, "name": TOOL, "input": {"questions": []}}]}})
+    };
+    let answer = json!({"type": "user", "toolUseResult": {"answers": {"Other?": "Yes"}},
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "d2", "content": "Yes"}]}});
+    let rows = [owner("go"), says(PRICES), opens("d1"), opens("d2"), answer];
+    assert_eq!(message(&rows, ASK_PRICES), PRICES);
+    assert_eq!(
+        message(&[owner("go"), opens("d1"), says(PRICES)], ASK_PRICES),
+        ""
+    );
+}
+
+/// What waited for its turn is the owner's word where they wrote it; a row written twice is one.
+#[test]
+fn a_queued_note_and_a_row_written_again_are_not_the_owners_word() {
+    let queued = |text: &str| {
+        json!({"type": "attachment", "uuid": text, "timestamp": "2026-01-02T10:02:00Z",
+               "attachment": {"type": "queued_command", "prompt": text, "commandMode": "prompt",
+                              "origin": {"kind": "human"}}})
+    };
+    let note = queued("[pooltime] This session moved from a to b.");
+    assert_eq!(message(&[says(PRICES), note], ASK_PRICES), PRICES);
+    assert_eq!(
+        message(&[says(PRICES), queued("something else")], ASK_PRICES),
+        ""
+    );
+    let mut first = owner("go");
+    first["uuid"] = json!("u1");
+    assert_eq!(
+        message(&[first.clone(), says(PRICES), first], ASK_PRICES),
+        PRICES
+    );
+    for flag in ["isMeta", "isCompactSummary"] {
+        let mut row = owner("This session is being continued");
+        row[flag] = json!(true);
+        assert_eq!(message(&[says(PRICES), row], ASK_PRICES), PRICES, "{flag}");
+    }
 }
