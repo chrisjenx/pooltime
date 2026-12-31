@@ -42,6 +42,8 @@ pub struct Row {
     pub cursor: Option<usize>,
     /// The message whose end it is, when that is sorted.
     pub seen: Option<u64>,
+    /// It only says what the rows under it are.
+    pub heads: bool,
 }
 
 fn bold() -> Style {
@@ -154,7 +156,14 @@ impl<'a> Builder<'a> {
             part: self.part,
             cursor: None,
             seen: None,
+            heads: false,
         });
+    }
+
+    /// What the rows under it are.
+    fn heading(&mut self, line: Line<'static>) {
+        self.push(line, None);
+        self.out.last_mut().expect("just pushed").heads = true;
     }
 
     /// An empty row, but never two, nor one at the top.
@@ -520,9 +529,8 @@ impl<'a> Builder<'a> {
                 self.lead(&spot, 1, 3),
                 Span::styled(label, self.style(&spot, Style::new())),
             ];
-            if let Some((_, at)) = self.page.copied.as_ref().filter(|(k, _)| k == key) {
-                let text = format!("   copied {}", data::clock(*at, None));
-                line.push(Span::styled(text, grey()));
+            if let Some((_, how)) = self.page.copied.as_ref().filter(|(k, _)| k == key) {
+                line.push(Span::styled(format!("   {how}"), grey()));
             }
             self.push(Line::from(fit(line, self.width)), Some(spot.clone()));
             for l in run.text.lines() {
@@ -594,7 +602,10 @@ impl<'a> Builder<'a> {
         let indent = width(&lead);
         let Some(input) = input.filter(|i| !i.is_empty()) else {
             let line = [lead, vec![Span::styled(hint.to_owned(), style)]].concat();
-            return self.push(line, Some(spot));
+            let on = self.on(&spot);
+            self.push(line, Some(spot));
+            self.out.last_mut().expect("just pushed").cursor = on.then_some(indent);
+            return;
         };
         let on = self.on(&spot);
         let chars: Vec<char> = input.text.chars().collect();
@@ -636,7 +647,7 @@ impl<'a> Builder<'a> {
         if !old.is_empty() || !went.is_empty() {
             self.gap();
             let when = data::when(since, self.at, None);
-            self.push(Line::styled(format!("Since {when}"), bold()), None);
+            self.heading(Line::styled(format!("Since {when}"), bold()));
             for n in old {
                 self.message(n);
             }
@@ -656,13 +667,12 @@ impl<'a> Builder<'a> {
         }
         if !new.is_empty() || !self.page.words.said.is_empty() {
             self.gap();
-            self.push(Line::styled("Just now", bold()), None);
+            self.heading(Line::styled("Just now", bold()));
             for n in new {
                 self.message(n);
             }
             for s in &self.page.words.said {
-                let text = self.quoted(&s.text, s.about);
-                self.push(format!("   {text}"), None);
+                self.words(&s.text, s.about, None, 3);
                 self.push(Line::styled("     ✻ on its way", grey()), None);
             }
         }
@@ -675,32 +685,41 @@ impl<'a> Builder<'a> {
         format!("{about}“{}”", cut(&plain(text), room))
     }
 
+    /// What the owner wrote, on `most` rows.
+    fn words(&mut self, text: &str, about: Option<u64>, spot: Option<Spot>, most: usize) {
+        let about = about.and_then(|r| self.read.whole.requests.get(&r));
+        let about = about.map_or(String::new(), |r| format!("{}: ", plain(&r.title)));
+        let lines = wrap(
+            &format!("{about}“{}”", plain(text)),
+            self.width.saturating_sub(6),
+        );
+        let all = lines.len();
+        let style = spot
+            .as_ref()
+            .map_or(Style::new(), |s| self.style(s, Style::new()));
+        for (i, l) in lines.into_iter().take(most).enumerate() {
+            let lead = match (&spot, i) {
+                (Some(s), 0) => self.lead(s, 0, 3),
+                _ => Span::raw("   "),
+            };
+            let mut line = vec![lead, Span::styled(l, style)];
+            if i + 1 == most && all > most {
+                line.push(Span::styled("… ▸", grey()));
+            }
+            self.push(line, spot.clone());
+        }
+    }
+
     /// Two rows for each thing that a message was: the words, and what became of them.
     fn message(&mut self, n: u64) {
         let spot = Spot::Message(n);
         let m = &self.read.whole.messages[&n];
         if m.sorted_at.is_none() {
-            let text = self.quoted(&m.text, m.about);
-            let style = self.style(&spot, Style::new());
-            let lines = wrap(&text, self.width.saturating_sub(4));
-            let most = if self.page.whole.contains(&n) {
-                usize::MAX
-            } else {
-                3
+            let most = match self.page.whole.contains(&n) {
+                true => usize::MAX,
+                false => 3,
             };
-            let more = lines.len() > most;
-            for (i, l) in lines.into_iter().take(most).enumerate() {
-                let lead = match i {
-                    0 => self.lead(&spot, 0, 3),
-                    _ => Span::raw("   "),
-                };
-                let mut line = vec![lead, Span::styled(l, style)];
-                if more && i + 1 == most {
-                    line = fit(line, self.width.saturating_sub(4));
-                    line.push(Span::styled("… ▸", grey()));
-                }
-                self.push(line, Some(spot.clone()));
-            }
+            self.words(&m.text, m.about, Some(spot.clone()), most);
             let state = self.sorting();
             return self.push(Line::styled(format!("     {state}"), grey()), Some(spot));
         }
@@ -890,7 +909,7 @@ impl<'a> Builder<'a> {
         done.sort_by_key(|n| std::cmp::Reverse(self.read.whole.requests[n].closed_at));
         if any {
             self.gap();
-            self.push(Line::styled("What you asked for", bold()), None);
+            self.heading(Line::styled("What you asked for", bold()));
         }
         self.stage("stands still", Style::new(), &at(&Place::Still));
         self.stage("in work", grey(), &at(&Place::InWork));
@@ -932,7 +951,7 @@ impl<'a> Builder<'a> {
         );
         if any && self.page.quiet {
             self.gap();
-            self.push(Line::styled("Done", bold()), None);
+            self.heading(Line::styled("Done", bold()));
             let (last, before) = done.split_at(done.len().min(2));
             self.requests(last);
             if !before.is_empty() {
@@ -959,7 +978,7 @@ impl<'a> Builder<'a> {
             return;
         }
         let line = Line::styled(format!(" {name}  {}", its.len()), style);
-        self.push(line, None);
+        self.heading(line);
         self.requests(its);
     }
 

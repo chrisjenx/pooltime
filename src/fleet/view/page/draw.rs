@@ -68,12 +68,14 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
         lines.push(r.line.clone());
         spots.push(r.spot.clone());
     }
-    let shown = (top, (top + room).min(rows.len()));
+    let mut shown = (top, (top + room).min(rows.len()));
     // No heading at the end, away from what it is of.
     if shown.1 < rows.len() {
-        let of = spots.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
-        lines.truncate(of.max(2));
-        spots.truncate(of.max(2));
+        while shown.1 > top && (rows[shown.1 - 1].heads || rows[shown.1 - 1].line.width() == 0) {
+            shown.1 -= 1;
+        }
+        lines.truncate(2 + shown.1 - top);
+        spots.truncate(2 + shown.1 - top);
     }
     let end = height.saturating_sub(foot);
     lines.resize(end, Line::default());
@@ -137,6 +139,7 @@ fn loading(page: &Page) -> Vec<Row> {
         part: Part::Questions,
         cursor: None,
         seen: None,
+        heads: false,
     }]
 }
 

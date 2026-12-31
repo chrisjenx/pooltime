@@ -869,8 +869,8 @@ fn ui_turns(
                 });
             }
             Action::Page(page::Do::Copy(n, text)) => match clipboard::copy(&text) {
-                true => app.page_copied(n, now_ms()),
-                false => app.page_told(Some("It could not be copied here.".into()), now),
+                Some(sure) => app.page_copied(n, sure, now_ms()),
+                None => app.page_told(Some("It could not be copied here.".into()), now),
             },
             Action::OpenUrl(url) if !links::shows_here(&url) => {
                 app.set_status("not opened: that file could run something", true, now);

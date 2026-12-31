@@ -50,8 +50,9 @@ pub fn read_image(dir: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Put `text` on the clipboard of the computer the terminal is on. Whether that was asked for.
-pub fn copy(text: &str) -> bool {
+/// Put `text` on the clipboard of the computer the terminal is on: true when it is there, false when
+/// the terminal was asked, which doesn't say whether it did.
+pub fn copy(text: &str) -> Option<bool> {
     use std::io::Write;
     // Over ssh this machine's own clipboard is not the owner's: their terminal takes it (OSC 52).
     let here = std::env::var_os("SSH_CONNECTION").is_none();
@@ -60,13 +61,12 @@ pub fn copy(text: &str) -> bool {
         false => &[&["wl-copy"], &["xclip", "-selection", "clipboard"]],
     };
     if here && tools.iter().any(|argv| pipe(argv, text)) {
-        return true;
+        return Some(true);
     }
     let data = base64::engine::general_purpose::STANDARD.encode(text);
     let mut out = std::io::stdout();
-    write!(out, "\x1b]52;c;{data}\x1b\\")
-        .and_then(|()| out.flush())
-        .is_ok()
+    let asked = write!(out, "\x1b]52;c;{data}\x1b\\").and_then(|()| out.flush());
+    asked.is_ok().then_some(false)
 }
 
 fn pipe(argv: &[&str], text: &str) -> bool {

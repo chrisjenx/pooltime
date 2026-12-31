@@ -250,10 +250,12 @@ struct Page {
     /// A number that chose something, and where the cursor was: typing on makes it text.
     digit: Option<(String, Spot)>,
     came_up: Option<Instant>,
+    /// When words came into the field by themselves.
+    moved: Option<Instant>,
     /// The questions on the page in their order: one that is over stays until the page is left.
     rows: Vec<Row>,
     /// What was copied last, and when.
-    copied: Option<(Key, u64)>,
+    copied: Option<(Key, String)>,
     note: Option<(String, Instant)>,
     esc: Option<Instant>,
     dropping: Option<u64>,
@@ -311,6 +313,7 @@ impl Page {
             lifted: None,
             digit: None,
             came_up: None,
+            moved: None,
             rows: Vec::new(),
             copied: None,
             note: None,
@@ -341,7 +344,9 @@ impl App {
 
     /// Nothing of the page's is open or on its way.
     pub(super) fn page_settled(&self) -> bool {
-        self.lists.page.is_none() && self.lists.held.is_empty() && self.lists.left.is_none()
+        let l = &self.lists;
+        let words = l.words.values().any(|w| !w.none());
+        l.page.is_none() && l.held.is_empty() && l.left.is_none() && !words
     }
 
     /// The list whose assistant `s` is.
@@ -490,6 +495,12 @@ impl App {
                 (p.trouble, p.unread) = (None, None);
                 let there = |s: &Said| s.kept.is_some_and(|rev| rev <= read.rev);
                 p.words.said.retain(|s| !there(s));
+                let keys = read
+                    .whole
+                    .messages
+                    .values()
+                    .filter_map(|m| m.key.as_deref());
+                p.words.arrived(keys);
                 let has = |h: &Held| matches!(h.state, HeldState::Sent(rev) if rev <= read.rev);
                 self.lists.held.retain(|h| h.list != id || !has(h));
                 p.read = Some(read);
@@ -517,28 +528,40 @@ impl App {
                 None => p.rows.push(q),
             }
         }
-        // One that was answered elsewhere, or that nobody needs any more, says so in its row.
-        let Some(key) = p.open_question().cloned() else {
+        let Some(p) = &self.lists.page else {
             return;
         };
-        let answerable = match &key {
-            Key::Asked(n) => self.can_change(*n),
-            Key::Session(_) => false,
+        let over = |k: &Key| {
+            let change = matches!(k, Key::Asked(n) if self.can_change(*n));
+            !change && !self.waits(k)
         };
-        if !answerable && !self.waits(&key) {
-            let p = self.lists.page.as_mut().expect("it is open");
+        // One that was answered elsewhere, or that nobody needs any more, says so in its row.
+        let closes = p.open_question().filter(|k| over(k)).cloned();
+        // What the owner was writing there goes on in the field.
+        let kept = p.words.own.iter().filter(|(_, i)| !i.is_empty());
+        let mut lost: Vec<Key> = kept.map(|(k, _)| k.clone()).filter(|k| over(k)).collect();
+        lost.sort_by_key(|k| p.rows.iter().position(|r| r.key == *k));
+        let p = self.lists.page.as_mut().expect("it is open");
+        if let Some(key) = closes {
             if draw::open_of(&p.at) == p.open {
-                p.at = Spot::Question(key.clone());
+                p.at = Spot::Question(key);
                 (p.digit, p.lifted) = (None, None);
             }
             p.open = None;
-            // What they were writing there goes on in the field.
-            if let Some(own) = p.words.own.remove(&key).filter(|i| !i.is_empty()) {
-                put_back(&mut p.words.field, &own.text);
-                p.words.field.end();
-                let text = "That question is over: what you wrote is in the field.";
-                p.words.failed = Some(text.into());
-            }
+        }
+        for key in lost.iter().rev() {
+            let own = p.words.own.remove(key).expect("it was there");
+            put_back(&mut p.words.field, &own.text);
+            p.words.field.end();
+        }
+        if !lost.is_empty() {
+            // An `enter` that was meant for the question is not to send it as something else.
+            p.moved = Some(Instant::now());
+            let text = "That question is over: what you wrote is in the field.";
+            p.words.failed = Some(match p.words.failed.take() {
+                Some(why) => format!("{why} {text}"),
+                None => text.into(),
+            });
         }
     }
 
@@ -651,6 +674,9 @@ impl App {
         };
         let (shown, for_good) = (q.asks(), q.for_good);
         let p = self.lists.page.as_mut().expect("it is open");
+        if p.open_question() != Some(&Key::Asked(n)) {
+            return;
+        }
         self.lists
             .held
             .retain(|h| h.question != n || h.list != p.list);
@@ -721,6 +747,11 @@ impl App {
             return;
         };
         let why = match got {
+            // The page has it already: this one was sent twice.
+            Ok(rev) if self.page_has(&s.list, rev) => {
+                self.lists.held.remove(i);
+                return;
+            }
             Ok(rev) => {
                 self.lists.held[i].go = None;
                 self.lists.held[i].state = HeldState::Sent(rev);
@@ -750,6 +781,14 @@ impl App {
         if self.lists.page.as_ref().is_none_or(|p| p.list != s.list) {
             self.set_status(text, true, now);
         }
+        self.page_sync();
+    }
+
+    /// Whether the page of `list` is open and shows it as of `rev`, or later.
+    fn page_has(&self, list: &str, rev: u64) -> bool {
+        let page = self.lists.page.as_ref().filter(|p| p.list == list);
+        page.and_then(|p| p.read.as_ref())
+            .is_some_and(|r| r.rev >= rev)
     }
 
     /// What is written on the page of `list`, open or not.
@@ -790,12 +829,13 @@ impl App {
     ) {
         self.lists_changed();
         let open = self.lists.page.as_ref().is_some_and(|p| p.list == list);
+        let has = matches!(got, Ok(rev) if self.page_has(list, rev));
         let words = self.words_of(list);
         let Some(i) = words.said.iter().position(|s| s.send_id == send_id) else {
             return;
         };
         let why = match got {
-            Ok(rev) if open => {
+            Ok(rev) if open && !has => {
                 words.said[i].kept = Some(rev);
                 return;
             }
@@ -846,10 +886,16 @@ impl App {
         }
     }
 
-    /// The command of question `n` was handed to the clipboard, at `at` by this computer's clock.
-    pub(super) fn page_copied(&mut self, n: u64, at: u64) {
+    /// The command of question `n` was copied, or at least handed to the terminal to copy, at `at` by
+    /// this computer's clock.
+    pub(super) fn page_copied(&mut self, n: u64, sure: bool, at: u64) {
         if let Some(p) = &mut self.lists.page {
-            p.copied = Some((Key::Asked(n), at));
+            let what = if sure {
+                "copied"
+            } else {
+                "handed to your terminal"
+            };
+            p.copied = Some((Key::Asked(n), format!("{what} {}", data::clock(at, None))));
         }
     }
 
@@ -872,6 +918,31 @@ pub(super) fn not_taken(e: &anyhow::Error) -> Option<String> {
 }
 
 impl Words {
+    /// Nothing is written there, nor on its way.
+    fn none(&self) -> bool {
+        let mut all = self.own.values().chain(self.tell.values());
+        self.field.is_empty() && self.said.is_empty() && all.all(Input::is_empty)
+    }
+
+    /// The list has `messages`: what was thought lost and is among them did arrive.
+    fn arrived<'a>(&mut self, messages: impl Iterator<Item = &'a str> + Clone) {
+        let there = |id: &str| messages.clone().any(|key| key.ends_with(&format!(":{id}")));
+        for (text, about, id) in std::mem::take(&mut self.retry) {
+            if !there(&id) {
+                self.retry.push((text, about, id));
+                continue;
+            }
+            let input = match about {
+                Some(n) => self.tell.get_mut(&n),
+                None => Some(&mut self.field),
+            };
+            if let Some(i) = input.filter(|i| i.text == text) {
+                *i = Input::default();
+                self.failed = None;
+            }
+        }
+    }
+
     /// Whether something that didn't arrive still stands where it was typed.
     fn unsent(&self) -> bool {
         self.retry.iter().any(|(text, about, _)| {

@@ -319,7 +319,7 @@ fn shots() {
     q["pick"] = json!(null);
     q["run"] = json!({"text": "shipctl login --account shop", "on": "laptop"});
     let mut p = open(&l, f.clone(), (wide, 30));
-    p.app.page_copied(5, NOW);
+    p.app.page_copied(5, true, NOW);
     s.take("10", "Something only you can run, copied", &mut p);
     s.take(
         "10-narrow",

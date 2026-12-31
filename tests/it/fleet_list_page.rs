@@ -96,9 +96,21 @@ async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
     cmd.env("NO_PROXY", "127.0.0.1");
     let mut view = View::start_by(cmd, home, &f.base);
     view.shows("Shop: assistant").await;
-    // Its lists are asked for once the view is up: until then this opens the session.
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    view.keys(b"\r");
+    // Until the view knows of the list this tries to open the session, which no machine here has.
+    crate::support::until(
+        "the page",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(2),
+        async || {
+            view.read();
+            let there = view.screen.screen().contents().contains("1 to answer");
+            if !there {
+                view.keys(b"\r");
+            }
+            there.then_some(())
+        },
+    )
+    .await;
     view.shows("1 to answer").await;
     view.shows("2 Only in the sale").await;
     // Not taken as an answer within 1.5 seconds.
@@ -106,13 +118,13 @@ async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
     view.keys(b"2");
     view.shows("enter to answer: Only in the sale").await;
     view.keys(b"\r");
-    view.shows("goes to the assistant").await;
+    view.shows("✓ Show the old price?").await;
     view.keys(b"the receipt should show the day");
     view.shows("enter to tell the assistant").await;
     view.keys(b"\r");
     view.shows("being sorted").await;
 
-    // Ending the view sends what was still held.
+    // Ending the view sends what may still be held.
     view.keys(&[0x1a]);
     let got = crate::support::until(
         "the answer is on the list",

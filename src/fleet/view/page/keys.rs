@@ -330,7 +330,15 @@ impl Page {
     /// Finding ends where it began.
     fn found_nothing(&mut self) {
         self.find = None;
-        self.at = std::mem::replace(&mut self.found_from, Spot::Nowhere);
+        let from = std::mem::replace(&mut self.found_from, Spot::Nowhere);
+        // What it was in may be over, or closed.
+        self.at = match super::draw::open_of(&from) {
+            Some(o) if self.open.as_ref() != Some(&o) => match o {
+                Open::Question(k) => Spot::Question(k),
+                Open::Request(n) => Spot::Request(n),
+            },
+            _ => from,
+        };
     }
 
     fn toggle(&mut self, f: Fold) {
@@ -592,7 +600,8 @@ impl App {
         let p = self.page();
         p.digit = None;
         if p.read.is_none() {
-            p.trouble = None;
+            (p.trouble, p.unread) = (None, None);
+            self.lists.again = None;
             self.lists_changed();
             return Action::None;
         }
@@ -625,6 +634,10 @@ impl App {
                 return Action::None;
             }
             Typing::Tell(n) => Some(n),
+            _ if within(p.moved, now, TOO_SOON) => {
+                p.note("not sent: enter again", now);
+                return Action::None;
+            }
             _ => None,
         };
         p.words.failed = None;

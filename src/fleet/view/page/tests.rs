@@ -1021,6 +1021,8 @@ fn numbers_and_a_paste_go_into_the_own_words() {
 fn enter_while_finding_never_acts_on_where_the_cursor_was() {
     let mut p = Page_::open(&day(), (104, 60));
     p.quick(KeyCode::Esc);
+    p.app.lists.page.as_mut().unwrap().at = Spot::Request(8);
+    p.key(KeyCode::Enter);
     p.app.lists.page.as_mut().unwrap().at = Spot::Drop(8);
     p.ctrl('f');
     p.write("post");
@@ -1085,6 +1087,109 @@ fn an_answer_held_when_a_session_opens_is_held_again_when_it_closes() {
         "never twice"
     );
     assert_eq!(*alone.go.borrow(), Go::Now);
+}
+
+/// Only headings are left out at the end of the window, never what they are of.
+#[test]
+fn rows_that_nothing_opens_are_shown_too() {
+    let mut l = day();
+    for (_, r) in l["requests"].as_object_mut().unwrap() {
+        if r["closed_at"].is_u64() {
+            r["closed_at"] = json!(NOW - HOUR);
+        }
+    }
+    let mut p = Page_::open(&l, (104, 24));
+    p.quick(KeyCode::Esc);
+    p.app.lists.page.as_mut().unwrap().at = Spot::Fold(Fold::WentOut);
+    p.key(KeyCode::Enter);
+    p.has("▾ went out");
+    p.has("   Postcode check");
+}
+
+/// Kept words of a question that is over by now go on in the field, whether it was open or not.
+#[test]
+fn a_draft_is_not_lost_with_its_question() {
+    let mut p = Page_::open(&day(), (104, 52));
+    p.key(KeyCode::Char('4'));
+    p.write("only on sundays");
+    p.quick(KeyCode::Esc);
+    p.quick(KeyCode::Esc);
+    p.quick(KeyCode::Esc);
+    assert!(!p.app.on_page());
+    assert!(!p.app.page_settled(), "a restart would lose it");
+    let own = p.app.snap.sessions[0].clone();
+    assert!(p.app.open_page(&own));
+    let mut now = day();
+    now["questions"]["Q1"]["settled_at"] = json!(NOW);
+    now["questions"]["Q1"]["settled"] = json!("not needed");
+    p.come(&now);
+    assert_eq!(p.page().words.field.text, "only on sundays");
+    // Meant for the question: not sent as something else at once.
+    p.quick(KeyCode::Esc);
+    p.app.lists.page.as_mut().unwrap().moved = Some(p.now);
+    assert_eq!(p.quick(KeyCode::Enter), Action::None);
+    assert_eq!(p.page().words.field.text, "only on sundays");
+}
+
+/// It did arrive, only nobody heard: the same words later are new ones.
+#[test]
+fn words_that_arrived_after_all_are_not_offered_again() {
+    let mut p = Page_::open(&day(), (104, 52));
+    p.quick(KeyCode::Esc);
+    p.write("go on");
+    let Action::Page(Do::Say { send_id, .. }) = p.key(KeyCode::Enter) else {
+        panic!("it was not sent");
+    };
+    p.app
+        .said_sent("l1", &send_id, Err(anyhow::anyhow!("no route")), p.now);
+    assert_eq!(p.page().words.field.text, "go on");
+    let mut now = day();
+    now["rev"] = json!(6);
+    let key = format!("view:desk:{send_id}");
+    now["messages"]["M2"] = json!({"text": "go on", "at": NOW, "source": "pressed", "key": key});
+    p.come(&now);
+    assert!(p.page().words.field.is_empty());
+    p.hasnt("Not sent");
+    p.write("go on");
+    let Action::Page(Do::Say { send_id: new, .. }) = p.key(KeyCode::Enter) else {
+        panic!("it was not sent");
+    };
+    assert_ne!(new, send_id);
+    // The page has it already: it stands there once.
+    p.app.said_sent("l1", &new, Ok(6), p.now);
+    p.hasnt("on its way");
+}
+
+#[test]
+fn finding_ends_outside_a_question_that_is_over() {
+    let mut p = Page_::open(&day(), (104, 52));
+    p.key(KeyCode::Char('1'));
+    p.ctrl('f');
+    let mut now = day();
+    now["rev"] = json!(6);
+    now["questions"]["Q1"]["settled_at"] = json!(NOW);
+    now["questions"]["Q1"]["settled"] = json!("not needed");
+    p.come(&now);
+    p.quick(KeyCode::Esc);
+    assert_eq!(p.page().at, Spot::Question(Key::Asked(1)));
+    p.key(KeyCode::Enter);
+    assert!(p.app.lists.held.is_empty());
+}
+
+#[test]
+fn enter_asks_again_for_a_list_that_could_not_be_read() {
+    let mut p = Page_::open(&day(), (104, 40));
+    p.app.lists.page = None;
+    let own = p.app.snap.sessions[0].clone();
+    assert!(p.app.open_page(&own));
+    let unread = NotRead {
+        why: "Update this one.".into(),
+        rev: Some(5),
+    };
+    p.app.list_came("l1", Err(unread), p.now);
+    p.has("Update this one. Enter tries again.");
+    p.key(KeyCode::Enter);
+    assert_eq!(p.app.lists_wanted(p.now), Some(Want::List("l1".into())));
 }
 
 /// Whatever the window's size and whatever is open: no panic, no row too wide, the bottom line last.
