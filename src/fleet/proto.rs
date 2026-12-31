@@ -314,6 +314,24 @@ pub struct Load {
     /// samples are in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// How quickly the machine starts a program; `None` from older agents and until measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starts: Option<Starts>,
+}
+
+/// How a machine responds, told by starting a program that does nothing a few times. The load doesn't
+/// say it: that counts whatever is ready to run at one moment, and is high on machines nobody waits for.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Starts {
+    /// Whoever uses the machine waits for it.
+    pub slow: bool,
+    /// Programs started a second, in round numbers; only when they are many.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_sec: Option<u32>,
+    /// The project that starts most of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// What uses a machine, averaged over the last `secs` seconds.
@@ -4345,6 +4363,11 @@ mod tests {
                         attached: false,
                         warning: Some("draws on the CPU".into()),
                     }],
+                }),
+                starts: Some(Starts {
+                    slow: true,
+                    per_sec: Some(620),
+                    project: Some("app".into()),
                 }),
             },
             sessions: vec![sample_session()],

@@ -125,7 +125,7 @@ shows its profile beside its machine ("laptop · Work").
 
 A tap on the title (`Live · 3/3 machines`) lists the machines with how much of each one's
 processor, memory and disk is in use. One under strain says why (`CPU busy`,
-`high load`, `memory low`, `disk low`) and what takes the most, and comes first; the limits are those of the
+[`slow to respond`](fleet.md#slow-to-respond), `memory low`, `disk low`) and what takes the most or makes it slow, and comes first; the limits are those of the
 machines screen of `pooltime view`. A tap on a machine shows what uses its processor and memory,
 averaged over the last minute, with the sessions behind it (a tap opens one), and what nobody needs
 any more. With less than half of the disk free it also says what takes the space: what pooltime

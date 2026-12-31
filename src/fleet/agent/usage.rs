@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::fleet::proto::{Usage, UsageGroup};
+use crate::fleet::proto::{Starts, Usage, UsageGroup};
 
 pub mod simulators;
+mod starts;
 use simulators::{Simulators, Users};
 
 pub const EVERY: Duration = Duration::from_secs(15);
@@ -703,6 +704,7 @@ pub struct Here {
 #[derive(Clone, Default)]
 pub struct Watch {
     latest: Arc<Mutex<Option<Usage>>>,
+    starts: Arc<Mutex<Option<Starts>>>,
     repos: Arc<Mutex<Vec<(String, PathBuf)>>>,
     /// `None` until the first listing.
     sessions: Arc<Mutex<Option<Here>>>,
@@ -741,12 +743,14 @@ impl Watch {
         };
         watch.set_repos(repos);
         let latest = Arc::downgrade(&watch.latest);
+        let starts = watch.starts.clone();
         let repos = watch.repos.clone();
         let (sessions, simulators) = (watch.sessions.clone(), watch.simulators.clone());
         let started = std::thread::Builder::new()
             .name("usage".into())
             .spawn(move || {
                 let mut meter = Meter::default();
+                let mut pace = starts::Pace::default();
                 let mut looker = platform::Looker::default();
                 let mut last: Option<(Instant, Option<u64>)> = None;
                 loop {
@@ -762,14 +766,19 @@ impl Watch {
                         }
                         s.users().clone()
                     };
+                    let elapsed = last.map_or(Duration::ZERO, |(t, _)| at.duration_since(t));
+                    let now_ms = crate::util::now_ms();
+                    let young = starts::young(&procs, &keys(&procs, &repos), now_ms);
+                    let pace = starts::time().and_then(|t| pace.add(t, elapsed, young));
+                    *starts.lock().unwrap_or_else(|e| e.into_inner()) = pace;
                     let mut usage = meter.add(
                         procs,
-                        last.map_or(Duration::ZERO, |(t, _)| at.duration_since(t)),
+                        elapsed,
                         total
                             .zip(last.and_then(|l| l.1))
                             .map(|(now, then)| now.saturating_sub(then)),
                         &repos,
-                        crate::util::now_ms(),
+                        now_ms,
                     );
                     if let Some(u) = &mut usage {
                         name_users(u, &users);
@@ -799,6 +808,12 @@ impl Watch {
     /// Who used each booted simulator.
     pub fn simulators(&self) -> Arc<Mutex<Simulators>> {
         self.simulators.clone()
+    }
+
+    /// How quickly this machine starts a program; `None` until measured.
+    pub fn starts(&self) -> Option<Starts> {
+        let starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
+        starts.clone()
     }
 
     /// With `secs` 0 until there is something to say.
