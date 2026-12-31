@@ -313,5 +313,7 @@ async function look() {
   }
   if (!gone && !['sent', 'over'].includes(drawn)) setTimeout(look, drawn === 'held' || drawn === 'sending' ? 500 : 2000);
 }
-look();
+// Only as the view opened it: another page could lay something over it, or lead the owner to it at the moment of a press.
+if (self === top && !opener) look();
+else lost();
 addEventListener('beforeunload', e => { if (drawn === 'open' && given.some(full)) e.preventDefault(); });

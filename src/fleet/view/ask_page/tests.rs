@@ -365,7 +365,8 @@ async fn nobody_without_the_key_or_from_elsewhere_sends_or_reads_anything() {
         .http
         .post(&url)
         .header("origin", "null")
-        .form(&[("answers", "1")])
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("answers=1")
         .send()
         .await;
     assert_eq!(form.unwrap().status(), 403);

@@ -24,7 +24,7 @@ One page, one way to send, three places a question can come from:
 | a session's open dialog | the session's machine (#691) | a reply with `dialog`, `answers` and `shown`: into that dialog or nowhere |
 | on a session's board (the try-out) | `board.json` | where the board names the dialog of a session in its profile: as above, straight to the session that asked. Else a message to the board's session |
 
-**It opens** by a key on the question in `pooltime view`, and by a click on the try-out's line "See 2 pictures, and what was said": its board names that
+**It opens** by `Ctrl+P` on the question in `pooltime view`, and by a click on the try-out's line "See 2 pictures, and what was said": its board names that
 file as the question's `page`, so the view opens its own page instead. The try-out needs no change. The terminal's own Cmd-click opens the file as today. With its assistant on the view's own computer that
 click is Claude Code's and opens the file as today; the key works there too.
 
@@ -39,7 +39,7 @@ click is Claude Code's and opens the file as today; the key works there too.
 
 An option with words or pictures added goes everywhere as words that begin with the option: "Yes, but …" never counts as a plain yes.
 
-**A message to the board's session is made by the view** from what the owner saw: `Q29: `, the option or their words, and the question in quotes. The number has to be
+**A message to the board's session is made by the view** from what the owner saw: `Q29: `, the option or their words, and `(To the question: “…”)`. Its pictures go in the message itself. The number has to be
 letters and digits, at most 16; a question with another can't be answered here. Never the
 board's `send` or `own_words`, which could say something else. Which way an answer goes is settled when the page opens, and one that a dialog refuses never becomes a message.
 
@@ -77,7 +77,7 @@ terminal for it. A dialog and a board have no such mark, so a merge or a delete 
 
 | | The page says |
 |---|---|
-| answered elsewhere, taken back, its session gone | that it is over, with the answer where it is known. What was written stays, to copy |
+| answered elsewhere, taken back, its session gone | that it is over, with the answer where it is known (a list; of a dialog only that it isn't asked any more). What was written stays, to copy |
 | left open for hours | the same: it asks the view every 2 seconds. Nothing stale can be sent, as it is compared once more |
 | the view is gone | that it was closed. It asks no more, since another program could have the port by then. Words and pictures stay |
 | the session's machine is away | that the answer waits in `pooltime view` |
@@ -87,7 +87,7 @@ a picture is on its way, or something was written in the last 10 minutes. While 
 
 ## Limits
 
-8 pictures of 10 MB each, PNG, JPEG, GIF or WebP by their first bytes. They lie in the session's folder, as those from the phone do. A dialog with several questions is one page
+8 pictures of 10 MB each and 40 MB together, PNG, JPEG, GIF or WebP by their first bytes. They lie in the session's folder, as those from the phone do. A dialog with several questions is one page
 and one press, with an answer to each. One with previews is answered in its session. Logs have what became of an answer, never words, pictures, ticket or key.
 
 ## Ways not taken
