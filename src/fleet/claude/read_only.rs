@@ -23,6 +23,20 @@ const FLEET_TOOLS: [&str; 3] = ["list_show", "list_look", "list_setup"];
 /// more than that: who calls is told by the machine, as ever.
 pub const HEADER: &str = "x-pooltime-read-only";
 
+/// Never read, whatever the owner's own settings let sessions read: where keys and sign-ins are.
+const NOT_READ: [&str; 10] = [
+    "~/.*",
+    "~/.*/**",
+    "~/Library/**",
+    "**/.env*",
+    "**/*.env",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/id_rsa*",
+    "**/id_ed25519*",
+];
+
 const STRICT: &str = "--strict-mcp-config";
 /// The flags with a value that make it so.
 const VALUED: [&str; 6] = [
@@ -34,6 +48,8 @@ const VALUED: [&str; 6] = [
     "--settings",
 ];
 
+pub const REFUSES_REWIND: &str =
+    "the session is an assistant that can only read for now: it can't be rewound";
 pub const REFUSES_MOVE: &str =
     "the session is an assistant that can only read for now, and a move would undo that";
 
@@ -43,7 +59,7 @@ pub fn flags(name: &str, mut entry: Value) -> Vec<String> {
     let servers = json!({ "mcpServers": { name: entry } });
     let settings = json!({
         "enableAllProjectMcpServers": false,
-        "permissions": { "deny": ["Read(**/.env)", "Read(**/.env.*)"] },
+        "permissions": { "deny": NOT_READ.map(|p| format!("Read({p})")) },
     });
     let allowed = FLEET_TOOLS.map(|t| format!("mcp__{name}__{t}")).join(",");
     vec![

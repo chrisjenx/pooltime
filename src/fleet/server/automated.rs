@@ -263,7 +263,10 @@ impl Sweeper {
     /// Remove the sessions that are [`Sweeper::due`], one at a time.
     pub async fn sweep(&mut self, state: &FleetState, now_ms: u64) {
         self.observe(state, now_ms);
-        let kept = super::routes::setup::kept(state).await;
+        let Some(kept) = super::routes::setup::kept(state).await else {
+            tracing::warn!("no automated session is removed: an assistant's list can't be read");
+            return;
+        };
         let ids = self.ready.keys().filter(|id| !kept.contains(*id));
         let ids: Vec<String> = ids.cloned().collect();
         for id in ids {

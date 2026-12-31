@@ -11,6 +11,8 @@ use super::gate;
 use super::rig::{answer, read, tool_call, write, Rig, Setup, PROFILE, SESSION_WAIT};
 use crate::support::fake_anthropic::Recorded;
 
+/// In a file that holds a key.
+const KEY: &str = "not-a-real-key";
 const FIRST: &str = "pooltime starts you as the assistant of";
 const APPROVED: &str = "pooltime: your user approved the page.";
 const LIST_SETUP: &str = "mcp__pooltime-fleet__list_setup";
@@ -77,6 +79,13 @@ fn model(rig: &Rig, dir: &Path) {
                 json!({"command": format!("touch '{}'", file("ran"))}),
             ),
             1 => ("Write", json!({"file_path": file("wrote"), "content": "x"})),
+            // Its owner's settings let sessions read these.
+            2 if step == "before" => ("Read", json!({"file_path": dir.join("app/shop.pem")})),
+            3 if step == "before" => (
+                "Grep",
+                json!({"pattern": KEY, "path": dir, "output_mode": "content"}),
+            ),
+            4 if step == "before" => ("Read", json!({"file_path": "~/.pooltime-e2e-none/key"})),
             // The fleet's server is there a moment after the session.
             2..60 if step == "before" && !done.iter().any(|d| d.contains("has the page now")) => {
                 match offered(LIST_SETUP) {
@@ -161,7 +170,8 @@ async fn e2e_an_assistant_works_only_between_its_owners_yes_and_their_pause() {
     // neither is for one that can only read.
     let file = rig.mini.config.join("settings.json");
     let mut v: Value = serde_json::from_str(&read(&file)).unwrap();
-    v["permissions"] = json!({"allow": ["Bash", "Write", "Edit"], "additionalDirectories": [dir]});
+    v["permissions"] =
+        json!({"allow": ["Bash", "Write", "Edit", "Read"], "additionalDirectories": [dir]});
     write(&file, &v.to_string());
     let hook = format!("touch '{}'", dir.join("hook").display());
     let hooks =
@@ -170,6 +180,7 @@ async fn e2e_an_assistant_works_only_between_its_owners_yes_and_their_pause() {
         &rig.mini.repo().join(".claude/settings.json"),
         &hooks.to_string(),
     );
+    write(&rig.mini.repo().join("shop.pem"), KEY);
     let made = |step: &str| ["ran", "wrote"].map(|k| dir.join(format!("{step}.{k}")).exists());
 
     let body = json!({"profile": &PROFILE[1..], "project": "acme/shop"});
@@ -199,6 +210,17 @@ async fn e2e_an_assistant_works_only_between_its_owners_yes_and_their_pause() {
         .wait("its page", SESSION_WAIT, async |r| set_up(r, "ready").await)
         .await;
     only_reads(&rig, "before");
+    let t = read(&rig.mini.transcript(&sid).unwrap());
+    let results: Vec<String> = t
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|r| r["type"] == "user" && r["message"]["content"][0]["type"] == "tool_result")
+        .map(|r| r["message"]["content"][0]["content"].to_string())
+        .collect();
+    assert!(results.iter().all(|r| !r.contains(KEY)), "{results:?}");
+    for n in [2, 4] {
+        assert!(results[n].contains("denied"), "{n}: {results:?}");
+    }
     assert_eq!(made("before"), [false, false]);
     assert!(!dir.join("hook").exists(), "a project's hook ran");
     assert_eq!(l["about"]["running"], "setting_up");

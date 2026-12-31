@@ -3369,7 +3369,8 @@ already, or a fresh clone. When something keeps it from starting, no list stays 
 **Until you say yes it only reads**, and two things hold it to that, each by itself:
 
 - Its machine starts Claude Code with no tool but Read, Grep and Glob and the three below, without the project's settings, hooks and MCP
-  servers. That holds through a restart of the session and of the machine. A machine whose pooltime can't do this isn't asked to.
+  servers. It reads the project's folder, and beyond it only what your own settings let sessions read; never hidden folders of your home,
+  `~/Library`, `.env` files or files that hold keys. That holds through a restart of the session and of the machine. A machine whose pooltime can't do this isn't asked to.
 - The fleet server refuses that session all other tools of the `pooltime-fleet` MCP server.
 
 `list_look` tells it what GitHub has of the project (the last merges and releases, the rules of the main branch, what is open; read with the
@@ -3387,9 +3388,10 @@ from. Everything else starts at *ask me*; you can set any level on the page, but
 - **Turned off later**, it is held as when paused, for good. The list and the sessions it started stay, and those are yours. Setting one up
   again takes `keep`: `true` goes on with the list and the levels you had, `false` starts an empty one.
 
-A machine that is offline is asked again until it did it; `setup.waits` then says why it isn't done. The server refuses at once, but a
+A machine that is offline is asked again until it did it; `setup.waits` then says why it isn't done. Until an assistant that is off is held,
+its list can't be deleted, set up again or given to another session, unless its machine left the fleet. The server refuses at once, but a
 session that is already at work on a machine that can't be reached goes on there until it can. A session that can only read
-can't [move](#moving-a-session).
+can't [move](#moving-a-session) or be rewound.
 
 ### The page of a list
 

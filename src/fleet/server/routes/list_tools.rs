@@ -1040,7 +1040,7 @@ fn role(l: &Whole) -> Vec<String> {
         (false, "Sessions of your user's that you leave alone"),
     ] {
         let its = sessions.iter().filter(|s| s.watch == watch);
-        let names: Vec<_> = its.map(|s| format!("{} ({})", s.name, s.id)).collect();
+        let names: Vec<_> = its.map(|s| format!("{:?} ({})", s.name, s.id)).collect();
         if !names.is_empty() {
             out.push(format!("{what}: {}", names.join(", ")));
         }

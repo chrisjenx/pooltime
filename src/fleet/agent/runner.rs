@@ -4840,6 +4840,10 @@ async fn handle(
         } => {
             let mode = serde_json::from_value(serde_json::Value::String(mode.clone()))
                 .map_err(|_| anyhow!("unknown rewind mode {mode:?}"))?;
+            // Claude Code runs for it without the flags that hold the session.
+            if !dry_run && cli.only_reads(session_id).await? {
+                bail!(crate::fleet::claude::read_only::REFUSES_REWIND);
+            }
             let req = crate::fleet::rewind::RewindRequest {
                 message_uuid: message_uuid.clone(),
                 mode,

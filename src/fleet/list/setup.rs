@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::levels::{seen, Area, Level, Moved, Mover, NewStage};
-use super::work::{note, refuse, some, Done, New, MAX_LINE, MAX_NOTE, MAX_TITLE};
+use super::work::{note, refuse, some, Done, New, MAX_LINE, MAX_TITLE};
 use super::{LeftOut, Message, Running, Source, Stage, Who, Whole};
 
 /// What it found that it can put on the list, and sessions that it can name.
@@ -37,6 +37,12 @@ pub struct Setup {
     /// Its session is to be let work and told why: not done yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goes_on: Option<GoesOn>,
+    /// Its session was let work, or may have been, and its machine hasn't said since that it is held.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub let_work: bool,
+    /// It was turned off, and the sessions it started aren't given to the owner yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub frees: bool,
     /// The sessions it started, by the ids they keep.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub started: Vec<String>,
@@ -453,6 +459,7 @@ impl Whole {
             more: Map::new(),
         });
         s.goes_on = Some(GoesOn::Approved);
+        s.let_work = true;
         Ok(())
     }
 
@@ -471,9 +478,13 @@ impl Whole {
             (Running::SettingUp, _) => {
                 return refuse("it is being set up: say yes to its page, or turn it off")
             }
-            (_, Running::On) => s.goes_on = Some(GoesOn::Resumed),
+            (_, Running::On) => {
+                s.goes_on = Some(GoesOn::Resumed);
+                s.let_work = true;
+            }
             (_, Running::Paused | Running::Off) => s.goes_on = None,
         }
+        s.frees = to == Running::Off;
         self.about.running = to;
         Ok(())
     }
@@ -497,7 +508,12 @@ pub fn seen_sessions(sessions: Vec<(Who, bool, String)>) -> Done<Vec<Seen>> {
             Some(w) => seen("`why`", w, MAX_LINE)?,
             None => String::new(),
         };
-        let name: String = who.name.chars().take(MAX_NOTE).collect();
+        // Any session names itself.
+        let hidden = |c: char| c.is_control() || crate::fleet::proto::hides(c);
+        let mut name: String = who.name.chars().filter(|c| !hidden(*c)).collect();
+        if name.chars().count() > MAX_TITLE {
+            name = name.chars().take(MAX_TITLE - 1).chain(['…']).collect();
+        }
         out.push(Seen {
             id: who.id,
             name,

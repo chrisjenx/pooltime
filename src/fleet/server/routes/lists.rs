@@ -17,7 +17,7 @@ use crate::fleet::list::levels::{Area, Level, Said};
 use crate::fleet::list::takeover::Files;
 use crate::fleet::list::work::number;
 use crate::fleet::list::{About, Message, Running, Source, Whole, MAX_TEXT};
-use crate::fleet::proto::{capability, valid_github_project};
+use crate::fleet::proto::{capability, valid_github_project, FleetSession};
 use crate::fleet::server::auth::{Principal, Role};
 use crate::fleet::server::lists::{Head, ListError, ListStore, Wish};
 use crate::util::now_ms;
@@ -349,6 +349,7 @@ pub(super) async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let p = owner(&state, &headers)?;
     let its = id.clone();
+    let gone = setup::session_is_gone(&state, &id).await?;
     with(&state, move |l| {
         // Else its session would stay, able to do all, with no list that holds it.
         if let Ok((_, list)) = l.read(&its) {
@@ -356,6 +357,7 @@ pub(super) async fn delete(
                 let why = "its assistant is not turned off: do that first";
                 return Err(ListError::Bad(why.into()));
             }
+            setup::refuse_unheld(&list, gone)?;
         }
         l.delete(&its)
     })
@@ -395,19 +397,47 @@ pub(super) async fn set(
                 .ok_or_else(|| bad("no online machine has that session"))?,
         ),
     };
+    if let Some(s) = &session {
+        if s.info.read_only {
+            let why = "that session is an assistant that can only read: set one up instead";
+            return Err(bad(why));
+        }
+    }
+    // It goes on when the view that asks goes away.
+    finish(async move { set_now(&state, p, id, req, new_title, session).await }).await
+}
+
+/// Run `work` to its end, also when who asked for it is gone.
+pub(super) async fn finish<T: Send + 'static>(
+    work: impl std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    let failed = |e: tokio::task::JoinError| ListError::Failed(e.into());
+    tokio::spawn(work).await.map_err(failed)?
+}
+
+async fn set_now(
+    state: &Shared,
+    p: Principal,
+    id: String,
+    req: Set,
+    new_title: Option<String>,
+    session: Option<FleetSession>,
+) -> Result<Json<Value>, ApiError> {
+    let gone = setup::session_is_gone(state, &id).await?;
     let turned = req.running;
-    if turned == Some(Running::Off) && setup::drop_unapproved(&state, &id, &p.name).await? {
+    if turned == Some(Running::Off) && setup::drop_unapproved(state, &id, &p.name).await? {
         return Ok(Json(json!({ "dropped": true })));
     }
     let who = format!("view {}", p.name);
     let its = id.clone();
-    let ((), rev) = with(&state, move |l| {
+    let ((), rev) = with(state, move |l| {
         l.change(&its, (&who, "set"), now_ms(), |head, list| {
             if let Some(s) = session {
                 if list.about.setup.is_some() && list.about.running != Running::Off {
                     let why = "this list has an assistant that was set up: turn that off first";
                     return Err(ListError::Bad(why.into()));
                 }
+                setup::refuse_unheld(list, gone)?;
                 list.about.setup = None;
                 if s.info.profile.as_deref() != Some(head.profile.as_str()) {
                     let why = "that session belongs to another profile than the list";
@@ -427,9 +457,9 @@ pub(super) async fn set(
     let Some(to) = turned else {
         return Ok(Json(json!({ "rev": rev })));
     };
-    let done = setup::changed(&state, &id, rev).await;
+    let done = setup::changed(state, &id, rev).await;
     if to == Running::Off {
-        setup::let_go(&state, &id).await;
+        setup::let_go(state, &id).await;
     }
     Ok(Json(done))
 }

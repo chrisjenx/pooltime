@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use super::fleet_mcp::{find_session, split_project, text, tool_error, REMOTE};
 use super::list_tools::{ago, mask, read, tool, Assistant};
-use super::lists::{bad, owner, title, with};
+use super::lists::{bad, finish, owner, title, with};
 use super::{words, ApiError, Shared, StartOrigin, StartRequest, CLONE_WAIT};
 use crate::fleet::claude::peek::redact;
 use crate::fleet::claude::read_only::HEADER;
@@ -264,6 +264,13 @@ pub(super) async fn call(
                     Ok((who, s.watch, s.why))
                 };
                 let named = named.into_iter().map(one).collect::<Result<_, _>>()?;
+                let its = split_project(&a.project)?.0.to_lowercase();
+                let its = format!("https://github.com/{its}/");
+                let links = page.found.iter().filter_map(|f| f.link.as_deref());
+                let other = |l: &str| !l.trim().to_lowercase().starts_with(&its);
+                if let Some(l) = links.into_iter().find(|l| other(l)) {
+                    return Err(format!("{l:?} is no issue or pull request of this project"));
+                }
                 Ok((page, seen_sessions(named)?))
             });
             match page {
@@ -541,8 +548,7 @@ pub(super) async fn start(
     remote_only(&state, req.machine.as_deref())?;
     // It goes on when the view that asks goes away.
     let work = async move { begin(&state, req, repo, subdir, p.name).await };
-    let failed = |e: tokio::task::JoinError| ListError::Failed(e.into());
-    Ok(Json(tokio::spawn(work).await.map_err(failed)??))
+    Ok(Json(finish(work).await?))
 }
 
 /// It runs only where nobody closes the lid.
@@ -581,8 +587,15 @@ async fn begin(
     let title = title(req.title.as_deref().unwrap_or(&short))?;
     let who = format!("view {view}");
     let (profile, its, w) = (req.profile.clone(), project.clone(), who.clone());
+    let before = with(state, |l| l.all()).await?;
+    let before = (before.into_iter()).find(|(h, _)| h.profile == profile && h.project == its);
+    let gone = match before {
+        Some((head, _)) => session_is_gone(state, &head.id).await?,
+        None => false,
+    };
+    let began = now_ms();
     let (id, undo, old) = with(state, move |l| {
-        let now = now_ms();
+        let now = began;
         let all = l.all()?;
         let there = all.into_iter().find(|(h, _)| h.profile == profile && h.project == its);
         let Some((head, _)) = there else {
@@ -597,6 +610,7 @@ async fn begin(
         let taken = |why: &str| Err(ListError::Bad(why.into()));
         let begun = l.change(&head.id, (&w, "began a set-up"), now, |head, list| {
             let mut made = false;
+            refuse_unheld(list, gone)?;
             match (list.about.running, &list.about.setup) {
                 (Running::On | Running::Paused, _) => return Err(ListError::Taken),
                 (Running::SettingUp, Some(_)) if !req.again => {
@@ -649,13 +663,19 @@ async fn begin(
         Err(e) => {
             let gone = id.clone();
             let back = with(state, move |l| match undo {
-                Undo::Delete => l.delete(&gone),
+                Undo::Delete => match its_attempt(&l.read(&gone)?.1, began) {
+                    true => l.delete(&gone),
+                    false => Ok(()),
+                },
                 Undo::Restore(was) => l
                     .change(
                         &gone,
                         (&who, "a set-up did not start"),
                         now_ms(),
                         |head, list| {
+                            if !its_attempt(list, began) {
+                                return Ok(());
+                            }
                             let (old, whole) = *was;
                             // Its session is gone: only starting again helps.
                             head.machine = old.machine;
@@ -679,7 +699,7 @@ async fn begin(
             now_ms(),
             |head, list| {
                 // Turned off meanwhile.
-                if !list.is_set_up_now() || list.about.assistant.is_some() {
+                if !its_attempt(list, began) {
                     return Err(ListError::Unknown);
                 }
                 head.machine = Some(on);
@@ -694,6 +714,13 @@ async fn begin(
     }
     tracing::info!(%view, list = %id, %machine, session = %session, "an assistant is being set up");
     Ok(json!({ "id": id, "machine": machine, "session": session }))
+}
+
+/// Whether the list still waits for the session of the set-up that began at `began`.
+fn its_attempt(list: &Whole, began: u64) -> bool {
+    let its = |s: &Setup| s.started_at == began;
+    let waits = list.is_set_up_now() && list.about.assistant.is_none();
+    waits && list.about.setup.as_ref().is_some_and(its)
 }
 
 /// Start the session that reads: its machine and id.
@@ -761,8 +788,17 @@ pub(super) async fn approve(
     Json(req): Json<Yes>,
 ) -> Result<Json<Value>, ApiError> {
     let p = owner(&state, &headers)?;
-    let (list, view) = (id.clone(), p.name.clone());
-    let ((), rev) = with(&state, move |l| {
+    finish(async move { approve_now(&state, p.name, id, req).await }).await
+}
+
+async fn approve_now(
+    state: &Shared,
+    by: String,
+    id: String,
+    req: Yes,
+) -> Result<Json<Value>, ApiError> {
+    let (list, view) = (id.clone(), by.clone());
+    let ((), rev) = with(state, move |l| {
         let who = format!("view {view}");
         l.change(
             &list,
@@ -778,8 +814,8 @@ pub(super) async fn approve(
         )
     })
     .await?;
-    tracing::info!(view = %p.name, list = %id, "an assistant was approved");
-    Ok(Json(changed(&state, &id, rev).await))
+    tracing::info!(view = %by, list = %id, "an assistant was approved");
+    Ok(Json(changed(state, &id, rev).await))
 }
 
 #[derive(Deserialize)]
@@ -802,10 +838,19 @@ pub(super) async fn wrong(
     if req.send_id.is_empty() || req.send_id.len() > 128 {
         return Err(bad("send_id has 1 to 128 characters"));
     }
+    finish(async move { wrong_now(&state, p.name, id, req).await }).await
+}
+
+async fn wrong_now(
+    state: &Shared,
+    view: String,
+    id: String,
+    req: Wrong,
+) -> Result<Json<Value>, ApiError> {
     let list = id.clone();
-    let key = format!("view:{}:{}", p.name, req.send_id);
-    let ((head, about), rev) = with(&state, move |l| {
-        let who = format!("view {}", p.name);
+    let key = format!("view:{view}:{}", req.send_id);
+    let ((head, about), rev) = with(state, move |l| {
+        let who = format!("view {view}");
         l.change(
             &list,
             (&who, "said what is wrong"),
@@ -820,8 +865,8 @@ pub(super) async fn wrong(
     .await?;
     let told = async {
         let id = about.assistant.as_deref().ok_or("it has no session")?;
-        let row = its_row(&state, &head, id).map_err(Missing::words)?;
-        reply(&state, &row, WRONG).await
+        let row = its_row(state, &head, id).map_err(Missing::words)?;
+        reply(state, &row, WRONG).await
     };
     let mut v = json!({ "rev": rev });
     if let Err(why) = told.await {
@@ -834,7 +879,7 @@ pub(super) async fn wrong(
 /// The answer to a change after which the session has to be let work, or held.
 pub(super) async fn changed(state: &Shared, id: &str, rev: u64) -> Value {
     let mut v = json!({ "rev": rev });
-    if let Err(why) = settle(state, id).await {
+    if let Err(why) = settle(state, id, true).await {
         v["waits"] = json!(why);
     }
     v
@@ -887,13 +932,21 @@ pub(super) async fn let_go(state: &Shared, id: &str) {
     let Ok((_, whole)) = with(state, move |l| l.read(&list)).await else {
         return;
     };
+    let mut done = true;
     for s in whole.its_sessions() {
         if state.registry().automated(&s).is_none() {
             continue;
         }
         if let Err(e) = state.tag_by_owner(&s, false) {
             tracing::warn!(session = %s, "a session of an assistant that is off keeps its tag: {e:#}");
+            done = false;
         }
+    }
+    if done {
+        note(state, id, "gave its sessions to the owner", |s, _| {
+            s.frees = false
+        })
+        .await;
     }
 }
 
@@ -971,7 +1024,81 @@ fn due(about: &About, row: &FleetSession) -> Option<Option<&'static str>> {
             Some(GoesOn::Resumed) => Some(Some(RESUMED)),
             None => row.info.read_only.then_some(None),
         },
-        _ => (!row.info.read_only).then_some(None),
+        // Its last report can be older than what it was let do.
+        _ => (setup.let_work || !row.info.read_only).then_some(None),
+    }
+}
+
+/// Whether the session has to be let work or held whatever its machine last reported.
+fn is_certain(about: &About) -> bool {
+    let certain = |s: &Setup| match about.running {
+        Running::On => s.goes_on.is_some(),
+        _ => s.let_work,
+    };
+    about.setup.as_ref().is_some_and(certain)
+}
+
+/// Whether the session of list `id` is gone for good: from a machine that is up, or with its machine.
+pub(super) async fn session_is_gone(state: &Shared, id: &str) -> Result<bool, ApiError> {
+    let list = id.to_owned();
+    let (head, whole) = with(state, move |l| l.read(&list)).await?;
+    let Some(assistant) = whole.about.assistant else {
+        return Ok(true);
+    };
+    Ok(match its_row(state, &head, &assistant) {
+        Ok(_) => false,
+        Err(Missing::Gone) => true,
+        Err(Missing::Away) => {
+            let known = state
+                .auth
+                .active_names(crate::fleet::server::auth::Role::Machine);
+            let on = state.registry().moved_to(&assistant).map(str::to_owned);
+            let on = on.or(head.machine);
+            // Its token was taken back, so it isn't a machine of the fleet any more.
+            on.is_some_and(|m| {
+                known.is_ok_and(|k| {
+                    !k.contains(&m) && !k.iter().any(|now| state.auth.was_named(now, &m))
+                })
+            })
+        }
+    })
+}
+
+/// Refused as long as the list alone holds a session that can still work: without it nothing would.
+pub(super) fn refuse_unheld(list: &Whole, gone: bool) -> Result<(), ListError> {
+    match list.about.setup.as_ref().is_some_and(|s| s.let_work) && !gone {
+        true if list.about.running == Running::Off => Err(ListError::Bad(
+            "its assistant is off, but its machine hasn't stopped it yet: try again once that is \
+             reachable, or take the machine out of the fleet"
+                .into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Note something of how the list was set up; not when that can't be written, which is tried again.
+async fn note(
+    state: &Shared,
+    id: &str,
+    what: &'static str,
+    set: impl FnOnce(&mut Setup, Running) + Send + 'static,
+) -> bool {
+    let list = id.to_owned();
+    let noted = with(state, move |l| {
+        l.change(&list, ("server", what), now_ms(), |_, l| {
+            let running = l.about.running;
+            if let Some(s) = &mut l.about.setup {
+                set(s, running);
+            }
+            Ok(())
+        })
+    });
+    match noted.await {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(list = %id, "not noted that the server {what}: {}", e.message());
+            false
+        }
     }
 }
 
@@ -983,66 +1110,98 @@ struct Waits {
 }
 
 static WAITS: LazyLock<Mutex<HashMap<String, Waits>>> = LazyLock::new(Default::default);
-/// The lists that are being seen to.
-static BUSY: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+/// The lists that are being seen to, and whether the owner changed one meanwhile.
+static BUSY: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
 
 fn waiting() -> std::sync::MutexGuard<'static, HashMap<String, Waits>> {
     WAITS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn busy() -> std::sync::MutexGuard<'static, HashMap<String, bool>> {
+    BUSY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One at a time sees to a list.
 struct Turn(String);
 
 impl Turn {
-    fn take(id: &str) -> Option<Turn> {
-        let mut busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
-        busy.insert(id.to_owned()).then(|| Turn(id.to_owned()))
+    /// `None` while another does; with `changed` that one looks again before it ends.
+    fn take(id: &str, changed: bool) -> Option<Turn> {
+        let mut busy = busy();
+        match busy.get_mut(id) {
+            Some(again) => {
+                *again |= changed;
+                None
+            }
+            None => {
+                busy.insert(id.to_owned(), false);
+                Some(Turn(id.to_owned()))
+            }
+        }
+    }
+
+    /// The turn again, when the list was changed since it was taken; else it is over.
+    fn again(mut self) -> Option<Turn> {
+        let mut busy = busy();
+        match busy.get_mut(&self.0) {
+            Some(again) if *again => {
+                *again = false;
+                drop(busy);
+                Some(self)
+            }
+            _ => {
+                busy.remove(&std::mem::take(&mut self.0));
+                drop(busy);
+                None
+            }
+        }
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        BUSY.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.0);
+        // Over already ([`Turn::again`]), it can be another's by now.
+        if !self.0.is_empty() {
+            busy().remove(&self.0);
+        }
     }
 }
 
 /// See to it that the session of list `id`'s assistant can work while the list is `on`, and else only
-/// read. Fails with why that isn't so yet; then it is tried again ([`spawn`]).
-pub(super) async fn settle(state: &Shared, id: &str) -> Result<(), String> {
-    let Some(_turn) = Turn::take(id) else {
+/// read. Fails with why that isn't so yet; then it is tried again ([`spawn`]). `changed`: its owner just
+/// decided that.
+pub(super) async fn settle(state: &Shared, id: &str, changed: bool) -> Result<(), String> {
+    let Some(mut turn) = Turn::take(id, changed) else {
         return Err("it is being seen to".into());
     };
-    let done = settle_now(state, id).await;
-    let mut waiting = waiting();
-    let tries = waiting.get(id).map_or(0, |w| w.tries);
-    match &done {
-        // Its machine says so with its next report.
-        Ok(true) => {
-            waiting.insert(
-                id.to_owned(),
-                Waits {
-                    why: String::new(),
-                    tries: 0,
-                    next: Instant::now() + REPORTED,
-                },
-            );
-        }
-        Ok(false) => drop(waiting.remove(id)),
-        Err(why) => {
-            let next = Duration::from_secs(5 << tries.min(7)).min(RETRY_AT_MOST);
-            tracing::info!(list = %id, "what an assistant can do is not as decided yet: {why}");
-            waiting.insert(
-                id.to_owned(),
-                Waits {
-                    why: why.clone(),
-                    tries: tries + 1,
-                    next: Instant::now() + next,
-                },
-            );
+    loop {
+        let done = settle_now(state, id).await;
+        note_wait(id, &done);
+        match turn.again() {
+            Some(t) => turn = t,
+            None => return done.map(drop),
         }
     }
-    done.map(drop)
+}
+
+fn note_wait(id: &str, done: &Result<bool, String>) {
+    let mut waiting = waiting();
+    let tries = waiting.get(id).map_or(0, |w| w.tries);
+    let (why, tries, next) = match done {
+        // Its machine says so with its next report.
+        Ok(true) => (String::new(), 0, REPORTED),
+        Ok(false) => {
+            waiting.remove(id);
+            return;
+        }
+        Err(why) => {
+            tracing::info!(list = %id, "what an assistant can do is not as decided yet: {why}");
+            let next = Duration::from_secs(5 << tries.min(7)).min(RETRY_AT_MOST);
+            (why.clone(), tries + 1, next)
+        }
+    };
+    let next = Instant::now() + next;
+    waiting.insert(id.to_owned(), Waits { why, tries, next });
 }
 
 /// Whether anything was changed.
@@ -1087,20 +1246,23 @@ async fn settle_now(state: &Shared, id: &str) -> Result<bool, String> {
         words::went(state, told, false).await;
         return Err(why);
     }
-    if let Some(said) = about.setup.as_ref().and_then(|s| s.goes_on) {
-        let list = id.to_owned();
-        let noted = with(state, move |l| {
-            l.change(&list, ("server", "let it work"), now_ms(), |_, l| {
-                // Not one that the owner decided since.
-                if let Some(s) = l.about.setup.as_mut().filter(|s| s.goes_on == Some(said)) {
-                    s.goes_on = None;
-                }
-                Ok(())
-            })
-        });
-        noted.await.map_err(|e| e.message().to_owned())?;
+    let (was_on, said) = (
+        about.running == Running::On,
+        about.setup.as_ref().and_then(|s| s.goes_on),
+    );
+    let noted = note(state, id, "saw to its session", move |s, running| {
+        // Not what the owner decided since.
+        if was_on && s.goes_on == said {
+            s.goes_on = None;
+        }
+        if !was_on && running != Running::On {
+            s.let_work = false;
+        }
+    });
+    match noted.await {
+        true => Ok(true),
+        false => Err("the fleet server can't note it".into()),
     }
-    Ok(true)
 }
 
 /// Tell the assistant `text` as pooltime, starting it when it sleeps.
@@ -1141,16 +1303,36 @@ async fn set_up(state: &Shared) -> Vec<(Head, About)> {
 async fn see_to_all(state: &Arc<FleetState>) {
     for (head, about) in set_up(state).await {
         let id = about.assistant.as_deref().unwrap_or_default();
-        let is_due = its_row(state, &head, id).is_ok_and(|row| due(&about, &row).is_some());
-        let later = waiting()
-            .get(&head.id)
-            .is_some_and(|w| Instant::now() < w.next);
+        if about.setup.as_ref().is_some_and(|s| s.frees) {
+            let_go(state, &head.id).await;
+        }
+        let certain = is_certain(&about);
+        let is_due = match its_row(state, &head, id) {
+            Ok(row) => due(&about, &row).is_some(),
+            Err(Missing::Away) if certain => {
+                // Done as soon as it is back.
+                let (why, next) = (Missing::Away.words().into(), Instant::now());
+                waiting().insert(
+                    head.id,
+                    Waits {
+                        why,
+                        tries: 0,
+                        next,
+                    },
+                );
+                continue;
+            }
+            Err(_) => false,
+        };
+        // A report that is still to come tells nothing about what is certain.
+        let later = |w: &Waits| Instant::now() < w.next && !(certain && w.why.is_empty());
+        let later = waiting().get(&head.id).is_some_and(later);
         if !is_due {
             waiting().remove(&head.id);
         } else if !later {
             let (state, id) = (state.clone(), head.id);
             // One slow machine holds up no other.
-            tokio::spawn(async move { settle(&state, &id).await });
+            tokio::spawn(async move { settle(&state, &id, false).await });
         }
     }
 }
@@ -1169,27 +1351,28 @@ pub(in crate::fleet::server) fn spawn(state: &Arc<FleetState>) {
 
 /// The sessions that the server doesn't remove by itself: those of assistants that are paused, or that ask
 /// their owner before they remove one.
-pub(in crate::fleet::server) async fn kept(state: &FleetState) -> HashSet<String> {
+///
+/// `None`: that can't be told now.
+pub(in crate::fleet::server) async fn kept(state: &FleetState) -> Option<HashSet<String>> {
     if state.lists.is_none() {
-        return HashSet::new();
+        return Some(HashSet::new());
     }
     let read = with(state, |l| {
         let mut out = HashSet::new();
         for (head, about) in l.all()? {
-            if !matches!(about.running, Running::On | Running::Paused) {
+            let frees = about.setup.as_ref().is_some_and(|s| s.frees);
+            if !frees && !matches!(about.running, Running::On | Running::Paused) {
                 continue;
             }
-            // One that can't be read hides no other.
-            let Ok((_, whole)) = l.read(&head.id) else {
-                continue;
-            };
-            if about.running == Running::Paused || whole.level(Area::Cleanup) == Level::Ask {
+            let (_, whole) = l.read(&head.id)?;
+            let asks = whole.level(Area::Cleanup) == Level::Ask;
+            if frees || about.running == Running::Paused || asks {
                 out.extend(whole.its_sessions());
             }
         }
         Ok(out)
     });
-    read.await.unwrap_or_default()
+    read.await.ok()
 }
 
 /// `id` was started by the assistant `who`.

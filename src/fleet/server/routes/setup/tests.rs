@@ -19,6 +19,10 @@ struct Mini {
     seen: Vec<Command>,
     /// It fails them all with this.
     fails: Option<&'static str>,
+    /// How long each takes.
+    takes: Duration,
+    /// It is switched off.
+    away: bool,
 }
 
 impl Mini {
@@ -164,8 +168,12 @@ fn page() -> Value {
 
 impl Rig {
     async fn new() -> Rig {
+        Rig::whose_machines_are_missed_after(Duration::from_secs(3600)).await
+    }
+
+    async fn whose_machines_are_missed_after(stale_after: Duration) -> Rig {
         let dir = tempfile::tempdir().unwrap();
-        let state = server(dir.path(), Duration::from_secs(3600));
+        let state = server(dir.path(), stale_after);
         let mini = Arc::new(Mutex::new(Mini {
             sessions: vec![session("own1", false)],
             ..Mini::default()
@@ -182,9 +190,21 @@ impl Rig {
         let agent = tokio::spawn({
             let (state, mini) = (state.clone(), mini.clone());
             async move {
+                let mut last = Instant::now();
                 loop {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    if mini.lock().unwrap().away {
+                        continue;
+                    }
+                    if last.elapsed() > stale_after / 5 {
+                        last = Instant::now();
+                        let sessions = mini.lock().unwrap().sessions.clone();
+                        report(&state, "mini", MachineLocation::Remote, sessions);
+                    }
                     let commands = state.registry().take_commands("mini");
                     for q in commands {
+                        let takes = mini.lock().unwrap().takes;
+                        tokio::time::sleep(takes).await;
                         let (done, sessions) = {
                             let mut m = mini.lock().unwrap();
                             (m.take(q.command), m.sessions.clone())
@@ -192,7 +212,6 @@ impl Rig {
                         report(&state, "mini", MachineLocation::Remote, sessions);
                         state.complete("mini", &q.id, done);
                     }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             }
         });
@@ -426,7 +445,7 @@ async fn an_assistant_is_set_up_paused_and_turned_off() {
     assert_eq!(rig.read_only(&s), Some(true));
     let no = rig.tool(&s, false, "fleet_start", start.clone()).await;
     assert!(no.unwrap_err().contains("paused"));
-    assert!(kept(&rig.state).await.contains(&worker.session_id));
+    assert!(kept(&rig.state).await.unwrap().contains(&worker.session_id));
     assert_eq!(rig.turn(&id, "on").await.0, 200);
     assert_eq!(rig.read_only(&s), Some(false));
     assert_eq!(rig.seen().last().and_then(say).as_deref(), Some(RESUMED));
@@ -632,7 +651,7 @@ async fn the_sessions_of_a_paused_assistant_are_not_swept_away() {
         .session_id
         .clone();
     assert!(
-        !kept(&rig.state).await.contains(&worker),
+        !kept(&rig.state).await.unwrap().contains(&worker),
         "it cleans up itself"
     );
     let done = {
@@ -655,5 +674,128 @@ async fn the_sessions_of_a_paused_assistant_are_not_swept_away() {
             sweeper.sweep(&rig.state, at).await;
         }
         assert_eq!(rig.seen().iter().any(removes), goes, "{to}");
+    }
+}
+
+/// Turned off while its machine can't do it, nothing lets go of it before it is held.
+#[tokio::test]
+async fn one_that_is_off_and_not_held_yet_is_not_forgotten() {
+    let rig = Rig::new().await;
+    let (id, s) = rig.approved().await;
+    rig.mini.lock().unwrap().fails = Some("busy");
+    assert_eq!(rig.turn(&id, "off").await.1["waits"], "busy");
+    // Even if its machine said before that it only reads.
+    let mut stale = rig.mini.lock().unwrap().sessions.clone();
+    stale.iter_mut().for_each(|i| i.read_only = true);
+    report(&rig.state, "mini", MachineLocation::Remote, stale);
+    let at = format!("/lists/{id}");
+    let by_hand = json!({"assistant": "own1"});
+    let refused = async || {
+        [
+            rig.view("DELETE", &at, json!({})).await,
+            rig.begin(json!({"keep": true})).await,
+            rig.begin(json!({"keep": false})).await,
+            rig.view("POST", &at, json!({"assistant": "own1"})).await,
+        ]
+    };
+    for (status, v) in refused().await {
+        assert_eq!(status, 400, "{v}");
+    }
+    rig.mini.lock().unwrap().fails = None;
+    let now = rig.mini.lock().unwrap().sessions.clone();
+    let mut own = now.clone();
+    own.iter_mut().for_each(|i| i.read_only = i.session_id == s);
+    report(&rig.state, "mini", MachineLocation::Remote, own);
+    assert_eq!(rig.read_only(&s), Some(false));
+    for _ in 0..300 {
+        waiting().remove(&id);
+        see_to_all(&rig.state).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if rig.read_only(&s) == Some(true) {
+            break;
+        }
+    }
+    assert_eq!(rig.read_only(&s), Some(true));
+    // One that only reads is made nobody's assistant by hand.
+    let held = rig.view("POST", &at, json!({"assistant": s})).await;
+    assert_eq!(held.0, 400, "{held:?}");
+    for _ in 0..300 {
+        if rig.view("POST", &at, by_hand.clone()).await.0 == 200 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("it is held, and still not let go");
+}
+
+#[tokio::test]
+async fn a_pause_that_crosses_the_yes_holds_it() {
+    let rig = Rig::new().await;
+    let (id, s) = rig.proposed().await;
+    let shown = rig.list(&id).await["setup"]["page"].clone();
+    rig.mini.lock().unwrap().takes = Duration::from_millis(200);
+    let pause = async {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        rig.turn(&id, "paused").await
+    };
+    let (yes, pause) = tokio::join!(rig.yes(&id, &shown), pause);
+    assert_eq!((yes.0, pause.0), (200, 200));
+    // Without another look.
+    let on = |c: &Command| match c {
+        Command::ReadOnly { on, .. } => Some(*on),
+        _ => None,
+    };
+    let sent: Vec<bool> = rig.seen().iter().filter_map(on).collect();
+    assert_eq!(sent, [false, true]);
+    assert_eq!(rig.read_only(&s), Some(true));
+}
+
+#[tokio::test]
+async fn that_its_machine_is_away_is_said_until_it_is_back() {
+    let rig = Rig::whose_machines_are_missed_after(Duration::from_millis(500)).await;
+    let (id, s) = rig.approved().await;
+    rig.mini.lock().unwrap().away = true;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let away = json!("its machine is offline");
+    assert_eq!(rig.turn(&id, "paused").await.1["waits"], away);
+    for _ in 0..3 {
+        see_to_all(&rig.state).await;
+        assert_eq!(rig.list(&id).await["setup"]["waits"], away);
+    }
+    rig.mini.lock().unwrap().away = false;
+    for _ in 0..300 {
+        see_to_all(&rig.state).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if rig.read_only(&s) == Some(true) {
+            return;
+        }
+    }
+    panic!("never held");
+}
+
+/// A name can neither hide something on the page nor be read as more than one.
+#[test]
+fn a_sessions_name_shows_as_it_is() {
+    let who = Who {
+        id: "x".into(),
+        name: format!("a\u{202e}b\u{200b}\n{}", "c".repeat(200)),
+        more: Default::default(),
+    };
+    let seen = seen_sessions(vec![(who, true, String::new())]).unwrap();
+    assert!(seen[0].name.starts_with("abcc") && seen[0].name.ends_with('…'));
+}
+
+#[tokio::test]
+async fn what_it_found_is_of_its_project() {
+    let rig = Rig::new().await;
+    let (_, s) = rig.started().await;
+    for (link, fine) in [
+        ("https://github.com/evil/shop/issues/1", false),
+        ("https://github.com.evil.example/acme/shop/", false),
+        ("https://github.com/Acme/Shop/issues/1", true),
+    ] {
+        let mut p = page();
+        p["found"][0]["link"] = json!(link);
+        assert_eq!(rig.tool(&s, true, PAGE, p).await.is_ok(), fine, "{link}");
     }
 }
