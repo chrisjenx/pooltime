@@ -525,13 +525,8 @@ pub(super) async fn call(
     };
     mask(&mut args);
     let here = state.snapshot();
-    let over = [
-        SessionState::Done,
-        SessionState::Failed,
-        SessionState::Stopped,
-    ];
     let there = (here.sessions.iter().chain(&here.offline_sessions))
-        .filter(|s| !over.contains(&s.info.state))
+        .filter(|s| !s.info.finished() && s.info.state != SessionState::Failed)
         .map(|s| s.info.session_id.clone())
         .collect();
     let look = Look {

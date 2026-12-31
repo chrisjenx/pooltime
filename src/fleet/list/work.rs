@@ -267,6 +267,7 @@ impl Whole {
             line_at: None,
             next: None,
             passed: Default::default(),
+            turned_down: Vec::new(),
             closed_at: None,
             dropped: false,
             by_owner: false,
@@ -444,8 +445,8 @@ impl Whole {
         Ok(n)
     }
 
-    /// Refused when request `n`, once it is of `kind`, would no longer go through a stage of the
-    /// owner's that it hasn't passed. The first kind it gets says what it is.
+    /// Refused when request `n`, once it is of `kind`, would no longer go through a stage that it
+    /// hasn't passed, and that is the owner's or has a check. The first kind it gets says what it is.
     fn keeps_their_stages(&self, n: u64, kind: Option<&str>) -> Done {
         let r = &self.requests[&n];
         let then = stages_for(&self.about.stages, kind);
@@ -455,14 +456,19 @@ impl Whole {
         };
         let goes = stages_for(&self.about.stages, r.kind.as_deref())
             .into_iter()
-            .filter(|s| s.group == Group::Yours && !r.passed.contains_key(&s.name))
+            .filter(|s| s.group == Group::Yours || s.check.is_some())
+            .filter(|s| !r.passed.contains_key(&s.name))
             .filter(|s| r.kind.is_some() || asked(s))
             .find(|s| !then.iter().any(|t| t.name == s.name));
         match goes {
             Some(s) => refuse(format!(
-                "as that kind R{n} would go past {:?}, which is the owner's. Ask them about that \
-                 stage with list_ask",
-                s.name
+                "as that kind R{n} would go past {:?}, which {}. If it was filed as the wrong kind, \
+                 ask the owner to drop it, and file it anew",
+                s.name,
+                match s.group {
+                    Group::Yours => "is the owner's",
+                    _ => "a check tells",
+                }
             )),
             None if r.kind.is_some() && kind.is_none() => {
                 refuse("a request that has a kind keeps one: give the other kind")
@@ -617,7 +623,7 @@ impl Whole {
             return refuse(format!("M{m} is no answer to R{n}: it is older"));
         }
         if let Some((q, at)) = self.turned_down(n, stage) {
-            if message.at <= at {
+            if message.at <= at && message.to != Some(q) {
                 return refuse(format!("M{m} is older than their answer to Q{q}, no yes"));
             }
         }
@@ -896,6 +902,14 @@ impl Whole {
             undid: now_undid,
             more: Map::new(),
         });
+        if let Some((r, stage)) = &its {
+            let no = self.turned_down(*r, stage).is_some();
+            let r = self.requests.get_mut(r).expect("it is open");
+            r.turned_down.retain(|s| s != stage);
+            if no {
+                r.turned_down.push(stage.clone());
+            }
+        }
         if let (Some((r, stage)), Some(label)) = (its, label) {
             if picked == yes && source == Source::Pressed {
                 let proof = format!("Q{n}: {label:?}");
@@ -1446,7 +1460,13 @@ mod tests {
         refused(l.close(&r, "x", Some("nothing"), 28), "your look");
         l.pass(&r, "building", "y", 29).unwrap();
         assert!(l.due(1, 30, |_| true).unwrap().contains("no question"));
-        // Nor does another kind get past them.
+        // Nor does another kind get past them, or past a check.
+        let code = request(&mut l, "Fence", "code");
+        let wording = Set {
+            kind: Some("wording".into()),
+            ..Set::default()
+        };
+        refused(l.set(&code, wording, None, 30), "a check tells");
         for kind in ["code", ""] {
             let kind = Set {
                 kind: Some(kind.into()),
@@ -1454,6 +1474,58 @@ mod tests {
             };
             refused(l.set(&r, kind, None, 30), "kind");
         }
+    }
+
+    /// A yes to a part doesn't outweigh the no to the whole.
+    #[test]
+    fn a_no_to_the_whole_holds_whatever_its_parts_passed() {
+        let mut l = list();
+        let r = request(&mut l, "Shop", "screen");
+        let part = New {
+            part_of: Some(r.clone()),
+            kind: Some("screen".into()),
+            ..new("Cart", "the cart")
+        };
+        l.add(part, None, Some("a part"), 12).unwrap();
+        l.mark(2, "your look", By::Owner, "Q".into(), None, 13);
+        l.pass("R2", "building", "x", 13).unwrap();
+        l.close("R2", "built", Some("nothing"), 14).unwrap();
+        assert!(l.stage(1).is_none(), "its part did it all");
+        let q = Ask {
+            request: Some(r.clone()),
+            stage: Some("your look".into()),
+            yes: Some(1),
+            ..ask("All like this?", &["Yes", "No"])
+        };
+        l.ask(q, 15).unwrap();
+        l.answer(1, Some(2), None, Source::Pressed, 16).unwrap();
+        assert_eq!(l.stage(1).unwrap().name, "your look");
+        l.answer(1, Some(1), None, Source::Pressed, 17).unwrap();
+        assert!(l.stage(1).is_none());
+        l.answer(1, Some(2), None, Source::Pressed, 18).unwrap();
+        l.tell(19);
+        refused(l.close(&r, "built", Some("nothing"), 20), "your look");
+    }
+
+    /// Their own words as the answer count where they agreed to that, and older ones don't.
+    #[test]
+    fn an_answer_in_words_passes_a_stage_that_takes_words() {
+        let mut l = list();
+        let r = request(&mut l, "Text", "wording");
+        let old = say(&mut l, "The new text is fine", 20, Source::Typed);
+        let q = Ask {
+            request: Some(r.clone()),
+            stage: Some("your word".into()),
+            yes: Some(1),
+            ..ask("This text?", &["Yes", "No"])
+        };
+        l.ask(q, 21).unwrap();
+        let yes = "Yes, take the new text";
+        l.answer(1, None, Some(yes), Source::Pressed, 22).unwrap();
+        let m = l.last.message;
+        let mut by = |m, said| l.pass_by_words(&r, "your word", &format!("M{m}"), said, 23);
+        refused(by(old, "the new text is fine"), "older than their answer");
+        by(m, "take the new text").unwrap();
     }
 
     #[test]

@@ -424,7 +424,7 @@ pub(super) fn follow(state: &FleetState, lists: &ListStore) -> Result<(), ListEr
         if to.is_none() || to == head.machine {
             continue;
         }
-        lists.change(
+        let moved = lists.change(
             &head.id,
             ("server", "moved"),
             crate::util::now_ms(),
@@ -435,7 +435,11 @@ pub(super) fn follow(state: &FleetState, lists: &ListStore) -> Result<(), ListEr
                 }
                 Ok(())
             },
-        )?;
+        );
+        // One that can't be read keeps no other from being followed.
+        if let Err(e) = moved {
+            tracing::warn!(list = %head.id, error = ?kind_of(&e), "a list did not follow its assistant");
+        }
     }
     Ok(())
 }

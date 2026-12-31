@@ -225,6 +225,9 @@ pub struct Request {
     /// What passed, by the name of the stage.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub passed: BTreeMap<String, Passed>,
+    /// The stages of the owner's that their last answer was no yes to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turned_down: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<u64>,
     /// It was closed without being done.
@@ -512,7 +515,8 @@ fn left<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Sta
 }
 
 /// What is left of `r` itself. What one of its parts got past, it did for the whole, unless a session
-/// is or was on the whole too: then that has work of its own.
+/// is or was on the whole too: then that has work of its own. Nor does a yes to a part outweigh the
+/// owner's no to the whole.
 fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
     let past = |s: &Stage| {
         parts.iter().any(|p| {
@@ -523,7 +527,7 @@ fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a 
     };
     let mut own = left(stages, r, parts);
     let worked = r.begun_at.is_some() || !r.who.is_empty();
-    own.retain(|s| worked || !past(s));
+    own.retain(|s| worked || r.turned_down.contains(&s.name) || !past(s));
     own
 }
 
@@ -606,6 +610,7 @@ mod tests {
             line_at: None,
             next: None,
             passed: passed.iter().map(by).collect(),
+            turned_down: Vec::new(),
             closed_at: None,
             dropped: false,
             by_owner: false,
