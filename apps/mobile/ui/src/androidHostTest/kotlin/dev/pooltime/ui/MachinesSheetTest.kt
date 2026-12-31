@@ -31,6 +31,7 @@ import dev.pooltime.core.proto.Resources
 import dev.pooltime.core.proto.RestartResult
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.Starts
 import dev.pooltime.core.proto.Usage
 import dev.pooltime.core.proto.UsageGroup
 import dev.pooltime.core.repo.ThemeMode
@@ -215,6 +216,19 @@ class MachinesSheetTest {
         // Its page, and not the list any more.
         rule.onAllNodesWithText("Fix the login screen").onFirst().assertIsDisplayed()
         rule.onAllNodesWithText("Map tiles offline").assertCountEquals(0)
+    }
+
+    private val slow = free.using(9.3, 140.0, 0.61, use("node", 3.1, 2.4)).let { it.copy(load = it.load.copy(starts = Starts(true, 620, "app"))) }
+
+    @Test
+    fun a_slow_machine_says_why_on_its_card_and_in_full_on_its_page() {
+        show(listOf(half, slow), ThemeMode.Dark)
+        open("slow")
+        rule.onNodeWithText("slow to respond", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("app starts 620 programs a second", useUnmergedTree = true).assertIsDisplayed()
+        detail("mini-3", "slow-detail")
+        rule.onNodeWithText("app starts 620 programs a second. They queue in macOS, not for cores.").assertIsDisplayed()
+        rule.onNodeWithText("52% · 9.3 of 18 cores · load\u00A0140").assertIsDisplayed()
     }
 
     @Test

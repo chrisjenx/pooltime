@@ -50,6 +50,11 @@
               "warning": "draws on the CPU"
             }
           ]
+        },
+        "starts": {
+          "slow": true,
+          "per_sec": 620,
+          "project": "app"
         }
       },
       "capabilities": [
