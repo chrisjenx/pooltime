@@ -2233,7 +2233,7 @@ class BoardViewModelTest {
         vm.yes("Q1")
         vm.leave()
         runCurrent()
-        assertEquals("Shop: cards didn't take it directly, so it goes through shop once mini-1 is back", vm.says("Q1"))
+        assertEquals("Shop: cards didn't take “Yes” directly, so it goes through shop once mini-1 is back", vm.says("Q1"))
         f.online = true
         f.push()
         assertEquals(listOf("a1 Yes", "s1 Q1: 1"), f.log.filter { "file" !in it })

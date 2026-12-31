@@ -56,7 +56,7 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
 /** Whom the answer to [item] goes to: the session that asks, or the one whose list it is on ([name]). */
 fun goesTo(item: BoardItem, name: String): String = if (item.answer?.straight == true) askerOf(item.question) else name
 
-private fun turnedAway(item: BoardItem, name: String): String = "${askerOf(item.question)} didn't take it directly, so it goes through $name"
+private fun turnedAway(item: BoardItem, name: String): String = "${askerOf(item.question)} didn't take ${quoted(item.answer?.label.orEmpty())} directly, so it goes through $name"
 
 /** Said of a question that its owner sees less of than the session wrote; null when all of it shows. */
 fun hiddenLine(q: BoardQuestion): String? = if (q.hides) "••• is a part that is hidden here" else null

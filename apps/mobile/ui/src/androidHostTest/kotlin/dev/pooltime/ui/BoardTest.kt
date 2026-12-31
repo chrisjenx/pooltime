@@ -1028,7 +1028,7 @@ class BoardTest {
         rule.onNodeWithTag(CHAT_TAB).performClick()
         until("turned away") { replies.size == 2 }
         rule.onNodeWithTag(FOR_YOU_TAB).performClick()
-        shown("Shop: cards didn't take it directly, so it goes through shop once mini-1 is back")
+        shown("Shop: cards didn't take “Yes” directly, so it goes through shop once mini-1 is back")
         shot("straight-through-$name")
     }
 
