@@ -1213,6 +1213,43 @@ fn notes_moved_into_an_archive_folder_move_on_the_other_machine_too() {
         );
     }
     assert_eq!(read(&mini.join("n7.md")), "note 7");
+    // And back out again.
+    for i in 0..7 {
+        std::fs::rename(
+            lap.join(format!("archive/n{i}.md")),
+            lap.join(format!("n{i}.md")),
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        pass(&f, &mut a);
+        pass(&f, &mut b);
+    }
+    for i in 0..7 {
+        assert!(!mini.join(format!("archive/n{i}.md")).exists(), "{i}");
+        assert_eq!(read(&mini.join(format!("n{i}.md"))), format!("note {i}"));
+    }
+}
+
+#[test]
+fn a_wiped_profile_does_not_take_a_one_note_memory_with_it() {
+    let f = fx();
+    let (mut a, mut b, [lap, mini]) = notes_on_both(&f, 1);
+    let c0 = f.homes[0].join(".claude-personal");
+    for n in ["a", "b", "c"] {
+        write(&c0.join(format!("rules/{n}.md")), n);
+    }
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    std::fs::remove_dir_all(c0.join("rules")).unwrap();
+    std::fs::remove_file(lap.join("n0.md")).unwrap();
+    let problems = pass_loose(&f, &mut a);
+    assert!(
+        problems.iter().any(|p| p.contains("app memory")),
+        "{problems:?}"
+    );
+    pass(&f, &mut b);
+    assert_eq!(read(&mini.join("n0.md")), "note 0");
 }
 
 #[test]
@@ -1281,12 +1318,15 @@ fn a_move_whose_copy_cannot_be_shared_keeps_the_original_elsewhere() {
     let f = fx();
     let (mut a, mut b, [lap, mini]) = notes_on_both(&f, 3);
     retire(&lap, 0..1);
-    // The copy never gets to the server.
-    let local = a.collect();
-    let idx = f.store.since(a.profile(), a.since(), 0).unwrap();
-    let changes = a.reconcile(&local, idx);
-    assert!(changes.iter().all(|c| !c.deleted), "{changes:?}");
-    a.finish(true, None);
+    // The copy never gets to the server, however many passes try.
+    for _ in 0..3 {
+        let local = a.collect();
+        let idx = f.store.since(a.profile(), a.since(), 0).unwrap();
+        let changes = a.reconcile(&local, idx);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert!(!changes[0].deleted);
+        a.finish(true, None);
+    }
     pass(&f, &mut b);
     assert_eq!(read(&mini.join("n0.md")), "note 0");
 }

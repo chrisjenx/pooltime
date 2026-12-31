@@ -1731,23 +1731,29 @@ impl Engine {
         for (_, _, r) in &dels {
             *per_root.entry(r.as_str()).or_default() += 1;
         }
-        let over: HashSet<String> = per_root
-            .iter()
-            .filter(|(r, n)| {
-                let had = self
-                    .state
-                    .files
-                    .iter()
-                    .filter(|(p, a)| !a.deleted && root_of(p) == **r)
-                    .count()
-                    - out.iter().filter(|(_, _, m)| m == *r).count();
-                **n > MAX_DELETES || (**n > 1 && *n * 4 > had)
-            })
-            .map(|(r, _)| guard_of(r).to_owned())
-            .collect();
-        let (mut held, mut spread): (Vec<_>, Vec<_>) = dels
-            .into_iter()
-            .partition(|(_, _, r)| !self.confirmed && over.contains(guard_of(r)));
+        let mut over = HashSet::new();
+        let mut emptied = HashSet::new();
+        for (r, n) in &per_root {
+            let had = self
+                .state
+                .files
+                .iter()
+                .filter(|(p, a)| !a.deleted && root_of(p) == *r)
+                .count()
+                - out.iter().filter(|(_, _, m)| m == r).count();
+            if *n > MAX_DELETES || (*n > 1 && n * 4 > had) {
+                over.insert(guard_of(r).to_owned());
+            }
+            if *n == had {
+                emptied.insert((*r).to_owned());
+            }
+        }
+        // A profile that lost much may have been wiped, its memory with it: a folder that lost
+        // its only file waits too.
+        let wiped = over.contains("config");
+        let (mut held, mut spread): (Vec<_>, Vec<_>) = dels.into_iter().partition(|(_, _, r)| {
+            !self.confirmed && (over.contains(guard_of(r)) || (wiped && emptied.contains(r)))
+        });
         if spread.len() > MAX_DELETES && !self.confirmed {
             held.append(&mut spread);
         }
@@ -1802,7 +1808,9 @@ impl Engine {
         for (p, l) in local {
             if let Some(c) = count.get_mut(&(root_of(p), l.sha256.as_str())) {
                 let agreed = self.state.files.get(p);
-                c.1 += usize::from(!agreed.is_some_and(|a| a.deleted));
+                // One where another was deleted before (a note back out of `archive/`) goes to
+                // the server; a kept one never does.
+                c.1 += usize::from(!agreed.is_some_and(|a| a.kept));
                 c.2 += usize::from(agreed.is_some_and(|a| !a.deleted && a.sha256 == l.sha256));
             }
         }

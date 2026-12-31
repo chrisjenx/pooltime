@@ -580,11 +580,34 @@ fn strong_value(v: &str) -> bool {
         || (v.len() >= 16 && upper && lower && digit)
 }
 
+/// Whether `label` is one word that a text lists secrets' names after (`secrets: …`): not a
+/// password's, which people make of words, nor a setting's (`jwt_secret`), which has a value.
+fn secret_word(label: &str) -> bool {
+    [
+        "secret",
+        "secrets",
+        "token",
+        "tokens",
+        "credential",
+        "credentials",
+    ]
+    .iter()
+    .any(|w| label.eq_ignore_ascii_case(w))
+}
+
+/// Where the line at byte `from` of `text` and the next one that isn't blank end.
+fn two_lines(text: &str, from: usize) -> usize {
+    let eol = |at: usize| text[at..].find('\n').map_or(text.len(), |n| at + n);
+    let end = eol(from);
+    let blank = text[end..].len() - text[end..].trim_start().len();
+    eol(end + blank)
+}
+
 /// Whether `v` is the name of a variable or CI secret (`APP_PROD_SERVICE_ACCOUNT_B64`), not a
 /// value: three or more parts in capitals, one of them a word such names are made of, and fewer
 /// than half of them ending in a digit or two (`B64`, `V2`). Strict, since what it takes for a
-/// name isn't looked at as a credential: a random value has digits all over, and a passphrase
-/// none of the words.
+/// name isn't looked at as a credential: a random value has digits all over. A passphrase can
+/// look like this, so it only counts after a [`secret_word`].
 fn names_a_secret(v: &str) -> bool {
     const WORDS: &[&str] = &[
         "KEY",
@@ -747,6 +770,9 @@ pub fn each_secret(
         }
         at(i)
     };
+    let offset = |w: &str| w.as_ptr() as usize - text.as_ptr() as usize;
+    // The words before this one were looked at behind a secret's name: never twice.
+    let mut looked = 0;
     for (i, w) in words.iter().copied().enumerate() {
         if w.contains("://") && text_url_password(w) && found("", w) {
             return Some("a password in a URL");
@@ -789,18 +815,27 @@ pub fn each_secret(
             .strip_suffix(':')
             .or_else(|| matches!(at(i + 1), ":" | "=").then_some(w));
         if let Some(n) = named.filter(|n| !n.is_empty()) {
-            let mut v = value_after(i + 1);
-            // Names of secrets listed after a colon (`CI secrets: APP_SIGNING_KEY_B64, …`) are no
-            // values: what counts is what follows them.
-            if w.ends_with(':') || at(i + 1) == ":" {
-                let mut next = i + 1;
-                while names_a_secret(v.trim_end_matches('.')) {
-                    while !std::ptr::eq(at(next), v) {
-                        next += 1;
+            let v = value_after(i + 1);
+            let colon = w.ends_with(':') || at(i + 1) == ":";
+            if colon && secret_word(n) && strong_value(v) && names_a_secret(v) {
+                // `CI secrets: APP_SIGNING_KEY_B64 - …` names one: the credential, if it is
+                // there too, is in the rest of that line or in the next.
+                let from = offset(v) + v.len();
+                let end = two_lines(text, from);
+                let mut j = looked.max(i + 1);
+                while j < words.len() && offset(words[j]) < end {
+                    let v = words[j];
+                    j += 1;
+                    if offset(v) >= from
+                        && strong_value(v)
+                        && !names_a_secret(v.trim_end_matches(['.', ':']))
+                        && found(n, v)
+                    {
+                        return Some("a credential value");
                     }
-                    next += 1;
-                    v = value_after(next);
                 }
+                looked = j;
+                continue;
             }
             if secret_key_name(n) && strong_value(v) && found(n, v) {
                 return Some("a credential value");
@@ -1109,7 +1144,9 @@ mod tests {
             "CI secrets: `APP_PROD_SERVICE_ACCOUNT_B64` = `Zq8Rt2Lm9Xw3Vb7Nk1Ps`",
             "CI secrets: `APP_PROD_SERVICE_ACCOUNT_B64`, `APP_PROD_API_KEY_V2`: Zq8Rt2Lm9Xw3Vb7Nk1Ps",
             "CI secrets: APP_PROD_SERVICE_ACCOUNT_B64=Zq8Rt2Lm9Xw3Vb7Nk1Ps",
-            // Capitals, digits and underscores, but no name.
+            // Capitals, digits and underscores, but no name, or not where one goes.
+            "password: MY_SUPER_SECRET_JWT_KEY1",
+            "jwt_secret: WINTER_TOKEN_HOUSE_X9",
             "secret: Q7ZK2_M9XW3_VB7NK_1PS4T",
             "token: K7QX2M9FJ4T8W3ZB",
             "secret: KEY_9F3K2_X7Q1Z_88B2C",
@@ -1119,6 +1156,42 @@ mod tests {
             "API_TOKEN=APP_PROD_SERVICE_ACCOUNT_B64",
         ] {
             assert!(text_has_secret(text).is_some(), "{text}");
+        }
+        for between in [
+            " ",
+            ", ",
+            " - ",
+            " -> ",
+            " → ",
+            " | ",
+            "|",
+            " / ",
+            " # ",
+            " == ",
+            " := ",
+            " => ",
+            " is ",
+            " set to ",
+            " and ",
+            " (staging) ",
+            " : value ",
+            "\n  value: ",
+            ". ",
+            "`. ",
+            "\n",
+            "\n\n- ",
+            ", APP_PROD_PROJECT_ID, APP_PROD_API_KEY_V2 - ",
+        ] {
+            let text =
+                format!("CI secrets: APP_PROD_SERVICE_ACCOUNT_B64{between}Zq8Rt2Lm9Xw3Vb7Nk1Ps");
+            assert!(text_has_secret(&text).is_some(), "{text}");
+        }
+        // Long lists of names take no time to speak of (quadratic: minutes).
+        for list in ["secret: A_B_KEY_V2 ", "secret : A_B_KEY_V2 : "] {
+            let list = list.repeat(20_000);
+            let start = std::time::Instant::now();
+            assert_eq!(text_has_secret(&list), None);
+            assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
         }
     }
 
