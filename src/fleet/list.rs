@@ -214,7 +214,7 @@ pub struct Passed {
     pub question: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<u64>,
-    /// For an approved script's word: what it was about ([`checks::Run::about`]).
+    /// For what a check said: what it was about, the links and which check ([`checks::Run::about`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
     /// The assistant decided it for the owner, within what they let it.

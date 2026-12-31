@@ -279,11 +279,12 @@ impl Whole {
         let told: Vec<_> = all
             .filter_map(|(n, r, s, fact)| {
                 let says = tells(fact, &on_github(r), said, repo)?;
-                Some((n, s.name.clone(), says))
+                Some((n, s.name.clone(), says, about(fact.id(), &r.links)))
             })
             .collect();
-        for (n, stage, says) in told {
+        for (n, stage, says, about) in told {
             self.checked(n, &stage, says, now);
+            self.is_of(n, &stage, about);
         }
     }
 
@@ -356,27 +357,37 @@ impl Whole {
         out
     }
 
-    /// Take back what a script said of other links than a request has now, or what another script of that
-    /// name said: it is run anew.
+    /// What an answer of the check `name` is about when a request links `links`: `None` for a script that
+    /// is approved no more.
+    fn about_now(&self, name: &str, links: &[String]) -> Option<String> {
+        let what = match Fact::of(name) {
+            Some(_) => name,
+            None => &self.about.checks.get(name)?.digest,
+        };
+        Some(about(what, links))
+    }
+
+    /// Take back what a check said of other links than a request has now, or what another script of that
+    /// name said: it is told anew.
     pub(super) fn forget_old_runs(&mut self) {
-        let (stages, checks) = (&self.about.stages, &self.about.checks);
-        for r in self.requests.values_mut().filter(|r| r.closed_at.is_none()) {
-            let links = &r.links;
+        let open: Vec<u64> = self.open_requests().map(|(n, _)| n).collect();
+        for n in open {
+            let r = &self.requests[&n];
+            let stages = self.about.stages.iter();
+            let now: BTreeMap<String, String> = stages
+                .filter_map(|s| {
+                    let its = self.about_now(s.check.as_deref()?, &r.links)?;
+                    Some((s.name.clone(), its))
+                })
+                .collect();
+            let r = self.requests.get_mut(&n).expect("it is open");
             r.passed.retain(|name, p| {
-                let stage = stages.iter().find(|s| s.name == *name);
-                let script = stage.and_then(|s| checks.get(s.check.as_ref()?));
-                let is = |c: &Check| p.about.as_ref() == Some(&about(&c.digest, links));
-                p.by != By::Check || script.is_none_or(is)
+                let is = |a: &String| p.about.as_ref() == Some(a);
+                p.by != By::Check || now.get(name).is_none_or(is)
             });
             r.waiting.retain(|name, w| {
-                let stage = stages.iter().find(|s| s.name == *name);
-                let script = stage.and_then(|s| checks.get(s.check.as_ref()?));
-                let is = |c: &Check| {
-                    w.about
-                        .as_ref()
-                        .is_none_or(|a| *a == about(&c.digest, links))
-                };
-                script.is_none_or(is)
+                let is = |a: &String| w.about.as_ref().is_none_or(|x| x == a);
+                now.get(name).is_none_or(is)
             });
         }
     }
@@ -397,15 +408,20 @@ impl Whole {
                 Says::Unknown(why) => Says::Unknown(by(why)),
             };
             self.checked(run.request, &run.stage, says, now);
-            let r = self.requests.get_mut(&run.request);
-            let passed = r.and_then(|r| r.passed.get_mut(&run.stage));
-            if let Some(p) = passed.filter(|p| p.by == By::Check) {
-                p.about = Some(run.about());
-            }
-            let r = self.requests.get_mut(&run.request);
-            if let Some(w) = r.and_then(|r| r.waiting.get_mut(&run.stage)) {
-                w.about = Some(run.about());
-            }
+            self.is_of(run.request, &run.stage, run.about());
+        }
+    }
+
+    /// Note that what stands there of the check of `stage` is `about` this.
+    fn is_of(&mut self, n: u64, stage: &str, about: String) {
+        let Some(r) = self.requests.get_mut(&n) else {
+            return;
+        };
+        if let Some(p) = r.passed.get_mut(stage).filter(|p| p.by == By::Check) {
+            p.about = Some(about.clone());
+        }
+        if let Some(w) = r.waiting.get_mut(stage) {
+            w.about = Some(about);
         }
     }
 
@@ -822,9 +838,9 @@ mod tests {
         assert!(l.runs().is_empty());
     }
 
-    /// Another kind is no way round a check for other links.
+    /// No check's pass outlives the links that it saw, and another kind is no way round it.
     #[test]
-    fn a_kind_takes_no_new_links_past_a_check() {
+    fn other_links_and_kinds_take_nothing_past_a_check() {
         let mut l = list();
         let stages = json!([
             {"name": "merged", "group": "moving", "check": "pr-merged", "kinds": ["code"]},
@@ -832,15 +848,26 @@ mod tests {
         ]);
         l.about.stages = serde_json::from_value(stages).unwrap();
         l.requests.get_mut(&1).unwrap().kind = Some("code".into());
-        pass(&mut l, "merged", By::Check);
-        let mut set = |v: Value| l.set("R1", serde_json::from_value(v).unwrap(), None, NOW);
-        let new = [link("pull", 8)];
-        let why = set(json!({"kind": "note", "links": new})).unwrap_err();
+        let v = json!({link("pull", 7): {"pull": true, "state": "merged"}});
+        let said = serde_json::from_value(v).unwrap();
+        l.see_facts(&said, "acme/shop", NOW);
+        assert_eq!(at(&l), Some("said"));
+        let set =
+            |l: &mut Whole, v: Value| l.set("R1", serde_json::from_value(v).unwrap(), None, NOW);
+        let why = set(&mut l, json!({"kind": "note"})).unwrap_err();
         assert!(why.contains("a check tells"), "{why}");
-        set(json!({"kind": "note"})).unwrap();
-        let why = set(json!({"links": new})).unwrap_err();
-        assert!(why.contains("keeps its links"), "{why}");
-        set(json!({"links": [link("pull", 7)]})).unwrap();
+        set(&mut l, json!({"links": [link("pull", 7)], "line": "x"})).unwrap();
+        assert_eq!(at(&l), Some("said"), "the same links");
+        set(&mut l, json!({"links": [link("pull", 8)]})).unwrap();
+        assert_eq!(at(&l), Some("merged"));
+        assert!(l.waits_for_a_fact(), "so GitHub is asked soon");
+        assert!(l.close("R1", "done", Some("nothing"), NOW).is_err());
+        // The first kind it gets says what it is, unless a check passed what that has not.
+        let r = l.requests.get_mut(&1).unwrap();
+        (r.kind, r.links) = (None, vec![link("pull", 7)]);
+        l.see_facts(&said, "acme/shop", NOW);
+        assert!(set(&mut l, json!({"kind": "note"})).is_err());
+        set(&mut l, json!({"kind": "code"})).unwrap();
     }
 
     #[test]

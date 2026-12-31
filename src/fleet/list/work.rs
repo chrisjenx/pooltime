@@ -430,12 +430,8 @@ impl Whole {
             }
         }
         many("links", set.links.as_deref().unwrap_or_default())?;
-        let was = &self.requests[&n].links;
-        let relinks = set.links.as_ref().is_some_and(|l| l != was);
         if let Some(kind) = &kind {
-            self.keeps_their_stages(n, kind.as_deref(), relinks)?;
-        } else if relinks {
-            self.keeps_its_links(n)?;
+            self.keeps_their_stages(n, kind.as_deref())?;
         }
         let r = self.requests.get_mut(&n).expect("it is open");
         if let Some(t) = set.title {
@@ -468,28 +464,9 @@ impl Whole {
         Ok(n)
     }
 
-    /// Refused when a check passed a stage of request `n` that it doesn't go through any more, as another
-    /// kind: what that check saw is what it links.
-    fn keeps_its_links(&self, n: u64) -> Done {
-        let r = &self.requests[&n];
-        let its = stages_for(&self.about.stages, r.kind.as_deref());
-        let gone = |s: &&Stage| {
-            let by = r.passed.get(&s.name).map(|p| p.by);
-            s.check.is_some() && by == Some(By::Check) && !its.iter().any(|x| x.name == s.name)
-        };
-        match self.about.stages.iter().find(gone) {
-            Some(s) => refuse(format!(
-                "R{n} keeps its links: a check passed {:?} by them before it became this kind. File what is \
-                 new as a request of its own",
-                s.name
-            )),
-            None => Ok(()),
-        }
-    }
-
     /// Refused when request `n`, once it is of `kind`, would no longer go through a stage that it
-    /// hasn't passed, and that is the owner's or has a check. The first kind it gets says what it is.
-    fn keeps_their_stages(&self, n: u64, kind: Option<&str>, relinks: bool) -> Done {
+    /// hasn't passed, and that is the owner's, or one that has a check, passed or not. The first kind it gets says what it is.
+    fn keeps_their_stages(&self, n: u64, kind: Option<&str>) -> Done {
         let r = &self.requests[&n];
         let then = stages_for(&self.about.stages, kind);
         let asked = |s: &Stage| {
@@ -499,12 +476,11 @@ impl Whole {
         let goes = stages_for(&self.about.stages, r.kind.as_deref())
             .into_iter()
             .filter(|s| s.group == Group::Yours || s.check.is_some())
-            // With other links a check has to tell anew.
-            .filter(|s| {
-                let p = r.passed.get(&s.name);
-                p.is_none_or(|p| relinks && s.check.is_some() && p.by == By::Check)
+            // What a check passed counts for its links, and those may still change.
+            .filter(|s| match r.passed.get(&s.name) {
+                None => r.kind.is_some() || asked(s),
+                Some(p) => s.check.is_some() && p.by == By::Check,
             })
-            .filter(|s| r.kind.is_some() || asked(s))
             .find(|s| !then.iter().any(|t| t.name == s.name));
         match goes {
             Some(s) => refuse(format!(

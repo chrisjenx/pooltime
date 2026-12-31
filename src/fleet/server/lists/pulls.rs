@@ -264,7 +264,7 @@ pub(super) async fn ask(state: &FleetState, head: &Head, l: &Whole, known: &Know
         return silent("the project of this list is not on GitHub".into()).await;
     };
     let (links, released) = links(l, now);
-    let able = match l.waits_for_a_fact() {
+    let able = match !links.is_empty() || l.waits_for_a_fact() {
         false => Err(String::new()),
         true => who_has(state, &repo, capability::LIST_CHECKS, true),
     };

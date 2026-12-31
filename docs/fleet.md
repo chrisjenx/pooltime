@@ -3432,8 +3432,10 @@ A pull request that was closed without a merge is left out as long as there is a
 What passed this way is taken back when GitHub says otherwise while the request is open: a check that turns red, an issue that is
 opened again, a second pull request. GitHub is asked in the same call as for [what stands still](#news-and-how-an-assistant-is-woken), every ten minutes while a stage waits for one of these, and an hour after a call that failed.
 
-A request with parts goes past such a stage with one of its parts, unless it links something itself that the check is about: then that is looked at. A part that
+A request with parts goes past such a stage with one of its parts, unless it links something itself that the check is about, by its address (`/pull/` or `/issues/`): then that is looked at. A part that
 was dropped counts for nothing.
+
+Whatever a check said is for the links that it saw: when those change, it has to say it anew. Nor can a request change to a kind that doesn't go through a stage with a check.
 
 **Scripts** tell the rest, such as whether a site is live. The assistant proposes one with all of its text, and nothing of it runs before your yes. From
 then on just that text runs, and only for a stage that names it:
