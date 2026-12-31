@@ -1801,6 +1801,10 @@ pub fn update_cause(version: &str, why: &str) -> String {
     words.join(" ")
 }
 
+/// The session a request to the fleet's MCP server comes from, as `pooltime agent mcp header` found
+/// it. Left out where it found none, and by older agents.
+pub const SESSION_HEADER: &str = "x-pooltime-session";
+
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
 pub mod server_capability {
     /// Keeps the automated tag of sessions ([`SessionInfo::automated`],

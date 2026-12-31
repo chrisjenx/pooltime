@@ -6,7 +6,7 @@
 //! listed apart from the owner's and removed once finished), `fleet_needs_you` (tell the
 //! owner a session needs them while it keeps working), `fleet_answer` (hand the owner's answer
 //! to another session's open question dialog), and `fleet_tune` (change the model and effort of a
-//! running session). Claude Code has no native tool that
+//! running session). An assistant's session is shown the `list_*` tools besides ([`list_tools`]). Claude Code has no native tool that
 //! starts a session; the agent writes this server's entry (`pooltime-fleet`) into the default
 //! profile, authenticated by the machine token through the same `headersHelper` as the broker.
 //!
@@ -27,6 +27,7 @@ use bytes::Bytes;
 use pooltime_plugin::Question;
 use serde_json::{json, Value};
 
+use super::list_tools;
 use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
 use crate::claude_code::pins::newest_of_family;
 use crate::fleet::claude::tune::words;
@@ -73,6 +74,7 @@ async fn handle(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let caller = super::mcp::machine(&state, &headers, "the fleet's MCP tools")?.name;
+
     let Ok(Value::Object(msg)) = serde_json::from_slice::<Value>(&body) else {
         let r = rpc_error(Value::Null, PARSE_ERROR, "expected one JSON-RPC message");
         return Ok((StatusCode::BAD_REQUEST, r).into_response());
@@ -89,10 +91,29 @@ async fn handle(
         return Ok(rpc_error(id, INVALID_REQUEST, "method must be a string"));
     };
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let of_list = |n: &str| n.starts_with("list_");
+    let assistant = match method {
+        "ping" => None,
+        "tools/call" if !params["name"].as_str().is_some_and(of_list) => None,
+        _ => list_tools::assistant(&state, &caller, &profile, &headers).await,
+    };
     let result = match method {
-        "initialize" => initialize(&params, on_light_machine(&state, &caller)),
+        "initialize" => {
+            let mut v = initialize(&params, on_light_machine(&state, &caller));
+            if assistant.is_some() {
+                let said = v["instructions"].as_str().unwrap_or_default();
+                v["instructions"] = json!(said.to_owned() + list_tools::INSTRUCTIONS);
+            }
+            v
+        }
         "ping" => json!({}),
-        "tools/list" => tools(),
+        "tools/list" => {
+            let mut v = tools();
+            if let (Some(_), Some(all)) = (&assistant, v["tools"].as_array_mut()) {
+                all.extend(list_tools::tools());
+            }
+            v
+        }
         "tools/call" => {
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             match params.get("name").and_then(Value::as_str) {
@@ -107,6 +128,9 @@ async fn handle(
                 Some("fleet_needs_you") => fleet_needs_you(&state, &caller, &profile, &args).await,
                 Some("fleet_answer") => fleet_answer(&state, &caller, &profile, &args).await,
                 Some("fleet_tune") => fleet_tune(&state, &caller, &profile, &args).await,
+                Some(name) if of_list(name) => {
+                    list_tools::call(&state, assistant, &caller, &profile, name, args).await
+                }
                 Some(name @ ("fleet_fetch" | "fleet_show_app" | "fleet_action_status")) => {
                     tool_error(removed_tool(name))
                 }
@@ -446,11 +470,11 @@ fn session_schema() -> Value {
     })
 }
 
-fn text(t: impl Into<String>, is_error: bool) -> Value {
+pub(super) fn text(t: impl Into<String>, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": t.into() }], "isError": is_error })
 }
 
-fn tool_error(t: impl Into<String>) -> Value {
+pub(super) fn tool_error(t: impl Into<String>) -> Value {
     text(t, true)
 }
 
@@ -756,7 +780,7 @@ fn in_profile(state: &FleetState, s: &crate::fleet::proto::FleetSession, profile
 }
 
 /// Why [`find_session`] found none, as a sentence.
-enum Missing {
+pub(super) enum Missing {
     /// Nothing listed is called that (yet).
     Unknown(String),
     Ambiguous(String),
@@ -773,7 +797,7 @@ impl From<Missing> for String {
 /// The live session in `profile` that `name` names: its session id (or another it goes by, such
 /// as `$CLAUDE_CODE_SESSION_ID` in one that was cleared or resumed), its job id, or its exact
 /// name (one session only).
-fn find_session(
+pub(super) fn find_session(
     state: &FleetState,
     profile: &str,
     name: &str,

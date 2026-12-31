@@ -3310,13 +3310,24 @@ that runs as your user on a machine with a view could use that view's token:
 | `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, and `rev`, which grows with each change |
 | `POST /fleet/v1/lists/{id}` `{title, running, assistant}` | its title, whether its assistant works (`setting_up`, `on`, `paused`, `off`), and the session that is it |
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id}` | something you say to it; the same `send_id` with the same text again is the same message, so make it random |
+| `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you (`{text, options}`, the options' labels): with other words it is refused (409). You can change it until the assistant has it |
+| `POST /fleet/v1/lists/{id}/requests/{R12}/drop` `{why}` | you don't want it any more |
 | `DELETE /fleet/v1/lists/{id}` | deletes it with all that is on it |
 
 A server that keeps them lists the capability `lists`. A standalone one started with a `config.toml` it can't
 read keeps them off until that is mended and it is restarted.
 
+**What the assistant can do.** Its session, and no other, is shown the `list_*` tools of the [`pooltime-fleet` MCP
+server](#starting-and-ending-sessions-fleet_start-fleet_machines-fleet_stop-fleet_remove): it sorts what you wrote into requests, asks you, says who is on what and what comes next, and closes
+what is done. Which session calls is what the machine's `pooltime agent mcp header` says, by the process that runs it, not
+what the model says; it is no wall against a program on that machine, which has the machine's token. So the tools never do what
+is yours: a stage of yours passes by your answer to a question that names it, or, only where you agreed to that, by words of yours
+that are newer than the request, and the list shows which it was. It can't drop what you asked for, nor sort a message without saying
+what became of each part. A list goes along when its session [moves](#moving-a-session). A session that is made an assistant
+while it runs is shown the tools once it connects again (`pooltime fleet respawn`).
+
 **What is kept.** What you wrote, with credentials masked as in [transcripts](#session-transcripts) (as far as
-they are recognised), the requests it became, and who changed what when. Each message says where it came from:
+they are recognised), the requests it became, questions with your answers, and who changed what when. Each message says where it came from:
 `pressed` is one that came with a view's token; only the server sets that. It lies in `fleet.db` (mode 0600) on the
 fleet server, and in no log or notification.
 

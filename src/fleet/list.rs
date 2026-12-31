@@ -9,6 +9,8 @@
 //! back as they were. A list with a value it doesn't know (a new [`Group`], say) it can't read, and
 //! leaves as it is.
 
+pub mod work;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +49,10 @@ pub struct Stage {
     /// What can tell by itself that it passed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
+    /// The owner agreed that what they wrote in a message can pass it, as the assistant reads it. Else
+    /// only their answer to a question about it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub words: bool,
     /// The kinds of request it is for; empty: all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<String>,
@@ -114,6 +120,9 @@ pub struct Message {
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
+    /// The question that it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<u64>,
     /// When the assistant said what became of all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sorted_at: Option<u64>,
@@ -142,6 +151,11 @@ pub struct Passed {
     pub by: By,
     pub proof: String,
     pub at: u64,
+    /// The question whose answer it was, or the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<u64>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -159,6 +173,15 @@ pub struct Next {
     pub more: Map<String, Value>,
 }
 
+/// A session, by the id it keeps, and its name when it was put here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Who {
+    pub id: String,
+    pub name: String,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
 /// Something to get done.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -168,6 +191,9 @@ pub struct Request {
     /// The message it comes from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<u64>,
+    /// The question whose answer it comes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<u64>,
     /// Why the assistant filed something that the owner did not ask for. Without it the request is
     /// the owner's, whoever filed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,9 +204,9 @@ pub struct Request {
     /// The request it is a part of. A part has no parts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<u64>,
-    /// The ids of the sessions on it.
+    /// The sessions on it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub who: Vec<String>,
+    pub who: Vec<Who>,
     /// When a session was first on it: it doesn't wait to be begun any more, also with none on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub begun_at: Option<u64>,
@@ -198,11 +224,119 @@ pub struct Request {
     pub passed: BTreeMap<String, Passed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<u64>,
-    /// At closing: what was done, and what came out other than the owner's words.
+    /// It was closed without being done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped: bool,
+    /// At closing: what was done and decided, or why it was dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// At closing: what came out other than the owner's words had it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub different: Option<String>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
+}
+
+/// One of the answers a question offers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Choice {
+    pub label: String,
+    /// What it means, under it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// A picture that a question shows: a file on the machine of a session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Picture {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caption: String,
+    /// The session whose machine has it; the assistant's own when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// Something the owner is to run, whole, to be copied.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToRun {
+    pub text: String,
+    /// The machine it is for.
+    pub on: String,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// The owner's answer: a choice, or their own words.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Answer {
+    /// Which of the options, from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked: Option<usize>,
+    /// The message that their own words are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<u64>,
+    pub at: u64,
+    pub source: Source,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// Something the owner decides. What it asks never changes once it is there: an answer is to these
+/// words and no others.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<Choice>,
+    /// The option the assistant would take, from 1, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<usize>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+    /// What they need to know besides.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<ToRun>,
+    /// The sort of decision, by which picks are counted.
+    pub kind: String,
+    /// What it leads to can't be undone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_good: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<u64>,
+    /// The stage of that request which option `yes` passes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yes: Option<usize>,
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Answer>,
+    /// When the assistant got the answer: until then the owner can change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_at: Option<u64>,
+    /// When and why the assistant took it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<String>,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+impl Question {
+    /// Whether it waits for the owner.
+    pub fn open(&self) -> bool {
+        self.answer.is_none() && self.settled_at.is_none()
+    }
 }
 
 /// The highest number given to each kind of thing.
@@ -211,6 +345,7 @@ pub struct Request {
 pub struct Last {
     pub message: u64,
     pub request: u64,
+    pub question: u64,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -218,13 +353,22 @@ pub struct Last {
 /// The most of one message that is kept, in bytes.
 pub const MAX_TEXT: usize = 64 * 1024;
 
-/// A list with all that is on it. `M3` and `R12` are places in `messages` and `requests`; a number is
-/// never given twice.
+/// The numbers of what [`Whole::forget`] dropped.
+#[derive(Debug, Default, PartialEq)]
+pub struct Gone {
+    pub requests: Vec<u64>,
+    pub messages: Vec<u64>,
+    pub questions: Vec<u64>,
+}
+
+/// A list with all that is on it. `M3`, `R12` and `Q7` are places in `messages`, `requests` and
+/// `questions`; a number is never given twice.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Whole {
     pub about: About,
     pub messages: BTreeMap<u64, Message>,
     pub requests: BTreeMap<u64, Request>,
+    pub questions: BTreeMap<u64, Question>,
     pub last: Last,
 }
 
@@ -253,10 +397,10 @@ impl Whole {
         stands_at(&self.about.stages, r, &self.parts(n))
     }
 
-    /// Drop what is over: a request, with its parts, `requests` milliseconds after it closed, and a
-    /// message that nothing comes from any more `messages` milliseconds after it was sorted. The
-    /// numbers of what went.
-    pub fn forget(&mut self, now: u64, requests: u64, messages: u64) -> (Vec<u64>, Vec<u64>) {
+    /// Drop what is over: a request, with its parts, `requests` milliseconds after it closed; and
+    /// `messages` milliseconds after it was sorted, or answered, a message or question that nothing left
+    /// here comes from or is about.
+    pub fn forget(&mut self, now: u64, requests: u64, messages: u64) -> Gone {
         let old = |at: Option<u64>, keep: u64| at.is_some_and(|at| now.saturating_sub(at) >= keep);
         let goes = |n: &u64, r: &Request| {
             old(r.closed_at, requests) && self.parts(*n).iter().all(|p| old(p.closed_at, requests))
@@ -272,13 +416,33 @@ impl Whole {
             .map(|(n, _)| *n)
             .collect();
         self.requests.retain(|n, _| !over.contains(n));
-        let used: Vec<u64> = self.requests.values().filter_map(|r| r.from).collect();
+        let about = |n: &u64, q: &Question| {
+            let its = q.request.is_some_and(|r| self.requests.contains_key(&r));
+            its || self.requests.values().any(|r| r.answer == Some(*n))
+        };
+        let ended = |q: &Question| q.settled_at.or(q.answer.as_ref().and(q.taken_at));
+        let asked: Vec<u64> = (self.questions.iter())
+            .filter(|(n, q)| !about(n, q) && old(ended(q), messages))
+            .map(|(n, _)| *n)
+            .collect();
+        self.questions.retain(|n, _| !asked.contains(n));
+        let used: Vec<u64> = (self.requests.values().filter_map(|r| r.from))
+            .chain(
+                self.questions
+                    .values()
+                    .filter_map(|q| q.answer.as_ref()?.message),
+            )
+            .collect();
         let read: Vec<u64> = (self.messages.iter())
             .filter(|(n, m)| !used.contains(n) && old(m.sorted_at, messages))
             .map(|(n, _)| *n)
             .collect();
         self.messages.retain(|n, _| !read.contains(n));
-        (over, read)
+        Gone {
+            requests: over,
+            messages: read,
+            questions: asked,
+        }
     }
 }
 
@@ -315,7 +479,7 @@ fn left<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Sta
 }
 
 /// What is left of `r` itself. What one of its parts got past, it did for the whole, unless a session
-/// is on the whole too.
+/// is or was on the whole too: then that has work of its own.
 fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
     let past = |s: &Stage| {
         parts.iter().any(|p| {
@@ -325,7 +489,8 @@ fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a 
         })
     };
     let mut own = left(stages, r, parts);
-    own.retain(|s| !r.who.is_empty() || !past(s));
+    let worked = r.begun_at.is_some() || !r.who.is_empty();
+    own.retain(|s| worked || !past(s));
     own
 }
 
@@ -363,6 +528,7 @@ mod tests {
             name: name.into(),
             group,
             check: None,
+            words: false,
             kinds: Vec::new(),
             more: Map::new(),
         }
@@ -385,6 +551,8 @@ mod tests {
                 by: By::Check,
                 proof: "#1".into(),
                 at: 1,
+                question: None,
+                message: None,
                 more: Map::new(),
             };
             (s.to_string(), p)
@@ -393,6 +561,7 @@ mod tests {
             title: "Paint it".into(),
             words: "paint it".into(),
             from: Some(1),
+            answer: None,
             own: None,
             asked_at: 1,
             kind: None,
@@ -405,7 +574,9 @@ mod tests {
             next: None,
             passed: passed.iter().map(by).collect(),
             closed_at: None,
+            dropped: false,
             note: None,
+            different: None,
             more: Map::new(),
         }
     }
@@ -445,10 +616,19 @@ mod tests {
         };
         assert_eq!(at(&new, &[&done]), "out");
         let on_it = Request {
-            who: vec!["s1".into()],
+            who: vec![Who {
+                id: "s1".into(),
+                name: "Shop".into(),
+                more: Map::new(),
+            }],
             ..request(&[])
         };
         assert_eq!(at(&on_it, &[&done]), "building", "a side job is done");
+        assert_eq!(
+            at(&begun(&[]), &[&done]),
+            "building",
+            "also once its session is gone"
+        );
         let merged = request(&["building", "your look", "merged"]);
         assert_eq!(at(&merged, &[&new]), "building", "a new part");
     }
@@ -486,6 +666,7 @@ mod tests {
             key: Some(key.into()),
             session: None,
             session_name: None,
+            to: None,
             sorted_at,
             left_out: Vec::new(),
             more: Map::new(),
@@ -529,14 +710,15 @@ mod tests {
             closed(Some(90), None, 3),
         ];
         l.requests = (1..).zip(all).collect();
-        assert_eq!(l.forget(100, 50, 20), (vec![3, 4], vec![2]));
+        let gone = l.forget(100, 50, 20);
+        assert_eq!((gone.requests, gone.messages), (vec![3, 4], vec![2]));
         let left: Vec<_> = l.messages.keys().copied().collect();
         assert_eq!(left, [1, 3, 4, 5], "used, used, unsorted, sorted lately");
         // A part closed long ago waits for the whole.
         l.requests.get_mut(&2).unwrap().closed_at = Some(1);
         l.requests.get_mut(&1).unwrap().closed_at = Some(80);
-        assert_eq!(l.forget(100, 50, 20).0, Vec::<u64>::new());
-        assert_eq!(l.forget(130, 50, 20).0, [1, 2]);
+        assert!(l.forget(100, 50, 20).requests.is_empty());
+        assert_eq!(l.forget(130, 50, 20).requests, [1, 2]);
     }
 
     /// A server a version behind writes back what it doesn't know.

@@ -1,0 +1,1101 @@
+//! The `list_*` tools of [`super::fleet_mcp`]: an assistant's list ([`crate::fleet::list`]) for that
+//! assistant. Only its session is shown them, and only calls from it are answered.
+//!
+//! Which session calls is what the machine's `pooltime agent mcp header` says ([`SESSION_HEADER`]),
+//! never the model. A program on that machine can still say what it likes, so nothing here does what is
+//! the owner's: no tool takes their yes, makes a message of theirs, or raises what the assistant may do.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
+use axum::http::HeaderMap;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::fleet_mcp::{find_session, text, tool_error};
+use crate::fleet::claude::peek::redact;
+use crate::fleet::list::work::{number, Ask, New, Set, Step};
+use crate::fleet::list::{By, LeftOut, Message, Request, Running, Source, Who, Whole};
+use crate::fleet::proto::{FleetSession, SESSION_HEADER};
+use crate::fleet::server::lists::{Head, ListError};
+use crate::fleet::server::FleetState;
+use crate::util::now_ms;
+
+/// Characters of an owner's message that the overview has.
+const SHOWN: usize = 4000;
+
+/// The assistant that calls: its list, and its session.
+pub(super) struct Assistant {
+    list: String,
+    session: FleetSession,
+}
+
+/// The assistant whose session the request comes from; `None` where it is no assistant's.
+pub(super) async fn assistant(
+    state: &FleetState,
+    caller: &str,
+    profile: &str,
+    headers: &HeaderMap,
+) -> Option<Assistant> {
+    let lists = state.lists.clone()?;
+    let name = headers.get(SESSION_HEADER)?.to_str().ok()?;
+    let session = find_session(state, profile, name).ok()?;
+    if session.machine != caller || !session.info.is(name) {
+        return None;
+    }
+    let all = tokio::task::spawn_blocking(move || lists.all())
+        .await
+        .ok()?;
+    let its = |(h, a): &(Head, crate::fleet::list::About)| {
+        let here = h.machine.as_deref();
+        // A move that is done takes the assistant along.
+        let moved = session.info.moved_from.is_some() && session.info.moved_from.as_deref() == here;
+        h.profile == profile
+            && a.assistant.as_deref().is_some_and(|s| session.info.is(s))
+            && (here == Some(caller) || moved)
+    };
+    let (head, _) = all.ok()?.into_iter().find(its)?;
+    Some(Assistant {
+        list: head.id,
+        session,
+    })
+}
+
+/// Said to an assistant with the fleet's instructions.
+pub(super) const INSTRUCTIONS: &str = " You are an assistant: the list of what your user asked for is \
+    yours through the list_ tools, and it outlives you. list_show says what is there and what to do; \
+    call it when you start, when you wake and after a compaction.";
+
+/// The fields of a request that the assistant files.
+fn new_schema(words: &str) -> Value {
+    json!({
+        "title": { "type": "string", "description": "What it is, in 40 characters at most" },
+        "words": { "type": "string", "description": words },
+        "kind": { "type": "string", "description": "One of the kinds that the stages name, if they do" },
+        "part_of": { "type": "string", "description": "The request (R3) it is a part of. A part has no parts" },
+        "links": { "type": "array", "items": { "type": "string" }, "description": "Its pull requests and issues" },
+    })
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        },
+    })
+}
+
+pub(super) fn tools() -> Vec<Value> {
+    let request = json!({ "type": "string", "description": "The request, such as R12" });
+    let mut item = json!({
+        "type": "object",
+        "properties": new_schema("The user's own words for it, word for word from the message"),
+        "required": ["title", "words"],
+        "additionalProperties": false,
+    });
+    item["description"] = json!("One for each thing that can be done by itself");
+    let mut add = new_schema("What is to be done");
+    add["answer"] = json!({ "type": "string", "description": "The question (Q7) whose answer it comes from: then it is the user's" });
+    add["own"] = json!({ "type": "string", "description": "Why you file it yourself, where the user didn't ask for it" });
+    vec![
+        tool(
+            "list_show",
+            "Your user's list as it is now: messages you have not sorted yet, answers that came, what is open, and what needs you (marked TO DO). With `request`, all that is known of one. An answer it shows you is yours from then on: the user can't change it any more, so act on it at once.",
+            json!({
+                "request": request,
+                "all": { "type": "boolean", "description": "Also what is closed" },
+            }),
+            &[],
+        ),
+        tool(
+            "list_sort",
+            "Say what became of all of a message of the user's, before anything else is done about it: the requests in it with their exact words, and what is none and why. Refused while a part of it is neither. Short ones and answers count too. Not sure whether something is a request? It is one.",
+            json!({
+                "message": { "type": "string", "description": "The message, such as M3" },
+                "requests": { "type": "array", "items": item },
+                "left_out": {
+                    "type": "array",
+                    "description": "The parts that are no request of their own",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "quote": { "type": "string", "description": "The user's words, word for word" },
+                            "why": { "type": "string", "description": "What it is instead, and what became of it (`about R4: noted there`)" },
+                        },
+                        "required": ["quote", "why"],
+                        "additionalProperties": false,
+                    },
+                },
+                "nothing": { "type": "string", "description": "Nothing in all of it is to be done: why" },
+            }),
+            &["message"],
+        ),
+        tool(
+            "list_add",
+            "File a request that no message has: one that comes out of the user's answer (`answer`), or a finding of your own (`own`). What the user wrote goes through list_sort, so that it stays theirs.",
+            add,
+            &["title", "words"],
+        ),
+        tool(
+            "list_set",
+            "Change a request: how it stands, who is on it, what comes next. Every open request has a session on it, an open question to the user, or a next step with a time; list_show names those that have none. The stage is not set here: it follows from what passed.",
+            json!({
+                "request": request,
+                "title": { "type": "string" },
+                "line": { "type": "string", "description": "How it stands, in one line the user reads. It is shown with the time you said it: say it again when it still holds" },
+                "who": { "type": "array", "items": { "type": "string" }, "description": "The sessions on it now, by id or exact name; [] for none. One session, one job: a session that had another is refused, unless this is a part of that" },
+                "links": { "type": "array", "items": { "type": "string" }, "description": "All of its pull requests and issues" },
+                "kind": { "type": "string" },
+                "part_of": { "type": "string", "description": "The request it is a part of; \"\" for none" },
+                "next": {
+                    "type": "object",
+                    "description": "What comes next while no session is on it; {} takes it away",
+                    "properties": {
+                        "what": { "type": "string", "description": "In plain words that the user reads" },
+                        "look": { "type": "string", "description": "When you look at it again: 4h, 3d or 2w from now" },
+                        "after": { "type": "array", "items": { "type": "string" }, "description": "What it waits for: a request (R12), the link of a pull request or issue, or `release`. `look` is then the latest (a week without it)" },
+                    },
+                    "additionalProperties": false,
+                },
+            }),
+            &["request"],
+        ),
+        tool(
+            "list_pass",
+            "Say that a request passed a stage. Without `said_in` it is a session's word, for stages that nothing can check. A stage of the user's passes by their answer to a list_ask about it, and only where they agreed to that by what they wrote in a message (`said_in` and `said`).",
+            json!({
+                "request": request,
+                "stage": { "type": "string", "description": "The stage's name" },
+                "proof": { "type": "string", "description": "Who says so and by what: a session's name and what it showed" },
+                "said_in": { "type": "string", "description": "The message (M9) in which the user said so" },
+                "said": { "type": "string", "description": "Their words there, word for word" },
+                "undo": { "type": "boolean", "description": "It did not pass after all" },
+            }),
+            &["request", "stage"],
+        ),
+        tool(
+            "list_ask",
+            "Ask the user something that only they decide. They answer from what they see here and nothing else, so bring all of it: the decision first, in 140 characters at most; pictures for anything that has a look; what they are to run, whole. It can't be changed once it is asked. Their answer comes with list_show. What a session wants to know in its own dialog stands on the list without you.",
+            json!({
+                "text": { "type": "string", "description": "The question" },
+                "options": {
+                    "type": "array",
+                    "description": "Up to 4 answers to choose from. Own words are always possible besides",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": { "type": "string" },
+                            "text": { "type": "string", "description": "What it means, in a line" },
+                        },
+                        "required": ["label"],
+                        "additionalProperties": false,
+                    },
+                },
+                "kind": { "type": "string", "description": "The sort of decision (look, wording, merge, …), the same word each time" },
+                "pick": { "type": "integer", "description": "The number of the option you would take. Never for what can't be undone" },
+                "why": { "type": "string", "description": "Why, in one line: which answer or rule of theirs it follows" },
+                "detail": { "type": "string", "description": "What they need to know besides, in Markdown" },
+                "pictures": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "The file's full path" },
+                            "caption": { "type": "string" },
+                            "session": { "type": "string", "description": "The id of the session whose machine has it; yours when left out" },
+                        },
+                        "required": ["path"],
+                        "additionalProperties": false,
+                    },
+                },
+                "run": {
+                    "type": "object",
+                    "description": "A command for them to run, whole: 900 characters and 10 lines at most",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "on": { "type": "string", "description": "The machine it is for" },
+                    },
+                    "required": ["text", "on"],
+                    "additionalProperties": false,
+                },
+                "for_good": { "type": "boolean", "description": "What it leads to can't be undone" },
+                "request": { "type": "string", "description": "The request it is about" },
+                "stage": { "type": "string", "description": "The stage of the user's that a yes passes" },
+                "yes": { "type": "integer", "description": "The number of the option that is that yes" },
+            }),
+            &["text", "kind"],
+        ),
+        tool(
+            "list_settle",
+            "Take back a question of yours that is none any more. Never one the user could still want to answer.",
+            json!({
+                "question": { "type": "string", "description": "The question, such as Q7" },
+                "why": { "type": "string", "description": "Why it is over, in words the user reads" },
+            }),
+            &["question", "why"],
+        ),
+        tool(
+            "list_close",
+            "Close a request that is done: all of its stages passed and its parts closed. Handing it to somebody isn't closing it. Compare what was done with the user's words and their later answers, and say in `different` what came out other than that. With `drop`, close one of your own findings that nobody needs.",
+            json!({
+                "request": request,
+                "note": { "type": "string", "description": "What was done, what was decided and why" },
+                "different": { "type": "string", "description": "What came out other than the user said, or \"nothing\". Left out, you are told what they said" },
+                "drop": { "type": "boolean", "description": "It won't be done (only what you filed yourself)" },
+            }),
+            &["request", "note"],
+        ),
+    ]
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Show {
+    #[serde(default)]
+    request: Option<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sort {
+    message: String,
+    #[serde(default)]
+    requests: Vec<New>,
+    #[serde(default)]
+    left_out: Vec<Quote>,
+    #[serde(default)]
+    nothing: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Quote {
+    quote: String,
+    why: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pass {
+    request: String,
+    stage: String,
+    #[serde(default)]
+    proof: String,
+    #[serde(default)]
+    said_in: Option<String>,
+    #[serde(default)]
+    said: Option<String>,
+    #[serde(default)]
+    undo: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settle {
+    question: String,
+    why: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Close {
+    request: String,
+    note: String,
+    #[serde(default)]
+    different: Option<String>,
+    #[serde(default)]
+    drop: bool,
+}
+
+/// `args` as `T`; what doesn't read is named, never what it says.
+fn read<T: DeserializeOwned>(args: Value) -> Result<T, String> {
+    serde_json::from_value(args).map_err(|e| {
+        let why = e.to_string();
+        // serde repeats the value it couldn't read.
+        let known = ["unknown field", "missing field"];
+        match known.iter().any(|k| why.starts_with(k)) {
+            true => why,
+            false => "an argument is not of the kind this tool takes".into(),
+        }
+    })
+}
+
+/// Every text in `v`, with credentials masked as the owner's own are.
+fn mask(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = redact(s),
+        Value::Array(a) => a.iter_mut().for_each(mask),
+        Value::Object(o) => o.values_mut().for_each(mask),
+        _ => {}
+    }
+}
+
+/// Takes `key` out of `args`.
+fn take(args: &mut Value, key: &str) -> Option<Value> {
+    args.as_object_mut()?.shift_remove(key)
+}
+
+/// What one of the tools does with the list, and what it answers.
+type Work = Box<dyn FnOnce(&mut Whole) -> Result<String, String> + Send>;
+
+/// The sessions named in `who`, by the ids they keep.
+fn sessions(state: &FleetState, profile: &str, who: Value) -> Result<Vec<Who>, String> {
+    let names: Vec<String> = read(who)?;
+    let one = |name: String| {
+        let s = find_session(state, profile, &name).map_err(String::from)?;
+        Ok(Who {
+            id: s.info.session_id,
+            name: s.info.name,
+            more: Default::default(),
+        })
+    };
+    names.into_iter().map(one).collect()
+}
+
+/// `name` of `mine`, the assistant's own session among them: it hands work out, it does none.
+fn not_itself(mine: &FleetSession, who: &[Who]) -> Result<(), String> {
+    match who.iter().any(|w| mine.info.is(&w.id)) {
+        true => {
+            Err("that is you: hand it to a session (fleet_start), you do none of the work".into())
+        }
+        false => Ok(()),
+    }
+}
+
+/// How the list looks to `there`, the ids of the sessions that are listed now.
+struct Look {
+    now: u64,
+    there: HashSet<String>,
+}
+
+fn work(
+    state: &FleetState,
+    profile: &str,
+    me: &FleetSession,
+    name: &str,
+    mut args: Value,
+    look: Look,
+) -> Result<(&'static str, Work), String> {
+    let now = look.now;
+    Ok(match name {
+        "list_show" => {
+            let a: Show = read(args)?;
+            let show = move |l: &mut Whole| {
+                if let Some(r) = a.request {
+                    let n = number('R', &r)?;
+                    return one(l, n).ok_or_else(|| format!("there is no R{n}"));
+                }
+                let new = l.take_answers(now);
+                Ok(overview(l, &new, a.all, &look))
+            };
+            ("got the answers", Box::new(show))
+        }
+        "list_sort" => {
+            let a: Sort = read(args)?;
+            let out = a.left_out.into_iter().map(|q| LeftOut {
+                quote: q.quote,
+                why: q.why,
+                more: Default::default(),
+            });
+            let out: Vec<_> = out.collect();
+            let sort = move |l: &mut Whole| {
+                let made = l.sort(&a.message, a.requests, out, a.nothing.as_deref(), now)?;
+                let made: Vec<_> = made.iter().map(|n| line(l, *n, &look)).collect();
+                Ok(match made.is_empty() {
+                    true => "Sorted: nothing to do in it.".into(),
+                    false => format!("Sorted.\n{}", made.join("\n")),
+                })
+            };
+            ("sorted", Box::new(sort))
+        }
+        "list_add" => {
+            let words = |v: Option<Value>| v.map(read::<String>).transpose();
+            let answer = words(take(&mut args, "answer"))?;
+            let own = words(take(&mut args, "own"))?;
+            let new: New = read(args)?;
+            let add = move |l: &mut Whole| {
+                let n = l.add(new, answer.as_deref(), own.as_deref(), now)?;
+                Ok(line(l, n, &look))
+            };
+            ("added", Box::new(add))
+        }
+        "list_set" => {
+            let request: String = read(take(&mut args, "request").unwrap_or_default())?;
+            let who = take(&mut args, "who");
+            let who = who.map(|w| sessions(state, profile, w)).transpose()?;
+            not_itself(me, who.as_deref().unwrap_or_default())?;
+            // `{}` takes the next step away.
+            let none = args.get("next").is_some_and(|n| *n == json!({}));
+            let mut set: Set = read(args)?;
+            if none {
+                set.next = Some(Step::default());
+            }
+            let change = move |l: &mut Whole| {
+                let n = l.set(&request, set, who, now)?;
+                Ok(line(l, n, &look))
+            };
+            ("changed", Box::new(change))
+        }
+        "list_pass" => {
+            let a: Pass = read(args)?;
+            let pass = move |l: &mut Whole| {
+                let n = match (a.undo, a.said_in, a.said) {
+                    (true, None, None) => l.unpass(&a.request, &a.stage)?,
+                    (false, Some(m), Some(said)) => {
+                        l.pass_by_words(&a.request, &a.stage, &m, &said, now)?
+                    }
+                    (false, None, None) => l.pass(&a.request, &a.stage, &a.proof, now)?,
+                    _ => return Err("`said_in` and `said` go together, and not with `undo`".into()),
+                };
+                Ok(line(l, n, &look))
+            };
+            ("passed", Box::new(pass))
+        }
+        "list_ask" => {
+            let mut ask: Ask = read(args)?;
+            for p in &mut ask.pictures {
+                p.session.get_or_insert_with(|| me.info.session_id.clone());
+            }
+            let ask = move |l: &mut Whole| {
+                let n = l.ask(ask, now)?;
+                Ok(format!(
+                    "Q{n} is on their list. Say nothing of it in the chat."
+                ))
+            };
+            ("asked", Box::new(ask))
+        }
+        "list_settle" => {
+            let a: Settle = read(args)?;
+            let settle = move |l: &mut Whole| {
+                let n = l.settle(&a.question, &a.why, now)?;
+                Ok(format!("Q{n} is off their list."))
+            };
+            ("settled", Box::new(settle))
+        }
+        "list_close" => {
+            let a: Close = read(args)?;
+            let close = move |l: &mut Whole| {
+                let n = match a.drop {
+                    true => l.drop_request(&a.request, &a.note, false, now)?,
+                    false => l.close(&a.request, &a.note, a.different.as_deref(), now)?,
+                };
+                Ok(format!("R{n} is closed."))
+            };
+            (if a.drop { "dropped" } else { "closed" }, Box::new(close))
+        }
+        other => return Err(format!("there is no tool {other}")),
+    })
+}
+
+/// Answer a call of the tool `name`, for `who` calls it: `None` is no assistant.
+pub(super) async fn call(
+    state: &FleetState,
+    who: Option<Assistant>,
+    caller: &str,
+    profile: &str,
+    name: &str,
+    mut args: Value,
+) -> Value {
+    let Some(Assistant { list, session }) = who else {
+        return tool_error(
+            "the list_ tools are only for the session that is a project's assistant, and this one \
+             isn't, as far as the fleet server knows. Nothing was done.",
+        );
+    };
+    mask(&mut args);
+    let here = state.snapshot();
+    let there = (here.sessions.iter().chain(&here.offline_sessions))
+        .map(|s| s.info.session_id.clone())
+        .collect();
+    let look = Look {
+        now: now_ms(),
+        there,
+    };
+    let shows = name == "list_show";
+    let (deed, work) = match work(state, profile, &session, name, args, look) {
+        Ok(w) => w,
+        Err(e) => return tool_error(e),
+    };
+    let lists = state.lists.clone().expect("it has an assistant");
+    let machine = caller.to_owned();
+    let done = tokio::task::spawn_blocking(move || {
+        lists.change(&list, ("assistant", deed), now_ms(), |head, l| {
+            let stopped = match l.about.running {
+                Running::Off => Some("turned this assistant off"),
+                Running::Paused => Some("paused this assistant"),
+                Running::SettingUp | Running::On => None,
+            };
+            if let Some(why) = stopped.filter(|_| !shows) {
+                return Err(ListError::Bad(format!(
+                    "your user {why}: nothing was changed"
+                )));
+            }
+            head.machine = Some(machine);
+            work(l).map_err(ListError::Bad)
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok((said, _))) => text(said, false),
+        Ok(Err(e)) => tool_error(super::ApiError::from(e).message()),
+        Err(_) => tool_error("the list can't be read or written on the fleet server"),
+    }
+}
+
+/// `5m`, `3h` or `2d`: how long ago `at` was.
+fn ago(now: u64, at: u64) -> String {
+    let minutes = now.saturating_sub(at) / 60_000;
+    match minutes {
+        0..60 => format!("{minutes}m"),
+        60..2880 => format!("{}h", minutes / 60),
+        _ => format!("{}d", minutes / 1440),
+    }
+}
+
+/// Request `n` in one line.
+fn line(l: &Whole, n: u64, look: &Look) -> String {
+    let r = &l.requests[&n];
+    let mut out = format!("R{n} {}", r.title);
+    if let Some(p) = r.parent {
+        let _ = write!(out, " (part of R{p})");
+    }
+    if r.own.is_some() {
+        out.push_str(" (your own)");
+    }
+    let stage = l.stage(n).map(|s| s.name.as_str());
+    let state = match (r.closed_at, r.dropped, stage) {
+        (Some(_), true, _) => "dropped",
+        (Some(_), ..) => "done",
+        (_, _, Some(s)) => s,
+        _ => "open",
+    };
+    let _ = write!(out, " · {state}");
+    if let (false, Some(at)) = (r.line.is_empty(), r.line_at) {
+        let _ = write!(out, " · {} (said {} ago)", r.line, ago(look.now, at));
+    }
+    let who: Vec<_> = r.who.iter().map(|w| w.name.as_str()).collect();
+    if !who.is_empty() {
+        let _ = write!(out, " · {}", who.join(", "));
+    }
+    if let Some(next) = &r.next {
+        let hours = next.look.saturating_sub(look.now) / 3_600_000;
+        let _ = write!(out, " · next: {} (in {hours}h at the latest", next.what);
+        if !next.after.is_empty() {
+            let _ = write!(out, ", after {}", next.after.join(", "));
+        }
+        out.push(')');
+    }
+    if let Some(due) = l.due(n, look.now, |id| look.there.contains(id)) {
+        let _ = write!(out, " · TO DO: {due}");
+    }
+    out
+}
+
+/// Where the message `m` comes from, for the assistant to judge by.
+fn origin(m: &Message) -> String {
+    let place = m.session_name.as_deref().unwrap_or("a session");
+    match m.source {
+        Source::Pressed => "from the user".into(),
+        Source::Typed => format!("typed in {place:?}, which has it already"),
+        Source::Relayed => format!("passed on by {place:?} as the user's: no yes of theirs"),
+        Source::Start => {
+            format!("the start of {place:?}, maybe another session's words: list only what the user wants")
+        }
+        Source::Imported => "from the list before this one".into(),
+    }
+}
+
+fn overview(l: &Whole, new: &[u64], all: bool, look: &Look) -> String {
+    let mut out = Vec::new();
+    for (n, m) in l.messages.iter().filter(|(_, m)| m.sorted_at.is_none()) {
+        let to =
+            m.to.map(|q| format!(", the answer to Q{q}"))
+                .unwrap_or_default();
+        let text: String = m.text.chars().take(SHOWN).collect();
+        let cut = match text.len() < m.text.len() {
+            true => "\n(longer: sorting names the parts that are missing)",
+            false => "",
+        };
+        out.push(format!(
+            "M{n} NOT SORTED, {} ago, {}{to}:\n{text}{cut}",
+            ago(look.now, m.at),
+            origin(m)
+        ));
+    }
+    for n in new {
+        let q = &l.questions[n];
+        let about = q.request.map(|r| format!(" (R{r})")).unwrap_or_default();
+        let answer = l.answered(q).unwrap_or_default();
+        out.push(format!("Q{n} ANSWERED{about}: {}\n→ {answer}", q.text));
+    }
+    for (n, q) in l.questions.iter().filter(|(_, q)| q.open()) {
+        let about = q.request.map(|r| format!(" (R{r})")).unwrap_or_default();
+        let ago = ago(look.now, q.at);
+        out.push(format!(
+            "Q{n} waits for the user since {ago}{about}: {}",
+            q.text
+        ));
+    }
+    let open = |r: &Request| all || r.closed_at.is_none();
+    let rows = l.requests.iter().filter(|(_, r)| open(r));
+    out.extend(rows.map(|(n, _)| line(l, *n, look)));
+    if out.is_empty() {
+        return "Nothing is open.".into();
+    }
+    out.join("\n")
+}
+
+/// All that is known of request `n`.
+fn one(l: &Whole, n: u64) -> Option<String> {
+    let r = l.requests.get(&n)?;
+    let mut v = json!(r);
+    v["stage"] = json!(l.stage(n).map(|s| &s.name));
+    if let Some(m) = r.from.and_then(|m| l.messages.get(&m)) {
+        v["message"] = json!(m.text);
+    }
+    let parts = l.requests.iter().filter(|(_, p)| p.parent == Some(n));
+    v["parts"] = parts
+        .map(|(p, _)| format!("R{p}"))
+        .collect::<Vec<_>>()
+        .into();
+    let asked = l.asked_about(n);
+    let asked = asked.iter().map(|(q, x)| {
+        // One that isn't taken yet, the owner may still change.
+        let answer = l.answered(x).filter(|_| x.taken_at.is_some());
+        json!({ "question": format!("Q{q}"), "text": x.text, "answer": answer })
+    });
+    v["questions"] = asked.collect::<Vec<_>>().into();
+    v["marks"] = json!(r
+        .passed
+        .iter()
+        .map(|(s, p)| {
+            let by = match p.by {
+                By::Session => "a session said so",
+                By::Words => "you read it in the user's words",
+                By::Check => "checked",
+                By::Owner => "the user's own yes",
+            };
+            format!("{s}: {by}")
+        })
+        .collect::<Vec<_>>());
+    serde_json::to_string_pretty(&v).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::fleet::proto::{
+        MachineReport, ProfileInfo, SessionInfo, SessionState, PROTOCOL_VERSION, VERSION_HEADER,
+    };
+    use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
+    use crate::fleet::server::Settings;
+
+    /// Session `a1` on `m1` is the assistant of list `id`; `w1` and `w2` work beside it.
+    struct Rig {
+        state: Arc<FleetState>,
+        id: String,
+        m1: String,
+        m2: String,
+        phone: String,
+        _dir: tempfile::TempDir,
+    }
+
+    fn token(s: &FleetState, role: Role, name: &str) -> String {
+        let url = "https://fleet.example";
+        let code = (s.auth)
+            .create_join_code(role, name, JOIN_TTL, url, CodeTrust::System)
+            .unwrap();
+        let code = JoinCode::decode(&code).unwrap().code;
+        s.auth.redeem(&code).unwrap().0
+    }
+
+    fn report(s: &FleetState, machine: &str, ids: &[&str]) {
+        let session = |id: &&str| SessionInfo {
+            session_id: id.to_string(),
+            name: format!("Shop: {id}"),
+            profile: Some("claude".into()),
+            state: SessionState::Working,
+            ..SessionInfo::default()
+        };
+        let report = MachineReport {
+            machine: machine.into(),
+            profiles: vec![ProfileInfo {
+                id: "claude".into(),
+                ..ProfileInfo::default()
+            }],
+            sessions: ids.iter().map(session).collect(),
+            ..MachineReport::default()
+        };
+        s.registry().report(machine, report, Instant::now());
+    }
+
+    fn server(dir: &Path) -> Arc<FleetState> {
+        let db = dir.join("fleet.db");
+        let settings = Settings {
+            fleet_db: Some(db.clone()),
+            stale_after: Duration::from_secs(3600),
+            ..Settings::default()
+        };
+        FleetState::new(FleetAuth::open(&db).unwrap(), settings)
+    }
+
+    impl Rig {
+        async fn new() -> Rig {
+            let dir = tempfile::tempdir().unwrap();
+            let state = server(dir.path());
+            let mut rig = Rig {
+                m1: token(&state, Role::Machine, "m1"),
+                m2: token(&state, Role::Machine, "m2"),
+                phone: token(&state, Role::View, "phone"),
+                id: String::new(),
+                state,
+                _dir: dir,
+            };
+            report(&rig.state, "m1", &["a1", "w1"]);
+            report(&rig.state, "m2", &["w2"]);
+            let list = json!({"profile": "claude", "project": "o/shop", "title": "Shop"});
+            let made = rig.view("POST", "", list).await.1;
+            rig.id = made["id"].as_str().unwrap().into();
+            let set = json!({"assistant": "a1", "running": "on"});
+            assert_eq!(rig.view("POST", "/ID", set).await.0, 200);
+            rig
+        }
+
+        /// The owner's view asks for `path` under the lists, `ID` being this one.
+        async fn view(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+            let path = format!("/fleet/v1/lists{}", path.replace("ID", &self.id));
+            self.send(method, &path, &self.phone, None, body).await
+        }
+
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            token: &str,
+            session: Option<&str>,
+            body: Value,
+        ) -> (u16, Value) {
+            let mut req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(VERSION_HEADER, PROTOCOL_VERSION)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json");
+            if let Some(s) = session {
+                req = req.header(SESSION_HEADER, s);
+            }
+            let r = crate::fleet::server::router(self.state.clone())
+                .oneshot(req.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+
+        async fn rpc(&self, token: &str, session: Option<&str>, method: &str, p: Value) -> Value {
+            let msg = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": p});
+            let path = "/fleet/v1/fleet-mcp/claude";
+            self.send("POST", path, token, session, msg).await.1["result"].clone()
+        }
+
+        /// What tool `name` answers the session `s` of the machine with `token`.
+        async fn as_session(
+            &self,
+            token: &str,
+            s: &str,
+            name: &str,
+            a: Value,
+        ) -> Result<String, String> {
+            let p = json!({"name": name, "arguments": a});
+            let v = self.rpc(token, Some(s), "tools/call", p).await;
+            let said = v["content"][0]["text"].as_str().unwrap().to_owned();
+            match v["isError"] == json!(true) {
+                true => Err(said),
+                false => Ok(said),
+            }
+        }
+
+        /// The same for the assistant.
+        async fn tool(&self, name: &str, a: Value) -> Result<String, String> {
+            self.as_session(&self.m1, "a1", name, a).await
+        }
+
+        async fn say(&self, text: &str) {
+            let id = crate::util::random_hex(4);
+            let body = json!({"text": text, "send_id": id});
+            assert_eq!(self.view("POST", "/ID/messages", body).await.0, 200);
+        }
+    }
+
+    async fn tools_of(rig: &Rig, token: &str, session: Option<&str>) -> Vec<String> {
+        let v = rig.rpc(token, session, "tools/list", json!({})).await;
+        let all = v["tools"].as_array().unwrap().iter();
+        let names = all.map(|t| t["name"].as_str().unwrap().to_owned());
+        names.filter(|n| n.starts_with("list_")).collect()
+    }
+
+    #[tokio::test]
+    async fn only_the_assistants_session_has_the_tools() {
+        let rig = Rig::new().await;
+        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 8);
+        let said = |v: &Value| v["instructions"].as_str().unwrap().contains("list_show");
+        assert!(said(
+            &rig.rpc(&rig.m1, Some("a1"), "initialize", json!({})).await
+        ));
+        rig.say("Paint the shed").await;
+        // Its neighbour, one on another machine, that machine in its name, by its name, and none.
+        let others = [
+            (&rig.m1, Some("w1")),
+            (&rig.m2, Some("w2")),
+            (&rig.m2, Some("a1")),
+            (&rig.m1, Some("Shop: a1")),
+            (&rig.m1, None),
+        ];
+        for (token, session) in others {
+            assert!(
+                tools_of(&rig, token, session).await.is_empty(),
+                "{session:?}"
+            );
+            assert!(!said(
+                &rig.rpc(token, session, "initialize", json!({})).await
+            ));
+            let p = json!({"name": "list_show", "arguments": {}});
+            let v = rig.rpc(token, session, "tools/call", p).await;
+            assert_eq!(v["isError"], true, "{session:?}");
+            assert!(!v.to_string().contains("shed"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wish_goes_its_way_from_the_owner_and_back() {
+        let rig = Rig::new().await;
+        let list = rig.state.lists.clone().unwrap();
+        let stages = json!([
+            {"name": "asked", "group": "waiting"},
+            {"name": "building", "group": "moving"},
+            {"name": "your look", "group": "yours"},
+        ]);
+        list.change(&rig.id, ("x", "y"), 1, |_, l| {
+            l.about.stages = serde_json::from_value(stages).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        rig.say("Paint the shed, thanks").await;
+        let show = || rig.tool("list_show", json!({}));
+        assert!(show()
+            .await
+            .unwrap()
+            .contains("M1 NOT SORTED, 0m ago, from the user:\nPaint"));
+        let shed = json!([{"title": "Shed", "words": "Paint the shed"}]);
+        let half = json!({"message": "M1", "requests": shed});
+        assert!(rig
+            .tool("list_sort", half)
+            .await
+            .unwrap_err()
+            .contains("thanks"));
+        let out = json!([{"quote": "thanks", "why": "polite"}]);
+        let all = json!({"message": "M1", "requests": shed, "left_out": out});
+        let said = rig.tool("list_sort", all).await.unwrap();
+        assert!(
+            said.contains("R1 Shed · asked · TO DO: nobody is on it"),
+            "{said}"
+        );
+
+        let mine = json!({"request": "R1", "who": ["a1"]});
+        assert!(rig
+            .tool("list_set", mine)
+            .await
+            .unwrap_err()
+            .contains("that is you"));
+        let set = json!({"request": "R1", "who": ["Shop: w2"], "line": "first coat"});
+        let said = rig.tool("list_set", set).await.unwrap();
+        assert_eq!(
+            said,
+            "R1 Shed · building · first coat (said 0m ago) · Shop: w2"
+        );
+        let built = json!({"request": "R1", "stage": "building", "proof": "Shop: w2"});
+        let said = rig.tool("list_pass", built).await.unwrap();
+        assert!(said.contains("no question asks them"), "{said}");
+        let look = json!({"request": "R1", "stage": "your look", "proof": "they like it"});
+        assert!(rig
+            .tool("list_pass", look)
+            .await
+            .unwrap_err()
+            .contains("list_ask"));
+
+        let ask = json!({"text": "Green like this?", "kind": "look", "request": "R1",
+            "options": [{"label": "Yes"}, {"label": "No"}], "stage": "your look", "yes": 1,
+            "pictures": [{"path": "/w/shed.png"}]});
+        assert!(rig.tool("list_ask", ask).await.unwrap().contains("Q1"));
+        let q = rig.view("GET", "/ID", json!(null)).await.1["questions"]["Q1"].clone();
+        assert_eq!(
+            (&q["open"], &q["pictures"][0]["session"]),
+            (&json!(true), &json!("a1"))
+        );
+
+        let answer = |text: &str, picked: u64| json!({"shown": {"text": text, "options": ["Yes", "No"]}, "picked": picked});
+        let path = "/ID/questions/Q1/answer";
+        assert_eq!(
+            rig.view("POST", path, answer("Blue like this?", 1)).await.0,
+            409
+        );
+        assert_eq!(
+            rig.view("POST", path, answer("Green like this?", 2))
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            rig.view("POST", path, answer("Green like this?", 1))
+                .await
+                .0,
+            200
+        );
+        // No machine answers, whatever it says it is.
+        let full = format!("/fleet/v1/lists/{}/questions/Q1/answer", rig.id);
+        let body = answer("Green like this?", 2);
+        assert_eq!(
+            rig.send("POST", &full, &rig.m1, Some("a1"), body).await.0,
+            403
+        );
+
+        // Before the assistant has it, it isn't told either: the owner may still change it.
+        let one = rig
+            .tool("list_show", json!({"request": "R1"}))
+            .await
+            .unwrap();
+        assert!(one.contains("\"answer\": null"), "{one}");
+        let said = show().await.unwrap();
+        assert!(
+            said.contains("Q1 ANSWERED (R1): Green like this?\n→ Yes"),
+            "{said}"
+        );
+        assert!(said.contains("everything passed: close it"), "{said}");
+        assert!(!show().await.unwrap().contains("ANSWERED"), "once");
+        let late = rig.view("POST", path, answer("Green like this?", 2)).await;
+        assert_eq!(late.0, 400);
+
+        let close = json!({"request": "R1", "note": "painted"});
+        let why = rig.tool("list_close", close.clone()).await.unwrap_err();
+        assert!(
+            why.contains("- Paint the shed\n- Q1: Green like this? → Yes"),
+            "{why}"
+        );
+        let mut close = close;
+        close["different"] = json!("nothing");
+        rig.tool("list_close", close).await.unwrap();
+        assert_eq!(show().await.unwrap(), "Nothing is open.");
+    }
+
+    /// It does nothing while its owner has it paused or off, and still sees the list.
+    #[tokio::test]
+    async fn an_assistant_that_is_off_changes_nothing() {
+        let rig = Rig::new().await;
+        for running in ["paused", "off"] {
+            rig.view("POST", "/ID", json!({"running": running})).await;
+            let add = json!({"title": "Tidy", "words": "tidy up", "own": "it is a mess"});
+            let why = rig.tool("list_add", add).await.unwrap_err();
+            assert!(why.contains("your user"), "{why}");
+            assert_eq!(
+                rig.tool("list_show", json!({})).await.unwrap(),
+                "Nothing is open."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn what_doesnt_read_is_refused_and_not_repeated() {
+        let rig = Rig::new().await;
+        for (tool, args, why) in [
+            (
+                "list_add",
+                json!({"title": "x", "words": "y", "theirs": true}),
+                "unknown field",
+            ),
+            (
+                "list_add",
+                json!({"title": {"secret": 1}, "words": "y"}),
+                "not of the kind",
+            ),
+            ("list_sort", json!({}), "missing field"),
+            ("list_set", json!({"who": []}), "not of the kind"),
+            ("list_sprout", json!({}), "no tool"),
+        ] {
+            let e = rig.tool(tool, args).await.unwrap_err();
+            assert!(e.contains(why) && !e.contains("secret"), "{tool}: {e}");
+        }
+        let add = json!({"title": "Key", "words": "use ghp_FAKEFAKEFAKE", "own": "x"});
+        rig.tool("list_add", add).await.unwrap();
+        let v = rig.view("GET", "/ID", json!(null)).await.1.to_string();
+        assert!(!v.contains("FAKEFAKE"), "{v}");
+    }
+
+    /// Its session moved to another machine: the list follows it there, and only there.
+    #[tokio::test]
+    async fn the_list_goes_with_a_session_that_moved() {
+        let rig = Rig::new().await;
+        report(&rig.state, "m1", &["w1"]);
+        report(&rig.state, "m2", &["a1", "w2"]);
+        assert!(
+            tools_of(&rig, &rig.m2, Some("a1")).await.is_empty(),
+            "only claimed"
+        );
+        rig.state
+            .registry()
+            .set_moves(std::collections::HashMap::from([(
+                "a1".to_owned(),
+                crate::fleet::server::registry::MoveOverlay {
+                    holder: Some("m2".into()),
+                    moved_from: Some("m1".into()),
+                    ..Default::default()
+                },
+            )]));
+        assert_eq!(tools_of(&rig, &rig.m2, Some("a1")).await.len(), 8);
+        rig.as_session(&rig.m2, "a1", "list_show", json!({}))
+            .await
+            .unwrap();
+        let v = rig.view("GET", "/ID", json!(null)).await.1;
+        assert_eq!(v["machine"], "m2");
+        assert!(tools_of(&rig, &rig.m1, Some("a1")).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_owner_drops_what_they_dont_want() {
+        let rig = Rig::new().await;
+        rig.say("Paint the shed").await;
+        let shed = json!([{"title": "Shed", "words": "Paint the shed"}]);
+        rig.tool("list_sort", json!({"message": "M1", "requests": shed}))
+            .await
+            .unwrap();
+        let drop = json!({"request": "R1", "note": "no", "drop": true});
+        assert!(rig
+            .tool("list_close", drop)
+            .await
+            .unwrap_err()
+            .contains("only they"));
+        let (status, _) = rig
+            .view("POST", "/ID/requests/R1/drop", json!({"why": "sold it"}))
+            .await;
+        assert_eq!(status, 200);
+        let all = rig.tool("list_show", json!({"all": true})).await.unwrap();
+        assert!(all.contains("R1 Shed · dropped"), "{all}");
+    }
+}

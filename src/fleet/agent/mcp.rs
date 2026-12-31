@@ -1276,8 +1276,13 @@ pub fn denied_project_servers(
 /// What `pooltime agent mcp header` prints for Claude Code: the fleet token as a bearer, but
 /// only for a request to this agent's own fleet server's proxy or its pool MCP (`server_url`,
 /// which Claude Code puts in `CLAUDE_CODE_MCP_SERVER_URL`), so the helper can't be pointed
-/// elsewhere.
-pub fn header_json(server: &str, token: &str, server_url: Option<&str>) -> Result<String> {
+/// elsewhere. For the fleet's own MCP server also `session`, the one it is asked for.
+pub fn header_json(
+    server: &str,
+    token: &str,
+    server_url: Option<&str>,
+    session: Option<&str>,
+) -> Result<String> {
     let base = server.trim_end_matches('/');
     let prefix = format!("{base}{PROXY_PREFIX}");
     let pool = format!("{base}{POOL_MCP_PATH}");
@@ -1290,9 +1295,38 @@ pub fn header_json(server: &str, token: &str, server_url: Option<&str>) -> Resul
             "refused: CLAUDE_CODE_MCP_SERVER_URL is not set (this is Claude Code's headersHelper for brokered MCP servers)"
         ),
     }
-    Ok(serde_json::to_string(
-        &json!({ "Authorization": format!("Bearer {token}") }),
-    )?)
+    let mut headers = json!({ "Authorization": format!("Bearer {token}") });
+    let plain = |s: &&str| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let own = server_url.is_some_and(|u| u.starts_with(&fleet));
+    if let Some(s) = session.filter(|_| own).filter(plain) {
+        headers[crate::fleet::proto::SESSION_HEADER] = json!(s);
+    }
+    Ok(serde_json::to_string(&headers)?)
+}
+
+/// The session whose Claude Code runs this process, by the `sessions/<pid>.json` that Claude Code
+/// keeps in `config_dir`: Claude Code's own word, not the model's.
+pub fn session_of_this(config_dir: &Path) -> Option<String> {
+    let sessions = config_dir.join("sessions");
+    let mut pid = std::os::unix::process::parent_id();
+    // Claude Code runs the helper through a shell.
+    for _ in 0..4 {
+        let file = std::fs::read(sessions.join(format!("{pid}.json"))).ok();
+        let said = file.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        if let Some(id) = said.as_ref().and_then(|v| v["sessionId"].as_str()) {
+            return Some(id.to_owned());
+        }
+        pid = parent_of(pid).filter(|p| *p > 1)?;
+    }
+    None
+}
+
+fn parent_of(pid: u32) -> Option<u32> {
+    let ps = std::process::Command::new("/bin/ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8(ps.stdout).ok()?.trim().parse().ok()
 }
 
 /// The helper's refusals, for `pooltime agent mcp list` (Claude Code doesn't show them): one
@@ -1873,6 +1907,7 @@ mod tests {
             "https://fleet.example.com/",
             "tok-1",
             Some("https://fleet.example.com/fleet/v1/mcp/claude-personal/slack"),
+            Some("s1"),
         )
         .unwrap();
         assert_eq!(
@@ -1883,10 +1918,11 @@ mod tests {
             "https://fleet.example.com",
             "tok-1",
             Some("https://evil.example/fleet/v1/mcp/x/y"),
+            None,
         )
         .unwrap_err();
         assert!(!format!("{e:#}").contains("tok-1"));
-        assert!(header_json("https://fleet.example.com", "tok-1", None).is_err());
+        assert!(header_json("https://fleet.example.com", "tok-1", None, None).is_err());
     }
 
     /// The state saved before the write names a new server; if that write then fails, the next
@@ -2731,20 +2767,22 @@ mod tests {
         assert!(header_json(
             "https://fleet.example.com",
             "tok-1",
-            Some("https://fleet.example.com/fleet/v1/pool-mcp")
+            Some("https://fleet.example.com/fleet/v1/pool-mcp"),
+            None
         )
         .is_ok());
         assert!(header_json(
             "https://fleet.example.com",
             "tok-1",
-            Some("https://fleet.example.com/fleet/v1/pool-mcp-evil")
+            Some("https://fleet.example.com/fleet/v1/pool-mcp-evil"),
+            None
         )
         .is_err());
     }
 
     #[test]
     fn header_helper_allows_the_fleet_mcp_path() {
-        let ok = |u: &str| header_json("https://fleet.example.com", "tok-1", Some(u)).is_ok();
+        let ok = |u: &str| header_json("https://fleet.example.com", "tok-1", Some(u), None).is_ok();
         assert!(ok(
             "https://fleet.example.com/fleet/v1/fleet-mcp/claude-personal"
         ));
@@ -2753,6 +2791,36 @@ mod tests {
         assert!(!ok(
             "https://evil.example.com/fleet/v1/fleet-mcp/claude-personal"
         ));
+    }
+
+    /// Only the fleet's own MCP server is told which session asks.
+    #[test]
+    fn the_session_goes_to_the_fleets_own_tools_only() {
+        let says = |path: &str, session: &str| {
+            let url = format!("https://fleet.example.com/fleet/v1/{path}");
+            let h = header_json("https://fleet.example.com", "t", Some(&url), Some(session));
+            let v: Value = serde_json::from_str(&h.unwrap()).unwrap();
+            v.get(crate::fleet::proto::SESSION_HEADER).cloned()
+        };
+        assert_eq!(says("fleet-mcp/claude", "a1-b2"), Some(json!("a1-b2")));
+        assert_eq!(says("fleet-mcp/claude", "a1\r\nX: y"), None);
+        assert_eq!(says("mcp/claude/slack", "a1-b2"), None);
+    }
+
+    /// As Claude Code runs the helper: this test's process is a child of the one the file names.
+    #[test]
+    fn the_session_is_read_from_the_process_that_runs_it() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(session_of_this(d.path()), None);
+        let sessions = d.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let above = std::os::unix::process::parent_id();
+        let far = parent_of(above).filter(|p| *p > 1).unwrap_or(above);
+        for (pid, id) in [(far, "far"), (above, "near")] {
+            let said = json!({ "sessionId": id }).to_string();
+            std::fs::write(sessions.join(format!("{pid}.json")), said).unwrap();
+            assert_eq!(session_of_this(d.path()).as_deref(), Some(id));
+        }
     }
 
     #[test]
