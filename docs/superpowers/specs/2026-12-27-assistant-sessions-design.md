@@ -580,8 +580,10 @@ Made for the try-out or because of it, and of use without an assistant:
 
 **Decided:** the owner approved pictures 1 to 10 on 30 December, with the chat over the whole window, and 11 to 14 right after. The pictures are the
 design; the text says what they can't show. The project in them is made up. After the yes, the names of levels and areas were brought in line with
-the set-up's, and one example was replaced; the layout is the approved one. Built: 1 to 10. Left: what the assistant decides (11 to 14, with
-#659), what else needs a yes (15 to 21, #349), and what the page says of the set-up (#658). A dialog with several questions, which no picture has, asks one after the other, with the answers so far above.
+the set-up's, and one example was replaced; the layout is the approved one. Built: 1 to 13. Left: 14 (the phone), what else needs a yes (15 to 21,
+#349), *What it decides* from `ctrl+x` on the assistant and what the page says of the set-up (#658), and how often a rule held something back (nothing
+counts it). Two things have no approved picture of their own; the owner said yes to them on 31 December: what can't be undone stands [on the page for its 24
+hours](assets/assistant-page/built/what-cannot-be-undone.png) with a way to say no, and *don't ask* for spending money takes a limit. A dialog with several questions, which no picture has, asks one after the other, with the answers so far above.
 
 | | |
 |---|---|

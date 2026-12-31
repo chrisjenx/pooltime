@@ -10,7 +10,7 @@ use super::*;
 use crate::fleet::proto::AskedBefore;
 
 /// The day with only the questions `keep` of its list, and without what a session waits for.
-fn less(keep: &[&str]) -> (Value, Snapshot) {
+pub(super) fn less(keep: &[&str]) -> (Value, Snapshot) {
     let mut l = day();
     l["questions"]
         .as_object_mut()
@@ -34,7 +34,7 @@ fn less(keep: &[&str]) -> (Value, Snapshot) {
     (l, f)
 }
 
-fn open(list: &Value, fleet: Snapshot, size: (u16, u16)) -> Page_ {
+pub(super) fn open(list: &Value, fleet: Snapshot, size: (u16, u16)) -> Page_ {
     let mut p = Page_::open(list, size);
     p.app.lists.page = None;
     p.app.set_snapshot(fleet);
@@ -150,6 +150,105 @@ fn a_chat(cols: u16, rows: u16) -> Vec<u8> {
 
 fn said(text: &str, ago: u64) -> Value {
     json!({"text": text, "at": NOW - ago, "source": "pressed"})
+}
+
+/// Pictures 11 to 13, and what they don't show.
+fn levels_shots(s: &mut Shots) {
+    use super::levels::{at, change, decided, rule_change, shop};
+    use crate::fleet::list::levels::{Area, Level};
+    let key = Key::Change(1);
+    for (w, h, tag) in [(104, 36, ""), (80, 24, "-80"), (56, 24, "-narrow")] {
+        let mut l = shop(&["Q2", "Q7"]);
+        decided(&mut l);
+        l["changes"]["C1"] = change();
+        l["about"]["moves"] = json!([]);
+        l["decisions"].as_object_mut().unwrap().remove("D1");
+        let fleet = less(&["Q2", "Q7"]).1;
+        let mut p = open(&l, fleet.clone(), (w, h));
+        p.quick(KeyCode::Esc);
+        at(&mut p, Spot::Question(key.clone()));
+        s.take(&format!("11{tag}"), "Closed", &mut p);
+        p.key(KeyCode::Enter);
+        s.take(&format!("11{tag}"), "Open", &mut p);
+        for _ in 0..3 {
+            p.quick(KeyCode::Down);
+        }
+        p.key(KeyCode::Char('1'));
+        s.take(&format!("11{tag}"), "You press 1", &mut p);
+        p.key(KeyCode::Enter);
+        s.take(&format!("12{tag}"), "In the first 10 seconds", &mut p);
+        l["rev"] = json!(6);
+        l["changes"]["C1"]["verdict"] =
+            json!({"said": "yes", "at": NOW, "digest": "", "view": "me"});
+        l["about"]["moves"] = json!([
+            {"area": "release", "from": "ask", "to": "some", "at": NOW, "by": "yes", "change": 1}]);
+        p.app.lists.held.clear();
+        p.come(&l);
+        s.take(&format!("12{tag}"), "Right after", &mut p);
+
+        let mut l = shop(&[]);
+        l["about"]["moves"] = json!([
+            {"area": "merge", "from": "ask", "to": "some", "at": NOW - 28 * DAY, "by": "owner"}]);
+        l["changes"]["C1"] = rule_change();
+        let mut p = open(&l, fleet.clone(), (w, h));
+        at(&mut p, Spot::Question(key.clone()));
+        p.key(KeyCode::Enter);
+        s.take(&format!("11{tag}"), "A new rule", &mut p);
+
+        let mut l = shop(&[]);
+        decided(&mut l);
+        let mut p = open(&l, fleet.clone(), (w, h));
+        at(&mut p, Spot::Fold(Fold::Decided));
+        p.key(KeyCode::Enter);
+        p.quick(KeyCode::Down);
+        s.take(&format!("12{tag}"), "The next day", &mut p);
+        p.key(KeyCode::Enter);
+        s.take(&format!("12{tag}"), "One opened", &mut p);
+        p.quick(KeyCode::Down);
+        p.key(KeyCode::Enter);
+        s.take(&format!("12{tag}"), "Undo it…", &mut p);
+        let mut undone = l.clone();
+        undone["decisions"]["D1"]["undone_at"] = json!(NOW - HOUR);
+        undone["about"]["moves"][1] = json!({"area": "release", "from": "some", "to": "ask",
+            "at": NOW - HOUR, "by": "undone", "decision": 1});
+        s.take(
+            &format!("12{tag}"),
+            "By itself it only ever goes back to asking",
+            &mut open(&undone, fleet.clone(), (w, h)),
+        );
+
+        let mut p = open(&l, fleet.clone(), (w, h));
+        at(&mut p, Spot::Decides);
+        s.take(&format!("06{tag}"), "The line that leads there", &mut p);
+        p.key(KeyCode::Enter);
+        s.take(&format!("13{tag}"), "What it decides", &mut p);
+        p.key(KeyCode::Enter);
+        p.quick(KeyCode::Down);
+        s.take(&format!("13{tag}"), "Merging opened", &mut p);
+        p.key(KeyCode::Enter);
+        s.take(&format!("13{tag}"), "Change the level…", &mut p);
+        at(&mut p, Spot::Area(Area::Money));
+        p.key(KeyCode::Enter);
+        p.quick(KeyCode::Down);
+        p.key(KeyCode::Enter);
+        p.key(KeyCode::Down);
+        assert_eq!(p.page().at, Spot::Level(Area::Money, Level::All));
+        s.take(&format!("13{tag}"), "Spending money", &mut p);
+
+        let mut l = shop(&["Q2"]);
+        l["decisions"]["D9"] = json!({
+            "what": "Delete the 340 test orders", "why": "none was paid, and they distort the figures",
+            "areas": {"irreversible": "all"}, "at": NOW - HOUR, "not_before": NOW + 23 * HOUR});
+        let mut p = open(&l, fleet, (w, h));
+        p.quick(KeyCode::Esc);
+        at(&mut p, Spot::Decision(9));
+        p.key(KeyCode::Enter);
+        s.take(
+            &format!("new{tag}"),
+            "What can't be undone, a day before",
+            &mut p,
+        );
+    }
 }
 
 #[test]
@@ -497,6 +596,7 @@ fn shots() {
         s.0.push((tag.into(), "The chat".into(), terminal(&out, (w, h))));
     }
 
+    levels_shots(&mut s);
     for (i, (picture, says, body)) in s.0.iter().enumerate() {
         let file = Path::new(&folder).join(format!("{picture}_{i:02}.html"));
         let page = format!("<h3>{says}</h3><pre>{body}</pre>");

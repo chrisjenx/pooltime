@@ -10,11 +10,13 @@ use super::super::app::{edit_op, is_newline, within, Action, App};
 use super::super::input::Input;
 use super::super::model::plain;
 use super::super::ui::input_room;
+use super::levels::SAYS;
 use super::rows::Part;
 use super::{
     asked, attach, data, pictures, put_back, Asks, Digit, Do, Fold, HeldState, Key, Open, Page,
     Said, Spot, TOO_SOON,
 };
+use crate::fleet::list::levels::{Area, Level};
 use crate::fleet::list::MAX_TEXT;
 use crate::fleet::prompt::MAX_WORDS;
 use crate::util::now_ms;
@@ -28,6 +30,10 @@ pub enum Typing {
     Field,
     Own(Key),
     Tell(u64),
+    /// How to decide in an area.
+    Rule(Area),
+    /// What may be spent.
+    Limit,
     Find,
 }
 
@@ -46,6 +52,7 @@ impl Page {
         match key {
             Key::Asked(n) => Some(self.read.as_ref()?.whole.questions.get(n)?.options.len()),
             Key::Dialog(..) => Some(self.asks(key).filter(|a| a.whole())?.options()),
+            Key::Change(_) => Some(SAYS.len()),
             Key::Prompt(..) => Some(1),
             Key::Session(_) => None,
         }
@@ -73,6 +80,8 @@ impl Page {
                 Typing::Own(k.clone())
             }
             Spot::Tell(n) => Typing::Tell(*n),
+            Spot::HowTo(a) => Typing::Rule(*a),
+            Spot::Level(Area::Money, Level::All) => Typing::Limit,
             _ => Typing::Field,
         }
     }
@@ -87,6 +96,8 @@ impl Page {
             Typing::Field => &mut self.words.field,
             Typing::Own(k) => self.words.own.entry(k).or_default(),
             Typing::Tell(n) => self.words.tell.entry(n).or_default(),
+            Typing::Rule(a) => self.words.rules.entry(a).or_default(),
+            Typing::Limit => &mut self.words.limit,
             Typing::Find => self.find.as_mut().expect("it is what is typed in"),
         }
     }
@@ -96,6 +107,8 @@ impl Page {
             Typing::Field => Some(&self.words.field),
             Typing::Own(k) => self.words.own.get(&k),
             Typing::Tell(n) => self.words.tell.get(&n),
+            Typing::Rule(a) => self.words.rules.get(&a),
+            Typing::Limit => Some(&self.words.limit),
             Typing::Find => self.find.as_ref(),
         };
         input.filter(|i| !i.is_empty())
@@ -140,6 +153,10 @@ impl Page {
             Typing::Own(_) => return vec!["type your answer, then enter".into(), chat],
             Typing::Tell(_) if typed => return vec!["enter to tell the assistant".into(), line],
             Typing::Tell(_) => return vec![say("type, then enter", "type, then enter"), chat],
+            Typing::Rule(_) if typed => return vec!["enter to make it a rule".into()],
+            Typing::Rule(_) => return vec!["type a rule, then enter".into(), chat],
+            Typing::Limit if typed => return vec!["enter to set it".into()],
+            Typing::Limit => return vec!["type the limit, then enter".into(), chat],
             Typing::Field if typed => {
                 let tell = say("enter to tell the assistant", "enter: tell it");
                 return match self.open_question().filter(|k| self.options(k).is_some()) {
@@ -208,6 +225,7 @@ impl Page {
             },
             Spot::Choice(k, n) => {
                 let label = match k {
+                    Key::Change(_) => SAYS.get(n - 1).map(|s| (*s).to_owned()),
                     Key::Asked(q) => {
                         let q = app.question(*q);
                         q.and_then(|q| Some(plain(&q.options.get(n - 1)?.label)))
@@ -233,6 +251,31 @@ impl Page {
                     None => vec![chat],
                 },
             },
+            Spot::Question(k) if app.said_yes(k) => vec!["↓ enter to take it back".into(), chat],
+            Spot::Question(k @ Key::Change(_))
+                if app.waits(k) && self.open_question() != Some(k) =>
+            {
+                vec![say("enter to see what would change", "enter: see it"), chat]
+            }
+            Spot::Read(..) => vec!["↓ for the rest of it".into(), chat],
+            Spot::Back(_) => vec!["enter to take it back".into(), chat],
+            Spot::Levels(_) => vec![say("enter to see the levels", "enter: levels"), chat],
+            Spot::Level(a, l) => {
+                let is = self.read.as_ref().is_some_and(|r| r.whole.level(*a) == *l);
+                vec![match is {
+                    true => "enter to leave it as it is".to_owned(),
+                    false => format!("enter to set it to “{}”", l.name()),
+                }]
+            }
+            Spot::EndRule(_) => vec!["enter to remove it".into(), chat],
+            Spot::Undo(_) => vec![
+                say("enter to see what that takes", "enter: what it takes"),
+                chat,
+            ],
+            Spot::UndoYes(n) if self.undoing == Some(*n) => vec!["enter to undo it".into()],
+            Spot::UndoYes(_) => vec!["enter to say no".into(), chat],
+            Spot::UndoNo(_) => vec!["1 to undo it, enter to keep it".into()],
+            Spot::Again(..) => vec!["enter to be asked again".into(), chat],
             Spot::Question(k) if !app.waits(k) => match app.can_change(k) {
                 true => vec![say("enter to change your answer", "enter: change"), chat],
                 false => vec!["↑↓ to choose".into(), chat],
@@ -256,7 +299,22 @@ impl Page {
             Spot::DropYes(_) => vec!["enter to drop it".into()],
             Spot::DropNo(_) => vec!["enter to keep it".into()],
             Spot::Nowhere => vec!["↑↓ to choose".into(), chat],
-            Spot::Question(_) | Spot::Request(_) | Spot::Fold(_) | Spot::Tell(_) => {
+            Spot::Decision(n) if self.open == Some(Open::Decision(*n)) => {
+                let says = match self.announced(*n) {
+                    true => "1, then enter, to say no",
+                    false => "↓ for what you can do",
+                };
+                vec![says.into(), chat]
+            }
+            Spot::Question(_)
+            | Spot::Request(_)
+            | Spot::Fold(_)
+            | Spot::Tell(_)
+            | Spot::Decision(_)
+            | Spot::Decides
+            | Spot::Area(_)
+            | Spot::Rule(_)
+            | Spot::HowTo(_) => {
                 vec!["↑↓ to choose, enter to open".into(), chat]
             }
         }
@@ -268,18 +326,27 @@ impl Page {
         match self.typing() {
             Typing::Find => return ("esc ends finding", "esc ends"),
             Typing::Own(_) if self.lifted.is_some() => return ("esc puts it back", "esc: back"),
-            Typing::Own(_) | Typing::Tell(_) if typed => {
+            Typing::Own(_) | Typing::Tell(_) | Typing::Rule(_) | Typing::Limit if typed => {
                 return ("esc keeps it for later", "esc keeps it")
             }
             _ => {}
         }
         match &self.open {
             _ if self.dropping.is_some() => ("esc keeps it", "esc keeps it"),
+            _ if self.undoing.is_some() => ("esc keeps it", "esc keeps it"),
+            Some(Open::Question(Key::Change(_))) => ("esc closes it", "esc closes"),
             Some(Open::Question(_)) => ("esc closes the question", "esc closes"),
             Some(Open::Request(_)) => ("esc closes the request", "esc closes"),
+            Some(Open::Decision(_) | Open::Levels(_) | Open::Rule(_)) => {
+                ("esc closes it", "esc closes")
+            }
             None if typed && self.esc.is_some() => ("esc again to clear", "esc: clear"),
             None if typed => ("esc twice to clear", "esc twice: clear"),
-            None => ("esc back to your sessions", "esc: back"),
+            None => match self.behind.as_ref().map(|b| b.area) {
+                Some(Some(_)) => ("esc closes the area", "esc closes"),
+                Some(None) => ("esc back to the list", "esc: back"),
+                None => ("esc back to your sessions", "esc: back"),
+            },
         }
     }
 
@@ -359,9 +426,11 @@ impl Page {
             digits.chars().for_each(|d| self.input().insert(d));
         }
         let empty = self.typed().is_none();
-        let to = (empty && self.typing() != Typing::Find && !matches!(self.at, Spot::Tell(_)))
-            .then(|| self.choice(c))
-            .flatten();
+        let words = matches!(
+            self.typing(),
+            Typing::Find | Typing::Tell(_) | Typing::Rule(_) | Typing::Limit
+        );
+        let to = (empty && !words).then(|| self.choice(c)).flatten();
         match to {
             Some(to) => {
                 let was = self.at.clone();
@@ -404,6 +473,20 @@ impl Page {
                 _ => None,
             };
         }
+        if let Some(r) = self.undoing {
+            return match n {
+                1 => Some(Spot::UndoYes(r)),
+                2 => Some(Spot::UndoNo(r)),
+                _ => None,
+            };
+        }
+        match self.open {
+            Some(Open::Levels(_)) => return self.nth_level(n),
+            Some(Open::Decision(d)) if n == 1 && self.announced(d) => {
+                return Some(Spot::UndoYes(d))
+            }
+            _ => {}
+        }
         // No number answers a prompt.
         let key = self
             .open_question()
@@ -440,6 +523,8 @@ impl Page {
             Some(o) if self.open.as_ref() != Some(&o) => match o {
                 Open::Question(k) => Spot::Question(k),
                 Open::Request(n) => Spot::Request(n),
+                Open::Decision(n) => Spot::Decision(n),
+                Open::Levels(_) | Open::Rule(_) => Spot::Nowhere,
             },
             _ => from,
         };
@@ -453,7 +538,7 @@ impl Page {
 }
 
 impl App {
-    fn page(&mut self) -> &mut Page {
+    pub(super) fn page(&mut self) -> &mut Page {
         self.lists.page.as_mut().expect("a page is open")
     }
 
@@ -550,13 +635,19 @@ impl App {
                     }
                 }
                 p.go(spot.clone());
+                if matches!(spot, Spot::Level(..)) {
+                    // `enter` sets it: one click is soon done, and it may go up at once.
+                    return Action::None;
+                }
                 if let Spot::Choice(Key::Prompt(_, id), 1) = &spot {
                     // Said again by the prompt itself: all of it was on the screen, and for a while.
                     return self.prompt_press(&id.clone(), Choice::Allow, true, now);
                 }
                 match p.typing() {
                     // A click there is to write, not to send.
-                    Typing::Own(_) | Typing::Tell(_) => Action::None,
+                    Typing::Own(_) | Typing::Tell(_) | Typing::Rule(_) | Typing::Limit => {
+                        Action::None
+                    }
                     _ => self.page_do(now),
                 }
             }
@@ -566,7 +657,13 @@ impl App {
 
     pub(in crate::fleet::view) fn page_key(&mut self, key: KeyEvent, now: Instant) -> Action {
         self.prompt_before();
+        let wrote = !self.page().words.field.is_empty();
         let action = self.page_key_in(key, now);
+        if let Some(p) = &mut self.lists.page {
+            if wrote && p.words.field.is_empty() {
+                p.off_a_press();
+            }
+        }
         if self.on_page() && key.code != KeyCode::Enter {
             self.ask_keyed();
         }
@@ -667,6 +764,7 @@ impl App {
                 match p.find.is_some() {
                     true => p.found_nothing(),
                     false => {
+                        p.leave_behind();
                         p.find = Some(Input::default());
                         p.found_from = std::mem::replace(&mut p.at, Spot::Nowhere);
                     }
@@ -688,6 +786,10 @@ impl App {
                     now,
                 );
             }
+            KeyCode::Backspace if p.digit.is_some() => {
+                // The number is taken back, and what it chose with it.
+                p.digit_over(true);
+            }
             KeyCode::Up | KeyCode::Down if ctrl || alt => {
                 p.digit = None;
                 p.jump(key.code == KeyCode::Down);
@@ -698,7 +800,7 @@ impl App {
                 let down = key.code == KeyCode::Down;
                 let room = match p.typing() {
                     Typing::Field | Typing::Find => input_room(width),
-                    Typing::Own(_) | Typing::Tell(_) => usize::from(width).saturating_sub(8),
+                    _ => usize::from(width).saturating_sub(8),
                 };
                 let in_text = typed && {
                     let input = p.input();
@@ -821,6 +923,17 @@ impl App {
             p.at = Spot::Request(n);
             return Action::None;
         }
+        match p.typing() {
+            Typing::Rule(a) if p.typed().is_some() => {
+                p.at = Spot::Area(a);
+                return Action::None;
+            }
+            _ => {}
+        }
+        if let Some(n) = p.undoing.take() {
+            p.at = Spot::Undo(n);
+            return Action::None;
+        }
         if let Some(n) = p.dropping.take() {
             p.at = Spot::Drop(n);
             return Action::None;
@@ -828,11 +941,21 @@ impl App {
         match p.open.take() {
             Some(Open::Question(k)) => p.at = Spot::Question(k),
             Some(Open::Request(n)) => p.at = Spot::Request(n),
+            Some(Open::Decision(n)) => p.at = Spot::Decision(n),
+            Some(Open::Levels(a)) => p.at = Spot::Levels(a),
+            Some(Open::Rule(n)) => p.at = Spot::Rule(n),
             None if !p.words.field.is_empty() => match twice {
                 true => p.words.field.clear(),
                 false => p.esc = Some(now),
             },
-            None => self.leave_page(),
+            None => match p.behind.as_mut().map(|b| b.area.take()) {
+                Some(Some(a)) => p.at = Spot::Area(a),
+                Some(None) => {
+                    p.leave_behind();
+                    self.page_sync();
+                }
+                None => self.leave_page(),
+            },
         }
         Action::None
     }
@@ -846,6 +969,12 @@ impl App {
             self.lists_changed();
             return Action::None;
         }
+        if p.find.is_none() {
+            if let Some(done) = self.enter_written(now) {
+                return done;
+            }
+        }
+        let p = self.page();
         let text = p.typed().map(|i| i.text.trim().to_owned());
         let Some(text) = text.filter(|_| p.typing() != Typing::Find) else {
             return self.page_do(now);
@@ -873,6 +1002,10 @@ impl App {
                 return self.prompt_press(&id, Choice::Deny, false, now);
             }
             Typing::Own(key) => {
+                if let Key::Change(n) = key {
+                    self.answer_change(n, None, Some(text), now);
+                    return Action::None;
+                }
                 if within(p.came_up, now, TOO_SOON) {
                     p.note("not sent: enter again", now);
                     return Action::None;
@@ -933,7 +1066,7 @@ impl App {
     /// What `enter` does where the cursor is.
     fn page_do(&mut self, now: Instant) -> Action {
         let at = self.page().at.clone();
-        match at {
+        match at.clone() {
             Spot::Nowhere => self.page().step(0),
             Spot::Question(key) => self.enter_question(key, now),
             Spot::Pictures(Key::Asked(n)) => return self.see(n, now),
@@ -1000,7 +1133,23 @@ impl App {
                 }
                 self.answer(n, Some(picked), None, now);
             }
-            Spot::Pictures(_) | Spot::Copy(_) | Spot::Choice(..) => {}
+            Spot::Choice(Key::Change(n), picked) if picked <= SAYS.len() => {
+                self.answer_change(n, Some(picked), None, now);
+            }
+            Spot::Pictures(_) | Spot::Copy(_) | Spot::Choice(..) | Spot::Read(..) => {}
+            Spot::Back(_)
+            | Spot::Decision(_)
+            | Spot::Undo(_)
+            | Spot::UndoYes(_)
+            | Spot::UndoNo(_)
+            | Spot::Again(..)
+            | Spot::Decides
+            | Spot::Area(_)
+            | Spot::Levels(_)
+            | Spot::Level(..)
+            | Spot::HowTo(_)
+            | Spot::Rule(_)
+            | Spot::EndRule(_) => return self.do_levels(at, now),
             Spot::Message(n) => self.enter_message(n),
             Spot::Fold(Fold::Others) => {
                 let p = self.lists.page.as_ref().expect("a page is open");
@@ -1067,6 +1216,9 @@ impl App {
         }
         if self.waits(&key) {
             self.open_question(key, now);
+            return;
+        }
+        if self.said_yes(&key) {
             return;
         }
         if !self.can_change(&key) {

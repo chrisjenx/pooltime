@@ -939,7 +939,7 @@ impl Client {
     }
 
     /// Something the owner does with list `id`: the list's `rev` with it.
-    async fn list_change(&self, id: &str, what: &str, body: Value) -> anyhow::Result<u64> {
+    pub async fn list_change(&self, id: &str, what: &str, body: Value) -> anyhow::Result<u64> {
         let path = format!("/lists/{}/{what}", crate::cli::client::seg(id));
         let got = self.write::<Value>(reqwest::Method::POST, &path, Some(body));
         Ok(got.await?["rev"].as_u64().unwrap_or(0))
@@ -962,11 +962,18 @@ impl Client {
 
     /// Answer a question on a list, as it was shown.
     pub async fn list_answer(&self, a: &super::page::Send) -> anyhow::Result<u64> {
-        let body = json!({ "shown": a.shown, "picked": a.picked, "words": a.words });
-        let super::page::Key::Asked(n) = a.key else {
-            bail!("that is no question of a list");
+        let (what, body) = match a.key {
+            super::page::Key::Asked(n) => (
+                format!("questions/Q{n}/answer"),
+                json!({ "shown": a.shown, "picked": a.picked, "words": a.words }),
+            ),
+            super::page::Key::Change(n) => (
+                format!("changes/C{n}/answer"),
+                json!({ "shown": a.shown, "said": a.said()?, "words": a.words }),
+            ),
+            _ => bail!("that is no question of a list"),
         };
-        self.list_answered(&a.list, n, body).await
+        self.list_change(&a.list, &what, body).await
     }
 
     /// Answer question `n` of list `id` with `body`.
