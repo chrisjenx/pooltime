@@ -36,6 +36,16 @@ regexTarget = "secret"
 regexes = ['''^([a-z]+:|\$KEY:)?hunter2x$''']
 
 [[allowlists]]
+description = "A list test's made-up key: letters and digits in order"
+regexTarget = "secret"
+regexes = ['''^abcdefgh12345$''']
+
+[[allowlists]]
+description = "The secret-scanner tests' made-up values in the shape of an environment variable's name"
+regexTarget = "secret"
+regexes = ['''^(Q7ZK2_M9XW3_VB7NK_1PS4T|K7QX2M9FJ4T8W3ZB|KEY_9F3K2_X7Q1Z_88B2C)$''']
+
+[[allowlists]]
 description = "Code that names PEM markers to parse or redact them, not a key"
 condition = "AND"
 regexTarget = "line"

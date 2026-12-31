@@ -416,6 +416,7 @@ impl Term {
                 open: None,
                 own: &[],
                 news: None,
+                top: None,
             };
             let end = relay::run_pty(&argv, Some(&repo), io, false, None);
             drop((in_r, out_w));

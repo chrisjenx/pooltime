@@ -297,8 +297,10 @@ impl super::peers::Waker for ProfileWaker {
         &self,
         profile: &str,
         session_id: &str,
+        unless_stopped: bool,
     ) -> anyhow::Result<Option<super::peers::Woken>> {
         match self.0.get(profile) {
+            Some(p) if unless_stopped => p.cli.wake_unless_stopped(session_id).await,
             Some(p) => p.cli.wake_session(session_id).await,
             None => Ok(None),
         }
@@ -646,6 +648,7 @@ pub async fn run_launched(
         () = resumer.drive(&profiles) => {}
         _ = relay_task => {}
         () = count_prompts(&link, counted) => {}
+        () = profiles.words().run(&link, &state) => {}
         // By the server's name: where it can be reached directly.
         () = link.http.follow(&cfg.server, &cfg.token) => {}
         _ = old_pins_loop(&profiles, &home, &pooltime_home) => {}
@@ -1330,7 +1333,10 @@ async fn report_loop(
                     let answer = post_report(link, &report).await;
                     updates.reported(answer.as_ref().map(|_| ()));
                     match answer {
-                        Ok((update, relays, automated, times, name)) => {
+                        Ok((update, relays, automated, times, name, words)) => {
+                            if let Some(words) = words {
+                                profiles.words().want(words, &report.sessions, profiles);
+                            }
                             if let Some(times) = times {
                                 take_times(tracker, &state_dir(cfg), times);
                             }
@@ -2085,7 +2091,7 @@ async fn share_loop(
         if let (Some(link), false) = (link, gate_pending) {
             let on = peers_on_here(&fresh.peers, &profile, std::env::consts::OS)
                 && peers.is_some_and(|m| m.gate_passed(&profile))
-                && !cfg.trust.is_pinned();
+                && claude_reaches_server(cfg);
             if fleet_mcp_on != Some(on) {
                 fleet_mcp_on = Some(on);
                 next_fleet_mcp = Instant::now();
@@ -3368,6 +3374,7 @@ async fn post_report(
     Option<Vec<String>>,
     Option<crate::fleet::proto::CleanupTimes>,
     Option<String>,
+    Option<Vec<crate::fleet::words::Wanted>>,
 )> {
     let resp = link
         .send(
@@ -3386,21 +3393,32 @@ async fn post_report(
             Some(Vec::new()),
             None,
             None,
+            None,
         ));
     }
     // The report itself went through: a body that cannot be read says
     // nothing about the fleet's version (the last target stays) or the relay (the route stays).
     match resp.bytes().await {
-        Ok(body) => Ok((
-            super::update::answer_target(&body),
-            super::inference::answer_relays(status, &body),
-            super::shell_waits::answer_automated(&body),
-            super::cleanup::times::answer_times(&body),
-            serde_json::from_slice::<crate::fleet::proto::ReportAnswer>(&body)
-                .ok()
-                .and_then(|a| a.machine),
+        Ok(body) => {
+            let answer = serde_json::from_slice::<crate::fleet::proto::ReportAnswer>(&body).ok();
+            let (name, words) = answer.map(|a| (a.machine, a.words)).unzip();
+            Ok((
+                super::update::answer_target(&body),
+                super::inference::answer_relays(status, &body),
+                super::shell_waits::answer_automated(&body),
+                super::cleanup::times::answer_times(&body),
+                name.flatten(),
+                words,
+            ))
+        }
+        Err(_) => Ok((
+            super::update::Heard::Unreadable,
+            None,
+            None,
+            None,
+            None,
+            None,
         )),
-        Err(_) => Ok((super::update::Heard::Unreadable, None, None, None, None)),
     }
 }
 
@@ -3634,12 +3652,15 @@ async fn execute(
             | Command::Reply { .. }
             | Command::Answer { .. }
             | Command::ReplyAfter { .. }
+            | Command::CloseDialog { .. }
             | Command::AnswerPrompt { .. }
             | Command::SetModel { .. }
             | Command::Tune { .. }
             | Command::Respawn { .. }
+            | Command::ReadOnly { .. }
             | Command::Rewind { dry_run: false, .. }
             | Command::FetchUpload { .. }
+            | Command::RunCheck { .. }
     );
     // A file create or read: too small to move off this thread.
     let claim = if once {
@@ -3751,6 +3772,10 @@ async fn run_command(
     ) = (command, session_of(command))
     {
         profiles.prompts().let_go(session, false);
+    }
+    // Removing it can take its transcript.
+    if let Command::Remove { session_id } | Command::RemoveFinished { session_id, .. } = command {
+        profiles.words().last(link, session_id).await;
     }
     let result = match command {
         Command::OpenTunnel { id, port, any_port } => {
@@ -4101,6 +4126,9 @@ async fn run_move_step(
             git,
         } => {
             let p = profiles.route(session_id).await?;
+            if p.cli.only_reads(session_id).await? {
+                bail!(crate::fleet::claude::read_only::REFUSES_MOVE);
+            }
             let cmd = source::StartCmd {
                 move_id: move_id.clone(),
                 session_id: session_id.clone(),
@@ -4165,6 +4193,25 @@ async fn run_move_step(
         session_id: session,
         ..Default::default()
     })
+}
+
+/// Whether Claude Code can call the fleet server: it checks its certificate against the system's
+/// authorities. An end-to-end test hands it the certificate itself.
+fn claude_reaches_server(cfg: &AgentConfig) -> bool {
+    !cfg.trust.is_pinned() || crate::config::thread_home_is_set()
+}
+
+/// The flags of a session of `profile` that can only read, and has the fleet's own tools.
+fn read_only_flags(cfg: &AgentConfig, profile: &str) -> anyhow::Result<Vec<String>> {
+    let home = crate::config::home_dir().unwrap_or_default();
+    let bin = super::sync::find_pooltime(&home)
+        .context("no pooltime binary found for Claude Code's headersHelper")?;
+    let helper = super::mcp::header_command(&bin, &state_dir(cfg));
+    let entry = super::mcp::fleet_entry(&cfg.server, profile, &helper);
+    Ok(crate::fleet::claude::read_only::flags(
+        super::mcp::FLEET_MCP_NAME,
+        entry,
+    ))
 }
 
 /// The profile a dispatch starts in: the one it names, else the default.
@@ -4278,6 +4325,7 @@ async fn handle(
             clone,
             folder,
             effort,
+            read_only,
             ..
         } => {
             let p = match profile.as_deref() {
@@ -4377,9 +4425,25 @@ async fn handle(
                 }
                 (dir, prompt)
             };
+            let only = match read_only {
+                true if !claude_reaches_server(cfg) => bail!(
+                    "an assistant can't be set up here: Claude Code reaches the fleet server only at a public \
+                     https URL, and this machine has it pinned (pooltime server join-url URL --trust \
+                     system, then join again)"
+                ),
+                true => Some(read_only_flags(cfg, &p.id)?),
+                false => None,
+            };
             let d = p
                 .cli
-                .dispatch_with_model(&dir, name, &prompt, model.as_deref(), effort.as_deref())
+                .dispatch_as(
+                    &dir,
+                    name,
+                    &prompt,
+                    model.as_deref(),
+                    effort.as_deref(),
+                    only,
+                )
                 .await?;
             if *folder {
                 if let Err(e) = super::cleanup::folders::set_session(&dir, &d.session_id) {
@@ -4534,6 +4598,26 @@ async fn handle(
                 ..r
             })
         }
+        Command::CloseDialog {
+            session_id,
+            dialog,
+            why,
+        } => {
+            let r = match cli.transcript_file(session_id, None).await {
+                Ok(at) => (profiles.dialogs().close(session_id, &at, dialog, why)).await,
+                Err(_) => CommandResult::err(crate::fleet::proto::NO_HOOK),
+            };
+            // Never why: that is of what the session asked.
+            tracing::info!(
+                session = %session_id,
+                outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },
+                "a dialog closed as no longer needed"
+            );
+            Ok(CommandResult {
+                session_id: Some(session_id.clone()),
+                ..r
+            })
+        }
         Command::Prompts { session_id } => Ok(CommandResult {
             ok: true,
             session_id: Some(session_id.clone()),
@@ -4600,6 +4684,33 @@ async fn handle(
             Ok(CommandResult {
                 model_change: Some(change.to_owned()),
                 ..done(session_id)
+            })
+        }
+        Command::ReadOnly {
+            session_id,
+            on,
+            say,
+        } => {
+            let p = routed.unwrap_or(default);
+            let only = match on {
+                true => Some(read_only_flags(cfg, &p.id)?),
+                false => None,
+            };
+            cli.set_read_only(session_id, only, say.as_deref()).await?;
+            Ok(done(session_id))
+        }
+        Command::Scan { project, profile } => {
+            let dir = profiles.get(profile).map(|p| p.dir.clone());
+            let project = project.clone();
+            let ask = move || {
+                let signin = dir.and_then(|d| crate::fleet::claude::pr_status::profile_signin(&d));
+                crate::fleet::claude::scan::ask(Path::new("gh"), &project, signin.as_ref())
+            };
+            let scan = tokio::task::spawn_blocking(ask).await?;
+            Ok(CommandResult {
+                ok: true,
+                scan: Some(scan.map_err(anyhow::Error::msg)?),
+                ..Default::default()
             })
         }
         Command::MovePin { session_id, to } => {
@@ -4724,6 +4835,31 @@ async fn handle(
                 ..Default::default()
             })
         }
+        Command::RunCheck { .. } => Ok(CommandResult {
+            ok: true,
+            check: Some(super::checks::run(cfg, profiles, command).await?),
+            ..Default::default()
+        }),
+        Command::Pulls {
+            project,
+            links,
+            released,
+            profile,
+        } => {
+            let dir = profiles.get(profile).map(|p| p.dir.clone());
+            let (project, links, released) = (project.clone(), links.clone(), released.clone());
+            let ask = move || {
+                let signin = dir.and_then(|d| crate::fleet::claude::pr_status::profile_signin(&d));
+                let gh = Path::new("gh");
+                crate::fleet::claude::pulls::ask(gh, &project, &links, &released, signin.as_ref())
+            };
+            let pulls = tokio::task::spawn_blocking(ask).await?;
+            Ok(CommandResult {
+                ok: true,
+                pulls: Some(pulls.map_err(anyhow::Error::msg)?),
+                ..Default::default()
+            })
+        }
         Command::Rewind {
             session_id,
             message_uuid,
@@ -4733,6 +4869,10 @@ async fn handle(
         } => {
             let mode = serde_json::from_value(serde_json::Value::String(mode.clone()))
                 .map_err(|_| anyhow!("unknown rewind mode {mode:?}"))?;
+            // Claude Code runs for it without the flags that hold the session.
+            if !dry_run && cli.only_reads(session_id).await? {
+                bail!(crate::fleet::claude::read_only::REFUSES_REWIND);
+            }
             let req = crate::fleet::rewind::RewindRequest {
                 message_uuid: message_uuid.clone(),
                 mode,
@@ -4807,11 +4947,13 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
         | Command::ReplyAfter { session_id, .. }
+        | Command::CloseDialog { session_id, .. }
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
         | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
+        | Command::ReadOnly { session_id, .. }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
@@ -4833,6 +4975,9 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::MoveAbort { .. }
         | Command::Dispatch { .. }
         | Command::ListFiles { .. }
+        | Command::Pulls { .. }
+        | Command::Scan { .. }
+        | Command::RunCheck { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
@@ -4856,11 +5001,13 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
         | Command::ReplyAfter { session_id, .. }
+        | Command::CloseDialog { session_id, .. }
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
         | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
+        | Command::ReadOnly { session_id, .. }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
@@ -4882,6 +5029,9 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::MoveAbort { .. }
         | Command::Dispatch { .. }
         | Command::ListFiles { .. }
+        | Command::Pulls { .. }
+        | Command::Scan { .. }
+        | Command::RunCheck { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
@@ -4893,7 +5043,8 @@ fn session_of(command: &Command) -> Option<&str> {
     }
 }
 
-/// Whether the command changes what the next report says about sessions.
+/// Whether the command changes what the next report says about sessions, or an update has to wait for it: a
+/// check's script would go on without its time limit.
 fn changes_sessions(command: &Command) -> bool {
     !matches!(
         command,
@@ -4902,6 +5053,8 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::Transcript { .. }
             | Command::TranscriptWatch { .. }
             | Command::ListFiles { .. }
+            | Command::Pulls { .. }
+            | Command::Scan { .. }
             | Command::RewindPoints { .. }
             | Command::Rewind { dry_run: true, .. }
             | Command::OpenTunnel { .. }
@@ -4932,17 +5085,22 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Reply { .. } => "reply",
         Command::Answer { .. } => "answer",
         Command::ReplyAfter { .. } => "reply_after",
+        Command::CloseDialog { .. } => "close_dialog",
         Command::Prompts { .. } => "prompts",
         Command::AnswerPrompt { .. } => "answer_prompt",
         Command::SetModel { .. } => "set_model",
         Command::Tune { .. } => "tune",
         Command::Respawn { .. } => "respawn",
+        Command::ReadOnly { .. } => "read_only",
+        Command::Scan { .. } => "scan",
         Command::MovePin { .. } => "move_pin",
         Command::ReadFile { .. } => "read_file",
         Command::Peek { .. } => "peek",
         Command::Transcript { .. } => "transcript",
         Command::TranscriptWatch { .. } => "transcript_watch",
         Command::ListFiles { .. } => "list_files",
+        Command::Pulls { .. } => "pulls",
+        Command::RunCheck { .. } => "run_check",
         Command::Rewind { .. } => "rewind",
         Command::RewindPoints { .. } => "rewind_points",
         Command::OpenTunnel { .. } => "open_tunnel",
@@ -4984,6 +5142,9 @@ fn target_of(command: &Command) -> &str {
         Command::Dispatch { repo, .. } => repo,
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
+        Command::Pulls { project, .. }
+        | Command::Scan { project, .. }
+        | Command::RunCheck { project, .. } => project,
         Command::FetchUpload { upload_id, .. } => upload_id,
         Command::MoveStart { session_id, .. }
         | Command::MoveUnpack { session_id, .. }
@@ -5003,11 +5164,13 @@ fn target_of(command: &Command) -> &str {
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
         | Command::ReplyAfter { session_id, .. }
+        | Command::CloseDialog { session_id, .. }
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }
         | Command::SetModel { session_id, .. }
         | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
+        | Command::ReadOnly { session_id, .. }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
@@ -5892,6 +6055,7 @@ esac
                 clone: None,
                 folder: false,
                 effort: None,
+                read_only: false,
             }
         }
 

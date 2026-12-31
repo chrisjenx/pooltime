@@ -118,6 +118,8 @@ pub enum ViewCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Bring the list that a try-out kept in a folder of files into pooltime, after your yes.
+    TakeOver(crate::cli::take_over::TakeOverArgs),
     /// Open a session on MACHINE through the fleet server, in this terminal (what the view runs
     /// in place of ssh). Exits with the session's code.
     #[command(hide = true)]
@@ -203,6 +205,9 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         &home,
     );
     let cmd = match args.cmd {
+        Some(ViewCmd::TakeOver(a)) => {
+            return crate::cli::take_over::run(&Client::new(&cfg)?, a).await
+        }
         Some(ViewCmd::StartOn { place }) => {
             let client = Client::new(&cfg)?;
             let was = client.snapshot().await?.start_on;
@@ -218,7 +223,14 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
             | ViewCmd::Peek { .. }
             | ViewCmd::Stop { .. }
             | ViewCmd::Remove { .. }),
-        ) => return run_session(&Client::new(&cfg)?, args.profile.as_deref(), cmd).await,
+        ) => {
+            return run_session(
+                &Client::new(&cfg)?.passing_on("command"),
+                args.profile.as_deref(),
+                cmd,
+            )
+            .await
+        }
         cmd => cmd,
     };
     debug_assert!(cmd.is_none());

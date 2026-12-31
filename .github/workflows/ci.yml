@@ -121,7 +121,7 @@ jobs:
           python3 scripts/check-macos-skips.py
       - name: shellcheck
         if: runner.os == 'Linux'
-        run: shellcheck scripts/ci-needs-macos.sh scripts/tests/ci-needs-macos-test.sh scripts/check-docs.sh scripts/linux-systemd-e2e.sh scripts/check-slow-tests.sh scripts/name-failed-tests.sh packaging/homebrew/make-bottle.sh packaging/homebrew/update-formula.sh scripts/tests/homebrew-formula-test.sh
+        run: shellcheck scripts/ci-needs-macos.sh scripts/tests/ci-needs-macos-test.sh scripts/check-docs.sh scripts/linux-systemd-e2e.sh scripts/check-slow-tests.sh scripts/name-failed-tests.sh scripts/test-runner.sh packaging/homebrew/make-bottle.sh packaging/homebrew/update-formula.sh scripts/tests/homebrew-formula-test.sh
 
   # Known security advisories for the crates in Cargo.lock (RustSec). Linux only: the lock file is
   # the same on every platform.

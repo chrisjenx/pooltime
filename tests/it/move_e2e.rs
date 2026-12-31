@@ -23,11 +23,13 @@
 //! started, there and back (`e2e_a_cleared_session_moves_and_comes_home`).
 //!
 //! The same rig tries replies to a session ([`replies`]), and sessions that go on after a power cut
-//! ([`resume`]).
+//! ([`resume`]), an assistant that is started for its news ([`news`]), and one that is set up ([`setup`]).
 
+mod news;
 mod replies;
 mod resume;
 mod rig;
+mod setup;
 
 use std::path::{Path, PathBuf};
 
@@ -354,6 +356,7 @@ async fn e2e_repo_missing_on_the_target() {
     let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup {
         mini_has_repo: false,
+        ..Setup::default()
     })
     .await;
     let wt = worktree(&rig, "feat");

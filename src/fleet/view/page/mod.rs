@@ -1,0 +1,1233 @@
+//! The page of an assistant's list (#660): what waits for the owner's answer, what they asked for and
+//! how far it is, over the whole window, with a field to tell or ask the assistant something. It opens
+//! in the place of the assistant's own session, which is the chat behind Tab.
+//!
+//! Nothing on it opens, closes or moves by itself. `rows` makes its lines from the list
+//! ([`crate::fleet::list`]) and the fleet's sessions, `keys` is what the owner does, `draw` puts it on
+//! the screen, `asked` has what other sessions wait for. The list is the fleet server's; the page says
+//! only what that has, or what is on its way there.
+
+mod asked;
+mod chat;
+mod data;
+mod draw;
+mod keys;
+mod pictures;
+mod rows;
+#[cfg(test)]
+mod tests;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+
+use super::allow::Choice;
+use super::app::{within, Action, App};
+use super::input::Input;
+use super::model::RowId;
+use crate::fleet::proto::{server_capability, FleetSession};
+use crate::fleet::retry;
+
+pub use asked::{tried_again, Asks, Reply};
+pub(super) use chat::Chat;
+pub use data::{heads, Head, NotRead, Read};
+pub(super) use draw::{layout, paint, Layout};
+pub(super) use pictures::open as open_pictures;
+
+/// How often the lists are asked for while one is open, and while none is.
+const EVERY: Duration = Duration::from_millis(1500);
+const SELDOM: Duration = Duration::from_secs(30);
+/// How long an answer to a question takes at the most before another may be asked for.
+const GIVE_UP: Duration = Duration::from_secs(40);
+/// How long an answer is held, in which it can be changed; and one that can't be undone.
+const HOLD: Duration = Duration::from_secs(5);
+const HOLD_FOR_GOOD: Duration = Duration::from_secs(10);
+/// How long until one that couldn't be handed over is tried again.
+pub(super) const AGAIN: Duration = Duration::from_secs(5);
+/// An `enter` this soon after a question came up was meant for what was there before.
+const TOO_SOON: Duration = Duration::from_millis(1500);
+/// How long the bottom line says something of its own.
+const SAID_FOR: Duration = Duration::from_secs(4);
+
+/// What the page asks of the fleet server, or of this computer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Do {
+    Say {
+        list: String,
+        text: String,
+        send_id: String,
+        about: Option<u64>,
+    },
+    Drop {
+        list: String,
+        request: u64,
+    },
+    Pictures(pictures::Show),
+    Copy(u64, String),
+}
+
+/// A question on the page: one on the list, or what a session waits for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    Asked(u64),
+    /// A session's question dialog, by the session's id and its own.
+    Dialog(String, String),
+    /// A session's permission prompt, by both ids too.
+    Prompt(String, String),
+    /// Something of a session's that only the session itself can be told.
+    Session(String),
+}
+
+impl Key {
+    /// The session that waits.
+    pub fn session(&self) -> Option<&str> {
+        match self {
+            Key::Asked(_) => None,
+            Key::Dialog(s, _) | Key::Prompt(s, _) | Key::Session(s) => Some(s),
+        }
+    }
+}
+
+/// What is one line until it is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Fold {
+    /// The questions beside the open one, in a small window.
+    Others,
+    WentOut,
+    Waits,
+    NotStarted,
+    Done,
+    Found,
+    Sessions,
+}
+
+/// Something the cursor can stand on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Spot {
+    /// Nothing on the page can be chosen.
+    Nowhere,
+    Question(Key),
+    Pictures(Key),
+    /// All of a long question.
+    All(Key),
+    Copy(Key),
+    /// A choice, from 1. The one after the last is the owner's own words. Under a prompt: Allow, and
+    /// Deny with the words for it.
+    Choice(Key, usize),
+    /// Another question of the same dialog, from 0, that has its answer.
+    Step(Key, usize),
+    Message(u64),
+    Fold(Fold),
+    Request(u64),
+    /// Tell the assistant something about a request.
+    Tell(u64),
+    On(u64, String),
+    Link(u64, usize),
+    Drop(u64),
+    DropYes(u64),
+    DropNo(u64),
+    Session(String),
+}
+
+/// The one thing that is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Open {
+    Question(Key),
+    Request(u64),
+}
+
+/// An answer that the assistant doesn't have yet.
+#[derive(Debug)]
+struct Held {
+    list: String,
+    key: Key,
+    picked: Option<usize>,
+    words: Option<String>,
+    /// What they had begun to write there before they picked a choice instead.
+    draft: Option<String>,
+    /// What the owner had before them.
+    shown: serde_json::Value,
+    /// The answer to a dialog, and what it goes back to when it is changed.
+    reply: Option<Reply>,
+    asks: Option<Asks>,
+    /// Since when it may have arrived: another answer can't take its place then.
+    tried: Option<Instant>,
+    for_good: bool,
+    due: Instant,
+    state: HeldState,
+    /// To the task that sends it, while a session is open.
+    go: Option<watch::Sender<Go>>,
+}
+
+/// What an answer that is on its way by itself is to do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Go {
+    /// Nobody looks: once it is due, try until it is there.
+    Alone,
+    /// The view is back, and tries again by itself.
+    Back,
+    /// Not wait any longer.
+    Now,
+    /// Not at all: it is held by the view again.
+    Stop,
+}
+
+#[derive(Debug, PartialEq)]
+enum HeldState {
+    Holding,
+    Sending,
+    /// It couldn't be handed over, and is tried again.
+    Waiting,
+    /// The server has it: in the list of this `rev`.
+    Sent(u64),
+}
+
+/// An answer on its way.
+#[derive(Clone, Debug)]
+pub struct Send {
+    pub list: String,
+    pub key: Key,
+    pub picked: Option<usize>,
+    pub words: Option<String>,
+    pub shown: serde_json::Value,
+    /// The answer to a session's dialog, which goes to that.
+    pub reply: Option<Reply>,
+    /// Since when it may have arrived.
+    pub tried: Option<Instant>,
+    /// Until then it is held still.
+    pub due: Instant,
+    pub go: watch::Receiver<Go>,
+}
+
+/// Words for the assistant that aren't on the list yet.
+#[derive(Debug)]
+struct Said {
+    send_id: String,
+    text: String,
+    about: Option<u64>,
+    /// The server has it: in the list of this `rev`.
+    kept: Option<u64>,
+}
+
+/// What is asked of the server.
+#[derive(Debug, PartialEq)]
+pub enum Want {
+    Heads,
+    List(String),
+}
+
+/// That the owner left a list's page, and what they had seen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Left {
+    pub list: String,
+    pub at: u64,
+    pub seen: Vec<u64>,
+}
+
+/// The assistants' lists, and the page of one.
+#[derive(Default)]
+pub struct Lists {
+    heads: Vec<Head>,
+    /// When something was last asked for, and whether the answer is still to come.
+    asked: Option<Instant>,
+    flying: bool,
+    held: Vec<Held>,
+    page: Option<Page>,
+    /// What is written on the pages that are not open.
+    words: HashMap<String, Words>,
+    /// Until then nothing is asked for: the last answer was none.
+    again: Option<Instant>,
+    left: Option<Left>,
+    /// The dialogs that are over for the owner, as long as the fleet's list still has them.
+    given: HashSet<String>,
+    /// The sessions that were answered here just now.
+    just: HashMap<String, (Instant, Option<String>)>,
+    /// The answers to prompts on their way, by the prompt's id.
+    prompts: HashMap<String, Pressed>,
+}
+
+/// An answer to a permission prompt on its way.
+#[derive(Debug)]
+struct Pressed {
+    list: String,
+    /// What was pressed, and the words with it.
+    text: String,
+}
+
+/// A number that chose something: what was typed, where the cursor was, and what it ticked.
+#[derive(Clone, Debug, PartialEq)]
+struct Digit {
+    typed: String,
+    was: Spot,
+    ticked: Vec<usize>,
+}
+
+/// What the owner writes on a list's page and has sent: it stays when the page is left.
+#[derive(Default)]
+struct Words {
+    field: Input,
+    own: HashMap<Key, Input>,
+    /// The dialogs that were read, by their id, with what was picked in each.
+    asks: HashMap<String, Asks>,
+    tell: HashMap<u64, Input>,
+    said: Vec<Said>,
+    /// Words that didn't arrive, under the id they had: they may be there after all.
+    retry: Vec<(String, Option<u64>, String)>,
+    /// Why something was not taken.
+    failed: Option<String>,
+}
+
+/// A page that is open.
+struct Page {
+    list: String,
+    read: Option<Read>,
+    /// Why the list could not be read, last.
+    trouble: Option<String>,
+    /// The `rev` of it that this pooltime can't read.
+    unread: Option<u64>,
+    /// When it was opened, and when the owner had left it before, by the server's clock.
+    opened: u64,
+    since: u64,
+    at: Spot,
+    open: Option<Open>,
+    unfolded: HashSet<Fold>,
+    /// Nothing waited for the owner when it was opened.
+    quiet: bool,
+    /// Answers that are shown whole.
+    whole: HashSet<u64>,
+    /// Questions that are.
+    all: HashSet<Key>,
+    words: Words,
+    find: Option<Input>,
+    /// Where the cursor was before finding.
+    found_from: Spot,
+    /// The question whose own words came out of the field, by Tab.
+    lifted: Option<Key>,
+    /// A number that chose something, and where the cursor was: typing on makes it text.
+    digit: Option<Digit>,
+    came_up: Option<Instant>,
+    /// When words came into the field by themselves.
+    moved: Option<Instant>,
+    /// The questions on the page in their order: one that is over stays until the page is left.
+    rows: Vec<Row>,
+    /// How reading the dialogs goes that aren't read yet.
+    reading: HashMap<String, asked::Reading>,
+    /// What each prompt that was read wants, by its id.
+    titles: HashMap<String, String>,
+    /// What became of the dialogs and prompts answered here: whether it is the owner's answer, and it.
+    told: HashMap<Key, (bool, String)>,
+    /// What was copied last, and when.
+    copied: Option<(Key, String)>,
+    note: Option<(String, Instant)>,
+    esc: Option<Instant>,
+    dropping: Option<u64>,
+    /// The requests on it, with their stage, when the cursor came among them: none changes its place
+    /// meanwhile.
+    pinned: RefCell<Option<Vec<(u64, data::Place)>>>,
+    view: View,
+}
+
+/// A question that has, or had, a row.
+#[derive(Clone, Debug)]
+struct Row {
+    key: Key,
+    title: String,
+    /// The session's name, or none for the assistant's own.
+    who: String,
+    at: Option<u64>,
+}
+
+/// Where the page was scrolled to when it was last drawn.
+#[derive(Default)]
+struct View {
+    top: Cell<usize>,
+    /// The cursor's place then, and how far below the top of the window its row was.
+    anchor: RefCell<Option<(Spot, isize)>>,
+    /// The wheel moved the page away from the cursor.
+    loose: Cell<bool>,
+    size: Cell<(u16, u16)>,
+    /// The spots in their order, each with its part of the page.
+    spots: RefCell<Vec<(Spot, rows::Part)>>,
+    /// Which of them the cursor was on last.
+    index: Cell<usize>,
+    /// The sorted messages that were in view.
+    seen: RefCell<BTreeSet<u64>>,
+}
+
+impl Page {
+    fn new(list: String) -> Page {
+        Page {
+            list,
+            read: None,
+            trouble: None,
+            unread: None,
+            opened: 0,
+            since: 0,
+            at: Spot::Nowhere,
+            open: None,
+            unfolded: HashSet::new(),
+            quiet: false,
+            whole: HashSet::new(),
+            all: HashSet::new(),
+            words: Words::default(),
+            find: None,
+            found_from: Spot::Nowhere,
+            lifted: None,
+            digit: None,
+            came_up: None,
+            moved: None,
+            rows: Vec::new(),
+            reading: HashMap::new(),
+            titles: HashMap::new(),
+            told: HashMap::new(),
+            copied: None,
+            note: None,
+            esc: None,
+            dropping: None,
+            pinned: RefCell::default(),
+            view: View::default(),
+        }
+    }
+
+    fn open_question(&self) -> Option<&Key> {
+        match &self.open {
+            Some(Open::Question(k)) => Some(k),
+            _ => None,
+        }
+    }
+
+    fn asks(&self, key: &Key) -> Option<&Asks> {
+        match key {
+            Key::Dialog(_, id) => self.words.asks.get(id),
+            _ => None,
+        }
+    }
+
+    /// What the cursor picks under the prompt `key`.
+    fn picks(&self, key: &Key) -> Option<Choice> {
+        match &self.at {
+            Spot::Choice(k, 1) if k == key => Some(Choice::Allow),
+            Spot::Choice(k, _) if k == key => Some(Choice::Deny),
+            _ => None,
+        }
+    }
+
+    /// The number that was typed last was a choice after all, or, with `back`, text: then the cursor
+    /// goes back, and what it ticked too. What was typed.
+    fn digit_over(&mut self, back: bool) -> String {
+        let Some(d) = self.digit.take().filter(|_| back) else {
+            return String::new();
+        };
+        let key = self.open_question().cloned();
+        if let Some(a) = key.and_then(|k| self.asks_mut(&k)) {
+            d.ticked.iter().for_each(|n| a.tick(*n));
+        }
+        self.at = d.was;
+        d.typed
+    }
+
+    /// The dialog that went by `was` is `key`, with all that was begun in it.
+    fn goes_by(&mut self, was: &Key, key: &Key) {
+        let of = |s: &mut Spot| match s {
+            Spot::Question(k)
+            | Spot::Pictures(k)
+            | Spot::All(k)
+            | Spot::Copy(k)
+            | Spot::Choice(k, _)
+            | Spot::Step(k, _)
+                if k == was =>
+            {
+                *k = key.clone();
+            }
+            _ => {}
+        };
+        of(&mut self.at);
+        of(&mut self.found_from);
+        if let Some(d) = &mut self.digit {
+            of(&mut d.was);
+        }
+        if self.open_question() == Some(was) {
+            self.open = Some(Open::Question(key.clone()));
+        }
+        if self.lifted.as_ref() == Some(was) {
+            self.lifted = Some(key.clone());
+        }
+        if self.all.remove(was) {
+            self.all.insert(key.clone());
+        }
+        for r in self.rows.iter_mut().filter(|r| r.key == *was) {
+            r.key = key.clone();
+        }
+        self.words.goes_by(was, key);
+    }
+
+    fn asks_mut(&mut self, key: &Key) -> Option<&mut Asks> {
+        match key {
+            Key::Dialog(_, id) => self.words.asks.get_mut(id),
+            _ => None,
+        }
+    }
+
+    fn note(&mut self, text: impl Into<String>, now: Instant) {
+        self.note = Some((text.into(), now));
+    }
+}
+
+impl App {
+    /// Whether the page of a list is what the view shows.
+    pub fn on_page(&self) -> bool {
+        self.lists.page.is_some()
+    }
+
+    /// Nothing of the page's is open or on its way.
+    pub(super) fn page_settled(&self) -> bool {
+        let l = &self.lists;
+        let open = |id: &str| self.dialog_listed(id);
+        let words = l.words.values().any(|w| !w.none(open));
+        l.page.is_none() && l.held.is_empty() && l.left.is_none() && !words
+    }
+
+    /// The list whose assistant `s` is.
+    fn list_of(&self, s: &FleetSession) -> Option<&Head> {
+        self.lists.heads.iter().find(|h| {
+            let its = h.assistant.as_deref().is_some_and(|a| s.info.is(a));
+            its && s.info.profile.as_deref() == Some(h.profile.as_str())
+        })
+    }
+
+    /// Open the page of `s`'s list, if it is an assistant with one. Whether it did.
+    pub(super) fn open_page(&mut self, s: &FleetSession) -> bool {
+        let Some(id) = self.list_of(s).map(|h| h.id.clone()) else {
+            return false;
+        };
+        let mut page = Page::new(id);
+        page.words = self.lists.words.remove(&page.list).unwrap_or_default();
+        self.lists.page = Some(page);
+        self.lists.again = None;
+        self.lists.asked = None;
+        self.peek = false;
+        self.help = false;
+        self.ask_sync();
+        true
+    }
+
+    /// Leave the page for the session list, with the cursor on the assistant.
+    fn leave_page(&mut self) {
+        let Some(page) = self.lists.page.take() else {
+            return;
+        };
+        let mut words = page.words;
+        // Only its page waits for the list to say so itself.
+        words.said.retain(|s| s.kept.is_none());
+        self.lists.words.insert(page.list.clone(), words);
+        self.lists
+            .held
+            .retain(|h| !matches!(h.state, HeldState::Sent(_)));
+        let seen = page.view.seen.take().into_iter().collect();
+        if let Some(read) = &page.read {
+            self.lists.left = Some(Left {
+                list: page.list,
+                at: read.now,
+                seen,
+            });
+            if let Some(a) = &read.whole.about.assistant {
+                let row = self.snap.sessions.iter().find(|s| s.info.is(a));
+                if let Some(id) = row.map(|s| s.info.session_id.clone()) {
+                    self.select(&RowId::Session(id));
+                }
+            }
+        }
+    }
+
+    /// That the page was left, once; with `quit` also when it still is open.
+    pub(super) fn page_left(&mut self, quit: bool) -> Option<Left> {
+        if quit {
+            self.leave_page();
+        }
+        self.lists.left.take()
+    }
+
+    /// What to ask the server for now.
+    pub(super) fn lists_wanted(&mut self, now: Instant) -> Option<Want> {
+        let keeps = |c: &String| c == server_capability::LISTS;
+        if !self.snap.server_capabilities.iter().any(keeps) {
+            return None;
+        }
+        if self.lists.flying && within(self.lists.asked, now, GIVE_UP) {
+            return None;
+        }
+        if within(self.lists.again, now, EVERY) {
+            return None;
+        }
+        let l = &mut self.lists;
+        let every = if l.page.is_some() { EVERY } else { SELDOM };
+        let want = match &l.page {
+            Some(p) => {
+                let known = l.heads.iter().find(|h| h.id == p.list);
+                let new = match (&p.read, known) {
+                    (_, Some(h)) if p.unread == Some(h.rev) => false,
+                    (None, None) => p.trouble.is_none(),
+                    (None, Some(_)) => true,
+                    (Some(r), h) => h.is_some_and(|h| h.rev > r.rev),
+                };
+                new.then(|| Want::List(p.list.clone()))
+            }
+            None => None,
+        };
+        let want = match want {
+            Some(w) => w,
+            None if within(l.asked, now, every) => return None,
+            None => Want::Heads,
+        };
+        (l.asked, l.flying) = (Some(now), true);
+        Some(want)
+    }
+
+    /// Ask again at once: something was sent.
+    fn lists_changed(&mut self) {
+        self.lists.asked = None;
+    }
+
+    pub(super) fn lists_came(&mut self, got: Result<Vec<Head>, String>, now: Instant) {
+        self.lists.flying = false;
+        match got {
+            Ok(heads) => {
+                self.lists.heads = heads;
+                if let Some(p) = &mut self.lists.page {
+                    match self.lists.heads.iter().find(|h| h.id == p.list) {
+                        None => p.trouble = Some("This list is not there any more.".into()),
+                        // What is newer than what is shown has to be read first.
+                        Some(h) if p.read.as_ref().is_some_and(|r| r.rev >= h.rev) => {
+                            p.trouble = None;
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            Err(why) => {
+                self.lists.again = Some(now);
+                if let Some(p) = &mut self.lists.page {
+                    p.trouble = Some(why);
+                }
+            }
+        }
+    }
+
+    pub(super) fn list_came(&mut self, id: &str, got: Result<Read, NotRead>, now: Instant) {
+        self.lists.flying = false;
+        let Some(p) = self.lists.page.as_mut().filter(|p| p.list == id) else {
+            return;
+        };
+        match got {
+            Err(NotRead { why, rev }) => {
+                p.trouble = Some(why);
+                self.lists.again = Some(now);
+                // One that can't be read is not asked for again and again.
+                p.unread = rev;
+            }
+            // Two answers can pass each other.
+            Ok(read) if p.read.as_ref().is_some_and(|r| r.rev > read.rev) => {}
+            Ok(read) => {
+                let first = p.read.is_none();
+                if first {
+                    p.opened = read.now;
+                    p.since = read.whole.about.left_at.unwrap_or(read.made_at);
+                }
+                (p.trouble, p.unread) = (None, None);
+                let there = |s: &Said| s.kept.is_some_and(|rev| rev <= read.rev);
+                p.words.said.retain(|s| !there(s));
+                let keys = read
+                    .whole
+                    .messages
+                    .values()
+                    .filter_map(|m| m.key.as_deref());
+                p.words.arrived(keys);
+                let has = |h: &Held| matches!(h.state, HeldState::Sent(rev) if rev <= read.rev);
+                self.lists.held.retain(|h| h.list != id || !has(h));
+                p.read = Some(read);
+                self.page_sync();
+                if first {
+                    self.page_begin(now);
+                }
+            }
+        }
+    }
+
+    /// The fleet or the list changed: questions that are new get a row, below the others.
+    pub(super) fn page_sync(&mut self) {
+        self.dialogs_renamed();
+        let Some(p) = &self.lists.page else {
+            return;
+        };
+        let Some(read) = &p.read else {
+            return;
+        };
+        let now = data::questions(self, read);
+        let p = self.lists.page.as_mut().expect("it is open");
+        // What a session waits for may be known only after it waits: that is the same row.
+        let become_of = |r: &Row| match &r.key {
+            Key::Session(id) if !now.iter().any(|q| q.key == r.key) => {
+                let mut its = now.iter().filter(|q| q.key.session() == Some(id));
+                its.next().map(|q| q.key.clone())
+            }
+            _ => None,
+        };
+        let known: Vec<(usize, Key)> = (p.rows.iter().enumerate())
+            .filter_map(|(i, r)| Some((i, become_of(r)?)))
+            .filter(|(_, k)| !p.rows.iter().any(|r| r.key == *k))
+            .collect();
+        for (i, key) in known {
+            let was = std::mem::replace(&mut p.rows[i].key, key.clone());
+            if p.open_question() == Some(&was) {
+                p.open = Some(Open::Question(key.clone()));
+                p.came_up = Some(Instant::now());
+            }
+            if p.at == Spot::Question(was) {
+                p.at = Spot::Question(key);
+            }
+        }
+        self.dialogs_sync();
+        let p = self.lists.page.as_mut().expect("it is open");
+        for q in now {
+            match p.rows.iter_mut().find(|r| r.key == q.key) {
+                Some(r) => *r = q,
+                None => p.rows.push(q),
+            }
+        }
+        let Some(p) = &self.lists.page else {
+            return;
+        };
+        let over = |k: &Key| !self.can_change(k) && self.held(k).is_none() && !self.waits(k);
+        // One that was answered elsewhere, or that nobody needs any more, says so in its row.
+        let closes = p.open_question().filter(|k| over(k)).cloned();
+        // What the owner was writing there goes on in the field.
+        let mut kept: Vec<Key> = (p.words.own.iter())
+            .filter(|(_, i)| !i.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for r in &p.rows {
+            let wrote = p.asks(&r.key).is_some_and(|a| !a.written(false).is_empty());
+            if wrote && !kept.contains(&r.key) {
+                kept.push(r.key.clone());
+            }
+        }
+        // Those whose row went with the page they were on.
+        let gone = |id: &&String| {
+            let row = |r: &Row| matches!(&r.key, Key::Dialog(_, d) if d == *id);
+            !p.rows.iter().any(row) && !self.dialog_listed(id)
+        };
+        let gone: Vec<String> = p.words.asks.keys().filter(gone).cloned().collect();
+        // Of another question only once that is in nobody's way.
+        let quiet = p.words.field.is_empty() && (p.open_question().is_none() || closes.is_some());
+        let goes = |k: &Key| over(k) && (quiet || closes.as_ref() == Some(k));
+        let mut lost: Vec<Key> = kept.into_iter().filter(goes).collect();
+        lost.sort_by_key(|k| p.rows.iter().position(|r| r.key == *k));
+        let p = self.lists.page.as_mut().expect("it is open");
+        let mut left = Vec::new();
+        for id in gone {
+            let of = |k: &&Key| matches!(k, Key::Dialog(_, d) if *d == id);
+            let key = p.words.own.keys().find(of).cloned();
+            let own = key.and_then(|k| p.words.own.remove(&k)).map(|i| i.text);
+            left.push(all_of(p.words.asks.remove(&id), own));
+        }
+        if let Some(key) = closes {
+            if draw::open_of(&p.at) == p.open {
+                p.at = Spot::Question(key);
+                (p.digit, p.lifted) = (None, None);
+            }
+            p.open = None;
+        }
+        for key in lost.iter().rev() {
+            let own = p.words.own.remove(key).map(|i| i.text);
+            let asks = match key {
+                Key::Dialog(_, id) => p.words.asks.remove(id),
+                _ => None,
+            };
+            left.push(all_of(asks, own));
+        }
+        left.retain(|t| !t.is_empty());
+        for text in &left {
+            put_back(&mut p.words.field, text);
+            p.words.field.end();
+        }
+        if !left.is_empty() {
+            // An `enter` that was meant for the question is not to send it as something else.
+            p.moved = Some(Instant::now());
+            let text = "That question is over: what you wrote is in the field.";
+            p.words.failed = Some(match p.words.failed.take() {
+                Some(why) => format!("{why} {text}"),
+                None => text.into(),
+            });
+        }
+        // The open prompt may be another one now, or none.
+        self.ask_sync();
+        self.prompt_follow();
+    }
+
+    /// The first thing that can be done stands open, or under the cursor.
+    fn page_begin(&mut self, now: Instant) {
+        if !self.open_next(None, now) {
+            // Nothing waits: there is room for what else is of interest, as long as the page is open.
+            let p = self.lists.page.as_mut().expect("it is open");
+            p.quiet = p.rows.is_empty();
+            if p.quiet {
+                p.unfolded.insert(Fold::NotStarted);
+            }
+            // The cursor stands on the first request, else on the first row there is.
+            let (width, height) = p.view.size.get();
+            let area = ratatui::layout::Rect::new(0, 0, width, height.max(1000));
+            let at = layout(self, area, now, crate::util::now_ms()).and_then(|l| {
+                let is = |s: &&Spot| matches!(s, Spot::Request(_));
+                let all: Vec<Spot> = l.spots.into_iter().flatten().collect();
+                all.iter().find(is).or(all.first()).cloned()
+            });
+            let p = self.lists.page.as_mut().expect("it is open");
+            p.view.size.set((width, height));
+            p.view.top.set(0);
+            p.view.anchor.replace(None);
+            p.at = at.unwrap_or(Spot::Nowhere);
+        }
+    }
+
+    /// Open the next question that waits, after the row of `after`, else the first. Whether there is one.
+    fn open_next(&mut self, after: Option<&Key>, now: Instant) -> bool {
+        let Some(p) = &self.lists.page else {
+            return false;
+        };
+        let at = after.and_then(|k| p.rows.iter().position(|r| r.key == *k));
+        let from = at.map_or(0, |i| i + 1);
+        let order = p.rows[from..].iter().chain(&p.rows[..from]);
+        let mut waits = order.filter(|r| self.waits(&r.key));
+        let next = waits.next().map(|r| r.key.clone());
+        let Some(key) = next else {
+            return false;
+        };
+        self.open_question(key, now);
+        true
+    }
+
+    fn open_question(&mut self, key: Key, now: Instant) {
+        let first = self.first_of(&key);
+        let Some(p) = &mut self.lists.page else {
+            return;
+        };
+        p.at = first;
+        p.open = Some(Open::Question(key));
+        p.came_up = Some(now);
+        p.digit = None;
+        p.dropping = None;
+        p.view.loose.set(false);
+        self.ask_sync();
+        self.dialogs_sync();
+        let p = self.lists.page.as_mut().expect("it is open");
+        // A question that is too long for the window begins at the way to all of it.
+        let (width, height) = p.view.size.get();
+        let area = ratatui::layout::Rect::new(0, 0, width, height);
+        let long = layout(self, area, now, crate::util::now_ms()).is_some_and(|l| {
+            let all = |s: &Option<Spot>| matches!(s, Some(Spot::All(_)));
+            l.spots.iter().any(all)
+        });
+        let p = self.lists.page.as_mut().expect("it is open");
+        if let (true, Spot::Question(k)) = (long && height > 0, &p.at) {
+            p.at = Spot::All(k.clone());
+        }
+    }
+
+    /// Where the cursor stands in question `key` when it opens: on something that answers nothing.
+    fn first_of(&self, key: &Key) -> Spot {
+        let q = match key {
+            Key::Asked(n) => self.question(*n),
+            _ => None,
+        };
+        match q {
+            Some(q) if !q.pictures.is_empty() => Spot::Pictures(key.clone()),
+            Some(q) if q.run.is_some() => Spot::Copy(key.clone()),
+            _ => Spot::Question(key.clone()),
+        }
+    }
+
+    fn page_read(&self) -> Option<&Read> {
+        self.lists.page.as_ref()?.read.as_ref()
+    }
+
+    fn question(&self, n: u64) -> Option<&crate::fleet::list::Question> {
+        self.page_read()?.whole.questions.get(&n)
+    }
+
+    fn held(&self, key: &Key) -> Option<&Held> {
+        let list = &self.lists.page.as_ref()?.list;
+        let mut its = self.lists.held.iter();
+        its.find(|h| h.key == *key && h.list == *list)
+    }
+
+    /// Whether question `key` waits for the owner.
+    fn waits(&self, key: &Key) -> bool {
+        match key {
+            Key::Asked(n) => {
+                self.question(*n).is_some_and(|q| q.open()) && self.held(key).is_none()
+            }
+            _ => self.session_waits(key),
+        }
+    }
+
+    /// Keep the answer to question `n` for a moment, then send it; the next question opens, but after
+    /// what can't be undone.
+    fn answer(&mut self, n: u64, picked: Option<usize>, words: Option<String>, now: Instant) {
+        let Some(q) = self.question(n) else {
+            return;
+        };
+        let (shown, for_good) = (q.asks(), q.for_good);
+        let p = self.lists.page.as_mut().expect("it is open");
+        if p.open_question() != Some(&Key::Asked(n)) {
+            return;
+        }
+        self.lists
+            .held
+            .retain(|h| h.key != Key::Asked(n) || h.list != p.list);
+        let draft = p.words.own.remove(&Key::Asked(n)).filter(|i| !i.is_empty());
+        self.lists.held.push(Held {
+            list: p.list.clone(),
+            key: Key::Asked(n),
+            picked,
+            words,
+            draft: draft.map(|i| i.text),
+            shown,
+            reply: None,
+            asks: None,
+            tried: None,
+            for_good,
+            due: now + if for_good { HOLD_FOR_GOOD } else { HOLD },
+            state: HeldState::Holding,
+            go: None,
+        });
+        self.close_answered(&Key::Asked(n), !for_good, now);
+    }
+
+    /// Question `key` has its answer: it folds, and with `next` the one after it opens.
+    fn close_answered(&mut self, key: &Key, next: bool, now: Instant) {
+        let p = self.lists.page.as_mut().expect("it is open");
+        p.open = None;
+        p.lifted = None;
+        p.at = Spot::Question(key.clone());
+        if next {
+            self.open_next(Some(key), now);
+        }
+        self.ask_sync();
+    }
+
+    /// The answers that are to go now. With `all` the rest too, each still held for its time: a
+    /// session is open, and nobody looks at the page meanwhile. With `at_once`, not even that: the
+    /// view ends.
+    pub(super) fn answers_due(&mut self, now: Instant, all: bool, at_once: bool) -> Vec<Send> {
+        let mut out = Vec::new();
+        for h in &mut self.lists.held {
+            // One that went by itself while a session was open.
+            if let Some(go) = h.go.take() {
+                let (tell, back) = match at_once {
+                    true => (Go::Now, false),
+                    false if h.due > now => (Go::Stop, true),
+                    false => (Go::Back, false),
+                };
+                let _ = go.send(tell);
+                if back && h.state == HeldState::Sending {
+                    h.state = HeldState::Holding;
+                }
+            }
+            let ready = matches!(h.state, HeldState::Holding | HeldState::Waiting);
+            if !ready || !(all || h.due <= now) {
+                continue;
+            }
+            h.state = HeldState::Sending;
+            let alone = all && !at_once;
+            let (tell, go) = watch::channel(if alone { Go::Alone } else { Go::Back });
+            h.go = alone.then_some(tell);
+            out.push(Send {
+                list: h.list.clone(),
+                key: h.key.clone(),
+                picked: h.picked,
+                words: h.words.clone(),
+                shown: h.shown.clone(),
+                reply: h.reply.clone(),
+                tried: h.tried,
+                due: if at_once { now } else { h.due },
+                go,
+            });
+        }
+        out
+    }
+
+    /// What came of an answer: the list's `rev` with it.
+    pub(super) fn answer_sent(&mut self, s: &Send, got: anyhow::Result<u64>, now: Instant) {
+        if s.reply.is_some() {
+            return self.dialog_sent(s, got, now);
+        }
+        self.lists_changed();
+        let its = |h: &Held| h.list == s.list && h.key == s.key;
+        let Some(i) = self.lists.held.iter().position(its) else {
+            return;
+        };
+        let why = match got {
+            // The page has it already: this one was sent twice.
+            Ok(rev) if self.page_has(&s.list, rev) => {
+                self.lists.held.remove(i);
+                return;
+            }
+            Ok(rev) => {
+                self.lists.held[i].go = None;
+                self.lists.held[i].state = HeldState::Sent(rev);
+                // Nobody waits for the list to say so where its page isn't open.
+                if self.lists.page.as_ref().is_none_or(|p| p.list != s.list) {
+                    self.lists.held.remove(i);
+                }
+                return;
+            }
+            Err(e) => match not_taken(&e) {
+                Some(why) => why,
+                None => {
+                    let h = &mut self.lists.held[i];
+                    (h.state, h.due, h.go) = (HeldState::Waiting, now + AGAIN, None);
+                    return;
+                }
+            },
+        };
+        // It is open again, and what the owner wrote is still there.
+        let h = self.lists.held.remove(i);
+        let text = format!("Your answer was not taken: {why}.");
+        let words = self.words_of(&s.list);
+        if let Some(w) = h.words.or(h.draft) {
+            put_back(words.own.entry(h.key).or_default(), &w);
+        }
+        words.failed = Some(text.clone());
+        if self.lists.page.as_ref().is_none_or(|p| p.list != s.list) {
+            self.set_status(text, true, now);
+        }
+        self.page_sync();
+    }
+
+    /// Whether the page of `list` is open and shows it as of `rev`, or later.
+    fn page_has(&self, list: &str, rev: u64) -> bool {
+        let page = self.lists.page.as_ref().filter(|p| p.list == list);
+        page.and_then(|p| p.read.as_ref())
+            .is_some_and(|r| r.rev >= rev)
+    }
+
+    /// What is written on the page of `list`, open or not.
+    fn words_of(&mut self, list: &str) -> &mut Words {
+        match &mut self.lists.page {
+            Some(p) if p.list == list => &mut p.words,
+            _ => self.lists.words.entry(list.to_owned()).or_default(),
+        }
+    }
+
+    /// The answers that the server did not confirm, for the end of the view.
+    pub(super) fn answers_unsent(&self) -> Vec<String> {
+        let gone = |h: &&Held| !matches!(h.state, HeldState::Sent(_));
+        let mut out = Vec::new();
+        match self.lists.held.iter().filter(gone).count() {
+            0 => {}
+            1 => out
+                .push("An answer on your assistant's list may not have arrived: look at it again."),
+            _ => out.push(
+                "Some answers on your assistant's list may not have arrived: look at them again.",
+            ),
+        }
+        let open = self.lists.page.iter().map(|p| &p.words);
+        let mut all = self.lists.words.values().chain(open);
+        if all.any(|w| w.said.iter().any(|s| s.kept.is_none()) || w.unsent()) {
+            out.push("What you told your assistant may not have arrived: look at its list again.");
+        }
+        out.into_iter().map(str::to_owned).collect()
+    }
+
+    /// What came of words for the assistant.
+    pub(super) fn said_sent(
+        &mut self,
+        list: &str,
+        send_id: &str,
+        got: anyhow::Result<u64>,
+        now: Instant,
+    ) {
+        self.lists_changed();
+        let open = self.lists.page.as_ref().is_some_and(|p| p.list == list);
+        let has = matches!(got, Ok(rev) if self.page_has(list, rev));
+        let words = self.words_of(list);
+        let Some(i) = words.said.iter().position(|s| s.send_id == send_id) else {
+            return;
+        };
+        let why = match got {
+            Ok(rev) if open && !has => {
+                words.said[i].kept = Some(rev);
+                return;
+            }
+            Ok(_) => {
+                words.said.remove(i);
+                return;
+            }
+            Err(e) => match retry::refused(&e) {
+                Some(r) => r.message.clone(),
+                None => "the fleet server doesn't answer".into(),
+            },
+        };
+        let s = words.said.remove(i);
+        // Back to where it was typed, before anything typed there since.
+        let input = match s.about {
+            Some(r) => words.tell.entry(r).or_default(),
+            None => &mut words.field,
+        };
+        put_back(input, &s.text);
+        words.retry.push((s.text, s.about, s.send_id));
+        let title = self.page_read().and_then(|r| {
+            let r = r.whole.requests.get(&s.about?)?;
+            Some(super::model::plain(&r.title))
+        });
+        let mut text = format!("Not sent: {why}.");
+        if let Some(p) = self.lists.page.as_mut().filter(|_| open) {
+            // The cursor goes back with it, unless it is elsewhere by now.
+            if let Some(n) = s.about.filter(|n| p.at == Spot::Request(*n)) {
+                if p.open == Some(Open::Request(n)) {
+                    p.at = Spot::Tell(n);
+                }
+            }
+            let here = match s.about {
+                Some(n) => p.at == Spot::Tell(n),
+                None => p.typing() == keys::Typing::Field,
+            };
+            text += &match (here, title) {
+                (true, _) => " Enter tries again.".to_owned(),
+                (false, Some(t)) => format!(" It is still there under {t}."),
+                (false, None) => " It is back in the field.".to_owned(),
+            };
+        }
+        self.words_of(list).failed = Some(text);
+        if !open {
+            let text =
+                format!("Your assistant didn't get what you wrote: {why}. It is on its list");
+            self.set_status(text, true, now);
+        }
+    }
+
+    /// The command of question `n` was copied, or at least handed to the terminal to copy, at `at` by
+    /// this computer's clock.
+    pub(super) fn page_copied(&mut self, n: u64, sure: bool, at: u64) {
+        if let Some(p) = &mut self.lists.page {
+            let what = if sure {
+                "copied"
+            } else {
+                "handed to your terminal"
+            };
+            p.copied = Some((Key::Asked(n), format!("{what} {}", data::clock(at, None))));
+        }
+    }
+
+    /// What came of something else that was asked for: nothing is said of what went well.
+    pub(super) fn page_told(&mut self, why: Option<String>, now: Instant) {
+        self.lists_changed();
+        match (why, &mut self.lists.page) {
+            (Some(why), Some(p)) => p.words.failed = Some(why),
+            (Some(why), None) => self.set_status(why, true, now),
+            (None, _) => {}
+        }
+    }
+}
+
+/// Why the server refused an answer, if it did: trying again changes nothing.
+pub(super) fn not_taken(e: &anyhow::Error) -> Option<String> {
+    let r = retry::refused(e)?;
+    let refused = r.status.is_client_error() && r.status.as_u16() != 429;
+    refused.then(|| r.message.clone())
+}
+
+impl Words {
+    /// See [`Page::goes_by`].
+    fn goes_by(&mut self, was: &Key, key: &Key) {
+        if let Some(own) = self.own.remove(was) {
+            self.own.insert(key.clone(), own);
+        }
+        if let (Key::Dialog(_, old), Key::Dialog(_, id)) = (was, key) {
+            if let Some(asks) = self.asks.remove(old) {
+                self.asks.insert(id.clone(), asks);
+            }
+        }
+    }
+
+    /// Nothing is written there, nor on its way.
+    fn none(&self, open: impl Fn(&str) -> bool) -> bool {
+        let mut all = self.own.values().chain(self.tell.values());
+        // What was only picked in a dialog that is over is of no use any more.
+        let kept = |(id, a): (&String, &Asks)| match open(id) {
+            true => a.begun_any(),
+            false => !a.written(false).is_empty(),
+        };
+        let picked = self.asks.iter().any(kept);
+        self.field.is_empty() && self.said.is_empty() && !picked && all.all(Input::is_empty)
+    }
+
+    /// The list has `messages`: what was thought lost and is among them did arrive.
+    fn arrived<'a>(&mut self, messages: impl Iterator<Item = &'a str> + Clone) {
+        let there = |id: &str| messages.clone().any(|key| key.ends_with(&format!(":{id}")));
+        for (text, about, id) in std::mem::take(&mut self.retry) {
+            if !there(&id) {
+                self.retry.push((text, about, id));
+                continue;
+            }
+            let input = match about {
+                Some(n) => self.tell.get_mut(&n),
+                None => Some(&mut self.field),
+            };
+            if let Some(i) = input.filter(|i| i.text == text) {
+                *i = Input::default();
+                self.failed = None;
+            }
+        }
+    }
+
+    /// Whether something that didn't arrive still stands where it was typed.
+    fn unsent(&self) -> bool {
+        self.retry.iter().any(|(text, about, _)| {
+            let input = match about {
+                Some(n) => self.tell.get(n),
+                None => Some(&self.field),
+            };
+            input.is_some_and(|i| i.text.contains(text.as_str()))
+        })
+    }
+}
+
+/// All that was written in a dialog, with `own` what stands in its open question.
+fn all_of(asks: Option<Asks>, own: Option<String>) -> String {
+    let own = own.filter(|t| !t.is_empty());
+    let mut all = asks.map_or(Vec::new(), |a| a.written(own.is_some()));
+    all.extend(own);
+    all.join("\n")
+}
+
+/// Put `text` into `input`, before what was typed there since.
+fn put_back(input: &mut Input, text: &str) {
+    match input.is_empty() {
+        true => input.set(text),
+        false => input.put_line(0, text),
+    }
+}
+
+/// What `read` and the fleet's sessions have for the owner to answer, by its keys.
+fn questions_of(app: &App, read: &Read) -> Vec<Key> {
+    let all = data::questions(app, read);
+    all.into_iter().map(|r| r.key).collect()
+}
+
+/// The session that is opened from the page, or why it can't be.
+fn attach(app: &mut App, id: &str, now: Instant) -> Action {
+    let s = data::session(app, id).cloned();
+    let why = match s {
+        Some(s) if s.offline_since.is_some() => app.offline_words(&s.machine),
+        Some(s) if s.info.moving.is_some() => format!("{} is moving: try again", s.info.name),
+        Some(s) => return Action::Attach(s),
+        None => "that session is gone".into(),
+    };
+    if let Some(p) = &mut app.lists.page {
+        p.note(why, now);
+    }
+    Action::None
+}

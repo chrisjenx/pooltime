@@ -1,0 +1,19 @@
+{
+ "at": 1798000000,
+ "sessions": [
+  {
+   "name": "Shop: cart",
+   "id": "5e550001-0000-4000-8000-000000000001",
+   "said": "private talk",
+   "needs": null,
+   "detail": null
+  },
+  {
+   "name": "Shop: search, mobile",
+   "id": "5e550002-0000-4000-8000-000000000002",
+   "said": "private talk",
+   "needs": null,
+   "detail": null
+  }
+ ]
+}

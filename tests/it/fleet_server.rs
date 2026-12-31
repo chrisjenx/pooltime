@@ -3398,7 +3398,6 @@ struct Machine {
 impl Machine {
     /// Profiles named `names` (`.claude-personal`, say), each listing no sessions.
     fn new(names: &[&str]) -> Machine {
-        use std::os::unix::fs::PermissionsExt;
         let m = Machine {
             root: tempfile::tempdir().unwrap(),
         };
@@ -3408,9 +3407,7 @@ impl Machine {
         }
         let bin = m.root.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("claude"), FAKE_CLAUDE).unwrap();
-        std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        crate::support::scripts::script(&bin.join("claude"), FAKE_CLAUDE);
         m
     }
 
@@ -3828,7 +3825,6 @@ fn run_hook(command: &str, bin: &Path, home: &Path, input: &Value) -> std::proce
 
 #[test]
 fn the_dialog_hook_says_nothing_where_pooltime_is_missing_old_or_has_no_agent() {
-    use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().unwrap();
     let bin = d.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
@@ -3841,12 +3837,10 @@ fn the_dialog_hook_says_nothing_where_pooltime_is_missing_old_or_has_no_agent() 
         assert_eq!(said, (Some(0), 0, 0), "{what}: {out:?}");
     };
     // One from before the hook: it knows no such command.
-    std::fs::write(
+    crate::support::scripts::script(
         &pooltime,
         "#!/bin/sh\necho 'unrecognized subcommand' >&2\nexit 2\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&pooltime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     quiet("old");
     std::fs::remove_file(&pooltime).unwrap();
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_pooltime"), &pooltime).unwrap();
@@ -3984,7 +3978,6 @@ fn the_plugin_enters_a_worktree_of_the_same_project_once_turned_on() {
 /// twice: it is called in a way it refuses.
 #[test]
 fn the_hook_beside_any_prompt_is_one_that_an_older_pooltime_refuses() {
-    use std::os::unix::fs::PermissionsExt;
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks/hooks.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let hooks = v["hooks"]["PermissionRequest"].as_array().unwrap();
@@ -3995,8 +3988,7 @@ fn the_hook_beside_any_prompt_is_one_that_an_older_pooltime_refuses() {
     // As 1.76 takes its arguments: `agent dialog-hook`, and nothing after it.
     let old = "#!/bin/sh\n[ \"$*\" = 'agent dialog-hook' ] && { echo yes; exit 0; }\n\
                echo 'unexpected argument' >&2\nexit 2\n";
-    std::fs::write(&pooltime, old).unwrap();
-    std::fs::set_permissions(&pooltime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::support::scripts::script(&pooltime, old);
     let mut said = Vec::new();
     for entry in hooks {
         let command = entry["hooks"][0]["command"].as_str().unwrap();

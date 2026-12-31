@@ -1,6 +1,5 @@
 //! The launcher as launchd or systemd runs it (`pooltime agent launch`), with temporary homes.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -54,8 +53,7 @@ fn its_agent_ends_with_it() {
          while read -r -u $fd l; do echo \"$l\" >>\"{0}\"; done\necho alone >>\"{0}\"\n",
         log.display()
     );
-    std::fs::write(&bin, body).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::support::scripts::script(&bin, body);
     let said = |what: &str| {
         std::fs::read_to_string(&log)
             .unwrap_or_default()

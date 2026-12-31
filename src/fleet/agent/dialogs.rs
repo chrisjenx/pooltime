@@ -42,8 +42,8 @@ use crate::fleet::claude::unwritten;
 use crate::fleet::dialog::{self, DialogAnswer, Given, Said};
 use crate::fleet::prompt;
 use crate::fleet::proto::{
-    CommandResult, PastedImage, SessionInfo, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, MOVED_ON,
-    NOT_AS_SHOWN, NO_HOOK, STOPPED_FOR_MOVE,
+    CommandResult, PastedImage, SessionInfo, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER,
+    MAY_BE_ANSWERED, MOVED_ON, NOT_AS_SHOWN, NO_HOOK, OLD_HOOK, STOPPED_FOR_MOVE,
 };
 
 /// The most a hook's line may be, either way (Claude Code's own limit on the questions is far
@@ -142,6 +142,18 @@ pub struct Hello {
     /// What the agent before this one gave it to keep ([`Word::Kept`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<Value>,
+    /// It takes a [`Closed`]. One of an older pooltime would end at that and leave the dialog open with
+    /// nothing beside it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closes: bool,
+}
+
+/// What a hook beside a question is handed in place of the answers, on a line: the dialog closes with
+/// this message to the session, and nobody answered it ([`dialog::closed`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Closed {
+    pub closed: String,
 }
 
 /// What a hook that comes back ([`Hello::again`]) is told, on a line, besides the answer. A connection that ends without the answer or [`Word::LetGo`] was cut off: the
@@ -169,6 +181,10 @@ struct Held {
     shown: Vec<Question>,
     /// Whose answer it was given.
     by: Option<String>,
+    /// As its [`Hello`]'s.
+    closes: bool,
+    /// What it was given closes the dialog, and is nobody's answer.
+    closing: bool,
     /// Gone once an answer was taken: the first one counts.
     give: Option<oneshot::Sender<Taken>>,
 }
@@ -186,6 +202,8 @@ impl Held {
 /// A dialog whose hook went off with an answer lately.
 struct Handed {
     by: Option<String>,
+    /// As in [`Held`].
+    closing: bool,
     session: String,
     raw: Value,
     shown: Vec<Question>,
@@ -193,7 +211,15 @@ struct Handed {
 }
 
 /// An answer on its way to a hook, and where to say that the hook has it.
-type Taken = (Given, oneshot::Sender<()>);
+type Taken = (Say, oneshot::Sender<()>);
+
+/// What a hook is handed.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Say {
+    Answer(Given),
+    Close(Closed),
+}
 
 /// The hooks waiting on this machine, by their dialog's id.
 #[derive(Default)]
@@ -231,6 +257,14 @@ impl Dialogs {
         }
         let handed = self.handed();
         handed.get(id).map(|h| (h.raw.clone(), h.shown.clone()))
+    }
+
+    /// Whether what is on its way to the dialog `id` closes it. `None`: nothing is.
+    fn closes_now(&self, id: &str) -> Option<bool> {
+        if let Some(h) = self.held().get(id) {
+            return h.give.is_none().then_some(h.closing);
+        }
+        self.handed().get(id).map(|h| h.closing)
     }
 
     /// The dialog of `session` that takes one text as its answer, by its id and its only question:
@@ -402,12 +436,82 @@ impl Dialogs {
             }
         };
         let (told, has) = oneshot::channel();
-        let sent = give.is_some_and(|g| g.send((given.clone(), told)).is_ok());
+        let sent = give.is_some_and(|g| g.send((Say::Answer(given.clone()), told)).is_ok());
         if !sent || has.await.is_err() {
             // It ended meanwhile, with nothing printed.
             return CommandResult::err(NO_HOOK);
         }
         confirmed(transcript, id, &given, CONFIRM).await
+    }
+
+    /// Close the dialog `id` of `session`, which has its transcript at `transcript`, as no longer needed
+    /// for the reason `why`: through the hook that waits beside it, or not at all. An answer that was
+    /// given first counts, also one that is still on its way, and nothing is closed while somebody may be
+    /// giving one in the session.
+    pub async fn close(
+        &self,
+        session: &str,
+        transcript: &Path,
+        id: &str,
+        why: &str,
+    ) -> CommandResult {
+        if crate::fleet::claude::lock::refuse_reply_if_stopped(&[session]).is_err() {
+            return CommandResult::err(STOPPED_FOR_MOVE);
+        }
+        let Some(rows) = read(transcript).await else {
+            return CommandResult::err(NO_HOOK);
+        };
+        let real = rows.real(id);
+        let id = if self.has(id) { id } else { real };
+        let message = dialog::closed(why);
+        if let Some(d) = rows.done.iter().find(|d| d.id == real) {
+            return match d.closed_with(&message) {
+                true => took(),
+                false => CommandResult::err(ANSWERED_FIRST),
+            };
+        }
+        let closed = |d: &DialogDone| d.closed_with(&message);
+        // Closed by an earlier try, or by one beside this: what comes of that is told here too.
+        match self.closes_now(id) {
+            Some(true) => return outcome(transcript, id, CONFIRM, closed, ANSWERED_FIRST).await,
+            Some(false) => return CommandResult::err(ANSWERED_FIRST),
+            None => {}
+        }
+        if is_open(transcript, &rows, real).await == Some(false) {
+            return CommandResult::err(MOVED_ON);
+        }
+        let at = transcript.to_owned();
+        let alone = move || super::prompts::nobody_has_open(&at);
+        if !tokio::task::spawn_blocking(alone).await.unwrap_or(false) {
+            return CommandResult::err(MAY_BE_ANSWERED);
+        }
+        let give = {
+            let mut held = self.held();
+            match held.get_mut(id) {
+                // One beside this closed it since the look above, and its hook is gone already.
+                None if self.handed().get(id).is_some_and(|h| h.closing) => None,
+                None => return CommandResult::err(NO_HOOK),
+                Some(h) if h.session != session => return CommandResult::err(MOVED_ON),
+                Some(h) if h.give.is_none() && h.closing => None,
+                Some(h) if h.give.is_none() => return CommandResult::err(ANSWERED_FIRST),
+                Some(h) if !h.closes => return CommandResult::err(OLD_HOOK),
+                Some(h) => {
+                    h.closing = true;
+                    h.give.take()
+                }
+            }
+        };
+        let Some(give) = give else {
+            return outcome(transcript, id, CONFIRM, closed, ANSWERED_FIRST).await;
+        };
+        let (told, has) = oneshot::channel();
+        let say = Say::Close(Closed {
+            closed: message.clone(),
+        });
+        if give.send((say, told)).is_err() || has.await.is_err() {
+            return CommandResult::err(NO_HOOK);
+        }
+        outcome(transcript, id, CONFIRM, closed, ANSWERED_FIRST).await
     }
 }
 
@@ -596,6 +700,7 @@ async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &No
         again,
         dialog,
         kept,
+        closes,
     }) = serde_json::from_str(&line)
     else {
         return;
@@ -647,6 +752,7 @@ async fn serve(conn: UnixStream, on: Serves, profiles: &ProfileSet, changed: &No
             hook,
             again,
             dialog,
+            closes,
         };
         beside(hook, &mut read, &mut write, its).await
     };
@@ -661,6 +767,7 @@ struct Hook {
     hook: Value,
     again: bool,
     dialog: Option<String>,
+    closes: bool,
 }
 
 /// Keeps the hook until its dialog is answered, here or elsewhere, or it is gone. Whether it was
@@ -670,6 +777,7 @@ async fn beside(
         hook,
         again,
         dialog,
+        closes,
     }: Hook,
     read: &mut BufReader<tokio::io::Take<OwnedReadHalf>>,
     write: &mut OwnedWriteHalf,
@@ -709,6 +817,9 @@ async fn beside(
             raw: raw.clone(),
             shown: shown.clone(),
             by: None,
+            // Only one that is told its dialog knows that this is meant.
+            closes: closes && again,
+            closing: false,
             give: Some(give),
         };
         dialogs.held().insert(id.clone(), held);
@@ -750,11 +861,12 @@ async fn wait(
     tokio::select! {
         biased;
         t = &mut taken => {
-            if let Ok((given, told)) = t {
+            if let Ok((say, told)) = t {
                 // Before it has it: from here on another answer would be one too many.
                 if let Some(h) = dialogs.held().get(id).filter(|h| h.hook == hook) {
                     let handed = Handed {
                         by: h.by.clone(),
+                        closing: h.closing,
                         session: h.session.clone(),
                         raw: h.raw.clone(),
                         shown: h.shown.clone(),
@@ -762,7 +874,7 @@ async fn wait(
                     };
                     dialogs.handed().insert(id.to_owned(), handed);
                 }
-                if hand(write, &given).await.is_err() {
+                if hand(write, &say).await.is_err() {
                     dialogs.handed().remove(id);
                 } else {
                     let _ = told.send(());
@@ -787,11 +899,8 @@ pub(super) async fn say(write: &mut OwnedWriteHalf, word: &Word) -> anyhow::Resu
     Ok(write.write_all(&line).await?)
 }
 
-async fn hand(
-    write: &mut (impl tokio::io::AsyncWrite + Unpin),
-    given: &Given,
-) -> anyhow::Result<()> {
-    let mut line = serde_json::to_vec(given)?;
+async fn hand(write: &mut (impl tokio::io::AsyncWrite + Unpin), say: &Say) -> anyhow::Result<()> {
+    let mut line = serde_json::to_vec(say)?;
     line.push(b'\n');
     write.write_all(&line).await?;
     // It may have read the line and gone by now: what it did with it shows in the transcript.
@@ -1169,6 +1278,7 @@ pub(super) mod tests {
                 again: true,
                 dialog: dialog.map(str::to_owned),
                 kept: None,
+                closes: true,
             };
             let mut c = UnixStream::connect(socket(&self.fleet)).await.unwrap();
             let line = serde_json::to_string(&hello).unwrap();
@@ -1261,6 +1371,144 @@ pub(super) mod tests {
         // A second answer comes too late, and says so.
         let r = rig.answer("t1", &color("Blue")).await;
         assert_eq!(r.error.as_deref(), Some(ANSWERED_FIRST));
+    }
+
+    const WHY: &str = "the page was dropped";
+
+    impl Rig {
+        /// Claude Code's process says whether somebody has the session open.
+        fn open_for_somebody(&self, is: bool) {
+            let dir = self.f.dir(1).join("sessions");
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut v = json!({"sessionId": self.sid, "status": "waiting"});
+            if !is {
+                v["unwatched"] = json!(true);
+            }
+            std::fs::write(dir.join("7.json"), v.to_string()).unwrap();
+        }
+
+        async fn close(&self, id: &str) -> CommandResult {
+            let d = self.profiles.dialogs();
+            d.close(&self.sid, &self.transcript, id, WHY).await
+        }
+
+        /// As Claude Code writes that a hook turned the call down.
+        fn denied(&self, id: &str, message: &str) {
+            self.row(
+                json!({"type": "user", "toolUseResult": format!("Error: {message}"),
+                "message": {"content": [{"type": "tool_result", "tool_use_id": id,
+                    "is_error": true, "content": message}]}}),
+            );
+        }
+
+        /// A hook that can close its dialog `id` waits there.
+        async fn closable(&self, id: &str) -> UnixStream {
+            self.opens(id);
+            let c = self.again(&self.input(), None).await;
+            until(|| self.marked().as_deref() == Some(id)).await;
+            c
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dialog_is_closed_with_words_that_are_nobodys_answer() {
+        let rig = Rig::new(true).await;
+        rig.open_for_somebody(false);
+        let c = rig.closable("t1").await;
+        let session = async {
+            let got = heard(c).await;
+            let (beside, close) = got.trim_end().split_once('\n').unwrap();
+            assert_eq!(beside, r#"{"beside":"t1"}"#);
+            let said: Closed = serde_json::from_str(close).unwrap();
+            assert!(said.closed.starts_with("Nobody answered this question."));
+            assert!(said.closed.contains(&format!("“{WHY}”")));
+            // An older hook, or one beside a plan, could take it for no answer.
+            assert!(serde_json::from_str::<Given>(close).is_err());
+            rig.denied("t1", &said.closed);
+        };
+        let (r, ()) = tokio::join!(rig.close("t1"), session);
+        assert!(r.ok, "{r:?}");
+        // Asked again because nobody heard: it is that one. The owner's answer comes too late.
+        assert!(rig.close("t1").await.ok);
+        let late = rig.answer("t1", &color("Red")).await;
+        assert_eq!(late.error.as_deref(), Some(ANSWERED_FIRST));
+        // Nothing of it is taken for words of the owner's.
+        let peek = peek::parse(&std::fs::read_to_string(&rig.transcript).unwrap(), 1);
+        assert_eq!((peek.owner_said, peek.answered_at), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_dialog_that_is_the_owners_is_not_closed() {
+        let rig = Rig::new(true).await;
+        rig.open_for_somebody(true);
+        let c = rig.closable("t1").await;
+        let refused = |r: CommandResult, why: &str| {
+            assert_eq!((r.ok, r.error.as_deref()), (false, Some(why)));
+        };
+        refused(rig.close("t1").await, MAY_BE_ANSWERED);
+        // Nothing says whether.
+        std::fs::remove_file(rig.f.dir(1).join("sessions/7.json")).unwrap();
+        refused(rig.close("t1").await, MAY_BE_ANSWERED);
+        rig.open_for_somebody(false);
+        refused(rig.close("t0").await, MOVED_ON);
+        // Another session's.
+        let d = rig.profiles.dialogs();
+        let other = d.close("s-other", &rig.transcript, "t1", WHY).await;
+        refused(other, MOVED_ON);
+        assert_eq!(rig.marked().as_deref(), Some("t1"), "it still waits");
+
+        // Their answer is on its way.
+        let session = async {
+            heard(c).await;
+            refused(rig.close("t1").await, ANSWERED_FIRST);
+            rig.answered("t1", json!({"Which color?": "Red"}));
+        };
+        let red = color("Red");
+        let (r, ()) = tokio::join!(rig.answer("t1", &red), session);
+        assert!(r.ok, "{r:?}");
+        refused(rig.close("t1").await, ANSWERED_FIRST);
+    }
+
+    /// A second call while the first is on its way is no sign of an answer: both hear what came of it.
+    #[tokio::test]
+    async fn a_dialog_closed_twice_at_once_is_closed_for_both() {
+        let rig = Rig::new(true).await;
+        rig.open_for_somebody(false);
+        let c = rig.closable("t1").await;
+        let session = async {
+            let got = heard(c).await;
+            let said: Closed = serde_json::from_str(got.lines().last().unwrap()).unwrap();
+            // The hook is gone, and the session has shown nothing of it yet.
+            until(|| rig.marked().is_none()).await;
+            let shows = async {
+                tokio::time::sleep(LOOK * 5).await;
+                rig.denied("t1", &said.closed);
+            };
+            tokio::join!(rig.close("t1"), shows).0
+        };
+        let (first, beside, later) = tokio::join!(rig.close("t1"), rig.close("t1"), session);
+        assert!(
+            first.ok && beside.ok && later.ok,
+            "{first:?} {beside:?} {later:?}"
+        );
+    }
+
+    /// A hook of a pooltime from before this would end at the word, with the dialog still open.
+    #[tokio::test]
+    async fn a_hook_that_cant_close_its_dialog_is_left_beside_it() {
+        let rig = Rig::new(true).await;
+        rig.open_for_somebody(false);
+        rig.opens("t1");
+        let c = rig.waiting("t1").await;
+        let r = rig.close("t1").await;
+        assert_eq!(r.error.as_deref(), Some(OLD_HOOK));
+        let red = color("Red");
+        let session = async {
+            assert!(heard(c).await.contains("Red"));
+            rig.answered("t1", json!({"Which color?": "Red"}));
+        };
+        let (r, ()) = tokio::join!(rig.answer("t1", &red), session);
+        assert!(r.ok, "{r:?}");
     }
 
     /// Nobody heard that it got in: sent again, it is no failure, and goes to no other dialog.
@@ -1759,7 +2007,9 @@ pub(super) mod tests {
             }
         }
         let mut hook = Left(Vec::new());
-        assert!(hand(&mut hook, &Given::default()).await.is_ok());
+        assert!(hand(&mut hook, &Say::Answer(Given::default()))
+            .await
+            .is_ok());
         assert!(hook.0.ends_with(b"\n"));
     }
 }

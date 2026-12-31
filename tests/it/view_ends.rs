@@ -76,19 +76,22 @@ impl View {
         home: tempfile::TempDir,
         server: &str,
     ) -> View {
-        let fleet = home.path().join("fleet");
-        std::fs::create_dir_all(&fleet).unwrap();
-        let cert = fleet.join("cert.pem");
-        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-        std::fs::write(&cert, key.cert.pem()).unwrap();
-        std::fs::write(
-            fleet.join("view.toml"),
-            format!(
-                "server = \"{server}\"\ntoken = \"t\"\nname = \"desk\"\ncert = \"{}\"\n",
-                cert.display()
-            ),
-        )
-        .unwrap();
+        // Unless it has joined one.
+        if !home.path().join("fleet/view.toml").exists() {
+            let fleet = home.path().join("fleet");
+            std::fs::create_dir_all(&fleet).unwrap();
+            let cert = fleet.join("cert.pem");
+            let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+            std::fs::write(&cert, key.cert.pem()).unwrap();
+            std::fs::write(
+                fleet.join("view.toml"),
+                format!(
+                    "server = \"{server}\"\ntoken = \"t\"\nname = \"desk\"\ncert = \"{}\"\n",
+                    cert.display()
+                ),
+            )
+            .unwrap();
+        }
         let (master, slave): (OwnedFd, OwnedFd) =
             pty::open_pty(Some(pty::winsize(120, 40))).unwrap();
         cmd.env("POOLTIME_HOME", home.path())

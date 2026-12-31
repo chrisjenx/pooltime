@@ -839,3 +839,148 @@ async fn e2e_an_answer_to_a_message_is_the_next_one_of_its_user() {
     let t = rig::read(&rig.laptop.transcript(&runs).unwrap());
     assert!(!t.contains("\\n\\nWait\""), "{t}");
 }
+
+/// The scripted model: "ASK-IT" starts a command that goes on in the background, then asks; "RUN-IT"
+/// has a command run that needs a yes.
+fn asks_beside_a_shell(r: &Recorded) -> Reply {
+    let body = r.json();
+    let stream = body["stream"].as_bool().unwrap_or(false);
+    let (said, all) = (user_text(&body), body["messages"].to_string());
+    let call = |id: &str, name: &str, input: Value| rig::tool_call(id, name, &input, stream);
+    if said.contains("ASK-IT") && has_tool(&body, "AskUserQuestion") {
+        if !all.contains("toolu_shell") {
+            let input = json!({"command": "sh beat.sh", "description": "Beat",
+                "run_in_background": true});
+            return call("toolu_shell", "Bash", input);
+        }
+        if !all.contains(DIALOG) {
+            return call(DIALOG, "AskUserQuestion", question());
+        }
+        return rig::answer("I go on without it.", stream);
+    }
+    asks_or_plans(r)
+}
+
+/// What `list_close_dialog` says to the session `from`: whether it failed, and its words.
+async fn closes(rig: &Rig, from: &str, args: Value) -> (bool, String) {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "list_close_dialog", "arguments": args}});
+    let v = rig.mcp_from(from, &call).await;
+    let text = v["result"]["content"][0]["text"].as_str();
+    let text = text.unwrap_or_else(|| panic!("{v}")).to_owned();
+    (v["result"]["isError"] == true, text)
+}
+
+/// An assistant closes a question that is over (#462): the session goes on in the same process, with what
+/// runs in its background, and reads that nobody answered. A permission prompt it can't close, nor a
+/// question that has its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_question_closed_as_no_longer_needed_lets_its_session_go_on() {
+    let Some(_one) = gate().await else { return };
+    let setup = Setup {
+        messages: true,
+        ..Setup::default()
+    };
+    let rig = Rig::new(setup).await;
+    rig.fake
+        .route("/v1/messages", |r: &Recorded, _| asks_beside_a_shell(r));
+    ask_first(&rig.laptop, true);
+    // The shell needs no yes, and the other command does.
+    let file = rig.laptop.config.join("settings.json");
+    let mut v: Value = serde_json::from_str(&rig::read(&file)).unwrap();
+    v["permissions"]["allow"] = json!(["Bash(sh beat.sh)"]);
+    std::fs::write(&file, v.to_string()).unwrap();
+
+    // Without a GitHub remote, a folder is a project: all of them in one.
+    let shop = worktree(&rig, "shop");
+    let assistant = rig.start_session(&shop).await.sid;
+    let lists = rig.lists();
+    // The project is read a moment after the session is there.
+    let project_of = async |id: &str| {
+        rig.wait("the session's project", rig::SESSION_WAIT, async |r| {
+            let snap = r.view.snapshot().await?;
+            let its = snap.sessions.iter().find(|x| x.info.session_id == id)?;
+            (!its.info.project.is_empty()).then(|| its.info.project.clone())
+        })
+        .await
+    };
+    let project = project_of(&assistant).await;
+    let now = pooltime::util::now_ms();
+    let list = lists
+        .make(&rig::PROFILE[1..], &project, "Shop", now)
+        .unwrap()
+        .id;
+    let running = json!({"assistant": assistant, "running": "on"});
+    let r = rig.view.req("POST", &format!("/fleet/v1/lists/{list}"));
+    assert!(r.json(&running).send().await.unwrap().status().is_success());
+
+    let s = rig.start_session(&shop).await;
+    let script = "while sleep 1; do echo on >> beats; done\n";
+    std::fs::write(s.folder.join("beat.sh"), script).unwrap();
+    let (code, out) = reply(&rig, &s.sid, json!({ "text": "ASK-IT" })).await;
+    assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+    let beats = || rig::read(&s.folder.join("beats")).lines().count();
+    rig.wait(
+        "the question beside the shell",
+        rig::SESSION_WAIT,
+        async |r| {
+            let snap = r.view.snapshot().await?;
+            let its = snap.sessions.iter().find(|x| x.info.session_id == s.sid)?;
+            (its.info.dialog_hook.as_deref() == Some(DIALOG) && s.folder.join("beats").exists())
+                .then_some(())
+        },
+    )
+    .await;
+    assert_eq!(project_of(&s.sid).await, project);
+    let pid = async || rig.laptop.row(&s.sid).await.unwrap().unwrap()["pid"].clone();
+    let before = pid().await;
+
+    let (failed, said) = closes(&rig, &assistant, json!({"session": s.sid})).await;
+    assert!(
+        !failed && said.contains(DIALOG) && said.contains(QUESTION),
+        "{said}"
+    );
+    assert_eq!(answered(&rig), None, "only looked at");
+    let why = "the page was dropped";
+    let args = json!({"session": s.sid, "dialog": DIALOG, "why": why});
+    let (failed, said) = closes(&rig, &assistant, args.clone()).await;
+    assert!(!failed && said.contains("the session goes on"), "{said}");
+    rig.wait("the session to go on", rig::SESSION_WAIT, async |r| {
+        let t = rig::read(&r.laptop.transcript(&s.sid)?);
+        t.contains("I go on without it.").then_some(())
+    })
+    .await;
+    let (error, told) = result_of(&rig, &s.sid, DIALOG).unwrap();
+    eprintln!("it was told: {told}");
+    assert!(error && told.contains("Nobody answered this question") && told.contains(why));
+    assert!(told.contains("not your user's answer"), "{told}");
+    assert_eq!(pid().await, before, "the same process");
+    let then = beats();
+    rig.wait("its shell to go on", rig::SESSION_WAIT, async |_| {
+        (beats() > then + 1).then_some(())
+    })
+    .await;
+    let closed = lists.closings(&list).unwrap();
+    assert!(matches!(&closed[..], [c] if c.sure && c.why == why && c.asked == QUESTION));
+
+    // It is over: there is nothing to close a second time.
+    let (failed, said) = closes(&rig, &assistant, args).await;
+    assert!(failed && said.ends_with("Nothing was closed."), "{said}");
+
+    // A permission prompt is only its owner's.
+    let p = rig.start_session(&shop).await;
+    let (code, out) = reply(&rig, &p.sid, json!({ "text": "RUN-IT" })).await;
+    assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+    rig.wait("the prompt", rig::SESSION_WAIT, async |r| {
+        let snap = r.view.snapshot().await?;
+        let its = snap.sessions.iter().find(|x| x.info.session_id == p.sid)?;
+        let needs = its.info.needs.as_deref()?;
+        needs.starts_with("approve Bash").then_some(())
+    })
+    .await;
+    let args = json!({"session": p.sid, "dialog": "toolu_run", "why": why});
+    let (failed, said) = closes(&rig, &assistant, args).await;
+    assert!(failed && said.contains("only your user's"), "{said}");
+    assert_eq!(result_of(&rig, &p.sid, "toolu_run"), None);
+    assert!(!p.folder.join("ran").exists());
+}

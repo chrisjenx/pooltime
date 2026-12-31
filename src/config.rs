@@ -46,6 +46,11 @@ pub fn set_thread_home(home: Option<PathBuf>) {
     THREAD_HOME.with(|h| *h.borrow_mut() = home);
 }
 
+/// Whether [`set_thread_home`] holds on this thread: what is installed on the machine isn't its own.
+pub(crate) fn thread_home_is_set() -> bool {
+    THREAD_HOME.with(|h| h.borrow().is_some())
+}
+
 /// `$HOME`, unless unset or empty (or this thread's [`set_thread_home`]).
 pub fn home_dir() -> Option<PathBuf> {
     if let Some(h) = THREAD_HOME.with(|h| h.borrow().clone()) {
@@ -527,6 +532,8 @@ pub struct ListsCfg {
     pub refuse_profiles: Vec<String>,
     /// How many days a request is kept after it closed; 0: for good.
     pub keep_days: u32,
+    /// From and to which hour of the owner's day an assistant isn't woken to follow up; empty: it always is.
+    pub night: Vec<u8>,
 }
 
 impl Default for ListsCfg {
@@ -534,11 +541,21 @@ impl Default for ListsCfg {
         ListsCfg {
             refuse_profiles: Vec::new(),
             keep_days: 90,
+            night: vec![22, 8],
         }
     }
 }
 
 impl ListsCfg {
+    /// The hours of [`ListsCfg::night`]; the default's where they are none.
+    pub fn night(&self) -> Option<(u8, u8)> {
+        match self.night[..] {
+            [] => None,
+            [from, to] if from < 24 && to < 24 => Some((from, to)),
+            _ => Some((22, 8)),
+        }
+    }
+
     fn is_default(&self) -> bool {
         *self == ListsCfg::default()
     }

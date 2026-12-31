@@ -1555,10 +1555,17 @@ async fn agent_mcp(dir: &std::path::Path, cmd: AgentMcpCmd) -> anyhow::Result<i3
         );
         let fdir = fleet_dir.as_deref().unwrap_or(dir);
         let url = std::env::var("CLAUDE_CODE_MCP_SERVER_URL").ok();
+        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
+        let config_dir = config_dir.map(PathBuf::from).unwrap_or_else(|| {
+            let home = std::env::var_os("HOME").unwrap_or_default();
+            PathBuf::from(home).join(".claude")
+        });
         // Claude Code shows nothing when a helper fails (it falls back to OAuth): every refusal
         // is logged for `pooltime agent mcp list`.
-        let answer = AgentConfig::load(fdir)
-            .and_then(|cfg| agent::mcp::header_json(&cfg.server, &cfg.token, url.as_deref()));
+        let answer = AgentConfig::load(fdir).and_then(|cfg| {
+            let session = agent::mcp::session_of_this(&config_dir);
+            agent::mcp::header_json(&cfg.server, &cfg.token, url.as_deref(), session.as_deref())
+        });
         return match answer {
             Ok(h) => {
                 println!("{h}");

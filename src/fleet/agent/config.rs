@@ -204,8 +204,10 @@ pub struct CleanupConfig {
     /// A subagent's worktree (`agent-<17 hex>`), never pushed, goes after this many idle days
     /// (with a backup ref).
     pub subagent_days: u64,
-    /// A clean worktree in a `.claude/worktrees/` that no session has goes after this many hours,
-    /// merged or not (a backup ref keeps commits that didn't land).
+    /// A clean worktree in a `.claude/worktrees/` whose work landed goes after this many hours when
+    /// only sessions that are done, or quiet subagents, have it. One that no session has goes once
+    /// nothing changed in it for 10 minutes, merged or not (a backup ref keeps commits that didn't land)
+    /// ([`super::cleanup::claims`]).
     pub unclaimed_hours: u64,
     /// A finished session whose pull request merged loses its worktree after this many quiet
     /// minutes (unless pinned).

@@ -6,7 +6,7 @@
 //! listed apart from the owner's and removed once finished), `fleet_needs_you` (tell the
 //! owner a session needs them while it keeps working), `fleet_answer` (hand the owner's answer
 //! to another session's open question dialog), and `fleet_tune` (change the model and effort of a
-//! running session). Claude Code has no native tool that
+//! running session). An assistant's session is shown the `list_*` tools besides ([`list_tools`]). Claude Code has no native tool that
 //! starts a session; the agent writes this server's entry (`pooltime-fleet`) into the default
 //! profile, authenticated by the machine token through the same `headersHelper` as the broker.
 //!
@@ -27,14 +27,17 @@ use bytes::Bytes;
 use pooltime_plugin::Question;
 use serde_json::{json, Value};
 
-use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
+use super::{close_dialog, list_tools, setup};
+use super::{ApiError, Shared, StartOrigin, StartRequest};
 use crate::claude_code::pins::newest_of_family;
 use crate::fleet::claude::tune::words;
 use crate::fleet::dialog::{self, DialogAnswer};
+use crate::fleet::list::Running;
 use crate::fleet::proto::{
     capability, effective_location, model_change, placement_rule, Automated, Command, ModelInfo,
     EFFORTS,
 };
+use crate::fleet::server::lists::Speaker;
 use crate::fleet::server::peers;
 use crate::fleet::server::placement::Work;
 use crate::fleet::server::FleetState;
@@ -73,6 +76,7 @@ async fn handle(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let caller = super::mcp::machine(&state, &headers, "the fleet's MCP tools")?.name;
+
     let Ok(Value::Object(msg)) = serde_json::from_slice::<Value>(&body) else {
         let r = rpc_error(Value::Null, PARSE_ERROR, "expected one JSON-RPC message");
         return Ok((StatusCode::BAD_REQUEST, r).into_response());
@@ -89,14 +93,51 @@ async fn handle(
         return Ok(rpc_error(id, INVALID_REQUEST, "method must be a string"));
     };
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let of_list = |n: &str| n.starts_with("list_");
+    let assistant = match method {
+        "ping" => None,
+        _ => list_tools::assistant(&state, &caller, &profile, &headers).await,
+    };
+    let only_reads = setup::only_reads(&headers);
     let result = match method {
-        "initialize" => initialize(&params, on_light_machine(&state, &caller)),
+        "initialize" => {
+            let mut v = initialize(&params, on_light_machine(&state, &caller));
+            if only_reads {
+                v["instructions"] = json!(setup::INSTRUCTIONS);
+            } else if assistant.is_some() {
+                let said = v["instructions"].as_str().unwrap_or_default();
+                v["instructions"] = json!(said.to_owned() + list_tools::INSTRUCTIONS);
+            }
+            v
+        }
         "ping" => json!({}),
-        "tools/list" => tools(),
+        "tools/list" if only_reads => json!({ "tools": setup::tools() }),
+        "tools/list" => {
+            let mut v = tools();
+            if let (Some(_), Some(all)) = (&assistant, v["tools"].as_array_mut()) {
+                all.extend(list_tools::tools());
+                all.push(close_dialog::tool());
+            }
+            v
+        }
         "tools/call" => {
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match params.get("name").and_then(Value::as_str) {
-                Some("fleet_start") => fleet_start(&state, &caller, &profile, &args).await,
+            let name = params.get("name").and_then(Value::as_str);
+            let refused = name.and_then(|n| setup::refused(&headers, assistant.as_ref(), n));
+            let sets_up = assistant
+                .as_ref()
+                .is_some_and(|a| a.set_up && a.running == Running::SettingUp);
+            match name {
+                _ if refused.is_some() => refused.unwrap_or_default(),
+                Some(name @ ("list_show" | "list_look" | "list_setup"))
+                    if only_reads || sets_up || name != "list_show" =>
+                {
+                    setup::call(&state, assistant, &profile, name, args).await
+                }
+                Some("fleet_start") => {
+                    let its = assistant.map(|a| a.list);
+                    fleet_start(&state, &caller, &profile, &args, its).await
+                }
                 Some("fleet_machines") => fleet_machines(&state, &caller, &profile),
                 Some("fleet_stop") => fleet_end(&state, &caller, &profile, &args, End::Stop).await,
                 Some("fleet_remove") => {
@@ -107,6 +148,12 @@ async fn handle(
                 Some("fleet_needs_you") => fleet_needs_you(&state, &caller, &profile, &args).await,
                 Some("fleet_answer") => fleet_answer(&state, &caller, &profile, &args).await,
                 Some("fleet_tune") => fleet_tune(&state, &caller, &profile, &args).await,
+                Some(close_dialog::NAME) => {
+                    close_dialog::call(&state, assistant, &profile, args).await
+                }
+                Some(name) if of_list(name) => {
+                    list_tools::call(&state, assistant, &caller, &profile, name, args).await
+                }
                 Some(name @ ("fleet_fetch" | "fleet_show_app" | "fleet_action_status")) => {
                     tool_error(removed_tool(name))
                 }
@@ -446,11 +493,11 @@ fn session_schema() -> Value {
     })
 }
 
-fn text(t: impl Into<String>, is_error: bool) -> Value {
+pub(super) fn text(t: impl Into<String>, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": t.into() }], "isError": is_error })
 }
 
-fn tool_error(t: impl Into<String>) -> Value {
+pub(super) fn tool_error(t: impl Into<String>) -> Value {
     text(t, true)
 }
 
@@ -469,7 +516,7 @@ fn not_served(profile: &str) -> Value {
 }
 
 /// `owner/repo[/subdir]` → (`owner/repo`, subdir); a bare repo name → (name, none).
-fn split_project(project: &str) -> Result<(String, Option<String>), String> {
+pub(super) fn split_project(project: &str) -> Result<(String, Option<String>), String> {
     let p = project.trim().trim_matches('/');
     let parts: Vec<&str> = p.split('/').collect();
     let bad = || format!("project {project:?} is not owner/repo[/subdir] or a repo name");
@@ -550,7 +597,13 @@ fn local_refused(machine: &str, instead: &str) -> Value {
     ))
 }
 
-async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Value) -> Value {
+async fn fleet_start(
+    state: &Shared,
+    caller: &str,
+    profile: &str,
+    args: &Value,
+    assistant: Option<String>,
+) -> Value {
     if !caller_serves(state, caller, profile) {
         return not_served(profile);
     }
@@ -661,7 +714,8 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         work,
         ..StartRequest::default()
     };
-    let out = start_session(state, req, StartOrigin::Fleet { automated }).await;
+    let origin = StartOrigin::Fleet { automated };
+    let out = super::start_noted(state, req, origin, Speaker::Program).await;
     let out = match out {
         Ok(o) => o,
         Err(e) => {
@@ -686,6 +740,9 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         .filter(|s| !s.is_empty())
         .or_else(|| out.result.session_id.clone())
         .unwrap_or_default();
+    if let Some(its) = assistant.filter(|_| !id.is_empty()) {
+        setup::note_started(state, &its, id.clone()).await;
+    }
     let tagged = if !automated {
         String::new()
     } else if id.is_empty() {
@@ -756,7 +813,7 @@ fn in_profile(state: &FleetState, s: &crate::fleet::proto::FleetSession, profile
 }
 
 /// Why [`find_session`] found none, as a sentence.
-enum Missing {
+pub(super) enum Missing {
     /// Nothing listed is called that (yet).
     Unknown(String),
     Ambiguous(String),
@@ -773,7 +830,7 @@ impl From<Missing> for String {
 /// The live session in `profile` that `name` names: its session id (or another it goes by, such
 /// as `$CLAUDE_CODE_SESSION_ID` in one that was cleared or resumed), its job id, or its exact
 /// name (one session only).
-fn find_session(
+pub(super) fn find_session(
     state: &FleetState,
     profile: &str,
     name: &str,
@@ -1144,9 +1201,23 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
             left - skipped
         ));
     }
-    let sent = super::answers::answer_dialog(state, &s, &passed.dialog, given);
-    let (outcome, said) = match sent.await {
+    super::words::begun(state, id, &passed.dialog).await;
+    // Passed on by a session: never the owner's own press.
+    let words = dialog::as_text(asked, &given);
+    let noted = super::words::tell(state, Speaker::Program, id, &words, Some(&passed.dialog)).await;
+    let noted = match noted {
+        Ok(n) => n,
+        Err(e) => return refuse(e.message().trim_end_matches(": nothing was sent").into()),
+    };
+    let sent = super::answers::answer_dialog(state, &s, &passed.dialog, given).await;
+    let arrived = match &sent {
+        Ok(()) => true,
+        Err(e) => e.0 == axum::http::StatusCode::GATEWAY_TIMEOUT,
+    };
+    super::words::went(state, noted, arrived).await;
+    let (outcome, said) = match sent {
         Ok(()) => {
+            super::words::landed(state, id, &passed.dialog).await;
             let skipped = match left {
                 0 => String::new(),
                 _ => format!(" The dialog is closed, with {left} of its {of} questions skipped."),

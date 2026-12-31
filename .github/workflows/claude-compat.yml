@@ -25,6 +25,7 @@ on:
       - "src/fleet/after.rs"
       - "src/cli/dialog_hook.rs"
       - "src/fleet/server/moves.rs"
+      - "src/fleet/server/lists/news.rs"
       - "tests/it/claude_compat.rs"
       - "tests/it/move_e2e.rs"
       - "tests/it/move_e2e/**"

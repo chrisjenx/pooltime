@@ -30,6 +30,7 @@ pub fn build(
         // No shells here: a move's files can't come over SSH either.
         capabilities.retain(|c| c != capability::SSH && c != capability::MOVE_RSYNC);
     }
+    let local = crate::analytics::local_offset(time::OffsetDateTime::now_utc());
     MachineReport {
         protocol: PROTOCOL_VERSION,
         machine: cfg.machine.clone(),
@@ -58,6 +59,7 @@ pub fn build(
         profiles: Vec::new(),
         role: Some(cfg.role),
         location: cfg.location,
+        utc_offset: Some(local.whole_seconds()),
         capacity: Some(capacity),
         update: None,
         moves: Vec::new(),
@@ -111,6 +113,10 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::TUNE,
         capability::RESPAWN,
         capability::REMOVE_FINISHED,
+        capability::OWNER_WORDS,
+        capability::PULLS,
+        capability::LIST_CHECKS,
+        capability::ASSISTANTS,
     ]
     .map(String::from)
     .to_vec();
@@ -169,6 +175,7 @@ pub fn add_dialogs(report: &mut MachineReport, listening: bool) {
     if listening {
         report.capabilities.push(capability::DIALOG_ANSWERS.into());
         report.capabilities.push(capability::SHOWN_ANSWERS.into());
+        report.capabilities.push(capability::CLOSE_DIALOGS.into());
     }
 }
 
@@ -245,6 +252,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         profiles,
         role,
         location,
+        utc_offset,
         capacity,
         update,
         moves,
@@ -271,6 +279,7 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *profiles == b.profiles
         && *role == b.role
         && *location == b.location
+        && *utc_offset == b.utc_offset
         && *capacity == b.capacity
         && *update == b.update
         && *moves == b.moves
@@ -472,6 +481,10 @@ mod tests {
             "tune",
             "respawn",
             "remove_finished",
+            "owner_words",
+            "pulls",
+            "list_checks",
+            "assistants",
             "tunnel",
             "uploads",
             "attach",

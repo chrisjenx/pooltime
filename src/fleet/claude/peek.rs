@@ -178,6 +178,12 @@ impl DialogRows {
         let its = self.stood_in.iter().rfind(|(before, _)| before == id);
         its.map_or(id, |(_, id)| id)
     }
+
+    /// The id that the call `id` went by while it was not written.
+    pub fn stood_in_for(&self, id: &str) -> Option<&str> {
+        let its = self.stood_in.iter().rfind(|(_, its)| its == id);
+        its.map(|(before, _)| before.as_str())
+    }
 }
 
 /// A dialog that is over.
@@ -214,6 +220,12 @@ impl DialogDone {
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
         (self.answers.as_ref()).is_some_and(|a| all(a) == all(&given.answers))
+    }
+
+    /// Whether it was closed with `message` ([`crate::fleet::dialog::closed`]) and not answered.
+    pub fn closed_with(&self, message: &str) -> bool {
+        use super::arrived::even;
+        self.failed && self.answers.is_none() && even(&self.said).contains(&even(message))
     }
 
     /// Whether `text` answered it, given to it as a whole.

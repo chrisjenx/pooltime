@@ -12,6 +12,10 @@
 //! the box what is on the screen never makes way for another prompt but after the owner's own answer
 //! or Enter. An answer goes to the very prompt that was drawn. What came of it is said in one line, and
 //! never more than is known.
+//!
+//! On the page of an assistant's list ([`super::page`]) a prompt is one of the questions, drawn and
+//! answered by the same rules; the page has the keys, and typed words go into its field, never into a
+//! yes.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -156,6 +160,8 @@ pub struct Ask {
     said: Option<Said>,
     /// Since when it is the one in the box, or the cursor's.
     rests: Option<Instant>,
+    /// It stands on a list's page, under a title of its own.
+    on_page: bool,
     stage: Stage,
 }
 
@@ -545,6 +551,8 @@ pub struct Drawn {
     pub lines: Vec<Line<'static>>,
     /// Which choice each line is.
     pub choices: Vec<Option<Choice>>,
+    /// The first line of what can be chosen, if that is there.
+    pub choose: Option<usize>,
     pub cursor: Option<(usize, usize)>,
     /// The units of the call that are in it, its rows and columns, and whether what the session says
     /// is among them.
@@ -821,6 +829,7 @@ impl Ask {
             may_count: false,
             said,
             rests: None,
+            on_page: false,
             stage: Stage::Reading(None),
         }
     }
@@ -858,7 +867,10 @@ impl Ask {
             let style = if odd("tool") { marked() } else { Style::new() };
             who.extend([(" ".into(), Style::new()), (shown(&p.tool), style)]);
         }
-        let mut lines = wrap(&who, width);
+        let mut lines = match self.on_page {
+            true => Vec::new(),
+            false => wrap(&who, width),
+        };
         let mut under: Vec<(String, Style)> = Vec::new();
         let mut add = |text: String, style: Style| {
             if !under.is_empty() {
@@ -868,8 +880,11 @@ impl Ask {
         };
         let (at, of) = self.place;
         let place = format!("{at} of {of}");
-        let left = width.saturating_sub(lines[0].width() + place.len());
+        let left = lines.first().map_or(0, Line::width) + place.len();
+        let left = width.saturating_sub(left);
         match of > 1 && lines.len() == 1 && left > 1 {
+            // Each has a row of its own there.
+            _ if self.on_page => {}
             true => {
                 let place = format!("{}{place}", " ".repeat(left));
                 lines[0].push_span(Span::styled(place, grey()));
@@ -886,7 +901,10 @@ impl Ask {
             let text = match b.allowed_at.filter(|_| b.times == 1) {
                 Some(at) => {
                     let ago = human_duration(Duration::from_millis(now_ms.saturating_sub(at)));
-                    format!("same as you allowed {ago} ago")
+                    match self.on_page {
+                        true => format!("You allowed the same {ago} ago"),
+                        false => format!("same as you allowed {ago} ago"),
+                    }
                 }
                 None => format!("{} time in 10 min", nth(b.times + 1)),
             };
@@ -981,6 +999,10 @@ impl Ask {
         }
         let mut d = Drawn::default();
         d.extend(self.said(width));
+        let title = |d: &mut Drawn, who| match self.on_page {
+            true => {}
+            false => d.extend(wrap(who, width)),
+        };
         let who = [
             (self.name.clone(), white().add_modifier(Modifier::BOLD)),
             (" waits at a permission prompt".to_owned(), Style::new()),
@@ -988,11 +1010,11 @@ impl Ask {
         match &self.stage {
             Stage::Done => {}
             Stage::Reading(_) => {
-                d.extend(wrap(&who, width));
+                title(&mut d, &who);
                 d.push(Line::styled("reading what it asks…", grey()));
             }
             Stage::Unread(why, _) => {
-                d.extend(wrap(&who, width));
+                title(&mut d, &who);
                 let why = format!("What it asks could not be read: {why}");
                 d.extend(wrap(&[(why, amber())], width));
                 let sent = if self.may_count {
@@ -1004,7 +1026,7 @@ impl Ask {
             }
             Stage::Gone(why) => d.extend(wrap(&[(why.to_owned(), white())], width)),
             Stage::Open(_) => {
-                d.extend(wrap(&who, width));
+                title(&mut d, &who);
                 let small = "Make the window larger to read and answer it here.";
                 d.extend(wrap(&[(small.into(), amber())], width));
             }
@@ -1026,7 +1048,12 @@ impl Ask {
             return None;
         }
         let whole = call.prompt.allowable;
-        let head = [self.said(width), self.head(call, now_ms, width)].concat();
+        let head = self.head(call, now_ms, width);
+        // On a page what else there is to know comes after the call, over the choices.
+        let (head, after) = match self.on_page {
+            true => (self.said(width), head),
+            false => ([self.said(width), head].concat(), Vec::new()),
+        };
         let says: Vec<Line> = (call.says.iter())
             .flat_map(|s| {
                 let style = |look| if look == Look::Mark { marked() } else { grey() };
@@ -1072,7 +1099,10 @@ impl Ask {
             })
             .filter_map(|(blanks, says_too, choices, words)| {
                 let gap = usize::from(blanks);
-                let mut used = head.len() + gap;
+                let mut used = head.len() + after.len();
+                if !head.is_empty() {
+                    used += gap;
+                }
                 if !says_too {
                     used += says.len();
                 }
@@ -1120,13 +1150,15 @@ impl Ask {
         };
 
         let mut d = Drawn::default();
-        d.extend(head);
         let blank = |d: &mut Drawn| {
             if *blanks {
                 d.push(Line::raw(""));
             }
         };
-        blank(&mut d);
+        if !head.is_empty() {
+            d.extend(head);
+            blank(&mut d);
+        }
         let top = match whole {
             true => first(rows, call.top).min(rows.len() - height),
             false => 0,
@@ -1160,6 +1192,7 @@ impl Ask {
         if !says_too {
             d.extend(says);
         }
+        d.extend(after);
         if !why.is_empty() {
             blank(&mut d);
             d.extend(why);
@@ -1172,6 +1205,7 @@ impl Ask {
             let read = before >= units(all) || now_read;
             let (choices, cursor) = self.draw_choices(call, width, now, read, way.words);
             let above = d.lines.len();
+            d.choose = Some(above);
             for (line, c) in choices {
                 d.lines.push(line);
                 d.choices.push(c);
@@ -1241,6 +1275,9 @@ impl Ask {
                 Choice::Deny => {
                     let mut line = vec![lead, Span::styled("Deny", style)];
                     if !on && call.words.is_empty() {
+                        if self.on_page {
+                            line.push(Span::styled("   type on it to say why", grey()));
+                        }
                         out.push((Line::from(line), Some(*c)));
                         continue;
                     }
@@ -1478,7 +1515,9 @@ impl App {
     fn ask_queue(&self) -> Vec<(String, String)> {
         let mut all: Vec<(usize, String, String)> = Vec::new();
         for s in &self.snap.sessions {
-            if !self.answerable(s) || !self.profile.matches(&s.info) {
+            // A list's page has only the sessions of its own profile.
+            let its = self.on_page() || self.profile.matches(&s.info);
+            if !self.answerable(s) || !its {
                 continue;
             }
             for id in s.info.prompt_hooks.iter() {
@@ -1543,7 +1582,7 @@ impl App {
                 a.stage,
                 Stage::Reading(_) | Stage::Unread(..) | Stage::Open(_)
             );
-            open && !a.sent() && Some(&a.id) == its.as_ref()
+            open && !a.on_page && !a.sent() && Some(&a.id) == its.as_ref()
         });
         if !same {
             self.ask_leave();
@@ -1616,13 +1655,15 @@ impl App {
                 self.ask_known.push(id);
             }
         }
-        if self.mode == ViewMode::Machines {
+        if self.mode == ViewMode::Machines && !self.on_page() {
             self.replies.up = None;
             self.ask_leave();
             return;
         }
         let queue = self.ask_queue();
-        if !self.peek {
+        if self.on_page() {
+            self.ask_on_page();
+        } else if !self.peek {
             self.ask_beside(&queue);
         } else if self.ask.is_none() {
             let typing = |s: &&FleetSession| {
@@ -1731,7 +1772,8 @@ impl App {
 
     /// The prompt to ask the fleet server for now: its session and its id.
     pub fn ask_wanted(&mut self, now: Instant) -> Option<(String, String)> {
-        let (inside, ask) = (self.peek, self.ask.as_mut()?);
+        let inside = self.peek || self.on_page();
+        let ask = self.ask.as_mut()?;
         let rests = *ask.rests.get_or_insert(now);
         // The cursor may only pass by.
         if !inside && now.saturating_duration_since(rests) < REST {
@@ -1772,6 +1814,7 @@ impl App {
             Err(why) => Stage::Unread(why, now),
         };
         self.ask_sync();
+        self.page_prompt_read();
     }
 
     /// What came of the answer to the prompt `id` of the session `name`.
@@ -1799,6 +1842,11 @@ impl App {
         if over.contains(&outcome) {
             self.ask_done.insert(a.id.clone());
         }
+        let what = said.text.trim_start_matches([':', ' ']);
+        let still = !over.contains(&outcome);
+        if self.page_prompt_told(a, what, said.well, still) {
+            return;
+        }
         if !here {
             let text = format!("{} {}{}", said.mark.0, said.name, said.text);
             self.set_status(text, !said.well, now);
@@ -1815,6 +1863,159 @@ impl App {
             }
             None => self.ask_go_on(Some(said)),
         }
+    }
+
+    /// The prompt that stands open on a list's page, and no other.
+    fn ask_on_page(&mut self) {
+        let its = self.page_prompt();
+        let same = (self.ask.as_ref())
+            .is_some_and(|a| a.on_page && !a.sent() && its.as_ref().is_some_and(|i| i.1 == a.id));
+        if same {
+            return;
+        }
+        self.ask_leave();
+        let s = its.and_then(|(s, id)| Some((self.ask_session(&s)?, id)));
+        self.ask = s.map(|(s, id)| Ask {
+            on_page: true,
+            ..Ask::new(s, id, None)
+        });
+    }
+
+    /// The prompt `id` as it stands open on a list's page.
+    fn ask_there(&self, id: &str) -> Option<&Ask> {
+        self.ask.as_ref().filter(|a| a.on_page && a.id == id)
+    }
+
+    fn ask_there_mut(&mut self, id: &str) -> Option<&mut Call> {
+        let ask = self.ask.as_mut().filter(|a| a.on_page && a.id == id);
+        ask.and_then(Ask::call_mut)
+    }
+
+    /// It, in `width` columns and at most `room` rows.
+    pub(super) fn ask_draw(
+        &self,
+        id: &str,
+        (width, room): (usize, usize),
+        now: Instant,
+        now_ms: u64,
+    ) -> Option<Drawn> {
+        self.ask_there(id)?.draw(true, width, room, now, now_ms)
+    }
+
+    /// That it was on the page's last frame as `d`; without one, or not all of it, it wasn't there.
+    pub(super) fn ask_drew(&self, d: Option<&Drawn>, now: Instant) {
+        match (&self.ask, d) {
+            (Some(a), Some(d)) => a.drew(d, d.lines.len(), now),
+            (Some(a), None) => a.unseen(),
+            _ => {}
+        }
+    }
+
+    /// What the session wants, once it was read: `wants to run a command`.
+    pub(super) fn ask_wants(&self, id: &str) -> Option<String> {
+        let p = &self.ask_there(id)?.call()?.prompt;
+        Some(match wants(&p.tool) {
+            (what, false) => format!("wants to {what}"),
+            (what, true) => format!("wants to {what} {}", shown(&p.tool)),
+        })
+    }
+
+    /// What is picked under it.
+    pub(super) fn ask_pick(&self, id: &str) -> Option<Choice> {
+        self.ask_there(id)?.call()?.pick.get()
+    }
+
+    /// The page's cursor is on `pick`, and `words` stand there for a Deny. Whether that can be picked.
+    pub(super) fn ask_put(&mut self, id: &str, pick: Option<Choice>, words: &Input) -> bool {
+        let Some(call) = self.ask_there_mut(id) else {
+            return pick.is_none();
+        };
+        call.words = words.clone();
+        let can = pick.is_none_or(|p| call.can(p));
+        call.pick.set(pick.filter(|_| can));
+        can
+    }
+
+    /// `↓` or `↑` in it. `None`: it leads out of the prompt.
+    pub(super) fn ask_step(&mut self, id: &str, down: bool) -> Option<Option<Choice>> {
+        let call = self.ask_there_mut(id)?;
+        match (call.pick.get(), down) {
+            (None, true) if call.worded => call.pick.set(Some(Choice::Deny)),
+            (None, true) if call.scroll(1) => {}
+            // Where it can't be read to its end here, the way out is still there.
+            (None, true) if call.prompt.allowable && !call.read() => return None,
+            (None, false) if call.scroll(-1) => {}
+            (None, false) | (Some(Choice::Deny), true) => return None,
+            _ => call.step(down),
+        }
+        Some(call.pick.get())
+    }
+
+    /// A page of it on, or back. Whether there was one.
+    pub(super) fn ask_turn(&mut self, id: &str, down: bool) -> bool {
+        let call = self.ask_there_mut(id);
+        call.is_some_and(|c| {
+            c.pick.get().is_none() && c.scroll(c.page() * if down { 1 } else { -1 })
+        })
+    }
+
+    /// Something was typed beside it: as in the box, no Allow stays picked, and the next `↓` goes to
+    /// Deny.
+    pub(super) fn ask_typed(&mut self, id: &str, now: Instant) {
+        if let Some(call) = self.ask_there_mut(id) {
+            call.stray(now);
+            call.worded = true;
+        }
+    }
+
+    /// After a key but `Enter`: the next frame shows first what it did.
+    pub(super) fn ask_keyed(&mut self) {
+        if let Some(call) = self.ask.as_mut().and_then(Ask::call_mut) {
+            call.keyed.set(true);
+        }
+    }
+
+    /// `Enter` (or, with `clicked`, a click) on `c`: the answer that goes out, or `None` when it came
+    /// too soon.
+    pub(super) fn ask_press(
+        &mut self,
+        id: &str,
+        c: Choice,
+        clicked: bool,
+        now: Instant,
+    ) -> Option<Action> {
+        let call = self.ask_there(id)?.call()?;
+        if !clicked && !(call.pick.get() == Some(c) && call.enters(now)) {
+            return None;
+        }
+        match self.ask_send(c, now) {
+            Action::None => None,
+            sent => Some(sent),
+        }
+    }
+
+    /// What the page's bottom line says of it, the first most important.
+    pub(super) fn ask_says(&self, id: &str) -> Vec<String> {
+        let Some(call) = self.ask_there(id).and_then(Ask::call) else {
+            return Vec::new();
+        };
+        let say = |all: &[&str]| all.iter().map(|t| (*t).to_owned()).collect();
+        match call.pick.get() {
+            None if call.worded || !call.prompt.allowable => say(&["↓ to deny"]),
+            None if !call.read() => say(&["↓ to read on"]),
+            None => say(&["↓ to choose"]),
+            Some(Choice::Allow) => vec![format!("enter to a{}", &call.allow_words()[1..])],
+            Some(Choice::Deny) if call.words.text.trim().is_empty() => {
+                say(&["enter to deny", "or type why"])
+            }
+            Some(Choice::Deny) => say(&["enter to deny with these words"]),
+        }
+    }
+
+    /// Whether the prompt `id` still waits for the owner: no answer of theirs is out or was taken.
+    pub(super) fn ask_waits(&self, s: &FleetSession, id: &str) -> bool {
+        let its = s.info.prompt_hooks.iter().any(|p| p == id);
+        its && self.answerable(s) && !self.ask_done.contains(id) && !self.ask_going(id)
     }
 
     /// Whether an answer went out to the prompt `id` that may have been taken.
@@ -1982,12 +2183,16 @@ impl App {
 
     /// Do what `c` says, if it can be done now.
     pub(super) fn ask_choose(&mut self, c: Choice, now: Instant) -> Action {
-        let connected = self.connected;
         // A click on the box beside the list: it may have come up under the pointer just now.
         if !self.peek {
             self.ask_step_in(false, now);
             return Action::None;
         }
+        self.ask_send(c, now)
+    }
+
+    fn ask_send(&mut self, c: Choice, now: Instant) -> Action {
+        let connected = self.connected;
         let Some(ask) = self.ask.as_mut() else {
             return Action::None;
         };

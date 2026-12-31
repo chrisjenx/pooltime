@@ -552,7 +552,8 @@ log of a machine that was shut down and came back. These are Claude Code interna
    process as `failed`, also one that had finished, and starts nothing.
 2. `jobs/<id>/state.json` stays as it was at that moment (`tempo`, `needs`, `inFlight`). As soon as the service starts
    again, for any one session, it writes `failed` into the file of every job whose process is gone and clears `needs` and
-   `inFlight` (`bg adopt: adopted=0 respawned=0 dead=7` in `daemon.log`).
+   `inFlight` (`bg adopt: adopted=0 respawned=0 dead=7` in `daemon.log`). Also into that of the session it is started
+   for, which is up a moment later: `failed` before `claude respawn` answered is no failed start.
 3. When the processes are asked to end first (SIGTERM, as in a shutdown), a session at a dialog also clears its `needs`
    and `blocked` before it goes, and all remove their `sessions/<pid>.json`. The rest is as in 2.
 4. `claude respawn` brings the conversation back and no turn. With a `queuedPrompt` in the job's file that is sent, also by

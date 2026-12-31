@@ -126,6 +126,8 @@ pub enum Action {
     Prompt(super::allow::Answer, String),
     /// The text and the pasted images it refers to.
     Reply(FleetSession, String, Vec<(u32, PathBuf)>, Option<String>),
+    /// Something done on the page of an assistant's list.
+    Page(super::page::Do),
     /// Ctrl+V: read an image from the clipboard into what is being typed ([`App::add_image`]).
     PasteImage,
     /// A clicked PR number: open it in the browser.
@@ -198,6 +200,8 @@ pub enum Pointer {
     Link(String),
     /// A choice under a permission prompt.
     Ask(super::allow::Choice),
+    /// A row of an assistant's list.
+    Page(super::page::Spot),
     Nothing,
 }
 
@@ -460,6 +464,8 @@ pub struct App {
     /// The reply typed in the peek box, of the session under the cursor ([`super::replies`]).
     pub reply: Input,
     pub(super) replies: super::replies::Replies,
+    /// The dialogs that an answer was begun for.
+    pub(super) begun: super::begun::Told,
     /// The list row under the mouse pointer.
     pub hover: Option<RowId>,
     /// Images pasted into the new-session prompt and into the reply, by id.
@@ -526,6 +532,8 @@ pub struct App {
     /// session's id when it wakes up), the cursor follows it.
     selected_job: Option<SelectedJob>,
     pub(super) pending: Pending,
+    /// The assistants' lists, and the page of the one that is open ([`super::page`]).
+    pub(super) lists: super::page::Lists,
     /// The flags the owner dismissed, until the fleet lists them no more ([`super::flags`]).
     pub(super) dismissals: Vec<super::flags::Dismissal>,
     /// The dismissals the server has not answered, or refused.
@@ -600,6 +608,7 @@ impl App {
             ask_fetch: None,
             reply: Input::default(),
             replies: Default::default(),
+            begun: Default::default(),
             hover: None,
             input_images: Vec::new(),
             reply_images: Vec::new(),
@@ -633,6 +642,7 @@ impl App {
             displaced: None,
             selected_job: None,
             pending: Pending::default(),
+            lists: Default::default(),
             dismissals: Vec::new(),
             dismissing: Vec::new(),
             agent_machine,
@@ -686,6 +696,7 @@ impl App {
             && !(typing || open || asked || opening)
             && self.pending.settled(now)
             && self.flags_settled(now)
+            && self.page_settled()
     }
 
     /// What [`Self::restore`] takes.
@@ -994,6 +1005,7 @@ impl App {
         self.reply_left(Instant::now());
         self.ask_saw_places();
         self.ask_sync();
+        self.page_sync();
     }
 
     /// The owner pressed a key at the list: the news that was up whole for long enough is seen.
@@ -1719,6 +1731,10 @@ impl App {
     /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
+        if self.on_page() {
+            self.page_paste(text, now);
+            return Action::None;
+        }
         self.reply_left(now);
         if self.reply_of_rest(now).is_some() {
             match image_file(text) {
@@ -1901,6 +1917,13 @@ impl App {
     /// The mouse: hovering marks a row, the wheel moves the cursor, a click on a row opens it (or
     /// folds its group).
     pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
+        if self.on_page() {
+            let at = match at {
+                Pointer::Page(spot) => Some(spot),
+                _ => None,
+            };
+            return self.page_mouse(kind, at, now);
+        }
         if kind != MouseEventKind::Moved {
             self.reply_rest_over();
         }
@@ -1958,6 +1981,15 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        if self.on_page() {
+            let quit =
+                key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL);
+            return match self.swallowing(&key, now) {
+                true => Action::None,
+                false if quit => Action::Quit,
+                false => self.page_key(key, now),
+            };
+        }
         self.reply_left(now);
         self.ask_before(key, now);
         let empty = self.reply.is_empty();
@@ -2537,7 +2569,7 @@ impl App {
     }
 
     /// ctrl+c, as in Claude Code: clears typed text, else asks for a second press to quit.
-    fn interrupt(&mut self, now: Instant) -> Action {
+    pub(super) fn interrupt(&mut self, now: Instant) -> Action {
         if !self.input.is_empty() {
             self.input.clear();
             self.cleared = true;
@@ -2598,6 +2630,8 @@ impl App {
             return Action::None;
         }
         match self.selected_session().cloned() {
+            // An assistant's list; the session itself is behind Tab there.
+            Some(s) if self.open_page(&s) => Action::None,
             Some(s) if self.wait_if_moving(&s, now) => Action::None,
             Some(s) if s.offline_since.is_some() => {
                 self.wait_to_open(&s, now);

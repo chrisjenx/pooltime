@@ -7,6 +7,7 @@ pub mod fake_openai;
 pub mod fake_provider;
 pub mod ports;
 pub mod procs;
+pub mod scripts;
 pub mod shims;
 pub mod sockets;
 

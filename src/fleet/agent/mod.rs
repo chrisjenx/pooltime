@@ -2,6 +2,7 @@
 //! commands the server sends.
 
 pub mod adopt;
+pub mod checks;
 pub mod cleanup;
 pub mod clone;
 pub mod colors;
@@ -45,6 +46,7 @@ pub mod update;
 pub mod uploads;
 pub mod usage;
 pub mod watch;
+pub mod words;
 pub mod worktrees;
 
 use std::path::Path;

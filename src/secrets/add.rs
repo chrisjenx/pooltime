@@ -1266,7 +1266,6 @@ pub fn put(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A stub of the owner's `bw`: logs its argv and BW_SESSION, keeps what `create item` got
     /// on stdin, lists `collections.json` and `items.json`. `unlock` keeps what it got on stdin
@@ -1298,8 +1297,7 @@ esac
     pub(crate) fn stub() -> (tempfile::TempDir, OwnerBw) {
         let t = tempfile::tempdir().unwrap();
         let bw = t.path().join("bw");
-        std::fs::write(&bw, STUB).unwrap();
-        std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_scripts::script(&bw, STUB);
         std::fs::write(
             t.path().join("collections.json"),
             r#"[{"id":"c-deploy","organizationId":"o-1","name":"Deploy"}]"#,

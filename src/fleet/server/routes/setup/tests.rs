@@ -1,0 +1,827 @@
+use std::path::Path as FilePath;
+
+use axum::body::Body;
+use tower::ServiceExt;
+
+use super::*;
+use crate::fleet::proto::{
+    MachineReport, ProfileInfo, Repo, SessionInfo, SessionState, PROTOCOL_VERSION, SESSION_HEADER,
+    VERSION_HEADER,
+};
+use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
+use crate::fleet::server::automated::Sweeper;
+use crate::fleet::server::Settings;
+
+/// What the machine `mini` does with its commands: as an agent does, but with no Claude Code.
+#[derive(Default)]
+struct Mini {
+    sessions: Vec<SessionInfo>,
+    seen: Vec<Command>,
+    /// It fails them all with this.
+    fails: Option<&'static str>,
+    /// How long each takes.
+    takes: Duration,
+    /// It is switched off.
+    away: bool,
+}
+
+impl Mini {
+    fn take(&mut self, command: Command) -> CommandResult {
+        self.seen.push(command.clone());
+        if let Some(why) = self.fails {
+            return CommandResult {
+                error: Some(why.into()),
+                ..CommandResult::default()
+            };
+        }
+        let mut done = CommandResult {
+            ok: true,
+            ..CommandResult::default()
+        };
+        match command {
+            Command::Dispatch {
+                read_only, profile, ..
+            } => {
+                let s = session(&format!("a{}", self.seen.len()), read_only);
+                done.session_id = Some(s.session_id.clone());
+                assert_eq!(profile.as_deref(), Some("claude"));
+                self.sessions.push(s);
+            }
+            Command::ReadOnly { session_id, on, .. } => {
+                for s in &mut self.sessions {
+                    if s.session_id == session_id {
+                        s.read_only = on;
+                    }
+                }
+            }
+            Command::Remove { session_id } => self.sessions.retain(|s| s.session_id != session_id),
+            Command::Scan { .. } => {
+                done.scan = Some(Scan {
+                    branch: "main".into(),
+                    merged: vec![ScanItem {
+                        number: 7,
+                        title: "Fix the coupon".into(),
+                        checks: "green".into(),
+                        ..ScanItem::default()
+                    }],
+                    ..Scan::default()
+                });
+            }
+            _ => {}
+        }
+        done
+    }
+}
+
+fn session(id: &str, read_only: bool) -> SessionInfo {
+    SessionInfo {
+        session_id: id.into(),
+        name: format!("Shop: {id}"),
+        profile: Some("claude".into()),
+        project: "acme/shop".into(),
+        state: SessionState::Working,
+        read_only,
+        ..SessionInfo::default()
+    }
+}
+
+struct Rig {
+    state: Arc<FleetState>,
+    mini: Arc<Mutex<Mini>>,
+    machine: String,
+    phone: String,
+    agent: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.agent.abort();
+    }
+}
+
+fn token(s: &FleetState, role: Role, name: &str) -> String {
+    let url = "https://fleet.example";
+    let code = (s.auth)
+        .create_join_code(role, name, JOIN_TTL, url, CodeTrust::System)
+        .unwrap();
+    let code = JoinCode::decode(&code).unwrap().code;
+    s.auth.redeem(&code).unwrap().0
+}
+
+fn report(s: &FleetState, machine: &str, at: MachineLocation, sessions: Vec<SessionInfo>) {
+    let caps = [
+        "dispatch",
+        "assistants",
+        "peers_inbound",
+        "peers_starts",
+        "remove",
+        "reply",
+        "profiles",
+        "clone",
+        "move",
+        "remove_finished",
+    ];
+    let report = MachineReport {
+        machine: machine.into(),
+        location: Some(at),
+        capabilities: caps.map(String::from).into(),
+        repos: vec![Repo {
+            name: "shop".into(),
+            path: "/w/shop".into(),
+            project: Some("acme/shop".into()),
+        }],
+        profiles: vec![ProfileInfo {
+            id: "claude".into(),
+            ..ProfileInfo::default()
+        }],
+        sessions,
+        ..MachineReport::default()
+    };
+    s.registry().report(machine, report, Instant::now());
+}
+
+fn server(dir: &FilePath, stale_after: Duration) -> Arc<FleetState> {
+    let db = dir.join("fleet.db");
+    let settings = Settings {
+        fleet_db: Some(db.clone()),
+        stale_after,
+        command_wait: Duration::from_secs(5),
+        ..Settings::default()
+    };
+    FleetState::new(FleetAuth::open(&db).unwrap(), settings)
+}
+
+fn page() -> Value {
+    json!({
+        "how": "your last merge went this way",
+        "stages": [
+            {"name": "building", "group": "moving"},
+            {"name": "merge it", "group": "yours", "area": "merge"},
+            {"name": "merged", "group": "done", "check": "pr-merged"},
+        ],
+        "levels": [{"area": "merge", "level": "some", "why": "you merged #7 as it was"}],
+        "found": [{"title": "Coupon", "words": "A coupon counts once"}],
+        "sessions": [{"session": "own1", "watch": false, "why": "you write in it"}],
+    })
+}
+
+impl Rig {
+    async fn new() -> Rig {
+        Rig::whose_machines_are_missed_after(Duration::from_secs(3600)).await
+    }
+
+    async fn whose_machines_are_missed_after(stale_after: Duration) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let state = server(dir.path(), stale_after);
+        let mini = Arc::new(Mutex::new(Mini {
+            sessions: vec![session("own1", false)],
+            ..Mini::default()
+        }));
+        let machine = token(&state, Role::Machine, "mini");
+        let phone = token(&state, Role::View, "phone");
+        report(
+            &state,
+            "mini",
+            MachineLocation::Remote,
+            vec![session("own1", false)],
+        );
+        report(&state, "laptop", MachineLocation::Local, vec![]);
+        let agent = tokio::spawn({
+            let (state, mini) = (state.clone(), mini.clone());
+            async move {
+                let mut last = Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    if mini.lock().unwrap().away {
+                        continue;
+                    }
+                    if last.elapsed() > stale_after / 5 {
+                        last = Instant::now();
+                        let sessions = mini.lock().unwrap().sessions.clone();
+                        report(&state, "mini", MachineLocation::Remote, sessions);
+                    }
+                    let commands = state.registry().take_commands("mini");
+                    for q in commands {
+                        let takes = mini.lock().unwrap().takes;
+                        tokio::time::sleep(takes).await;
+                        let (done, sessions) = {
+                            let mut m = mini.lock().unwrap();
+                            (m.take(q.command), m.sessions.clone())
+                        };
+                        report(&state, "mini", MachineLocation::Remote, sessions);
+                        state.complete("mini", &q.id, done);
+                    }
+                }
+            }
+        });
+        Rig {
+            state,
+            mini,
+            machine,
+            phone,
+            agent,
+            _dir: dir,
+        }
+    }
+
+    async fn send(
+        &self,
+        req: axum::http::request::Builder,
+        token: &str,
+        body: Value,
+    ) -> (u16, Value) {
+        let req = req
+            .header(VERSION_HEADER, PROTOCOL_VERSION)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let r = crate::fleet::server::router(self.state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await;
+        (
+            status,
+            serde_json::from_slice(&bytes.unwrap()).unwrap_or_default(),
+        )
+    }
+
+    async fn view(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let req = axum::http::Request::builder().method(method);
+        self.send(req.uri(format!("/fleet/v1{path}")), &self.phone, body)
+            .await
+    }
+
+    async fn begin(&self, more: Value) -> (u16, Value) {
+        let mut body = json!({"profile": "claude", "project": "acme/shop"});
+        for (k, v) in more.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        self.view("POST", "/assistants", body).await
+    }
+
+    /// Start one: the list's id and its session's.
+    async fn started(&self) -> (String, String) {
+        let (status, v) = self.begin(json!({})).await;
+        assert_eq!(status, 200, "{v}");
+        let s = |k: &str| v[k].as_str().unwrap().to_owned();
+        (s("id"), s("session"))
+    }
+
+    async fn rpc(&self, session: &str, locked: bool, method: &str, p: Value) -> Value {
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/fleet/v1/fleet-mcp/claude")
+            .header(SESSION_HEADER, session);
+        if locked {
+            req = req.header(HEADER, "1");
+        }
+        let msg = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": p});
+        self.send(req, &self.machine, msg).await.1["result"].clone()
+    }
+
+    async fn tool(
+        &self,
+        session: &str,
+        locked: bool,
+        name: &str,
+        args: Value,
+    ) -> Result<String, String> {
+        let p = json!({"name": name, "arguments": args});
+        let v = self.rpc(session, locked, "tools/call", p).await;
+        let said = v["content"][0]["text"].as_str().unwrap().to_owned();
+        match v["isError"] == json!(true) {
+            true => Err(said),
+            false => Ok(said),
+        }
+    }
+
+    async fn list(&self, id: &str) -> Value {
+        self.view("GET", &format!("/lists/{id}"), json!({})).await.1
+    }
+
+    async fn turn(&self, id: &str, to: &str) -> (u16, Value) {
+        self.view("POST", &format!("/lists/{id}"), json!({"running": to}))
+            .await
+    }
+
+    async fn yes(&self, id: &str, shown: &Value) -> (u16, Value) {
+        let at = format!("/lists/{id}/setup/approve");
+        self.view("POST", &at, json!({"shown": shown})).await
+    }
+
+    /// Start one and have it propose [`page`].
+    async fn proposed(&self) -> (String, String) {
+        let (id, s) = self.started().await;
+        self.tool(&s, true, PAGE, page()).await.unwrap();
+        (id, s)
+    }
+
+    /// Start one and say yes.
+    async fn approved(&self) -> (String, String) {
+        let (id, s) = self.proposed().await;
+        let shown = self.list(&id).await["setup"]["page"].clone();
+        let (status, v) = self.yes(&id, &shown).await;
+        assert_eq!((status, &v["waits"]), (200, &Value::Null), "{v}");
+        (id, s)
+    }
+
+    fn seen(&self) -> Vec<Command> {
+        self.mini.lock().unwrap().seen.clone()
+    }
+
+    fn read_only(&self, id: &str) -> Option<bool> {
+        let m = self.mini.lock().unwrap();
+        let mut all = m.sessions.iter();
+        all.find(|s| s.session_id == id).map(|s| s.read_only)
+    }
+}
+
+/// Every tool that the fleet has for a session.
+async fn all_tools(rig: &Rig, session: &str) -> Vec<String> {
+    let v = rig.rpc(session, false, "tools/list", json!({})).await;
+    let all = v["tools"].as_array().unwrap().iter();
+    all.map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The whole way without a screen: it can do nothing before the yes, works after it, is held while it is
+/// paused, and is off after it was turned off.
+#[tokio::test]
+async fn an_assistant_is_set_up_paused_and_turned_off() {
+    let rig = Rig::new().await;
+    let (id, s) = rig.started().await;
+    let Command::Dispatch {
+        read_only, prompt, ..
+    } = &rig.seen()[0]
+    else {
+        panic!("{:?}", rig.seen());
+    };
+    assert!(*read_only && prompt.contains("list_setup"));
+    let list = rig.list(&id).await;
+    assert_eq!(list["about"]["running"], "setting_up");
+    assert_eq!(list["setup"]["state"], "reading");
+    assert!(list["about"].get("setup").is_none());
+
+    // It is offered three tools, and refused all others, with and without the header.
+    let v = rig.rpc(&s, true, "tools/list", json!({})).await;
+    let names: Vec<_> = (v["tools"].as_array().unwrap().iter())
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, [SHOW, LOOK, PAGE]);
+    let all = all_tools(&rig, &s).await;
+    assert!(all.len() > 15, "{all:?}");
+    let before = rig.seen().len();
+    for name in all.iter().filter(|n| !is_its(n)) {
+        for locked in [true, false] {
+            let said = rig
+                .tool(
+                    &s,
+                    locked,
+                    name,
+                    json!({"session": "own1", "project": "acme/shop",
+                "prompt": "go", "message": "go"}),
+                )
+                .await;
+            assert!(
+                said.clone().unwrap_err().contains("not approved"),
+                "{name}: {said:?}"
+            );
+        }
+    }
+    assert_eq!(rig.seen().len(), before, "nothing reached a machine");
+    assert!(rig
+        .tool(&s, true, LOOK, json!({}))
+        .await
+        .unwrap()
+        .contains("#7 Fix the coupon"));
+
+    // Its page changes nothing yet either.
+    rig.tool(&s, true, PAGE, page()).await.unwrap();
+    let list = rig.list(&id).await;
+    assert_eq!(list["setup"]["state"], "ready");
+    assert!(list["requests"].as_object().unwrap().is_empty(), "{list}");
+    assert!(rig.tool(&s, true, "fleet_start", json!({})).await.is_err());
+    assert_eq!(rig.turn(&id, "on").await.0, 400, "not past the page");
+    assert_eq!(rig.read_only(&s), Some(true));
+
+    // A yes to anything but what was shown is none.
+    let shown = list["setup"]["page"].clone();
+    let mut other = shown.clone();
+    other["how"] = json!("else");
+    assert_ne!(rig.yes(&id, &other).await.0, 200);
+    assert_eq!(rig.read_only(&s), Some(true));
+
+    let (status, v) = rig.yes(&id, &shown).await;
+    assert_eq!((status, &v["waits"]), (200, &Value::Null), "{v}");
+    assert_eq!(rig.read_only(&s), Some(false));
+    let say = |c: &Command| match c {
+        Command::ReadOnly { say, .. } => say.clone(),
+        _ => None,
+    };
+    assert_eq!(rig.seen().last().and_then(say).as_deref(), Some(APPROVED));
+    let list = rig.list(&id).await;
+    assert_eq!(list["about"]["running"], "on");
+    assert_eq!(list["setup"]["state"], "approved");
+    assert_eq!(list["requests"].as_object().unwrap().len(), 1);
+    assert_eq!(rig.yes(&id, &shown).await.0, 400, "once");
+    let said = rig.tool(&s, false, SHOW, json!({})).await.unwrap();
+    assert!(
+        said.contains("You hand work out") && said.contains("own1"),
+        "{said}"
+    );
+    let start =
+        json!({"project": "acme/shop", "name": "Coupon", "prompt": "fix it", "started_by": s});
+    let done = rig.tool(&s, false, "fleet_start", start.clone()).await;
+    done.unwrap();
+    let worker = rig.mini.lock().unwrap().sessions.last().unwrap().clone();
+    assert!(!worker.read_only);
+
+    // Held while it is paused, on its machine and here.
+    assert_eq!(rig.turn(&id, "paused").await.0, 200);
+    assert_eq!(rig.read_only(&s), Some(true));
+    let no = rig.tool(&s, false, "fleet_start", start.clone()).await;
+    assert!(no.unwrap_err().contains("paused"));
+    assert!(kept(&rig.state).await.unwrap().contains(&worker.session_id));
+    assert_eq!(rig.turn(&id, "on").await.0, 200);
+    assert_eq!(rig.read_only(&s), Some(false));
+    assert_eq!(rig.seen().last().and_then(say).as_deref(), Some(RESUMED));
+
+    // Off: it is held, its worker goes on as the owner's, and only a new set-up starts it.
+    rig.state.tag_by_owner(&worker.session_id, true).unwrap();
+    assert_eq!(
+        rig.view("DELETE", &format!("/lists/{id}"), json!({}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(rig.turn(&id, "off").await.0, 200);
+    assert_eq!(rig.read_only(&s), Some(true));
+    assert_eq!(rig.read_only(&worker.session_id), Some(false));
+    assert!(rig.state.registry().automated(&worker.session_id).is_none());
+    let no = rig.tool(&s, false, "fleet_start", start).await;
+    assert!(no.unwrap_err().contains("turned this assistant off"));
+    for to in ["on", "paused"] {
+        assert_eq!(rig.turn(&id, to).await.0, 400);
+    }
+    assert_eq!(
+        rig.list(&id).await["requests"].as_object().unwrap().len(),
+        1
+    );
+
+    // Set up again, with its list.
+    assert_eq!(
+        rig.begin(json!({})).await.0,
+        400,
+        "it is asked about the list"
+    );
+    let (status, v) = rig.begin(json!({"keep": true})).await;
+    assert_eq!((status, &v["id"]), (200, &json!(id)), "{v}");
+    assert_ne!(v["session"], json!(s));
+}
+
+#[tokio::test]
+async fn turned_off_before_the_yes_nothing_is_left() {
+    let rig = Rig::new().await;
+    let (id, s) = rig.proposed().await;
+    let (status, v) = rig.turn(&id, "off").await;
+    assert_eq!((status, &v["dropped"]), (200, &json!(true)));
+    assert_eq!(rig.read_only(&s), None, "its session is gone");
+    assert_eq!(
+        rig.view("GET", &format!("/lists/{id}"), json!({})).await.0,
+        404
+    );
+    assert_eq!(rig.read_only("own1"), Some(false), "the owner's is there");
+}
+
+#[tokio::test]
+async fn what_is_wrong_goes_to_the_assistant_and_comes_back_as_a_page() {
+    let rig = Rig::new().await;
+    let (id, s) = rig.proposed().await;
+    let old = rig.list(&id).await["setup"]["page"].clone();
+    let at = format!("/lists/{id}/setup/wrong");
+    let body = json!({"text": "We release on Fridays", "send_id": "1"});
+    let (status, v) = rig.view("POST", &at, body).await;
+    assert_eq!((status, &v["waits"]), (200, &Value::Null));
+    assert!(matches!(rig.seen().last(), Some(Command::Reply { text, .. }) if text == WRONG));
+    assert_eq!(rig.yes(&id, &old).await.0, 400);
+    assert!(
+        rig.tool(&s, true, PAGE, page()).await.is_err(),
+        "it has not read it"
+    );
+    let said = rig.tool(&s, true, SHOW, json!({})).await.unwrap();
+    assert!(said.contains("We release on Fridays"), "{said}");
+    rig.tool(&s, true, PAGE, page()).await.unwrap();
+    let new = rig.list(&id).await["setup"]["page"].clone();
+    assert_eq!(rig.yes(&id, &new).await.0, 200);
+}
+
+/// Neither a machine, so no session, nor another's list.
+#[tokio::test]
+async fn only_the_owner_starts_and_approves() {
+    let rig = Rig::new().await;
+    let (id, _) = rig.proposed().await;
+    let shown = rig.list(&id).await["setup"]["page"].clone();
+    let set = format!("/fleet/v1/lists/{id}/setup");
+    for (path, body) in [
+        (
+            "/fleet/v1/assistants".to_owned(),
+            json!({"profile": "claude", "project": "acme/other"}),
+        ),
+        (format!("{set}/approve"), json!({"shown": shown})),
+        (format!("{set}/wrong"), json!({"text": "a", "send_id": "1"})),
+        (format!("/fleet/v1/lists/{id}"), json!({"running": "off"})),
+    ] {
+        let req = axum::http::Request::builder().method("POST").uri(&path);
+        assert_eq!(rig.send(req, &rig.machine, body).await.0, 403, "{path}");
+    }
+    assert_eq!(rig.list(&id).await["about"]["running"], "setting_up");
+}
+
+#[tokio::test]
+async fn one_that_did_not_start_leaves_nothing() {
+    let rig = Rig::new().await;
+    assert_eq!(rig.begin(json!({"machine": "laptop"})).await.0, 400);
+    assert_eq!(rig.begin(json!({"machine": "@local"})).await.0, 400);
+    assert_eq!(rig.begin(json!({"project": "shop"})).await.0, 400);
+    assert_eq!(rig.begin(json!({"read_only": false})).await.0, 422);
+    assert_eq!(rig.seen(), []);
+    rig.mini.lock().unwrap().fails = Some("no");
+    assert_eq!(rig.begin(json!({})).await.0, 502);
+    assert_eq!(
+        rig.view("GET", "/lists", json!({})).await.1["lists"],
+        json!([])
+    );
+    // Where there was a list, it is as it was.
+    rig.mini.lock().unwrap().fails = None;
+    let (id, _) = rig.approved().await;
+    assert_ne!(rig.begin(json!({"again": true})).await.0, 200, "it is on");
+    rig.turn(&id, "off").await;
+    let was = rig.list(&id).await["about"].clone();
+    rig.mini.lock().unwrap().fails = Some("no");
+    assert_eq!(rig.begin(json!({"keep": true})).await.0, 502);
+    assert_eq!(rig.list(&id).await["about"], was);
+}
+
+/// An older pooltime would start one that can do everything.
+#[tokio::test]
+async fn only_a_machine_that_can_hold_it_starts_it() {
+    let rig = Rig::new().await;
+    let mut old = rig.state.registry().report_of("mini").unwrap().clone();
+    old.capabilities.retain(|c| c != "assistants");
+    rig.state.registry().report("mini", old, Instant::now());
+    assert_ne!(rig.begin(json!({})).await.0, 200);
+    assert_eq!(rig.seen(), []);
+}
+
+#[tokio::test]
+async fn it_stays_on_its_machine_while_it_can_only_read() {
+    let rig = Rig::new().await;
+    let (_, s) = rig.started().await;
+    let at = format!("/sessions/{s}/move");
+    let (status, v) = rig.view("POST", &at, json!({"to": "laptop"})).await;
+    assert_eq!(status, 409, "{v}");
+}
+
+/// What its machine did not do is said, and done with a later look.
+#[tokio::test]
+async fn a_yes_or_a_pause_that_did_not_reach_its_machine_is_done_later() {
+    let rig = Rig::new().await;
+    let (id, s) = rig.proposed().await;
+    let shown = rig.list(&id).await["setup"]["page"].clone();
+    rig.mini.lock().unwrap().fails = Some("its disk is full");
+    let (status, v) = rig.yes(&id, &shown).await;
+    assert_eq!((status, &v["waits"]), (200, &json!("its disk is full")));
+    assert_eq!(rig.list(&id).await["setup"]["waits"], "its disk is full");
+    assert_eq!(
+        rig.read_only(&s),
+        Some(true),
+        "it fails to less, not to more"
+    );
+    rig.mini.lock().unwrap().fails = None;
+    let until = async |want: bool| {
+        for _ in 0..500 {
+            if rig.read_only(&s) == Some(want) {
+                return;
+            }
+            waiting().remove(&id);
+            see_to_all(&rig.state).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never {want}");
+    };
+    until(false).await;
+    rig.mini.lock().unwrap().fails = Some("busy");
+    assert_eq!(rig.turn(&id, "paused").await.1["waits"], "busy");
+    assert!(
+        rig.tool(&s, false, "fleet_start", json!({})).await.is_err(),
+        "held here at once"
+    );
+    rig.mini.lock().unwrap().fails = None;
+    until(true).await;
+    // One that got its tools back by itself loses them again.
+    rig.mini
+        .lock()
+        .unwrap()
+        .sessions
+        .iter_mut()
+        .for_each(|i| i.read_only = false);
+    let now = rig.mini.lock().unwrap().sessions.clone();
+    report(&rig.state, "mini", MachineLocation::Remote, now);
+    until(true).await;
+}
+
+#[tokio::test]
+async fn the_sessions_of_a_paused_assistant_are_not_swept_away() {
+    let rig = Rig::new().await;
+    let (id, s) = rig.approved().await;
+    let start =
+        json!({"project": "acme/shop", "name": "Coupon", "prompt": "fix it", "started_by": s});
+    rig.tool(&s, false, "fleet_start", start).await.unwrap();
+    let worker = rig
+        .mini
+        .lock()
+        .unwrap()
+        .sessions
+        .last()
+        .unwrap()
+        .session_id
+        .clone();
+    assert!(
+        !kept(&rig.state).await.unwrap().contains(&worker),
+        "it cleans up itself"
+    );
+    let done = {
+        let mut m = rig.mini.lock().unwrap();
+        for i in m.sessions.iter_mut().filter(|i| i.session_id == worker) {
+            i.state = SessionState::Done;
+            i.finished_at = Some(1);
+        }
+        m.sessions.clone()
+    };
+    report(&rig.state, "mini", MachineLocation::Remote, done);
+    rig.state.tag_by_owner(&worker, true).unwrap();
+    let removes = |c: &Command| matches!(c, Command::RemoveFinished { .. });
+    // Seen as finished, then long after it.
+    let day = 24 * 3600 * 1000;
+    for (to, goes) in [("paused", false), ("on", true)] {
+        rig.turn(&id, to).await;
+        let mut sweeper = Sweeper::new(Duration::from_secs(1));
+        for at in [now_ms(), now_ms() + day] {
+            sweeper.sweep(&rig.state, at).await;
+        }
+        assert_eq!(rig.seen().iter().any(removes), goes, "{to}");
+    }
+}
+
+/// Turned off while its machine can't do it, nothing lets go of it before it is held.
+#[tokio::test]
+async fn one_that_is_off_and_not_held_yet_is_not_forgotten() {
+    let rig = Rig::new().await;
+    let (id, s) = rig.approved().await;
+    rig.mini.lock().unwrap().fails = Some("busy");
+    assert_eq!(rig.turn(&id, "off").await.1["waits"], "busy");
+    // Even if its machine said before that it only reads.
+    let mut stale = rig.mini.lock().unwrap().sessions.clone();
+    stale.iter_mut().for_each(|i| i.read_only = true);
+    report(&rig.state, "mini", MachineLocation::Remote, stale);
+    let at = format!("/lists/{id}");
+    let by_hand = json!({"assistant": "own1"});
+    let refused = async || {
+        [
+            rig.view("DELETE", &at, json!({})).await,
+            rig.begin(json!({"keep": true})).await,
+            rig.begin(json!({"keep": false})).await,
+            rig.view("POST", &at, json!({"assistant": "own1"})).await,
+        ]
+    };
+    for (status, v) in refused().await {
+        assert_eq!(status, 400, "{v}");
+    }
+    rig.mini.lock().unwrap().fails = None;
+    let now = rig.mini.lock().unwrap().sessions.clone();
+    let mut own = now.clone();
+    own.iter_mut().for_each(|i| i.read_only = i.session_id == s);
+    report(&rig.state, "mini", MachineLocation::Remote, own);
+    assert_eq!(rig.read_only(&s), Some(false));
+    for _ in 0..300 {
+        waiting().remove(&id);
+        see_to_all(&rig.state).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if rig.read_only(&s) == Some(true) {
+            break;
+        }
+    }
+    assert_eq!(rig.read_only(&s), Some(true));
+    // One that only reads is made nobody's assistant by hand.
+    let held = rig.view("POST", &at, json!({"assistant": s})).await;
+    assert_eq!(held.0, 400, "{held:?}");
+    for _ in 0..300 {
+        if rig.view("POST", &at, by_hand.clone()).await.0 == 200 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("it is held, and still not let go");
+}
+
+#[tokio::test]
+async fn a_pause_that_crosses_the_yes_holds_it() {
+    let rig = Rig::new().await;
+    let (id, s) = rig.proposed().await;
+    let shown = rig.list(&id).await["setup"]["page"].clone();
+    rig.mini.lock().unwrap().takes = Duration::from_millis(200);
+    let pause = async {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        rig.turn(&id, "paused").await
+    };
+    let (yes, pause) = tokio::join!(rig.yes(&id, &shown), pause);
+    assert_eq!((yes.0, pause.0), (200, 200));
+    // Without another look.
+    let on = |c: &Command| match c {
+        Command::ReadOnly { on, .. } => Some(*on),
+        _ => None,
+    };
+    let sent: Vec<bool> = rig.seen().iter().filter_map(on).collect();
+    assert_eq!(sent, [false, true]);
+    assert_eq!(rig.read_only(&s), Some(true));
+}
+
+#[tokio::test]
+async fn that_its_machine_is_away_is_said_until_it_is_back() {
+    let rig = Rig::whose_machines_are_missed_after(Duration::from_millis(500)).await;
+    let (id, s) = rig.approved().await;
+    rig.mini.lock().unwrap().away = true;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let away = json!("its machine is offline");
+    assert_eq!(rig.turn(&id, "paused").await.1["waits"], away);
+    for _ in 0..3 {
+        see_to_all(&rig.state).await;
+        assert_eq!(rig.list(&id).await["setup"]["waits"], away);
+    }
+    rig.mini.lock().unwrap().away = false;
+    for _ in 0..300 {
+        see_to_all(&rig.state).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if rig.read_only(&s) == Some(true) {
+            return;
+        }
+    }
+    panic!("never held");
+}
+
+/// A name can neither hide something on the page nor be read as more than one.
+#[test]
+fn a_sessions_name_shows_as_it_is() {
+    let who = Who {
+        id: "x".into(),
+        name: format!("a\u{202e}b\u{200b}\n{}", "c".repeat(200)),
+        more: Default::default(),
+    };
+    let seen = seen_sessions(vec![(who, true, String::new())]).unwrap();
+    assert!(seen[0].name.starts_with("abcc") && seen[0].name.ends_with('…'));
+}
+
+#[tokio::test]
+async fn what_it_found_is_of_its_project() {
+    let rig = Rig::new().await;
+    let (_, s) = rig.started().await;
+    for (link, fine) in [
+        ("https://github.com/evil/shop/issues/1", false),
+        ("https://github.com.evil.example/acme/shop/", false),
+        ("https://github.com/acme/shop/../../evil/x", false),
+        (
+            "https://github.com/acme/shop/issues/1/../../../../evil/x",
+            false,
+        ),
+        ("https://github.com/Acme/Shop/issues/1", true),
+        ("", true),
+    ] {
+        let mut p = page();
+        p["found"][0]["link"] = json!(link);
+        assert_eq!(rig.tool(&s, true, PAGE, p).await.is_ok(), fine, "{link}");
+    }
+}
+
+/// The text of a profile that must not be kept goes when its owner says so.
+#[tokio::test]
+async fn a_list_that_is_shut_can_be_deleted() {
+    let mut rig = Rig::new().await;
+    let (id, _) = rig.started().await;
+    let db = rig._dir.path().join("fleet.db");
+    let settings = Settings {
+        fleet_db: Some(db.clone()),
+        lists: Some(crate::config::ListsCfg {
+            refuse_profiles: vec!["claude".into()],
+            ..Default::default()
+        }),
+        ..Settings::default()
+    };
+    rig.state = FleetState::new(FleetAuth::open(&db).unwrap(), settings);
+    let at = format!("/lists/{id}");
+    assert_ne!(rig.view("GET", &at, json!({})).await.0, 200);
+    assert_eq!(rig.view("DELETE", &at, json!({})).await.0, 204);
+}

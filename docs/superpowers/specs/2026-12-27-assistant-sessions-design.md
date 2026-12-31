@@ -580,7 +580,8 @@ Made for the try-out or because of it, and of use without an assistant:
 
 **Decided:** the owner approved pictures 1 to 10 on 30 December, with the chat over the whole window, and 11 to 14 right after. The pictures are the
 design; the text says what they can't show. The project in them is made up. After the yes, the names of levels and areas were brought in line with
-the set-up's, and one example was replaced; the layout is the approved one. Not built yet: it follows the list in pooltime (#659).
+the set-up's, and one example was replaced; the layout is the approved one. Built: 1 to 10. Left: what the assistant decides (11 to 14, with
+#659), and what the page says of the set-up (#658). A dialog with several questions, which no picture has, asks one after the other, with the answers so far above.
 
 | | |
 |---|---|
@@ -942,7 +943,8 @@ The two assistants go on with today's tools until the part that replaces each of
    job, pull requests and compactions, shows the job and the pull requests in the session list (drawn and approved first), and
    wakes the assistant, also one that is asleep or whose process ended, but never one that the owner turned off. The rest of what
    the collector does moves too: pull requests that stand still, sessions without their tag. Following the machines needs nothing,
-   the server knows them. With it a way to close a dialog as no longer needed, clearly not as the owner's answer (#462).
+   the server knows them. With it a way to close a dialog as no longer needed, clearly not as the owner's answer (#462): built, see
+   "Closing a question that is over" in `docs/fleet.md`.
    - *Needs* part 2: news belongs to a request, and the owner's words from other sessions have to go somewhere.
    - *Done when* the collector is gone, and an assistant whose process was killed is back at the next news.
 5. **Set-up** (#658). Role, hooks, limits and the board for the phone ship with the pooltime plugin. The assistant scans the

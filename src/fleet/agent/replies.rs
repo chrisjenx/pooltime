@@ -1495,7 +1495,7 @@ mod tests {
         let s = Session::new().await;
         *s.says.lock().unwrap() = "{\"ok\":false,\"code\":\"ENOJOB\",\"error\":\"no job\"}\n";
         s.rig.f.sessions(1, &[("job1", &s.rig.sid, "/w/shop")]);
-        let bin = s.rig.f.root().join("bin/claude");
+        let bin = s.rig.f.root().join("bin/claude.body");
         let script = std::fs::read_to_string(&bin).unwrap();
         std::fs::write(&bin, script.replace("  *) true ;;", "  *) exit 1 ;;")).unwrap();
         // On a loaded machine the reply answers before the start has failed, with no note.
