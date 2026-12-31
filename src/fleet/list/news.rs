@@ -52,6 +52,8 @@ pub enum Kind {
     Idle,
     /// A run of its schedule didn't happen.
     Missed,
+    /// The next step of a request: the time that the assistant set has come, or what it waited for is over.
+    Time,
     /// A request stands still.
     Due,
     /// Nobody goes on with an open pull request.
@@ -64,8 +66,10 @@ impl Kind {
     /// How long it has to be so.
     fn hold(self) -> u64 {
         match self {
-            Kind::Said | Kind::Idle | Kind::Missed | Kind::Due | Kind::Still => 0,
+            Kind::Said | Kind::Idle | Kind::Time | Kind::Due | Kind::Still => 0,
             Kind::Failed | Kind::Done => MINUTE,
+            // A machine that is back runs what is overdue first.
+            Kind::Missed => 10 * MINUTE,
             Kind::Heard | Kind::Waits | Kind::Gone | Kind::Strays => 3 * MINUTE,
         }
     }
@@ -74,7 +78,7 @@ impl Kind {
 impl Kind {
     /// Whether it can wait: until the night is over, and for more of it.
     pub fn follows_up(self) -> bool {
-        matches!(self, Kind::Missed | Kind::Due | Kind::Still)
+        matches!(self, Kind::Missed | Kind::Time | Kind::Due | Kind::Still)
     }
 }
 
@@ -160,6 +164,8 @@ fn due(item: &Item, desk: &Desk, now: u64) -> bool {
             let seen = if shown { desk.shown_at } else { 0 };
             past(t.at.max(seen)) >= after(&AGAIN, t.times.saturating_sub(1))
         }
+        // Never sooner than it asked for itself.
+        Some(_) if item.kind == Kind::Time => true,
         Some(t) if past(t.at) < DAY => past(t.at) >= after(&NEXT, t.times),
         _ if shown => past(desk.shown_at) >= AGAIN[0],
         _ => true,
@@ -263,6 +269,22 @@ pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool) -> Vec<Item> {
             a.at,
             line,
         ));
+    }
+    let answered = l.changes.iter().filter(|(_, c)| c.taken_at.is_none());
+    for (n, c) in answered {
+        // Their own words are a message, and told as that.
+        let Some(v) = c.verdict.as_ref().filter(|v| v.message.is_none()) else {
+            continue;
+        };
+        let line = format!("C{n}: your user answered what you proposed");
+        out.push(item(format!("C{n}"), String::new(), Kind::Said, v.at, line));
+    }
+    let undone = l.decisions.iter().filter(|(_, d)| d.told_at.is_none());
+    for (n, d) in undone {
+        let Some(at) = d.undone_at else { continue };
+        let line = format!("D{n}: your user took back what you decided");
+        let about = format!("undone:{n}");
+        out.push(item(about, String::new(), Kind::Said, at, line));
     }
     let dropped = |r: &super::Request| r.by_owner && r.told_at.is_none();
     for (n, r) in l.requests.iter().filter(|(_, r)| dropped(r)) {
@@ -428,6 +450,7 @@ mod tests {
             (Kind::Waits, 3 * MINUTE),
             (Kind::Gone, 3 * MINUTE),
             (Kind::Done, MINUTE),
+            (Kind::Missed, 10 * MINUTE),
         ] {
             let at = |now| pick(&[item("x", kind, NOW)], &Desk::default(), Seat::Free, now);
             assert_eq!(at(NOW + wait).len(), 1, "{kind:?}");
@@ -654,5 +677,26 @@ mod tests {
             m.sorted_at = Some(9);
         }
         assert!(of(&l).is_empty());
+    }
+
+    /// What they answered to a proposal, or took back, is told until the assistant looked.
+    #[test]
+    fn an_answered_change_and_an_undone_decision_are_news() {
+        let mut l = Whole::default();
+        let what = json!({"kind": "check", "name": "a", "does": "b", "script": "c"});
+        let v = json!({"said": "yes", "at": 5, "digest": "", "view": "desk"});
+        let c = json!({"what": what, "at": 1, "verdict": v});
+        l.changes.insert(2, serde_json::from_value(c).unwrap());
+        let d = json!({"what": "a", "why": "b", "areas": {}, "at": 1, "gone_at": 1});
+        l.decisions.insert(3, serde_json::from_value(d).unwrap());
+        let about = |l: &Whole| -> Vec<String> {
+            let all = of_the_owner(l, |_| false).into_iter();
+            all.map(|i| i.about).collect()
+        };
+        assert_eq!(about(&l), ["C2"]);
+        l.decisions.get_mut(&3).unwrap().undone_at = Some(6);
+        assert_eq!(about(&l), ["C2", "undone:3"]);
+        l.tell(7);
+        assert!(about(&l).is_empty());
     }
 }

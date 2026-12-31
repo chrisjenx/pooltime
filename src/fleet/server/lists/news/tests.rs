@@ -38,7 +38,7 @@ struct Rig {
     /// The sessions as `m1` last reported them.
     there: Mutex<Vec<SessionInfo>>,
     /// What GitHub says when `m1` asks it, and which links it was asked about each time.
-    github: Arc<Mutex<(Pulls, Vec<Vec<String>>)>>,
+    github: Arc<Mutex<(Option<Pulls>, Vec<Vec<String>>)>>,
     _dir: tempfile::TempDir,
 }
 
@@ -108,7 +108,8 @@ impl Rig {
     }
 
     fn report(&self, sessions: Vec<SessionInfo>) {
-        report(&self.state, &sessions);
+        let asks = self.github.lock().unwrap().0.is_some();
+        report_as(&self.state, &sessions, asks);
         let lists = self.state.lists.clone().unwrap();
         lists.wanted("m1", &sessions, NOW).unwrap();
         *self.there.lock().unwrap() = sessions;
@@ -135,7 +136,7 @@ impl Rig {
                         assert_eq!(project, "acme/shop");
                         let mut github = github.lock().unwrap();
                         github.1.push(links.clone());
-                        pulls = Some(github.0.clone());
+                        pulls = github.0.clone();
                     }
                     let answer = match takes {
                         Takes::No(why) => CommandResult::err(why),
@@ -154,6 +155,13 @@ impl Rig {
         machine.abort();
         let told = told.lock().unwrap().clone();
         told
+    }
+
+    /// From now on `m1` can ask GitHub, which says this.
+    fn github_says(&self, pulls: Pulls) {
+        self.github.lock().unwrap().0 = Some(pulls);
+        let there = self.there.lock().unwrap().clone();
+        self.report(there);
     }
 
     async fn hears(&self, now: u64) -> bool {
@@ -185,13 +193,16 @@ fn state(dir: &Path) -> Arc<FleetState> {
 }
 
 fn report(st: &FleetState, sessions: &[SessionInfo]) {
-    let r = MachineReport {
+    report_as(st, sessions, false);
+}
+
+fn report_as(st: &FleetState, sessions: &[SessionInfo], asks_github: bool) {
+    let mut r = MachineReport {
         machine: "m1".into(),
         capabilities: [
             capability::PEERS,
             capability::PEERS_INBOUND,
             capability::OWNER_WORDS,
-            capability::PULLS,
         ]
         .map(Into::into)
         .to_vec(),
@@ -201,6 +212,9 @@ fn report(st: &FleetState, sessions: &[SessionInfo]) {
         utc_offset: Some(0),
         ..Default::default()
     };
+    if asks_github {
+        r.capabilities.push(capability::PULLS.into());
+    }
     st.registry().report("m1", r, Instant::now());
 }
 
@@ -925,6 +939,7 @@ async fn the_night_goes_by_the_owners_machine() {
 async fn a_request_with_nobody_nothing_asked_and_no_next_step_comes_up() {
     let rig = Rig::new(Running::On);
     let n = stands(&rig, json!(null));
+    rig.change(|_, l| l.requests.get_mut(&n).unwrap().begun_at = Some(NOW));
     assert!(!rig.hears(NOW).await, "it has an hour for it");
     let told = rig.look(NOW + HOUR, Takes::Yes).await;
     assert!(told[0].0.contains("no session is on it"), "{told:?}");
@@ -1003,8 +1018,16 @@ async fn a_schedule_that_did_not_run_is_news_also_of_a_closed_request() {
         ..session("w1", SessionState::Done, status)
     };
     let ran = NOW + 24 * HOUR;
+    let dialog = SessionInfo {
+        dialog: Some("d1".into()),
+        ..at(Some(ran), Some(SessionStatus::Waiting))
+    };
+    let stopped = SessionInfo {
+        state: SessionState::Stopped,
+        ..at(Some(ran), None)
+    };
     for (s, now, line) in [
-        (at(Some(ran), None), ran + HOUR - 1, None),
+        (at(Some(ran), None), ran + 49 * MINUTE, None),
         (
             at(Some(ran), None),
             ran + HOUR,
@@ -1016,11 +1039,15 @@ async fn a_schedule_that_did_not_run_is_news_also_of_a_closed_request() {
             Some("ran out"),
         ),
         (at(None, None), ran + HOUR, None),
+        (dialog, ran + HOUR, None),
+        (stopped, ran + HOUR, None),
     ] {
         let rig = Rig::new(Running::On);
         rig.report(vec![idle("a1"), s]);
         rig.request("w1");
         rig.change(|_, l| l.requests.get_mut(&1).unwrap().closed_at = Some(NOW));
+        assert!(!rig.hears(now).await, "a machine may only just be back");
+        let now = now + 10 * MINUTE;
         let told = rig.look(now, Takes::Yes).await;
         match line {
             None => assert!(told.is_empty(), "{told:?}"),
@@ -1050,11 +1077,11 @@ fn pull(number: u64, moved_at: u64) -> OpenPull {
 async fn a_pull_request_that_stands_still_is_told_and_github_asked_seldom() {
     let rig = Rig::new(Running::On);
     let says = |open: Vec<OpenPull>| {
-        rig.github.lock().unwrap().0 = Pulls {
+        rig.github_says(Pulls {
             open,
             all: true,
             ..Default::default()
-        }
+        })
     };
     let asked = || rig.github.lock().unwrap().1.len();
     let release = OpenPull {
@@ -1173,11 +1200,11 @@ async fn a_pull_request_that_somebody_has_is_no_news() {
         let rig = Rig::new(Running::On);
         rig.report(vec![idle("a1"), s]);
         rig.change(|_, l| change(l));
-        rig.github.lock().unwrap().0 = Pulls {
+        rig.github_says(Pulls {
             open: vec![pull(7, NOW - 2 * DAY)],
             all: true,
             ..Default::default()
-        };
+        });
         assert!(!rig.hears(NOW).await, "{why}");
         let told = rig.look(NOW + MINUTE, Takes::Yes).await;
         let named = told.iter().any(|(t, _)| t.contains("pull/7"));
@@ -1207,10 +1234,10 @@ async fn what_a_request_waits_for_on_github_brings_it_up() {
     ] {
         let rig = Rig::new(Running::On);
         stands(&rig, waits(after));
-        rig.github.lock().unwrap().0 = first;
+        rig.github_says(first);
         assert!(!rig.hears(NOW).await);
         assert!(!rig.hears(NOW + MINUTE).await, "{after}");
-        rig.github.lock().unwrap().0 = then;
+        rig.github_says(then);
         assert!(
             !rig.hears(NOW + HOUR).await,
             "it hears of it with the next look"
@@ -1235,4 +1262,127 @@ async fn what_a_request_waits_for_on_github_brings_it_up() {
     rig.report(vec![idle("a1"), done]);
     rig.hears(NOW).await;
     assert!(rig.hears(NOW + MINUTE).await);
+}
+
+/// A server that restarts all the time tells as often as one that never does.
+#[tokio::test]
+async fn a_restart_neither_loses_nor_repeats_what_is_due() {
+    let mut all = Vec::new();
+    for restarts in [false, true] {
+        let mut rig = Rig::new(Running::On);
+        rig.report(vec![
+            idle("a1"),
+            session("w1", SessionState::Working, Some(SessionStatus::Busy)),
+        ]);
+        let nobody = stands(&rig, json!(null));
+        rig.request("w1");
+        rig.change(|_, l| {
+            let stage = json!([{"name": "your look", "group": "yours"}]);
+            l.about.stages = serde_json::from_value(stage).unwrap();
+            let r = l.requests.get_mut(&nobody).unwrap();
+            r.passed = serde_json::from_value(
+                json!({"your look": {"by": "owner", "proof": "x", "at": NOW}}),
+            )
+            .unwrap();
+            l.requests.get_mut(&2).unwrap().asked_at = NOW;
+        });
+        let mut told = Vec::new();
+        for hour in 0..100 {
+            if restarts {
+                rig.teller = Arc::new(Teller::new(Duration::from_millis(1500)));
+            }
+            for (text, _) in rig.look(NOW + hour * HOUR, Takes::Yes).await {
+                told.push((hour, text.contains("R1 "), text.contains("R2 ")));
+            }
+            rig.shown(NOW + hour * HOUR + SECOND);
+            // Its line is said anew: that alone moves nothing.
+            rig.change(|_, l| {
+                l.requests.get_mut(&nobody).unwrap().line_at = Some(NOW + hour * HOUR + MINUTE);
+            });
+        }
+        assert_eq!(told[0], (1, true, false), "{told:?}");
+        assert!(
+            told.iter().any(|(at, _, yours)| *yours && *at == 24),
+            "{told:?}"
+        );
+        assert!(told.iter().filter(|(_, first, _)| *first).count() < 8);
+        all.push(told);
+    }
+    assert_eq!(all[0], all[1]);
+}
+
+/// A session asleep until its schedule is on its request; one with a wake-up long over is not, nor one that
+/// named weeks ago what it waits for.
+#[tokio::test]
+async fn a_session_that_ended_is_on_its_request_only_for_what_is_to_come() {
+    let ended = |runs_at, waits: bool| SessionInfo {
+        scheduled: Some(true),
+        runs_at,
+        finished_at: Some(NOW),
+        automated: waits.then(|| crate::fleet::proto::Automated {
+            waiting_on: Some("chat".into()),
+            ..Default::default()
+        }),
+        ..without_process("w1", SessionState::Done)
+    };
+    for (s, on_until) in [
+        (ended(Some(NOW + 20 * HOUR), false), 20),
+        (ended(None, true), 7 * 24),
+        (ended(None, false), 0),
+    ] {
+        let rig = Rig::new(Running::On);
+        let tag = s.automated.clone();
+        rig.report(vec![idle("a1"), s]);
+        rig.state.tag("w1", tag).unwrap();
+        rig.request("w1");
+        let mut first = None;
+        for hour in 0..200 {
+            let now = NOW + hour * HOUR;
+            for now in [now, now + 11 * MINUTE] {
+                if first.is_none() && rig.hears(now).await {
+                    first = Some(hour);
+                }
+            }
+        }
+        // By day.
+        let first = first.unwrap();
+        assert!(
+            (on_until..on_until + 12).contains(&first),
+            "{on_until}: {first}"
+        );
+    }
+}
+
+/// A time that the assistant sets comes when it said, however often it does so.
+#[tokio::test]
+async fn a_short_look_is_on_time_each_time() {
+    let rig = Rig::new(Running::On);
+    let n = stands(&rig, json!({"what": "x", "look": NOW + HOUR}));
+    for hour in 1..14 {
+        let at = NOW + hour * HOUR;
+        assert!(!rig.hears(at - MINUTE).await, "{hour}");
+        assert!(rig.hears(at).await, "{hour}");
+        rig.shown(at + SECOND);
+        next_step(&rig, n, json!({"what": "x", "look": at + HOUR}));
+    }
+}
+
+#[tokio::test]
+async fn an_announced_decision_comes_up_once_its_day_is_over() {
+    let rig = Rig::new(Running::On);
+    let at = NOW + 2 * HOUR;
+    let d = json!({"what": "a secret", "why": "b", "areas": {}, "at": NOW, "not_before": at});
+    rig.change(|_, l| {
+        l.decisions.insert(4, serde_json::from_value(d).unwrap());
+    });
+    assert!(!rig.hears(at - 1).await);
+    let told = rig.look(at, Takes::Yes).await;
+    assert!(
+        told[0].0.contains("D4: the day for your user's no"),
+        "{told:?}"
+    );
+    assert!(!told[0].0.contains("secret"));
+    rig.shown(at + SECOND);
+    rig.change(|_, l| l.decisions.get_mut(&4).unwrap().gone_at = Some(at));
+    assert!(!rig.hears(at + 5 * HOUR).await);
 }

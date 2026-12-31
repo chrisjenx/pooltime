@@ -477,6 +477,7 @@ mod tests {
             "respawn",
             "remove_finished",
             "owner_words",
+            "pulls",
             "tunnel",
             "uploads",
             "attach",
