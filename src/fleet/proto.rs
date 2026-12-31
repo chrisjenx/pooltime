@@ -1437,9 +1437,6 @@ pub struct MachineReport {
     /// agents.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restart: Option<RestartResult>,
-    /// The fleet server is in this machine's own network, but its name leads outside from here.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub server_outside: bool,
 }
 
 /// What a machine's last restart came to for the sessions it cut off.
@@ -1637,9 +1634,6 @@ pub struct MachineInfo {
     /// [`MachineReport::restart`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<RestartResult>,
-    /// [`MachineReport::server_outside`].
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub server_outside: bool,
 }
 
 /// Everything a view shows: machines (offline ones included) and the sessions of online ones.
@@ -4272,7 +4266,6 @@ mod tests {
             ssh_allow_from: vec!["laptop".into()],
             ssh_open: Some(1),
             restart: None,
-            server_outside: false,
             protocol: PROTOCOL_VERSION,
             machine: "mini-1".into(),
             host: "mini-1.local".into(),

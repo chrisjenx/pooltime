@@ -71,7 +71,6 @@ pub fn build(
         },
         ssh_open: None,
         restart: None,
-        server_outside: false,
     }
 }
 
@@ -254,7 +253,6 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         // The next heartbeat says it soon enough.
         ssh_open: _,
         restart,
-        server_outside,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine
@@ -277,7 +275,6 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         && *peers == b.peers
         && *peers_rev == b.peers_rev
         && *restart == b.restart
-        && *server_outside == b.server_outside
         && *ssh_host_key == b.ssh_host_key
         && *ssh_allow_from == b.ssh_allow_from
         && same_worktrees_and_cleanups(resources, &b.resources)

@@ -173,8 +173,6 @@ pub struct Route {
     checks: tokio::sync::Mutex<()>,
     /// What the server's name last resolved to.
     resolved: Mutex<Vec<IpAddr>>,
-    /// What [`Route::outside`] last found.
-    leads_outside: std::sync::atomic::AtomicBool,
 }
 
 type Routes = HashMap<(PathBuf, String, Option<String>, String), Arc<Route>>;
@@ -205,9 +203,8 @@ impl Via {
         self.route.learn(None);
     }
 
-    /// It broke with a request on it. `silent`: it stopped answering, as when this machine left
-    /// the network; else something cut it, and a path that is cut again and again is left alone
-    /// for longer although its check passes.
+    /// It broke with a request on it. A path that breaks again and again (cut, or standing still
+    /// under a large request) is left alone for longer although its check passes.
     pub fn broke(&self, silent: bool) {
         let mut st = lock(&self.route.state);
         if st.epoch != self.epoch {
@@ -220,15 +217,12 @@ impl Via {
         if since.elapsed() >= HELD {
             st.breaks = 0;
         }
-        let wait = if silent {
-            Duration::ZERO
-        } else {
-            st.breaks = st.breaks.saturating_add(1);
-            // The first time it is checked at once: a server that restarts cuts it too.
-            match st.breaks {
-                1 => Duration::ZERO,
-                n => doubled(BROKEN, n - 2, BROKEN_MAX),
-            }
+        st.breaks = st.breaks.saturating_add(1);
+        let wait = match st.breaks {
+            // The first time it is checked at once: this machine left the network, or the server
+            // restarts.
+            1 => Duration::ZERO,
+            n => doubled(BROKEN, n - 2, BROKEN_MAX),
         };
         st.now = match wait {
             // The next request waits for the check: by the name it may not get anywhere.
@@ -383,7 +377,6 @@ impl Route {
                     state: Mutex::new(State::new()),
                     checks: Default::default(),
                     resolved: Default::default(),
-                    leads_outside: Default::default(),
                 })
             })
             .clone())
@@ -602,12 +595,6 @@ impl Route {
         Ok(leads_out(&gives).then_some(at))
     }
 
-    /// Whether the name led outside when [`Http::follow`] last looked.
-    pub fn leads_outside(&self) -> bool {
-        self.leads_outside
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     /// Resolve the server's name, noting what it gives.
     pub async fn resolve(&self) -> std::io::Result<Vec<SocketAddr>> {
         let found: Vec<SocketAddr> = tokio::net::lookup_host((self.host.as_str(), self.port))
@@ -806,24 +793,13 @@ impl Http {
         true
     }
 
-    /// [`Http::ask`] again and again, and look where the server's name leads. Never returns.
+    /// [`Http::ask`] again and again. Never returns.
     pub async fn follow(&self, server: &str, token: &str) {
-        let Some(route) = &self.route else {
+        if self.route.is_none() {
             return std::future::pending().await;
-        };
+        }
         loop {
             let asked = self.ask(server, token).await;
-            let was = route.leads_outside();
-            let outside = route.outside().await.map_or(was, |at| at.is_some());
-            route
-                .leads_outside
-                .store(outside, std::sync::atomic::Ordering::Relaxed);
-            if outside && !was {
-                tracing::warn!(
-                    "the fleet server is in this network, but its name leads outside: {}",
-                    route.dialed()
-                );
-            }
             tokio::time::sleep(if asked { ASK } else { ASK_AGAIN }).await;
         }
     }
@@ -896,8 +872,7 @@ impl Req {
 fn token_refused(r: &reqwest::Response) -> bool {
     let pools = r
         .headers()
-        .contains_key(crate::server::inference::REQUEST_ID_HEADER)
-        || r.url().path().starts_with("/fleet/v1/pool");
+        .contains_key(crate::server::inference::REQUEST_ID_HEADER);
     r.status() == reqwest::StatusCode::UNAUTHORIZED && !pools
 }
 

@@ -2719,7 +2719,6 @@ mod tests {
             update: None,
             ssh_open: None,
             restart: None,
-            server_outside: false,
             name: name.into(),
             host: String::new(),
             user: String::new(),

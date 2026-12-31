@@ -1249,7 +1249,6 @@ async fn report_loop(
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
                 report.restart = resumer.result(&report.sessions);
-                report.server_outside = link.http.route().is_some_and(|r| r.leads_outside());
                 report.ssh_open = u32::try_from(updates.shells().open_count()).ok();
                 moves.sweep_kept(&cfg.machine);
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());

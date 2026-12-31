@@ -218,10 +218,8 @@ this path; tokens do.
 - **Seeing it.** `pooltime agent doctor` says which way is used. The agent's log has a line for each
   change, and names the address dialed when a connection fails.
 
-With `direct` off too, the doctor and the view's machines screen say when the server answers in a
-machine's network while its name gives only public addresses: have the DNS there give the internal one.
-To know that, a machine opens a connection to the server's address now and then, checks the certificate
-and sends nothing.
+With `direct` off too, the doctor says when the server answers in a machine's network while its name
+gives only public addresses: have the DNS there give the internal one.
 
 Then make a join code for each machine and each view. These commands work on the server's files
 directly, so the server need not be running:

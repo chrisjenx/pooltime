@@ -25,6 +25,8 @@ enum Way {
     Cut,
     /// Nothing answers, the open connections stand still.
     Silent,
+    /// A connection stands still once it carried 20 KB: a check passes, a large request doesn't.
+    Narrow,
 }
 
 /// A path to the server that can be taken away: every byte of it passes here.
@@ -151,11 +153,17 @@ where
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite,
 {
     use tokio::io::AsyncReadExt;
+    let narrow = way.clone();
     let ((mut ar, mut aw), (mut br, mut bw)) = (tokio::io::split(a), tokio::io::split(b));
     let both = async {
         let up = async {
             let mut buf = vec![0u8; 16 << 10];
+            let mut carried = 0;
             while let Ok(n @ 1..) = ar.read(&mut buf).await {
+                carried += n;
+                if carried > 20_000 && *narrow.borrow() == Way::Narrow {
+                    std::future::pending::<()>().await;
+                }
                 count.fetch_add(n, Ordering::SeqCst);
                 if bw.write_all(&buf[..n]).await.is_err() {
                     break;
@@ -176,7 +184,7 @@ where
                 // For good: what was open then never comes back.
                 std::future::pending::<()>().await;
             }
-            Way::Open => tokio::select! {
+            Way::Open | Way::Narrow => tokio::select! {
                 () = &mut both => return,
                 r = way.changed() => if r.is_err() { return },
             },
@@ -515,7 +523,6 @@ async fn the_internet_line_can_go_once_the_server_was_heard() {
         state: Mutex::new(State::new()),
         checks: Default::default(),
         resolved: Default::default(),
-        leads_outside: Default::default(),
     };
     let at = Arc::new(after).direct_now().await;
     assert_eq!(at, Some(SocketAddr::from(([127, 0, 0, 1], net.near.port))));
@@ -681,6 +688,31 @@ async fn a_401_of_the_pool_is_an_answer() {
         (401, 1)
     );
     assert!(http.route().unwrap().offered());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_path_that_stalls_under_requests_is_given_up() {
+    let net = Net::start(direct_on).await;
+    let token = net.token("mini");
+    let http = net.http("mini", &token);
+    assert!(http.ask(&net.url(), &token).await);
+    assert!(http.route().unwrap().direct_now().await.is_some());
+    net.near.set(Way::Narrow);
+    // `5` events, in a body of 100 KB.
+    let body = format!("{}5", "0".repeat(100_000));
+    let mut answers = Vec::new();
+    for _ in 0..3 {
+        let sent = http
+            .post(format!("{}/fleet/v1/inference/v1/messages", net.url()))
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .bearer_auth(&token)
+            .body(body.clone())
+            .send()
+            .await;
+        answers.push(sent.is_ok());
+    }
+    // The first may be this machine leaving the network; the second time it is the path.
+    assert_eq!(answers, [false, false, true]);
 }
 
 #[test]
@@ -872,8 +904,7 @@ async fn a_path_that_keeps_breaking_is_left_alone_for_longer() {
         }
     };
     assert!(breaks(true) < 0.1);
-    assert!(breaks(false) < 0.1);
-    let (second, third) = (breaks(false), breaks(false));
+    let (second, third) = (breaks(false), breaks(true));
     assert!((10.0..=15.0).contains(&second), "{second}");
     assert!((25.0..=30.0).contains(&third), "{third}");
     for _ in 0..12 {

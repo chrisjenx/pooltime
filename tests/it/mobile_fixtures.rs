@@ -110,7 +110,6 @@ fn placement() -> Placement {
 fn snapshot() -> Snapshot {
     let mini1 = MachineInfo {
         ssh_open: None,
-        server_outside: false,
         restart: Some(RestartResult {
             at: T - 7 * 60 * MIN,
             rebooted: true,

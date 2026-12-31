@@ -94,7 +94,6 @@ fn machine(name: &str, online: bool, repos: &[&str], profiles: &[&str]) -> Machi
         update: None,
         ssh_open: None,
         restart: None,
-        server_outside: false,
         name: name.into(),
         host: format!("{name}.example.lan"),
         user: "me".into(),
