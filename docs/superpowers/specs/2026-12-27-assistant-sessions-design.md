@@ -581,7 +581,7 @@ Made for the try-out or because of it, and of use without an assistant:
 **Decided:** the owner approved pictures 1 to 10 on 30 December, with the chat over the whole window, and 11 to 14 right after. The pictures are the
 design; the text says what they can't show. The project in them is made up. After the yes, the names of levels and areas were brought in line with
 the set-up's, and one example was replaced; the layout is the approved one. Built: 1 to 10. Left: what the assistant decides (11 to 14, with
-#659), and what the page says of the set-up (#658). A dialog with several questions, which no picture has, asks one after the other, with the answers so far above.
+#659), what else needs a yes (15 to 21, #349), and what the page says of the set-up (#658). A dialog with several questions, which no picture has, asks one after the other, with the answers so far above.
 
 | | |
 |---|---|
@@ -716,8 +716,9 @@ and their signs are those of the set-up (#658).
 ### A script, steps, sessions: what else needs their yes (#349)
 
 **Decided** (31 December, on pictures): the owner found a first version too long and approved the short one, if it is clear why it asks, what
-the script does, and that an automatic check has read it. Pictures 15 to 21 have these three; what they show beside a script and the edge cases follow
-from the same form. Not built.
+the script does, and that an automatic check has read it. Pictures 15 to 21 have these three. So scripts come to this
+screen only once #715 is out. **Proposed**, not asked: what a yes covers, a change in the 10 seconds, no reply, masked text, a yes when the check
+couldn't be made, and how steps and sessions look. Not built.
 
 It is a change like the one above: same place, sign, frame, choices and way back. What differs is that there is something to read before a yes.
 
@@ -726,7 +727,11 @@ It is a change like the one above: same place, sign, frame, choices and way back
   there whatever the owner can. Who wrote it, past examples and what it is given open on a press.
 - **What the automatic check said (#715)** is one of three: it `found nothing dangerous`, it `has a doubt` and which, or nothing has checked it. Never
   "safe", and never a check that didn't happen: a result counts only for exactly the text shown. "Why" and "what it does" are the words of a
-  session, and the text of a doubt is shown as data.
+  session, which the frame says on a press; the result is about the script and doesn't vouch for them. The text of a doubt is shown as data.
+- **The result can come while the frame is open.** Until then the row says `not yet, it is being read`, and the yes is grey with that reason. The
+  result fills the same row, so nothing moves. If the check couldn't be made, or none came within 5 minutes, the row says that nothing has checked
+  the script, and the yes is there. A result is a part of what the yes covers: one that comes later, also in the 10 seconds after a yes, needs a
+  new look.
 - **The yes comes once all of the script was in view**; no is there from the start. A script that doesn't fit is one row and has the whole
   window when opened; the choices are only in the frame. Until then `1` stays in its place, grey, with the reason, so no number changes its
   meaning.
@@ -741,7 +746,8 @@ It is a change like the one above: same place, sign, frame, choices and way back
 - **Changed while it is open:** nothing moves, the yes turns grey, and one row shows what is new. A yes is never carried over to other words.
   This holds in the 10 seconds after a yes too: it goes with what was on the screen at the press, and when the server refuses it, `✓ Changed`
   becomes `Not approved`. Leaving the page sends it at once, as an answer.
-- **No reply from the server** is `Not confirmed`, as the yes may have arrived. Sending it again does no harm.
+- **No reply from the server** is `Not confirmed`, as the yes may have arrived. Sending it again does no harm. A no after it, when the yes
+  had arrived, says that the script is approved and how to take it back; it never looks like a no that counted.
 - **Steps** show the whole way before and after. Each step that is new, moved, gone or changed says who or what passes it, for what kind of
   request, whether the assistant may at its level, and whether written words may. One that loses its check says so in amber.
 - **Sessions** are named with their machine and what they were asked. What the frame says about removing them follows the level of cleaning up. **A
@@ -756,6 +762,8 @@ It is a change like the one above: same place, sign, frame, choices and way back
 - Taking a script back leaves its step waiting for another one. It has to take the check from the step in the same press.
 - A change doesn't say which session wrote it, and has no place for the result of the check.
 - A script that changed is a new change beside the old one, or after it was withdrawn. The new one has to name the one it follows.
+- "Don't suggest it again" holds only for the very same text or steps. It has to hold for any script for that step, and for steps with the same
+  names, until the owner asks for one.
 - Sessions to take on are no kind of change yet.
 
 Until a yes does what its frame says, the page doesn't offer it.
