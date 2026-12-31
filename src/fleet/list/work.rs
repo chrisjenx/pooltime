@@ -756,6 +756,7 @@ impl Whole {
             return refuse("say in one line why you pick that: `why`");
         }
         let request = match a.request.as_deref().and_then(some) {
+            Some(r) if a.stage.as_deref().and_then(some).is_none() => Some(self.request(r)?),
             Some(r) => Some(self.open_request(r)?.0),
             None => None,
         };

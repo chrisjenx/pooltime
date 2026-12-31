@@ -1632,7 +1632,9 @@ impl Whole {
         // A yes about a part, or about something else, says nothing of the whole.
         let about = |r: Option<u64>| {
             r == no.request
-                || r.is_some() && r == on && (no.request.is_none() || whole(on) == no.request)
+                || r.is_some()
+                    && r == on
+                    && (no.request.is_none() || whole(on) == no.request || whole(no.request) == on)
                 || r.is_none() && on.is_none()
         };
         let said = self.questions.values().any(|q| {
@@ -1702,13 +1704,11 @@ impl Whole {
             .map(|no| no.name)
     }
 
-    /// What the owner said that is kept as long as it counts: each no about an open request or about
-    /// none, and each yes that such a no gave way to.
+    /// What the owner said that is kept as long as it counts: each no about a request that is on the list
+    /// or about none, and each yes that such a no gave way to.
     pub(super) fn standing(&self) -> Vec<String> {
-        let open = |r: Option<u64>| {
-            r.is_none_or(|r| self.requests.get(&r).is_some_and(|r| r.closed_at.is_none()))
-        };
-        let noes = self.noes(None).into_iter().filter(|no| open(no.request));
+        let there = |r: Option<u64>| r.is_none_or(|r| self.requests.contains_key(&r));
+        let noes = self.noes(None).into_iter().filter(|no| there(no.request));
         // For its own request a raise lifts none.
         let noes: Vec<_> = noes
             .map(|no| No {
@@ -2715,7 +2715,31 @@ mod tests {
             "that holds",
         );
         l.requests.get_mut(&1).unwrap().closed_at = Some(later + long);
-        assert_eq!(l.forget(later + long + 1, long, DAY).decisions, [1]);
+        assert!(l.forget(later + long + 1, long, DAY).decisions.is_empty());
+        let gone = l.forget(later + 2 * long, long, DAY);
+        assert_eq!(
+            (gone.requests, gone.decisions),
+            (vec![1], vec![1]),
+            "with it"
+        );
+    }
+
+    /// A part that is closed still says no for the whole, until they say yes to that.
+    #[test]
+    fn a_closed_part_and_its_whole() {
+        let mut l = list();
+        at(&mut l, Area::Merge, Level::All, 5);
+        l.requests.get_mut(&2).unwrap().parent = Some(1);
+        ask_about(&mut l, json!("R2"), json!({}), None, 10);
+        l.drop_request("R2", "no", true, 11).unwrap();
+        refused(l.decide(merge_of(json!("R1")), 12), "stays theirs");
+        l.forget(100 * DAY, 200 * DAY, DAY);
+        refused(l.decide(merge_of(json!("R1")), 100 * DAY), "stays theirs");
+        // Of a closed one they can still be asked, but not to pass a stage.
+        let q = ask_about(&mut l, json!("R2"), json!({}), Some(1), 100 * DAY);
+        l.questions.remove(&q);
+        ask_about(&mut l, json!("R1"), json!({}), Some(1), 101 * DAY);
+        l.decide(merge_of(json!("R1")), 102 * DAY).unwrap();
     }
 
     /// The yes that a no gave way to is there as long as the no.
