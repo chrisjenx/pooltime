@@ -2334,6 +2334,22 @@ pub struct ReportAnswer {
     pub cleanup: Option<CleanupTimes>,
 }
 
+/// Where a machine in the server's own network reaches it without its name (and the proxy
+/// behind that): `direct` in the answer to `GET /fleet/v1/whoami` ([`super::route`]). Left out by
+/// older servers and by one that only its own host reaches.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DirectPath {
+    /// `192.0.2.10:3470`; empty when the server can't tell right now.
+    pub addrs: Vec<String>,
+    /// SHA-256 of the server's own certificate (lowercase hex), the only one to accept there.
+    pub cert: String,
+    /// Requests may go there (`[fleet] direct`); else it is only for telling whether the
+    /// server's name leads outside.
+    #[serde(rename = "use")]
+    pub on: bool,
+}
+
 /// Cleanup times the fleet server sets for one machine (`[fleet.machines."NAME".cleanup]` in its
 /// `config.toml`). Each stands for the key of the same name in the machine's own `[cleanup]`;
 /// what isn't set here is as it is there. Only how long, never whether cleanup runs.

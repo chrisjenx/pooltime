@@ -48,7 +48,7 @@ sign-in when no daemon runs).
 | `fsutil.rs` | atomic writes, guarded read-modify-write, flock |
 | `logging.rs` | tracing setup, log pruning, request ids, header redaction, debug mode |
 | `errors.rs` | classified failure kinds (never upstream text) |
-| `fleet/` | fleet mode: `server/` (registry, placement, routes), `agent/` (the machine's side: reports, commands, moves, cleanup), `view/` (the `pooltime view` screen), `claude/` (reading and driving Claude Code), `proto.rs` (what they say to each other), `ssh/` and `tunnel/`; see [Fleet mode](fleet.md) |
+| `fleet/` | fleet mode: `server/` (registry, placement, routes), `agent/` (the machine's side: reports, commands, moves, cleanup), `view/` (the `pooltime view` screen), `claude/` (reading and driving Claude Code), `proto.rs` (what they say to each other), `route.rs` (by the server's name or directly), `ssh/` and `tunnel/`; see [Fleet mode](fleet.md) |
 
 Outside `src/`: `web/` (dashboard), `harness/` (differential harness against bro; see
 [harness report](harness-report.md)), `tests/it/` (integration tests in one binary, in-process

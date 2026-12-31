@@ -946,7 +946,8 @@ async fn fleet_call(
     body: Option<serde_json::Value>,
 ) -> anyhow::Result<bytes::Bytes> {
     use crate::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
-    let http = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)?;
+    let http =
+        crate::fleet::route::Http::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token, |b| b)?;
     let mut req = http
         .request(
             method,

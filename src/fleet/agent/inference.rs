@@ -48,13 +48,13 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
 use axum::response::Response;
 use axum::Router;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use tokio::net::TcpListener;
 
 use super::AgentConfig;
 use crate::fleet::proto::{CLIENT_AUTH_HEADER, INFERENCE_PATH, PROTOCOL_VERSION, VERSION_HEADER};
+use crate::fleet::route::{self, Http};
 use crate::fleet::server::{InFlight, InFlightGuard};
-use crate::fleet::tls;
 use crate::providers::anthropic::anthropic_error;
 
 /// The relay's default port on 127.0.0.1: not the pool's 3460 (a pool on the same machine keeps
@@ -96,7 +96,7 @@ pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
 /// The relay: where it forwards and with what.
 #[derive(Clone)]
 pub struct Relay {
-    http: reqwest::Client,
+    http: Http,
     /// `<server>/fleet/v1/inference`.
     base: String,
     token: String,
@@ -127,17 +127,14 @@ impl Relay {
     /// A relay to `cfg`'s server, trusting it as the agent does; `in_flight` counts what it
     /// carries.
     pub fn new(cfg: &AgentConfig, in_flight: InFlight) -> anyhow::Result<Relay> {
-        use anyhow::Context;
-        let http = tuned(tls::client_builder_for(cfg.trust, &cfg.cert)?)
-            .build()
-            .context("build the inference relay's client")?;
+        let http = Http::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token, tuned)?;
         Ok(Relay::with_client(http, &cfg.server, &cfg.token).counted_in(in_flight))
     }
 
     /// A relay with its own client (tests).
-    pub fn with_client(http: reqwest::Client, server: &str, token: &str) -> Relay {
+    pub fn with_client(http: impl Into<Http>, server: &str, token: &str) -> Relay {
         Relay {
-            http,
+            http: http.into(),
             base: format!("{}{INFERENCE_PATH}", server.trim_end_matches('/')),
             token: token.to_owned(),
             retry_for: RETRY_FOR,
@@ -265,7 +262,7 @@ async fn handle(State(relay): State<Arc<Relay>>, req: Request) -> Response {
                 } else {
                     "the connection failed"
                 };
-                relay.failed(why);
+                relay.failed(why, e.dialed());
                 return refuse(
                     502,
                     "api_error",
@@ -279,7 +276,7 @@ async fn handle(State(relay): State<Arc<Relay>>, req: Request) -> Response {
         // The fleet server refused before the pool saw anything (an older server without the
         // relay, a revoked token): its message is its own, never upstream's.
         let detail = fleet_error(resp).await;
-        relay.failed(&format!("the fleet server answered {status}"));
+        relay.failed(&format!("the fleet server answered {status}"), None);
         return refuse(
             502,
             "api_error",
@@ -295,15 +292,21 @@ async fn handle(State(relay): State<Arc<Relay>>, req: Request) -> Response {
             out = out.header(k, v);
         }
     }
-    let stream = resp.bytes_stream();
+    let by = route::came_by(&resp);
+    let stream = resp.bytes_stream().inspect_err(move |e| by.told(e));
     out.body(in_flight.hold(Body::from_stream(stream)))
         .unwrap_or_else(|_| refuse(502, "api_error", "the fleet server's answer was malformed"))
 }
 
 impl Relay {
-    fn failed(&self, why: &str) {
+    fn failed(&self, why: &str, dialed: Option<&str>) {
         if !self.failing.swap(true, Ordering::Relaxed) {
-            tracing::warn!(reason = why, "inference relay: the fleet server is failing");
+            let dialed = dialed.unwrap_or_default();
+            tracing::warn!(
+                reason = why,
+                dialed,
+                "inference relay: the fleet server is failing"
+            );
         }
     }
 }

@@ -25,6 +25,7 @@ use serde_json::Value;
 use crate::config::{Config, Paths};
 use crate::fleet::agent::config::AgentConfig;
 use crate::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
+use crate::fleet::route::Http;
 use crate::fleet::view::client::ViewConfig;
 use crate::server::health::{probe, probe_addr, Probe};
 use crate::server::mgmt::mgmt_key_path;
@@ -41,7 +42,7 @@ pub struct Client {
     pub addr: SocketAddr,
     /// The local home (for the management key); none for a pool reached through the fleet.
     paths: Option<Paths>,
-    http: reqwest::Client,
+    http: Http,
     /// A pool not reached at `addr`: through its fleet server (the admin token is sent instead
     /// of the management key), or on another machine (`pooltime pool use-remote`, its remote
     /// admin key). Boxed: [`Located`] carries a `Client`.
@@ -396,13 +397,14 @@ pub fn manage_hint(c: &Client, paths: Option<&Paths>) -> String {
 }
 
 impl Client {
-    fn http() -> anyhow::Result<reqwest::Client> {
+    fn http() -> anyhow::Result<Http> {
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(120))
             .build()
+            .map(Http::plain)
             .context("building the HTTP client")
     }
 
@@ -511,11 +513,11 @@ impl Client {
 
     /// The management API of the pool whose daemon runs the fleet server at `server`, over
     /// `http` (pinned to its certificate), authorized by an admin `token`.
-    pub fn via_fleet(server: &str, http: reqwest::Client, token: String) -> Client {
+    pub fn via_fleet(server: &str, http: impl Into<Http>, token: String) -> Client {
         Client {
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             paths: None,
-            http,
+            http: http.into(),
             via: Some(Box::new(Via {
                 base: format!("{}/fleet/v1/pool", server.trim_end_matches('/')),
                 token,

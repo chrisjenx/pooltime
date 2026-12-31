@@ -26,10 +26,11 @@ use crate::fleet::proto::{
     Command, CommandResult, Load, MachineReport, PromptCounted, QueuedCommand, SessionInfo,
     ACKS_HEADER, INTERRUPTED, PROTOCOL_VERSION, VERSION_HEADER,
 };
+use crate::fleet::retry;
+use crate::fleet::route::{Http, Req};
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
 use crate::fleet::tunnel::discover::PortWatch;
-use crate::fleet::{retry, tls};
 
 const POLL_WAIT_SECS: u64 = 25;
 /// The answer to a command an older server sends for `fleet_fetch` or `fleet_show_app`.
@@ -164,7 +165,7 @@ impl Backoff {
 /// The agent's connection to the fleet server.
 #[derive(Clone)]
 pub struct Link {
-    http: reqwest::Client,
+    http: Http,
     server: String,
     token: String,
     /// Tunnels' websockets, with the same trust and token.
@@ -180,7 +181,7 @@ pub struct Link {
 impl Link {
     pub(super) fn new(cfg: &AgentConfig) -> anyhow::Result<Link> {
         Ok(Link {
-            http: tls::client_for(cfg.trust, &cfg.cert)?,
+            http: Http::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token, |b| b)?,
             server: cfg.server.trim_end_matches('/').to_owned(),
             token: cfg.token.clone(),
             dialer: Some(Dialer::new(&cfg.server, cfg.trust, &cfg.cert, &cfg.token)?),
@@ -200,7 +201,7 @@ impl Link {
     #[cfg(test)]
     pub(crate) fn plain(server: &str, token: &str) -> Link {
         Link {
-            http: reqwest::Client::new(),
+            http: Http::plain(reqwest::Client::new()),
             server: server.trim_end_matches('/').to_owned(),
             token: token.to_owned(),
             dialer: None,
@@ -210,7 +211,7 @@ impl Link {
         }
     }
 
-    pub(crate) fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, method: reqwest::Method, path: &str) -> Req {
         self.http
             .request(method, format!("{}{path}", self.server))
             .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
@@ -353,7 +354,7 @@ impl HttpRelay {
                 if e.is_timeout() {
                     RelayError::Timeout
                 } else {
-                    RelayError::Unreachable(e.without_url().to_string())
+                    RelayError::Unreachable(e.without_url())
                 }
             })?;
         let status = resp.status().as_u16();
@@ -645,6 +646,8 @@ pub async fn run_launched(
         () = resumer.drive(&profiles) => {}
         _ = relay_task => {}
         () = count_prompts(&link, counted) => {}
+        // By the server's name: where it can be reached directly.
+        () = link.http.follow(&cfg.server, &cfg.token) => {}
         _ = old_pins_loop(&profiles, &home, &pooltime_home) => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
@@ -1427,8 +1430,7 @@ async fn count_prompts(link: &Link, mut from: tokio::sync::mpsc::Receiver<Prompt
             let sent = link.send(reqwest::Method::POST, path, Some(&c), PROMPTS_TIMEOUT);
             let Err(e) = sent.await else { break };
             // Only where it can't have it already: no connection, or it said to come back.
-            let connects = |e: &reqwest::Error| e.is_connect();
-            let unheard = e.chain().filter_map(|c| c.downcast_ref()).any(connects)
+            let unheard = crate::fleet::route::transport(&e).any(|e| e.is_connect())
                 || retry::refused(&e).is_some_and(|r| [429, 503].contains(&r.status.as_u16()));
             if !unheard {
                 break;
@@ -5541,7 +5543,7 @@ esac
         // user's own fleet folder, refuses there instead). Made in code: it knows none.
         for (cfg, knows) in [(AgentConfig::load(&fleet).unwrap(), true), (made, false)] {
             let link = Link {
-                http: reqwest::Client::new(),
+                http: reqwest::Client::new().into(),
                 server: cfg.server.clone(),
                 token: cfg.token.clone(),
                 dialer: None,
@@ -5610,7 +5612,7 @@ esac
         ))
         .unwrap();
         let link = Link {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::new().into(),
             server: cfg.server.clone(),
             token: cfg.token.clone(),
             dialer: None,
@@ -6657,7 +6659,7 @@ esac
 
         fn link_to(server: String) -> Link {
             Link {
-                http: reqwest::Client::new(),
+                http: reqwest::Client::new().into(),
                 server,
                 token: "t".into(),
                 dialer: None,

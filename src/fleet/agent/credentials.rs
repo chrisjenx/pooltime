@@ -426,8 +426,7 @@ pub struct HttpSender<'a> {
 impl Sender for HttpSender<'_> {
     async fn send(&self, req: &SecretAdoptRequest) -> Result<SecretAdoptAnswer, String> {
         use crate::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
-        let http = crate::fleet::tls::client_for(self.cfg.trust, &self.cfg.cert)
-            .map_err(|e| e.to_string())?;
+        let http = crate::fleet::route::Http::by_name_only(self.cfg).map_err(|e| e.to_string())?;
         let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
         let r = http
             .post(format!(

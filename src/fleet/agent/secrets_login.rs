@@ -194,7 +194,8 @@ pub fn settle(
 /// authenticated connection. Whether the server's login changed. Errors never hold a value.
 pub async fn share(cfg: &AgentConfig, c: &Creds) -> anyhow::Result<bool> {
     use crate::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
-    let http = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)?;
+    // The login itself goes by the server's name only.
+    let http = crate::fleet::route::Http::by_name_only(cfg)?;
     let body = serde_json::to_vec(&SecretsLogin {
         client_id: c.client_id.expose().to_owned(),
         client_secret: c.client_secret.expose().to_owned(),

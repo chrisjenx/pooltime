@@ -34,6 +34,7 @@ mod fleet_push;
 mod fleet_removals;
 mod fleet_rename;
 mod fleet_rig;
+mod fleet_route;
 mod fleet_server;
 mod fleet_ssh;
 mod fleet_sync;

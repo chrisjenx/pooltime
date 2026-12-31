@@ -174,7 +174,8 @@ pub(crate) async fn fetch_content(
                     err.context(FinalFetchError)
                 });
             }
-            while let Some(chunk) = resp.chunk().await? {
+            let by = crate::fleet::route::came_by(&resp);
+            while let Some(chunk) = resp.chunk().await.inspect_err(|e| by.told(e))? {
                 if sink.written() + chunk.len() as u64 > size {
                     return Err(anyhow!("the server sent more than the file's size")
                         .context(FinalFetchError));

@@ -171,6 +171,7 @@ pub async fn run(cfg: &AgentConfig) -> Report {
             (None, None)
         }
     };
+    lines.extend(check_path(cfg).await);
     lines.push(check_claude(&cfg.claude, std::env::var_os("PATH")));
     let dirs = cfg.profile_dirs(env_dir.clone());
     lines.push(check_pooltime_update(
@@ -297,13 +298,43 @@ fn check_orphan_memory(config_dir: &Path, claude_json: &Path) -> Option<Check> {
     )))
 }
 
+/// Which way this machine reaches the fleet server, when there is more than its name, and whether
+/// that name leads outside although the server is in this network.
+async fn check_path(cfg: &AgentConfig) -> Vec<Check> {
+    let route = crate::fleet::route::Route::of(&cfg.server, cfg.trust, &cfg.cert, &cfg.token);
+    let Ok(route) = route else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if route.offered() {
+        out.push(match route.direct_now().await {
+            Some(at) => Check::ok(format!("fleet server reached directly, at {at}")),
+            None => Check {
+                mark: Mark::Info,
+                text: "fleet server reached by its name: not in its network, or its port is \
+                       closed there"
+                    .into(),
+            },
+        });
+    }
+    if let Ok(Some(at)) = route.outside().await {
+        out.push(Check::warn(format!(
+            "the fleet server is in this network, at {at}, but its name leads outside ({}): \
+             connections by the name go out and come back, and stop when the internet line does. \
+             Have your DNS give its internal address here",
+            route.dialed()
+        )));
+    }
+    out
+}
+
 /// What `whoami` said: the check, the profile ids the other machines serve, and the fleet's
 /// version target (none from an older server).
 type Whoami = (Check, Option<Vec<String>>, Option<FleetUpdate>);
 
 /// `GET /fleet/v1/whoami` with the agent's token.
 async fn whoami(cfg: &AgentConfig) -> Result<Whoami, Check> {
-    let http = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)
+    let http = crate::fleet::route::Http::by_name_only(cfg)
         .map_err(|e| Check::fail(format!("fleet server: {e:#}")))?;
     let url = format!("{}/fleet/v1/whoami", cfg.server.trim_end_matches('/'));
     let resp = http
@@ -313,7 +344,13 @@ async fn whoami(cfg: &AgentConfig) -> Result<Whoami, Check> {
         .timeout(TIMEOUT)
         .send()
         .await
-        .map_err(|_| Check::fail(format!("fleet server {} unreachable", cfg.server)))?;
+        .map_err(|e| {
+            let dialed = e
+                .dialed()
+                .map(|d| format!(" (dialed {d})"))
+                .unwrap_or_default();
+            Check::fail(format!("fleet server {} unreachable{dialed}", cfg.server))
+        })?;
     match resp.status().as_u16() {
         200 => {}
         401 => {
