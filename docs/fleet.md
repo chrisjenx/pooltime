@@ -837,12 +837,13 @@ does one at a question that can still be answered. After an update of the agent 
 and nothing happens.
 
 **Asleep with a command still running.** Claude Code ends the process of a session that says it is done
-after about an idle hour, also while a command that it had started in the background runs on. The command
+after about an idle hour, also while a command that it had started in the background runs on (not one that
+says it still works, or that has a schedule; [spikes.md](spikes.md) has what was tried). The command
 is not stopped, but nothing would wake the session once it ends. The agent looks after those commands, also
 after a restart of its own, and starts the session as soon as one of them is over. Claude Code then tells it
 which, with its output, as if it had been awake; pooltime sends no message, and starts it once for that. A
 command that runs on for good (a dev server) wakes nobody. If the machine goes down first, the session goes
-on as in the table. One that waited for something that ends with its process (a `Monitor`) is
+on as in the table. One that waited for something that ends with its process (a watch, say) is
 started right away with the message, 3 times in a row at most unless somebody writes to it. A session that was
 stopped, before or while it slept, stays asleep; only a `claude stop` typed in a shell for one that sleeps
 already can't be seen.

@@ -28,7 +28,7 @@ pub enum Ended {
     Waits(u64),
     /// One of them is over, and the session doesn't know.
     Due(u64),
-    /// Claude Code ended it, and with it something that it waited for (a `Monitor`, say), which the next
+    /// Claude Code ended it, and with it something that it waited for (a watch, say), which the next
     /// start doesn't bring back.
     Lost(u64),
     /// It was stopped, or ended in another way, or that can't be told.
