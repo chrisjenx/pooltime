@@ -136,7 +136,7 @@ updates from GitHub, phone push goes through your Firebase project, brokered MCP
 sign-ins are reached through the fleet server, the Slack plugin talks to Slack, and
 `pooltime secrets` to Bitwarden. It never logs prompts, responses, tokens or upstream error
 messages, and stores none of them, with one exception that is off until you make one: an
-[assistant's list](docs/fleet.md#assistants-lists) keeps what you wrote for it on your fleet server. The pool, dashboard, management API and MCP listen on 127.0.0.1, and
+[assistant's list](docs/fleet.md#assistants-lists) keeps what you wrote to it, and in that project's sessions, on your fleet server. The pool, dashboard, management API and MCP listen on 127.0.0.1, and
 changes need a local key. Fleet mode and plugins are off until you turn them on; the fleet server
 speaks only TLS and gives each machine and view its own revocable token. Chat on the phone stays on
 the phone. For usage by project, pooltime keeps hashes of the working directories requests name and

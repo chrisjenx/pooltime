@@ -320,20 +320,20 @@ fn a_dialog_with_several_questions_goes_step_by_step_with_one_reply() {
         note(),
         ask("How long?", false, &[("A week", ""), ("A month", "")]),
     ]);
-    p.has("? Which colour for the sale banner?   1 of 3");
+    p.has("? Which colour for the sale banner?   question 1 of 3");
     p.key(KeyCode::Char('1'));
-    let says = "enter to answer: Red · all go after the last question";
+    let says = "enter to answer: Red · sent after the last question";
     assert!(p.says().starts_with(says));
     p.key(KeyCode::Enter);
     assert!(p.app.lists.held.is_empty());
     p.has("✓ Which colour for the sale banner?  Red");
-    p.has("? Which of these go into the release note?   2 of 3");
+    p.has("? Which of these go into the release note?   question 2 of 3");
     // An `enter` that was meant for the one before.
     p.quick(KeyCode::Char('3'));
     p.quick(KeyCode::Enter);
     assert_eq!(p.says(), "not sent: enter again");
     p.key(KeyCode::Enter);
-    p.has("? How long?   3 of 3");
+    p.has("? How long?   question 3 of 3");
     p.key(KeyCode::Char('3'));
     p.write("until june");
     // Back to the first: what was begun is kept, and the later answers too.
@@ -341,7 +341,7 @@ fn a_dialog_with_several_questions_goes_step_by_step_with_one_reply() {
         Spot::Step(Key::Dialog("s-sale".into(), "d1".into()), 0);
     assert!(p.says().starts_with("enter to change this answer"));
     p.key(KeyCode::Enter);
-    p.has("? Which colour for the sale banner?   1 of 3");
+    p.has("? Which colour for the sale banner?   question 1 of 3");
     p.key(KeyCode::Char('2'));
     p.key(KeyCode::Enter);
     p.has("3 ✎ until june");
@@ -821,7 +821,7 @@ fn dialogs_and_prompts_fit_every_window() {
         }
         p.key(KeyCode::Enter);
         if h >= 16 {
-            p.has("?   2 of 2");
+            p.has("question 2 of 2");
         }
     }
 }
@@ -1105,7 +1105,7 @@ fn a_changed_answer_needs_its_enter_again() {
     p.key(KeyCode::Enter);
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
-    p.has("? Which colour for the sale banner?   1 of 3");
+    p.has("? Which colour for the sale banner?   question 1 of 3");
     p.has("3 ✎ blue, or white");
     p.key(KeyCode::Char('3'));
     p.key(KeyCode::Enter);
@@ -1177,4 +1177,132 @@ fn a_dialogs_text_is_shown_as_it_stands() {
     p.read(vec![q]);
     p.has("Remove src/**/*.log and build/**");
     p.has("#690 goes first");
+}
+
+/// The id changes while the page is closed, or just after the answer: it stays the same question.
+#[test]
+fn a_dialog_is_followed_to_its_real_id_also_while_its_page_is_closed() {
+    let text = "Which colour for the sale banner?";
+    let mut l = day();
+    l["questions"] = json!({});
+    let at = |id: &str| {
+        let mut f = able();
+        at_dialog(&mut f, "sale", id, text, 8 * MINUTE);
+        f
+    };
+    let away = |p: &mut Page_| {
+        while p.app.on_page() {
+            p.quick(KeyCode::Esc);
+        }
+        p.app.set_snapshot(at("toolu_1"));
+        let own = p.app.snap.sessions[0].clone();
+        p.app.open_page(&own);
+        p.come(&l);
+    };
+    // Begun.
+    let mut p = page_of(at("unwritten:1"), (104, 52));
+    p.read(vec![colour(), note()]);
+    p.key(KeyCode::Char('3'));
+    p.write("blue");
+    p.key(KeyCode::Enter);
+    away(&mut p);
+    p.has("✓ Which colour for the sale banner?  blue");
+    assert!(p.page().words.field.is_empty());
+    // Held.
+    let mut p = page_of(at("unwritten:1"), (104, 52));
+    p.read(vec![colour()]);
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    away(&mut p);
+    p.hasnt("to answer");
+    let sent = p.held().remove(0);
+    p.app.answer_sent(&sent, Ok(0), p.now);
+    p.hasnt("to answer");
+    // Its call is written only once it was answered.
+    let mut p = page_of(at("unwritten:1"), (104, 52));
+    p.read(vec![colour()]);
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    let sent = p.held().remove(0);
+    p.app.answer_sent(&sent, Ok(0), p.now);
+    p.app.set_snapshot(at("toolu_1"));
+    p.hasnt("to answer");
+    p.has("✓ Which colour for the sale banner?  Red");
+    // Asked once more after a while, it is a question.
+    let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+    p.app
+        .lists
+        .just
+        .values_mut()
+        .for_each(|(at, _)| *at = long_ago);
+    p.app.set_snapshot(at("toolu_1"));
+    p.has("1 to answer");
+}
+
+/// So that no assistant closes a dialog that the owner began to answer on the page.
+#[test]
+fn a_dialog_begun_on_the_page_is_one_the_server_hears_of() {
+    let mut f = able();
+    at_dialog(&mut f, "sale", "d1", "Which colour?", 8 * MINUTE);
+    let mut p = page_of(f, (104, 52));
+    p.read(vec![colour(), note()]);
+    assert_eq!(p.app.answers_begun(), [], "only looked at");
+    let its = [("s-sale".to_owned(), "d1".to_owned())];
+    p.key(KeyCode::Char('2'));
+    assert_eq!(p.app.answers_begun(), its);
+    p.key(KeyCode::Enter);
+    p.quick(KeyCode::Esc);
+    p.quick(KeyCode::Esc);
+    assert!(!p.app.on_page());
+    assert_eq!(p.app.answers_begun(), its, "also once the page is left");
+}
+
+/// A dialog that the assistant closed says so in its row, with why.
+#[test]
+fn a_dialog_that_the_assistant_closed_says_who_and_why() {
+    let mut f = able();
+    at_dialog(&mut f, "sale", "d1", "Which colour?", 8 * MINUTE);
+    let mut p = page_of(f.clone(), (104, 52));
+    p.read(vec![colour()]);
+    goes_on(&mut f, "sale");
+    p.app.set_snapshot(f);
+    let mut l = day();
+    l["questions"] = json!({});
+    l["rev"] = json!(6);
+    l["closed"] = json!([{"session": "s-sale", "name": "Shop: sale", "dialog": "d1", "sure": true,
+        "asked": "Which colour?", "why": "there is no sale", "at": NOW}]);
+    p.come(&l);
+    p.has("closed by the assistant, no longer needed: there is no sale");
+    let screen = p.screen();
+    assert_eq!(
+        screen.matches("closed by the assistant").count(),
+        1,
+        "{screen}"
+    );
+}
+
+/// Edited since, a text is given back as it is now, once; and what is under a narrow window is said.
+#[test]
+fn an_edited_text_comes_back_once_and_a_narrow_window_says_there_is_more() {
+    let mut f = able();
+    at_dialog(&mut f, "sale", "d1", "Which colour?", 8 * MINUTE);
+    let mut p = page_of(f.clone(), (104, 52));
+    p.read(vec![colour(), note()]);
+    p.key(KeyCode::Char('3'));
+    p.write("blue");
+    p.key(KeyCode::Enter);
+    p.app.lists.page.as_mut().unwrap().at =
+        Spot::Step(Key::Dialog("s-sale".into(), "d1".into()), 0);
+    p.key(KeyCode::Enter);
+    p.key(KeyCode::Char('3'));
+    p.write(", or white");
+    let mut over = f.clone();
+    goes_on(&mut over, "sale");
+    p.app.set_snapshot(over);
+    assert_eq!(p.page().words.field.text, "blue, or white");
+    let many: Vec<String> = (1..=9).map(|n| format!("Option {n}")).collect();
+    let many: Vec<(&str, &str)> = many.iter().map(|o| (o.as_str(), "")).collect();
+    let mut p = page_of(f, (40, 14));
+    p.read(vec![ask("Which one?", false, &many)]);
+    p.has("↓ more of this question");
 }

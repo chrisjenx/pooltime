@@ -196,6 +196,16 @@ pub fn approve_project_mcp(config_dir: &Path, job_id: &str) -> Result<bool> {
     })
 }
 
+/// Give the session's restart flags those of one that can only read, or take them away
+/// ([`super::read_only`]).
+pub fn set_read_only(config_dir: &Path, job_id: &str, only: Option<&[String]>) -> Result<()> {
+    patch_state(config_dir, job_id, |obj| {
+        let flags = obj.get("respawnFlags").and_then(Value::as_array).cloned();
+        let flags = super::read_only::changed(flags.unwrap_or_default(), only);
+        obj.insert("respawnFlags".into(), Value::Array(flags));
+    })
+}
+
 /// Write `stateOrder`, the millisecond stamp Claude Code sorts a session by (highest first).
 pub fn set_order(config_dir: &Path, job_id: &str, order: u64) -> Result<()> {
     let file = job_dir(config_dir, job_id)?.join("stateOrder");

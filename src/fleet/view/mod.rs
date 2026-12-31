@@ -3,6 +3,7 @@
 pub mod allow;
 pub mod app;
 pub mod attach_pty;
+mod begun;
 mod clicks;
 pub mod client;
 pub mod clipboard;
@@ -631,6 +632,7 @@ fn ui_turns(
             }
             action = act_on(app, ev, &mut hit, size, &mut moved, now);
         }
+        app.begun.tell(app.answers_begun(), client, rt);
         let now = Instant::now();
         // Before `drain`, which then takes in all that they had to say.
         let idle = rt.idle();

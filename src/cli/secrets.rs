@@ -1562,14 +1562,11 @@ mod tests {
         }
         let (t, _) = crate::secrets::add::tests::stub();
         let ssh = t.path().join("ssh");
-        std::fs::write(
+        crate::test_scripts::script(
             &ssh,
             "#!/bin/sh\nprintf '%s' \"$1\" > \"$(dirname \"$0\")/ssh-to\"; shift; \
              [ \"$1\" = -- ] && shift; exec \"$@\"\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut child = std::process::Command::new(&ssh)
             .arg("laptop")
             .arg("--")

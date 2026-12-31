@@ -553,6 +553,16 @@ pub fn at_a_prompt(transcript: &Path, runs: &str) -> Option<bool> {
     process(&sessions, runs).map(|p| p.waits)
 }
 
+/// Whether nobody has the session open whose transcript is at `transcript`, by the word of the process
+/// that runs it. False too where nothing says so.
+pub(super) fn nobody_has_open(transcript: &Path) -> bool {
+    let its = || {
+        let sessions = transcript.ancestors().nth(3)?.join("sessions");
+        process(&sessions, transcript.file_stem()?.to_str()?)
+    };
+    its().is_some_and(|p| p.unwatched)
+}
+
 /// The process that runs the session `runs`, by Claude Code's own `sessions/<pid>.json`. Of several,
 /// one that waits counts, and one that is open.
 fn process(sessions: &Path, runs: &str) -> Option<Process> {

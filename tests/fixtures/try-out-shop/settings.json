@@ -1,0 +1,19 @@
+{
+ "title": "shop",
+ "assistant": "shop assistant",
+ "repo": "~/git/shop",
+ "repo_root": "~/git/shop",
+ "project": "Acme/Shop",
+ "profile": "~/.claude-try",
+ "since": "2026-12-22T00:00:00Z",
+ "machines": [
+  "."
+ ],
+ "on": false,
+ "backup": null,
+ "night": [],
+ "approved": [
+  "2b81bcfd0f98a31bc2d978fccd16f1d5361b0225544a553ee58b33f22ade16b0",
+  "a228e289324f7f4bd32bfa9c85e7e1088a7776d7a456c18d9283b6c1650f627d"
+ ]
+}

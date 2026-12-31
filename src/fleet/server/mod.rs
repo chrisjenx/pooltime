@@ -1128,6 +1128,11 @@ impl FleetState {
         .map(drop)
     }
 
+    /// Whether the owner took the tag off `session_id` themselves.
+    pub(super) fn is_owned(&self, session_id: &str) -> bool {
+        self.owned().contains(session_id)
+    }
+
     /// The sessions the owner untagged. Its lock is held over every change of a tag.
     fn owned(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
         self.owned.lock().unwrap_or_else(|e| e.into_inner())
@@ -1198,6 +1203,8 @@ impl FleetState {
                 | Command::ReadFile { .. }
                 | Command::RewindPoints { .. }
                 | Command::Prompts { .. }
+                | Command::Pulls { .. }
+                | Command::RunCheck { .. }
                 | Command::Rewind { dry_run: true, .. }
                 | Command::Peers { .. }
                 | Command::PeerDeliver { .. }

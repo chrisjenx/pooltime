@@ -27,6 +27,7 @@ use crate::fleet::proto::{
 use crate::server::auth::{bearer_of, FleetClient};
 
 mod answers;
+mod close_dialog;
 mod elsewhere;
 mod fleet_mcp;
 pub(crate) mod inference;
@@ -36,9 +37,11 @@ mod mcp;
 mod moves;
 mod peers;
 mod prompt;
+pub(super) mod setup;
 mod sync;
 mod transcript;
 mod uploads;
+mod words;
 
 type Shared = Arc<FleetState>;
 
@@ -217,14 +220,23 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/push/unregister", post(push_unregister))
         .route("/fleet/v1/push/prefs", post(push_prefs))
         .route("/fleet/v1/presence", post(presence))
+        .route("/fleet/v1/dialogs/begun", post(close_dialog::begun))
         .route("/fleet/v1/notify", post(notify))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
         .route("/fleet/v1/lists", get(lists::all).post(lists::make))
         .route(
+            "/fleet/v1/lists/take-over",
+            // It reads its body itself, once it knows who sends it.
+            post(lists::take_over),
+        )
+        .route(
             "/fleet/v1/lists/{id}",
             get(lists::read).post(lists::set).delete(lists::delete),
         )
+        .route("/fleet/v1/assistants", post(setup::start))
+        .route("/fleet/v1/lists/{id}/setup/approve", post(setup::approve))
+        .route("/fleet/v1/lists/{id}/setup/wrong", post(setup::wrong))
         .route("/fleet/v1/lists/{id}/messages", post(lists::say))
         .route("/fleet/v1/lists/{id}/left", post(lists::left))
         .route(
@@ -234,6 +246,27 @@ pub fn router(state: Shared) -> Router {
         .route(
             "/fleet/v1/lists/{id}/requests/{request}/drop",
             post(lists::drop_request),
+        )
+        .route(
+            "/fleet/v1/lists/{id}/changes/{change}/answer",
+            post(lists::answer_change),
+        )
+        .route("/fleet/v1/lists/{id}/levels", post(lists::set_level))
+        .route("/fleet/v1/lists/{id}/rules", post(lists::add_rule))
+        .route("/fleet/v1/lists/{id}/checks/end", post(lists::end_check))
+        .route(
+            "/fleet/v1/lists/{id}/rules/{rule}/end",
+            post(lists::end_rule),
+        )
+        .route(
+            "/fleet/v1/lists/{id}/decisions/{decision}/undo",
+            post(lists::undo),
+        )
+        .route(
+            crate::fleet::words::PATH,
+            post(words::heard).layer(axum::extract::DefaultBodyLimit::max(
+                crate::fleet::words::BODY_LIMIT,
+            )),
         )
         .route("/fleet/v1/assistant", any(old_assistant))
         .route("/fleet/v1/assistant/{*rest}", any(old_assistant))
@@ -708,6 +741,7 @@ async fn report(
     state.record_versions(&p.name, &report);
     let machine = p.name.clone();
     let moves = report.moves.clone();
+    let words = words::wanted(&state, &p.name, &report).await;
     state.registry().report(&p.name, report, Instant::now());
     if let Err(e) = state.settle_pins() {
         tracing::warn!("a new pin's place: {e:#}");
@@ -727,6 +761,7 @@ async fn report(
         update: Some(state.fleet_update_for(&machine)),
         inference_relay,
         inference_relay_urls,
+        words,
     };
     Ok(Json(answer).into_response())
 }
@@ -1037,6 +1072,9 @@ pub(crate) struct StartRequest {
     /// project's weight says.
     #[serde(default)]
     pub(crate) work: Option<super::placement::Work>,
+    /// It gets no tool that runs or changes anything. The server's own to say ([`setup`]).
+    #[serde(skip)]
+    pub(crate) read_only: bool,
 }
 
 /// Who asks for a new session, which decides where it may go.
@@ -1058,10 +1096,34 @@ async fn dispatch(
     headers: HeaderMap,
     Json(req): Json<StartRequest>,
 ) -> Result<Json<CommandOutcome>, ApiError> {
-    authorize(&state, &headers, Role::View)?;
-    start_session(&state, req, StartOrigin::View)
+    let who = authorize(&state, &headers, Role::View)?;
+    let speaker = words::speaker(&who, &headers);
+    start_noted(&state, req, StartOrigin::View, speaker)
         .await
         .map(Json)
+}
+
+/// [`start_session`], with a note of whose words the session starts with. Not in a task of its own: a
+/// start whose caller goes away is withdrawn. Its note then stays, as the session may have started.
+async fn start_noted(
+    state: &FleetState,
+    req: StartRequest,
+    origin: StartOrigin,
+    speaker: super::lists::Speaker,
+) -> Result<CommandOutcome, ApiError> {
+    let told = words::tell(state, speaker, "", &req.prompt, None).await?;
+    let out = start_session(state, req, origin).await;
+    match &out {
+        Ok(o) if o.result.ok => {
+            let id = o.result.session.as_ref().map(|s| s.session_id.clone());
+            let id = id.or_else(|| o.result.session_id.clone());
+            words::started(state, told, id.unwrap_or_default()).await;
+        }
+        // It may have started all the same.
+        Err(e) if e.0 == StatusCode::GATEWAY_TIMEOUT => {}
+        _ => words::went(state, told, false).await,
+    }
+    out
 }
 
 /// Start a session: place it (as `origin` allows), queue the dispatch and wait for the agent's
@@ -1114,6 +1176,10 @@ pub(crate) async fn start_session(
     }
     if !req.images.is_empty() {
         needs.push(capability::IMAGES);
+    }
+    if req.read_only {
+        // It is told its news as another session's message is.
+        needs.extend([capability::ASSISTANTS, capability::PEERS_INBOUND]);
     }
     let wanted_profile = req.profile.clone().unwrap_or_default();
     let target = match super::placement::parse_target(req.machine.as_deref()) {
@@ -1199,6 +1265,7 @@ pub(crate) async fn start_session(
                     .effort
                     .clone()
                     .filter(|e| !e.trim().is_empty() && e != "default"),
+                read_only: req.read_only,
             };
             let (id, rx) = reg
                 .enqueue_placed(&placed, command, now)
@@ -1638,7 +1705,7 @@ async fn session_action(
             }
             if let Some(shown) = req.shown {
                 // A program pooltime runs is not its owner's press.
-                if who.is_internal() {
+                if words::speaker(&who, &headers) != super::lists::Speaker::Owner {
                     let why = "only the owner's own views can say what the owner was shown";
                     return Err(ApiError::new(StatusCode::FORBIDDEN, why));
                 }
@@ -1693,6 +1760,15 @@ async fn session_action(
             ))
         }
     };
+    // Also where it doesn't arrive.
+    if let Command::Reply {
+        dialog: Some(dialog),
+        ..
+    }
+    | Command::Answer { dialog, .. } = &command
+    {
+        words::begun(&state, &session_id, dialog).await;
+    }
     let machine = {
         let reg = state.registry();
         let now = Instant::now();
@@ -1737,7 +1813,18 @@ async fn session_action(
     let out = match command {
         command @ Command::Reply { .. } => {
             let told = state.registry().news_at(&session_id);
+            let speaker = words::speaker(&who, &headers);
+            let Command::Reply { text, dialog, .. } = &command else {
+                unreachable!("it is a reply");
+            };
+            // As with a start, the note stays where the view goes away before it is known what came of it.
+            let noted = words::tell(&state, speaker, &session_id, text, dialog.as_deref()).await?;
             let out = view_reply(&state, machine, &session_id, command, &answers, wait).await;
+            let sent = match &out {
+                Ok(o) => o.result.ok || answers::unsure(&o.result),
+                Err(e) => e.0 == StatusCode::GATEWAY_TIMEOUT,
+            };
+            words::went(&state, noted, sent).await;
             if out.as_ref().is_ok_and(|o| o.result.ok) {
                 state.wrote_to(&session_id, told);
             }
@@ -1745,7 +1832,34 @@ async fn session_action(
         }
         command @ Command::Answer { .. } => {
             let told = state.registry().news_at(&session_id);
-            let sent = answers::answer_as_shown(&state, &machine, command, wait).await;
+            let (st, to, by) = (state.clone(), machine.clone(), who.name.clone());
+            // Its own task: a view that goes away doesn't keep the answer from being noted.
+            let sent = tokio::spawn(async move {
+                let its = match &command {
+                    Command::Answer {
+                        session_id,
+                        dialog,
+                        answers,
+                        shown: Some(shown),
+                        ..
+                    } => Some((
+                        session_id.clone(),
+                        dialog.clone(),
+                        (answers.clone(), shown.clone()),
+                    )),
+                    _ => None,
+                };
+                let sent = answers::answer_as_shown(&st, &to, command, wait).await;
+                // Only what has arrived: one that was refused leaves its question open.
+                if let (Ok(_), Some((session, dialog, said))) = (&sent, its) {
+                    words::landed(&st, &session, &dialog).await;
+                    words::pressed(&st, &by, session, dialog, said).await;
+                }
+                sent
+            });
+            let sent = sent
+                .await
+                .unwrap_or_else(|_| Err(unsure("the server failed while it was sent")));
             let outcome = match &sent {
                 Ok(_) => "taken",
                 Err(e) => e.code().unwrap_or("unsure"),
@@ -1808,6 +1922,7 @@ async fn view_reply(
         };
         match answers::give_answers(state, &machine, session_id, (answers, images), its).await {
             Ok(true) => {
+                words::landed(state, session_id, dialog).await;
                 return Ok(Json(CommandOutcome {
                     machine,
                     result: CommandResult {
@@ -1816,7 +1931,7 @@ async fn view_reply(
                         ..CommandResult::default()
                     },
                     placement: None,
-                }))
+                }));
             }
             Ok(false) => {}
             // Unless it was their text that answered it: the machine knows.

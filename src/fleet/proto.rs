@@ -133,6 +133,21 @@ pub mod capability {
     /// Compares what the owner was shown with the dialog's own words before it answers that
     /// ([`super::Command::Answer`]'s `shown`); listed with [`DIALOG_ANSWERS`].
     pub const SHOWN_ANSWERS: &str = "shown_answers";
+    /// Closes a question dialog as no longer needed ([`super::Command::CloseDialog`]); listed with
+    /// [`DIALOG_ANSWERS`].
+    pub const CLOSE_DIALOGS: &str = "close_dialogs";
+    /// Sends what the owner types in the sessions that the server names
+    /// ([`super::ReportAnswer::words`]).
+    pub const OWNER_WORDS: &str = "owner_words";
+    /// Asks GitHub about a project's open pull requests ([`super::Command::Pulls`]).
+    pub const PULLS: &str = "pulls";
+    /// Runs the checks of an assistant's list: says how each link stands ([`super::Pulls::links`]), and
+    /// runs a script that the owner approved ([`super::Command::RunCheck`]).
+    pub const LIST_CHECKS: &str = "list_checks";
+    /// Starts a session that can only read ([`super::Command::Dispatch`]'s `read_only`), makes one so and
+    /// lets it work ([`super::Command::ReadOnly`]), reports [`super::SessionInfo::read_only`], and says what
+    /// GitHub has of a project ([`super::Command::Scan`]): what setting up an assistant takes.
+    pub const ASSISTANTS: &str = "assistants";
     /// Takes Allow or Deny for a permission prompt ([`super::Command::AnswerPrompt`]) where Claude
     /// Code's hook waits beside it ([`super::SessionInfo::prompt_hooks`]), and says what it asks
     /// ([`super::Command::Prompts`]); listed while the agent listens for the hooks. (1.77's
@@ -728,6 +743,67 @@ pub struct PrInfo {
     pub lookup_error: String,
 }
 
+/// What GitHub says of a project, in one call ([`Command::Pulls`]). Without any text from there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pulls {
+    pub open: Vec<OpenPull>,
+    /// `open` is all of them.
+    pub all: bool,
+    /// Which of the links asked about are closed or merged.
+    pub over: Vec<String>,
+    /// When the project's latest release came out, in Unix milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<u64>,
+    /// How each of the links asked about stands. `None` from agents without
+    /// [`capability::LIST_CHECKS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub links: Option<BTreeMap<String, Linked>>,
+}
+
+/// How a pull request or an issue stands.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Linked {
+    /// It is a pull request, whatever its address says.
+    pub pull: bool,
+    /// `open`, `merged` or `closed`; empty when it can't be seen.
+    pub state: String,
+    /// For a pull request, the checks of its last commit: `green`, `red`, `running` or `none`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub checks: String,
+    /// For a merged one that this was asked about: the newest release of its project, if it is in there;
+    /// empty when that could not be told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+}
+
+/// What an approved script said ([`Command::RunCheck`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckSaid {
+    /// The run it answers for.
+    pub run: String,
+    /// SHA-256 of what was run.
+    pub digest: String,
+    /// `passed`, `not yet` or `unknown`.
+    pub said: String,
+    pub why: String,
+}
+
+/// An open pull request.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenPull {
+    pub number: u64,
+    /// When somebody last did something on it, no bot (Unix ms).
+    pub moved_at: u64,
+    pub draft: bool,
+    /// Its branch, where that is in the project itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
 /// A plan that waits to be approved.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -836,6 +912,10 @@ pub struct SessionInfo {
     /// The Claude Code the running session is on (agents with [`capability::RESPAWN`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude: Option<ClaudeInfo>,
+    /// It has no tool that runs or changes anything, from its last start on or from its next (agents with
+    /// [`capability::ASSISTANTS`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// Set on a session tagged automated (started by a schedule or another session, not by the
     /// owner). The server's to say: what an agent reports here is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -913,6 +993,21 @@ pub struct SessionInfo {
     /// agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<bool>,
+    /// How often its conversation was compacted, as its present transcript has it: one that went on in a
+    /// new file may have been more often. 0 from an older agent.
+    #[serde(skip_serializing_if = "none_yet")]
+    pub compacted: u32,
+    /// When it last was, in Unix milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compacted_at: Option<u64>,
+    /// When its repeating schedule is to run next, counted from what it wrote last (Unix ms): one long past
+    /// is a run that didn't happen, whatever kept it. `None`: it has none, or an older agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runs_at: Option<u64>,
+    /// What it is for: the request on an assistant's list that names it. The server's to say: what an
+    /// agent reports here is ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job: Option<Job>,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -923,6 +1018,29 @@ pub struct SessionInfo {
     /// Fields from a newer agent this build doesn't know; kept so a server passes them through.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn none_yet(n: &u32) -> bool {
+    *n == 0
+}
+
+/// What a session is for ([`SessionInfo::job`]).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Job {
+    /// The list, by its id.
+    pub list: String,
+    /// The request on it: `R12`.
+    pub request: String,
+    /// Its title.
+    pub title: String,
+}
+
+/// Without the title: what is on a list is never logged.
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Job({} of {})", self.request, self.list)
+    }
 }
 
 /// The answer to a [`Command::RemoveFinished`] for a session at work again.
@@ -978,6 +1096,7 @@ impl Default for SessionInfo {
             color: None,
             worktree_branch: None,
             degraded: false,
+            read_only: false,
             activity: None,
             client_ref: None,
             profile: None,
@@ -1009,6 +1128,10 @@ impl Default for SessionInfo {
             shell_waits: Vec::new(),
             only_shell: false,
             scheduled: None,
+            compacted: 0,
+            compacted_at: None,
+            runs_at: None,
+            job: None,
             pid: None,
             background: Default::default(),
             extra: serde_json::Map::new(),
@@ -1407,6 +1530,9 @@ pub struct MachineReport {
     /// machines that never set it: remote.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<MachineLocation>,
+    /// How far its local time is from UTC, in seconds. `None` from older agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utc_offset: Option<i32>,
     /// Project weight units the machine carries before it counts as full (a heavy project is
     /// 3, a medium one 2, a light one 1). `None` from older agents: `max_sessions` is used.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1807,6 +1933,11 @@ pub fn update_cause(version: &str, why: &str) -> String {
 /// The session a request to the fleet's MCP server comes from, as `pooltime agent mcp header` found
 /// it. Left out where it found none, and by older agents.
 pub const SESSION_HEADER: &str = "x-pooltime-session";
+
+/// Who passes on the words that a view's token sends, where it isn't the owner at a view: `command`
+/// (`pooltime view reply` and `start`, which scripts and tests run) or `plugin`. An assistant's list
+/// takes none of the first for the owner's.
+pub const PASSED_ON_HEADER: &str = "x-pooltime-passed-on";
 
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
 pub mod server_capability {
@@ -2344,6 +2475,10 @@ pub struct ReportAnswer {
     /// servers and by one that can't read its config: the machine then keeps what it last heard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup: Option<CleanupTimes>,
+    /// The machine's sessions whose owner's words an assistant's list wants
+    /// ([`crate::fleet::words`]). Left out by older servers, and while there is no list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<crate::fleet::words::Wanted>,
 }
 
 /// Where a machine in the server's own network reaches it without its name (and the proxy
@@ -3034,6 +3169,11 @@ pub const BAD_ANSWER: &str = "the answer does not fit the dialog";
 pub const NOT_AS_SHOWN: &str = "the dialog is not as it was shown";
 /// The hook took it, and the session did not go on in time: it may have the answer.
 pub const ANSWER_UNSURE: &str = "the session did not confirm the answer";
+/// An agent's refusals of a [`Command::CloseDialog`], besides those above. Somebody has the session open,
+/// or nobody can tell: they may be answering.
+pub const MAY_BE_ANSWERED: &str = "somebody may have that session open";
+/// The hook beside the dialog is of a pooltime that can't close one.
+pub const OLD_HOOK: &str = "the hook beside that dialog can't close it";
 
 /// A command for one agent. Unknown kinds decode to `Unsupported` so an older agent can answer
 /// with an error instead of failing to parse.
@@ -3074,6 +3214,25 @@ pub enum Command {
         /// [`capability::SESSION_MODEL`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        /// It gets no tool that runs or changes anything ([`crate::fleet::claude::read_only`]). Only sent
+        /// to agents listing [`capability::ASSISTANTS`]: another would start one that can do all.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        read_only: bool,
+    },
+    /// Stop the session and see to it that it can only read from its next start on (`on`), or let it
+    /// work again and start it, with `say` as its next message.
+    ReadOnly {
+        session_id: String,
+        on: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        say: Option<String>,
+    },
+    /// Say what GitHub has of `project` that tells how work gets done there ([`Scan`]), with the
+    /// machine's own sign-in or that of `profile`.
+    Scan {
+        project: String,
+        #[serde(default)]
+        profile: String,
     },
     Stop {
         session_id: String,
@@ -3155,6 +3314,16 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shown: Option<Vec<super::dialog::Shown>>,
     },
+    /// Close the open question dialog `dialog` (the id of its call) as no longer needed, for the
+    /// reason `why`: the session goes on and reads that nobody answered. Only through the hook that
+    /// waits beside it. Refused with [`MOVED_ON`], [`ANSWERED_FIRST`], [`NO_HOOK`], [`OLD_HOOK`],
+    /// [`MAY_BE_ANSWERED`] or [`STOPPED_FOR_MOVE`]. Only for the assistant of the session's project, to
+    /// agents listing [`capability::CLOSE_DIALOGS`].
+    CloseDialog {
+        session_id: String,
+        dialog: String,
+        why: String,
+    },
     /// What the session's permission prompts ask that a hook waits beside ([`PermissionPrompt`]).
     /// Only sent for a view, to agents listing [`capability::PROMPT_ANSWERS`].
     Prompts {
@@ -3172,6 +3341,36 @@ pub enum Command {
         /// What the owner has to say to a no.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         words: Option<String>,
+    },
+    /// Ask GitHub, with one call, for the open pull requests of `project` (`owner/repo`), its latest
+    /// release, and whether `links` (pull requests and issues of any project) are closed.
+    Pulls {
+        project: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        links: Vec<String>,
+        /// Those of `links` for which it is also asked whether they are in their project's newest
+        /// release; agents without [`capability::LIST_CHECKS`] ignore it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        released: Vec<String>,
+        /// The profile whose GitHub sign-in is used where the machine has none.
+        profile: String,
+    },
+    /// Run a script that the owner approved for a check of an assistant's list, in the checkout of
+    /// `project`, and answer what it says ([`CheckSaid`]).
+    RunCheck {
+        /// Names this one run; the answer repeats it.
+        run: String,
+        /// `owner/repo`, or a folder in it.
+        project: String,
+        /// The profile whose GitHub sign-in the script gets.
+        profile: String,
+        script: String,
+        /// SHA-256 of `script`, as the owner approved it. Anything else isn't run.
+        digest: String,
+        /// The request (`R12`) and what it links: handed over as they are, never as a part of the script.
+        request: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        links: Vec<String>,
     },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn
@@ -3469,7 +3668,12 @@ impl Command {
     /// `RetiredJob` and `Unsupported`.
     pub fn capability(&self) -> Option<&'static str> {
         match self {
-            // First: agents that take it are newer than every other dispatch capability, and an
+            // Before all others: an agent without it would start a session that can do everything.
+            Command::Dispatch {
+                read_only: true, ..
+            } => Some(capability::ASSISTANTS),
+            Command::ReadOnly { .. } | Command::Scan { .. } => Some(capability::ASSISTANTS),
+            // Then this one: agents that take it are newer than every other dispatch capability, and an
             // older one would start the session on its default effort.
             Command::Dispatch {
                 effort: Some(_), ..
@@ -3499,9 +3703,12 @@ impl Command {
             Command::Reply { .. } => Some(capability::REPLY),
             Command::Answer { shown: Some(_), .. } => Some(capability::SHOWN_ANSWERS),
             Command::Answer { .. } => Some(capability::DIALOG_ANSWERS),
+            Command::CloseDialog { .. } => Some(capability::CLOSE_DIALOGS),
             Command::Prompts { .. } | Command::AnswerPrompt { .. } => {
                 Some(capability::PROMPT_ANSWERS)
             }
+            Command::Pulls { .. } => Some(capability::PULLS),
+            Command::RunCheck { .. } => Some(capability::LIST_CHECKS),
             Command::SetModel { .. } => Some(capability::SESSION_MODEL),
             Command::Tune { .. } => Some(capability::TUNE),
             Command::Respawn { .. } => Some(capability::RESPAWN),
@@ -3566,6 +3773,56 @@ impl CommandPoll {
     }
 }
 
+/// What GitHub has of a project, for the assistant that is set up for it. What others wrote there (titles,
+/// the start of an issue) is in it, for that session alone.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scan {
+    /// The main branch, and whether its rules ask for reviews or checks (`None`: not told).
+    pub branch: String,
+    pub reviews: Option<u64>,
+    pub checks: Vec<String>,
+    /// How pull requests may be merged: `squash`, `merge`, `rebase`.
+    pub merges: Vec<String>,
+    /// The last merged ones, the newest first.
+    pub merged: Vec<ScanItem>,
+    /// Open pull requests and issues, those that something was done on last first, and how many there are.
+    pub pulls: Vec<ScanItem>,
+    pub pulls_all: u64,
+    pub issues: Vec<ScanItem>,
+    pub issues_all: u64,
+    pub releases: Vec<ScanRelease>,
+}
+
+/// A pull request or issue in a [`Scan`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScanItem {
+    pub number: u64,
+    pub title: String,
+    /// The start of its text, for an open one.
+    pub text: String,
+    pub labels: Vec<String>,
+    /// Unix milliseconds.
+    pub opened_at: u64,
+    /// When it was merged, or something was last done on it.
+    pub at: u64,
+    /// For a pull request: `green`, `red`, `running` or `none`, its reviews, and its draft state.
+    pub checks: String,
+    pub reviews: u64,
+    pub draft: bool,
+    /// How many commits came after it was opened.
+    pub later_commits: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScanRelease {
+    pub name: String,
+    pub at: u64,
+    pub prerelease: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CommandResult {
@@ -3580,12 +3837,21 @@ pub struct CommandResult {
     /// bytes. Older agents send the whole file and leave it out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    /// [`Command::Scan`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan: Option<Scan>,
     /// [`Command::Peek`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peek: Option<pooltime_plugin::Peek>,
     /// [`Command::Prompts`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompts: Option<Vec<PermissionPrompt>>,
+    /// [`Command::Pulls`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pulls: Option<Pulls>,
+    /// [`Command::RunCheck`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckSaid>,
     /// [`Command::Transcript`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<super::transcript::TranscriptPage>,
@@ -4299,6 +4565,7 @@ mod tests {
             profiles: vec![],
             role: Some(MachineRole::Light),
             location: Some(MachineLocation::Local),
+            utc_offset: Some(-12_600),
             capacity: Some(5),
             repos: vec![Repo {
                 name: "app".into(),
@@ -4431,6 +4698,7 @@ mod tests {
                 clone: None,
                 folder: false,
                 effort: None,
+                read_only: false,
             },
             Command::Stop {
                 session_id: "s".into(),
@@ -4538,6 +4806,7 @@ mod tests {
             clone: None,
             folder: false,
             effort: None,
+            read_only: false,
         };
         assert_eq!(dispatch.capability(), Some("images"));
     }
@@ -4696,6 +4965,7 @@ mod tests {
             clone: None,
             folder: false,
             effort: None,
+            read_only: false,
         };
         assert_eq!(with_model.capability(), Some("model"));
     }
@@ -4787,6 +5057,7 @@ mod tests {
             clone: None,
             folder: false,
             effort: None,
+            read_only: false,
         };
         let v = serde_json::to_value(&cmd).unwrap();
         assert_eq!(v["client_ref"], "v1-1");
@@ -4861,6 +5132,7 @@ mod tests {
             clone: clone.map(Into::into),
             folder: false,
             effort: None,
+            read_only: false,
         };
         assert_eq!(cmd(Some("acme/app")).capability(), Some(capability::CLONE));
         assert_eq!(cmd(None).capability(), Some(capability::PROFILES));
@@ -4885,6 +5157,7 @@ mod tests {
             clone: None,
             folder: false,
             effort: None,
+            read_only: false,
         };
         assert_eq!(capability::PROFILES, "profiles");
         assert_eq!(

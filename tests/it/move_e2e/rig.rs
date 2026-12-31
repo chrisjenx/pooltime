@@ -392,6 +392,16 @@ impl Machine {
         assert!(self.cfg.prompts.answers);
     }
 
+    /// Its sessions are told messages from the agent's next start on, in a profile as `pooltime agent
+    /// setup` leaves it.
+    fn takes_messages(&mut self) {
+        self.cfg.peers.enabled = true;
+        let file = self.config.join("settings.json");
+        let mut v: Value = serde_json::from_str(&read(&file)).unwrap();
+        v["crossSessionInbound"] = json!("accept");
+        write(&file, &v.to_string());
+    }
+
     /// Stop the agent and wait until it is gone.
     pub fn stop(&mut self) {
         let r = self.running.take().expect("the agent runs");
@@ -576,12 +586,19 @@ pub struct Setup {
     /// The mini has its own clone of the repo (else it has none, and the origin is no GitHub
     /// project it could clone).
     pub mini_has_repo: bool,
+    /// The laptop takes messages for its sessions, and the server keeps assistants' lists.
+    pub messages: bool,
+    /// The mini takes them too, its checkout is one of `acme/shop`, and this build is its `pooltime`:
+    /// an assistant can be set up there.
+    pub assistant: bool,
 }
 
 impl Default for Setup {
     fn default() -> Self {
         Setup {
             mini_has_repo: true,
+            messages: false,
+            assistant: false,
         }
     }
 }
@@ -652,7 +669,10 @@ impl Rig {
         });
 
         let dir = Arc::new(tempfile::tempdir_in(&root).unwrap());
+        let db = dir.path().join("fleet.db");
         let settings = Settings {
+            fleet_db: setup.messages.then_some(db),
+            lists: setup.messages.then(Default::default),
             stale_after: Duration::from_secs(30),
             uploads: Some(UploadSettings::under(dir.path().join("uploads"))),
             moves_dir: Some(dir.path().to_path_buf()),
@@ -663,7 +683,7 @@ impl Rig {
             ..Settings::default()
         };
         let server = Server::start_with(dir, 0, settings);
-        let laptop = machine(
+        let mut laptop = machine(
             &server,
             &root,
             "laptop",
@@ -673,7 +693,7 @@ impl Rig {
             &fake,
         )
         .await;
-        let mini = machine(
+        let mut mini = machine(
             &server,
             &root,
             "mini-1",
@@ -683,6 +703,29 @@ impl Rig {
             &fake,
         )
         .await;
+        if setup.messages {
+            let exe = env!("CARGO_BIN_EXE_pooltime").into();
+            agent::peers::ProcessSpawner::run_with(exe);
+            laptop.takes_messages();
+            if setup.assistant {
+                mini.takes_messages();
+                let repo = mini.repo().to_path_buf();
+                let shop = "https://github.com/acme/shop.git";
+                git(&repo, &["remote", "set-url", "origin", shop]);
+                mini.trust(&repo);
+                // Claude Code trusts the server too, whose certificate is its own.
+                let file = mini.config.join("settings.json");
+                let mut v: Value = serde_json::from_str(&read(&file)).unwrap();
+                v["env"]["NODE_EXTRA_CA_CERTS"] = json!(mini.cfg.cert);
+                v["env"]["ENABLE_TOOL_SEARCH"] = json!("false");
+                write(&file, &v.to_string());
+                let bin = mini.home.join(".local/bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                let exe = env!("CARGO_BIN_EXE_pooltime");
+                std::os::unix::fs::symlink(exe, bin.join("pooltime")).unwrap();
+            }
+            pooltime::fleet::server::lists::spawn(&server.state);
+        }
         let view = View::new(&server).await;
         let mut rig = Rig {
             laptop,
@@ -712,10 +755,23 @@ impl Rig {
         rig
     }
 
+    /// The server's lists.
+    pub fn lists(&self) -> Arc<pooltime::fleet::server::lists::ListStore> {
+        self._server.state.lists.clone().unwrap()
+    }
+
     /// What the fleet's MCP server says to `call` from a session on the laptop.
     pub async fn mcp(&self, call: &Value) -> Value {
+        self.mcp_from("", call).await
+    }
+
+    /// The same, from the session `from`.
+    pub async fn mcp_from(&self, from: &str, call: &Value) -> Value {
         let path = format!("/fleet/v1/fleet-mcp/{}", &PROFILE[1..]);
-        let r = self.view.req_as(&self.laptop.cfg.token, "POST", &path);
+        let mut r = self.view.req_as(&self.laptop.cfg.token, "POST", &path);
+        if !from.is_empty() {
+            r = r.header(pooltime::fleet::proto::SESSION_HEADER, from);
+        }
         r.json(call).send().await.unwrap().json().await.unwrap()
     }
 

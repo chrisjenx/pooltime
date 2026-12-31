@@ -469,7 +469,7 @@ async fn a_failed_check_says_why_and_never_what_it_asked() {
         let r = Rig::new();
         let bin = r.f.root().join("bin/claude");
         match run {
-            Some(run) => std::fs::write(&bin, format!("#!/bin/sh\n{agents}\n{run}\n")).unwrap(),
+            Some(run) => crate::test_scripts::script(&bin, format!("#!/bin/sh\n{agents}\n{run}\n")),
             None => std::fs::remove_file(&bin).unwrap(),
         }
         let log = Log::default();

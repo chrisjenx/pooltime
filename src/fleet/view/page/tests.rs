@@ -343,7 +343,7 @@ fn day() -> Value {
         let one = |(i, v): (usize, &Value)| (format!("{letter}{}", i + 1), v.clone());
         Value::Object(all.iter().enumerate().map(one).collect())
     };
-    let old = json!({"text": "all of it", "at": NOW - 10 * DAY, "source": "imported"});
+    let old = json!({"text": "all of it", "at": NOW - 10 * DAY, "source": "typed"});
     json!({
         "id": "l1", "profile": "claude", "project": "o/shop", "machine": "mini-1", "rev": 5,
         "made_at": NOW - 30 * DAY, "now": NOW,
@@ -630,6 +630,18 @@ fn after_what_can_not_be_undone_enter_changes_it() {
     assert_eq!(p.page().open_question(), Some(&Key::Asked(4)));
 }
 
+/// Words that only a taken-over list's files say are the owner's are not shown as if they were seen.
+#[test]
+fn words_from_a_list_before_say_so() {
+    let mut now = day();
+    now["messages"]["M1"]["source"] = json!("imported");
+    let mut p = Page_::open(&now, (104, 60));
+    p.quick(KeyCode::Esc);
+    p.app.lists.page.as_mut().unwrap().at = Spot::Request(8);
+    p.key(KeyCode::Enter);
+    p.has("You, in the list before: “people should be able to use two coupons at once");
+}
+
 /// While it stands open here, it was answered in the app, or its asker needs it no longer.
 #[test]
 fn a_question_that_is_settled_elsewhere_closes() {
@@ -864,6 +876,58 @@ fn the_chat_and_the_sessions_open_and_the_page_is_still_there() {
     (s.info.state, s.info.status) = (SessionState::Working, Some(SessionStatus::Busy));
     p.app.set_snapshot(now);
     p.has("– images wants your permission  no longer waits for you");
+}
+
+/// A session's own question that the assistant closed: in its row while the owner is here, and else since
+/// they were last here, with who closed it and why.
+#[test]
+fn a_question_that_the_assistant_closed_says_who_and_why() {
+    let asks = |waits: bool| {
+        let mut f = fleet();
+        let s = f.sessions.iter_mut().find(|s| s.info.job_id == "login");
+        let s = &mut s.unwrap().info;
+        if waits {
+            (s.state, s.status) = (SessionState::Blocked, Some(SessionStatus::Waiting));
+            s.needs = Some("answer: Keep the old form?".into());
+        }
+        f
+    };
+    let closed = |sure: bool, ago: u64| {
+        json!([{"session": "s-login", "name": "Shop: login", "dialog": "t1", "sure": sure,
+            "asked": "Keep the old form?", "why": "the form was dropped", "at": NOW - ago}])
+    };
+    let by = "closed by the assistant, no longer needed: the form was dropped";
+    let mut p = Page_::open(&day(), (104, 60));
+    p.app.set_snapshot(asks(true));
+    p.hasnt("closed by the assistant");
+    p.app.set_snapshot(asks(false));
+    let mut now = day();
+    now["closed"] = closed(true, 0);
+    p.come(&now);
+    p.has(by);
+    p.hasnt("no longer waits for you");
+    let screen = p.screen();
+    assert_eq!(
+        screen.matches("closed by the assistant").count(),
+        1,
+        "{screen}"
+    );
+
+    // They come later.
+    now["closed"] = closed(true, MINUTE);
+    now["about"]["left_at"] = json!(NOW - HOUR);
+    let mut p = Page_::open(&now, (104, 60));
+    p.has("– Keep the old form?");
+    p.has(by);
+    now["closed"] = closed(false, MINUTE);
+    let mut p = Page_::open(&now, (104, 60));
+    p.has(
+        "the assistant tried to close it as no longer needed; nobody confirmed that: the form was",
+    );
+    // They were here since.
+    now["about"]["left_at"] = json!(NOW);
+    let mut p = Page_::open(&now, (104, 60));
+    p.hasnt("closed by the assistant");
 }
 
 #[test]

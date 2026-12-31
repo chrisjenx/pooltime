@@ -32,6 +32,7 @@ const SETTLES: Duration = Duration::from_secs(10);
 /// A dialog as its session's machine showed it, and how far the owner got with it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Asks {
+    session: String,
     questions: Vec<Question>,
     steps: Vec<Step>,
     /// The question that is open.
@@ -118,7 +119,7 @@ fn title_of(text: &str) -> (String, String) {
 }
 
 impl Asks {
-    fn new(questions: Vec<Question>, here: bool) -> Asks {
+    fn new(session: &str, questions: Vec<Question>, here: bool) -> Asks {
         let apart = |q: &Question| {
             let mut seen = BTreeSet::new();
             let one = |l: &str| !l.trim().is_empty() && seen.insert(l.to_owned());
@@ -127,12 +128,18 @@ impl Asks {
         // A preview is a picture of its own beside the options, which has no place here.
         let whole = |q: &Question| q.options.iter().all(|o| o.preview.is_none());
         Asks {
+            session: session.to_owned(),
             only_there: !distinct(&questions) || !questions.iter().all(|q| apart(q) && whole(q)),
             steps: vec![Step::default(); questions.len()],
             questions,
             step: 0,
             here,
         }
+    }
+
+    /// Its first question, as far as that tells one dialog from another.
+    fn first(&self) -> String {
+        plain(&self.questions[0].question)
     }
 
     /// Whether it can be answered on the page.
@@ -211,6 +218,8 @@ impl Asks {
             answer: None,
             taken_at: None,
             settled_at: None,
+            areas: Default::default(),
+            rule: None,
             settled: None,
             more: Map::new(),
         }
@@ -274,13 +283,15 @@ impl Asks {
         s.began.clone()
     }
 
-    /// Everything the owner wrote in it, but for what is begun in the open question.
-    pub fn written(&self) -> Vec<String> {
+    /// Everything the owner wrote in it. With `own`, what stands in the open question now is known.
+    pub fn written(&self, own: bool) -> Vec<String> {
         let one = |s: &Step| {
             let given = s.given.as_ref().and_then(|g| g.words.clone());
             given.or_else(|| Some(s.draft.clone()).filter(|d| !d.is_empty()))
         };
-        self.steps.iter().filter_map(one).collect()
+        let all = self.steps.iter().enumerate();
+        let all = all.filter(|(i, _)| !own || *i != self.step);
+        all.filter_map(|(_, s)| one(s)).collect()
     }
 
     /// Whether something was picked or written in it.
@@ -346,12 +357,25 @@ pub fn tried_again(e: &anyhow::Error) -> Option<bool> {
     }
 }
 
+/// Whether the dialog that `s` is listed with starts with the question `first`.
+fn asks_first(s: &FleetSession, first: &str) -> bool {
+    let listed = s.info.asked.as_ref().map(|a| plain(&a.text));
+    // The list has only the start of a long one.
+    listed.is_some_and(|l| !l.is_empty() && first.starts_with(l.trim_end_matches('…')))
+}
+
 impl Lists {
-    /// What session waited for at `key` is answered.
-    fn answered(&mut self, key: &Key, now: Instant) {
-        self.just.retain(|_, at| within(Some(*at), now, SETTLES));
+    /// What session waited for at `key` is answered; `asks`: the dialog it was.
+    fn answered(&mut self, key: &Key, asks: Option<&Asks>, now: Instant) {
+        self.just
+            .retain(|_, (at, _)| within(Some(*at), now, SETTLES));
         if let Some(s) = key.session() {
-            self.just.insert(s.to_owned(), now);
+            // Only one without an id of its own may be listed by another one after that.
+            let first = match key {
+                Key::Dialog(_, id) if is_stand_in(id) => asks.map(Asks::first),
+                _ => None,
+            };
+            self.just.insert(s.to_owned(), (now, first));
         }
     }
 }
@@ -373,11 +397,16 @@ impl App {
         let mut all: Vec<Key> = hooks.map(|p| Key::Prompt(id(), p.clone())).collect();
         all.extend(Self::dialog_of(s).map(|d| Key::Dialog(id(), d.clone())));
         // It may say for a moment longer that it waits for what was just answered.
-        let just = self.lists.just.get(&s.info.session_id);
-        if all.is_empty() && !within(just.copied(), Instant::now(), SETTLES) {
+        if all.is_empty() && self.just_answered(s).is_none() {
             all.push(Key::Session(id()));
         }
         all
+    }
+
+    /// That `s` was answered here just now, with the first question of a dialog that had no id of its own.
+    fn just_answered(&self, s: &FleetSession) -> Option<&Option<String>> {
+        let (at, first) = self.lists.just.get(&s.info.session_id)?;
+        within(Some(*at), Instant::now(), SETTLES).then_some(first)
     }
 
     /// Whether what `key` is of a session waits for the owner.
@@ -391,7 +420,9 @@ impl App {
             Key::Prompt(_, id) => self.ask_waits(s, id),
             Key::Dialog(_, id) => {
                 let given = self.lists.given.contains(id) || self.held(key).is_some();
-                !given && Self::dialog_of(s) == Some(id)
+                let just = self.just_answered(s).and_then(|j| j.as_ref());
+                let same = just.is_some_and(|first| asks_first(s, first));
+                !given && !same && Self::dialog_of(s) == Some(id)
             }
             Key::Session(_) => self.asked_of(s).contains(key),
         }
@@ -436,7 +467,9 @@ impl App {
             let s = data::session(self, k.session()?)?;
             let q = s.info.question.clone()?;
             match &k {
-                Key::Dialog(_, id) if *id == q.tool_use_id => Some((id.clone(), q.questions)),
+                Key::Dialog(s, id) if *id == q.tool_use_id => {
+                    Some((id.clone(), Asks::new(s, q.questions, true)))
+                }
                 _ => None,
             }
         });
@@ -456,12 +489,76 @@ impl App {
                 a.here = here;
             }
         }
-        if let Some((id, questions)) = known.filter(|(id, _)| !p.words.asks.contains_key(id)) {
+        if let Some((id, asks)) = known.filter(|(id, _)| !p.words.asks.contains_key(id)) {
             // Its choices came up only now.
             if matches!(p.open_question(), Some(Key::Dialog(_, open)) if *open == id) {
                 p.came_up = Some(Instant::now());
             }
-            p.words.asks.insert(id, Asks::new(questions, true));
+            p.words.asks.insert(id, asks);
+        }
+    }
+
+    /// The dialogs that an answer was begun for on a list's page, or is held.
+    pub(in crate::fleet::view) fn page_begun(&self) -> HashSet<String> {
+        let page = self.lists.page.as_ref();
+        let words = self.lists.words.values().chain(page.map(|p| &p.words));
+        let id = |k: &Key| match k {
+            Key::Dialog(_, id) => Some(id.clone()),
+            _ => None,
+        };
+        let mut all: HashSet<String> = HashSet::new();
+        for w in words {
+            let picked = w.asks.iter().filter(|(_, a)| a.begun_any());
+            all.extend(picked.map(|(id, _)| id.clone()));
+            let own = w.own.iter().filter(|(_, i)| !i.is_empty());
+            all.extend(own.filter_map(|(k, _)| id(k)));
+        }
+        all.extend(self.lists.held.iter().filter_map(|h| id(&h.key)));
+        if let Some(Spot::Choice(k, _)) = page.map(|p| &p.at) {
+            all.extend(id(k));
+        }
+        all
+    }
+
+    /// Dialogs that go by another id by now: their calls were written meanwhile, and until then an id of
+    /// pooltime's own stood in. All that was begun or is held goes on under the new one.
+    pub(super) fn dialogs_renamed(&mut self) {
+        let page = self.lists.page.as_ref();
+        let words = self.lists.words.values().chain(page.map(|p| &p.words));
+        let begun = words.flat_map(|w| &w.asks);
+        let begun = begun.map(|(id, a)| (a.session.clone(), id.clone(), a.first()));
+        let held = self.lists.held.iter().filter_map(|h| match &h.key {
+            Key::Dialog(s, id) => Some((s.clone(), id.clone(), h.asks.as_ref()?.first())),
+            _ => None,
+        });
+        // One that nobody read yet has only its row; one that has its answer stays what it was.
+        let waits = |p: &'_ super::Page, r: &super::Row| !p.told.contains_key(&r.key);
+        let rows = page
+            .into_iter()
+            .flat_map(|p| p.rows.iter().filter(move |r| waits(p, r)));
+        let rows = rows.filter_map(|r| match &r.key {
+            Key::Dialog(s, id) => Some((s.clone(), id.clone(), r.title.clone())),
+            _ => None,
+        });
+        let mut all: Vec<_> = begun.chain(held).chain(rows).collect();
+        all.retain(|(_, id, _)| is_stand_in(id) && !self.dialog_listed(id));
+        for (session, was, first) in all {
+            let s = data::session(self, &session).filter(|s| asks_first(s, &first));
+            let id = s.and_then(Self::dialog_of).filter(|id| !is_stand_in(id));
+            let Some(id) = id.cloned() else {
+                continue;
+            };
+            let (old, new) = (Key::Dialog(session.clone(), was), Key::Dialog(session, id));
+            for h in self.lists.held.iter_mut().filter(|h| h.key == old) {
+                h.key = new.clone();
+            }
+            self.lists
+                .words
+                .values_mut()
+                .for_each(|w| w.goes_by(&old, &new));
+            if let Some(p) = &mut self.lists.page {
+                p.goes_by(&old, &new);
+            }
         }
     }
 
@@ -543,7 +640,7 @@ impl App {
                 if p.words.asks.contains_key(id) {
                     return;
                 }
-                let asks = Asks::new(q.questions, here);
+                let asks = Asks::new(session, q.questions, here);
                 p.words.asks.insert(id.to_owned(), asks);
                 // It came up only now.
                 if p.open_question() == Some(&key) {
@@ -657,7 +754,7 @@ impl App {
             return;
         };
         let text = h.reply.as_ref().map_or(String::new(), |r| r.text.clone());
-        self.lists.answered(&h.key, now);
+        self.lists.answered(&h.key, h.asks.as_ref(), now);
         let open = self.lists.page.as_ref().is_some_and(|p| p.list == s.list);
         let told = match came {
             Came::Taken => {
@@ -682,10 +779,10 @@ impl App {
                     .into_iter()
                     .collect::<Vec<_>>();
                 if let Some(a) = words.asks.get_mut(&id) {
-                    let more = a.written().into_iter().filter(|w| !kept.contains(w));
+                    let more = a.written(!kept.is_empty()).into_iter();
                     let more: Vec<String> = more.collect();
                     kept.extend(more);
-                    *a = Asks::new(std::mem::take(&mut a.questions), true);
+                    *a = Asks::new(&a.session.clone(), std::mem::take(&mut a.questions), true);
                     // The same again would be refused again.
                     a.only_there = true;
                 }
@@ -781,7 +878,7 @@ impl App {
         };
         let key = Key::Prompt(a.session.clone(), a.id.clone());
         if !still {
-            self.lists.answered(&key, Instant::now());
+            self.lists.answered(&key, None, Instant::now());
         }
         let name = data::session(self, &a.session).map(|s| plain(&s.info.name));
         let words = self.words_of(&sent.list);

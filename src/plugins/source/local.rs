@@ -329,22 +329,19 @@ impl Source for LocalSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A fake `claude` answering `agents --json --all` with one blocked session.
     fn fake_claude(dir: &Path) -> ClaudeCli {
         let script = dir.join("claude");
         let agents = r#"[{"id":"job1","sessionId":"s1","name":"fix tests","cwd":"/tmp","state":"blocked","status":"waiting","needs":"pick one"}]"#;
-        std::fs::write(
+        crate::test_scripts::script(
             &script,
             format!(
                 "#!/bin/sh\nif [ \"$1\" = agents ]; then echo '{agents}'; exit 0; fi\n\
                  echo \"$@\" >> \"{}\"\n",
                 dir.join("calls").display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut cli = ClaudeCli::new(vec![script.to_string_lossy().into_owned()]);
         cli.config_dir = Some(dir.join("cfg"));
         cli

@@ -334,7 +334,7 @@ async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
 
     let v = f.join(Role::View, "owner").await;
     let list = a_list(&f, &v).await;
-    let ask = json!({"text": "Show the old price?", "kind": "look",
+    let ask = json!({"text": "Show the old price?", "kind": "look", "areas": {},
         "options": [{"label": "Yes"}, {"label": "Only in the sale"}]});
     tool(&f, &m, "list_ask", ask).await;
 

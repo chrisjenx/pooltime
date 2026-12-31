@@ -25,6 +25,7 @@ pub mod setup;
 pub mod ssh;
 pub mod status;
 pub mod statusline;
+pub mod take_over;
 pub mod transfer;
 pub mod unlock;
 pub mod update;

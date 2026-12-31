@@ -132,6 +132,21 @@ impl ClaudeCli {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<Dispatched> {
+        self.dispatch_as(repo_dir, name, prompt, model, effort, None)
+            .await
+    }
+
+    /// [`Self::dispatch_with_model`], with the flags of one that can only read
+    /// ([`super::read_only::flags`]) when given.
+    pub async fn dispatch_as(
+        &self,
+        repo_dir: &Path,
+        name: &str,
+        prompt: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        read_only: Option<Vec<String>>,
+    ) -> Result<Dispatched> {
         let name = format!("--name={}", dispatch_name(name));
         if prompt.trim().is_empty() {
             bail!("a prompt cannot be empty");
@@ -155,7 +170,11 @@ impl ClaudeCli {
             }
             args.push(e);
         }
-        args.extend([APPROVE_PROJECT_MCP, "--", prompt]);
+        match &read_only {
+            Some(only) => args.extend(only.iter().map(String::as_str)),
+            None => args.push(APPROVE_PROJECT_MCP),
+        }
+        args.extend(["--", prompt]);
         let out = self.run(&args, Some(repo_dir)).await?;
         let Some(job_id) = parse_backgrounded(&out) else {
             bail!("could not find the job id in claude --bg output");
@@ -718,6 +737,15 @@ impl ClaudeCli {
     /// that runs, or is being restarted already, is left alone. `None` when there is none to wake:
     /// no job here is that session, or a move has it stopped (waking it would leave two copies).
     pub async fn wake_session(&self, session_id: &str) -> Result<Option<Woken>> {
+        self.wake(session_id, false).await
+    }
+
+    /// [`ClaudeCli::wake_session`], but not one that somebody stopped: fails for that.
+    pub async fn wake_unless_stopped(&self, session_id: &str) -> Result<Option<Woken>> {
+        self.wake(session_id, true).await
+    }
+
+    async fn wake(&self, session_id: &str, unless_stopped: bool) -> Result<Option<Woken>> {
         let key = self.canonical_id(session_id).await;
         let moved = || super::lock::refuse_reply_if_stopped(&[session_id, &key]).is_err();
         if moved() {
@@ -747,6 +775,11 @@ impl ClaudeCli {
         };
         if running {
             return Ok(Some(woken));
+        }
+        // Its file says so from the moment it was stopped, and nothing changes that under the lock.
+        let job = super::state::read(&self.resolved_config_dir(), &job_id);
+        if unless_stopped && job.and_then(|j| j.state).as_deref() == Some("stopped") {
+            bail!("{STAYS_STOPPED}");
         }
         let (cli, job) = (self.clone(), job_id);
         let started = std::time::Instant::now();
@@ -790,6 +823,9 @@ impl ClaudeCli {
         }
     }
 }
+
+/// Why pooltime's own words don't start a session.
+pub const STAYS_STOPPED: &str = "it was stopped, and only its user starts it again";
 
 /// Longest session name accepted, in characters.
 pub const MAX_NAME: usize = 200;
@@ -1524,6 +1560,30 @@ esac
         drop(turn);
         assert!(!held.starting());
         assert_eq!(respawns(&fake), 1);
+    }
+
+    /// A killed one is `failed` and one that was put to sleep stays as it was; `stopped` is only what
+    /// somebody stopped.
+    #[tokio::test]
+    async fn pooltimes_own_words_start_any_session_but_a_stopped_one() {
+        let fake = Fake::new();
+        let sid = "e32fa35d-7793-2222-3333-444444444444";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        for state in ["stopped", "failed", "done", "working", "blocked"] {
+            let json = format!(r#"{{"sessionId":"{sid}","state":"{state}"}}"#);
+            std::fs::write(job.join("state.json"), json).unwrap();
+            let was = fake.calls().len();
+            let got = fake.cli().wake_unless_stopped(sid).await;
+            assert_eq!(got.is_err(), state == "stopped", "{state}");
+            if let Ok(woken) = got {
+                let restart = woken.unwrap().restart.take();
+                restart.unwrap().await.unwrap().unwrap();
+            }
+            let new = fake.calls().split_off(was);
+            let started = new.iter().any(|c| c.contains("|respawn "));
+            assert_eq!(started, state != "stopped", "{state}");
+        }
     }
 
     #[tokio::test]

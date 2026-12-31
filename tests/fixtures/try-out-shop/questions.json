@@ -1,0 +1,233 @@
+[
+ {
+  "id": "Q1",
+  "text": "Take this green?",
+  "options": [
+   "Yes, this one",
+   "Darker"
+  ],
+  "pick": 1,
+  "why": "It is the logo's.",
+  "for": "R1",
+  "who": "assistant",
+  "key": null,
+  "detail": "",
+  "open": false,
+  "at": 1798002760,
+  "answer": "Yes, this one",
+  "kind": "look",
+  "about_it": null,
+  "page": {
+   "path": "~/git/shop/.scratch/show/Q1/index.html",
+   "shown": [],
+   "items": [
+    {
+     "session": "Shop: cart",
+     "machine": "mini",
+     "path": "~/git/shop/.scratch/green.png",
+     "caption": "the button"
+    }
+   ]
+  },
+  "answered_at": 1798002820,
+  "given": true
+ },
+ {
+  "id": "Q2",
+  "text": "Where does the old price go?",
+  "options": [
+   "Above",
+   "Beside"
+  ],
+  "pick": null,
+  "why": "",
+  "for": "R2",
+  "who": "assistant",
+  "key": null,
+  "detail": "",
+  "open": false,
+  "at": 1798003360,
+  "answer": "beside it, but smaller",
+  "kind": "look",
+  "about_it": null,
+  "answered_at": 1798003480,
+  "given": true
+ },
+ {
+  "id": "Q3",
+  "text": "Run the migration now?",
+  "options": [
+   "Yes",
+   "No"
+  ],
+  "pick": null,
+  "why": "",
+  "for": null,
+  "who": "Shop: cart",
+  "key": "5e550001-0000-4000-8000-000000000001:toolu_01AAA:0",
+  "detail": "",
+  "open": false,
+  "at": 1798003540,
+  "answer": "No",
+  "about_it": {
+   "wrote": "",
+   "items": []
+  },
+  "told": [
+   {
+    "label": "Yes",
+    "description": "takes a minute"
+   },
+   {
+    "label": "No",
+    "description": ""
+   }
+  ],
+  "answered_at": 1798003600,
+  "given": true
+ },
+ {
+  "id": "Q4",
+  "text": "May I decide this myself from now on? A colour that is in the logo needs no look",
+  "options": [
+   "Yes, decide it",
+   "No, keep asking"
+  ],
+  "pick": 1,
+  "why": "From your answers: Q1",
+  "for": null,
+  "who": "assistant",
+  "key": null,
+  "detail": "",
+  "open": false,
+  "at": 1798003660,
+  "answer": "Yes, decide it",
+  "rule": "A colour that is in the logo needs no look",
+  "kind": "look",
+  "about_it": null,
+  "answered_at": 1798003720,
+  "given": true
+ },
+ {
+  "id": "Q5",
+  "text": "May I decide this myself from now on? Say Buy, never Purchase",
+  "options": [
+   "Yes, decide it",
+   "No, keep asking"
+  ],
+  "pick": 1,
+  "why": "From your answers: Q1",
+  "for": null,
+  "who": "assistant",
+  "key": null,
+  "detail": "",
+  "open": false,
+  "at": 1798003840,
+  "answer": "Yes, decide it",
+  "rule": "Say Buy, never Purchase",
+  "kind": "wording",
+  "about_it": null,
+  "answered_at": 1798003900,
+  "given": true
+ },
+ {
+  "id": "Q6",
+  "text": "May I decide this myself from now on? Merge on Fridays too",
+  "options": [
+   "Yes, decide it",
+   "No, keep asking"
+  ],
+  "pick": 1,
+  "why": "From your answers: Q1",
+  "for": null,
+  "who": "assistant",
+  "key": null,
+  "detail": "",
+  "open": false,
+  "at": 1798004020,
+  "answer": "Yes, decide it",
+  "rule": "Merge on Fridays too",
+  "kind": "merge",
+  "about_it": null,
+  "answered_at": 1798004080,
+  "given": true
+ },
+ {
+  "id": "Q7",
+  "text": "Send the letter to everybody?",
+  "options": [
+   "Yes",
+   "Only to customers"
+  ],
+  "pick": 2,
+  "why": "The others never asked for it.",
+  "for": "R5",
+  "who": "assistant",
+  "key": null,
+  "detail": "",
+  "open": true,
+  "at": 1798004260,
+  "answer": null,
+  "kind": "send",
+  "about_it": null
+ },
+ {
+  "id": "Q8",
+  "text": "Which phone do you test with?",
+  "options": [
+   "Android",
+   "iPhone"
+  ],
+  "pick": null,
+  "why": "",
+  "for": null,
+  "who": "Shop: search, mobile",
+  "key": "5e550002-0000-4000-8000-000000000002:toolu_01BBB:0",
+  "detail": "",
+  "open": true,
+  "at": 1798004320,
+  "answer": null,
+  "about_it": {
+   "wrote": "",
+   "items": []
+  }
+ },
+ {
+  "id": "Q9",
+  "text": "May I decide this myself from now on? Small fixes go out at once",
+  "options": [
+   "Yes, decide it",
+   "No, keep asking"
+  ],
+  "pick": 1,
+  "why": "",
+  "for": null,
+  "who": "assistant",
+  "key": null,
+  "detail": "",
+  "open": true,
+  "at": 1798004380,
+  "answer": null,
+  "rule": "Small fixes go out at once",
+  "kind": "release",
+  "about_it": null
+ },
+ {
+  "id": "Q10",
+  "text": "Is the shop closed on Monday?",
+  "options": [],
+  "pick": null,
+  "why": "",
+  "for": null,
+  "who": "assistant",
+  "key": null,
+  "detail": "",
+  "open": false,
+  "at": 1798004440,
+  "answer": null,
+  "kind": "other",
+  "about_it": null,
+  "settled": "you said so in the chat",
+  "answered_at": 1798004500
+ }
+]

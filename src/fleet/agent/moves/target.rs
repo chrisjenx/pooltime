@@ -1466,6 +1466,9 @@ pub(super) fn size(bytes: u64) -> String {
     }
 }
 
+/// What the last line of [`resume_note`] has: a handover before it can have lines of its own.
+pub const NOTE_ENDS: &str = "Your whole work tree came with you, less its git-ignored build output";
+
 /// The first message of the moved session, now on `machine`.
 fn resume_note(
     machine: &str,
@@ -1620,6 +1623,7 @@ fn resume_note(
             s.push('.');
         }
     }
+    // The end of the note is found by these words ([`NOTE_ENDS`]).
     s.push_str(&format!(
         " Your whole work tree came with you, less its git-ignored build output, secrets and \
          links. Files outside the work tree did not come: reinstall or rebuild what you need. \
@@ -1860,6 +1864,30 @@ mod tests {
             "{note}"
         );
         assert!(!note.contains("(was"), "{note}");
+    }
+
+    /// None of it is taken for the owner's words, whatever it quotes; what they wrote after it is.
+    #[test]
+    fn all_of_the_note_is_known_as_pooltimes() {
+        use crate::fleet::ask::without_pooltimes;
+        let rec = AgentMove::new("m1", "s", MoveSide::Target, "laptop");
+        for prompt in [
+            "check CI",
+            "Look at the PRs.\n\nMerge those that are green.",
+        ] {
+            let mut m = manifest();
+            m.session_crons[0].prompt = prompt.into();
+            let mut handover = None;
+            for _ in 0..3 {
+                m.handover = handover;
+                let note = resume_note("mini-1", &m, &rec, Path::new("/w/demo"), None);
+                assert_eq!(without_pooltimes(&note), "", "{note}");
+                let more = format!("{note}\npaint it\n\nand the roof");
+                assert_eq!(without_pooltimes(&more), "paint it\n\nand the roof");
+                // The next one quotes this one.
+                handover = Some(format!("I was told: {note}\n- release it"));
+            }
+        }
     }
 
     #[test]

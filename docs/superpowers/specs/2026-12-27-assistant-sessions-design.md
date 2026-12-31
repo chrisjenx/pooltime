@@ -943,7 +943,8 @@ The two assistants go on with today's tools until the part that replaces each of
    job, pull requests and compactions, shows the job and the pull requests in the session list (drawn and approved first), and
    wakes the assistant, also one that is asleep or whose process ended, but never one that the owner turned off. The rest of what
    the collector does moves too: pull requests that stand still, sessions without their tag. Following the machines needs nothing,
-   the server knows them. With it a way to close a dialog as no longer needed, clearly not as the owner's answer (#462).
+   the server knows them. With it a way to close a dialog as no longer needed, clearly not as the owner's answer (#462): built, see
+   "Closing a question that is over" in `docs/fleet.md`.
    - *Needs* part 2: news belongs to a request, and the owner's words from other sessions have to go somewhere.
    - *Done when* the collector is gone, and an assistant whose process was killed is back at the next news.
 5. **Set-up** (#658). Role, hooks, limits and the board for the phone ship with the pooltime plugin. The assistant scans the

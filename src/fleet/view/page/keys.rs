@@ -112,7 +112,7 @@ impl Page {
         let typed = self.typed().is_some();
         // A dialog's answers go together.
         let later = |k: &Key, or: String| match self.asks(k).is_some_and(Asks::more) {
-            true => say("all go after the last question", "then the next"),
+            true => say("sent after the last question", "then the next"),
             false => or,
         };
         match self.typing() {

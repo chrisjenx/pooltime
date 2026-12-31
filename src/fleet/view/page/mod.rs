@@ -27,7 +27,6 @@ use super::allow::Choice;
 use super::app::{within, Action, App};
 use super::input::Input;
 use super::model::RowId;
-use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::proto::{server_capability, FleetSession};
 use crate::fleet::retry;
 
@@ -244,7 +243,7 @@ pub struct Lists {
     /// The dialogs that are over for the owner, as long as the fleet's list still has them.
     given: HashSet<String>,
     /// The sessions that were answered here just now.
-    just: HashMap<String, Instant>,
+    just: HashMap<String, (Instant, Option<String>)>,
     /// The answers to prompts on their way, by the prompt's id.
     prompts: HashMap<String, Pressed>,
 }
@@ -430,7 +429,7 @@ impl Page {
     }
 
     /// The dialog that went by `was` is `key`, with all that was begun in it.
-    fn goes_by(&mut self, was: &Key, key: &Key, (old, id): (&str, &str)) {
+    fn goes_by(&mut self, was: &Key, key: &Key) {
         let of = |s: &mut Spot| match s {
             Spot::Question(k)
             | Spot::Pictures(k)
@@ -458,12 +457,10 @@ impl Page {
         if self.all.remove(was) {
             self.all.insert(key.clone());
         }
-        if let Some(own) = self.words.own.remove(was) {
-            self.words.own.insert(key.clone(), own);
+        for r in self.rows.iter_mut().filter(|r| r.key == *was) {
+            r.key = key.clone();
         }
-        if let Some(asks) = self.words.asks.remove(old) {
-            self.words.asks.insert(id.to_owned(), asks);
-        }
+        self.words.goes_by(was, key);
     }
 
     fn asks_mut(&mut self, key: &Key) -> Option<&mut Asks> {
@@ -660,6 +657,7 @@ impl App {
 
     /// The fleet or the list changed: questions that are new get a row, below the others.
     pub(super) fn page_sync(&mut self) {
+        self.dialogs_renamed();
         let Some(p) = &self.lists.page else {
             return;
         };
@@ -674,13 +672,6 @@ impl App {
                 let mut its = now.iter().filter(|q| q.key.session() == Some(id));
                 its.next().map(|q| q.key.clone())
             }
-            // Its call was written meanwhile, which gives the same dialog another id.
-            Key::Dialog(s, old) if is_stand_in(old) && !now.iter().any(|q| q.key == r.key) => {
-                let same =
-                    |q: &&Row| matches!(&q.key, Key::Dialog(of, id) if of == s && !is_stand_in(id));
-                let its = now.iter().find(|q| same(q) && q.title == r.title);
-                its.map(|q| q.key.clone())
-            }
             _ => None,
         };
         let known: Vec<(usize, Key)> = (p.rows.iter().enumerate())
@@ -689,14 +680,6 @@ impl App {
             .collect();
         for (i, key) in known {
             let was = std::mem::replace(&mut p.rows[i].key, key.clone());
-            if let (Key::Dialog(_, old), Key::Dialog(_, id)) = (&was, &key) {
-                p.goes_by(&was, &key, (old, id));
-                let mut held = self.lists.held.iter_mut();
-                if let Some(h) = held.find(|h| h.key == was) {
-                    h.key = key;
-                }
-                continue;
-            }
             if p.open_question() == Some(&was) {
                 p.open = Some(Open::Question(key.clone()));
                 p.came_up = Some(Instant::now());
@@ -725,7 +708,7 @@ impl App {
             .map(|(k, _)| k.clone())
             .collect();
         for r in &p.rows {
-            let wrote = p.asks(&r.key).is_some_and(|a| !a.written().is_empty());
+            let wrote = p.asks(&r.key).is_some_and(|a| !a.written(false).is_empty());
             if wrote && !kept.contains(&r.key) {
                 kept.push(r.key.clone());
             }
@@ -747,8 +730,7 @@ impl App {
             let of = |k: &&Key| matches!(k, Key::Dialog(_, d) if *d == id);
             let key = p.words.own.keys().find(of).cloned();
             let own = key.and_then(|k| p.words.own.remove(&k)).map(|i| i.text);
-            let all = p.words.asks.remove(&id).map_or(Vec::new(), |a| a.written());
-            left.push(once(all, own));
+            left.push(all_of(p.words.asks.remove(&id), own));
         }
         if let Some(key) = closes {
             if draw::open_of(&p.at) == p.open {
@@ -763,7 +745,7 @@ impl App {
                 Key::Dialog(_, id) => p.words.asks.remove(id),
                 _ => None,
             };
-            left.push(once(asks.map_or(Vec::new(), |a| a.written()), own));
+            left.push(all_of(asks, own));
         }
         left.retain(|t| !t.is_empty());
         for text in &left {
@@ -1158,13 +1140,25 @@ pub(super) fn not_taken(e: &anyhow::Error) -> Option<String> {
 }
 
 impl Words {
+    /// See [`Page::goes_by`].
+    fn goes_by(&mut self, was: &Key, key: &Key) {
+        if let Some(own) = self.own.remove(was) {
+            self.own.insert(key.clone(), own);
+        }
+        if let (Key::Dialog(_, old), Key::Dialog(_, id)) = (was, key) {
+            if let Some(asks) = self.asks.remove(old) {
+                self.asks.insert(id.clone(), asks);
+            }
+        }
+    }
+
     /// Nothing is written there, nor on its way.
     fn none(&self, open: impl Fn(&str) -> bool) -> bool {
         let mut all = self.own.values().chain(self.tell.values());
         // What was only picked in a dialog that is over is of no use any more.
         let kept = |(id, a): (&String, &Asks)| match open(id) {
             true => a.begun_any(),
-            false => !a.written().is_empty(),
+            false => !a.written(false).is_empty(),
         };
         let picked = self.asks.iter().any(kept);
         self.field.is_empty() && self.said.is_empty() && !picked && all.all(Input::is_empty)
@@ -1201,9 +1195,10 @@ impl Words {
     }
 }
 
-/// All that was written in a dialog, each text once.
-fn once(mut all: Vec<String>, own: Option<String>) -> String {
-    let own = own.filter(|t| !t.is_empty() && !all.contains(t));
+/// All that was written in a dialog, with `own` what stands in its open question.
+fn all_of(asks: Option<Asks>, own: Option<String>) -> String {
+    let own = own.filter(|t| !t.is_empty());
+    let mut all = asks.map_or(Vec::new(), |a| a.written(own.is_some()));
     all.extend(own);
     all.join("\n")
 }

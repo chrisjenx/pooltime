@@ -15,6 +15,7 @@ use super::super::news::cut;
 use super::super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
 use super::data::{self, Became, Place, Read};
 use super::{asked::Reading, Fold, Held, HeldState, Key, Page, Spot};
+use crate::fleet::list::closing::Closing;
 use crate::fleet::list::{By, Question, Running, Source};
 
 /// Under this many rows the questions beside the open one are one line, and the field has one rule.
@@ -97,6 +98,15 @@ pub fn ends(left: Vec<Span<'static>>, right: Vec<Span<'static>>, room: usize) ->
     out.push(Span::raw(" ".repeat(gap)));
     out.extend(right);
     Line::from(fit(out, room))
+}
+
+/// Who ended a session's question, and why.
+fn closed_by(c: &Closing) -> String {
+    let what = match c.sure {
+        true => "closed by the assistant, no longer needed",
+        false => "the assistant tried to close it as no longer needed; nobody confirmed that",
+    };
+    format!("{what}: {}", plain(&c.why))
 }
 
 pub struct Builder<'a> {
@@ -319,7 +329,10 @@ impl<'a> Builder<'a> {
         let pressed = given.is_some_and(|a| a.source == Source::Pressed);
         if held.is_none() && !pressed {
             // Not from a page like this one.
-            let how = format!("answered in its session: {answer}");
+            let how = match q.is_some_and(|q| q.imported()) {
+                true => format!("answered in the list before: {answer}"),
+                false => format!("answered in its session: {answer}"),
+            };
             let right = right(self);
             return self.ended(&spot, ("–", grey()), &r.title, (how, grey()), right, 0);
         }
@@ -403,6 +416,14 @@ impl<'a> Builder<'a> {
             };
             return self.ended(spot, sign, &r.title, (how, style), right, 0);
         }
+        let closing = match &r.key {
+            Key::Session(id) | Key::Dialog(id, _) => self.read.closing(id, r.at),
+            _ => None,
+        };
+        if let Some(c) = closing {
+            let how = (closed_by(c), grey());
+            return self.ended(spot, ("–", grey()), &r.title, how, right, 0);
+        }
         let s = r.key.session().and_then(|id| data::session(self.app, id));
         let how = match s.filter(|s| s.offline_since.is_some()) {
             Some(s) => format!("{} is offline", plain(&s.machine)),
@@ -460,7 +481,7 @@ impl<'a> Builder<'a> {
         let for_good = q.as_ref().is_some_and(|q| q.for_good);
         let place = match of {
             0 | 1 => String::new(),
-            of => format!("   {at} of {of}"),
+            of => format!("   question {at} of {of}"),
         };
         let beside = 4 + place.width() + width(&right).max(6);
         let mut title = wrap(name, self.width.saturating_sub(beside));
@@ -814,7 +835,18 @@ impl<'a> Builder<'a> {
             its.sort();
             its.into_iter().map(|(_, n)| n).collect()
         };
-        if !old.is_empty() || !went.is_empty() {
+        // One that stands among the questions says it there.
+        let stands = |c: &Closing| {
+            let its = |r: &super::Row| match &r.key {
+                Key::Session(id) | Key::Dialog(id, _) => *id == c.session,
+                _ => false,
+            };
+            let mut rows = self.page.rows.iter().filter(|r| its(r));
+            rows.any(|r| !self.app.waits(&r.key) && self.read.closing(&c.session, r.at) == Some(c))
+        };
+        let closed = self.read.closed.iter().filter(|c| c.at > since);
+        let closed: Vec<Closing> = closed.filter(|c| !stands(c)).cloned().collect();
+        if !old.is_empty() || !went.is_empty() || !closed.is_empty() {
             self.gap();
             let when = data::when(since, self.at, None);
             self.heading(Line::styled(format!("Since {when}"), bold()));
@@ -833,6 +865,9 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
+            for c in &closed {
+                self.closing(c);
+            }
             // What was decided without them (#659, part 4) has its place here.
         }
         if !new.is_empty() || !self.page.words.said.is_empty() {
@@ -846,6 +881,18 @@ impl<'a> Builder<'a> {
                 self.push(Line::styled("     ✻ on its way", grey()), None);
             }
         }
+    }
+
+    /// A session's question that the assistant closed: what it asked, and why it is over.
+    fn closing(&mut self, c: &Closing) {
+        let right = self.who(&self.read.short(&c.name), Some(c.at));
+        let left = vec![
+            Span::raw(" "),
+            Span::styled("–", grey()),
+            Span::styled(format!(" {}", plain(&c.asked)), Style::new()),
+        ];
+        self.push(ends(left, right, self.width), None);
+        self.text(&closed_by(c), 3, grey(), None);
     }
 
     fn quoted(&self, text: &str, about: Option<u64>) -> String {
@@ -1199,7 +1246,14 @@ impl<'a> Builder<'a> {
         let right = self.who("", Some(data::since(r)));
         self.push(ends(left, right, self.width), Some(head.clone()));
         let words = match &r.own {
-            None => format!("You: “{}”", r.words.trim()),
+            None => {
+                let from = r.from.and_then(|m| l.messages.get(&m));
+                let who = match from.map(|m| m.source) {
+                    Some(Source::Imported) => "You, in the list before",
+                    _ => "You",
+                };
+                format!("{who}: “{}”", r.words.trim())
+            }
             Some(why) => format!("The assistant found it: {}", why.trim()),
         };
         self.text(&words, 5, Style::new(), Some(head.clone()));
@@ -1231,7 +1285,11 @@ impl<'a> Builder<'a> {
             if let Some(a) = l.answered(q) {
                 let at = q.answer.as_ref().map_or(0, |a| a.at);
                 let day = data::day(at, self.at, None);
-                let text = format!("{} → {}: you, {day}", plain(&q.text), plain(&a));
+                let who = match q.imported() {
+                    true => "the list before says you",
+                    false => "you",
+                };
+                let text = format!("{} → {}: {who}, {day}", plain(&q.text), plain(&a));
                 self.text(&text, 5, grey(), Some(head.clone()));
             }
         }
@@ -1683,6 +1741,12 @@ pub fn trouble(app: &App, page: &Page, width: usize) -> Line<'static> {
 /// A rule over the whole width, with what is further down at its end.
 pub fn rule(width: usize, below: &str) -> Line<'static> {
     let dark = Style::new().fg(DARK_GREY);
+    // The first of it says the most.
+    let first = below.split(", ").next().unwrap_or_default();
+    let below = match below.width() + 8 > width {
+        true => first,
+        false => below,
+    };
     if below.is_empty() || below.width() + 8 > width {
         return Line::styled("─".repeat(width), dark);
     }
