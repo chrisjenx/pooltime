@@ -65,7 +65,7 @@ turned on fleet mode, which one machine is enough for.
 | 1 | Answers straight from pooltime (#509) | nothing | nothing to see yet, unless a session of theirs keeps a list of questions (a board): an answer to it on the phone then counts as theirs, also where the session asked in its text | medium |
 | 2 | The list in pooltime (#659) | 1 | nothing to see yet: this is where an assistant's list lives, so that it outlives a session and a machine | large |
 | 3 | The list's page in the view (#660) | 1, 2 | nothing to see yet: only somebody with an assistant has a page | large |
-| 4 | News from pooltime (#661) | 2 | what each session is for, and its pull requests, in the session list | medium |
+| 4 | News from pooltime (#661) | 2 | a session's pull requests in the session list, and what it is for once an assistant starts sessions | medium |
 | 5 | Set-up (#658) | 2, 3, 4 | **their first assistant**, on its page | medium |
 | 6 | Starts again on another machine (#576) | 2, 4, 5 | an assistant that outlives its machine; with one machine only: a fresh one in place of a conversation grown too long | medium |
 | 7 | The phone, and all assistants in one place (#662) | 2, 5 | what they asked for on the phone, and the questions of all their assistants together | medium |
@@ -330,13 +330,16 @@ session to do so. A question that comes again brings the earlier answer as its s
 word, and only when no question of that dialog lacks one. An answer that goes as a message isn't checked: there the exact words
 are only asked of the assistant.
 
-**Decided** (30 December, its limits are in #509) and being built: when the owner presses an answer in the view, the app or the list, pooltime delivers it, not the assistant:
-into the dialog where there is one, else as the owner's own next message to that session, with the question it answers. Only a
-real press or typed words may do that, never a model's tool call. It needs a security review first: who may send as the owner, a
-question whose text the assistant wrote, a session that has gone on meanwhile, and profiles kept apart. And for a press in the view:
-a session runs as the same user, so a program could use the view's token or `pooltime view reply` (#349); a reply from the command
-line has to be told apart from a press. Also wanted: a way to
-close a dialog as "no longer needed", clearly not as the owner's answer (#462).
+**Decided** (30 December), and being built with #509: when the owner presses an answer, pooltime delivers it, not the assistant: into
+the dialog where there is one, else as the owner's own next message to that session, with the question it answers. As their message
+it goes only if they typed the words or picked a choice that session itself wrote, its question is still the last thing it said, and
+they saw the whole message. A choice that the assistant wrote goes as the assistant's message, as today. No tool call of a model may
+do any of this.
+
+It needs a security review first: who may send as the owner, a question whose text the assistant wrote, a session that has gone on
+meanwhile, and profiles kept apart. And for a press in the view: a session runs as the same user, so a program could use the view's
+token or `pooltime view reply` (#349); a reply from the command line has to be told apart from a press. Also wanted: a way to close a
+dialog as "no longer needed", clearly not as the owner's answer (#462).
 
 The first version let the assistant hold a question back for up to 2 minutes. That was never built: a question shows at once, and
 the suggestion is added when it comes.
@@ -402,17 +405,20 @@ the suggestion is added when it comes.
 
 **Proposed**, how that works:
 
-- **Areas** are the sorts of question that come up: look, wording, merges, releases, what can't be undone, finished sessions, and
-  what else the scan finds. Money is always one.
-- **Four levels:** *manual* (it asks, without a suggestion), *suggests* (it asks, with its pick), *decides and shows* (each decision is
-  listed and can be taken back), *full auto* (it decides, and only the count is shown).
-- **Where it starts:** set-up scans the project and its past sessions and offers a level for each area with the reason for it. Where
-  they show nothing: *suggests*. Money: *manual*.
-- **Up** only by the owner's yes, which the assistant may ask for when their answers show it. For money it doesn't ask. **Down** at
-  any time, also by the assistant itself after an answer that went against its pick.
-- **What can't be undone can't be taken back**, so there *decides and shows* tells the owner before it acts, not after.
-- The server knows each area's level and refuses a decision above it. A rule in the owner's words is still what says *how* to decide
-  within an area. What a project's own instructions allow stays allowed.
+- **Areas** are the sorts of question that come up: look, wording, merges, releases, what can't be undone, and what else the scan
+  finds. Money is always one. Removing finished sessions is none: that stays a yes or "only its own".
+- **Four levels:** *manual* (it asks, without a suggestion), *suggests* (it asks, with its pick), *decides and shows* (each decision
+  stands on the page and can be taken back), *full auto* (only their number stands there, and the decisions are one step behind it).
+- **Where it starts:** set-up scans the project and its past sessions and offers a level for each area, with the reason for it. What
+  the project's own instructions allow becomes a level too, and from then on the level counts. Where nothing shows what the owner
+  wants: *suggests*. Money: *manual*.
+- **Up** only by the owner's yes, in the view or the app and never in a session (#349). The assistant may ask for it when their
+  answers show it, but not for money. **Down** at any time, also by the assistant itself, after an answer against its pick or a
+  decision that was taken back.
+- **What can't be undone can't be taken back.** So at both upper levels it says first what it will do, and waits a set time for a no.
+- **The server refuses a decision above the level.** It works out the area itself where it can (a merge, a release, money); elsewhere it
+  has only the assistant's word, and the page shows which area was used. What fits several areas has the lowest of their levels.
+- A rule in the owner's words still says *how* to decide. Without one it goes by the project's instructions and past answers.
 - Permission prompts keep their own design (#575): what is never allowed there is fixed, whatever the level.
 
 **Try-out:**
@@ -470,8 +476,7 @@ them. pooltime then also knows what a session waits for, and the session needn't
   saved nowhere else without the owner's yes; code doesn't check that.
 - Both projects of the try-out have the yes for removing all finished sessions.
 
-**Missing:** the point on the set-up page. It has to be there before a third project gets an assistant. It can be one of the areas
-that have a level.
+**Missing:** the point on the set-up page. It has to be there before a third project gets an assistant.
 
 ### What an assistant has on its list asks once
 
@@ -518,7 +523,8 @@ question.
 - A long conversation isn't replaced by itself either. There is a command for it, with a note of at most 300 words; it is
   still to be tried.
 
-**Proposed** (#576): the server knows which sessions must always be up, and gives an assistant to one machine at a time, for a
+**Decided** (30 December): it starts on another machine without asking, and the owner hears only of a failure. **Proposed**, how
+(#576): the server knows which sessions must always be up, and gives an assistant to one machine at a time, for a
 limited time that the machine renews, so that there are never two. When its machine is gone, a fresh one starts on another from the
 list alone; the conversation is brought along only if that turns out to lose too much. The owner hears of it from the server, and
 only when no machine could take it. As in the first version, a fresh assistant also takes over after a compaction or a long day,
@@ -585,10 +591,11 @@ The two assistants go on with today's tools until the part that replaces each of
    - *Done when* an answer given on the phone while the assistant is busy or down reaches the session as the owner's, and the
      session doesn't ask again.
 2. **The list in pooltime** (#659). The owner's messages, requests, stages, checks, questions, rules, the level of each area and
-   history on the fleet server, for each profile and project; the tools of the try-out become tools of the fleet, for assistants
-   only. Checks run on a machine that has the project, and only as approved, so the screen for the yes comes with this part: what
-   is proposed, from which session, in its exact words (#349), drawn and approved before it is built. Both lists of the try-out
-   are taken over.
+   history on the fleet server, for each profile and assistant (one belongs to one project or, with part 10, to none); the tools
+   of the try-out become tools of the fleet, for assistants only. Checks run on a machine that has the project, and only as
+   approved, so the screen for the yes comes with this part: what is proposed, from which session, in its exact words (#349),
+   drawn and approved before it is built. Both lists of the try-out are taken over: their assistants start at *suggests* and keep
+   their rules, and the owner sets the rest on the same screen.
    - *Needs* part 1: an answer from the phone goes to its session by itself, and the list notes it. One pressed in the terminal
      still goes through the assistant until part 3, so the try-out's way of delivery (kept answers, dead dialogs, tries) stays
      until then.
@@ -599,14 +606,14 @@ The two assistants go on with today's tools until the part that replaces each of
 3. **The list's page in the view** (#660), drawn in every state and approved before it is built. Opening an assistant shows it,
    over the whole window. It has a field for ideas, wishes, suggestions and questions, which the assistant sorts, finds out about,
    files, answers, hands out or follows up. The chat can be seen from there. The view takes the press, so an answer goes straight
-   to its session.
+   to its session, once a reply from the command line can be told apart from a press (#349).
    - *Needs* part 1 for the answer and part 2 for the list. It can be built beside part 4.
    - *Done when* an owner answers, asks and adds wishes there without opening the chat, and the panel is gone.
 4. **News from pooltime** (#661). The server knows most of it already: states, dialogs, prompts, boards. It adds each session's
-   job, pull requests and compactions, and wakes the assistant, also one that is asleep or whose process ended, but never one that
-   the owner turned off. The rest of what the collector does moves too: pull requests that stand still, sessions without their
-   tag. Following the machines needs nothing, the server knows them. With it a way to close a dialog as no longer needed, clearly
-   not as the owner's answer (#462).
+   job, pull requests and compactions, shows the job and the pull requests in the session list (drawn and approved first), and
+   wakes the assistant, also one that is asleep or whose process ended, but never one that the owner turned off. The rest of what
+   the collector does moves too: pull requests that stand still, sessions without their tag. Following the machines needs nothing,
+   the server knows them. With it a way to close a dialog as no longer needed, clearly not as the owner's answer (#462).
    - *Needs* part 2: news belongs to a request, and the owner's words from other sessions have to go somewhere.
    - *Done when* the collector is gone, and an assistant whose process was killed is back at the next news.
 5. **Set-up** (#658). Role, hooks, limits and the board for the phone ship with the pooltime plugin. The assistant scans the
