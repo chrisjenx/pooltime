@@ -226,6 +226,7 @@ pub fn router(state: Shared) -> Router {
             get(lists::read).post(lists::set).delete(lists::delete),
         )
         .route("/fleet/v1/lists/{id}/messages", post(lists::say))
+        .route("/fleet/v1/lists/{id}/left", post(lists::left))
         .route(
             "/fleet/v1/lists/{id}/questions/{question}/answer",
             post(lists::answer),

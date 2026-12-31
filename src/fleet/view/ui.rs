@@ -960,7 +960,7 @@ fn help_lines(app: &App, width: usize) -> Vec<Line<'static>> {
 }
 
 /// `text` word-wrapped to `width`, with `inline code` spans bold and the backticks dropped.
-fn wrap_code(text: &str, width: usize) -> Vec<Line<'static>> {
+pub(super) fn wrap_code(text: &str, width: usize) -> Vec<Line<'static>> {
     let mut cells: Vec<(char, bool)> = Vec::new();
     let mut bold = false;
     for c in text.chars() {
@@ -1487,11 +1487,24 @@ pub struct Hit {
     pub news: Vec<news::Up>,
     /// Lines of the machines screen that don't fit.
     pub machines_overflow: usize,
+    /// What each row of an assistant's list is, while its page is open.
+    page: Option<Vec<Option<super::page::Spot>>>,
 }
 
 impl Hit {
+    fn of_page(l: &super::page::Layout) -> Hit {
+        Hit {
+            page: Some(l.spots.clone()),
+            ..Hit::default()
+        }
+    }
+
     /// What is at column `x`, row `y`: a PR number, a list row, or nothing.
     pub fn at(&self, x: u16, y: u16) -> Pointer {
+        if let Some(rows) = &self.page {
+            let spot = rows.get(usize::from(y)).cloned().flatten();
+            return spot.map_or(Pointer::Nothing, Pointer::Page);
+        }
         let on = |l: &&Link| y == l.y && x >= l.x && x < l.x + l.text.chars().count() as u16;
         if let Some(l) = self.links.iter().find(on) {
             return Pointer::Link(l.url.clone());
@@ -1721,6 +1734,9 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
 /// What a frame of `area` would show where, without drawing it (for mouse events after a key
 /// changed the screen within one frame).
 pub fn hit(app: &App, area: Rect, now: Instant, now_ms: u64) -> Hit {
+    if let Some(l) = super::page::layout(app, area, now, now_ms) {
+        return Hit::of_page(&l);
+    }
     model(app, area, now, now_ms).1
 }
 
@@ -1735,6 +1751,11 @@ fn typed_at(frame: &mut Frame, at: Option<(usize, usize)>, area: Rect) {
 /// Draw the screen; returns where things went, for links, the mouse and page keys.
 pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     let area = frame.area();
+    if let Some(l) = super::page::layout(app, area, now, now_ms) {
+        let hit = Hit::of_page(&l);
+        super::page::paint(frame, app, l);
+        return hit;
+    }
     let width = area.width as usize;
     let (m, hit) = model(app, area, now, now_ms);
     let a = &m.areas;

@@ -839,10 +839,19 @@ impl Whole {
                 q.settled.as_deref().unwrap_or("")
             ));
         }
+        let own = own.and_then(some);
+        // Maybe sent again, since nobody heard that it was here.
+        let same = q.answer.as_ref().is_some_and(|a| {
+            let words = a.message.and_then(|m| self.messages.get(&m));
+            let words = words.map(|m| m.text.as_str());
+            a.source == source && a.picked == picked && words == own
+        });
         if q.taken_at.is_some() {
+            if same {
+                return Ok(());
+            }
             return refuse(format!("the assistant has the answer to Q{n} already"));
         }
-        let own = own.and_then(some);
         let fits = match (picked, own) {
             (Some(p), None) => p > 0 && p <= q.options.len(),
             (None, Some(_)) => true,
@@ -857,6 +866,9 @@ impl Whole {
         // The answer before this one goes, with all it did.
         if let Some(m) = before {
             if self.messages.get(&m).is_some_and(|m| m.sorted_at.is_some()) {
+                if same {
+                    return Ok(());
+                }
                 return refuse(format!("the assistant has the answer to Q{n} already"));
             }
             self.messages.remove(&m);
@@ -887,6 +899,8 @@ impl Whole {
                 session: None,
                 session_name: None,
                 to: Some(n),
+                about: None,
+                seen_at: None,
                 sorted_at: None,
                 read_at: None,
                 left_out: Vec::new(),
@@ -1400,6 +1414,8 @@ mod tests {
         l.tell(26);
         assert_eq!(l.questions[&1].taken_at, Some(25));
         refused(l.answer(1, Some(2), None, Source::Pressed, 27), "already");
+        // The same one again is one that was sent twice.
+        l.answer(1, Some(1), None, Source::Pressed, 27).unwrap();
         assert!(passed(&l));
         for (picked, own) in [
             (Some(3), None),

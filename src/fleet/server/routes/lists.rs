@@ -194,7 +194,10 @@ pub(super) async fn read(
 ) -> Result<Json<Value>, ApiError> {
     owner(&state, &headers)?;
     let (head, list) = with(&state, move |l| l.read(&id)).await?;
-    Ok(Json(shown(&head, &list)))
+    let mut v = shown(&head, &list);
+    // The times on it are this server's.
+    v["now"] = json!(now_ms());
+    Ok(Json(v))
 }
 
 /// `DELETE /fleet/v1/lists/{id}`: it and all that is on it.
@@ -267,6 +270,9 @@ pub(super) struct Say {
     text: String,
     /// The view's own id for it: sent twice, it is there once.
     send_id: String,
+    /// The request (`R12`) that it is about.
+    #[serde(default)]
+    about: Option<String>,
 }
 
 /// `POST /fleet/v1/lists/{id}/messages`: the owner says something to the assistant.
@@ -287,6 +293,8 @@ pub(super) async fn say(
     if req.send_id.is_empty() || req.send_id.len() > 128 {
         return Err(bad("send_id has 1 to 128 characters"));
     }
+    let about = req.about.as_deref().map(|r| number('R', r));
+    let about = about.transpose().map_err(bad)?;
     let now = now_ms();
     let said = Message {
         text: redact(text),
@@ -297,6 +305,8 @@ pub(super) async fn say(
         session: None,
         session_name: None,
         to: None,
+        about,
+        seen_at: None,
         sorted_at: None,
         read_at: None,
         left_out: Vec::new(),
@@ -305,9 +315,13 @@ pub(super) async fn say(
     let who = format!("view {}", p.name);
     let ((n, _), rev) = with(&state, move |l| {
         l.change(&id, (&who, "said"), now, |_, list| {
+            if let Some(r) = about.filter(|r| !list.requests.contains_key(r)) {
+                return Err(ListError::Bad(format!("there is no R{r}")));
+            }
             let text = said.text.clone();
             let (n, new) = list.hear(said);
-            match list.messages[&n].text == text {
+            let kept = &list.messages[&n];
+            match kept.text == text && kept.about == about {
                 true => Ok((n, new)),
                 false => Err(ListError::Said),
             }
@@ -315,6 +329,45 @@ pub(super) async fn say(
     })
     .await?;
     Ok(Json(json!({ "message": format!("M{n}"), "rev": rev })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Left {
+    /// The `now` of the list as they last had it: what came after it they have not seen.
+    at: u64,
+    /// The messages (`M3`) of which they had in view what became of them.
+    #[serde(default)]
+    seen: Vec<String>,
+}
+
+/// `POST /fleet/v1/lists/{id}/left`: the owner left the list's page.
+pub(super) async fn left(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<Left>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let seen = req.seen.iter().map(|m| number('M', m));
+    let seen = seen.collect::<Result<Vec<u64>, _>>().map_err(bad)?;
+    let (who, now) = (format!("view {}", p.name), now_ms());
+    let at = req.at.min(now);
+    let ((), rev) = with(&state, move |l| {
+        l.change(&id, (&who, "left the page"), now, |_, list| {
+            // Another view may have left it later.
+            list.about.left_at = list.about.left_at.max(Some(at));
+            for n in seen {
+                let m = list.messages.get_mut(&n);
+                if let Some(m) = m.filter(|m| m.sorted_at.is_some_and(|s| s <= at)) {
+                    m.seen_at.get_or_insert(at);
+                }
+            }
+            Ok(())
+        })
+    })
+    .await?;
+    Ok(Json(json!({ "rev": rev })))
 }
 
 #[derive(Deserialize)]
@@ -473,12 +526,14 @@ mod tests {
         ];
         let one = format!("/{id}");
         let say = format!("/{id}/messages");
+        let left = format!("/{id}/left");
         let calls = [
             ("GET", "", json!(null)),
             ("POST", "", shop()),
             ("GET", one.as_str(), json!(null)),
             ("POST", &one, json!({"title": "Mine"})),
             ("POST", &say, json!({"text": "x", "send_id": "1"})),
+            ("POST", &left, json!({"at": 1})),
             ("DELETE", &one, json!(null)),
         ];
         for (who, want) in &others {
@@ -591,6 +646,46 @@ mod tests {
             (&v["about"]["running"], &v["about"]["title"]),
             (&json!("on"), &json!("Shop"))
         );
+    }
+
+    /// What came of a message is seen once its page was left with it in view, and not what came later.
+    #[tokio::test]
+    async fn a_page_that_is_left_says_what_was_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let s = server(d.path());
+        let phone = token(&s, Role::View, "phone");
+        let (_, made) = send(&s, "POST", "", &phone, shop()).await;
+        let id = made["id"].as_str().unwrap();
+        let path = format!("/{id}");
+        let add = |_: &mut Head, l: &mut Whole| {
+            let r = json!({"title": "Paint", "words": "paint it", "asked_at": 1});
+            l.requests.insert(7, serde_json::from_value(r).unwrap());
+            for (n, sorted) in [(1, Some(20)), (2, Some(90)), (3, None)] {
+                let m = json!({"text": "x", "at": 1, "source": "pressed", "sorted_at": sorted});
+                l.messages.insert(n, serde_json::from_value(m).unwrap());
+            }
+            l.last.message = 3;
+            Ok(())
+        };
+        let lists = s.lists.clone().unwrap();
+        lists.change(id, ("x", "y"), 1, add).unwrap();
+        for (at, seen) in [(50, json!(["M1", "M2", "M3", "M9"])), (40, json!([]))] {
+            let body = json!({"at": at, "seen": seen});
+            let (status, _) = send(&s, "POST", &format!("{path}/left"), &phone, body).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let about = |r: &str| json!({"text": "in green", "send_id": r, "about": r});
+        let say = format!("{path}/messages");
+        let (status, _) = send(&s, "POST", &say, &phone, about("R7")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(&s, "POST", &say, &phone, about("R8")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (_, v) = send(&s, "GET", &path, &phone, json!(null)).await;
+        assert_eq!(v["about"]["left_at"], 50);
+        let seen = |m: &str| v["messages"][m]["seen_at"].as_u64();
+        assert_eq!((seen("M1"), seen("M2"), seen("M3")), (Some(50), None, None));
+        assert_eq!(v["messages"]["M4"]["about"], 7);
+        assert!(v["now"].as_u64().unwrap() > 50);
     }
 
     /// A request with its number and the stage worked out.
