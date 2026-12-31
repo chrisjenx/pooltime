@@ -114,7 +114,8 @@ pub(super) fn was_read(page: &Page, rows: &[Row], shown: (usize, usize)) {
     let seen = all.iter().enumerate();
     let seen = seen.filter(|(_, row)| (shown.0..shown.1).contains(*row));
     read.1.extend(seen.map(|(i, _)| i));
-    page.view.read_all.set(read.1.len() == all.len());
+    let whole = !page.view.cut.get();
+    page.view.read_all.set(whole && read.1.len() == all.len());
 }
 
 impl super::Words {
@@ -242,7 +243,10 @@ impl App {
         }
         let yes = picked == Some(1);
         if yes && !p.view.read_all.get() {
-            return p.note("not sent: go through all of it first, with ↑ and ↓", now);
+            return p.note(
+                "not sent: go through all of it first (↑ ↓, or a larger window)",
+                now,
+            );
         }
         let Some(shown) = self.change(n).filter(|c| here(c)).map(Change::asks) else {
             return;
@@ -370,7 +374,7 @@ impl App {
             Spot::EndRule(n) => {
                 let area = p.behind.as_ref().and_then(|b| b.area);
                 p.open = None;
-                p.at = area.map_or(Spot::Nowhere, Spot::HowTo);
+                p.at = area.map_or(Spot::Nowhere, Spot::Area);
                 let not = "The rule was not removed";
                 return p.set(format!("rules/L{n}/end"), Value::Null, not, now);
             }

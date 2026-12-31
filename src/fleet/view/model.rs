@@ -1,7 +1,7 @@
 //! What the list shows: grouping, ordering, filters, glyphs, ages and the new-session input.
 
 use std::collections::{HashMap, HashSet};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -1253,15 +1253,12 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
                 if !line.is_empty() {
                     out.push(std::mem::take(&mut line));
                 }
-                let (mut end, mut used) = (0, 0);
-                for (i, c) in word.char_indices() {
-                    used += c.width().unwrap_or(0);
-                    // One at least, however narrow it is.
-                    if used > width && i > 0 {
-                        break;
-                    }
-                    end = i + c.len_utf8();
-                }
+                // Measured together: some characters are wider beside others. One at least, however
+                // narrow it is.
+                let ends = word.char_indices().map(|(i, c)| i + c.len_utf8());
+                let fits = |end: &usize| word[..*end].width() <= width;
+                let one = word.chars().next().map_or(0, char::len_utf8);
+                let end = ends.take_while(fits).last().unwrap_or(one);
                 let (first, rest) = word.split_at(end);
                 out.push(first.to_owned());
                 word = rest;

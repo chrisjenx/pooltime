@@ -419,6 +419,8 @@ struct View {
     /// Which rows of the open change were in view, of how many at which width, and whether all were.
     read: RefCell<((u16, usize), BTreeSet<usize>)>,
     read_all: Cell<bool>,
+    /// A row of it had no room for all that it says.
+    cut: Cell<bool>,
 }
 
 impl Page {

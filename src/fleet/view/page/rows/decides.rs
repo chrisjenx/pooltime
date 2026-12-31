@@ -105,14 +105,14 @@ impl Builder<'_> {
     }
 
     /// Rows in a frame with `title` in its upper edge. What `inside` makes starts at column 0; the
-    /// frame puts it where a question's text stands. For whatever else needs the owner's yes, too.
+    /// frame puts it where a question's text stands. Whether a row had no room. For whatever else needs the owner's yes, too.
     pub(super) fn framed(
         &mut self,
         title: Vec<Span<'static>>,
         spot: &Spot,
         colour: Style,
         inside: impl FnOnce(&mut Self),
-    ) {
+    ) -> bool {
         let blank = self.height >= LOW;
         let all = self.width;
         self.width = all.saturating_sub(5);
@@ -135,6 +135,8 @@ impl Builder<'_> {
         if blank {
             side(self);
         }
+        let room = all.saturating_sub(5);
+        let cut = rows.iter().any(|r| r.line.width() > room);
         for mut r in rows {
             let spans = fit(r.line.spans, all.saturating_sub(5));
             let gap = all.saturating_sub(4 + width(&spans));
@@ -152,6 +154,7 @@ impl Builder<'_> {
         if self.height >= LOW {
             self.gap();
         }
+        cut
     }
 
     fn framed_change(&mut self, key: &Key, c: &Change) {
@@ -159,7 +162,7 @@ impl Builder<'_> {
         let title = format!("What it decides: {}", name(c));
         let title = vec![Span::styled(title, bold())];
         let amber = Style::new().fg(AMBER);
-        self.framed(title, &head, amber, |b| {
+        let cut = self.framed(title, &head, amber, |b| {
             b.says(c, &head);
             // What has no room is gone through with ↓, a window at a time.
             let long = b.out.len() + 3 + levels::SAYS.len() + 1 > b.room;
@@ -184,6 +187,7 @@ impl Builder<'_> {
             let typed = b.page.words.own.get(key);
             b.typed(lead, typed, "In my own words", style, spot);
         });
+        self.page.view.cut.set(cut);
     }
 
     /// All that a yes is to: how it is, how it would be, and why.
@@ -534,6 +538,9 @@ impl Builder<'_> {
         }
         let deep = indent + 2;
         if area.is_some() {
+            if cut_off {
+                self.text(&what, deep, Style::new(), Some(spot.clone()));
+            }
             let why = format!("Why: {}", plain(&d.why));
             self.text(&why, deep, grey(), Some(spot));
         } else if more {

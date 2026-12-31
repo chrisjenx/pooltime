@@ -381,6 +381,7 @@ fn a_rule_is_written_and_removed() {
     p.quick(KeyCode::Down);
     let (what, body) = set(p.key(KeyCode::Enter));
     assert_eq!((what.as_str(), body), ("rules/L1/end", Value::Null));
+    assert_eq!(p.page().at, Spot::Area(Area::Merge));
 }
 
 #[test]
@@ -580,4 +581,34 @@ fn all_of_what_a_yes_is_to_is_shown() {
         s.contains(&format!("{what} Why: nobody reads it. It can't be undone.")),
         "{s}"
     );
+}
+
+#[test]
+fn no_yes_goes_to_what_was_cut() {
+    let rule = "❤️".repeat(50) + "NEVER" + &"❤️".repeat(20);
+    for width in [104, 80, 56, 30, 20] {
+        let mut l = shop(&[]);
+        l["changes"]["C1"] = rule_change();
+        l["changes"]["C1"]["what"]["text"] = json!(rule);
+        let mut p = open(&l, less(&[]).1, (width, 90));
+        p.key(KeyCode::Enter);
+        let s = p.screen();
+        p.key(KeyCode::Char('1'));
+        p.key(KeyCode::Enter);
+        let all: String = s.chars().filter(|c| c.is_ascii_uppercase()).collect();
+        assert!(all.contains("NEVER") || p.app.lists.held.is_empty(), "{s}");
+        assert!(width < 56 || all.contains("NEVER"), "{s}");
+    }
+}
+
+#[test]
+fn a_number_taken_back_chooses_nothing() {
+    let (mut p, _) = merging();
+    p.quick(KeyCode::Down);
+    p.key(KeyCode::Enter);
+    p.key(KeyCode::Char('3'));
+    assert_eq!(p.page().at, Spot::Level(Area::Merge, Level::All));
+    p.key(KeyCode::Backspace);
+    assert_eq!(p.page().at, Spot::Level(Area::Merge, Level::Some));
+    assert_eq!(p.key(KeyCode::Enter), Action::None);
 }

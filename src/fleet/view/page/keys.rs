@@ -776,6 +776,10 @@ impl App {
                     now,
                 );
             }
+            KeyCode::Backspace if p.digit.is_some() => {
+                // The number is taken back, and what it chose with it.
+                p.digit_over(true);
+            }
             KeyCode::Up | KeyCode::Down if ctrl || alt => {
                 p.digit = None;
                 p.jump(key.code == KeyCode::Down);
