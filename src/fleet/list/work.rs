@@ -35,7 +35,7 @@ pub(super) const MAX_MANY: usize = 20;
 /// How many pull requests are left as they are.
 const MAX_LEFT: usize = 100;
 /// The furthest a next step may lie ahead.
-const FAR: u64 = 92 * 24 * 3600 * 1000;
+pub(super) const FAR: u64 = 92 * 24 * 3600 * 1000;
 /// Characters of a message that the overview has: of a longer one the assistant asks for the rest.
 pub const SHOWN: usize = 4000;
 
@@ -401,8 +401,14 @@ impl Whole {
         match (answer.and_then(some), own.and_then(some)) {
             (Some(q), None) => {
                 let n = number('Q', q)?;
-                let answered = self.questions.get(&n).is_some_and(|q| q.answer.is_some());
-                if !answered {
+                let its = self.questions.get(&n);
+                if its.is_some_and(|q| q.imported()) {
+                    return refuse(format!(
+                        "Q{n} was answered in the list before this one, which nobody saw here: file it \
+                         with `own` and why, or ask them"
+                    ));
+                }
+                if !its.is_some_and(|q| q.answer.is_some()) {
                     return refuse(format!("Q{n} has no answer of the owner's"));
                 }
                 r.answer = Some(n);
@@ -1076,7 +1082,11 @@ impl Whole {
             let mut said = format!("- {}", r.words);
             for (q, x) in self.asked_about(n) {
                 if let Some(a) = self.answered(x) {
-                    said.push_str(&format!("\n- Q{q}: {} → {a}", x.text));
+                    let how = match x.imported() {
+                        true => format!(" ({})", super::NO_YES),
+                        false => String::new(),
+                    };
+                    said.push_str(&format!("\n- Q{q}: {} → {a}{how}", x.text));
                 }
             }
             return refuse(format!(

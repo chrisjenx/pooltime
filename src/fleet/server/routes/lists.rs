@@ -225,7 +225,7 @@ pub(super) async fn make(
 }
 
 /// The most that the files of a try-out assistant may be, as they are sent.
-pub(super) const FILES_LIMIT: usize = 64 << 20;
+const FILES_LIMIT: usize = 32 << 20;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -247,9 +247,23 @@ pub(super) struct TakeOver {
 pub(super) async fn take_over(
     State(state): State<Shared>,
     headers: HeaderMap,
-    Json(req): Json<TakeOver>,
+    body: axum::body::Body,
 ) -> Result<Json<Value>, ApiError> {
     let p = owner(&state, &headers)?;
+    let body = axum::body::to_bytes(body, FILES_LIMIT).await.map_err(|_| {
+        let most = FILES_LIMIT >> 20;
+        let why = format!("the files did not get here whole, or are over {most} MB");
+        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, why)
+    })?;
+    let read = tokio::task::spawn_blocking(move || serde_json::from_slice::<TakeOver>(&body)).await;
+    // Not what serde says: that can have a piece of the text.
+    let req = read.ok().and_then(Result::ok).ok_or_else(|| {
+        bad(format!(
+            "these files are not as this fleet server reads them (at most {} of each thing); it has to \
+             have the same pooltime as the computer they come from",
+            crate::fleet::list::takeover::MOST
+        ))
+    })?;
     let files = req.files;
     if !crate::fleet::sync::valid_profile(&files.profile) {
         return Err(bad("the files name no profile"));
@@ -289,9 +303,9 @@ pub(super) async fn read(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     owner(&state, &headers)?;
-    let (head, list, machines) = with(&state, move |l| {
+    let (head, list, machines, from) = with(&state, move |l| {
         let (head, list) = l.read(&id)?;
-        Ok((head, list, l.machines(&id, now_ms())?))
+        Ok((head, list, l.machines(&id, now_ms())?, l.taken_from(&id)?))
     })
     .await?;
     let mut v = shown(&head, &list);
@@ -302,6 +316,9 @@ pub(super) async fn read(
         json!({ "name": name, "heard_at": at, "sends_words": sends, "runs_checks": runs })
     });
     v["machines"] = machines.collect::<Vec<_>>().into();
+    if let Some((from, made)) = from {
+        v["taken_over"] = json!({ "from": from, "made": made });
+    }
     // The times on it are this server's.
     v["now"] = json!(now_ms());
     Ok(Json(v))
@@ -830,6 +847,7 @@ mod tests {
             "Make the cart button green"
         );
         assert_eq!(list["messages"]["M1"]["source"], "imported");
+        assert_eq!(list["taken_over"]["made"], true);
 
         // Said again, or run again: nothing.
         assert_eq!(over(yes).await.0, StatusCode::CONFLICT, "that plan is done");
@@ -845,6 +863,16 @@ mod tests {
         send(&s, "DELETE", &path, &phone, json!(null)).await;
         let (_, anew) = over(json!({"files": files})).await;
         assert_eq!(anew["plan"], shown["plan"]);
+
+        // Too many of a thing, and what doesn't read, is refused without a word of it.
+        let mut many = files.clone();
+        many["requests"] = json!(vec![json!({}); 5001]);
+        let odd = json!({"files": {"title": ["my secret"]}});
+        for body in [json!({"files": many}), odd] {
+            let (status, v) = over(body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!v.to_string().contains("secret"), "{v}");
+        }
 
         let mut work = files.clone();
         work["profile"] = json!("claude-work");
@@ -889,6 +917,8 @@ mod tests {
             ("POST", &left, json!({"at": 1})),
             ("POST", &end, json!({"name": "site"})),
             ("POST", "/take-over", json!({"files": files()})),
+            // Refused before it is read.
+            ("POST", "/take-over", json!("nonsense")),
             ("DELETE", &one, json!(null)),
         ];
         for (who, want) in &others {

@@ -224,7 +224,8 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/lists", get(lists::all).post(lists::make))
         .route(
             "/fleet/v1/lists/take-over",
-            post(lists::take_over).layer(axum::extract::DefaultBodyLimit::max(lists::FILES_LIMIT)),
+            // It reads its body itself, once it knows who sends it.
+            post(lists::take_over),
         )
         .route(
             "/fleet/v1/lists/{id}",

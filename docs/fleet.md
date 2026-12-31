@@ -3597,7 +3597,8 @@ runs). It holds the fleet's token hashes too, so keep the copy as private.
 
 Before pooltime kept lists, a try-out of these assistants kept one in a folder of files (`list.json`, `messages.jsonl`, `questions.json`,
 `rules.json`, `history.jsonl`, `checks/`). `pooltime view take-over FOLDER` brings such a list here, into the one of the same profile and project or a new
-one. Run it in a terminal of your own, on a computer with a joined view: a Claude Code session can only ask what it would do.
+one. Run it in a terminal of your own, on a computer with a joined view: inside a Claude Code session the command only says what it would do. That keeps a session from doing it by mistake; as everywhere, a program that
+runs as your user could use the view's token.
 
 | Command | Does |
 |---|---|
@@ -3605,7 +3606,7 @@ one. Run it in a terminal of your own, on a computer with a joined view: a Claud
 | `pooltime view take-over FOLDER` | says the same, and does just that once you typed `yes` |
 | `… --area L3=merge` | gives a rule its [area](#how-much-an-assistant-decides), where the files don't tell |
 | `… --without NAME` | leaves a script out; its stage is proposed without a check |
-| `pooltime view take-over FOLDER --back` | deletes that list again with all that is on it, also what came since, after a typed `yes` |
+| `pooltime view take-over FOLDER --back` | deletes the list that these files made here, with all that is on it, also what came since, after a typed `yes`. A list that was there before them it leaves alone |
 
 - **The files are only read.** So the way back is to let the try-out's assistant go on with them. While it still works on them only `--dry-run` goes.
 - **They are data, and no yes of yours.** Your words come with `source` `imported`, and `before` on each thing says how it was known there, what had
@@ -3613,8 +3614,8 @@ one. Run it in a terminal of your own, on a computer with a joined view: a Claud
   session's word, until the check here has looked. A request whose words no message has counts as the assistant's own finding.
 - **Scripts and rules are proposed**, for your yes on the list's page, and so are the stages, once you answered every script that they name: run the command again then. A stage whose
   script you didn't approve is proposed without it. A script gets less here than there, only `request` and `links`: the plan names those that speak of more.
-- **Run it as often as you like.** What was taken once isn't taken again, also when the list has let go of it since, and nothing on the list is changed. What changed in the files since is named.
-- **Left out**, each time with the reason: what is over for longer than a list keeps it, questions still open in a session's dialog, rules you ended, decisions, the history but for the notes,
+- **Run it as often as you like.** What was taken once isn't taken again, also when the list has let go of it since, and nothing on the list is changed. What changed in the files since is named, not taken.
+- **Left out**, each time with the reason: what is over for longer than a list keeps it, questions still open in a session's dialog, what a session wrote, rules you ended, decisions, the history but for the notes,
   and pictures, of which the list has the paths. The levels start as everywhere, and nothing is switched on.
 
 ## Port tunnels

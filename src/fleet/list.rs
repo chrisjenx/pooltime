@@ -424,7 +424,15 @@ pub struct Question {
     pub more: Map<String, Value>,
 }
 
+/// Said beside an answer that came from the files of a list before.
+pub const NO_YES: &str = "from the list before, no yes of theirs";
+
 impl Question {
+    /// Whether its answer is only known from the files of a list kept elsewhere before.
+    pub fn imported(&self) -> bool {
+        (self.answer.as_ref()).is_some_and(|a| a.source == Source::Imported)
+    }
+
     /// Whether it waits for the owner.
     pub fn open(&self) -> bool {
         self.answer.is_none() && self.settled_at.is_none()

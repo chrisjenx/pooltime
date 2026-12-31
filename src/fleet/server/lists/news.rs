@@ -562,6 +562,11 @@ fn gather(
             let at = last_on.get(&id).map_or("", String::as_str);
             match reg.whereabouts(&id, at, Instant::now()) {
                 Whereabouts::On(_, i) => {
+                    // The files of a list before may name any session: none of another profile
+                    // is told of here.
+                    if i.profile.as_ref().is_some_and(|p| *p != o.head.profile) {
+                        continue;
+                    }
                     let mut i = i.clone();
                     // The server's to say.
                     i.automated = reg.automated(&id).cloned();
@@ -622,7 +627,7 @@ fn gather(
         keys.insert(key);
         out.push(Item { since, ..item });
     }
-    for (key, item) in missed(snap, &o.list, mine, now) {
+    for (key, item) in missed(snap, &o.head.profile, &o.list, mine, now) {
         told_with.extend(jobs(&o.list).get(&item.about[MISSED.len()..]));
         let since = since.of(&key, now);
         keys.insert(key);
@@ -708,12 +713,15 @@ fn titled(l: &Whole, n: u64) -> String {
 /// is told as such. Each with a key that is another one once its machine is back.
 fn missed(
     snap: &Snapshot,
+    profile: &str,
     l: &Whole,
     mine: impl Fn(&str) -> bool,
     now: u64,
 ) -> Vec<(String, Item)> {
     let jobs = jobs(l);
     let all = snap.sessions.iter().chain(&snap.offline_sessions);
+    let its = |s: &&FleetSession| s.info.profile.as_ref().is_none_or(|p| p == profile);
+    let all = all.filter(its);
     let one = |s: &FleetSession| {
         let i = &s.info;
         let (id, n) = jobs.get_key_value(&i.session_id)?;

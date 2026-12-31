@@ -12,20 +12,21 @@
 
 pub mod read;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::checks::Fact;
 use super::levels::{Area, Change, NewCheck, NewRule, NewStage, Said, What};
 use super::work::{
-    can_be_run, number, refuse, some, uncovered, Done, MAX_LABEL, MAX_LINE, MAX_MANY, MAX_NOTE,
+    can_be_run, number, refuse, some, words, Done, FAR, MAX_LABEL, MAX_LINE, MAX_MANY, MAX_NOTE,
     MAX_OPTIONS, MAX_TITLE,
 };
 use super::{
-    Answer, By, Choice, Group, LeftOut, Message, Next, Passed, Picture, Question, Request, Source,
-    ToRun, Who, Whole, MAX_TEXT,
+    Answer, By, Choice, Group, Last, LeftOut, Message, Next, Passed, Picture, Question, Request,
+    Source, ToRun, Who, Whole, MAX_TEXT,
 };
 use crate::fleet::claude::peek::redact;
 use crate::fleet::proto::hides;
@@ -52,6 +53,36 @@ const NOT_GIVEN: &[&str] = &[
     "done_at",
 ];
 
+/// The most of each kind of thing that files may have. Far more than one assistant ever had; a list is
+/// held for as long as they are gone through.
+pub const MOST: usize = 5000;
+const MOST_STAGES: usize = 50;
+const MOST_RULES: usize = 200;
+
+/// A list of at most [`MOST`], refused before more is kept in memory.
+fn few<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T>, D::Error> {
+    struct Few<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Few<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MOST} things")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut all: A) -> Result<Vec<T>, A::Error> {
+            let mut out = Vec::new();
+            while let Some(x) = all.next_element()? {
+                if out.len() == MOST {
+                    return Err(serde::de::Error::invalid_length(MOST + 1, &self));
+                }
+                out.push(x);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Few(std::marker::PhantomData))
+}
+
 /// What the files of a try-out assistant say, as far as it is taken over. Times are seconds, as there.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -64,10 +95,15 @@ pub struct Files {
     pub since: String,
     /// The name of its session.
     pub assistant: String,
+    #[serde(deserialize_with = "few")]
     pub stages: Vec<OldStage>,
+    #[serde(deserialize_with = "few")]
     pub requests: Vec<OldRequest>,
+    #[serde(deserialize_with = "few")]
     pub messages: Vec<OldMessage>,
+    #[serde(deserialize_with = "few")]
     pub questions: Vec<OldQuestion>,
+    #[serde(deserialize_with = "few")]
     pub rules: Vec<OldRule>,
     /// The ids of the sessions it knew, by name.
     pub sessions: BTreeMap<String, String>,
@@ -80,7 +116,16 @@ pub struct Files {
     /// How many things it decided by itself.
     pub decisions: usize,
     /// What could not be read, and why.
+    #[serde(deserialize_with = "few")]
     pub unread: Vec<String>,
+}
+
+impl Files {
+    /// Which assistant's files these are: they stay its own however they change.
+    pub fn from(&self) -> String {
+        let which = [&self.title, &self.project, &self.since].map(|s| s.replace('\n', " "));
+        crate::release::sha256_hex(which.join("\n").as_bytes())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -415,6 +460,27 @@ enum Stands {
     No,
 }
 
+/// Words as they are looked for in others: whatever the case and the spaces, and word by word.
+struct Heard {
+    squashed: String,
+    words: String,
+}
+
+impl Heard {
+    fn new(text: &str) -> Heard {
+        Heard {
+            squashed: squash(text),
+            words: format!(" {} ", words(text).join(" ")),
+        }
+    }
+
+    fn has(&self, quote: &str) -> bool {
+        let quote = Heard::new(quote);
+        !quote.words.trim().is_empty()
+            && (self.squashed.contains(&quote.squashed) || self.words.contains(&quote.words))
+    }
+}
+
 /// One take-over, at work.
 struct Work<'a> {
     l: &'a mut Whole,
@@ -426,13 +492,27 @@ struct Work<'a> {
     moved: Vec<String>,
     /// The messages that answers in the owner's own words became, with the question of each.
     answers: BTreeMap<u64, u64>,
+    /// What each request there is a part of, and which of them have parts.
+    parents: HashMap<&'a str, Option<&'a str>>,
+    wholes: HashSet<&'a str>,
+    /// Whether each of the files' stages is the owner's, or one that nothing passes, by its name here.
+    theirs: HashMap<String, bool>,
 }
 
 impl Whole {
     /// Take over what `f` has and this list doesn't, and say what that is.
     pub fn take_over(&mut self, taken: &mut Taken, f: &Files, with: &With<'_>) -> Done<Plan> {
-        let which = [&f.title, &f.project, &f.since].map(|s| s.replace('\n', " "));
-        let from = crate::release::sha256_hex(which.join("\n").as_bytes());
+        for (n, most, what) in [
+            (f.stages.len(), MOST_STAGES, "stages"),
+            (f.rules.len(), MOST_RULES, "rules"),
+        ] {
+            if n > most {
+                return refuse(format!(
+                    "the files have {n} {what}, and at most {most} are read"
+                ));
+            }
+        }
+        let from = f.from();
         match &taken.from {
             Some(had) if *had != from => {
                 return refuse("this list has taken over another assistant's files already")
@@ -452,7 +532,13 @@ impl Whole {
         if let Some(s) = with.without.iter().find(|s| !f.scripts.contains_key(*s)) {
             return refuse(format!("the files have no script {:?}", line(s, MAX_TITLE)));
         }
+        let mut theirs = HashMap::new();
+        for s in &f.stages {
+            let moves = matches!(s.group.as_str(), "moving" | "done");
+            *theirs.entry(line(&s.name, MAX_TITLE)).or_default() |= !moves;
+        }
         let mut work = Work {
+            theirs,
             l: self,
             taken,
             f,
@@ -460,6 +546,14 @@ impl Whole {
             plan: Plan::default(),
             moved: Vec::new(),
             answers: BTreeMap::new(),
+            parents: (f.requests.iter())
+                .map(|r| (r.id.as_str(), r.parent.as_deref()))
+                .collect(),
+            wholes: f
+                .requests
+                .iter()
+                .filter_map(|r| r.parent.as_deref())
+                .collect(),
         };
         work.all();
         Ok(work.plan)
@@ -538,7 +632,37 @@ impl Work<'_> {
             };
             there.contains_key(name) || !its.contains(&t.n)
         });
+        // A number that was left out is given to nothing else: something may still speak of it.
         let highest = |was: u64, now: Option<&u64>| now.map_or(was, |n| was.max(*n));
+        let there_too = |letter: char, ids: &mut dyn Iterator<Item = &String>| {
+            let all = ids.filter_map(|id| number(letter, id).ok());
+            all.filter(|n| *n < 1 << 32).max().unwrap_or(0)
+        };
+        let before = Last {
+            message: (before.message)
+                .max(there_too('M', &mut self.f.messages.iter().map(|m| &m.id))),
+            request: (before.request)
+                .max(there_too('R', &mut self.f.requests.iter().map(|r| &r.id))),
+            question: (before.question)
+                .max(there_too('Q', &mut self.f.questions.iter().map(|q| &q.id))),
+            ..before
+        };
+        let new = self.l.questions.iter_mut();
+        for (_, q) in new.filter(|(n, _)| questions.contains(n)) {
+            q.request = q.request.filter(|r| !gone_requests.contains(r));
+        }
+        for n in &requests {
+            let Some(next) = self.l.requests.get_mut(n).and_then(|r| r.next.as_mut()) else {
+                continue;
+            };
+            let had = next.after.len();
+            let gone = |a: &String| number('R', a).is_ok_and(|r| gone_requests.contains(&r));
+            next.after.retain(|a| !gone(a));
+            // All that it waited for is long over.
+            if had > 0 && next.after.is_empty() {
+                next.look = next.look.min(self.with.now);
+            }
+        }
         self.l.last.message = highest(before.message, self.l.messages.keys().next_back());
         self.l.last.request = highest(before.request, self.l.requests.keys().next_back());
         self.l.last.question = highest(before.question, self.l.questions.keys().next_back());
@@ -656,10 +780,13 @@ impl Work<'_> {
 
     /// The numbers of the new ones.
     fn messages(&mut self) -> BTreeSet<u64> {
-        let seen: Vec<(u64, String, u64)> = (self.l.messages.iter())
-            .filter(|(_, m)| matches!(m.source, Source::Pressed | Source::Typed))
-            .map(|(n, m)| (*n, squash(&m.text), m.at))
-            .collect();
+        let mut seen: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+        for (n, m) in &self.l.messages {
+            if matches!(m.source, Source::Pressed | Source::Typed) {
+                seen.entry(squash(&m.text)).or_default().push((*n, m.at));
+            }
+        }
+        let mut others = Vec::new();
         let mut same = BTreeSet::new();
         let (mut new, mut cut) = (BTreeSet::new(), Vec::new());
         for (old, m) in in_order('M', &self.f.messages, |m| &m.id, &mut self.plan.left) {
@@ -667,13 +794,17 @@ impl Work<'_> {
             if self.had(&name, m) {
                 continue;
             }
+            let theirs =
+                |s: &str| s == "owner" || s.starts_with("worker ") || s.starts_with("start of ");
+            if !theirs(&m.source) {
+                others.push(name);
+                continue;
+            }
             let (at, text) = (self.past(m.at), whole(&m.text));
             // What an agent sent since the list was made is there, and better known.
-            let squashed = squash(&text);
-            let its = seen.iter().find(|(n, t, a)| {
-                *t == squashed && a.abs_diff(at) < SAME_TIME && !same.contains(n)
-            });
-            if let Some((n, ..)) = its {
+            let its = seen.get(&squash(&text)).into_iter().flatten();
+            let mut its = its.filter(|(n, a)| a.abs_diff(at) < SAME_TIME && !same.contains(n));
+            if let Some((n, _)) = its.next() {
                 same.insert(*n);
                 self.took(name, *n, m);
                 continue;
@@ -722,6 +853,10 @@ impl Work<'_> {
             new.insert(n);
             self.took(name, n, m);
         }
+        if !others.is_empty() {
+            let why = "what a session wrote, not you";
+            self.plan.left.push(format!("{}: {why}", names(&others)));
+        }
         if !cut.is_empty() {
             let most = MAX_TEXT / 1024;
             let cut = names(&cut);
@@ -731,17 +866,20 @@ impl Work<'_> {
     }
 
     /// Why request `r` isn't the owner's, where the files don't bear it out; `None`: it is.
-    fn not_theirs(&self, r: &OldRequest, from: Option<u64>) -> Option<&'static str> {
+    fn not_theirs(
+        &self,
+        r: &OldRequest,
+        from: Option<u64>,
+        said: &HashMap<&str, Heard>,
+    ) -> Option<&'static str> {
         if r.own {
             return Some("");
         }
         let its = (r.from.as_deref()).filter(|_| from.is_some());
-        let Some(m) = its.and_then(|f| self.f.messages.iter().find(|m| m.id == f)) else {
+        let Some(m) = its.and_then(|f| said.get(f)) else {
             return Some("no message says it: ");
         };
-        let there = r.words.trim() == "*"
-            || some(&r.words).is_some() && squash(&m.text).contains(&squash(&r.words))
-            || uncovered(&m.text, &[&r.words]).is_ok();
+        let there = r.words.trim() == "*" || m.has(&r.words);
         (!there).then_some("their message doesn't have these words: ")
     }
 
@@ -756,11 +894,21 @@ impl Work<'_> {
                 new.push((n, r));
             }
         }
+        let named: HashSet<&str> = new.iter().filter_map(|(_, r)| r.from.as_deref()).collect();
+        let named = self
+            .f
+            .messages
+            .iter()
+            .filter(|m| named.contains(m.id.as_str()));
+        let said: HashMap<&str, Heard> = named
+            .map(|m| (m.id.as_str(), Heard::new(&m.text)))
+            .collect();
+        let closed: HashSet<&String> = self.f.closed_by_owner.iter().collect();
         let (mut again, mut found, mut unknown) = (Vec::new(), Vec::new(), BTreeSet::new());
         for (n, r) in &new {
             let from = (r.from.as_deref()).and_then(|m| self.here(m));
             let from = from.filter(|m| self.l.messages.contains_key(m));
-            let own = self.not_theirs(r, from);
+            let own = self.not_theirs(r, from, &said);
             if own.is_some_and(|why| !why.is_empty()) {
                 found.push(r.id.clone());
             }
@@ -800,7 +948,7 @@ impl Work<'_> {
             }
             let last = self.past(r.last_sign);
             let begun = !r.who.is_empty() || !r.passed.is_empty();
-            let by_owner = self.f.closed_by_owner.contains(&r.id);
+            let by_owner = closed.contains(&r.id);
             let request = Request {
                 title: match line(&r.title, MAX_TITLE) {
                     t if t.is_empty() => r.id.clone(),
@@ -859,10 +1007,11 @@ impl Work<'_> {
     /// yes of the owner's is only one when the server saw it.
     fn passed(&self, r: &OldRequest) -> (BTreeMap<String, Passed>, bool) {
         let mut out = BTreeMap::new();
-        for (name, p) in &r.passed {
-            let there = self.f.stages.iter().find(|s| s.name == *name);
-            let theirs = there.is_none_or(|s| !matches!(s.group.as_str(), "moving" | "done"));
-            let mut now = self.l.about.stages.iter().filter(|s| s.name == *name);
+        for (name, p) in r.passed.iter().take(MOST_STAGES) {
+            // As it is written here: a name that only looks like another is that one.
+            let name = line(name, MAX_TITLE);
+            let theirs = self.theirs.get(&name).is_none_or(|t| *t);
+            let mut now = self.l.about.stages.iter().filter(|s| s.name == name);
             let kept = now.any(|s| s.group == Group::Yours || s.check.is_some());
             let proof = match p.by.as_str() {
                 "session" => line(&p.proof, MAX_LINE),
@@ -885,15 +1034,18 @@ impl Work<'_> {
                 decision: None,
                 more: Map::new(),
             };
-            out.insert(line(name, MAX_TITLE), pass);
+            out.insert(name, pass);
         }
         (out, r.passed.values().any(|p| p.by == "owner"))
     }
 
     /// How `r` was there, for whoever looks it up.
     fn was(&self, r: &OldRequest) -> Value {
-        let passed = r.passed.iter().map(|(name, p)| {
-            let by = line(&p.by, MAX_TITLE);
+        let passed = r.passed.iter().take(MOST_STAGES).map(|(name, p)| {
+            let by = match p.by.as_str() {
+                "owner" => "the user, as those files say: no yes of theirs here".into(),
+                by => line(by, MAX_TITLE),
+            };
             let p = json!({ "by": by, "proof": line(&p.proof, MAX_LINE), "at": self.past(p.at) });
             (line(name, MAX_TITLE), p)
         });
@@ -914,10 +1066,8 @@ impl Work<'_> {
     /// The request that `r` is a part of: only one that is no part itself.
     fn parent(&mut self, r: &OldRequest) -> Option<u64> {
         let name = r.parent.as_deref().and_then(some)?;
-        let whole = self.f.requests.iter().find(|w| w.id == name);
-        let mut parts = self.f.requests.iter();
-        let has_parts = parts.any(|p| p.parent.as_deref() == Some(&r.id));
-        let fine = whole.is_some_and(|w| w.id != r.id && w.parent.is_none()) && !has_parts;
+        let whole = self.parents.get(name).is_some_and(Option::is_none);
+        let fine = whole && name != r.id && !self.wholes.contains(r.id.as_str());
         let n = self.here(name).filter(|_| fine);
         if n.is_none() {
             let what = format!("that {} is a part of {:?}", r.id, line(name, 20));
@@ -946,7 +1096,9 @@ impl Work<'_> {
                 "request" => a.id.as_str().and_then(|r| self.here(r)),
                 "issue" => {
                     let link = format!("https://github.com/{}/issues/{}", a.repo, a.id);
-                    if crate::fleet::claude::pulls::item(&link).is_some() {
+                    if let Some((repo, id)) = crate::fleet::claude::pulls::item(&link) {
+                        // Only what was read of it.
+                        let link = format!("https://github.com/{repo}/issues/{id}");
                         over.extend(done.map(|at| (link.clone(), at)));
                         after.push(link);
                         continue;
@@ -972,7 +1124,7 @@ impl Work<'_> {
         // All it waited for is over, and none of it can be named here.
         let look = match (after.is_empty(), last) {
             (true, Some(at)) => at,
-            _ => ms(next.look),
+            _ => ms(next.look).min(self.with.now + FAR),
         };
         Some(Next {
             what,
@@ -1120,6 +1272,8 @@ impl Work<'_> {
             let why = q.settled.as_deref().and_then(some);
             line(why.unwrap_or("no longer asked there"), MAX_NOTE)
         });
+        let about = about.iter().take(MAX_MANY).map(|r| line(r, 20));
+        let about: Vec<_> = about.collect();
         let before = json!({ "id": q.id, "who": line(&q.who, MAX_LABEL), "about": about });
         Question {
             text: line(&q.text, MAX_ASKED),
@@ -1167,7 +1321,8 @@ impl Work<'_> {
         }
     }
 
-    fn put(&mut self, name: String, what: What, why: &str) -> Done {
+    /// Lay `what` before the owner; `x` is what it is made of in the files.
+    fn put(&mut self, name: String, what: What, why: &str, x: &impl Serialize) -> Done {
         self.l.is_new(&what)?;
         let change = Change {
             what,
@@ -1184,7 +1339,7 @@ impl Work<'_> {
             more: Map::new(),
         };
         let n = self.l.put_forward(change);
-        self.took(name, n, &"");
+        self.took(name, n, x);
         Ok(())
     }
 
@@ -1224,8 +1379,13 @@ impl Work<'_> {
             return Err("it is not among the files".into());
         };
         let script = first_line(script);
-        let approved = self.l.about.checks.get(name);
-        if approved.is_some_and(|c| c.script == script.trim_end()) {
+        let approved = self
+            .l
+            .about
+            .checks
+            .get(name)
+            .map(|c| c.script == script.trim_end());
+        if approved == Some(true) {
             return Ok(Stands::Yes);
         }
         if self.with.without.iter().any(|w| w == name) {
@@ -1238,10 +1398,14 @@ impl Work<'_> {
             );
         }
         let key = format!("check {name}");
-        match self.stands(&key) {
+        let stands = self.stands(&key);
+        if stands != Stands::New {
+            self.had(&key, &script);
+        }
+        match stands {
             Stands::New => {}
-            // Their yes to it was taken back since.
-            Stands::Yes => return Ok(Stands::No),
+            // The one they approved runs on. None: their yes was taken back since.
+            Stands::Yes if approved.is_none() => return Ok(Stands::No),
             s => return Ok(s),
         }
         if approved.is_some() {
@@ -1255,16 +1419,16 @@ impl Work<'_> {
         let new = NewCheck {
             name: name.into(),
             does,
-            script,
+            script: script.clone(),
         };
-        let (what, script) = match self.l.check_change(&new)? {
+        let what = match self.l.check_change(&new)? {
             What::Check { script, .. } if redact(&script) != script => {
                 return Err("something in it looks like a credential".into())
             }
-            what => (what, new.script),
+            what => what,
         };
         let why = "From the list before this one, whose stages went by it. Your yes there doesn't count here: read it first.";
-        self.put(key, what, why)?;
+        self.put(key, what, why, &script)?;
         self.plan
             .proposes
             .push(format!("the script {name:?}, which {}", new.does));
@@ -1281,7 +1445,11 @@ impl Work<'_> {
 
     fn stages(&mut self, waits: &[String], runs: &BTreeSet<String>) {
         const KEY: &str = "stages";
-        if self.f.stages.is_empty() || self.stands(KEY) != Stands::New {
+        if self.f.stages.is_empty() {
+            return;
+        }
+        if self.stands(KEY) != Stands::New {
+            self.had(KEY, &self.f.stages);
             return;
         }
         if !self.l.about.stages.is_empty() {
@@ -1334,7 +1502,7 @@ impl Work<'_> {
         let what = self.l.stages_change(&new);
         let why =
             "The stages of the list before this one. Those that are yours pass only by your press.";
-        match what.and_then(|what| self.put(KEY.into(), what, why)) {
+        match what.and_then(|what| self.put(KEY.into(), what, why, &self.f.stages)) {
             Ok(()) => {
                 let all: Vec<_> = new.into_iter().map(|s| s.name).collect();
                 self.plan
@@ -1354,6 +1522,7 @@ impl Work<'_> {
             }
             let key = format!("rule {}", r.id);
             if self.stands(&key) != Stands::New {
+                self.had(&key, r);
                 continue;
             }
             let said = self.with.areas.get(&r.id).map(String::as_str);
@@ -1383,7 +1552,7 @@ impl Work<'_> {
             };
             let why = "A rule of the list before this one. Your yes there doesn't count here.";
             let what = self.l.rule_change(&new);
-            match what.and_then(|what| self.put(key, what, why)) {
+            match what.and_then(|what| self.put(key, what, why, r)) {
                 Ok(()) => {
                     let what = format!("{short}, for {}", area.name());
                     self.plan.proposes.push(what);

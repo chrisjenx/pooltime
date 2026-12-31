@@ -17,7 +17,9 @@ use super::fleet_mcp::{find_session, text, tool_error};
 use crate::fleet::claude::peek::redact;
 use crate::fleet::list::levels::{Area, Decide, Level, Moved, Mover, Propose, Said, What};
 use crate::fleet::list::work::{number, Ask, New, Set, Step, SHOWN};
-use crate::fleet::list::{By, Group, LeftOut, Message, Request, Running, Source, Who, Whole};
+use crate::fleet::list::{
+    By, Group, LeftOut, Message, Request, Running, Source, Who, Whole, NO_YES,
+};
 use crate::fleet::proto::{FleetSession, SESSION_HEADER};
 use crate::fleet::server::lists::{at_work, Head, ListError};
 use crate::fleet::server::FleetState;
@@ -981,7 +983,11 @@ fn overview(l: &Whole, all: bool, look: &Look) -> String {
         };
         let about = q.request.map(|r| format!(" (R{r})")).unwrap_or_default();
         let answer = l.answered(q).unwrap_or_default();
-        out.push(format!("Q{n} {said}{about}: {}\n→ {answer}", q.text));
+        let how = match q.imported() {
+            true => format!(" ({NO_YES})"),
+            false => String::new(),
+        };
+        out.push(format!("Q{n} {said}{about}: {}\n→ {answer}{how}", q.text));
     }
     for (n, q) in l.questions.iter().filter(|(_, q)| q.open()) {
         let about = q.request.map(|r| format!(" (R{r})")).unwrap_or_default();
@@ -1149,7 +1155,11 @@ fn one(l: &Whole, n: u64) -> Option<String> {
     let asked = asked.iter().map(|(q, x)| {
         // One that isn't taken yet, the owner may still change.
         let answer = l.answered(x).filter(|_| x.taken_at.is_some());
-        json!({ "question": format!("Q{q}"), "text": x.text, "answer": answer })
+        let mut v = json!({ "question": format!("Q{q}"), "text": x.text, "answer": answer });
+        if x.imported() {
+            v["known"] = json!(NO_YES);
+        }
+        v
     });
     v["questions"] = asked.collect::<Vec<_>>().into();
     v["marks"] = json!(r
@@ -1334,6 +1344,27 @@ mod tests {
         let all = v["tools"].as_array().unwrap().iter();
         let names = all.map(|t| t["name"].as_str().unwrap().to_owned());
         names.filter(|n| n.starts_with("list_")).collect()
+    }
+
+    /// What the files of a list before say is nowhere told as the user's own.
+    #[test]
+    fn an_imported_answer_is_told_as_one() {
+        let mut l = Whole::default();
+        let q = json!({"text": "Merge it?", "options": [{"label": "Yes"}], "kind": "merge", "request": 1,
+            "at": 1, "answer": {"picked": 1, "at": 2, "source": "imported"}, "taken_at": 2});
+        l.questions.insert(1, serde_json::from_value(q).unwrap());
+        let r = json!({"title": "Paint", "words": "paint it", "asked_at": 1});
+        l.requests.insert(1, serde_json::from_value(r).unwrap());
+        let look = Look {
+            now: 3,
+            there: HashSet::new(),
+            project: String::new(),
+        };
+        for said in [overview(&l, true, &look), one(&l, 1).unwrap()] {
+            assert!(said.contains(NO_YES), "{said}");
+        }
+        let no = l.close("R1", "done", None, 3).unwrap_err();
+        assert!(no.contains(NO_YES), "{no}");
     }
 
     #[tokio::test]

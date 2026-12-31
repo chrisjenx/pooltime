@@ -113,23 +113,27 @@ async fn back(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<i
         }
     }
     let (id, list) = found.context(none)?;
-    let (mut taken, mut since) = (0, 0);
-    for kind in ["messages", "requests", "questions"] {
-        for v in list[kind].as_object().into_iter().flat_map(|o| o.values()) {
-            match v["before"].is_object() {
-                true => taken += 1,
-                false => since += 1,
-            }
-        }
-    }
-    if taken == 0 {
+    let taken = &list["taken_over"];
+    if taken["from"] != json!(files.from()) {
         anyhow::bail!(none);
     }
+    if taken["made"] != true {
+        anyhow::bail!(
+            "that list was there before these files were taken over into it, so this doesn't delete it. \
+             It does nothing while its assistant is off"
+        );
+    }
+    let all = ["messages", "requests", "questions", "rules", "decisions"].into_iter();
+    let all = all.filter_map(|k| list[k].as_object());
+    let all: Vec<&Value> = all.flat_map(|o| o.values()).collect();
+    let from = all.iter().filter(|v| v["before"].is_object()).count();
     println!(
-        "The list {} ({}, profile {}): {taken} things from the files, {since} that came since.",
+        "The list {} ({}, profile {}): {from} things from the files, {} that came since. Your answers to \
+         what was proposed, and its levels, go too.",
         line(&format!("{:?}", files.title), 100),
         line(&files.project, 200),
         line(&files.profile, 100),
+        all.len() - from,
     );
     if dry_run {
         println!("Nothing was changed (--dry-run).");
@@ -151,9 +155,7 @@ pub async fn run(client: &Client, args: TakeOverArgs) -> anyhow::Result<i32> {
     }
     let areas: BTreeMap<String, String> = args.areas.into_iter().collect();
     let mut body = json!({ "files": files, "areas": areas, "without": args.without });
-    let first = client.take_over(body.clone()).await.context(
-        "ask the fleet server what it would do (one older than this pooltime can't: update it first)",
-    )?;
+    let first = client.take_over(body.clone()).await?;
     let a = read_answer(&first)?;
     println!(
         "{}\n",

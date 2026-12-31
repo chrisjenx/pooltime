@@ -14,6 +14,7 @@ pub(super) const TABLES: &str = "CREATE TABLE IF NOT EXISTS list_taken (
          was TEXT NOT NULL,
          PRIMARY KEY (list, what)
      );";
+/// Its `n` is 1 where the take-over made the list.
 const FROM: &str = "from";
 
 /// What the owner says with the files.
@@ -53,9 +54,12 @@ fn taken(tx: &Transaction<'_>, list: &str) -> Result<Taken, ListError> {
     Ok(Taken { from, items })
 }
 
-fn note(tx: &Transaction<'_>, list: &str, taken: Taken) -> Result<(), ListError> {
+fn note(tx: &Transaction<'_>, list: &str, taken: Taken, new: bool) -> Result<(), ListError> {
+    let sql = "SELECT n FROM list_taken WHERE list = ?1 AND what = ?2";
+    let made: Option<i64> = tx.query_row(sql, [list, FROM], |r| r.get(0)).optional()?;
+    let n = made.map_or(u64::from(new), |n| n as u64);
     tx.execute("DELETE FROM list_taken WHERE list = ?1", [list])?;
-    let from = taken.from.map(|was| (FROM.to_owned(), Took { n: 0, was }));
+    let from = taken.from.map(|was| (FROM.to_owned(), Took { n, was }));
     for (what, t) in taken.items.into_iter().chain(from) {
         tx.execute(
             "INSERT INTO list_taken (list, what, n, was) VALUES (?1, ?2, ?3, ?4)",
@@ -66,6 +70,16 @@ fn note(tx: &Transaction<'_>, list: &str, taken: Taken) -> Result<(), ListError>
 }
 
 impl ListStore {
+    /// Whose files list `id` has taken over ([`Files::from`]), and whether that made the list.
+    pub fn taken_from(&self, id: &str) -> Result<Option<(String, bool)>, ListError> {
+        let sql = "SELECT was, n FROM list_taken WHERE list = ?1 AND what = ?2";
+        let conn = self.conn();
+        let its = conn.query_row(sql, [id, FROM], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)? == 1))
+        });
+        Ok(its.optional()?)
+    }
+
     /// What taking over `files` does to the list of that profile and project, or to a new one; and do it,
     /// when `wish.shown` is just that. `who` is the view that asks.
     pub fn take_over(
@@ -119,7 +133,7 @@ impl ListStore {
             None => None,
             Some(shown) if shown != digest => return Err(ListError::NotShown),
             Some(_) => {
-                note(&tx, &id, taken)?;
+                note(&tx, &id, taken, new)?;
                 tx.commit()?;
                 Some((id, rev))
             }

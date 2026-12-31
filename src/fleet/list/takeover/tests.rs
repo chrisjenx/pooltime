@@ -153,7 +153,8 @@ fn a_try_outs_list_comes_whole() {
     assert_eq!(r.line, "built, and shown to you");
     let before = &r.more["before"];
     assert_eq!(before["notes"][1]["text"], "the shadow stays");
-    assert_eq!(before["passed"]["your look"]["by"], "owner");
+    let by = before["passed"]["your look"]["by"].as_str().unwrap();
+    assert!(by.contains("no yes of theirs here"));
     assert_eq!(before["passed"]["merged"]["proof"], "#7 merged");
     let passed: Vec<_> = r.passed.keys().map(String::as_str).collect();
     assert_eq!(passed, ["building", "merged"]);
@@ -375,9 +376,20 @@ fn credentials_are_masked_and_no_script_has_one() {
             text: key.into(),
         }],
     );
+    f.questions[0].about = format!("R1, {key}\u{202e}");
+    let after = OldAfter {
+        kind: "issue".into(),
+        id: 7.into(),
+        repo: format!("o/r/issues/7?{key}"),
+        ..OldAfter::default()
+    };
+    f.requests[1].next.as_mut().unwrap().after = vec![after];
     let mut rig = Rig::new();
     let plan = rig.run(&f);
-    assert!(!format!("{:?} {plan:?}", rig.l).contains(key));
+    let next = rig.l.requests[&2].next.as_ref().unwrap();
+    assert_eq!(next.after, ["https://github.com/o/r/issues/7"]);
+    let all = format!("{:?} {plan:?}", rig.l);
+    assert!(!all.contains(key) && !all.contains("202e"));
     assert!(rig.l.requests[&1].own.is_none(), "their words all the same");
     has(&plan.left, "looks like a credential");
 }
@@ -528,6 +540,139 @@ fn a_list_takes_the_files_of_one_assistant() {
     let with = with(&rig.areas);
     let no = rig.l.take_over(&mut rig.taken, &f, &with);
     assert!(no.unwrap_err().contains("another assistant's files"));
+}
+
+/// A stage of the files that only looks like one of the owner's here is that one.
+#[test]
+fn a_name_that_looks_the_same_passes_nothing() {
+    for name in ["your\u{200b} look", " your  look", "your look\n"] {
+        let mut f = shop();
+        f.stages.push(OldStage {
+            name: name.into(),
+            group: "moving".into(),
+            ..OldStage::default()
+        });
+        for by in ["session", "check"] {
+            let p = OldPass {
+                by: by.into(),
+                ..OldPass::default()
+            };
+            f.requests[1].passed.insert(name.into(), p);
+        }
+        let mut rig = Rig::new();
+        let yours =
+            json!([{ "name": "your look", "group": "yours" }, { "name": "live", "group": "done" }]);
+        rig.l.about.stages = serde_json::from_value(yours).unwrap();
+        rig.run(&f);
+        assert_eq!(rig.at(2), "your look", "{name:?}");
+    }
+}
+
+/// The assistant and the page hear that an answer is only known from the files.
+#[test]
+fn an_imported_answer_makes_no_wish_of_theirs() {
+    let mut rig = Rig::new();
+    rig.run(&shop());
+    let new = || crate::fleet::list::work::New {
+        title: "Darker".into(),
+        words: "make it darker".into(),
+        ..Default::default()
+    };
+    let no = rig.l.add(new(), Some("Q1"), None, NOW);
+    assert!(no.unwrap_err().contains("in the list before"));
+    rig.l
+        .add(new(), None, Some("they said so there"), NOW)
+        .unwrap();
+    let news = crate::fleet::list::news::of_the_owner(&rig.l, |_| false);
+    let lines: Vec<_> = news.into_iter().map(|i| i.line).collect();
+    assert_eq!(
+        lines,
+        ["M5: something in the list before this one is not sorted yet"]
+    );
+}
+
+/// What is left out keeps its number, and nothing here still speaks of it.
+#[test]
+fn no_number_is_given_twice() {
+    let mut f = shop();
+    let old = NOW as f64 / 1000.0 - 100.0 * 86400.0;
+    f.requests[4].done_at = Some(old);
+    f.requests.truncate(5);
+    f.requests.remove(0);
+    f.requests[0].next = Some(OldNext {
+        what: "go on".into(),
+        look: 1e30,
+        after: vec![OldAfter {
+            kind: "request".into(),
+            id: "R5".into(),
+            ..OldAfter::default()
+        }],
+        at: 1.0,
+    });
+    f.questions[0].about = "R5".into();
+    let mut rig = Rig::new();
+    rig.run(&f);
+    assert!(!rig.l.requests.contains_key(&5));
+    assert_eq!(rig.l.questions[&1].request, None);
+    let next = rig.l.requests[&2].next.as_ref().unwrap();
+    assert!(
+        next.after.is_empty() && next.look <= NOW,
+        "it is time to look"
+    );
+    let new = crate::fleet::list::work::New {
+        title: "New".into(),
+        words: "new".into(),
+        ..Default::default()
+    };
+    assert_eq!(rig.l.add(new, None, Some("why"), NOW).unwrap(), 6);
+}
+
+#[test]
+fn what_changed_in_a_script_a_rule_or_the_stages_is_named() {
+    let mut f = shop();
+    f.stages.pop();
+    f.scripts.remove("mailed");
+    let mut rig = Rig::new();
+    rig.run(&f);
+    rig.answer("site-live", Said::Yes);
+    let script = f.scripts.get_mut("site-live").unwrap();
+    script.push_str("print('unknown')\n");
+    f.rules[0].text = "Other colours too".into();
+    let plan = rig.run(&f);
+    has(
+        &plan.left,
+        "check site-live, rule L1: taken before, and changed",
+    );
+    has(&plan.proposes, "the stages");
+    assert!(
+        !plan.know.iter().any(|k| k.contains("without its check")),
+        "the approved one runs on"
+    );
+    f.stages[0].name = "wanted".into();
+    has(&rig.run(&f).left, "stages");
+}
+
+/// Going through the message anew for each of them would take minutes, and the runner end it.
+#[test]
+fn many_requests_may_name_one_long_message() {
+    let mut f = shop();
+    f.messages[0].text = "word ".repeat(200_000);
+    let more = (10..MOST as u64).map(|n| OldRequest {
+        id: format!("R{n}"),
+        words: "another".into(),
+        from: Some("M1".into()),
+        parent: Some("R1".into()),
+        ..OldRequest::default()
+    });
+    f.requests.extend(more);
+    Rig::new().run(&f);
+
+    let one = |n: usize| format!("{{\"questions\": [{}{{}}]}}", "{},".repeat(n - 1));
+    assert!(serde_json::from_str::<Files>(&one(MOST)).is_ok());
+    assert!(serde_json::from_str::<Files>(&one(MOST + 1)).is_err());
+    f.stages = vec![OldStage::default(); MOST_STAGES + 1];
+    let no = Whole::default().take_over(&mut Taken::default(), &f, &with(&BTreeMap::new()));
+    assert!(no.unwrap_err().contains("stages"));
 }
 
 /// A folder with the shop's files, to be changed.

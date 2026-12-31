@@ -246,6 +246,10 @@ pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool) -> Vec<Item> {
                 Kind::Heard,
                 format!("M{n}: a session was started with words that may be your user's"),
             ),
+            (Source::Imported, _) => (
+                Kind::Heard,
+                format!("M{n}: something in the list before this one is not sorted yet"),
+            ),
             (_, Some(s)) if assistant(s) => (
                 Kind::Heard,
                 format!("M{n}: what your user wrote in your chat is not sorted yet"),
