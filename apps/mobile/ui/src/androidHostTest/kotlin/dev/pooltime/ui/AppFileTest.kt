@@ -82,6 +82,10 @@ class AppFileTest(private val name: String, private val fontScale: Float) {
         ),
         "damaged" to Case(listOf("Not a working Android app"), "Download again", ui = got(ApkVerdict.Damaged)),
         "too-large" to Case(listOf("Android app · 312 MB", "Too large to open here: the limit is 200 MB."), null, ui = AppFileUi.TooBig(TooLarge(312, 200))),
+        "too-large-older-machine" to Case(
+            listOf("Too large to open here: the limit is 25 MB. Update pooltime on its machine: newer ones send larger apps."), null,
+            ui = AppFileUi.TooBig(TooLarge(47, 25)),
+        ),
     )
 
     private fun show(content: @Composable () -> Unit) = rule.setContent {
@@ -131,7 +135,7 @@ class AppFileTest(private val name: String, private val fontScale: Float) {
         @JvmStatic
         @ParameterizedRobolectricTestRunner.Parameters(name = "{0} at {1}")
         fun all(): List<Array<Any>> = listOf(
-            "found", "downloading", "stopped", "permission", "ready", "ready-same-number", "same", "older", "other-key", "other-app", "damaged", "too-large", "zip",
+            "found", "downloading", "stopped", "permission", "ready", "ready-same-number", "same", "older", "other-key", "other-app", "damaged", "too-large", "too-large-older-machine", "zip",
         ).flatMap { listOf(arrayOf<Any>(it, 1f), arrayOf<Any>(it, 2f)) }
     }
 }

@@ -124,7 +124,8 @@ internal fun AppFileScreen(machine: String, path: String, session: String, insta
                 ui, app.installed, allowed,
                 onDownload = app::download,
                 onCancel = app::cancel,
-                onAgain = app::retry,
+                onRetry = app::retry,
+                onAgain = app::again,
                 onSetting = {
                     afterSetting = true
                     installer.openSetting()
@@ -144,6 +145,7 @@ internal fun AppFile(
     allowed: Boolean,
     onDownload: () -> Unit = {},
     onCancel: () -> Unit = {},
+    onRetry: () -> Unit = {},
     onAgain: () -> Unit = {},
     onSetting: () -> Unit = {},
     onInstall: () -> Unit = {},
@@ -152,11 +154,15 @@ internal fun AppFile(
     when (ui) {
         AppFileUi.Loading -> CenteredMessage("Loading…", null, loading = true)
         is AppFileUi.Failed -> CenteredMessage(
-            if (ui.message.startsWith("no file ")) "File not found" else "Couldn't get the file", ui.message, "Try again", onAgain,
+            if (ui.message.startsWith("no file ")) "File not found" else "Couldn't get the file", ui.message, "Try again", onRetry,
         )
         is AppFileUi.TooBig -> FileCard {
             Head("Android app · ${ui.tooLarge.sizeMb} MB")
-            Say("Too large to open here: the limit is ${ui.tooLarge.limitMb} MB.")
+            Say(
+                "Too large to open here: the limit is ${ui.tooLarge.limitMb} MB." +
+                    // Any file's limit: a machine from before APKs had their own.
+                    if (ui.tooLarge.limitMb <= 25) " Update pooltime on its machine: newer ones send larger apps." else "",
+            )
         }
         is AppFileUi.Found -> FileCard {
             Head("Android app · ${mb(ui.size)} MB")
@@ -210,7 +216,7 @@ internal fun AppFile(
                 }
                 ApkVerdict.Damaged -> {
                     Head("Not a working Android app")
-                    Say("The file is damaged or incomplete.")
+                    Say("The file is damaged or incomplete, or needs a newer Android.")
                     Main("Download again", onAgain)
                 }
             }

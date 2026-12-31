@@ -20,6 +20,7 @@ class PooltimeApplication : Application() {
             // FCM replaces the core module's no-push default.
             modules(platformModule(), coreModule, module { single<PushProvider> { FcmPushProvider(androidContext()) } })
         }
+        kotlin.concurrent.thread(isDaemon = true) { dev.pooltime.core.update.AndroidAppPackages.clearOld(this) }
         // Foreground: any of the app's activities started (split screen included). The process
         // lifecycle waits a moment before "stopped", so turning the phone or switching activities
         // does not count as leaving.

@@ -13,7 +13,7 @@ class AndroidAppPackages(private val context: Context) : AppPackages {
     private val pm = context.packageManager
     private val dir = File(context.cacheDir, DIR)
 
-    override val installed: AppPackage by lazy { describe(pm.getPackageInfo(context.packageName, signingFlag))!! }
+    override val installed: AppPackage by lazy { describe(pm.getPackageInfo(context.packageName, signingFlags(Build.VERSION.SDK_INT)))!! }
 
     override fun start(): ApkFile {
         check(dir.isDirectory || dir.mkdirs()) { "Couldn't make room for the download" }
@@ -58,14 +58,11 @@ class AndroidAppPackages(private val context: Context) : AppPackages {
 
     // Android checks the signature over the whole file before it answers with the signers.
     override fun read(file: ApkFile): AppPackage? = runCatching {
-        val info = pm.getPackageArchiveInfo(file.path, signingFlag) ?: return null
+        val info = pm.getPackageArchiveInfo(file.path, signingFlags(Build.VERSION.SDK_INT)) ?: return null
         // Where the label's resources are.
         info.applicationInfo?.apply { sourceDir = file.path; publicSourceDir = file.path }
         describe(info)
     }.getOrNull()
-
-    @Suppress("DEPRECATION")
-    private val signingFlag = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
 
     @Suppress("DEPRECATION")
     private fun describe(p: PackageInfo?): AppPackage? {
@@ -96,5 +93,22 @@ class AndroidAppPackages(private val context: Context) : AppPackages {
 
     companion object {
         const val DIR = "updates"
+
+        /**
+         * What to ask for to learn who signed a package. The old way too on new versions: Android 9,
+         * 10 and 13 only look at a file's signature when asked that way, and otherwise say it has none.
+         */
+        @Suppress("DEPRECATION")
+        internal fun signingFlags(sdk: Int): Int =
+            PackageManager.GET_SIGNATURES or (if (sdk >= 28) PackageManager.GET_SIGNING_CERTIFICATES else 0)
+
+        /**
+         * Removes downloads from an earlier day at start: the last one is still there after an
+         * update. A fresh one may be waiting for the setting that Android stopped the app over.
+         */
+        fun clearOld(context: Context) {
+            val day = System.currentTimeMillis() - 24 * 3_600_000L
+            File(context.cacheDir, DIR).listFiles()?.forEach { if (it.lastModified() < day) it.delete() }
+        }
     }
 }

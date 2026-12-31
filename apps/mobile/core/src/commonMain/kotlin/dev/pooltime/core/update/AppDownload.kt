@@ -105,10 +105,19 @@ class AppDownload internal constructor(
         }
     }
 
-    /** Looks the file up again, after [AppFileUi.Failed] or for a fresh copy. */
+    /** Looks the file up again, after [AppFileUi.Failed] or when the download is gone. */
     fun retry() {
         job?.cancel()
         job = scope.launch { look() }
+    }
+
+    /** Downloads the file anew, from the start: what came was damaged. */
+    fun again() {
+        job?.cancel()
+        job = scope.launch {
+            look()
+            download()
+        }
     }
 
     private suspend fun look() {
@@ -128,9 +137,8 @@ class AppDownload internal constructor(
             }
             whole = head.bytes.takeIf { head.size == null }
             AppFileUi.Found(head.size ?: head.bytes.size.toLong())
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
+            coroutineContext.ensureActive()
             TooLarge.parse(e.message)?.let { AppFileUi.TooBig(it) } ?: AppFileUi.Failed(e.message ?: "could not load the file")
         }
     }
@@ -154,9 +162,16 @@ class AppDownload internal constructor(
     /** Stops the download and forgets what came. */
     fun cancel() {
         val u = _ui.value as? AppFileUi.Downloading ?: return
-        job?.cancel()
+        val old = job
+        val partial = file
+        file = null
+        old?.cancel()
         installNext = false
         _ui.value = AppFileUi.Found(u.size)
+        scope.launch {
+            old?.join()
+            withContext(io) { partial?.delete() }
+        }
     }
 
     private suspend fun fetch(start: Long, size: Long) {
@@ -181,7 +196,9 @@ class AppDownload internal constructor(
             }
             check(to)
         } catch (e: CancellationException) {
-            throw e
+            coroutineContext.ensureActive()
+            // Not this download was cancelled but the connection under it (the fleet was left).
+            _ui.value = AppFileUi.Stopped(got, size, "The connection was closed")
         } catch (e: ApiError) {
             _ui.value = AppFileUi.Stopped(got, size, e.message ?: "the download stopped")
         } catch (e: Exception) {
@@ -233,9 +250,9 @@ class AppDownload internal constructor(
         return block()
     }
 
-    /** Its screen is gone: whether nothing is worth keeping. A download under way is. */
+    /** Its screen is gone: whether nothing is worth keeping. A download under way, or cut, is. */
     internal fun left(): Boolean {
-        if (_ui.value is AppFileUi.Downloading || _ui.value is AppFileUi.Checking) return false
+        if (_ui.value is AppFileUi.Downloading || _ui.value is AppFileUi.Checking || _ui.value is AppFileUi.Stopped) return false
         job?.cancel()
         scope.launch { drop() }
         return true
@@ -257,8 +274,8 @@ class AppDownload internal constructor(
 
 /**
  * The APKs opened from transcripts, app-wide: a download outlives its screen, and is found again,
- * finished or not, when the link is opened again. One whose screen is left when it isn't
- * downloading is forgotten, so the link opens what the machine has by then. On the main thread.
+ * finished or not, when the link is opened again. One whose screen is left before it began or once
+ * it is there is forgotten, so the link opens what the machine has by then. On the main thread.
  */
 class AppDownloads(
     private val connection: ConnectionRepository,

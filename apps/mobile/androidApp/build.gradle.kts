@@ -15,10 +15,12 @@ if (file("google-services.json").exists()) {
 // writes), with the commit: builds between two releases share the number. A `+` marks uncommitted changes.
 val appRelease: String = providers.fileContents(layout.projectDirectory.file("../../../Cargo.toml")).asText.get()
     .let { Regex("""(?m)^version = "(\d+\.\d+\.\d+)"""").find(it)?.groupValues?.get(1) ?: error("no version in Cargo.toml") }
-fun git(vararg args: String) = providers.exec {
-    commandLine("git", *args)
-    isIgnoreExitValue = true
-}.standardOutput.asText.map { it.trim() }.getOrElse("")
+fun git(vararg args: String): String = runCatching {
+    providers.exec {
+        commandLine("git", *args)
+        isIgnoreExitValue = true
+    }.standardOutput.asText.get().trim()
+}.getOrDefault("") // No git here: the release alone.
 val commit: String = git("rev-parse", "--short=7", "HEAD").let {
     if (it.isEmpty() || git("status", "--porcelain", "--untracked-files=no").isEmpty()) it else "$it+"
 }

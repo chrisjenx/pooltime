@@ -49,9 +49,19 @@ actual fun rememberFileSave(onSaved: (Saved) -> Unit): (name: String, mime: Stri
     // Before Android 10 an app can't write to Downloads by itself: the user picks the place.
     var waiting by remember { mutableStateOf<Triple<String, String, SaveSource>?>(null) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
-        val (name, mime, source) = waiting ?: return@rememberLauncherForActivityResult
+        if (uri == null) {
+            waiting = null
+            return@rememberLauncherForActivityResult
+        }
+        val (name, mime, source) = waiting ?: run {
+            // The screen was made anew meanwhile (the phone was turned): the file to save is not
+            // at hand any more, and an empty one would look like it.
+            runCatching { android.provider.DocumentsContract.deleteDocument(context.contentResolver, uri) }
+            said(Saved("Couldn't save the file: try again"))
+            return@rememberLauncherForActivityResult
+        }
         waiting = null
-        if (uri != null) save("Saved", name, mime) { uri.also { context.contentResolver.openOutputStream(it)!!.use(source::writeTo) } }
+        save("Saved", name, mime) { uri.also { context.contentResolver.openOutputStream(it)!!.use(source::writeTo) } }
     }
     return { name, mime, source ->
         if (Build.VERSION.SDK_INT >= 29) {

@@ -142,19 +142,50 @@ class AppDownloadTest {
     @Test
     fun aCutDownloadGoesOnWhereItStopped() = runTest {
         var down = true
-        val d = downloads { req ->
+        val all = downloads { req ->
             if (down && req.url.parameters["offset"]!!.toLong() >= 2 * AppDownload.PART) says("machine mini-1 is offline") else part(req)
-        }.open()
+        }
+        val d = all.open()
         advanceUntilIdle()
         d.download()
         advanceUntilIdle()
         assertEquals(AppFileUi.Stopped(2 * AppDownload.PART, apk.size.toLong(), "machine mini-1 is offline"), d.ui.value)
+        // Also when the screen was left meanwhile.
+        all.leave(d)
+        assertEquals(d, all.open())
         down = false
         asked.clear()
         d.download()
         advanceUntilIdle()
         assertEquals("mini-1 ${2 * AppDownload.PART}", asked.first())
         assertContentEquals(apk, packages.files[assertIs<AppFileUi.Downloaded>(d.ui.value).file.name])
+    }
+
+    @Test
+    fun aLostConnectionIsTriedAgainByItself() = runTest {
+        var lost = 2
+        val d = downloads { req ->
+            if (req.url.parameters["offset"]!!.toLong() == AppDownload.PART && lost-- > 0) awaitCancellation() else part(req)
+        }.open()
+        advanceUntilIdle()
+        d.download()
+        advanceUntilIdle()
+        assertContentEquals(apk, packages.files[assertIs<AppFileUi.Downloaded>(d.ui.value).file.name])
+    }
+
+    @Test
+    fun aDamagedFileIsDownloadedAgainWithOneTap() = runTest {
+        packages.says = null
+        val d = downloads { part(it) }.open()
+        advanceUntilIdle()
+        d.download()
+        advanceUntilIdle()
+        assertEquals(ApkVerdict.Damaged, assertIs<AppFileUi.Downloaded>(d.ui.value).verdict)
+        packages.says = NEXT
+        d.again()
+        advanceUntilIdle()
+        assertEquals(ApkVerdict.Update(NEXT), assertIs<AppFileUi.Downloaded>(d.ui.value).verdict)
+        assertEquals(1, packages.files.size)
     }
 
     @Test
@@ -229,6 +260,7 @@ class AppDownloadTest {
         assertEquals(AppFileUi.Downloading(AppDownload.PART, apk.size.toLong()), d.ui.value)
         d.cancel()
         advanceUntilIdle()
+        assertTrue(packages.files.isEmpty())
         assertEquals(AppFileUi.Found(apk.size.toLong()), d.ui.value)
         assertFalse(d.takeInstall())
     }

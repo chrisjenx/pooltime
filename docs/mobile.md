@@ -208,7 +208,8 @@ install** downloads it (up to 200 MiB, in parts; it goes on when you leave the s
 download goes on where it stopped) and opens Android's own installer, which always asks. The first
 time, Android also wants **Allow from this source** switched on for pooltime: the app says so and
 opens that setting. You stay joined. The session's machine needs a pooltime that sends APKs over
-25 MiB. Google Play Protect may offer to scan an app it hasn't seen; that is Google's screen.
+25 MiB. Google Play Protect may offer to scan an app it hasn't seen (**More
+details**, **Install without scanning** goes on without); that is Google's screen.
 
 Before anything is offered for installing, the app checks the downloaded file: it must be pooltime,
 signed with the same key as the app that runs, and not older. Anything else is refused with the
