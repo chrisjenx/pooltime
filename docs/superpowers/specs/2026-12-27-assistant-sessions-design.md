@@ -405,17 +405,15 @@ the suggestion is added when it comes.
 
 **Proposed**, how that works:
 
-- **Areas** are the sorts of question that come up: look, wording, merges, releases, what can't be undone, and what else the scan
-  finds. Money is always one. Removing finished sessions is none: that stays a yes or "only its own".
-- **Four levels:** *manual* (it asks, without a suggestion), *suggests* (it asks, with its pick), *decides and shows* (each decision
-  stands on the page and can be taken back), *full auto* (only their number stands there, and the decisions are one step behind it).
-- **Where it starts:** set-up scans the project and its past sessions and offers a level for each area, with the reason for it. What
-  the project's own instructions allow becomes a level too, and from then on the level counts. Where nothing shows what the owner
-  wants: *suggests*. Money: *manual*.
+- **Which areas and levels there are, and where each starts, is drawn with set-up (#658)** and shown to the owner there. As it stands:
+  three levels (ask me, some by itself, all by itself), each with a sentence on what it means in that area; areas such as merging,
+  releases, looks, starting work, cleaning up, money, and what can't be undone. Where the scan shows nothing: *ask me*. "It removes
+  finished sessions, also ones you started" is then the area cleaning up, where *some* is only its own.
+- What the project's own instructions allow becomes a level, and from then on the level counts. What they require always holds.
 - **Up** only by the owner's yes, in the view or the app and never in a session (#349). The assistant may ask for it when their
   answers show it, but not for money. **Down** at any time, also by the assistant itself, after an answer against its pick or a
   decision that was taken back.
-- **What can't be undone can't be taken back.** So at both upper levels it says first what it will do, and waits a set time for a no.
+- **What can't be undone can't be taken back.** So above *ask me* it says first what it will do, and waits a set time for a no.
 - **The server refuses a decision above the level.** It works out the area itself where it can (a merge, a release, money); elsewhere it
   has only the assistant's word, and the page shows which area was used. What fits several areas has the lowest of their levels.
 - A rule in the owner's words still says *how* to decide. Without one it goes by the project's instructions and past answers.
@@ -594,7 +592,7 @@ The two assistants go on with today's tools until the part that replaces each of
    history on the fleet server, for each profile and assistant (one belongs to one project or, with part 10, to none); the tools
    of the try-out become tools of the fleet, for assistants only. Checks run on a machine that has the project, and only as
    approved, so the screen for the yes comes with this part: what is proposed, from which session, in its exact words (#349),
-   drawn and approved before it is built. Both lists of the try-out are taken over: their assistants start at *suggests* and keep
+   drawn and approved before it is built. Both lists of the try-out are taken over: their assistants start at *ask me* and keep
    their rules, and the owner sets the rest on the same screen.
    - *Needs* part 1: an answer from the phone goes to its session by itself, and the list notes it. One pressed in the terminal
      still goes through the assistant until part 3, so the try-out's way of delivery (kept answers, dead dialogs, tries) stays
