@@ -409,6 +409,12 @@ fn work(
                     m.read_at.get_or_insert(now);
                     return Ok(format!("M{n}, {}:\n{}", origin(m), m.text));
                 }
+                // While it rests, its user's answers stay to be told once it goes on.
+                if let Running::Paused | Running::Off = l.about.running {
+                    let first =
+                        "Your user paused you or turned you off: change nothing and start nothing.";
+                    return Ok(format!("{first}\n{}", overview(l, a.all, &look)));
+                }
                 l.tell(now);
                 Ok(overview(l, a.all, &look))
             };
@@ -537,6 +543,9 @@ pub(super) async fn call(
         there,
     };
     let shows = name == "list_show";
+    // All of it, not one thing on it.
+    let all = shows && args.get("request").is_none() && args.get("message").is_none();
+    let now = look.now;
     let (deed, work) = match work(state, profile, &session, name, args, look) {
         Ok(w) => w,
         Err(e) => return tool_error(e),
@@ -544,7 +553,7 @@ pub(super) async fn call(
     let lists = state.lists.clone().expect("it has an assistant");
     let machine = caller.to_owned();
     let done = tokio::task::spawn_blocking(move || {
-        lists.change(&list, ("assistant", deed), now_ms(), |head, l| {
+        let done = lists.change(&list, ("assistant", deed), now_ms(), |head, l| {
             let stopped = match l.about.running {
                 Running::Off => Some("turned this assistant off"),
                 Running::Paused => Some("paused this assistant"),
@@ -556,8 +565,17 @@ pub(super) async fn call(
                 )));
             }
             head.machine = Some(machine);
-            work(l).map_err(ListError::Bad)
-        })
+            let rests = matches!(l.about.running, Running::Off | Running::Paused);
+            Ok((work(l).map_err(ListError::Bad)?, all && !rests))
+        })?;
+        let ((said, looked), rev) = done;
+        if looked {
+            // What it was given counts as handed over by now, so it gets that all the same.
+            if let Err(e) = lists.shown(&list, now) {
+                tracing::warn!(error = ?crate::fleet::server::lists::kind_of(&e), "a look at a list was not noted");
+            }
+        }
+        Ok::<_, ListError>((said, rev))
     })
     .await;
     match done {
@@ -1129,11 +1147,30 @@ mod tests {
             let add = json!({"title": "Tidy", "words": "tidy up", "own": "it is a mess"});
             let why = rig.tool("list_add", add).await.unwrap_err();
             assert!(why.contains("your user"), "{why}");
-            assert_eq!(
-                rig.tool("list_show", json!({})).await.unwrap(),
-                "Nothing is open."
-            );
+            let said = rig.tool("list_show", json!({})).await.unwrap();
+            assert!(said.starts_with("Your user paused you or turned you off"));
+            assert!(said.ends_with("\nNothing is open."));
         }
+    }
+
+    /// Else its owner's answer would be told while it may not act on it, and never again.
+    #[tokio::test]
+    async fn an_answer_given_during_a_pause_waits_for_its_end() {
+        let rig = Rig::new().await;
+        let ask = json!({"text": "Green?", "kind": "look", "options": [{"label": "Yes"}, {"label": "No"}]});
+        rig.tool("list_ask", ask).await.unwrap();
+        rig.view("POST", "/ID", json!({"running": "paused"})).await;
+        let list = rig.view("GET", "/ID", json!({})).await.1;
+        let mut shown = list["questions"]["Q1"].clone();
+        let asks = ["text", "options"];
+        (shown.as_object_mut().unwrap()).retain(|k, _| asks.contains(&k.as_str()));
+        let answer = json!({"shown": shown, "picked": 1});
+        let said = rig.view("POST", "/ID/questions/Q1/answer", answer).await;
+        assert_eq!(said.0, 200, "{said:?}");
+        let show = || rig.tool("list_show", json!({}));
+        assert!(!show().await.unwrap().contains("ANSWERED"));
+        rig.view("POST", "/ID", json!({"running": "on"})).await;
+        assert!(show().await.unwrap().contains("Q1 ANSWERED: Green?"));
     }
 
     #[tokio::test]

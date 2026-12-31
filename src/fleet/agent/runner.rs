@@ -297,8 +297,10 @@ impl super::peers::Waker for ProfileWaker {
         &self,
         profile: &str,
         session_id: &str,
+        unless_stopped: bool,
     ) -> anyhow::Result<Option<super::peers::Woken>> {
         match self.0.get(profile) {
+            Some(p) if unless_stopped => p.cli.wake_unless_stopped(session_id).await,
             Some(p) => p.cli.wake_session(session_id).await,
             None => Ok(None),
         }

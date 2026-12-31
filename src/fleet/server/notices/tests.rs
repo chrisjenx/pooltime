@@ -1001,3 +1001,46 @@ async fn one_that_was_stopped_or_goes_on_is_not_told_to_ask_again() {
         assert!(heard(&st, ok(), look).await.0.is_empty(), "{what}");
     }
 }
+
+/// Nothing of pooltime's own starts a list's assistant that is paused or off, and none is ever asked
+/// to go because it did nothing.
+#[tokio::test]
+async fn an_assistant_that_rests_is_left_alone() {
+    use crate::fleet::list::Running;
+    for (running, asked_again) in [(Running::On, 1), (Running::Paused, 0), (Running::Off, 0)] {
+        let d = tempfile::tempdir().unwrap();
+        let auth = FleetAuth::open(&d.path().join("fleet.db")).unwrap();
+        let settings = Settings {
+            stale_after: Duration::from_secs(3600),
+            fleet_db: Some(d.path().join("fleet.db")),
+            lists: Some(Default::default()),
+            ..Settings::default()
+        };
+        let st = FleetState::new(auth, settings);
+        let lists = st.lists.clone().unwrap();
+        let id = lists.make("a", "acme/app", "App", NOW).unwrap().id;
+        let its = |of: &str| {
+            let set = |_: &mut _, l: &mut crate::fleet::list::Whole| {
+                l.about.assistant = Some(of.to_owned());
+                l.about.running = running;
+                Ok(())
+            };
+            lists.change(&id, ("x", "y"), NOW, set).unwrap();
+        };
+        its("s1");
+        report(&st, vec![left("s1")], vec![]);
+        assert!(ask(&st, NOW, ok()).await.is_empty(), "{running:?}");
+        report(&st, vec![ended("s1", "d1")], vec![]);
+        let t = Teller::new(Told::open(None, NOW).unwrap(), Duration::from_millis(200));
+        t.ask_again(&st, NOW).await.unwrap();
+        let look = async { t.ask_again(&st, NOW + 1).await.unwrap() };
+        let told = heard(&st, ok(), look).await.0;
+        assert_eq!(told.len(), asked_again, "{running:?}");
+        // The worktrees nobody has any more: with its board, as today.
+        its("lead");
+        let worktree = vec![wt("one", NOW - HOUR)];
+        report(&st, vec![lead(), worker()], worktree);
+        let told = self::look(&st, NOW, ok()).await;
+        assert_eq!(told.len(), asked_again, "{running:?}");
+    }
+}

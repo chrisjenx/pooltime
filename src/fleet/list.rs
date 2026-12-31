@@ -9,6 +9,7 @@
 //! back as they were. A list with a value it doesn't know (a new [`Group`], say) it can't read, and
 //! leaves as it is.
 
+pub mod news;
 pub mod work;
 
 use std::collections::BTreeMap;
