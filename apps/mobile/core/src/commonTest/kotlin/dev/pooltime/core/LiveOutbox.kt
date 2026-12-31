@@ -14,6 +14,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 fun liveOutbox(repo: SessionsRepository, scope: CoroutineScope, id: String = "s1"): Outbox {
     val live = Snapshot(listOf(MachineInfo("mini-1", online = true)), listOf(FleetSession(sessionId = id, machine = "mini-1")))
     return Outbox(testDriver(), MutableStateFlow(SessionsState(live, Link.Live)), scope) { m, images, ago ->
-        repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null })
+        repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null }, m.shown.ifEmpty { null })
     }
 }

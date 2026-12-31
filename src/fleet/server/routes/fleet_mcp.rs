@@ -1108,6 +1108,22 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
     let answered = passed.answers.iter_mut().map(|a| &mut a.question);
     let names = answered.chain(&mut passed.skipped);
     super::answers::own_names(&s.info.cwd, asked, names);
+    // The caller reads the dialog unmasked: its words are sent on as they are, and its machine compares
+    // them with the real ones. Here they only have to name something.
+    let given = passed.answers.clone();
+    let texts = || asked.iter().map(|q| q.question.as_str());
+    for a in &mut passed.answers {
+        a.question = super::answers::masked_name(&a.question, texts());
+        if let Some(q) = asked.iter().find(|q| q.question == a.question) {
+            for label in &mut a.picked {
+                let labels = q.options.iter().map(|o| o.label.as_str());
+                *label = super::answers::masked_name(label, labels);
+            }
+        }
+    }
+    for name in &mut passed.skipped {
+        *name = super::answers::masked_name(name, texts());
+    }
     let there = format!("open {shown} on {} and answer it there", s.machine);
     let how = match dialog::hides(asked) {
         true => format!("Part of what it asks is hidden here: {there}"),
@@ -1128,7 +1144,7 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
             left - skipped
         ));
     }
-    let sent = super::answers::answer_dialog(state, &s, &passed.dialog, passed.answers);
+    let sent = super::answers::answer_dialog(state, &s, &passed.dialog, given);
     let (outcome, said) = match sent.await {
         Ok(()) => {
             let skipped = match left {
@@ -3311,6 +3327,7 @@ mod tests {
                 tried_ms_ago: None,
                 text: None,
                 one_text: true,
+                shown: None,
             };
             assert_eq!(*seen.lock().unwrap(), [want]);
         }
@@ -3468,29 +3485,41 @@ mod tests {
         }
     }
 
-    /// The caller can't name what it isn't shown: only the session has it.
+    /// The caller reads it unmasked: what it names is found by its masked copy, and its machine gets the
+    /// caller's own words, as only that can tell whether the hidden part is the same.
     #[tokio::test]
-    async fn fleet_answer_says_when_part_of_the_question_is_hidden() {
-        for (in_label, hidden) in [(true, true), (false, true), (false, false)] {
+    async fn fleet_answer_takes_a_dialog_with_a_hidden_part() {
+        let own = "Is token=FAKE1 the key?";
+        for (question, label, goes) in [
+            (own, "Use token=FAKE2", true),
+            ("Is token=••• the key?", "Use token=•••", true),
+            ("Is token=FAKE1 a key?", "Use token=FAKE2", false),
+            (own, "Take token=FAKE2", false),
+        ] {
             let mut p = a_dialog();
             let q = &mut p.question.as_mut().unwrap().questions[0];
-            match (hidden, in_label) {
-                (true, true) => q.options[1].label = "Use •••".into(),
-                (true, false) => q.question = "Is ••• the key?".into(),
-                _ => {}
-            }
+            q.question = "Is token=••• the key?".into();
+            q.options[1].label = "Use token=•••".into();
             let d = tempfile::tempdir().unwrap();
             let state = fleet(d.path());
             let (laptop, task, seen) = at_a_dialog(&state, ANSWERS, Some(p), taken());
-            let args = json!({"session": "s-1111", "dialog": "t1",
-                "answers": [{"question": "Is FAKE the key?", "picked": ["Use FAKE"]}]});
+            let args = json!({"session": "s-1111", "dialog": "t1", "skipped": ["Which fruits?"],
+                "answers": [{"question": question, "picked": [label]}]});
             let r = call_tool(&state, &laptop, "fleet_answer", args).await;
             task.abort();
             let t = result_text(&r);
-            let says = "hidden here: open \"watch slack\" on mini-1 and answer it there";
-            assert_eq!(t.contains(says), hidden, "{t}");
-            assert_eq!(t.contains("word for word"), !hidden, "{t}");
-            assert!(seen.lock().unwrap().is_empty());
+            assert_eq!(r["isError"], !goes, "{t}");
+            let seen = seen.lock().unwrap();
+            if goes {
+                let [Command::Answer { answers, .. }] = &seen[..] else {
+                    panic!("{seen:?}");
+                };
+                assert_eq!(answers[0].question, question);
+                assert_eq!(answers[0].picked, [label]);
+            } else {
+                let says = "hidden here: open \"watch slack\" on mini-1 and answer it there";
+                assert!(t.contains(says) && seen.is_empty(), "{t}");
+            }
         }
     }
 

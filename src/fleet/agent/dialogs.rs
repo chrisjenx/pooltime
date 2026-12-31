@@ -39,11 +39,11 @@ use super::profiles::ProfileSet;
 use super::prompts::Asked;
 use crate::fleet::claude::peek::{self, DialogDone, DialogRows};
 use crate::fleet::claude::unwritten;
-use crate::fleet::dialog::{self, DialogAnswer, Given};
+use crate::fleet::dialog::{self, DialogAnswer, Given, Said};
 use crate::fleet::prompt;
 use crate::fleet::proto::{
     CommandResult, PastedImage, SessionInfo, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, MOVED_ON,
-    NO_HOOK, STOPPED_FOR_MOVE,
+    NOT_AS_SHOWN, NO_HOOK, STOPPED_FOR_MOVE,
 };
 
 /// The most a hook's line may be, either way (Claude Code's own limit on the questions is far
@@ -314,16 +314,18 @@ impl Dialogs {
 
     /// Answer the dialog `id` of `session`, which has its transcript at `transcript`: to the hook that
     /// waits beside it, once it is made sure that this dialog is the open one. Says so when it was
-    /// answered in the session first, also while the answer was on its way. `by`: whose it is.
-    pub async fn answer(
+    /// answered in the session first, also while the answer was on its way. `by`: whose it is. What
+    /// the owner was shown is compared with the very questions that the hook answers.
+    pub async fn answer<'a>(
         &self,
         session: &str,
         transcript: &Path,
         id: &str,
-        answers: &[DialogAnswer],
+        said: impl Into<Said<'a>>,
         images: &[PastedImage],
         (image_dir, by): (&Path, Option<&str>),
     ) -> CommandResult {
+        let said = said.into();
         if crate::fleet::claude::lock::refuse_reply_if_stopped(&[session]).is_err() {
             return CommandResult::err(STOPPED_FOR_MOVE);
         }
@@ -337,22 +339,34 @@ impl Dialogs {
         if let Some(d) = rows.done.iter().find(|d| d.id == real) {
             // The same answer, sent again because nobody heard that it got in.
             let shown = peek::questions(&serde_json::json!({"questions": d.raw}));
-            return match dialog::given(&d.raw, &shown, answers) {
+            let given = said.of(&d.raw, &shown);
+            return match given.and_then(|a| dialog::given(&d.raw, &shown, &a)) {
                 Ok(given) if d.was(&given) => took(),
                 _ => CommandResult::err(ANSWERED_FIRST),
             };
         }
-        // With something in front of it that can't be told, and its hook knows.
-        if is_open(transcript, &rows, real).await == Some(false) {
-            return CommandResult::err(MOVED_ON);
-        }
-        let bad = |why: String| CommandResult::err(format!("{BAD_ANSWER}: {why}"));
+        let bad = |why: String| {
+            let what = if said.shown.is_some() {
+                NOT_AS_SHOWN
+            } else {
+                BAD_ANSWER
+            };
+            CommandResult::err(format!("{what}: {why}"))
+        };
         if let Some((raw, shown)) = self.on_its_way(id) {
             // An answer went in already: whether it is this one shows in the session.
-            return match dialog::given(&raw, &shown, answers) {
+            let given = said.of(&raw, &shown);
+            return match given.and_then(|a| dialog::given(&raw, &shown, &a)) {
                 Ok(given) => confirmed(transcript, id, &given, CONFIRM).await,
+                // It may be this owner's all the same, sent before.
+                Err(_) if said.shown.is_some() => CommandResult::err(ANSWER_UNSURE),
                 Err(why) => bad(why),
             };
+        }
+        // Not before that: a dialog that isn't written is over for the job's file as soon as its hook
+        // has the answer. With something in front of it that can't be told, and its hook knows.
+        if is_open(transcript, &rows, real).await == Some(false) {
+            return CommandResult::err(MOVED_ON);
         }
         let (given, give) = {
             let mut held = self.held();
@@ -363,10 +377,14 @@ impl Dialogs {
                 return CommandResult::err(ANSWERED_FIRST);
             }
             // Before the images are saved, and before the answer counts as taken.
-            if let Err(why) = dialog::places(&h.shown, answers) {
+            let answers = match said.of(&h.raw, &h.shown) {
+                Ok(a) => a,
+                Err(why) => return bad(why),
+            };
+            if let Err(why) = dialog::places(&h.shown, &answers) {
                 return bad(why);
             }
-            let given = with_images(answers, images, image_dir)
+            let given = with_images(&answers, images, image_dir)
                 .and_then(|answers| dialog::given(&h.raw, &h.shown, &answers));
             match given {
                 Ok(g) => {
@@ -762,11 +780,15 @@ pub(super) async fn say(write: &mut OwnedWriteHalf, word: &Word) -> anyhow::Resu
     Ok(write.write_all(&line).await?)
 }
 
-async fn hand(write: &mut OwnedWriteHalf, given: &Given) -> anyhow::Result<()> {
+async fn hand(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    given: &Given,
+) -> anyhow::Result<()> {
     let mut line = serde_json::to_vec(given)?;
     line.push(b'\n');
     write.write_all(&line).await?;
-    write.shutdown().await?;
+    // It may have read the line and gone by now: what it did with it shows in the transcript.
+    let _ = write.shutdown().await;
     Ok(())
 }
 
@@ -1367,7 +1389,7 @@ pub(super) mod tests {
     }
 
     impl Rig {
-        fn state_file(&self) -> PathBuf {
+        pub fn state_file(&self) -> PathBuf {
             self.f.dir(1).join("jobs/job1/state.json")
         }
 
@@ -1704,5 +1726,33 @@ pub(super) mod tests {
             "{note}"
         );
         assert!(with_images(&answers, &[img(2), img(3)], &dir).is_err());
+    }
+
+    /// It has read the line and gone before the agent closes its side, which macOS calls an error.
+    #[tokio::test]
+    async fn a_hook_that_is_quick_to_leave_was_handed_its_answer() {
+        use std::io::{Error, ErrorKind, Result};
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        struct Left(Vec<u8>);
+        impl tokio::io::AsyncWrite for Left {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context,
+                b: &[u8],
+            ) -> Poll<Result<usize>> {
+                self.0.extend_from_slice(b);
+                Poll::Ready(Ok(b.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context) -> Poll<Result<()>> {
+                Poll::Ready(Err(Error::from(ErrorKind::NotConnected)))
+            }
+        }
+        let mut hook = Left(Vec::new());
+        assert!(hand(&mut hook, &Given::default()).await.is_ok());
+        assert!(hook.0.ends_with(b"\n"));
     }
 }

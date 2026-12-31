@@ -200,6 +200,10 @@ fun rememberAnswerActions(vm: BoardViewModel, forYou: ForYou, haptics: Haptics, 
         vm.undo()
         forYou.showQuestions()
     },
+    onTakeBack = {
+        haptics.tap()
+        vm.takeBack(it)
+    },
     onAgain = {
         if (vm.again(it)) haptics.confirm()
     },

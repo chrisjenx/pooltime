@@ -6,6 +6,10 @@ import dev.pooltime.core.outbox.Delivery
 import dev.pooltime.core.outbox.HeldBy
 import dev.pooltime.core.outbox.KeptNote
 import dev.pooltime.core.outbox.OutMessage
+import dev.pooltime.core.proto.Capability
+import dev.pooltime.core.outbox.ShownQuestion
+import dev.pooltime.core.outbox.DialogAnswer
+import dev.pooltime.core.outbox.BoardRef
 import dev.pooltime.core.outbox.OutState
 import dev.pooltime.core.outbox.Outbox
 import dev.pooltime.core.outbox.Surroundings
@@ -519,5 +523,35 @@ class OutboxTest {
         assertNull(fresh.dialog)
         assertNull(fresh.card)
         assertEquals(OutState.Taken, fresh.state)
+    }
+
+    /** Its words mean nothing outside the dialog they were given in. */
+    @Test
+    fun anAnswerToWhatWasShownNeverBecomesWordsForTheSession() = runTest {
+        val s1 = s1.copy(state = SessionState.Blocked)
+        for (failure in listOf(ApiError.Server(409, "moved on", "moved_on"), ApiError.Server(409, "it asks something else", "not_as_shown"), timeout)) {
+            val caps = listOf("reply", Capability.REPLY_AS_SHOWN)
+            state.value = SessionsState(Snapshot(listOf(MachineInfo("mini-1", online = true, capabilities = listOf("reply", Capability.SHOWN_ANSWERS))), listOf(s1), caps), Link.Live)
+            val box = outbox()
+            box.mayAnswer = { true }
+            answer = { throw failure }
+            val refs = listOf("Q1", "Q2").map { BoardRef("j9", "answer-$it", it, "$it?", send = "$it: 1", option = "Yes", dialog = "t1", asker = "s1", shown = ShownQuestion("$it?")) }
+            box.add(
+                OutMessage(
+                    box.id(), "s1", "j1", text = "Q1? Yes\nQ2? Yes", createdAt = 0, card = "t1", dialog = "t1", board = refs[0], also = refs.drop(1),
+                    answers = refs.map { DialogAnswer(it.asked, listOf("Yes")) }, shown = refs.map { it.shown!! },
+                ),
+            )
+            runCurrent()
+            val m = box.messages.value.single()
+            // From the chat, where no question is open, or from a board that sends it another way.
+            for (board in listOf(null, refs[0].copy(dialog = null, asker = null, shown = null))) {
+                box.again(box.messages.value.single().id, open = null, board = board)
+                runCurrent()
+                val now = box.messages.value.single()
+                assertEquals(listOf(m.dialog, m.card, m.answers, m.shown, m.refs), listOf(now.dialog, now.card, now.answers, now.shown, now.refs), "$failure")
+            }
+            box.clearAll()
+        }
     }
 }

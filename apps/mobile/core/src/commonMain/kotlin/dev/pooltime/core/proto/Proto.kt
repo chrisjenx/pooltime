@@ -773,6 +773,12 @@ object Capability {
      * lists it too ([Snapshot.serverCapabilities]).
      */
     const val REPLY_ONCE = "reply_once"
+
+    /** The server takes `shown` with an answer to a dialog: it goes into exactly that one, or nowhere. */
+    const val REPLY_AS_SHOWN = "reply_as_shown"
+
+    /** The machine holds an answer's `shown` against its dialog. */
+    const val SHOWN_ANSWERS = "shown_answers"
     const val IMAGES = "images"
     const val REWIND = "rewind"
     /** Opens tunnels to the ports its sessions listen on. */

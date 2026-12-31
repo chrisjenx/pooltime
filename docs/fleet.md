@@ -694,7 +694,8 @@ when the server or the machine is too old to pass a profile on, rather than star
 in the machine's default profile. `reply`, `peek`,
 `stop` and `remove` take a session id or a unique start of one. Each prints a line, or with `--json` the
 server's answer (`ok`, `machine`, `session_id`, `error`, and `peek` for peek). The exit code is 1
-when the machine refuses.
+when the machine refuses. `reply` sends the text as your own message, so it refuses to run inside a Claude Code session
+(`CLAUDECODE` in its environment).
 
 The view follows the Claude Code profile it is started in, like `claude` does: with
 `CLAUDE_CONFIG_DIR=~/.claude-work` (set by direnv, say) it shows the work profile's sessions and
@@ -1973,6 +1974,30 @@ machine saves each and puts its path in the words or the note that name it (`[Im
 session can open it. An answer of labels alone has no place for one: add a note. A picture that no
 `words` or `note` names makes the answers not fit: `text` is then sent as one reply, as above.
 
+#### An answer to just what you were shown
+
+The question may stand somewhere else than in the session: on another session's [board](#a-sessions-board), whose text that
+session wrote. A view that takes your answer there sends it to the session that asked, with `shown`, the words you had before you:
+
+```json
+{"text": "Yes", "send_id": "…", "dialog": "toolu_…",
+ "answers": [{"question": "Merge #12?", "picked": ["Yes"]}],
+ "shown": [{"question": "Merge #12?", "options": [{"label": "Yes", "description": "It goes to main"}, {"label": "No"}]}]}
+```
+
+- The session's machine compares `shown` with the dialog's own words on every try, right before the answer goes in: the number and
+  order of the questions, each text, label and description, and whether several can be picked (`"multi_select": true`). A text with a
+  masked part counts where `•••` was there to see. An option with a preview, two options of one label and a character that doesn't show are refused.
+- Every question of the dialog needs an answer, and `dialog`, `answers` and `send_id` are required. `images` are refused.
+- It goes in through the hook, or nowhere: never as a message, and `text` isn't used.
+- Only a view or an admin that you joined can send `shown`. A machine's token, so any session, and pooltime's plugins get `403`.
+- The refusal of its own is `409`, `code: "not_as_shown"`: the dialog asks something else, a question has no answer, or no hook waits
+  beside it. Nothing was delivered, now or by a try before. The others are those of any reply
+  ([above](#a-reply-reaches-its-session-once)); `504` means that the session may have it, so send it again with the same id. That also
+  holds for a try under another id while an earlier one may be in: for a minute where the dialog is seen to wait still, and for 10
+  minutes where nobody can see what became of it. After that it is `not_as_shown`, or `moved_on`.
+- The server lists `reply_as_shown` and the machine `shown_answers`. Without both, leave `shown` out: an older one ignores it.
+
 **What it needs.** The pooltime plugin in the session's Claude Code profile, an agent that serves
 that profile, and a session in the fleet (a background one). In any other case the hook ends at
 once and says nothing, and the dialog is as without it. So it does when two questions, or two
@@ -2088,6 +2113,9 @@ questions yet.
   asked; `answer` then holds the words.
 - An answer is a plain reply to the session: an option's `send`, or `own_words` followed by what
   you typed.
+- Where `covers` names the dialog that a question of `from.session` stands for, a view can send your answer
+  [straight to that session](#an-answer-to-just-what-you-were-shown), also while this one is busy or down. For that the texts of the
+  question and its options have to be the dialog's own, word for word.
 - The file is at most 256 KiB, a regular file, and neither it, its `tmp` nor the job folder is a
   link: no file in a repository is a board. Code the session runs from a repository can still write
   one, as it can do anything else the session can.
@@ -5654,6 +5682,9 @@ from their own judgement; the server can't check that.
 
 Anything else in the call is refused, so that nothing you said is dropped unseen.
 
+The transcript has a dialog's words in full, and the server only sees them with credentials masked (`•••`). So a question or a label
+may be named either way. The session's machine compares the full words: one that differs in the hidden part isn't taken.
+
 The server looks at the session first and sends the answer only when a dialog is open that has those questions and
 labels. It goes to the [hook that waits beside it](#each-question-of-a-dialog-its-own-answer). Where none does, a
 dialog of one question gets it as its one text, with a note after a dash, through Claude Code's background service. Right
@@ -5676,7 +5707,7 @@ The caller hears one of these:
 | What it hears | When |
 |---|---|
 | the session took the answer | it is in the dialog; says how many questions were skipped |
-| nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or nothing can hand it to the dialog (above, or its [process ended](#each-question-of-a-dialog-its-own-answer)), which the reason says. Where part of the question is hidden (`•••`) or nothing can hand it over, open the session and answer there; for a dialog of several questions right after an update, try again in a minute first |
+| nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or nothing can hand it to the dialog (above, or its [process ended](#each-question-of-a-dialog-its-own-answer)), which the reason says. Where nothing can hand it over, open the session and answer there; for a dialog of several questions right after an update, try again in a minute first |
 | it was answered already | you or another view were first; this answer was not used |
 | not sure | nothing confirmed it: look at the session before sending it again |
 
