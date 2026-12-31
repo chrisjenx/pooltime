@@ -128,7 +128,13 @@ enum Msg {
     /// The list with this id, as it is now.
     List(String, Box<Result<page::Read, page::NotRead>>),
     /// What came of an answer to a question on a list: the list's `rev` with it.
-    ListAnswered(page::Send, anyhow::Result<u64>),
+    ListAnswered(Box<page::Send>, anyhow::Result<u64>),
+    /// What a session's dialog asks, by the ids of both, or why that couldn't be read.
+    DialogRead {
+        session: String,
+        dialog: String,
+        got: Result<Option<pooltime_plugin::OpenQuestion>, String>,
+    },
     /// What came of words for an assistant.
     ListSaid {
         list: String,
@@ -658,6 +664,19 @@ fn ui_turns(
             });
         }
 
+        if let Some((session, dialog)) = app.dialog_wanted(now) {
+            let (c, tx) = (client.clone(), tx.clone());
+            rt.spawn(async move {
+                let got = c.peek(&session, Some(0)).await;
+                let got = got.map(|(_, p)| p.question).map_err(|e| refusal(&e));
+                let _ = tx.send(Msg::DialogRead {
+                    session,
+                    dialog,
+                    got,
+                });
+            });
+        }
+
         if let Some(want) = app.lists_wanted(now) {
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
@@ -1036,7 +1055,7 @@ fn send_answer(
     rt: &Tasks,
     client: &Client,
     tx: &Sender<Msg>,
-    s: page::Send,
+    mut s: page::Send,
 ) -> tokio::task::JoinHandle<()> {
     let (c, tx) = (client.clone(), tx.clone());
     rt.spawn(async move {
@@ -1053,8 +1072,22 @@ fn send_answer(
             return;
         }
         let got = loop {
-            let got = c.list_answer(&s).await;
-            let again = got.as_ref().is_err_and(|e| page::not_taken(e).is_none());
+            let asked = Instant::now();
+            let (got, again) = match &s.reply {
+                None => {
+                    let got = c.list_answer(&s).await;
+                    let again = got.as_ref().is_err_and(|e| page::not_taken(e).is_none());
+                    (got, again)
+                }
+                Some(reply) => {
+                    let got = c.answer_dialog(reply, s.tried.map(|t| t.elapsed())).await;
+                    let maybe = got.as_ref().err().and_then(page::tried_again);
+                    if maybe == Some(true) {
+                        s.tried.get_or_insert(asked);
+                    }
+                    (got.map(|()| 0), maybe.is_some())
+                }
+            };
             if !again || *go.borrow_and_update() != page::Go::Alone {
                 break got;
             }
@@ -1063,7 +1096,7 @@ fn send_answer(
                 break got;
             }
         };
-        let _ = tx.send(Msg::ListAnswered(s, got));
+        let _ = tx.send(Msg::ListAnswered(Box::new(s), got));
     })
 }
 
@@ -1395,6 +1428,11 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
             Msg::Lists(got) => app.lists_came(got, now),
             Msg::List(id, got) => app.list_came(&id, *got, now),
             Msg::ListAnswered(s, got) => app.answer_sent(&s, got, now),
+            Msg::DialogRead {
+                session,
+                dialog,
+                got,
+            } => app.dialog_read(&session, &dialog, got, now),
             Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got, now),
             Msg::ListTold(why) => app.page_told(why, now),
             Msg::Started {

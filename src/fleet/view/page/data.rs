@@ -156,8 +156,14 @@ pub fn asks(s: &FleetSession) -> bool {
 }
 
 /// What a session wants to know, in a line.
-fn wants(read: &Read, s: &FleetSession) -> String {
-    if super::super::allow::at_a_prompt(&s.info) {
+fn wants(app: &App, read: &Read, s: &FleetSession, key: &Key) -> String {
+    if let Key::Prompt(_, id) = key {
+        let known = app.lists.page.as_ref().and_then(|p| p.titles.get(id));
+        let unread = || format!("{} wants your permission", read.short(&s.info.name));
+        return known.cloned().unwrap_or_else(unread);
+    }
+    let dialog = matches!(key, Key::Dialog(..));
+    if !dialog && super::super::allow::at_a_prompt(&s.info) {
         return match super::super::allow::at_a_plan(&s.info) {
             true => format!("{} has a plan for you to approve", read.short(&s.info.name)),
             false => format!("{} wants your permission", read.short(&s.info.name)),
@@ -189,11 +195,14 @@ pub fn questions(app: &App, read: &Read) -> Vec<Row> {
         .collect();
     let own = assistant(app, read).into_iter();
     let waiting = own.chain(sessions(app, read)).filter(|s| asks(s));
-    all.extend(waiting.map(|s| {
+    let waiting = waiting.flat_map(|s| app.asked_of(s).into_iter().map(move |k| (s, k)));
+    // One with an answer has its row already.
+    let open = waiting.filter(|(_, k)| app.waits(k) || app.held(k).is_some());
+    all.extend(open.map(|(s, key)| {
         let its_own = l.about.assistant.as_deref().is_some_and(|a| s.info.is(a));
         Row {
-            key: Key::Session(s.info.session_id.clone()),
-            title: wants(read, s),
+            title: wants(app, read, s, &key),
+            key,
             who: match its_own {
                 true => String::new(),
                 false => read.short(&s.info.name),

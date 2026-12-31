@@ -1,0 +1,761 @@
+//! What other sessions wait for, answered on the page itself: a question dialog, one question after
+//! the other with one reply at the end, and a permission prompt, by the rules of [`allow`].
+//!
+//! An answer goes to the very dialog or prompt that was read, by its id, and into a dialog only where
+//! its machine finds the same words there as the owner had before them. It is sent under one id, so
+//! that it arrives once however often it is tried.
+//!
+//! [`allow`]: super::super::allow
+
+use std::collections::{BTreeSet, HashSet};
+use std::time::{Duration, Instant};
+
+use pooltime_plugin::{OpenQuestion, Question};
+use serde_json::Map;
+
+use super::super::allow;
+use super::super::app::{within, App};
+use super::super::input::Input;
+use super::super::model::{needs_input, plain};
+use super::{data, put_back, Held, HeldState, Key, Lists, Send, AGAIN, HOLD};
+use crate::fleet::claude::peek::HIDDEN;
+use crate::fleet::claude::unwritten::is_stand_in;
+use crate::fleet::dialog::{distinct, DialogAnswer, Shown, ShownOption};
+use crate::fleet::list;
+use crate::fleet::proto::{capability, server_capability, FleetSession};
+use crate::fleet::retry;
+use crate::fleet::view::route;
+
+/// So long after an answer the fleet's list may not know of it.
+const SETTLES: Duration = Duration::from_secs(10);
+
+/// A dialog as its session's machine showed it, and how far the owner got with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asks {
+    questions: Vec<Question>,
+    steps: Vec<Step>,
+    /// The question that is open.
+    step: usize,
+    /// It can take an answer from here now.
+    pub here: bool,
+    /// Not all of it can be shown here, or told apart.
+    pub only_there: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Step {
+    ticks: BTreeSet<usize>,
+    /// Own words that were begun, while another question is open or a choice was taken instead.
+    draft: String,
+    given: Option<Given>,
+}
+
+/// The answer to one question: the options, from 1, and own words.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Given {
+    pub picked: Vec<usize>,
+    pub words: Option<String>,
+}
+
+/// An answer to a whole dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    pub session: String,
+    pub dialog: String,
+    pub send_id: String,
+    pub answers: Vec<DialogAnswer>,
+    /// What the owner had before them.
+    pub shown: Vec<Shown>,
+    /// The same in a line.
+    pub text: String,
+}
+
+/// How reading a dialog goes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reading {
+    Asked,
+    Failed(String, Instant),
+}
+
+/// What came of handing a dialog's answer over.
+#[derive(Debug, PartialEq)]
+enum Came {
+    Taken,
+    /// The dialog is over, and this is not what ended it.
+    Over(String),
+    /// It would be refused every time.
+    Refused(String),
+    /// Try again. `maybe`: it may be there already.
+    Later {
+        maybe: bool,
+    },
+}
+
+/// The options `picked` by their numbers, and own words after them: `1, 2 and your words`.
+pub fn numbers(picked: impl Iterator<Item = usize>, words: bool) -> String {
+    let mut all: Vec<String> = picked.map(|n| n.to_string()).collect();
+    all.extend(words.then(|| "your words".to_owned()));
+    match all.split_last() {
+        Some((last, before)) if !before.is_empty() => format!("{} and {last}", before.join(", ")),
+        _ => all.concat(),
+    }
+}
+
+/// What a dialog's question asks in a line, and what it says besides.
+fn title_of(text: &str) -> (String, String) {
+    let lines: Vec<&str> = text.trim().lines().collect();
+    let last = lines.len().saturating_sub(1);
+    let at = match lines.get(last) {
+        Some(l) if l.trim_end().ends_with('?') => last,
+        _ => 0,
+    };
+    let rest = lines.iter().enumerate().filter(|(i, _)| *i != at);
+    let rest: Vec<&str> = rest.map(|(_, l)| *l).collect();
+    let title = lines.get(at).copied().unwrap_or_default();
+    (plain(title), rest.join("\n").trim().to_owned())
+}
+
+impl Asks {
+    fn new(questions: Vec<Question>, here: bool) -> Asks {
+        let apart = |q: &Question| {
+            let mut seen = BTreeSet::new();
+            let one = |l: &str| !l.trim().is_empty() && seen.insert(l.to_owned());
+            q.options.iter().map(|o| o.label.as_str()).all(one)
+        };
+        // A preview is a picture of its own beside the options, which has no place here.
+        let whole = |q: &Question| q.options.iter().all(|o| o.preview.is_none());
+        Asks {
+            only_there: !distinct(&questions) || !questions.iter().all(|q| apart(q) && whole(q)),
+            steps: vec![Step::default(); questions.len()],
+            questions,
+            step: 0,
+            here,
+        }
+    }
+
+    /// Whether it can be answered on the page.
+    pub fn takes(&self) -> bool {
+        self.here && !self.only_there
+    }
+
+    /// The place of the open question, of how many.
+    pub fn place(&self) -> (usize, usize) {
+        (self.step + 1, self.questions.len())
+    }
+
+    fn open(&self) -> &Question {
+        &self.questions[self.step]
+    }
+
+    pub fn options(&self) -> usize {
+        self.open().options.len()
+    }
+
+    /// The options that are ticked, where the open question takes several.
+    pub fn ticks(&self) -> Option<&BTreeSet<usize>> {
+        let several = self.open().multi_select;
+        several.then_some(&self.steps[self.step].ticks)
+    }
+
+    pub fn tick(&mut self, n: usize) {
+        let ticks = &mut self.steps[self.step].ticks;
+        if !ticks.remove(&n) {
+            ticks.insert(n);
+        }
+    }
+
+    /// Whether something of what is open is hidden from every view.
+    pub fn hides(&self) -> bool {
+        let q = self.open();
+        let options = q.options.iter();
+        let mut all = options.flat_map(|o| [Some(o.label.as_str()), o.description.as_deref()]);
+        q.question.contains(HIDDEN) || all.any(|t| t.is_some_and(|t| t.contains(HIDDEN)))
+    }
+
+    /// The open question as the page draws one of the list's.
+    pub fn question(&self) -> list::Question {
+        let q = self.open();
+        let (text, detail) = title_of(&q.question);
+        let option = |o: &pooltime_plugin::QuestionOption| list::Choice {
+            label: o.label.clone(),
+            text: o.description.clone().unwrap_or_default(),
+            more: Map::new(),
+        };
+        list::Question {
+            text,
+            options: q.options.iter().map(option).collect(),
+            pick: None,
+            why: String::new(),
+            detail,
+            pictures: Vec::new(),
+            run: None,
+            kind: String::new(),
+            for_good: false,
+            request: None,
+            stage: None,
+            yes: None,
+            at: 0,
+            answer: None,
+            taken_at: None,
+            settled_at: None,
+            settled: None,
+            more: Map::new(),
+        }
+    }
+
+    /// The label of option `n` of the open question.
+    pub fn label(&self, n: usize) -> Option<&str> {
+        let o = self.open().options.get(n.checked_sub(1)?)?;
+        Some(&o.label)
+    }
+
+    fn said(&self, i: usize) -> Option<String> {
+        let g = self.steps[i].given.as_ref()?;
+        let options = &self.questions[i].options;
+        let labels = g.picked.iter().filter_map(|n| options.get(n - 1));
+        let all = labels.map(|o| o.label.as_str()).chain(g.words.as_deref());
+        Some(all.map(plain).collect::<Vec<_>>().join(", "))
+    }
+
+    /// The other questions that have their answer: the place of each, what it asks and the answer.
+    pub fn answered(&self) -> Vec<(usize, String, String)> {
+        let all = (0..self.questions.len()).filter(|i| *i != self.step);
+        let one = |i: usize| Some((i, title_of(&self.questions[i].question).0, self.said(i)?));
+        all.filter_map(one).collect()
+    }
+
+    /// Keep the answer to the open question. Whether that was the last; else the next one is open.
+    fn give(&mut self, given: Given, draft: String) -> bool {
+        let s = &mut self.steps[self.step];
+        s.ticks = given.picked.iter().copied().collect();
+        (s.given, s.draft) = (Some(given), draft);
+        let all = self.questions.len();
+        let mut after = (1..all).map(|by| (self.step + by) % all);
+        let next = after.find(|i| self.steps[*i].given.is_none());
+        self.step = next.unwrap_or(self.step);
+        next.is_none()
+    }
+
+    /// Open question `to`; what was begun in the open one is kept there. The words begun in `to`.
+    fn go(&mut self, to: usize, draft: String) -> String {
+        self.steps[self.step].draft = draft;
+        self.step = to.min(self.questions.len() - 1);
+        self.begun()
+    }
+
+    /// The own words of the open question, to go on with.
+    fn begun(&mut self) -> String {
+        let s = &mut self.steps[self.step];
+        let given = s.given.as_ref().and_then(|g| g.words.clone());
+        let draft = std::mem::take(&mut s.draft);
+        given.unwrap_or(draft)
+    }
+
+    /// Everything the owner wrote in it, but for what is begun in the open question.
+    pub fn written(&self) -> Vec<String> {
+        let one = |s: &Step| {
+            let given = s.given.as_ref().and_then(|g| g.words.clone());
+            given.or_else(|| Some(s.draft.clone()).filter(|d| !d.is_empty()))
+        };
+        self.steps.iter().filter_map(one).collect()
+    }
+
+    /// Whether something was picked or written in it.
+    pub fn begun_any(&self) -> bool {
+        let fresh = Step::default();
+        self.steps.iter().any(|s| *s != fresh)
+    }
+
+    fn reply(&self, session: &str, dialog: &str) -> Reply {
+        let label = |q: &Question, n: &usize| q.options[n - 1].label.clone();
+        let one = |(q, s): (&Question, &Step)| {
+            let g = s.given.clone().unwrap_or_default();
+            DialogAnswer {
+                question: q.question.clone(),
+                picked: g.picked.iter().map(|n| label(q, n)).collect(),
+                words: g.words,
+                note: None,
+            }
+        };
+        let shown = |q: &Question| Shown {
+            question: q.question.clone(),
+            multi_select: q.multi_select,
+            options: (q.options.iter())
+                .map(|o| ShownOption {
+                    label: o.label.clone(),
+                    description: o.description.clone(),
+                })
+                .collect(),
+        };
+        let said = (0..self.questions.len()).filter_map(|i| self.said(i));
+        Reply {
+            session: session.to_owned(),
+            dialog: dialog.to_owned(),
+            send_id: crate::util::random_hex(16),
+            answers: self.questions.iter().zip(&self.steps).map(one).collect(),
+            shown: self.questions.iter().map(shown).collect(),
+            text: said.collect::<Vec<_>>().join("; "),
+        }
+    }
+}
+
+/// What it means that an answer to a dialog ended as `e`.
+fn came(e: &anyhow::Error) -> Came {
+    let Some(r) = retry::refused(e) else {
+        let never = route::transport(e).any(|e| e.is_connect() || e.is_builder());
+        return Came::Later { maybe: !never };
+    };
+    match (r.code.as_deref(), r.status.as_u16()) {
+        (Some("answered_first"), _) => Came::Over("answered in its session first".into()),
+        (Some("moved_on"), _) => Came::Over("it is not open there any more".into()),
+        (Some("try_again"), _) | (_, 404 | 429) => Came::Later { maybe: false },
+        (_, 400..=499) => Came::Refused(r.message.clone()),
+        _ => Came::Later { maybe: true },
+    }
+}
+
+/// Whether an answer to a dialog that ended as `e` is to be tried again, and then whether it may have
+/// arrived.
+pub fn tried_again(e: &anyhow::Error) -> Option<bool> {
+    match came(e) {
+        Came::Later { maybe } => Some(maybe),
+        _ => None,
+    }
+}
+
+impl Lists {
+    /// What session waited for at `key` is answered.
+    fn answered(&mut self, key: &Key, now: Instant) {
+        self.just.retain(|_, at| within(Some(*at), now, SETTLES));
+        if let Some(s) = key.session() {
+            self.just.insert(s.to_owned(), now);
+        }
+    }
+}
+
+impl App {
+    /// The dialog that a session waits at, by its id.
+    fn dialog_of(s: &FleetSession) -> Option<&String> {
+        let i = &s.info;
+        let its = i.dialog_hook.as_ref().or(i.dialog.as_ref());
+        // One that another session has on its board is that one's to ask.
+        its.filter(|_| needs_input(i) && !(allow::only_there(i)))
+    }
+
+    /// What the page asks for a session that waits: each prompt, its dialog, or only that it waits.
+    pub(super) fn asked_of(&self, s: &FleetSession) -> Vec<Key> {
+        let id = || s.info.session_id.clone();
+        let hooks = self.answerable(s).then_some(&s.info.prompt_hooks);
+        let hooks = hooks.into_iter().flatten();
+        let mut all: Vec<Key> = hooks.map(|p| Key::Prompt(id(), p.clone())).collect();
+        all.extend(Self::dialog_of(s).map(|d| Key::Dialog(id(), d.clone())));
+        // It may say for a moment longer that it waits for what was just answered.
+        let just = self.lists.just.get(&s.info.session_id);
+        if all.is_empty() && !within(just.copied(), Instant::now(), SETTLES) {
+            all.push(Key::Session(id()));
+        }
+        all
+    }
+
+    /// Whether what `key` is of a session waits for the owner.
+    pub(super) fn session_waits(&self, key: &Key) -> bool {
+        let s = key.session().and_then(|id| data::session(self, id));
+        let Some(s) = s.filter(|s| data::asks(s)) else {
+            return false;
+        };
+        match key {
+            Key::Asked(_) => false,
+            Key::Prompt(_, id) => self.ask_waits(s, id),
+            Key::Dialog(_, id) => {
+                let given = self.lists.given.contains(id) || self.held(key).is_some();
+                !given && Self::dialog_of(s) == Some(id)
+            }
+            Key::Session(_) => self.asked_of(s).contains(key),
+        }
+    }
+
+    /// Whether a hook waits beside the dialog `id` of `s` that takes an answer from here.
+    fn dialog_takes(&self, s: &FleetSession, id: &str) -> bool {
+        let server = self.snap.server_capabilities.iter();
+        let mut machine = self.snap.machines.iter().filter(|m| m.name == s.machine);
+        let here = s.offline_since.is_none() && s.info.moving.is_none();
+        here && s.info.dialog_hook.as_deref() == Some(id)
+            && server
+                .clone()
+                .any(|c| c == server_capability::REPLY_AS_SHOWN)
+            && machine.any(|m| {
+                m.capabilities
+                    .iter()
+                    .any(|c| c == capability::SHOWN_ANSWERS)
+            })
+    }
+
+    /// Whether the dialog `key` can be answered from here, as far as the list tells.
+    pub(super) fn dialog_here(&self, key: &Key) -> bool {
+        let Key::Dialog(session, id) = key else {
+            return false;
+        };
+        data::session(self, session).is_some_and(|s| self.dialog_takes(s, id))
+    }
+
+    /// Keep what is known of the dialogs with the fleet's list: whether they still take an answer, and
+    /// what the open one asks where the list has that.
+    pub(super) fn dialogs_sync(&mut self) {
+        let listed = |id: &String| {
+            let mut all = self.snap.sessions.iter();
+            all.any(|s| Self::dialog_of(s) == Some(id) || s.info.dialog.as_ref() == Some(id))
+        };
+        let given = self.lists.given.iter().filter(|d| listed(d));
+        let given: HashSet<String> = given.cloned().collect();
+        let open = self.lists.page.as_ref().and_then(|p| p.open_question());
+        let open = open.filter(|k| self.dialog_here(k)).cloned();
+        let known = open.and_then(|k| {
+            let s = data::session(self, k.session()?)?;
+            let q = s.info.question.clone()?;
+            match &k {
+                Key::Dialog(_, id) if *id == q.tool_use_id => Some((id.clone(), q.questions)),
+                _ => None,
+            }
+        });
+        let words = self.lists.page.as_ref().map(|p| &p.words);
+        let asks = words.into_iter().flat_map(|w| w.asks.keys());
+        let here = |id: &String| {
+            let mut all = self.snap.sessions.iter();
+            all.any(|s| self.dialog_takes(s, id))
+        };
+        let here: Vec<(String, bool)> = asks.map(|id| (id.clone(), here(id))).collect();
+        self.lists.given = given;
+        let Some(p) = &mut self.lists.page else {
+            return;
+        };
+        for (id, here) in here {
+            if let Some(a) = p.words.asks.get_mut(&id) {
+                a.here = here;
+            }
+        }
+        if let Some((id, questions)) = known.filter(|(id, _)| !p.words.asks.contains_key(id)) {
+            p.words.asks.insert(id, Asks::new(questions, true));
+        }
+    }
+
+    /// The dialog to read now, with its session: the open one, once.
+    pub(in crate::fleet::view) fn dialog_wanted(
+        &mut self,
+        now: Instant,
+    ) -> Option<(String, String)> {
+        let key = self.lists.page.as_ref()?.open_question()?.clone();
+        if !self.dialog_here(&key) {
+            return None;
+        }
+        let Key::Dialog(session, id) = key else {
+            return None;
+        };
+        let p = self.lists.page.as_mut()?;
+        let waits = match p.reading.get(&id) {
+            None => false,
+            Some(Reading::Asked) => true,
+            Some(Reading::Failed(_, at)) => within(Some(*at), now, AGAIN),
+        };
+        if waits || p.words.asks.contains_key(&id) {
+            return None;
+        }
+        p.reading.insert(id.clone(), Reading::Asked);
+        Some((session, id))
+    }
+
+    /// What the dialog `id` of `session` asks, or why that couldn't be read.
+    pub(in crate::fleet::view) fn dialog_read(
+        &mut self,
+        session: &str,
+        id: &str,
+        got: Result<Option<OpenQuestion>, String>,
+        now: Instant,
+    ) {
+        let key = Key::Dialog(session.to_owned(), id.to_owned());
+        let here = self.dialog_here(&key);
+        let Some(p) = &mut self.lists.page else {
+            return;
+        };
+        // One that wasn't written yet has another id once it is; its words are compared anyway.
+        let its = |q: &OpenQuestion| q.tool_use_id == id || is_stand_in(id);
+        let q = match got {
+            Ok(q) => q
+                .filter(its)
+                .ok_or("its session doesn't show it yet".to_owned()),
+            Err(why) => Err(why),
+        };
+        match q {
+            Ok(q) if q.questions.is_empty() => {
+                let why = "it asks nothing that can be read".to_owned();
+                p.reading.insert(id.to_owned(), Reading::Failed(why, now));
+            }
+            Ok(q) => {
+                p.reading.remove(id);
+                let new = || Asks::new(q.questions, here);
+                p.words.asks.entry(id.to_owned()).or_insert_with(new);
+                // It came up only now.
+                if p.open_question() == Some(&key) {
+                    self.open_question(key, now);
+                }
+            }
+            Err(why) => {
+                p.reading.insert(id.to_owned(), Reading::Failed(why, now));
+            }
+        }
+    }
+
+    /// Answer the open question of the dialog `key`: the next one opens, and after the last the reply is
+    /// held for a moment.
+    pub(super) fn answer_dialog(&mut self, key: &Key, given: Given, now: Instant) {
+        let (Key::Dialog(session, id), Some(p)) = (key, &mut self.lists.page) else {
+            return;
+        };
+        if p.open_question() != Some(key) || !p.asks(key).is_some_and(Asks::takes) {
+            return;
+        }
+        let own = p.words.own.remove(key).unwrap_or_default();
+        p.lifted = None;
+        let asks = p.words.asks.get_mut(id).expect("it was read");
+        if !asks.give(given, own.text) {
+            let begun = asks.begun();
+            p.words.own.insert(key.clone(), written(&begun));
+            p.all.remove(key);
+            self.open_question(key.clone(), now);
+            return;
+        }
+        let asks = p.words.asks.remove(id).expect("it was read");
+        let list = p.list.clone();
+        self.lists.held.retain(|h| h.key != *key);
+        self.lists.held.push(Held {
+            list,
+            key: key.clone(),
+            picked: None,
+            words: None,
+            draft: None,
+            shown: serde_json::Value::Null,
+            reply: Some(asks.reply(session, id)),
+            asks: Some(asks),
+            tried: None,
+            for_good: false,
+            due: now + HOLD,
+            state: HeldState::Holding,
+            go: None,
+        });
+        self.close_answered(key, true, now);
+    }
+
+    /// Back to question `to` of the dialog `key`.
+    pub(super) fn dialog_step(&mut self, key: &Key, to: usize, now: Instant) {
+        let (Key::Dialog(_, id), Some(p)) = (key, &mut self.lists.page) else {
+            return;
+        };
+        let own = p.words.own.remove(key).unwrap_or_default();
+        let Some(asks) = p.words.asks.get_mut(id) else {
+            return;
+        };
+        let begun = asks.go(to, own.text);
+        p.words.own.insert(key.clone(), written(&begun));
+        p.all.remove(key);
+        self.open_question(key.clone(), now);
+    }
+
+    /// The answer `h` is held no longer: the dialog is as it was before its last question was answered.
+    pub(super) fn dialog_back(&mut self, h: Held) {
+        let (Key::Dialog(_, id), Some(mut asks)) = (&h.key, h.asks) else {
+            return;
+        };
+        let begun = asks.begun();
+        let words = self.words_of(&h.list);
+        words.own.insert(h.key.clone(), written(&begun));
+        words.asks.insert(id.clone(), asks);
+    }
+
+    /// What came of the answer `s` to a dialog.
+    pub(super) fn dialog_sent(&mut self, s: &Send, got: anyhow::Result<u64>, now: Instant) {
+        let Some(i) = self.lists.held.iter().position(|h| h.key == s.key) else {
+            return;
+        };
+        // An answer given since is another one.
+        let same = |r: &Reply| s.reply.as_ref().is_some_and(|x| x.send_id == r.send_id);
+        if !self.lists.held[i].reply.as_ref().is_some_and(same) {
+            return;
+        }
+        let gone = match s.key.session() {
+            Some(id) => data::session(self, id).is_none(),
+            None => true,
+        };
+        let came = match got.as_ref().map_or_else(came, |_| Came::Taken) {
+            Came::Later { .. } if gone && s.tried.is_none() => {
+                Came::Over("its session is gone".into())
+            }
+            Came::Later { .. } if gone => {
+                Came::Over("its session is gone, and may have had it".into())
+            }
+            came => came,
+        };
+        if let Came::Later { .. } = came {
+            let h = &mut self.lists.held[i];
+            (h.state, h.due, h.go) = (HeldState::Waiting, now + AGAIN, None);
+            h.tried = s.tried;
+            return;
+        }
+        let h = self.lists.held.remove(i);
+        let Key::Dialog(_, id) = &h.key else {
+            return;
+        };
+        let text = h.reply.as_ref().map_or(String::new(), |r| r.text.clone());
+        self.lists.answered(&h.key, now);
+        let open = self.lists.page.as_ref().is_some_and(|p| p.list == s.list);
+        let told = match came {
+            Came::Taken => {
+                self.lists.given.insert(id.clone());
+                (true, text)
+            }
+            Came::Over(why) => {
+                self.lists.given.insert(id.clone());
+                if !open {
+                    let text = format!("Your answer was not used: {why}.");
+                    self.set_status(text, true, now);
+                }
+                (false, format!("{why}: yours was not used"))
+            }
+            Came::Refused(why) => {
+                let (key, id) = (h.key.clone(), id.clone());
+                self.dialog_back(h);
+                let words = self.words_of(&s.list);
+                let own = words.own.remove(&key).map(|i| i.text);
+                let mut kept = own
+                    .filter(|t| !t.is_empty())
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                if let Some(a) = words.asks.get_mut(&id) {
+                    let more = a.written().into_iter().filter(|w| !kept.contains(w));
+                    let more: Vec<String> = more.collect();
+                    kept.extend(more);
+                    *a = Asks::new(std::mem::take(&mut a.questions), true);
+                    // The same again would be refused again.
+                    a.only_there = true;
+                }
+                let mut text =
+                    format!("Your answer was not taken: {why}. Answer it in its session.");
+                if !kept.is_empty() {
+                    put_back(&mut words.field, &kept.join("\n"));
+                    text += " What you wrote is in the field.";
+                }
+                words.failed = Some(text.clone());
+                if !open {
+                    self.set_status(text, true, now);
+                }
+                self.page_sync();
+                return;
+            }
+            Came::Later { .. } => return,
+        };
+        if let Some(p) = self.lists.page.as_mut().filter(|_| open) {
+            p.told.insert(h.key.clone(), told);
+        }
+        self.page_sync();
+    }
+
+    // Permission prompts.
+
+    /// The prompt that is open on the page: its session and its id.
+    pub(in crate::fleet::view) fn page_prompt(&self) -> Option<(String, String)> {
+        match self.lists.page.as_ref()?.open_question()? {
+            Key::Prompt(s, id) => Some((s.clone(), id.clone())),
+            _ => None,
+        }
+    }
+
+    /// The open prompt was read: its row says what the session wants, and it came up only now.
+    pub(in crate::fleet::view) fn page_prompt_read(&mut self) {
+        let Some((session, id)) = self.page_prompt() else {
+            return;
+        };
+        let Some(wants) = self.ask_wants(&id) else {
+            return;
+        };
+        let read = self.page_read();
+        let name = read.and_then(|r| Some(r.short(&data::session(self, &session)?.info.name)));
+        let title = format!("{} {wants}", name.unwrap_or_default());
+        let p = self.lists.page.as_mut().expect("it is open");
+        p.came_up = Some(Instant::now());
+        p.titles.insert(id, title);
+        self.page_sync();
+    }
+
+    /// The page's cursor is what is picked under the open prompt, and the words typed there go with a
+    /// Deny. An Allow that can't be picked leaves the cursor on the prompt.
+    pub(super) fn prompt_follow(&mut self) {
+        let Some((s, id)) = self.page_prompt() else {
+            return;
+        };
+        let key = Key::Prompt(s, id.clone());
+        let p = self.lists.page.as_ref().expect("it is open");
+        let pick = p.picks(&key);
+        let pick = pick.filter(|c| *c == allow::Choice::Deny || p.words.field.is_empty());
+        let words = p.words.own.get(&key).cloned().unwrap_or_default();
+        let can = self.ask_put(&id, pick, &words);
+        let p = self.lists.page.as_mut().expect("it is open");
+        if p.picks(&key) == Some(allow::Choice::Allow) && !(can && pick.is_some()) {
+            p.at = super::Spot::Question(key);
+        }
+    }
+
+    /// Before a key: what the last frame took away is not picked any more ([`allow::Ask::unseen`]).
+    pub(super) fn prompt_before(&mut self) {
+        let Some((s, id)) = self.page_prompt() else {
+            return;
+        };
+        let key = Key::Prompt(s, id.clone());
+        let pick = self.ask_pick(&id);
+        let p = self.lists.page.as_mut().expect("it is open");
+        if p.picks(&key).is_some() && pick.is_none() {
+            p.at = super::Spot::Question(key);
+        }
+    }
+
+    /// What came of an answer to a prompt, where its page is open. `still`: it waits again.
+    pub(in crate::fleet::view) fn page_prompt_told(
+        &mut self,
+        a: &allow::Answer,
+        what: &str,
+        well: bool,
+        still: bool,
+    ) -> bool {
+        let Some(sent) = self.lists.prompts.remove(&a.id) else {
+            return false;
+        };
+        let key = Key::Prompt(a.session.clone(), a.id.clone());
+        if !still {
+            self.lists.answered(&key, Instant::now());
+        }
+        let name = data::session(self, &a.session).map(|s| plain(&s.info.name));
+        let words = self.words_of(&sent.list);
+        if let Some(w) = a.words.as_ref().filter(|_| still) {
+            put_back(words.own.entry(key.clone()).or_default(), w);
+        }
+        let open = self.lists.page.as_mut().filter(|p| p.list == sent.list);
+        let there = open.is_some();
+        if let Some(p) = open {
+            match still {
+                true => {
+                    let name = name.unwrap_or_else(|| "The session".into());
+                    p.words.failed = Some(format!("{name}: {}.", what.trim_end_matches('.')));
+                }
+                false => {
+                    p.told.insert(key, (well, what.to_owned()));
+                }
+            }
+        }
+        self.ask_sync();
+        self.page_sync();
+        there
+    }
+}
+
+fn written(text: &str) -> Input {
+    let mut i = Input::default();
+    i.set(text);
+    i
+}

@@ -1729,7 +1729,7 @@ impl App {
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
         if self.on_page() {
-            self.page_paste(text);
+            self.page_paste(text, now);
             return Action::None;
         }
         self.reply_left(now);

@@ -10,6 +10,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
+use super::super::allow::Drawn;
 use super::super::app::{within, App};
 use super::super::input::Input;
 use super::super::ui::{grey, AMBER, LAVENDER, RED};
@@ -28,6 +29,9 @@ pub struct Layout {
     pub spots: Vec<Option<Spot>>,
     shown: (usize, usize),
     rows: Vec<Row>,
+    /// The open prompt, as it is among them.
+    prompt: Option<Drawn>,
+    now: Instant,
 }
 
 /// The server's clock, `now_ms` being this computer's.
@@ -48,9 +52,9 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     // A row stays free over the field, where there are enough.
     let free = usize::from(height >= SMALL);
     let room = height.saturating_sub(2 + foot + free);
-    let rows = match &page.read {
+    let (rows, prompt) = match &page.read {
         Some(read) => Builder::new(app, page, read, (width, room, height), now, at).build(),
-        None => loading(page),
+        None => (loading(page), None),
     };
     let top = scroll(page, &rows, room);
     page.view.size.set((area.width, area.height));
@@ -96,6 +100,8 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
         spots,
         shown,
         rows,
+        prompt,
+        now,
     })
 }
 
@@ -119,6 +125,15 @@ pub fn paint(frame: &mut Frame, app: &App, l: Layout) {
             page.view.index.set(i);
         }
         page.view.spots.replace(spots);
+        // It was read only where all of it was in sight, with what it is for.
+        let its = |r: &Row| r.spot.as_ref().and_then(open_of) == page.open && page.open.is_some();
+        let whole = l
+            .rows
+            .iter()
+            .position(its)
+            .zip(l.rows.iter().rposition(its));
+        let whole = whole.is_some_and(|(a, b)| a >= l.shown.0 && b < l.shown.1);
+        app.ask_drew(l.prompt.as_ref().filter(|_| whole), l.now);
         let in_view = l.rows[l.shown.0..l.shown.1].iter();
         page.view
             .seen
@@ -203,7 +218,7 @@ pub(super) fn open_of(spot: &Spot) -> Option<super::Open> {
         Spot::Question(k) | Spot::Pictures(k) | Spot::All(k) | Spot::Copy(k) => {
             Some(Question(k.clone()))
         }
-        Spot::Choice(k, _) => Some(Question(k.clone())),
+        Spot::Choice(k, _) | Spot::Step(k, _) => Some(Question(k.clone())),
         Spot::Request(n) | Spot::Tell(n) | Spot::On(n, _) | Spot::Link(n, _) => Some(Request(*n)),
         Spot::Drop(n) | Spot::DropYes(n) | Spot::DropNo(n) => Some(Request(*n)),
         _ => None,
@@ -395,9 +410,10 @@ impl Page {
             | Spot::Pictures(k)
             | Spot::All(k)
             | Spot::Copy(k)
+            | Spot::Step(k, _)
             | Spot::Choice(k, _) => match k {
-                Key::Session(id) => named(id),
                 Key::Asked(n) => on(read.whole.questions.get(n)?.request?),
+                k => named(k.session()?),
             },
             Spot::On(_, id) | Spot::Session(id) => named(id),
             Spot::Request(n) | Spot::Tell(n) | Spot::Link(n, _) | Spot::Drop(n) => on(*n),

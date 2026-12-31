@@ -7,13 +7,14 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use super::super::allow::Drawn;
 use super::super::app::App;
 use super::super::input::Input;
 use super::super::model::{age, plain, row_age, summary, work_group, wrap, Group as Work};
 use super::super::news::cut;
 use super::super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
 use super::data::{self, Became, Place, Read};
-use super::{Fold, HeldState, Key, Page, Spot};
+use super::{asked::Reading, Fold, Held, HeldState, Key, Page, Spot};
 use crate::fleet::list::{By, Question, Running, Source};
 
 /// Under this many rows the questions beside the open one are one line, and the field has one rule.
@@ -52,6 +53,8 @@ fn bold() -> Style {
 
 /// So many lines of a question that is too long for the window stand there at first.
 const START: usize = 6;
+/// The most rows of a question's title: the rest of a longer one is read on below.
+const TITLE: usize = 4;
 
 fn lit() -> Style {
     Style::new().fg(LAVENDER)
@@ -107,6 +110,8 @@ pub struct Builder<'a> {
     at: u64,
     part: Part,
     out: Vec<Row>,
+    /// The open prompt, once it is among them.
+    prompt: Option<Drawn>,
 }
 
 impl<'a> Builder<'a> {
@@ -129,19 +134,21 @@ impl<'a> Builder<'a> {
             at,
             part: Part::Questions,
             out: Vec::new(),
+            prompt: None,
         }
     }
 
-    pub fn build(mut self) -> Vec<Row> {
+    /// The lines, and the open prompt as it is in them.
+    pub fn build(mut self) -> (Vec<Row>, Option<Drawn>) {
         if let Some(find) = &self.page.find {
             self.found_by(&find.text.trim().to_lowercase());
-            return self.out;
+            return (self.out, None);
         }
         self.questions();
         self.since();
         self.asked();
         self.rest();
-        self.out
+        (self.out, self.prompt)
     }
 
     fn on(&self, spot: &Spot) -> bool {
@@ -283,34 +290,32 @@ impl<'a> Builder<'a> {
             let line = ends(left, self.who(&r.who, r.at), self.width);
             return self.push(line, Some(spot));
         }
-        let Key::Asked(n) = &r.key else {
-            // What became of it only its session knows.
-            let mut left = self.sign(&spot, "–", grey());
-            let title = format!("{}  no longer waits for you", r.title);
-            left.push(Span::styled(title, self.style(&spot, grey())));
-            let line = ends(left, self.who(&r.who, r.at), self.width);
-            return self.push(line, Some(spot));
+        let held = self.app.held(&r.key);
+        let n = match &r.key {
+            Key::Asked(n) => *n,
+            _ if held.is_none() => return self.over(r, &spot),
+            _ => 0,
         };
-        let Some(q) = self.read.whole.questions.get(n) else {
-            return;
-        };
-        let held = self.app.held(*n);
-        let answer = match held {
-            Some(h) => match (h.picked, &h.words) {
-                (Some(p), _) => q.options.get(p - 1).map(|o| o.label.clone()),
+        let q = self.read.whole.questions.get(&n);
+        let answer = match (held, q) {
+            (Some(Held { reply: Some(a), .. }), _) => Some(a.text.clone()),
+            (Some(h), q) => match (h.picked, &h.words) {
+                (Some(p), _) => q.and_then(|q| Some(q.options.get(p - 1)?.label.clone())),
                 (_, w) => w.clone(),
             },
-            None => self.read.whole.answered(q),
+            (None, Some(q)) => self.read.whole.answered(q),
+            (None, None) => return,
         };
         let right = |b: &Self| b.who(&r.who, r.at);
         let Some(answer) = answer.map(|a| plain(&a)) else {
-            let why = plain(q.settled.as_deref().unwrap_or_default());
+            let why = plain(q.and_then(|q| q.settled.as_deref()).unwrap_or_default());
             let how = format!("no longer needed: {why}");
             let right = right(self);
             return self.ended(&spot, ("–", grey()), &r.title, (how, grey()), right, 0);
         };
-        let pressed = |a: &crate::fleet::list::Answer| a.source == Source::Pressed;
-        if held.is_none() && !q.answer.as_ref().is_some_and(pressed) {
+        let given = q.and_then(|q| q.answer.as_ref());
+        let pressed = given.is_some_and(|a| a.source == Source::Pressed);
+        if held.is_none() && !pressed {
             // Not from a page like this one.
             let how = format!("answered in its session: {answer}");
             let right = right(self);
@@ -340,14 +345,19 @@ impl<'a> Builder<'a> {
                 };
                 vec![Span::styled(format!("{goes} · {change}"), grey())]
             }
+            Some(h) if h.state == HeldState::Waiting && h.tried.is_some() => {
+                vec![Span::raw("not confirmed yet, tried again")]
+            }
             Some(h) if h.state == HeldState::Waiting => vec![
-                Span::raw("waits for the server"),
+                Span::raw(format!("waits for {}", self.away(&r.key))),
                 Span::styled(format!(" · {change}"), grey()),
             ],
             Some(h) if h.state == HeldState::Sending => {
                 vec![Span::styled("on its way", grey())]
             }
-            None if q.taken_at.is_none() && here => vec![Span::styled(change, grey())],
+            None if q.is_some_and(|q| q.taken_at.is_none()) && here => {
+                vec![Span::styled(change, grey())]
+            }
             _ => Vec::new(),
         };
         // As much as is said there at most, so that the row stays as it is once that is gone.
@@ -360,6 +370,44 @@ impl<'a> Builder<'a> {
         let most = goes.width().max(43);
         let answer = (answer, Style::new());
         self.ended(&spot, ("✓", green()), &r.title, answer, right, most);
+    }
+
+    /// What keeps an answer to question `key` from getting there.
+    fn away(&self, key: &Key) -> String {
+        let s = key.session().and_then(|id| data::session(self.app, id));
+        match s.filter(|s| s.offline_since.is_some()) {
+            Some(s) => plain(&s.machine),
+            None if key.session().is_some() => "its session".into(),
+            None => "the server".into(),
+        }
+    }
+
+    /// The row of what a session waits for no longer, as far as that is known here.
+    fn over(&mut self, r: &super::Row, spot: &Spot) {
+        let right = self.who(&r.who, r.at);
+        let pressed = match &r.key {
+            Key::Prompt(_, id) => self.app.lists.prompts.get(id),
+            _ => None,
+        };
+        if let Some(p) = pressed {
+            let way = vec![Span::styled("on its way", grey())];
+            let answer = (p.text.clone(), Style::new());
+            return self.ended(spot, ("✓", green()), &r.title, answer, way, 0);
+        }
+        if let Some((own, how)) = self.page.told.get(&r.key).cloned() {
+            let (sign, style) = match own {
+                true => (("✓", green()), Style::new()),
+                false => (("–", grey()), grey()),
+            };
+            return self.ended(spot, sign, &r.title, (how, style), right, 0);
+        }
+        let s = r.key.session().and_then(|id| data::session(self.app, id));
+        let how = match s.filter(|s| s.offline_since.is_some()) {
+            Some(s) => format!("{} is offline", plain(&s.machine)),
+            // What became of it only its session knows.
+            None => "no longer waits for you".into(),
+        };
+        self.ended(spot, ("–", grey()), &r.title, (how, grey()), right, 0);
     }
 
     /// The row of a question that waits no longer, with how it ended. Where `right`, or the `most`
@@ -391,19 +439,36 @@ impl<'a> Builder<'a> {
     fn question(&mut self, r: &super::Row) {
         let head = Spot::Question(r.key.clone());
         let right = self.who(&r.who, r.at);
+        let asks = self.page.asks(&r.key).filter(|a| a.takes());
         let q = match &r.key {
-            Key::Asked(n) => self.read.whole.questions.get(n),
-            Key::Session(_) => None,
+            Key::Asked(n) => self.read.whole.questions.get(n).cloned(),
+            _ => asks.map(|a| a.question()),
         };
-        let q = q.cloned();
+        let (at, of) = asks.map_or((1, 1), |a| a.place());
+        // The answers to a dialog's other questions stand over the open one: they go together.
+        for (i, title, answer) in asks.map_or(Vec::new(), |a| a.answered()) {
+            let spot = Spot::Step(r.key.clone(), i);
+            let answer = (answer, Style::new());
+            self.ended(&spot, ("✓", green()), &title, answer, Vec::new(), 0);
+        }
+        let name = match (&q, asks) {
+            (Some(q), Some(_)) => &q.text,
+            _ => &r.title,
+        };
         let for_good = q.as_ref().is_some_and(|q| q.for_good);
-        let mut title = wrap(
-            &r.title,
-            self.width.saturating_sub(4 + width(&right).max(6)),
-        );
+        let place = match of {
+            0 | 1 => String::new(),
+            of => format!("   {at} of {of}"),
+        };
+        let beside = 4 + place.width() + width(&right).max(6);
+        let mut title = wrap(name, self.width.saturating_sub(beside));
         if title.is_empty() {
             title.push(String::new());
         }
+        let rest = match q.is_some() && title.len() > TITLE {
+            true => title.split_off(TITLE),
+            false => Vec::new(),
+        };
         let start = self.out.len();
         let last = title.len() - 1;
         for (i, t) in title.into_iter().enumerate() {
@@ -418,40 +483,88 @@ impl<'a> Builder<'a> {
             if for_good && i == last && fits {
                 left.push(red.clone());
             }
+            if !place.is_empty() && i == last {
+                left.push(Span::styled(place.clone(), grey()));
+            }
             self.push(ends(left, right, self.width), Some(head.clone()));
             if for_good && i == last && !fits {
                 self.push(red, Some(head.clone()));
             }
         }
         match q {
-            Some(q) => self.asked_by_list(&r.key, &q, start),
-            None => self.asked_by_session(&r.key, &head),
+            Some(q) => self.asked_by_list(&r.key, &q, start, rest),
+            None => self.asked_by_session(&r.key, &head, start),
         }
         if self.height >= SMALL {
             self.gap();
         }
     }
 
-    fn asked_by_session(&mut self, key: &Key, head: &Spot) {
-        let Key::Session(id) = key else {
+    fn asked_by_session(&mut self, key: &Key, head: &Spot, start: usize) {
+        let Some(s) = key.session().and_then(|id| data::session(self.app, id)) else {
             return;
         };
-        let asks =
-            data::session(self.app, id).is_some_and(|s| super::super::model::needs_input(&s.info));
-        let text = match asks {
+        let small = |b: &mut Self, text: &str, style| b.text(text, 3, style, Some(head.clone()));
+        match key {
+            Key::Prompt(_, id) => {
+                let used = self.out.len() - start + usize::from(self.height >= SMALL);
+                let size = (self.width.saturating_sub(4), self.room.saturating_sub(used));
+                if let Some(d) = self.app.ask_draw(id, size, self.now, self.at) {
+                    self.prompt(key, d);
+                }
+                return;
+            }
+            Key::Dialog(_, id) if self.app.dialog_here(key) => match self.page.reading.get(id) {
+                _ if self.page.asks(key).is_some() => {}
+                Some(Reading::Failed(why, _)) => {
+                    let text = format!("What it asks could not be read: {}.", plain(why));
+                    small(self, &text, Style::new().fg(AMBER));
+                    return small(self, "Trying again…", grey());
+                }
+                _ => return small(self, "reading what it asks…", grey()),
+            },
+            _ => {}
+        }
+        let text = match super::super::model::needs_input(&s.info) {
             true => {
                 "You can't pick this one here: → opens its session, pick there. ← brings you back."
             }
             false => "→ opens its session. ← brings you back.",
         };
-        self.text(text, 3, Style::new(), Some(head.clone()));
+        small(self, text, Style::new());
     }
 
-    fn asked_by_list(&mut self, key: &Key, q: &Question, start: usize) {
+    /// The open prompt, as `d` has it: its choices stand where a question's do.
+    fn prompt(&mut self, key: &Key, d: Drawn) {
+        let first = self.out.len();
+        let choose = d.choose.unwrap_or(usize::MAX);
+        for (i, (line, choice)) in d.lines.iter().zip(&d.choices).enumerate() {
+            let spot = match choice {
+                Some(super::Choice::Allow) => Spot::Choice(key.clone(), 1),
+                Some(super::Choice::Deny) => Spot::Choice(key.clone(), 2),
+                None => Spot::Question(key.clone()),
+            };
+            // Before a choice there is room for the cursor's sign.
+            let indent = if i < choose { 3 } else { 1 };
+            let spans = [vec![Span::raw(" ".repeat(indent))], line.spans.clone()].concat();
+            let line = Line::from(spans).style(line.style);
+            self.push(line, Some(spot));
+        }
+        if let Some((line, col)) = d.cursor {
+            if let Some(row) = self.out.get_mut(first + line) {
+                row.cursor = Some(col + 1);
+            }
+        }
+        self.prompt = Some(d);
+    }
+
+    /// All of question `q`, but for its title; `rest` is what of that had no room.
+    fn asked_by_list(&mut self, key: &Key, q: &Question, start: usize, rest: Vec<String>) {
         let head = Spot::Question(key.clone());
         let blank = self.height >= LOW;
         let all = self.page.all.contains(key);
-        let mut detail = Vec::new();
+        let rest = rest.into_iter().map(|l| vec![Span::styled(l, bold())]);
+        let mut detail: Vec<Vec<Span<'static>>> = rest.collect();
         for l in q.detail.lines() {
             match l.trim().is_empty() {
                 true => detail.push(Vec::new()),
@@ -461,6 +574,13 @@ impl<'a> Builder<'a> {
 
         // What comes after the detail, on lines of its own, to see how much of that there is room for.
         let before = std::mem::take(&mut self.out);
+        if self.page.asks(key).is_some_and(|a| a.hides()) {
+            let text = "Something in it looks like a password or key and is hidden: •••";
+            self.text(text, 3, Style::new().fg(AMBER), Some(head.clone()));
+            if blank {
+                self.gap();
+            }
+        }
         self.seen_first(key, q);
         if q.run.is_some() && blank {
             self.gap();
@@ -545,15 +665,25 @@ impl<'a> Builder<'a> {
     }
 
     fn choices(&mut self, key: &Key, q: &Question, all: bool) {
+        let ticks = self.page.asks(key).and_then(|a| a.ticks().cloned());
+        let boxed = if ticks.is_some() { 2 } else { 0 };
         for (i, o) in q.options.iter().enumerate() {
             let n = i + 1;
             let spot = Spot::Choice(key.clone(), n);
             let style = self.style(&spot, Style::new());
-            let label = wrap(&o.label, self.width.saturating_sub(6));
+            let sign = match &ticks {
+                None => "",
+                Some(t) if t.contains(&n) => "☑ ",
+                Some(_) => "☐ ",
+            };
+            let label = wrap(&o.label, self.width.saturating_sub(6 + boxed));
             for (i, l) in label.iter().enumerate() {
                 let lead = match i {
-                    0 => vec![self.lead(&spot, 1, 3), Span::styled(format!("{n} "), style)],
-                    _ => vec![Span::raw("     ")],
+                    0 => {
+                        let n = Span::styled(format!("{n} {sign}"), style);
+                        vec![self.lead(&spot, 1, 3), n]
+                    }
+                    _ => vec![Span::raw(" ".repeat(5 + boxed))],
                 };
                 let mut line = [lead, vec![Span::styled(l.clone(), style)]].concat();
                 if q.pick == Some(n) && i + 1 == label.len() {
@@ -577,7 +707,7 @@ impl<'a> Builder<'a> {
                 }
                 self.push(line, Some(spot.clone()));
             }
-            self.text(&plain(&o.text), 7, grey(), Some(spot));
+            self.text(&plain(&o.text), 7 + boxed, grey(), Some(spot));
         }
         let n = q.options.len() + 1;
         let spot = Spot::Choice(key.clone(), n);
@@ -1345,7 +1475,7 @@ impl<'a> Builder<'a> {
         for r in self.page.rows.clone() {
             let q = match &r.key {
                 Key::Asked(n) => l.questions.get(n),
-                Key::Session(_) => None,
+                _ => None,
             };
             if has(&[&r.title, &r.who, q.map_or("", |q| &q.detail)]) {
                 self.closed(&r);
