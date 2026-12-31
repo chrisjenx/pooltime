@@ -1634,7 +1634,8 @@ Audio and video play, and seek, as they would from disk: the browser asks for th
 played from the start comes a part at a time (4 MiB each, the next asked for while one is read)
 as the player reads it, never held whole. Pictures come in parts too. Every file answers `Accept-Ranges: bytes`, and a range
 past the end is a 416. A file sent whole is at most 25 MiB; audio, video and pictures may be up to 8 GiB in
-parts (any other file stays at 25 MiB, in parts too). A
+parts, and an Android app (`.apk`, which the phone app installs) up to 200 MiB (any other file stays
+at 25 MiB, in parts too). A
 machine on a pooltime older than this sends the whole file (up to 25 MiB) and the view cuts the
 part from it. Each remote
 session (each machine and session pair, and each machine's links outside a session) gets its own
@@ -1750,7 +1751,7 @@ it names after links are followed. Files outside your home open only through the
 wins: credentials are refused wherever they are, links are resolved first (a named link into
 `~/.ssh` or `~/.config` is refused), the file is opened once without following a last link, the
 open file is checked again where it really is, only regular files up to 25 MiB are sent (audio,
-video and pictures up to 8 GiB in parts), and nothing is ever written. The agent reads a transcript once and then only what is appended, so a
+video and pictures up to 8 GiB in parts, an `.apk` up to 200 MiB), and nothing is ever written. The agent reads a transcript once and then only what is appended, so a
 request doesn't rescan a large transcript; it keeps at most 4 MiB of paths per transcript (2 MiB
 from free text), looks at a session's 32 newest subagent transcripts, and reads files for a
 session a few at a time with transcript pages. Claude Code only appends to a transcript, so a file

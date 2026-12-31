@@ -155,6 +155,7 @@ class AppDownload internal constructor(
     fun cancel() {
         val u = _ui.value as? AppFileUi.Downloading ?: return
         job?.cancel()
+        installNext = false
         _ui.value = AppFileUi.Found(u.size)
     }
 
