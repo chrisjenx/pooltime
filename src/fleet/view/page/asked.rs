@@ -17,7 +17,7 @@ use super::super::allow;
 use super::super::app::{within, App};
 use super::super::input::Input;
 use super::super::model::{needs_input, plain};
-use super::{data, put_back, Held, HeldState, Key, Lists, Send, AGAIN, HOLD};
+use super::{data, put_back, Held, HeldState, Key, Lists, Send, Spot, AGAIN, HOLD};
 use crate::fleet::claude::peek::HIDDEN;
 use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::dialog::{distinct, DialogAnswer, Shown, ShownOption};
@@ -48,6 +48,8 @@ struct Step {
     /// Own words that were begun, while another question is open or a choice was taken instead.
     draft: String,
     given: Option<Given>,
+    /// The words that stood there when it was opened last.
+    began: String,
 }
 
 /// The answer to one question: the options, from 1, and own words.
@@ -136,6 +138,11 @@ impl Asks {
     /// Whether it can be answered on the page.
     pub fn takes(&self) -> bool {
         self.here && !self.only_there
+    }
+
+    /// Whether it is drawn with its choices: also while its machine takes no answer for a moment.
+    pub fn whole(&self) -> bool {
+        !self.only_there
     }
 
     /// The place of the open question, of how many.
@@ -235,6 +242,7 @@ impl Asks {
         let s = &mut self.steps[self.step];
         s.ticks = given.picked.iter().copied().collect();
         (s.given, s.draft) = (Some(given), draft);
+        s.began.clear();
         let all = self.questions.len();
         let mut after = (1..all).map(|by| (self.step + by) % all);
         let next = after.find(|i| self.steps[*i].given.is_none());
@@ -244,7 +252,15 @@ impl Asks {
 
     /// Open question `to`; what was begun in the open one is kept there. The words begun in `to`.
     fn go(&mut self, to: usize, draft: String) -> String {
-        self.steps[self.step].draft = draft;
+        let several = self.open().multi_select;
+        let s = &mut self.steps[self.step];
+        // What was changed there needs its `enter` again.
+        let ticks = |g: &Given| g.picked.iter().copied().eq(s.ticks.iter().copied());
+        let as_given = |g: &Given| draft == s.began && (!several || ticks(g));
+        if !s.given.as_ref().is_some_and(as_given) {
+            s.given = None;
+        }
+        s.draft = draft;
         self.step = to.min(self.questions.len() - 1);
         self.begun()
     }
@@ -254,7 +270,8 @@ impl Asks {
         let s = &mut self.steps[self.step];
         let given = s.given.as_ref().and_then(|g| g.words.clone());
         let draft = std::mem::take(&mut s.draft);
-        given.unwrap_or(draft)
+        s.began = given.unwrap_or(draft);
+        s.began.clone()
     }
 
     /// Everything the owner wrote in it, but for what is begun in the open question.
@@ -268,8 +285,8 @@ impl Asks {
 
     /// Whether something was picked or written in it.
     pub fn begun_any(&self) -> bool {
-        let fresh = Step::default();
-        self.steps.iter().any(|s| *s != fresh)
+        let any = |s: &Step| s.given.is_some() || !s.ticks.is_empty() || !s.draft.is_empty();
+        self.steps.iter().any(any)
     }
 
     fn reply(&self, session: &str, dialog: &str) -> Reply {
@@ -440,8 +457,34 @@ impl App {
             }
         }
         if let Some((id, questions)) = known.filter(|(id, _)| !p.words.asks.contains_key(id)) {
+            // Its choices came up only now.
+            if matches!(p.open_question(), Some(Key::Dialog(_, open)) if *open == id) {
+                p.came_up = Some(Instant::now());
+            }
             p.words.asks.insert(id, Asks::new(questions, true));
         }
+    }
+
+    /// Whether a session is listed with the dialog `id`.
+    pub(super) fn dialog_listed(&self, id: &str) -> bool {
+        let is = |d: &Option<String>| d.as_deref() == Some(id);
+        let mut all = self.snap.sessions.iter();
+        all.any(|s| is(&s.info.dialog) || is(&s.info.dialog_hook))
+    }
+
+    /// An answer that `key`'s session can't take now goes nowhere, and says so. Whether it can.
+    pub(super) fn dialog_ready(&mut self, key: &Key, now: Instant) -> bool {
+        let Some(p) = &mut self.lists.page else {
+            return false;
+        };
+        let takes = p.asks(key).is_none_or(Asks::takes);
+        if !takes {
+            p.note(
+                "not sent: its session takes no answer from here right now",
+                now,
+            );
+        }
+        takes
     }
 
     /// The dialog to read now, with its session: the open one, once.
@@ -497,11 +540,17 @@ impl App {
             }
             Ok(q) => {
                 p.reading.remove(id);
-                let new = || Asks::new(q.questions, here);
-                p.words.asks.entry(id.to_owned()).or_insert_with(new);
+                if p.words.asks.contains_key(id) {
+                    return;
+                }
+                let asks = Asks::new(q.questions, here);
+                p.words.asks.insert(id.to_owned(), asks);
                 // It came up only now.
                 if p.open_question() == Some(&key) {
-                    self.open_question(key, now);
+                    match p.at == Spot::Question(key.clone()) && p.find.is_none() {
+                        true => self.open_question(key, now),
+                        false => p.came_up = Some(now),
+                    }
                 }
             }
             Err(why) => {
@@ -578,14 +627,12 @@ impl App {
 
     /// What came of the answer `s` to a dialog.
     pub(super) fn dialog_sent(&mut self, s: &Send, got: anyhow::Result<u64>, now: Instant) {
-        let Some(i) = self.lists.held.iter().position(|h| h.key == s.key) else {
+        // An answer given since is another one; the same one's dialog may have another id by now.
+        let id = |r: &Option<Reply>| r.as_ref().map(|r| r.send_id.clone());
+        let mut held = self.lists.held.iter();
+        let Some(i) = held.position(|h| h.reply.is_some() && id(&h.reply) == id(&s.reply)) else {
             return;
         };
-        // An answer given since is another one.
-        let same = |r: &Reply| s.reply.as_ref().is_some_and(|x| x.send_id == r.send_id);
-        if !self.lists.held[i].reply.as_ref().is_some_and(same) {
-            return;
-        }
         let gone = match s.key.session() {
             Some(id) => data::session(self, id).is_none(),
             None => true,
@@ -704,7 +751,7 @@ impl App {
         let can = self.ask_put(&id, pick, &words);
         let p = self.lists.page.as_mut().expect("it is open");
         if p.picks(&key) == Some(allow::Choice::Allow) && !(can && pick.is_some()) {
-            p.at = super::Spot::Question(key);
+            p.at = Spot::Question(key);
         }
     }
 
@@ -717,7 +764,7 @@ impl App {
         let pick = self.ask_pick(&id);
         let p = self.lists.page.as_mut().expect("it is open");
         if p.picks(&key).is_some() && pick.is_none() {
-            p.at = super::Spot::Question(key);
+            p.at = Spot::Question(key);
         }
     }
 

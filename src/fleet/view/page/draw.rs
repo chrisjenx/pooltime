@@ -232,6 +232,10 @@ fn below(app: &App, page: &Page, rows: &[Row], (top, end): (usize, usize)) -> St
         return String::new();
     }
     let mut out = Vec::new();
+    let open = |r: &Row| page.open.is_some() && r.spot.as_ref().and_then(open_of) == page.open;
+    if page.open_question().is_some() && rest.iter().any(open) {
+        out.push("more of this question".to_owned());
+    }
     let above = |spot: &Spot| rows[..end].iter().any(|r| r.spot.as_ref() == Some(spot));
     let mut asked: Vec<&Key> = Vec::new();
     for r in rest {

@@ -27,6 +27,7 @@ use super::allow::Choice;
 use super::app::{within, Action, App};
 use super::input::Input;
 use super::model::RowId;
+use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::proto::{server_capability, FleetSession};
 use crate::fleet::retry;
 
@@ -428,6 +429,43 @@ impl Page {
         d.typed
     }
 
+    /// The dialog that went by `was` is `key`, with all that was begun in it.
+    fn goes_by(&mut self, was: &Key, key: &Key, (old, id): (&str, &str)) {
+        let of = |s: &mut Spot| match s {
+            Spot::Question(k)
+            | Spot::Pictures(k)
+            | Spot::All(k)
+            | Spot::Copy(k)
+            | Spot::Choice(k, _)
+            | Spot::Step(k, _)
+                if k == was =>
+            {
+                *k = key.clone();
+            }
+            _ => {}
+        };
+        of(&mut self.at);
+        of(&mut self.found_from);
+        if let Some(d) = &mut self.digit {
+            of(&mut d.was);
+        }
+        if self.open_question() == Some(was) {
+            self.open = Some(Open::Question(key.clone()));
+        }
+        if self.lifted.as_ref() == Some(was) {
+            self.lifted = Some(key.clone());
+        }
+        if self.all.remove(was) {
+            self.all.insert(key.clone());
+        }
+        if let Some(own) = self.words.own.remove(was) {
+            self.words.own.insert(key.clone(), own);
+        }
+        if let Some(asks) = self.words.asks.remove(old) {
+            self.words.asks.insert(id.to_owned(), asks);
+        }
+    }
+
     fn asks_mut(&mut self, key: &Key) -> Option<&mut Asks> {
         match key {
             Key::Dialog(_, id) => self.words.asks.get_mut(id),
@@ -449,7 +487,8 @@ impl App {
     /// Nothing of the page's is open or on its way.
     pub(super) fn page_settled(&self) -> bool {
         let l = &self.lists;
-        let words = l.words.values().any(|w| !w.none());
+        let open = |id: &str| self.dialog_listed(id);
+        let words = l.words.values().any(|w| !w.none(open));
         l.page.is_none() && l.held.is_empty() && l.left.is_none() && !words
     }
 
@@ -628,13 +667,19 @@ impl App {
             return;
         };
         let now = data::questions(self, read);
-        self.dialogs_sync();
         let p = self.lists.page.as_mut().expect("it is open");
         // What a session waits for may be known only after it waits: that is the same row.
         let become_of = |r: &Row| match &r.key {
             Key::Session(id) if !now.iter().any(|q| q.key == r.key) => {
                 let mut its = now.iter().filter(|q| q.key.session() == Some(id));
                 its.next().map(|q| q.key.clone())
+            }
+            // Its call was written meanwhile, which gives the same dialog another id.
+            Key::Dialog(s, old) if is_stand_in(old) && !now.iter().any(|q| q.key == r.key) => {
+                let same =
+                    |q: &&Row| matches!(&q.key, Key::Dialog(of, id) if of == s && !is_stand_in(id));
+                let its = now.iter().find(|q| same(q) && q.title == r.title);
+                its.map(|q| q.key.clone())
             }
             _ => None,
         };
@@ -644,6 +689,14 @@ impl App {
             .collect();
         for (i, key) in known {
             let was = std::mem::replace(&mut p.rows[i].key, key.clone());
+            if let (Key::Dialog(_, old), Key::Dialog(_, id)) = (&was, &key) {
+                p.goes_by(&was, &key, (old, id));
+                let mut held = self.lists.held.iter_mut();
+                if let Some(h) = held.find(|h| h.key == was) {
+                    h.key = key;
+                }
+                continue;
+            }
             if p.open_question() == Some(&was) {
                 p.open = Some(Open::Question(key.clone()));
                 p.came_up = Some(Instant::now());
@@ -652,6 +705,8 @@ impl App {
                 p.at = Spot::Question(key);
             }
         }
+        self.dialogs_sync();
+        let p = self.lists.page.as_mut().expect("it is open");
         for q in now {
             match p.rows.iter_mut().find(|r| r.key == q.key) {
                 Some(r) => *r = q,
@@ -675,12 +730,26 @@ impl App {
                 kept.push(r.key.clone());
             }
         }
+        // Those whose row went with the page they were on.
+        let gone = |id: &&String| {
+            let row = |r: &Row| matches!(&r.key, Key::Dialog(_, d) if d == *id);
+            !p.rows.iter().any(row) && !self.dialog_listed(id)
+        };
+        let gone: Vec<String> = p.words.asks.keys().filter(gone).cloned().collect();
         // Of another question only once that is in nobody's way.
         let quiet = p.words.field.is_empty() && (p.open_question().is_none() || closes.is_some());
         let goes = |k: &Key| over(k) && (quiet || closes.as_ref() == Some(k));
         let mut lost: Vec<Key> = kept.into_iter().filter(goes).collect();
         lost.sort_by_key(|k| p.rows.iter().position(|r| r.key == *k));
         let p = self.lists.page.as_mut().expect("it is open");
+        let mut left = Vec::new();
+        for id in gone {
+            let of = |k: &&Key| matches!(k, Key::Dialog(_, d) if *d == id);
+            let key = p.words.own.keys().find(of).cloned();
+            let own = key.and_then(|k| p.words.own.remove(&k)).map(|i| i.text);
+            let all = p.words.asks.remove(&id).map_or(Vec::new(), |a| a.written());
+            left.push(once(all, own));
+        }
         if let Some(key) = closes {
             if draw::open_of(&p.at) == p.open {
                 p.at = Spot::Question(key);
@@ -694,12 +763,14 @@ impl App {
                 Key::Dialog(_, id) => p.words.asks.remove(id),
                 _ => None,
             };
-            let mut all = asks.map_or(Vec::new(), |a| a.written());
-            all.extend(own.filter(|t| !t.is_empty()));
-            put_back(&mut p.words.field, &all.join("\n"));
+            left.push(once(asks.map_or(Vec::new(), |a| a.written()), own));
+        }
+        left.retain(|t| !t.is_empty());
+        for text in &left {
+            put_back(&mut p.words.field, text);
             p.words.field.end();
         }
-        if !lost.is_empty() {
+        if !left.is_empty() {
             // An `enter` that was meant for the question is not to send it as something else.
             p.moved = Some(Instant::now());
             let text = "That question is over: what you wrote is in the field.";
@@ -1088,9 +1159,14 @@ pub(super) fn not_taken(e: &anyhow::Error) -> Option<String> {
 
 impl Words {
     /// Nothing is written there, nor on its way.
-    fn none(&self) -> bool {
+    fn none(&self, open: impl Fn(&str) -> bool) -> bool {
         let mut all = self.own.values().chain(self.tell.values());
-        let picked = self.asks.values().any(Asks::begun_any);
+        // What was only picked in a dialog that is over is of no use any more.
+        let kept = |(id, a): (&String, &Asks)| match open(id) {
+            true => a.begun_any(),
+            false => !a.written().is_empty(),
+        };
+        let picked = self.asks.iter().any(kept);
         self.field.is_empty() && self.said.is_empty() && !picked && all.all(Input::is_empty)
     }
 
@@ -1123,6 +1199,13 @@ impl Words {
             input.is_some_and(|i| i.text.contains(text.as_str()))
         })
     }
+}
+
+/// All that was written in a dialog, each text once.
+fn once(mut all: Vec<String>, own: Option<String>) -> String {
+    let own = own.filter(|t| !t.is_empty() && !all.contains(t));
+    all.extend(own);
+    all.join("\n")
 }
 
 /// Put `text` into `input`, before what was typed there since.

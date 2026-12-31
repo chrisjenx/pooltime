@@ -55,6 +55,8 @@ fn bold() -> Style {
 const START: usize = 6;
 /// The most rows of a question's title: the rest of a longer one is read on below.
 const TITLE: usize = 4;
+/// How many rows of a choice's label, and of its text, are shown where not all have room.
+const FOLDED: usize = 2;
 
 fn lit() -> Style {
     Style::new().fg(LAVENDER)
@@ -439,7 +441,7 @@ impl<'a> Builder<'a> {
     fn question(&mut self, r: &super::Row) {
         let head = Spot::Question(r.key.clone());
         let right = self.who(&r.who, r.at);
-        let asks = self.page.asks(&r.key).filter(|a| a.takes());
+        let asks = self.page.asks(&r.key).filter(|a| a.whole());
         let q = match &r.key {
             Key::Asked(n) => self.read.whole.questions.get(n).cloned(),
             _ => asks.map(|a| a.question()),
@@ -568,6 +570,12 @@ impl<'a> Builder<'a> {
         for l in q.detail.lines() {
             match l.trim().is_empty() {
                 true => detail.push(Vec::new()),
+                // A session's question is shown as it stands: that is what is answered.
+                false if matches!(key, Key::Dialog(..)) => {
+                    let l = l.replace(char::is_control, " ");
+                    let rows = wrap(&l, self.width.saturating_sub(4));
+                    detail.extend(rows.into_iter().map(|l| vec![Span::raw(l)]));
+                }
                 false => detail.extend(marked(l, self.width.saturating_sub(4))),
             }
         }
@@ -585,7 +593,19 @@ impl<'a> Builder<'a> {
         if q.run.is_some() && blank {
             self.gap();
         }
-        self.choices(key, q, all);
+        if self.page.asks(key).is_some_and(|a| !a.takes()) {
+            let text = "Its session takes no answer from here right now: → opens it.";
+            self.text(text, 3, Style::new().fg(AMBER), Some(head.clone()));
+        }
+        let first = self.out.len();
+        self.choices(key, q, all, usize::MAX);
+        let mut folded = 0;
+        let title = before.len() - start;
+        if !all && title + usize::from(blank) + self.out.len() > self.room {
+            let whole = self.out.split_off(first).len();
+            self.choices(key, q, all, FOLDED);
+            folded = whole + first - self.out.len();
+        }
         let after = std::mem::replace(&mut self.out, before);
 
         let used = self.out.len() - start + usize::from(blank) + after.len();
@@ -595,7 +615,7 @@ impl<'a> Builder<'a> {
             true => left.saturating_sub(1).clamp(1, START),
             false => detail.len(),
         };
-        let more = detail.len() - shown;
+        let more = detail.len() - shown + folded;
         for l in detail.into_iter().take(shown) {
             let line = [vec![Span::raw("   ")], l].concat();
             self.push(line, Some(head.clone()));
@@ -664,7 +684,19 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn choices(&mut self, key: &Key, q: &Question, all: bool) {
+    /// The choices, each with at most `most` rows of its label and of what is said about it.
+    fn choices(&mut self, key: &Key, q: &Question, all: bool, most: usize) {
+        let few = |mut rows: Vec<String>, room: usize| {
+            if rows.len() > most {
+                rows.truncate(most);
+                let last = rows.last_mut().expect("some are left");
+                *last = cut(&format!("{last} …"), room.max(2));
+                if !last.ends_with('…') {
+                    last.push('…');
+                }
+            }
+            rows
+        };
         let ticks = self.page.asks(key).and_then(|a| a.ticks().cloned());
         let boxed = if ticks.is_some() { 2 } else { 0 };
         for (i, o) in q.options.iter().enumerate() {
@@ -676,7 +708,8 @@ impl<'a> Builder<'a> {
                 Some(t) if t.contains(&n) => "☑ ",
                 Some(_) => "☐ ",
             };
-            let label = wrap(&o.label, self.width.saturating_sub(6 + boxed));
+            let room = self.width.saturating_sub(6 + boxed);
+            let label = few(wrap(&o.label, room), room);
             for (i, l) in label.iter().enumerate() {
                 let lead = match i {
                     0 => {
@@ -707,7 +740,14 @@ impl<'a> Builder<'a> {
                 }
                 self.push(line, Some(spot.clone()));
             }
-            self.text(&plain(&o.text), 7 + boxed, grey(), Some(spot));
+            let (indent, text) = (7 + boxed, plain(&o.text));
+            if !text.is_empty() {
+                let room = self.width.saturating_sub(indent);
+                for l in few(wrap(&text, room), room) {
+                    let line = vec![Span::raw(" ".repeat(indent)), Span::styled(l, grey())];
+                    self.push(line, Some(spot.clone()));
+                }
+            }
         }
         let n = q.options.len() + 1;
         let spot = Spot::Choice(key.clone(), n);

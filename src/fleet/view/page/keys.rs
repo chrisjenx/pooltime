@@ -45,7 +45,7 @@ impl Page {
     fn options(&self, key: &Key) -> Option<usize> {
         match key {
             Key::Asked(n) => Some(self.read.as_ref()?.whole.questions.get(n)?.options.len()),
-            Key::Dialog(..) => Some(self.asks(key).filter(|a| a.takes())?.options()),
+            Key::Dialog(..) => Some(self.asks(key).filter(|a| a.whole())?.options()),
             Key::Prompt(..) => Some(1),
             Key::Session(_) => None,
         }
@@ -867,6 +867,10 @@ impl App {
                     p.note("not sent: enter again", now);
                     return Action::None;
                 }
+                if !self.dialog_ready(&key, now) {
+                    return Action::None;
+                }
+                let p = self.page();
                 p.input().clear();
                 match key {
                     Key::Asked(n) => self.answer(n, None, Some(text), now),
@@ -965,8 +969,11 @@ impl App {
                     p.note("not sent: enter again", now);
                     return Action::None;
                 }
+                if !self.dialog_ready(&key, now) {
+                    return Action::None;
+                }
                 if given.words.is_some() {
-                    p.words.own.remove(&key);
+                    self.page().words.own.remove(&key);
                 }
                 self.answer_dialog(&key, given, now);
             }

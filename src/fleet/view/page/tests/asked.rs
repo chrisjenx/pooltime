@@ -947,3 +947,234 @@ fn the_chats_row_counts_what_waits_as_the_page_does() {
         );
     }
 }
+
+// What a review found.
+
+/// The hook beside the dialog goes for a moment (its agent starts again): what is typed stays that
+/// answer, goes nowhere, and least of all to the assistant.
+#[test]
+fn words_for_a_session_stay_its_own_while_it_takes_no_answer() {
+    let mut f = able();
+    at_dialog(&mut f, "sale", "d1", "Which of these?", 8 * MINUTE);
+    let mut p = page_of(f.clone(), (104, 52));
+    p.read(vec![note()]);
+    p.key(KeyCode::Char('2'));
+    p.key(KeyCode::Down);
+    p.key(KeyCode::Down);
+    p.write("blue but not ");
+    let mut without = f.clone();
+    of(&mut without, "sale").info.dialog_hook = None;
+    p.app.set_snapshot(without);
+    p.write("the dark one");
+    p.has("4 ✎ blue but not the dark one");
+    p.has("Its session takes no answer from here right now: → opens it.");
+    assert_eq!(p.key(KeyCode::Enter), Action::None);
+    assert_eq!(
+        p.says(),
+        "not sent: its session takes no answer from here right now"
+    );
+    p.key(KeyCode::Up);
+    assert_eq!(p.key(KeyCode::Enter), Action::None);
+    p.has("4 ✎ blue but not the dark one");
+    assert!(p.app.lists.held.is_empty() && p.page().words.said.is_empty());
+    p.app.set_snapshot(f);
+    p.hasnt("right now: →");
+    p.key(KeyCode::Enter);
+    let sent = p.held();
+    let a = &sent[0].reply.as_ref().unwrap().answers[0];
+    assert_eq!(a.picked, ["The right total with 2 coupons"]);
+    assert_eq!(a.words.as_deref(), Some("blue but not the dark one"));
+}
+
+/// The fleet's list had the question before the machine said it: the answer to that moves nothing.
+#[test]
+fn a_dialog_read_late_leaves_the_cursor() {
+    let mut f = able();
+    at_dialog(&mut f, "sale", "d1", "Which colour?", 8 * MINUTE);
+    let mut p = page_of(f.clone(), (104, 52));
+    let (s, id) = p.app.dialog_wanted(p.now).unwrap();
+    let q = OpenQuestion {
+        tool_use_id: "d1".into(),
+        questions: vec![colour()],
+        at: None,
+    };
+    of(&mut f, "sale").info.question = Some(q.clone());
+    p.app.set_snapshot(f);
+    // It came up only now, by the clock.
+    assert!(p.page().came_up.unwrap().elapsed() < Duration::from_secs(1));
+    p.key(KeyCode::Char('3'));
+    p.write("bl");
+    p.app.dialog_read(&s, &id, Ok(Some(q)), p.now);
+    p.write("ue");
+    p.has("3 ✎ blue");
+    assert!(p.page().words.field.is_empty());
+}
+
+/// A choice that is too long for the window says that there is more, and can be shown whole.
+#[test]
+fn a_long_choice_is_never_cut_off_without_a_word() {
+    let mut q = colour();
+    q.options[0].description = Some(format!(
+        "{}and it deletes everything",
+        "so it goes on ".repeat(60)
+    ));
+    let mut f = able();
+    at_dialog(&mut f, "sale", "d1", "Which colour?", 8 * MINUTE);
+    let mut p = page_of(f, (60, 14));
+    p.read(vec![q]);
+    p.has("❯ ▸ Show all of it, ");
+    p.has("…\n");
+    p.hasnt("and it deletes everything");
+    p.key(KeyCode::Enter);
+    p.has("↓ more of this question");
+    p.size.1 = 40;
+    p.has("and it deletes everything");
+    p.hasnt("more of this question");
+}
+
+/// Its call was written meanwhile: the same dialog goes by another id, and stays one question.
+#[test]
+fn a_dialog_whose_id_becomes_the_real_one_is_the_same_question() {
+    let text = "Which colour for the sale banner?";
+    let mut f = able();
+    at_dialog(&mut f, "sale", "unwritten:1", text, 8 * MINUTE);
+    let mut p = page_of(f.clone(), (104, 52));
+    p.read(vec![colour()]);
+    p.key(KeyCode::Char('3'));
+    p.write("blue");
+    let mut real = f.clone();
+    at_dialog(&mut real, "sale", "toolu_1", text, 8 * MINUTE);
+    p.app.set_snapshot(real.clone());
+    p.hasnt("no longer waits");
+    p.write("ish");
+    p.has("3 ✎ blueish");
+    p.key(KeyCode::Enter);
+    assert_eq!(p.held()[0].reply.as_ref().unwrap().dialog, "toolu_1");
+    // While its answer is held, and on its way.
+    let mut p = page_of(f.clone(), (104, 52));
+    p.read(vec![colour()]);
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    let sent = p.held().remove(0);
+    p.app.set_snapshot(real);
+    p.hasnt("to answer");
+    p.app.answer_sent(&sent, Ok(0), p.now);
+    p.hasnt("to answer");
+    assert!(p.app.lists.held.is_empty());
+    // One that asks something else is another one.
+    let mut p = page_of(f.clone(), (104, 52));
+    p.read(vec![colour()]);
+    p.key(KeyCode::Char('1'));
+    at_dialog(&mut f, "sale", "toolu_2", "Delete the old ones?", MINUTE);
+    p.app.set_snapshot(f);
+    p.has("no longer waits for you");
+    assert_eq!(p.page().open, None);
+}
+
+/// An earlier answer that was changed and left without `enter` is asked again, with the change.
+#[test]
+fn a_changed_answer_needs_its_enter_again() {
+    let mut f = able();
+    at_dialog(&mut f, "sale", "d1", "Which colour?", 8 * MINUTE);
+    let mut p = page_of(f, (104, 52));
+    p.read(vec![
+        colour(),
+        note(),
+        ask("How long?", false, &[("A week", ""), ("A month", "")]),
+    ]);
+    let step = |p: &mut Page_, i| {
+        p.app.lists.page.as_mut().unwrap().at =
+            Spot::Step(Key::Dialog("s-sale".into(), "d1".into()), i);
+        p.key(KeyCode::Enter);
+    };
+    p.key(KeyCode::Char('3'));
+    p.write("blue");
+    p.key(KeyCode::Enter);
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    // A look alone changes nothing.
+    step(&mut p, 0);
+    step(&mut p, 1);
+    p.has("✓ Which colour for the sale banner?  blue");
+    step(&mut p, 0);
+    p.key(KeyCode::Char('3'));
+    p.write(", or white");
+    step(&mut p, 1);
+    p.hasnt("✓ Which colour");
+    p.key(KeyCode::Char('2'));
+    p.key(KeyCode::Enter);
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    p.has("? Which colour for the sale banner?   1 of 3");
+    p.has("3 ✎ blue, or white");
+    p.key(KeyCode::Char('3'));
+    p.key(KeyCode::Enter);
+    let sent = p.held();
+    let a = &sent[0].reply.as_ref().unwrap().answers;
+    assert_eq!(a[0].words.as_deref(), Some("blue, or white"));
+    assert_eq!(a[1].picked.len(), 2);
+}
+
+/// A dialog that ends while its page is closed gives the words back, and keeps nothing else.
+#[test]
+fn what_was_begun_in_a_dialog_that_is_over_is_not_lost_nor_kept_for_ever() {
+    let mut l = day();
+    l["questions"] = json!({});
+    let away = |words: bool| {
+        let mut f = able();
+        at_dialog(&mut f, "sale", "d1", "Which colour?", 8 * MINUTE);
+        let mut p = page_of(f.clone(), (104, 52));
+        p.read(vec![colour(), note()]);
+        p.key(KeyCode::Char(if words { '3' } else { '1' }));
+        if words {
+            p.write("blue");
+        }
+        p.key(KeyCode::Enter);
+        p.quick(KeyCode::Esc);
+        p.quick(KeyCode::Esc);
+        p.app.page_left(false);
+        assert!(!p.app.page_settled());
+        goes_on(&mut f, "sale");
+        p.app.set_snapshot(f);
+        p
+    };
+    assert!(
+        away(false).app.page_settled(),
+        "a pick alone holds nothing up"
+    );
+    let mut p = away(true);
+    assert!(!p.app.page_settled());
+    let own = p.app.snap.sessions[0].clone();
+    p.app.open_page(&own);
+    p.come(&l);
+    assert_eq!(p.page().words.field.text, "blue");
+    p.has("what you wrote is in the field");
+    assert!(p.page().words.asks.is_empty());
+    // Written once, it is there once.
+    let mut f = able();
+    at_dialog(&mut f, "sale", "d1", "Which colour?", 8 * MINUTE);
+    let mut p = page_of(f.clone(), (104, 52));
+    p.read(vec![colour(), note()]);
+    p.key(KeyCode::Char('3'));
+    p.write("blue");
+    p.key(KeyCode::Enter);
+    p.app.lists.page.as_mut().unwrap().at =
+        Spot::Step(Key::Dialog("s-sale".into(), "d1".into()), 0);
+    p.key(KeyCode::Enter);
+    goes_on(&mut f, "sale");
+    p.app.set_snapshot(f);
+    assert_eq!(p.page().words.field.text, "blue");
+}
+
+/// What a session asks is not the assistant's Markdown.
+#[test]
+fn a_dialogs_text_is_shown_as_it_stands() {
+    let mut q = colour();
+    q.question = "Remove src/**/*.log and build/**\n#690 goes first\nWhich one?".into();
+    let mut f = able();
+    at_dialog(&mut f, "sale", "d1", "Which one?", 8 * MINUTE);
+    let mut p = page_of(f, (104, 52));
+    p.read(vec![q]);
+    p.has("Remove src/**/*.log and build/**");
+    p.has("#690 goes first");
+}
