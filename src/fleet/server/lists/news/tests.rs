@@ -1365,10 +1365,43 @@ async fn a_stage_passes_by_what_github_says() {
     let passed = request().passed["merged"].clone();
     assert_eq!((passed.by, passed.proof.as_str()), (By::Check, "#7 merged"));
     assert!(request().waiting.is_empty());
+    // An answer that comes once the list is paused changes nothing.
+    rig.run(Running::Paused);
+    let lists = rig.state.lists.clone().unwrap();
+    let now = NOW + 11 * MINUTE;
+    lists
+        .see_over(&rig.id, &[], Some(&says("open")), now)
+        .unwrap();
+    assert!(request().passed.contains_key("merged"));
+    rig.run(Running::On);
     // Nothing waits any more: once an hour does.
     rig.hears(NOW + 30 * MINUTE).await;
     let asked = rig.github.lock().unwrap().1.clone();
     assert_eq!(asked, vec![vec![url.to_owned()]; 2]);
+}
+
+/// One whose machines were asked before by an older pooltime says so too, and isn't asked in vain.
+#[tokio::test]
+async fn an_older_pooltime_that_answers_is_named_and_asked_hourly() {
+    let rig = Rig::new(Running::On);
+    rig.github_says(Pulls {
+        all: true,
+        ..Default::default()
+    });
+    rig.hears(NOW).await;
+    rig.request("w1");
+    rig.change(|_, l| {
+        let stage = json!([{"name": "merged", "group": "done", "check": "pr-merged"}]);
+        l.about.stages = serde_json::from_value(stage).unwrap();
+        l.requests.get_mut(&1).unwrap().links = vec!["https://github.com/acme/shop/pull/7".into()];
+    });
+    for minute in [10, 30, 60, 61, 90] {
+        rig.hears(NOW + minute * MINUTE).await;
+    }
+    assert_eq!(rig.github.lock().unwrap().1.len(), 2);
+    let lists = rig.state.lists.clone().unwrap();
+    let r = lists.read(&rig.id).unwrap().1.requests[&1].clone();
+    assert!(r.waiting["merged"].why.contains("too old"));
 }
 
 /// A server that restarts all the time tells as often as one that never does.

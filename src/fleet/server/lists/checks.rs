@@ -3,7 +3,7 @@
 //! for a day. An answer counts for that one run, and only while the list still waits for just that.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use super::news::on_lists;
@@ -23,7 +23,10 @@ const MORE: Duration = Duration::from_secs(30);
 /// Which scripts ran when. A server that starts anew runs each once more.
 #[derive(Default)]
 pub(super) struct Checks {
-    ran: Mutex<HashMap<(String, Run), u64>>,
+    /// By list, request and stage.
+    ran: Mutex<HashMap<(String, u64, String), u64>>,
+    /// When it first looked.
+    began: OnceLock<u64>,
     /// The lists that one runs for.
     busy: Mutex<HashSet<String>>,
 }
@@ -64,10 +67,10 @@ impl Checks {
             })
             .await;
         }
-        let last = |run: &Run| {
-            let ran = locked(&self.ran);
-            ran.get(&(head.id.clone(), run.clone())).copied()
-        };
+        let began = *self.began.get_or_init(|| now);
+        // Not by its links, or a list that changes them all the time would run it all the time.
+        let key = |run: &Run| (head.id.clone(), run.request, run.stage.clone());
+        let last = |run: &Run| locked(&self.ran).get(&key(run)).copied();
         let every = |run: &Run| {
             let said = l.requests[&run.request].waiting.get(&run.stage);
             match said.is_some_and(|w| now.saturating_sub(w.at) >= DAY) {
@@ -79,18 +82,26 @@ impl Checks {
         let Some(run) = due.into_iter().min_by_key(|r| last(r).unwrap_or(0)) else {
             return;
         };
-        let machine = match repo(&head.project) {
+        let own = repo(&head.project);
+        let machine = match &own {
             None => Err("the project of this list is not on GitHub".into()),
-            Some(repo) => who_has(state, &repo, capability::LIST_CHECKS, false),
+            Some(repo) => who_has(state, repo, capability::LIST_CHECKS, false),
         };
         let machine = match machine {
-            // Those that nobody works at come first; the next one when the first gave no answer.
-            Ok(all) => all[(now / HOUR) as usize % all.len()].clone(),
+            // Another one each hour, and one that the owner works at only where there is no other.
+            Ok(mut all) => {
+                let first = all[0].0;
+                all.retain(|(local, _)| *local == first);
+                let n = (now / HOUR) as usize % all.len();
+                all.swap_remove(n).1
+            }
             Err(why) => {
-                // What it said a while ago is worth more.
-                if last(&run).is_none_or(|at| now.saturating_sub(at) >= GOOD) {
+                // What it said a while ago is worth more, also before this server started.
+                let said = l.requests[&run.request].waiting.contains_key(&run.stage);
+                let at = last(&run).or(said.then_some(began));
+                if at.is_none_or(|at| now.saturating_sub(at) >= GOOD) {
                     note(state, head, l, move |l| {
-                        l.ran(&run, Says::Unknown(why.clone()), now)
+                        l.ran(&run, Says::Unknown(why.clone()), "", now)
                     })
                     .await;
                 }
@@ -100,7 +111,7 @@ impl Checks {
         {
             let mut ran = locked(&self.ran);
             ran.retain(|_, at| now.saturating_sub(*at) < DAY);
-            ran.insert((head.id.clone(), run.clone()), now);
+            ran.insert(key(&run), now);
         }
         let id = crate::util::random_hex(16);
         let command = Command::RunCheck {
@@ -119,7 +130,7 @@ impl Checks {
             l.change(&list, (&who, "ran a check"), now, |_, l| {
                 // Not one that was paused meanwhile: it runs again after.
                 if l.about.running == Running::On {
-                    l.ran(&run, says, now);
+                    l.ran(&run, says, &own.unwrap_or_default(), now);
                 }
                 Ok(())
             })
@@ -141,7 +152,7 @@ fn said(answer: Option<CommandResult>, id: &str, digest: &str, machine: &str) ->
     match c.said.as_str() {
         "passed" => Says::Passed(c.why),
         "not yet" => Says::NotYet(c.why),
-        _ => Says::Unknown(format!("{} (on {machine})", c.why)),
+        _ => Says::Unknown(c.why),
     }
 }
 
@@ -324,7 +335,7 @@ mod tests {
             .await
             .is_empty());
         rig.look(day + HOUR, says("passed", "v2 is live")).await;
-        assert_eq!(rig.request().passed["live"].proof, "site: v2 is live");
+        assert_eq!(rig.request().passed["live"].proof, "site on #7: v2 is live");
     }
 
     #[tokio::test]
@@ -368,12 +379,54 @@ mod tests {
         let nobody = || says("passed", "");
         assert!(rig.look(NOW, nobody()).await.is_empty());
         assert_eq!(rig.why(), "site: no machine that is up has acme/shop");
+        let gone = |l: &mut Whole| l.requests.get_mut(&1).unwrap().waiting.clear();
+        rig.change(gone);
         rig.machine("m1", "acme/other", &[capability::LIST_CHECKS]);
         assert!(rig.look(NOW, nobody()).await.is_empty());
         assert_eq!(rig.why(), "site: no machine that is up has acme/shop");
+        rig.change(gone);
         rig.machine("m1", "Acme/Shop", &[capability::PULLS]);
         assert!(rig.look(NOW, nobody()).await.is_empty());
         let old = "site: the pooltime on m1 is too old to run checks: update it";
         assert_eq!(rig.why(), old);
+        // What was said last stays for a while, and then that nobody can say it now.
+        rig.change(gone);
+        rig.change(|l| l.checked(1, "live", Says::NotYet("v1 is live".into()), NOW));
+        rig.look(NOW + MINUTE, nobody()).await;
+        assert_eq!(rig.why(), "v1 is live");
+        rig.look(NOW + GOOD, nobody()).await;
+        assert_eq!(rig.why(), old);
+    }
+
+    /// The owner's own machine is left alone while another has the project.
+    #[tokio::test]
+    async fn the_machine_that_the_owner_works_at_comes_last() {
+        let rig = Rig::new(true);
+        rig.machine("m1", "acme/shop", &[capability::LIST_CHECKS]);
+        let at_m1 = rig.state.registry().report_of("m1").unwrap().clone();
+        let a0 = MachineReport {
+            machine: "a0".into(),
+            location: Some(crate::fleet::proto::MachineLocation::Local),
+            ..at_m1
+        };
+        rig.state.registry().report("a0", a0, Instant::now());
+        for hour in 0..4 {
+            let asked = rig.look(NOW + hour * HOUR, says("not yet", "x")).await;
+            assert_eq!(asked.len(), 1, "{hour}");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_links_dont_make_it_run_sooner() {
+        let rig = Rig::new(true);
+        rig.machine("m1", "acme/shop", &[capability::LIST_CHECKS]);
+        for n in 0..5 {
+            rig.change(|l| {
+                let r = l.requests.get_mut(&1).unwrap();
+                r.links = vec![format!("https://github.com/acme/shop/pull/{n}")];
+            });
+            let asked = rig.look(NOW + n, says("not yet", "x")).await;
+            assert_eq!(asked.len(), usize::from(n == 0));
+        }
     }
 }

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::levels::{Check, Said, What};
-use super::{left, stages_for, By, Group, Request, Stage, Whole};
+use super::{its_own, stages_for, By, Group, Request, Stage, Whole};
 use crate::fleet::claude::pulls::item;
 use crate::fleet::proto::{hides, Linked};
 
@@ -20,6 +20,8 @@ pub const MAX_SAYS: usize = 160;
 /// The most arguments a script gets, and the characters of each.
 const MAX_ARGS: usize = 20;
 const MAX_ARG: usize = 300;
+/// How many links a check names in what it says.
+const NAMED: usize = 3;
 
 /// A check that pooltime knows by itself, about what a request links on GitHub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -90,6 +92,40 @@ pub struct Run {
     pub links: Vec<String>,
 }
 
+impl Run {
+    /// What its answer is about: this very script, and all that the request links.
+    pub fn about(&self) -> String {
+        about(&self.digest, &self.links)
+    }
+}
+
+fn about(digest: &str, links: &[String]) -> String {
+    let all = format!("{digest}\n{}", links.join("\n"));
+    crate::release::sha256_hex(all.as_bytes())
+}
+
+/// The first of `names`, those of other projects before the others, and how many more there are: what
+/// went into a pass must not hide behind a long list.
+fn named(mut names: Vec<String>) -> String {
+    names.sort_by_key(|n| n.starts_with('#'));
+    let more = names.len().saturating_sub(NAMED);
+    names.truncate(NAMED);
+    let first = names.join(", ");
+    match more {
+        0 => first,
+        n => format!("{first} and {n} more"),
+    }
+}
+
+/// What the owner is shown of a link: `#7` in the list's own project `repo`.
+fn name(link: &str, repo: &str) -> String {
+    match item(link) {
+        Some((project, n)) if project.eq_ignore_ascii_case(repo) => format!("#{n}"),
+        Some((project, n)) => format!("{project}#{n}"),
+        None => link.to_owned(),
+    }
+}
+
 /// `text` on one line of at most [`MAX_SAYS`] characters, without any that don't show and with
 /// credentials masked: it may come from a script.
 pub fn says(text: &str) -> String {
@@ -97,7 +133,10 @@ pub fn says(text: &str) -> String {
     let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let one: String = one.chars().filter(shown).collect();
     let one = crate::fleet::claude::peek::redact(&one);
-    one.chars().take(MAX_SAYS).collect()
+    match one.chars().count() > MAX_SAYS {
+        true => one.chars().take(MAX_SAYS - 1).chain(['…']).collect(),
+        false => one,
+    }
 }
 
 /// The links of `r` that are pull requests or issues on GitHub.
@@ -115,17 +154,12 @@ pub fn tells(
 ) -> Option<Says> {
     let mut all = Vec::new();
     for l in links {
-        let (project, n) = item(l)?;
-        let name = match project.eq_ignore_ascii_case(repo) {
-            true => format!("#{n}"),
-            false => format!("{project}#{n}"),
-        };
-        all.push((name, said.get(*l)?));
+        all.push((name(l, repo), said.get(*l)?));
     }
     let names = |which: &dyn Fn(&Linked) -> bool| {
         let its = all.iter().filter(|(_, l)| which(l));
-        let its: Vec<&str> = its.map(|(n, _)| n.as_str()).collect();
-        (!its.is_empty()).then(|| its.join(", "))
+        let its: Vec<String> = its.map(|(n, _)| n.clone()).collect();
+        (!its.is_empty()).then(|| named(its))
     };
     if let Some(n) = names(&|l| l.state.is_empty()) {
         return Some(Says::Unknown(format!("{n} can't be seen on GitHub")));
@@ -278,7 +312,7 @@ impl Whole {
     pub fn runs(&self) -> Vec<(u64, String, Result<Run, String>)> {
         let mut out = Vec::new();
         for (n, r) in self.open_requests() {
-            let all = left(&self.about.stages, r, &self.parts(n));
+            let all = its_own(&self.about.stages, r, &self.parts(n));
             let next = all
                 .into_iter()
                 .find(|s| s.check.is_some() || matches!(s.group, Group::Yours | Group::Waiting));
@@ -289,30 +323,58 @@ impl Whole {
             if Fact::of(name).is_some() {
                 continue;
             }
-            let run = self.approved(name).map(|c| Run {
-                request: n,
-                stage: s.name.clone(),
-                check: name.to_owned(),
-                script: c.script.clone(),
-                digest: c.digest.clone(),
-                links: arguments(&r.links),
+            let run = self.approved(name).and_then(|c| {
+                Ok(Run {
+                    request: n,
+                    stage: s.name.clone(),
+                    check: name.to_owned(),
+                    script: c.script.clone(),
+                    digest: c.digest.clone(),
+                    links: arguments(&r.links)?,
+                })
             });
             out.push((n, s.name.clone(), run));
         }
         out
     }
 
-    /// Note what the script of `run` said: only while the list waits for just that run.
-    pub fn ran(&mut self, run: &Run, says: Says, now: u64) {
+    /// Take back what a script said of other links than a request has now, or what another script of that
+    /// name said: it is run anew.
+    pub(super) fn forget_old_runs(&mut self) {
+        let (stages, checks) = (&self.about.stages, &self.about.checks);
+        for r in self.requests.values_mut().filter(|r| r.closed_at.is_none()) {
+            let links = &r.links;
+            r.passed.retain(|name, p| {
+                let stage = stages.iter().find(|s| s.name == *name);
+                let script = stage.and_then(|s| checks.get(s.check.as_ref()?));
+                let is = |c: &Check| p.about.as_ref() == Some(&about(&c.digest, links));
+                p.by != By::Check || script.is_none_or(is)
+            });
+        }
+    }
+
+    /// Note what the script of `run` said: only while the list waits for just that run. `repo` is the
+    /// list's own project.
+    pub fn ran(&mut self, run: &Run, says: Says, repo: &str, now: u64) {
         let same = |(_, _, r): &(u64, String, Result<Run, String>)| r.as_ref() == Ok(run);
         if self.runs().iter().any(same) {
-            let named = |why: String| format!("{}: {why}", run.check);
+            let by = |why: String| format!("{}: {why}", run.check);
+            let links: Vec<_> = run.links.iter().map(|l| name(l, repo)).collect();
             let says = match says {
-                Says::Passed(why) => Says::Passed(named(why)),
-                Says::NotYet(why) => Says::NotYet(named(why)),
-                Says::Unknown(why) => Says::Unknown(named(why)),
+                // What it went by, which the assistant sets, comes first.
+                Says::Passed(why) if !links.is_empty() => {
+                    Says::Passed(format!("{} on {}: {why}", run.check, named(links)))
+                }
+                Says::Passed(why) => Says::Passed(by(why)),
+                Says::NotYet(why) => Says::NotYet(by(why)),
+                Says::Unknown(why) => Says::Unknown(by(why)),
             };
             self.checked(run.request, &run.stage, says, now);
+            let r = self.requests.get_mut(&run.request);
+            let passed = r.and_then(|r| r.passed.get_mut(&run.stage));
+            if let Some(p) = passed.filter(|p| p.by == By::Check) {
+                p.about = Some(run.about());
+            }
         }
     }
 
@@ -368,13 +430,23 @@ pub fn reads_with(script: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-/// The links a script gets. None that begins with a dash: a program would take it for an option.
-fn arguments(links: &[String]) -> Vec<String> {
+/// The links a script gets: all of them, or why it gets none. It has to know of each, and a program
+/// would take one that begins with a dash for an option.
+fn arguments(links: &[String]) -> Result<Vec<String>, String> {
     let fine = |l: &&String| {
         let plain = l.chars().all(|c| c.is_ascii_graphic());
         l.starts_with("https://") && l.len() <= MAX_ARG && plain
     };
-    links.iter().filter(fine).take(MAX_ARGS).cloned().collect()
+    if let Some(l) = links.iter().find(|l| !fine(l)) {
+        let short: String = l.chars().take(60).collect();
+        return Err(format!(
+            "its script takes whole links only (https://…), not {short:?}"
+        ));
+    }
+    match links.len() > MAX_ARGS {
+        true => Err(format!("its script takes {MAX_ARGS} links at most")),
+        false => Ok(links.to_vec()),
+    }
 }
 
 #[cfg(test)]
@@ -523,7 +595,7 @@ mod tests {
         ]);
         l.about.stages = serde_json::from_value(stages).unwrap();
         let r = json!({"title": "Paint", "words": "paint it", "asked_at": 1, "begun_at": 1,
-            "links": [link("pull", 7), "--help", "https://x.example/a b"]});
+            "links": [link("pull", 7)]});
         l.requests.insert(1, serde_json::from_value(r).unwrap());
         l
     }
@@ -547,16 +619,36 @@ mod tests {
         assert_eq!(runs.len(), 1);
         let run = runs[0].2.clone().unwrap();
         assert_eq!(run.script, SCRIPT);
-        assert_eq!(run.links, [link("pull", 7)], "nothing like an option");
-        l.ran(&run, Says::NotYet("v1 is\nlive".into()), NOW);
+        assert_eq!(run.links, [link("pull", 7)]);
+        for bad in ["--help", "https://x.example/a b", "#8"] {
+            let mut l = l.clone();
+            let r = l.requests.get_mut(&1).unwrap();
+            r.links.push(bad.into());
+            let why = l.runs().remove(0).2.unwrap_err();
+            assert!(why.contains(bad), "{why}");
+        }
+        l.ran(&run, Says::NotYet("v1 is\nlive".into()), "acme/shop", NOW);
         assert_eq!(l.requests[&1].waiting["live"].why, "site: v1 is live");
         assert_eq!(at(&l), Some("live"));
-        l.ran(&run, Says::Unknown("took over 60 seconds".into()), NOW + 1);
+        l.ran(
+            &run,
+            Says::Unknown("took over 60 seconds".into()),
+            "acme/shop",
+            NOW + 1,
+        );
         assert_eq!(at(&l), Some("live"));
-        l.ran(&run, Says::Passed("v2 is live".into()), NOW + 2);
+        l.ran(
+            &run,
+            Says::Passed("v2 is live".into()),
+            "acme/shop",
+            NOW + 2,
+        );
         assert_eq!(at(&l), None);
         let p = &l.requests[&1].passed["live"];
-        assert_eq!((p.by, p.proof.as_str()), (By::Check, "site: v2 is live"));
+        assert_eq!(
+            (p.by, p.proof.as_str()),
+            (By::Check, "site on #7: v2 is live")
+        );
         assert!(l.requests[&1].waiting.is_empty() && l.runs().is_empty());
         // One that nobody began has nothing to look at.
         let mut l = list();
@@ -591,7 +683,7 @@ mod tests {
         assert_eq!(runs(&l), Ok(was.clone()));
         l.answer_change(2, Said::Yes, None, "desk", 4).unwrap();
         assert_eq!(runs(&l).unwrap().script, new);
-        l.ran(&was, Says::Passed("x".into()), NOW);
+        l.ran(&was, Says::Passed("x".into()), "acme/shop", NOW);
         assert_eq!(at(&l), Some("live"));
         l.end_check("site").unwrap();
         assert!(runs(&l).unwrap_err().contains("is approved"));
@@ -612,9 +704,65 @@ mod tests {
         staged.about.stages[0].check = Some("pr-merged".into());
         for mut l in [linked, closed, staged] {
             let was = l.clone();
-            l.ran(&run, Says::Passed("x".into()), NOW);
+            l.ran(&run, Says::Passed("x".into()), "acme/shop", NOW);
             assert_eq!(l, was);
         }
+    }
+
+    /// A pass is for the links and the script that it was given for.
+    #[test]
+    fn a_scripts_pass_ends_with_what_it_was_about() {
+        let mut l = list();
+        l.about.stages.retain(|s| s.name == "live");
+        let run = l.runs().remove(0).2.unwrap();
+        l.ran(&run, Says::Passed("a\n\u{202e}b".into()), "acme/shop", NOW);
+        assert_eq!(l.requests[&1].passed["live"].proof, "site on #7: a b");
+        let set = |v: Value| serde_json::from_value(v).unwrap();
+        l.set("R1", set(json!({"line": "on its way"})), None, NOW)
+            .unwrap();
+        assert_eq!(at(&l), None, "nothing of that changed");
+        let mut other = l.clone();
+        let links = json!({"links": [link("pull", 8)]});
+        other.set("R1", set(links), None, NOW).unwrap();
+        assert_eq!(at(&other), Some("live"));
+        assert_eq!(other.runs().len(), 1);
+        let p = json!({"why": "x", "check": {"name": "site", "does": "x", "script": "#!/bin/sh"}});
+        l.propose(serde_json::from_value(p).unwrap(), 3).unwrap();
+        assert_eq!(at(&l), None);
+        l.answer_change(2, Said::Yes, None, "desk", 4).unwrap();
+        assert_eq!(at(&l), Some("live"));
+    }
+
+    /// A whole that nobody was on goes by its parts, and its own script still runs.
+    #[test]
+    fn a_whole_gets_its_script_run_after_its_parts() {
+        let mut l = list();
+        pass(&mut l, "merged", By::Check);
+        pass(&mut l, "your word", By::Owner);
+        let mut part = l.requests[&1].clone();
+        part.parent = Some(1);
+        part.closed_at = Some(NOW);
+        l.requests.insert(2, part);
+        let whole = l.requests.get_mut(&1).unwrap();
+        whole.passed.clear();
+        whole.begun_at = None;
+        assert_eq!(at(&l), Some("live"));
+        assert_eq!(l.runs().len(), 1);
+    }
+
+    #[test]
+    fn links_of_other_projects_are_named_first() {
+        let mut links: Vec<_> = (1..20).map(|n| link("pull", n)).collect();
+        links.push("https://github.com/other/thing/pull/5".into());
+        let merged = Linked {
+            pull: true,
+            state: "merged".into(),
+            ..Default::default()
+        };
+        let said = links.iter().map(|l| (l.clone(), merged.clone())).collect();
+        let links: Vec<_> = links.iter().collect();
+        let want = Says::Passed("other/thing#5, #1, #2 and 17 more merged".into());
+        assert_eq!(tells(Fact::Merged, &links, &said, "acme/shop"), Some(want));
     }
 
     #[test]
@@ -664,6 +812,7 @@ mod tests {
     #[test]
     fn what_a_check_says_is_one_clean_line() {
         assert_eq!(says("a\n\tb\u{202e}c \u{7}d"), "a bc d");
-        assert_eq!(says(&"x".repeat(999)).len(), MAX_SAYS);
+        let long = says(&"x".repeat(999));
+        assert!(long.chars().count() == MAX_SAYS && long.ends_with('…'));
     }
 }

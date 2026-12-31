@@ -182,7 +182,8 @@ fn plain(name: &str) -> bool {
 struct Merge {
     link: usize,
     commit: String,
-    tag: String,
+    /// `None`: it has a name that can't be asked about.
+    tag: Option<String>,
 }
 
 /// Those of `links` that may be in the newest release, by the answer `data` to [`query`].
@@ -197,10 +198,10 @@ fn merges(data: &Value, links: &[String], released: &[String]) -> Vec<Merge> {
             pr["mergeCommit"]["oid"].as_str()?,
         );
         let wanted = released.contains(l) && pr["state"] == "MERGED";
-        (wanted && out && plain(tag) && plain(commit)).then(|| Merge {
+        (wanted && out && plain(commit)).then(|| Merge {
             link: i,
             commit: commit.into(),
-            tag: tag.into(),
+            tag: Some(tag.to_owned()).filter(|t| plain(t)),
         })
     };
     links.iter().enumerate().filter_map(one).collect()
@@ -210,12 +211,13 @@ fn merges(data: &Value, links: &[String], released: &[String]) -> Vec<Merge> {
 fn compare(items: &[(String, u64)], merges: &[Merge]) -> String {
     let mut q = String::from("query{");
     for m in merges {
+        let Some(tag) = &m.tag else { continue };
         let _ = write!(
             q,
             " l{}:{}{{ref(qualifiedName:\"refs/tags/{}\"){{compare(headRef:\"{}\"){{status}}}}}}",
             m.link,
             repository(&items[m.link].0),
-            m.tag,
+            tag,
             m.commit
         );
     }
@@ -248,25 +250,29 @@ pub fn ask(
         Err(why) if why == FAILED => ask(PAGES[1]),
         said => said,
     }?;
-    if merges.is_empty() {
-        return Ok(said);
-    }
+    let asks = merges.iter().any(|m| m.tag.is_some());
     let q = format!("query={}", compare(&items, &merges));
-    let found = ask_gh(gh, &["api", "graphql", "-f", &q], signin, |out, err| {
-        let v: Value = serde_json::from_str(out).unwrap_or(Value::Null);
-        match &v["data"] {
-            // The other sign-in sees all of them, or none does.
-            Value::Object(all) if all.values().any(Value::is_null) => Err(NOT_SEEN.into()),
-            Value::Object(_) => Ok(v["data"].clone()),
-            _ => Err(failure_reason(&format!("{out}\n{err}"))),
-        }
-    });
+    let compare = || {
+        ask_gh(gh, &["api", "graphql", "-f", &q], signin, |out, err| {
+            let v: Value = serde_json::from_str(out).unwrap_or(Value::Null);
+            match &v["data"] {
+                // The other sign-in sees all of them, or none does.
+                Value::Object(all) if all.values().any(Value::is_null) => Err(NOT_SEEN.into()),
+                Value::Object(_) => Ok(v["data"].clone()),
+                _ => Err(failure_reason(&format!("{out}\n{err}"))),
+            }
+        })
+    };
+    let found = match asks {
+        true => compare(),
+        false => Err(FAILED.into()),
+    };
     let all = said.links.as_mut().expect("just read");
     for m in merges {
         let of = found.as_ref().map(|d| &d[format!("l{}", m.link)]);
         let status = of.ok().and_then(|d| d["ref"]["compare"]["status"].as_str());
         let release = match status {
-            Some("BEHIND" | "IDENTICAL") => Some(m.tag),
+            Some("BEHIND" | "IDENTICAL") => m.tag,
             Some(_) => None,
             // It could not be told.
             None => Some(String::new()),
@@ -408,6 +414,13 @@ mod tests {
         // Where no release matters, one call does.
         ask(&gh, "acme/shop", &links, &[], None).unwrap();
         assert_eq!(calls(dir.path()).len(), 3);
+        // One whose name can't go into a query can't be told, which is no "not yet".
+        let odd = answer.to_string().replace("\"v2\"", "\"v 2\"");
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(dir.path(), &format!("echo '{odd}'"));
+        let got = ask(&gh, "acme/shop", &links, &links, None).unwrap().links;
+        assert_eq!(got.unwrap()[&links[0]].release.as_deref(), Some(""));
+        assert_eq!(calls(dir.path()).len(), 1);
         assert!(!plain("v1\"){x}") && !plain("") && plain("app@1.2+b/3"));
     }
 

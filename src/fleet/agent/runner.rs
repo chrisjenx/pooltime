@@ -4914,7 +4914,8 @@ fn session_of(command: &Command) -> Option<&str> {
     }
 }
 
-/// Whether the command changes what the next report says about sessions.
+/// Whether the command changes what the next report says about sessions, or an update has to wait for it: a
+/// check's script would go on without its time limit.
 fn changes_sessions(command: &Command) -> bool {
     !matches!(
         command,
@@ -4924,7 +4925,6 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::TranscriptWatch { .. }
             | Command::ListFiles { .. }
             | Command::Pulls { .. }
-            | Command::RunCheck { .. }
             | Command::RewindPoints { .. }
             | Command::Rewind { dry_run: true, .. }
             | Command::OpenTunnel { .. }

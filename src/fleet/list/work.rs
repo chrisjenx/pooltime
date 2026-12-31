@@ -460,6 +460,7 @@ impl Whole {
         if let Some(next) = next {
             self.requests.get_mut(&n).expect("it is open").next = next;
         }
+        self.forget_old_runs();
         Ok(n)
     }
 
@@ -695,6 +696,7 @@ impl Whole {
             at: now,
             question,
             message: None,
+            about: None,
             decision: None,
             more: Map::new(),
         };

@@ -29,7 +29,7 @@ pub(super) const TABLES: &str = "
 
 const EVERY: u64 = 3600 * 1000;
 /// While a check waits for it, as long as the last call was answered.
-const SOON: u64 = 10 * 60 * 1000;
+pub(super) const SOON: u64 = 10 * 60 * 1000;
 /// How long what GitHub said is good for: past that a pull request may long have moved.
 pub(super) const GOOD: u64 = 3 * EVERY;
 /// From when a pull request stands still.
@@ -185,14 +185,14 @@ impl ListStore {
     }
 }
 
-/// The machines that are up, have `repo` and can do `what`, or why there is none. `sessions`: one that has
-/// a session in it will do.
+/// The machines that are up, have `repo` and can do `what`, or why there is none: each with whether the
+/// owner works at it, those last. `sessions`: one that has a session in it will do.
 pub(super) fn who_has(
     state: &FleetState,
     repo: &str,
     what: &str,
     sessions: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<(bool, String)>, String> {
     let reg = state.registry();
     let has = |r: &&MachineReport| {
         let there = r.repos.iter().filter_map(|p| p.project.as_deref());
@@ -217,7 +217,7 @@ pub(super) fn who_has(
     let mut old: Vec<&str> = all.iter().map(|r| r.machine.as_str()).collect();
     old.sort();
     match (names.is_empty(), old.is_empty()) {
-        (false, _) => Ok(names.into_iter().map(|(_, m)| m).collect()),
+        (false, _) => Ok(names),
         (true, true) => Err(format!("no machine that is up has {repo}")),
         (true, false) => Err(too_old(&old.join(", "))),
     }
@@ -256,7 +256,7 @@ pub(super) async fn note(
 pub(super) async fn ask(state: &FleetState, head: &Head, l: &Whole, known: &Known, now: u64) {
     let silent = |why: String| async move {
         // What was said a while ago is worth more than that nobody can be asked just now.
-        if known.said.is_none() && l.waits_for_a_fact() {
+        if !tells_links(known) && l.waits_for_a_fact() {
             note(state, head, l, move |l| l.no_facts(&why, now)).await;
         }
     };
@@ -272,9 +272,9 @@ pub(super) async fn ask(state: &FleetState, head: &Head, l: &Whole, known: &Know
     // Another one each time: one whose sign-in can't see the project doesn't stop it for good.
     let machine = match able {
         Ok(mut has) => {
-            has.sort();
+            has.sort_by(|a, b| a.1.cmp(&b.1));
             let n = (now / EVERY) as usize % has.len();
-            has.swap_remove(n)
+            has.swap_remove(n).1
         }
         Err(why) => return silent(why).await,
     };
@@ -306,8 +306,13 @@ pub(super) async fn ask(state: &FleetState, head: &Head, l: &Whole, known: &Know
     }
 }
 
+/// Whether the last answer says how each link stands: an older pooltime's doesn't.
+fn tells_links(known: &Known) -> bool {
+    known.said.as_ref().is_some_and(|s| s.links.is_some())
+}
+
 fn every(known: &Known, l: &Whole) -> u64 {
-    let soon = known.answered && l.to_ask().iter().any(|r| r.0);
+    let soon = known.answered && tells_links(known) && l.to_ask().iter().any(|r| r.0);
     if soon {
         SOON
     } else {
@@ -423,4 +428,37 @@ fn asks_about(q: &Question, url: &str) -> bool {
     let words = all.chain(run).flat_map(|t| t.split_whitespace());
     let words: Vec<String> = words.map(str::to_owned).collect();
     links_to(&words, url)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// All links of a request are asked about together, and each request has its turn.
+    #[test]
+    fn many_links_take_turns() {
+        let mut l = Whole::default();
+        let stage = json!([{"name": "out", "group": "done", "check": "in-release"}]);
+        l.about.stages = serde_json::from_value(stage).unwrap();
+        for n in 0..5u64 {
+            let its: Vec<_> = (0..20)
+                .map(|i| format!("https://github.com/acme/shop/pull/{}", n * 20 + i + 1))
+                .collect();
+            let r = json!({"title": "x", "words": "x", "asked_at": 1, "links": its});
+            l.requests.insert(n + 1, serde_json::from_value(r).unwrap());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for turn in 0..5 {
+            let (all, released) = links(&l, turn * SOON);
+            assert_eq!((all.len(), released.len()), (40, 40));
+            for r in l.requests.values() {
+                let asked = r.links.iter().filter(|x| all.contains(x)).count();
+                assert!(asked == 0 || asked == r.links.len());
+            }
+            seen.extend(all);
+        }
+        assert_eq!(seen.len(), 100);
+    }
 }

@@ -1326,6 +1326,7 @@ impl Whole {
                     r.waiting.clear();
                 }
                 self.about.stages = stages;
+                self.forget_old_runs();
             }
             What::Check {
                 name,
@@ -1345,6 +1346,7 @@ impl Whole {
                     more: Map::new(),
                 };
                 self.about.checks.insert(name, check);
+                self.forget_old_runs();
             }
         }
         Ok(())
@@ -2555,7 +2557,9 @@ mod tests {
         // Only now can a stage go by it. What a session said of that stage counts no more; the owner's does.
         let by = |by: &str| json!({"a": {"by": by, "proof": "x", "at": 1}});
         for (n, said) in [(1, "session"), (2, "owner")] {
-            l.requests.get_mut(&n).unwrap().passed = serde_json::from_value(by(said)).unwrap();
+            let r = l.requests.get_mut(&n).unwrap();
+            r.passed = serde_json::from_value(by(said)).unwrap();
+            r.waiting = serde_json::from_value(json!({"b": {"why": "x", "at": 1}})).unwrap();
         }
         l.propose(checked("done", "out"), 60).unwrap();
         let mut gone = l.clone();
@@ -2565,7 +2569,7 @@ mod tests {
             "out of date",
         );
         l.answer_change(4, Said::Yes, None, "desk", 70).unwrap();
-        assert!(l.requests[&1].passed.is_empty());
+        assert!(l.requests[&1].passed.is_empty() && l.requests[&1].waiting.is_empty());
         assert_eq!(l.requests[&2].passed["a"].by, By::Owner);
     }
 

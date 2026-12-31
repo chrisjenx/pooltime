@@ -7,6 +7,7 @@
 //! checkout with little of this agent's environment, for [`LIMIT`] at most, and all that it started ends
 //! with it. No error or log line repeats what it said.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -129,8 +130,7 @@ impl Job<'_> {
         }
         // Never a folder that is meant from where it runs.
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let dirs = std::env::split_paths(&path).filter(|p| p.is_absolute());
-        cmd.env("PATH", std::env::join_paths(dirs)?);
+        cmd.env("PATH", absolute(&path)?);
         cmd.env("GH_PROMPT_DISABLED", "1")
             .env("GIT_TERMINAL_PROMPT", "0");
         if let Some(s) = &self.signin {
@@ -186,6 +186,12 @@ impl Job<'_> {
             false => (UNKNOWN, "failed".into()),
         })
     }
+}
+
+/// The folders of `path` that are the same from wherever it is used.
+fn absolute(path: &OsStr) -> anyhow::Result<OsString> {
+    let dirs = std::env::split_paths(path).filter(|p| p.is_absolute());
+    Ok(std::env::join_paths(dirs)?)
 }
 
 /// Wait until process `pid`, a child of this one, has ended, and leave it to be reaped.
@@ -289,6 +295,8 @@ mod tests {
     #[tokio::test]
     async fn it_gets_little_of_the_agents_environment() {
         let d = tempfile::tempdir().unwrap();
+        let path = absolute(OsStr::new("/bin:.::bin:/usr/bin")).unwrap();
+        assert_eq!(path, "/bin:/usr/bin");
         // Cargo sets this one for each test.
         assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
         let script =

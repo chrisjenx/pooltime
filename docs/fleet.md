@@ -3415,7 +3415,7 @@ What it had announced on a level that is lowered is off, and so is what it didn'
 
 ### Checks
 
-A stage can name a check (`check`). Then that alone passes it, and no session's word does. A stage of yours takes none, nor does one that waits for
+A stage can name a check (`check`). Then that alone passes it: no session's word does, and no check of a later stage. A stage of yours takes none, nor does one that waits for
 somebody to begin. The assistant proposes which stage goes by which check (`list_propose`), and it holds once you said yes. What sessions
 said of that stage before counts no more; a yes of yours does.
 
@@ -3428,22 +3428,23 @@ Four are pooltime's own. They go by the pull requests and issues that the reques
 | `issue-closed` | every issue it links is closed |
 | `in-release` | none is open, and each merged one is in the newest release of its project: the merge is the release's commit or one before it |
 
-A pull request that was closed without a merge is left out as long as there is another. The links are the assistant's to set, so each pass names what it went by (`#7 merged`).
+A pull request that was closed without a merge is left out as long as there is another. The links are the assistant's to set, so each pass names what it went by (`#7 merged`), those of other projects first.
 What passed this way is taken back when GitHub says otherwise while the request is open: a check that turns red, an issue that is
-opened again, a second pull request. GitHub is asked in the same call as for [what stands still](#news-and-how-an-assistant-is-woken), every ten minutes while a stage waits for one of these.
+opened again, a second pull request. GitHub is asked in the same call as for [what stands still](#news-and-how-an-assistant-is-woken), every ten minutes while a stage waits for one of these, and an hour after a call that failed.
 
 **Scripts** tell the rest, such as whether a site is live. The assistant proposes one with all of its text, and nothing of it runs before your yes. From
 then on just that text runs, and only for a stage that names it:
 
 - The server keeps its SHA-256 and compares it before each run, and so does the machine. Another text of that name needs another yes, and until then the old one runs.
-- A machine that is up and has the project runs it, one that nobody works at before the one you do, in the project's checkout as it is there. The text goes straight to
+- A machine that is up and has the project runs it, the one you work at only when no other has it, in the project's checkout as it is there. The text goes straight to
   `/bin/sh`, `bash` or `python3` (its first line says which), not through a file, and what the request links is handed over beside it, as arguments and as JSON on standard input, never as a part of it.
 - It has a minute. After that, and when it ends, whatever it started is ended too, unless that made itself independent.
 - It prints one line: `passed`, `not yet` or `unknown`, and after a colon or a tab why. Anything else, an error or no answer passes nothing.
-- An answer counts for that one run, and only if the list still waits for just that: not once the stages, the links or the script changed, or the list was paused.
+- An answer counts for that one run, and only if the list still waits for just that: not once the stages, the links or the script changed, nor while the list is paused. A pass ends too when the request's links or the script change: then it runs anew.
+- It gets every link of the request or doesn't run: each has to be a whole one (`https://…`).
 - It runs once no stage before it waits for you or for another check, every ten minutes, and every hour after it said the same for a day. One at a time for each list.
 
-It is **no sandbox**: a script can do what your user can on that machine, so read it before your yes. It gets the profile's GitHub sign-in (`GH_TOKEN`), but not the rest of the agent's
+A program that has a machine's token can answer for a run that this machine was given, as with all that machines report. It is **no sandbox**: a script can do what your user can on that machine, so read it before your yes. It gets the profile's GitHub sign-in (`GH_TOKEN`), but not the rest of the agent's
 environment. A file of the checkout that it starts is not a part of what you approved, and sessions can change that. `POST …/checks/end` takes a script back;
 a stage that names it then waits until you approve one of that name or other stages.
 

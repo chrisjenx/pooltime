@@ -214,6 +214,9 @@ pub struct Passed {
     pub question: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<u64>,
+    /// For an approved script's word: what it was about ([`checks::Run::about`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
     /// The assistant decided it for the owner, within what they let it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<u64>,
@@ -589,21 +592,15 @@ fn stages_for<'a>(stages: &'a [Stage], kind: Option<&str>) -> Vec<&'a Stage> {
 ///
 /// What only leads up to a later stage goes with it: a merged change isn't being built any more, and
 /// one that a session was on, or that is a part of, doesn't wait to be begun. The owner's own stage
-/// never goes that way, and one with a check only by what another check says.
+/// never goes that way, nor does one with a check: only its own check tells.
 fn left<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
     let its = stages_for(stages, r.kind.as_deref());
-    let far = |checked: bool| {
-        its.iter().rposition(|s| {
-            let p = r.passed.get(&s.name);
-            p.is_some_and(|p| !checked || p.by == By::Check)
-        })
-    };
-    let (said, checked) = (far(false), far(true));
+    let far = its.iter().rposition(|s| r.passed.contains_key(&s.name));
     let begun = |r: &Request| r.begun_at.is_some() || !r.who.is_empty() || !r.passed.is_empty();
     let begun = begun(r) || parts.iter().any(|p| begun(p) || p.closed_at.is_some());
     let open = |(n, s): &(usize, &Stage)| {
-        let far = if s.check.is_some() { checked } else { said };
-        let behind = far.is_some_and(|far| *n < far) && s.group != Group::Yours;
+        let goes_along = s.group != Group::Yours && s.check.is_none();
+        let behind = goes_along && far.is_some_and(|far| *n < far);
         let waits = s.group == Group::Waiting && begun;
         !(r.passed.contains_key(&s.name) || behind || waits)
     };
@@ -692,6 +689,7 @@ mod tests {
                 at: 1,
                 question: None,
                 message: None,
+                about: None,
                 decision: None,
                 more: Map::new(),
             };
@@ -777,15 +775,14 @@ mod tests {
         assert_eq!(at(&merged, &[&new]), "building", "a new part");
     }
 
-    /// What a session says of a later stage says nothing about a check before it.
+    /// Whatever passed a later stage says nothing about a check before it, another check neither.
     #[test]
     fn a_word_takes_no_check_along() {
         let mut all = stages();
         all[3].check = Some("pr-merged".into());
         let mut r = request(&["building", "your look", "out"]);
         let at = |r: &Request| stands_at(&all, r, &[]).map(|s| s.name.clone());
-        assert_eq!(at(&r), None, "a check of a later one does");
-        for by in [By::Session, By::Words, By::Owner] {
+        for by in [By::Session, By::Words, By::Check, By::Owner] {
             r.passed.get_mut("out").unwrap().by = by;
             assert_eq!(at(&r).as_deref(), Some("merged"), "{by:?}");
         }
