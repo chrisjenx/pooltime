@@ -3325,7 +3325,7 @@ Its rules files (`rules/*.md`) and `decisions.md` stay in the `assistant` folder
 An assistant is a session that runs a project's other sessions for you
 ([#434](https://github.com/chrisjenx/pooltime/issues/434)). Its list, what you asked for and how far it is, lives
 on the fleet server, so it outlives the session and its machine. This part is being built: there is no
-command or screen for it yet, and without a list nothing is kept.
+command that sets one up yet, and without a list nothing is kept. In `pooltime view` a list has [a page](#the-page-of-a-list).
 
 A list belongs to one Claude Code profile and one project, or to none. The routes, all under
 `/fleet/v1/lists` and only with the token of a view or admin you joined; a machine's token, which is all
@@ -3336,15 +3336,42 @@ that runs as your user on a machine with a view could use that view's token:
 |---|---|
 | `GET /fleet/v1/lists` | the lists there are |
 | `POST /fleet/v1/lists` `{profile, project, title}` | makes one |
-| `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, and `rev`, which grows with each change |
+| `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, `rev`, which grows with each change, and `now`, the server's clock |
 | `POST /fleet/v1/lists/{id}` `{title, running, assistant}` | its title, whether its assistant works (`setting_up`, `on`, `paused`, `off`), and the session that is it |
-| `POST /fleet/v1/lists/{id}/messages` `{text, send_id}` | something you say to it; the same `send_id` with the same text again is the same message, so make it random |
+| `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
 | `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage` and `yes`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/drop` `{why}` | you don't want it any more |
+| `POST /fleet/v1/lists/{id}/left` `{at, seen}` | you left the page: when, by the server's clock, and which of your messages (`["M3"]`) were in view with what became of them |
 | `DELETE /fleet/v1/lists/{id}` | deletes it with all that is on it |
 
 A server that keeps them lists the capability `lists`. A standalone one started with a `config.toml` it can't
 read keeps them off until that is mended and it is restarted.
+
+### The page of a list
+
+`Enter` on an assistant in `pooltime view` opens its list over the whole window: what waits for your answer, what happened since you
+were last there, what you asked for by stage, and the field at the bottom. `Tab` opens the chat, `←` there on an empty line brings you back. An
+assistant without a list opens as any session. The bottom line always says what `Enter` does.
+
+| Key | Does |
+|---|---|
+| `↑`/`↓`, `PgUp`/`PgDn`, `Opt+↑`/`↓` | move by one, by a page, to the next part |
+| a number, then `Enter` | answers the open question. `Enter` alone never does, nor within 1.5 seconds after the question came up |
+| the last number | answers in your own words |
+| type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |
+| `Tab` with text in the field and a question open | makes the text your answer to it; `Esc` puts it back |
+| `→` on an empty field | opens the session of that row |
+| `Ctrl+F` | finds, also in what is done |
+| `Esc` | closes what is open, then clears typed text (twice), then goes back to the sessions |
+
+An answer goes out after 5 seconds, 10 for what can't be undone; until then `Enter` on it opens it again. Leaving the page or the view doesn't
+lose it: it goes at its time, or at once when the view ends. While the fleet server can't be reached it is tried again
+every few seconds as long as the view runs. Pictures of a question open in your browser as one page from a private temporary folder; nothing in it runs or loads from the web.
+
+A permission prompt or a dialog of a session on the list's project stands among the questions, but is answered in that session: `→` opens it.
+How much an assistant decides by itself is not on the page yet: it decides nothing.
+
+### What the assistant can do and what is kept
 
 **What the assistant can do.** Its session, and no other, is shown the `list_*` tools of the [`pooltime-fleet` MCP
 server](#starting-and-ending-sessions-fleet_start-fleet_machines-fleet_stop-fleet_remove): it sorts what you wrote into requests, asks you, says who is on what and what comes next, and closes

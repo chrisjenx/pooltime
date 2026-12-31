@@ -103,7 +103,7 @@ impl Page {
             Typing::Tell(_) if typed => return vec!["enter to tell the assistant".into(), line],
             Typing::Tell(_) => return vec![say("type, then enter", "type, then enter"), chat],
             Typing::Field if typed => {
-                let tell = "enter to tell the assistant".to_owned();
+                let tell = say("enter to tell the assistant", "enter: tell it");
                 return match self.open_question().filter(|k| self.options(k).is_some()) {
                     Some(k) => {
                         let who = self.rows.iter().find(|r| r.key == *k);

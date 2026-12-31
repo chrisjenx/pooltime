@@ -6,6 +6,8 @@ use ratatui::buffer::Buffer;
 use ratatui::Terminal;
 use serde_json::{json, Value};
 
+mod shots;
+
 use super::*;
 use crate::fleet::proto::{MachineInfo, SessionInfo, SessionState, SessionStatus, Snapshot};
 use crate::fleet::view::ui::render;
@@ -503,13 +505,13 @@ shop assistant                         8 to answer
    this?
    Today the cart says “2 to 4 days”. 9 customers
    asked for the day last month.
-   ▸ Show all of it
  ❯ ▣ See 2 pictures: today, new
    1 Yes  ✦ my pick
    2 Yes, but only on phones
    3 No, leave it as it is
    4 ✎ In my own words
  ▸ 7 more questions
+
 ───────────────────────────────── ↓ 25 requests ──
 ❯ tell or ask the assistant
   enter: pictures · 1–4 to choose      esc closes"#;
@@ -643,6 +645,12 @@ fn a_question_that_is_settled_elsewhere_closes() {
     p.has("❯✓ Show the delivery day in the cart like this?  Yes, but only on phones");
     p.key(KeyCode::Enter);
     assert!(p.app.lists.held.is_empty());
+    now["rev"] = json!(7);
+    now["questions"]["Q1"]["answer"]["source"] = json!("typed");
+    p.come(&now);
+    p.has(
+        "– Show the delivery day in the cart like this?  answered in its session: Yes, but only on",
+    );
 }
 
 /// A number is a choice until more is typed: then it was text.

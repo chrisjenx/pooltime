@@ -1,0 +1,325 @@
+//! The screens of the approved pictures, drawn by the real code, to hold beside those pictures:
+//! `PAGE_SHOTS=<folder> cargo test --lib page::tests::shots -- --ignored` writes each as HTML.
+
+use std::path::Path;
+
+use ratatui::style::{Color, Modifier};
+
+use super::*;
+
+/// The day with only the questions `keep` of its list, and without what a session waits for.
+fn less(keep: &[&str]) -> (Value, Snapshot) {
+    let mut l = day();
+    l["questions"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|k, _| keep.contains(&k.as_str()));
+    // What only waited for the others' answers isn't there either.
+    for (q, r) in [
+        ("Q1", "R1"),
+        ("Q2", "R2"),
+        ("Q4", "R3"),
+        ("Q5", "R4"),
+        ("Q7", "R5"),
+    ] {
+        if !keep.contains(&q) {
+            l["requests"].as_object_mut().unwrap().remove(r);
+        }
+    }
+    l["about"]["left_at"] = json!(NOW - HOUR);
+    let mut f = fleet();
+    f.sessions.retain(|s| s.info.name != "Shop: images");
+    (l, f)
+}
+
+fn open(list: &Value, fleet: Snapshot, size: (u16, u16)) -> Page_ {
+    let mut p = Page_::open(list, size);
+    p.app.lists.page = None;
+    p.app.set_snapshot(fleet);
+    let own = p.app.snap.sessions[0].clone();
+    assert!(p.app.open_page(&own));
+    p.screen();
+    p.come(list);
+    p
+}
+
+fn html(p: &mut Page_) -> String {
+    let mut term = Terminal::new(TestBackend::new(p.size.0, p.size.1)).unwrap();
+    term.draw(|f| {
+        render(f, &p.app, p.now, NOW);
+    })
+    .unwrap();
+    let at = term.get_cursor_position().unwrap();
+    let buf = term.backend().buffer().clone();
+    let colour = |c: Color, other: &str| match c {
+        Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+        Color::White => "#ffffff".into(),
+        _ => other.to_owned(),
+    };
+    let mut out = String::new();
+    for y in 0..p.size.1 {
+        for x in 0..p.size.0 {
+            let c = &buf[(x, y)];
+            let mut fg = colour(c.fg, "#d8d8d8");
+            let mut bg = colour(c.bg, "transparent");
+            // Without a cursor the terminal has it at the start.
+            if (at.x, at.y) == (x, y) && (x, y) != (0, 0) {
+                (fg, bg) = ("#141414".into(), "#d8d8d8".into());
+            }
+            let bold = if c.modifier.contains(Modifier::BOLD) {
+                "bold"
+            } else {
+                "normal"
+            };
+            let text = c.symbol().replace('&', "&amp;").replace('<', "&lt;");
+            out +=
+                &format!("<b style=\"color:{fg};background:{bg};font-weight:{bold}\">{text}</b>");
+        }
+        out.push('\n');
+    }
+    out
+}
+
+struct Shots(Vec<(String, String, String)>);
+
+impl Shots {
+    fn take(&mut self, picture: &str, says: &str, p: &mut Page_) {
+        self.0.push((picture.into(), says.into(), html(p)));
+    }
+}
+
+fn said(text: &str, ago: u64) -> Value {
+    json!({"text": text, "at": NOW - ago, "source": "pressed"})
+}
+
+#[test]
+#[ignore = "writes pictures: see above"]
+fn shots() {
+    let Ok(folder) = std::env::var("PAGE_SHOTS") else {
+        return;
+    };
+    let mut s = Shots(Vec::new());
+    let wide = 104;
+
+    s.take("01", "104 columns", &mut Page_::open(&day(), (wide, 50)));
+
+    let (mut l, f) = less(&["Q1", "Q2"]);
+    l["about"]["left_at"] = json!(NOW - 5 * HOUR);
+    let mut m = said("can people pick a saturday?", 6 * HOUR);
+    m["sorted_at"] = json!(NOW - 4 * HOUR);
+    m["left_out"] = json!([{"quote": "can people pick a saturday?", "why":
+        "Not today: the delivery service has it for 2 € more per parcel, but it is off in your \
+         contract. It takes a mail to them."}]);
+    l["messages"]["M2"] = m;
+    let mut m = said("why do some orders have no phone number?", 6 * HOUR);
+    m["sorted_at"] = json!(NOW - 3 * HOUR);
+    m["left_out"] = json!([{"quote": "why do some orders have no phone number?", "why":
+        "The field is optional since May. 1 in 12 leaves it empty."}]);
+    l["messages"]["M3"] = m;
+    let mut p = open(&l, f, (wide, 32));
+    p.quick(KeyCode::Esc);
+    s.take("02", "Back after five hours", &mut p);
+
+    let four = ["Q1", "Q2", "Q3", "Q4"];
+    for (w, h, tag) in [(wide, 30, "03"), (56, 24, "03-narrow")] {
+        let (l, f) = less(&four);
+        let mut p = open(&l, f.clone(), (w, h));
+        p.key(KeyCode::Char('1'));
+        s.take(tag, "You press 1", &mut p);
+        p.key(KeyCode::Enter);
+        s.take(tag, "You press enter", &mut p);
+        p.key(KeyCode::Char('3'));
+        p.write("Still empty. Have a look at what's new?");
+        s.take(tag, "In my own words", &mut p);
+        let (l, f) = less(&["Q4", "Q5"]);
+        let mut p = open(&l, f, (w, h));
+        s.take(tag, "What can't be undone", &mut p);
+        p.key(KeyCode::Char('1'));
+        p.key(KeyCode::Enter);
+        s.take(tag, "After such an answer", &mut p);
+    }
+
+    let wish =
+        "the receipt mail should show the delivery day too. and is the address step out yet?";
+    for (w, h, tag) in [(wide, 30, "04"), (56, 24, "04-narrow")] {
+        let (mut l, f) = less(&["Q2", "Q3"]);
+        l["about"]["left_at"] = json!(NOW - MINUTE);
+        let mut p = open(&l, f, (w, h));
+        p.quick(KeyCode::Esc);
+        p.write(wish);
+        s.take(tag, "You type", &mut p);
+        p.key(KeyCode::Enter);
+        l["messages"]["M2"] = said(wish, 0);
+        l["rev"] = json!(6);
+        let id = p.page().said[0].send_id.clone();
+        p.app.said_sent("l1", &id, Ok(6));
+        p.come(&l);
+        s.take(tag, "Enter: it is on the list", &mut p);
+        l["rev"] = json!(7);
+        l["messages"]["M2"]["sorted_at"] = json!(NOW);
+        l["messages"]["M2"]["left_out"] = json!([{"quote": "is the address step out yet?", "why":
+            "Not yet: in review, one remark is left. It goes out with the release after this one."}]);
+        let mut r = on(
+            request(
+                "Receipt mail shows the delivery day",
+                &["planned"],
+                "a session started",
+                0,
+            ),
+            "sale",
+        );
+        r["from"] = json!(2);
+        r["words"] = json!("the receipt mail should show the delivery day too.");
+        l["requests"]["R90"] = r;
+        l["messages"]["M3"] = said("why do some orders have no phone number?", 0);
+        p.come(&l);
+        p.size.1 += 6;
+        s.take(tag, "A minute later", &mut p);
+        let (l, f) = less(&["Q2", "Q3", "Q4"]);
+        let mut p = open(&l, f, (w, h));
+        p.write("the second one, but with a full stop");
+        s.take(tag, "You type while a question is open", &mut p);
+    }
+
+    for (w, h, tag) in [(wide, 50, "06"), (56, 48, "06-narrow")] {
+        let mut p = Page_::open(&day(), (w, h));
+        p.quick(KeyCode::Esc);
+        p.app.lists.page.as_mut().unwrap().at = Spot::Request(8);
+        p.key(KeyCode::Enter);
+        p.quick(KeyCode::Down);
+        s.take(tag, "One request opened", &mut p);
+        for _ in 0..40 {
+            p.quick(KeyCode::Down);
+        }
+        s.take(tag, "To the end", &mut p);
+    }
+
+    s.take("07", "80 columns", &mut Page_::open(&day(), (80, 24)));
+    s.take("07", "50 columns", &mut Page_::open(&day(), (50, 16)));
+
+    for (w, h, tag) in [(wide, 30, "08"), (56, 30, "08-narrow")] {
+        let (mut l, f) = less(&[]);
+        for (k, r) in l["requests"].as_object_mut().unwrap() {
+            let n: u64 = k[1..].parse().unwrap();
+            let stays =
+                [8, 9, 13, 18, 19, 20].contains(&n) || r.get("closed_at").is_some() || n > 31;
+            if !stays || r.get("own").is_some() {
+                r["closed_at"] = json!(NOW - 9 * DAY);
+            }
+        }
+        l["requests"]["R18"]["line"] = json!("after the coupons: they change the same page");
+        l["requests"]["R19"]["line"] = json!("after the release");
+        let mut p = open(&l, f.clone(), (w, h));
+        p.quick(KeyCode::Down);
+        s.take(tag, "Work goes on without you", &mut p);
+        for (_, r) in l["requests"].as_object_mut().unwrap() {
+            r["closed_at"] = json!(NOW - DAY);
+        }
+        s.take(tag, "Everything is done", &mut open(&l, f, (w, 20)));
+    }
+
+    let (l, mut f) = less(&["Q2", "Q3", "Q5"]);
+    f.sessions[0].offline_since = Some(NOW);
+    let mut p = open(&l, f, (wide, 20));
+    p.quick(KeyCode::Esc);
+    s.take("09", "The assistant's machine is away", &mut p);
+
+    let (l, f) = less(&["Q2", "Q3", "Q5"]);
+    let mut p = open(&l, f, (wide, 20));
+    p.quick(KeyCode::Esc);
+    p.app.pool = Some(crate::fleet::view::pool::Pool {
+        runway: crate::fleet::view::pool::Runway::Out {
+            until: Some("14:20".into()),
+        },
+        ..Default::default()
+    });
+    s.take("09", "Its Claude plan is used up", &mut p);
+
+    let (mut l, f) = less(&["Q1", "Q2", "Q3", "Q5"]);
+    let mut p = open(&l, f, (wide, 20));
+    p.quick(KeyCode::Esc);
+    p.quick(KeyCode::Down);
+    p.key(KeyCode::Enter);
+    p.key(KeyCode::Char('2'));
+    p.key(KeyCode::Enter);
+    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    p.app
+        .answer_sent(&sent, Err(anyhow::anyhow!("no route")), p.now);
+    l["rev"] = json!(6);
+    let a = &mut l["questions"]["Q1"];
+    a["answer"] = json!({"picked": 1, "at": NOW, "source": "typed"});
+    a["taken_at"] = json!(NOW);
+    let a = &mut l["questions"]["Q5"];
+    a["settled_at"] = json!(NOW);
+    a["settled"] = json!("the login stays as it is");
+    p.come(&l);
+    p.quick(KeyCode::Esc);
+    s.take(
+        "09",
+        "One on its way, one answered elsewhere, one that ended",
+        &mut p,
+    );
+
+    let mut p = Page_::open(&day(), (wide, 30));
+    p.quick(KeyCode::Esc);
+    p.app.lists.page.as_mut().unwrap().at = Spot::Question(Key::Session("s-images".into()));
+    p.key(KeyCode::Enter);
+    s.take("09", "One that can't be answered from here", &mut p);
+
+    let (l, f) = less(&["Q2", "Q3"]);
+    let mut p = open(&l, f, (wide, 20));
+    p.quick(KeyCode::Esc);
+    p.write("the receipt mail should show the delivery day too");
+    p.key(KeyCode::Enter);
+    let id = p.page().said[0].send_id.clone();
+    p.app.said_sent("l1", &id, Err(anyhow::anyhow!("no route")));
+    s.take("09", "What you typed couldn't be sent", &mut p);
+
+    let (mut l, f) = less(&["Q5"]);
+    let q = &mut l["questions"]["Q5"];
+    q["text"] = json!("What happens to old accounts when the login changes?");
+    q["detail"] = json!(format!(
+        "1,204 people have a password and no mail address we know works. The new login sends a code \
+         by mail, so they could not get in any more.\n{}",
+        "Another line about it.\n".repeat(22)
+    ));
+    q["options"] = json!([
+        {"label": "Keep the password for them",
+         "text": "Two ways to log in for about a year. The old one goes when fewer than 50 use it."},
+        {"label": "Ask for a new address at the next visit",
+         "text": "One way to log in from the start. Whoever has no address calls you."},
+    ]);
+    (q["pick"], q["why"]) = (json!(1), json!("nobody is locked out"));
+    s.take(
+        "10",
+        "Longer than the window",
+        &mut open(&l, f.clone(), (wide, 30)),
+    );
+    s.take(
+        "10-narrow",
+        "Longer than the window",
+        &mut open(&l, f.clone(), (56, 24)),
+    );
+    let q = &mut l["questions"]["Q5"];
+    q["text"] = json!("Sign in to the delivery service on your laptop?");
+    q["detail"] = json!("");
+    q["options"] = json!([{"label": "Done"}, {"label": "Not now"}]);
+    q["pick"] = json!(null);
+    q["run"] = json!({"text": "shipctl login --account shop", "on": "laptop"});
+    s.take(
+        "10",
+        "Something only you can run",
+        &mut open(&l, f.clone(), (wide, 30)),
+    );
+    s.take(
+        "10-narrow",
+        "Something only you can run",
+        &mut open(&l, f, (56, 24)),
+    );
+
+    for (i, (picture, says, body)) in s.0.iter().enumerate() {
+        let file = Path::new(&folder).join(format!("{picture}_{i:02}.html"));
+        let page = format!("<h3>{says}</h3><pre>{body}</pre>");
+        std::fs::write(file, page).unwrap();
+    }
+}

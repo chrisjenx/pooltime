@@ -329,10 +329,9 @@ pub fn since(r: &Request) -> u64 {
 /// The messages that the owner typed for the assistant, and hasn't seen what became of.
 pub fn told(read: &Read) -> impl Iterator<Item = u64> + '_ {
     let l = &read.whole;
-    let its = l
-        .messages
-        .iter()
-        .filter(|(_, m)| m.source == Source::Pressed && m.to.is_none() && m.seen_at.is_none());
+    let its = l.messages.iter().filter(|(_, m)| {
+        m.source == Source::Pressed && m.session.is_none() && m.to.is_none() && m.seen_at.is_none()
+    });
     its.map(|(n, _)| *n)
 }
 

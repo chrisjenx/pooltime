@@ -580,7 +580,8 @@ Made for the try-out or because of it, and of use without an assistant:
 
 **Decided:** the owner approved pictures 1 to 10 on 30 December, with the chat over the whole window, and 11 to 14 right after. The pictures are the
 design; the text says what they can't show. The project in them is made up. After the yes, the names of levels and areas were brought in line with
-the set-up's, and one example was replaced; the layout is the approved one. Not built yet: it follows the list in pooltime (#659).
+the set-up's, and one example was replaced; the layout is the approved one. Built so far: the page itself, 1 to 4 and 6 to 10. Left: answering a session's own dialog or
+permission prompt on the page, the chat's top row (5), and what the assistant decides (11 to 14, with #659).
 
 | | |
 |---|---|

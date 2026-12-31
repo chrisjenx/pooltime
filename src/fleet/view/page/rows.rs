@@ -14,7 +14,7 @@ use super::super::news::cut;
 use super::super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
 use super::data::{self, Became, Place, Read};
 use super::{Fold, HeldState, Key, Page, Spot};
-use crate::fleet::list::{By, Question, Running};
+use crate::fleet::list::{By, Question, Running, Source};
 
 /// Under this many rows the questions beside the open one are one line, and the field has one rule.
 pub const SMALL: usize = 20;
@@ -296,6 +296,15 @@ impl<'a> Builder<'a> {
             let line = ends(left, self.who(&r.who, r.at), self.width);
             return self.push(line, Some(spot));
         };
+        let pressed = |a: &crate::fleet::list::Answer| a.source == Source::Pressed;
+        if held.is_none() && !q.answer.as_ref().is_some_and(pressed) {
+            // Not from a page like this one.
+            let mut left = self.sign(&spot, "–", grey());
+            let title = format!("{}  answered in its session: {answer}", r.title);
+            left.push(Span::styled(title, self.style(&spot, grey())));
+            let line = ends(left, self.who(&r.who, r.at), self.width);
+            return self.push(line, Some(spot));
+        }
         let here = self.on(&spot);
         let change = if here {
             "enter to change it"
@@ -403,11 +412,13 @@ impl<'a> Builder<'a> {
                 false => detail.extend(marked(l, self.width.saturating_sub(4))),
             }
         }
-        let hidden_why = self.width < NARROW && !q.why.is_empty();
 
         // What comes after the detail, on lines of its own, to see how much of that there is room for.
         let before = std::mem::take(&mut self.out);
         self.seen_first(key, q);
+        if q.run.is_some() && blank {
+            self.gap();
+        }
         self.choices(key, q, all);
         let after = std::mem::replace(&mut self.out, before);
 
@@ -423,10 +434,9 @@ impl<'a> Builder<'a> {
             let line = [vec![Span::raw("   ")], l].concat();
             self.push(line, Some(head.clone()));
         }
-        if more > 0 || hidden_why && !all {
+        if more > 0 {
             let spot = Spot::All(key.clone());
             let label = match more {
-                0 => "Show all of it".to_owned(),
                 1 => "Show all of it, 1 more line".to_owned(),
                 n => format!("Show all of it, {n} more lines"),
             };
@@ -506,6 +516,12 @@ impl<'a> Builder<'a> {
                     let fits = width(&line) + 2 + why.width() < self.width;
                     if self.width < NARROW && !all {
                         line.push(Span::styled("  ✦ my pick", green()));
+                        self.push(line, Some(spot.clone()));
+                        // In the smallest windows the choices come first.
+                        if self.height >= SMALL {
+                            self.text(&plain(&q.why), 7, green(), Some(spot.clone()));
+                        }
+                        continue;
                     } else if fits {
                         line.push(Span::styled(format!("  {why}"), green()));
                     } else {
@@ -932,12 +948,14 @@ impl<'a> Builder<'a> {
         self.parts(n, &head);
         if !r.line.is_empty() {
             let ago = age(self.at, r.line_at);
-            self.text(
-                &format!("{ago}  {}", plain(&r.line)),
-                5,
-                grey(),
-                Some(head.clone()),
-            );
+            let indent = 5 + ago.width() + 2;
+            let line = wrap(&plain(&r.line), self.width.saturating_sub(indent + 1));
+            for (i, l) in line.into_iter().enumerate() {
+                let ago = if i == 0 { ago.as_str() } else { "" };
+                let text = format!("{}{l}", " ".repeat(indent - 5 - ago.width()));
+                let text = format!("     {ago}{text}");
+                self.push(Line::styled(text, grey()), Some(head.clone()));
+            }
         }
         if let Some(next) = r.next.as_ref().filter(|_| r.closed_at.is_none()) {
             let when = match next.look > self.at {
@@ -1251,7 +1269,7 @@ impl<'a> Builder<'a> {
         }
         for (n, m) in l.messages.iter().rev() {
             let answers: Vec<&str> = m.left_out.iter().map(|o| o.why.as_str()).collect();
-            let own = m.source == crate::fleet::list::Source::Pressed && m.to.is_none();
+            let own = m.source == Source::Pressed && m.session.is_none() && m.to.is_none();
             if own && (has(&[&m.text]) || has(&answers)) {
                 self.message(*n);
             }
