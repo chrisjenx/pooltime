@@ -599,6 +599,13 @@ permission prompt on the page, and with it questions that take several choices (
 | 12 | [After the yes](assets/assistant-page/12-after-the-yes.png) |
 | 13 | [The one place for all of it](assets/assistant-page/13-what-it-decides.png) |
 | 14 | [The same on the phone](assets/assistant-page/14-change-on-the-phone.png) |
+| 15 | [A script that wants a yes](assets/assistant-page/15-a-script.png) |
+| 16 | [A long script, or a small window](assets/assistant-page/16-a-long-script.png) |
+| 17 | [When it changed](assets/assistant-page/17-when-it-changed.png) |
+| 18 | [Steps, sessions, a schedule, several at once](assets/assistant-page/18-steps-sessions-schedules.png) |
+| 19 | [After the yes](assets/assistant-page/19-after-the-yes.png) |
+| 20 | [When there is no yes](assets/assistant-page/20-when-it-does-not-go-through.png) |
+| 21 | [The same on the phone](assets/assistant-page/21-on-the-phone.png) |
 
 ```
 shop assistant                                               8 to answer · 1 change · 12 in work
@@ -706,6 +713,35 @@ and their signs are those of the set-up (#658).
   the page, from `ctrl+x` on the assistant, and on the phone from the menu.
 - **On the phone** it comes after the last question, never between two, and its choices weigh the same: no large button for the yes.
 
+### A script, steps, sessions: what else needs their yes (#349)
+
+**Proposed**, drawn on 31 December: pictures 15 to 21. The owner has seen a longer version and wanted it shorter. This is the shorter one, and waits for their yes. Not built.
+
+It is a change like the one above: same place, sign, frame, choices, 10 seconds and way back. What differs is that there is something to read before a yes.
+
+- **The first line says that it would run by itself from now on.** People take it for the permission prompt of one command.
+- **Open, it shows** what the script does, where it runs, its exact words, and that it can do there whatever the owner can. Why, who wrote it
+  and past examples open on a press.
+- **"Nobody checked it"** covers the script and what is said about it: both come from sessions. It never says that a script is safe. The result
+  of an automatic check (#715) would take the place of this line.
+- **The yes comes once all of the script was in view**; no is there from the start. A script that doesn't fit is one row and has the whole
+  window when opened; the choices are only in the frame. Until then `1` stays in its place, grey, with the reason, so no number changes its
+  meaning.
+- **The rules of a permission prompt hold** for lines that seem to delete (red, counted, named in the yes), odd characters, and what can't be
+  shown whole (masked, over 32 KB, characters that don't show): no yes then. Long lines wrap here, so that nothing is out of sight.
+- **Another script for the same step** shows the lines that differ, and every line that seems to delete, changed or not. The rest had their
+  yes. More differences than fit are one row, too. The old script runs until the yes.
+- **Changed while it is open:** nothing moves, the yes turns grey, and one row shows what is new. The yes names the digest of the words shown;
+  the server refuses it when they changed since, and the frame says `Not approved`.
+- **Steps** say what becomes of open requests. **Sessions** are named with their machine and what they were asked; they stay the owner's. **A
+  schedule** shows the exact words its session gets, and comes with #663.
+- **Several at once** only when a list of the try-out moves in: one row each, every script to be opened, one yes.
+- **How work gets done here** is one more line at the end of the page (on the phone in the menu): each step, what passes it, since when, whether
+  its script runs, and the way to take it back. Only the owner can: without a script a session's word is enough again.
+
+Checked twice by somebody who had never seen such a script. What that changed: nothing said who vouches for it, "read" claimed more than anybody
+can know, and a line that deletes could hide among the unchanged ones.
+
 ### What they type
 
 - It is kept by pooltime before the assistant reads it, and stands under *Just now* at once, in their words, on two rows: the words, and what
@@ -746,8 +782,8 @@ picture and the text of each choice; for each message what became of each part, 
 and whether, and how, it can be taken back; for each request the next step in one line, and the group of its stage. For a change: the area, both levels or the rule's exact words, the
 past answers it comes from with what would have happened, since when it holds, and whose yes it was.
 
-What else the owner has to approve (#349: a stage, a check) stands with the changes and in the same frame, in its exact words. That screen
-is drawn with #659.
+For a script, steps or sessions (#349): the exact words and their digest, the session it comes from, the machines it may run on, the words of
+the last yes, and when it last ran.
 
 ### What the try-out's panel had, and where it is
 
