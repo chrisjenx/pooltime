@@ -17,7 +17,8 @@ use crate::fleet::list::news::{
 use crate::fleet::list::steps::{is_night, Why};
 use crate::fleet::list::{Running, Whole};
 use crate::fleet::proto::{
-    capability, ActivityKind, FleetSession, Job, SessionInfo, SessionState, SessionStatus, Snapshot,
+    capability, Activity, ActivityKind, FleetSession, Job, SessionInfo, SessionState,
+    SessionStatus, Snapshot,
 };
 use crate::fleet::server::notices::{plain, send, NOT_FETCHED, NO_MESSAGES, WAIT};
 use crate::fleet::server::registry::Whereabouts;
@@ -455,9 +456,10 @@ fn to_come(i: &SessionInfo, now: u64) -> bool {
     // Without its process only a repeating one says when it is to run ([`missed`]): a wake-up that is over
     // counts as set, and one to come goes with the process.
     let to_run = !stopped(i) && i.runs_at.is_some();
-    // With one, its activity knows of a wake-up to come.
-    let idle = i.activity.as_ref().map(|a| a.kind) == Some(ActivityKind::Idle);
-    let scheduled = i.scheduled == Some(true) && i.status.is_some() && !idle;
+    // With one, its activity knows of a wake-up to come; one that is done and has nothing to come has none.
+    let pending = |a: &Activity| a.kind != ActivityKind::Idle;
+    let pending = i.status.is_some() && i.activity.as_ref().is_some_and(pending);
+    let scheduled = i.scheduled == Some(true) && pending;
     named(i, now) || wakes || to_run || scheduled || i.with.is_some()
 }
 
@@ -712,7 +714,8 @@ fn missed(
         let dialog = (i.dialog.is_some() || i.dialogs) && !i.dialog_ended;
         let prompt = !i.prompt_hooks.is_empty() || i.status == Some(SessionStatus::Waiting);
         // What it asks in its text is told only of an open request.
-        let asks = covers::asks(i) && l.requests[n].closed_at.is_none();
+        let told = covers::asks(i) && covers::read_in_text(i);
+        let asks = told && l.requests[n].closed_at.is_none();
         let waits = dialog || prompt || asks;
         if mine(id) || i.moving.is_some() || stopped(i) || waits {
             return None;
