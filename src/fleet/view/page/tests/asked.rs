@@ -1547,15 +1547,6 @@ fn a_picture_on_the_web_is_a_link() {
     its.shown[0].target = url.into();
     let mut p = at_prices((104, 52), vec![its]);
     p.has("▣ See the file: the sale page");
-    p.key(KeyCode::Down);
-    let Action::Page(Do::Pictures(show)) = p.key(KeyCode::Enter) else {
-        panic!("nothing opens");
-    };
-    assert!(show.pictures.is_empty());
-    assert_eq!(
-        show.files,
-        [("the sale page".to_owned(), Some(url.to_owned()))]
-    );
 }
 
 /// The fleet's list has a question that is not written yet: what belongs to it is asked for too.

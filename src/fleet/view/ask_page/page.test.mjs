@@ -101,10 +101,10 @@ const tests = {
     assert.match(p.main.textContent, /This question is over.*You answered it: “Yes”/);
   },
   async 'nothing that a session wrote is left out'() {
-    const wrote = ['```this deletes prod', 'x', '``` ; and more', '', '[Yes](and-delete-prod)', '', '```sh', 'ls', '``` && rm', '```', '1. one', '7. two'].join('\n');
+    const wrote = ['```this deletes prod', 'x', '``` ; and more', '', '[Yes](and-delete-prod)', '', '```sh', 'ls', '``` && rm', '```', '1. one', '7. two', '', 'so 2**3 and 4**5'].join('\n');
     const p = await open({ now: () => asks('v1', 'Build [it](or-not)?', { wrote, run: { on: 'mini-1', text: '```\nrm -r build' } }) });
     const all = p.main.textContent;
-    for (const t of ['this deletes prod', '; and more', 'Yes (and-delete-prod)', 'sh', 'ls\n``` && rm', 'it (or-not)', '```\nrm -r build']) assert.ok(all.includes(t), t);
+    for (const t of ['this deletes prod', '; and more', 'Yes (and-delete-prod)', 'sh', 'ls\n``` && rm', 'it (or-not)', 'so 2**3 and 4**5', '```\nrm -r build']) assert.ok(all.includes(t), t);
     assert.deepEqual(p.main.querySelectorAll('li').map(l => l.value), [1, 7]);
     assert.equal(p.main.querySelectorAll('a').length, 0);
   },

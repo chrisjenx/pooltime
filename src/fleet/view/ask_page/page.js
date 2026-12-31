@@ -38,7 +38,7 @@ async function call(what, body, type) {
 // ---- what a session wrote: a little Markdown, as elements ----
 
 // Its parts are bounded, so no text takes long. What isn't drawn as what it says is left as it stands.
-const INLINE = /(`{1,3})([^`]+)\1|\*\*(\S[\s\S]*?)\*\*|\[([^\]\n]{1,300})\]\(<?([^\s)>]{1,2000})>?\)|(https?:\/\/[^\s<>"')\]]+)/;
+const INLINE = /(`{1,3})([^`]+)\1|(?<![\w*])\*\*(\S(?:[\s\S]*?\S)?)\*\*(?!\w)|\[([^\]\n]{1,300})\]\(<?([^\s)>]{1,2000})>?\)|(https?:\/\/[^\s<>"')\]]+)/;
 function link(to, text) {
   if (!/^https?:\/\//i.test(to)) return el('span', {}, `${text} (${to})`);
   const a = el('a', { href: to, target: '_blank', rel: 'noopener noreferrer', referrerPolicy: 'no-referrer' }, text);
