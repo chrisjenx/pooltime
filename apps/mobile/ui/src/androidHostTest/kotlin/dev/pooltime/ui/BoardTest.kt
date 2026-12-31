@@ -172,8 +172,11 @@ class BoardTest {
         server.push(snapshot(++version, questions.size))
     }
 
-    private fun until(what: String, done: () -> Boolean) {
-        rule.waitUntil(what, 10_000) {
+    /** The outbox may only see what the server can by now with its next try, 10 s after the one before. */
+    private val NEXT_TRY = 25_000L
+
+    private fun until(what: String, within: Long = 10_000, done: () -> Boolean) {
+        rule.waitUntil(what, within) {
             // What only the server sees doesn't make the main thread run by itself.
             rule.waitForIdle()
             done()
@@ -181,7 +184,7 @@ class BoardTest {
         rule.waitForIdle()
     }
 
-    private fun shown(text: String) = until(text) { rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }
+    private fun shown(text: String, within: Long = 10_000) = until(text, within) { rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }
     private fun tagged(tag: String) = until(tag) { rule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }
 
     /** The list beside the question has [text]: the pane itself is there before the board is read. */
@@ -1262,7 +1265,7 @@ class BoardTest {
         rule.onNodeWithText("Undo").assertDoesNotExist()
         // An older server by now, which can't be asked.
         server.push(dialog(version = 3))
-        shown("Dismiss")
+        shown("Dismiss", within = NEXT_TRY)
         tap("Dismiss")
         until("dismissed") { rule.onAllNodesWithText("Merge the new cart card?").fetchSemanticsNodes().isEmpty() }
     }
@@ -1279,7 +1282,7 @@ class BoardTest {
         rule.onNodeWithTag(FOR_YOU_TAB).performClick()
         // An older server for a moment, which can't be asked.
         server.push(dialog(version = 2))
-        shown("It may have arrived")
+        shown("It may have arrived", within = NEXT_TRY)
         server.push(textual(version = 3))
         rule.waitForIdle()
         rule.onNodeWithText("Send again").assertIsDisplayed()

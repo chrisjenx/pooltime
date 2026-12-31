@@ -3532,22 +3532,23 @@ class BoardViewModelTest {
     }
 
     @Test
-    fun whatAMessageHadAsAnswerIsNotAskedAgainThoughTheSessionSaidMore() = runTest {
+    fun aTakenAnswerStandsForItsQuestionAsItReadOnceTheSessionSaidMore() = runTest {
         val f = Fleet(this)
         f.asksInText(inText(), q("Q2"))
         val vm = f.open()
         confirmed(vm)
         f.last = "m2" to "Merged."
-        f.file = f.textBoard(inText(text = "Is the card ready to merge?"), q("Q2"))
+        f.push()
+        f.file = f.textBoard(inText(more = " "), q("Q2"))
         f.push()
         assertEquals(listOf("Q2"), vm.now.asks.map { it.id })
-        // But where it asks something by now, that may be what the board has there.
+        // In other words it may be what the session asks by now.
         val g = Fleet(this)
         g.asksInText(inText(), q("Q2"))
         val other = g.open()
         confirmed(other)
         g.last = "m2" to "Merged. Shall I delete the branch?"
-        g.file = g.textBoard(inText(text = "Delete the branch?", at = 900), q("Q2"))
+        g.file = g.textBoard(inText(text = "Delete the branch?"), q("Q2"))
         g.push()
         assertEquals(listOf("Q1", "Q2"), other.now.asks.map { it.id })
     }
@@ -3759,6 +3760,115 @@ class BoardViewModelTest {
         vm.leave()
         runCurrent()
         assertEquals("Not sent: a1 has gone on since", vm.says("Q1"))
+    }
+
+    /** The ids of what went into the text of `a1`, as it came. */
+    private val Fleet.ids get() = bodies.map { FleetJson.parseToJsonElement(it).jsonObject }.filter { "after" in it }.map { it["send_id"].toString() }
+
+    @Test
+    fun theSameWordsForTheSameMessageAreTheSameAnswer() = runTest {
+        for (code in listOf("taken", "answered_first", "moved_on")) for (went in listOf(false, true)) {
+            val label = "$code, $went"
+            val f = Fleet(this)
+            val vm = unsure(f, words = "after lunch")
+            f.answeredFirst = code == "answered_first"
+            f.movedOn = code == "moved_on"
+            if (went) {
+                // It can't be shown finished again, and is sent again all the same.
+                f.last = "m2" to "On it."
+                f.push()
+                runCurrent()
+            }
+            vm.select("Q1")
+            vm.say(vm.question("Q1"), "after lunch")
+            vm.send()
+            vm.leave()
+            runCurrent()
+            assertEquals(2, f.ids.size, label)
+            assertEquals(1, f.ids.toSet().size, label)
+            assertTrue("s1 Q1: after lunch" !in f.sent, label)
+            if (code == "taken") assertEquals(AnswerStep.Sent, vm.answer("Q1")?.step, label)
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun wordsOfAnEarlierAnswerThatMayHaveArrivedAreNeverCalledUnsent() = runTest {
+        for (code in listOf("answered_first", "moved_on")) {
+            val f = Fleet(this)
+            val vm = unsure(f, words = "after lunch")
+            // The same words for what it says next are another answer.
+            f.last = "m2" to "All green now. Go?"
+            f.askerNeeds = "All green now. Go?"
+            f.push()
+            runCurrent()
+            f.answeredFirst = code == "answered_first"
+            f.movedOn = code == "moved_on"
+            vm.select("Q1")
+            vm.say(vm.question("Q1"), "after lunch")
+            // What it says by now is read.
+            runCurrent()
+            vm.back()
+            vm.say(vm.question("Q1"), "after lunch")
+            assertTrue(vm.send(), code)
+            vm.leave()
+            runCurrent()
+            assertEquals(2, f.ids.toSet().size, code)
+            assertTrue("not sent" !in vm.says("Q1").orEmpty(), "$code: ${vm.says("Q1")}")
+            assertTrue("not sent" !in vm.now.notice.orEmpty(), "$code: ${vm.now.notice}")
+            f.file = f.textBoard(q("Q2"))
+            f.push()
+            runCurrent()
+            assertTrue(vm.now.items.none { it.unsent != null }, "$code: ${vm.now.items}")
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun eachOfTwoUncertainAnswersStaysSo() = runTest {
+        for (how in listOf("left alone", "taken back")) {
+            val f = Fleet(this)
+            val vm = unsure(f)
+            val yes = f.ids.first()
+            f.askerRefuses = { throw IllegalStateException("cut off") }
+            vm.select("Q1")
+            vm.tap("Q1", "No")
+            assertTrue(vm.send())
+            vm.leave()
+            runCurrent()
+            f.straight = false
+            f.push()
+            advanceTimeBy(60_000)
+            assertEquals(listOf("No", AnswerStep.Unsure), vm.answer("Q1")?.let { listOf(it.label, it.step) }, how)
+            // Its session can't take it now.
+            vm.select("Q1")
+            assertTrue(vm.again("Q1"), how)
+            vm.leave()
+            runCurrent()
+            if (how == "taken back") vm.takeBack("Q1") else advanceTimeBy(60_000)
+            assertEquals(listOf("No", AnswerStep.Unsure), vm.answer("Q1")?.let { listOf(it.label, it.step) }, how)
+            assertTrue("not sent" !in vm.now.notice.orEmpty(), "$how: ${vm.now.notice}")
+            assertEquals(emptyList(), f.byBoard(), how)
+            // That one surely isn't there: the first may be, and goes again as old as it is.
+            f.straight = true
+            f.askerRefuses = null
+            f.movedOn = true
+            f.push()
+            vm.select("Q1")
+            assertTrue(vm.again("Q1"), how)
+            vm.leave()
+            runCurrent()
+            assertEquals(listOf("Yes", AnswerStep.Unsure), vm.answer("Q1")?.let { listOf(it.label, it.step) }, how)
+            f.movedOn = false
+            vm.select("Q1")
+            assertTrue(vm.again("Q1"), how)
+            vm.leave()
+            runCurrent()
+            assertEquals(yes, f.ids.last(), how)
+            val ago = FleetJson.parseToJsonElement(f.bodies.last()).jsonObject.entries.single { "ago" in it.key || "first" in it.key }.value.jsonPrimitive.content.toLong()
+            assertTrue(ago >= 60_000, "$how: $ago")
+            Dispatchers.resetMain()
+        }
     }
 
     private companion object {

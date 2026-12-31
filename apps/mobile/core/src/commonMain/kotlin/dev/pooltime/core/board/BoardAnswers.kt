@@ -88,6 +88,14 @@ data class BoardAnswer(
     /** What the screen calls it. */
     val label: String get() = to.option ?: to.words.orEmpty()
 
+    /** This and those before it that may have arrived too, the last one first. */
+    val chain: Sequence<BoardAnswer> get() = generateSequence(this) { it.before }
+
+    /** One before it, which may have arrived, said the same: then nobody can say that this wasn't sent. */
+    val saidBefore: Boolean get() = chain.drop(1).any { it.to.answer != to.answer && it.mayBeThere && it.says(to) }
+
+    fun says(o: BoardRef): Boolean = to.option == o.option && to.words == o.words
+
     /** Given and not known to have failed: the question needs nothing from its owner now. */
     val underWay: Boolean get() = step != AnswerStep.Unsure && step != AnswerStep.Failed
 
@@ -265,15 +273,16 @@ class BoardAnswers(
         }
         val before = a.before?.let(::located)
         val failed = a.copy(step = AnswerStep.Failed, at = clock(), why = said, maybe = false, before = null, rest = false)
-        if (before == null) return if (a.maybe) failed.copy(step = AnswerStep.Unsure, maybe = true) else failed
-        val same = before.to.answer == a.to.answer
+        val same = before != null && before.chain.any { it.to.answer == a.to.answer }
+        if (a.maybe && !same) return failed.copy(step = AnswerStep.Unsure, maybe = true, before = before)
+        if (before == null) return failed
         if (!before.mayBeThere) {
             // They had put another one in its place: it must not go later.
             if (!same) sender.takeBack(before.to.answer)
             return failed
         }
         if (same) return if (before.step == AnswerStep.Unsure) before.copy(why = said) else before
-        notices += BoardNotice(a.question, a.to.asked, a.label, a.to.words != null, why)
+        if (!a.saidBefore) notices += BoardNotice(a.question, a.to.asked, a.label, a.to.words != null, why)
         return before
     }
 
@@ -289,10 +298,10 @@ class BoardAnswers(
             else -> return a
         }
         val has = w.step == AnswerStep.Sent || w.step == AnswerStep.AtMachine || w.step == AnswerStep.NotSeen
-        // The message has its answer: that of before is settled with it.
-        val before = a.before?.takeIf { a.to.after != null && !has && w.step != AnswerStep.AnsweredFirst }
+        // Once it is there, those before it surely aren't.
+        val before = a.before?.takeIf { a.to.after != null && !has }
         // What answers a text may turn out not to have arrived after all.
-        val maybe = !has && (w.maybe || (a.maybe && !(a.to.after != null && kept != null)))
+        val maybe = !has && (w.maybe || (a.maybe && !(a.to.after != null && kept != null)) || (w.step == AnswerStep.AnsweredFirst && a.saidBefore))
         // Not sent now, but perhaps before.
         val step = if (w.step == AnswerStep.Failed && maybe) AnswerStep.Unsure else w.step
         val had = if (step == AnswerStep.Sent) a.had ?: clock() else a.had.takeIf { step == AnswerStep.NotSeen }
@@ -406,7 +415,7 @@ class BoardAnswers(
         sender.takeBack(id)
         change(board) { s ->
             val a = s.answers.firstOrNull { it.to.answer == id } ?: return@change s
-            s.copy(answers = s.answers - a, typed = s.typed.filterNot { it.asked == a.to.asked && it.words.trim() == a.to.words })
+            s.copy(answers = s.answers - a, typed = s.typed.filterNot { t -> a.chain.any { t.asked == it.to.asked && t.words.trim() == it.to.words } })
         }
         // What waited for it may go.
         sender.recheck()
@@ -551,6 +560,10 @@ class BoardAnswers(
         val now = given(board, q)?.let(::located)
         // A second tap, or an answer on its way: not another one.
         if (now != null && now.underWay && !asksAgain(board, now)) return false
+        // The same for the same message is that very answer: its machine knows it by its id.
+        now?.chain?.firstOrNull { it.to.after != null && it.mayBeThere && it.says(ref) && (if (ref.straight) it.to.after.id == ref.after?.id else true) }?.let {
+            return hold(board, it.copy(to = it.to.under(q), why = null, maybe = true, rest = false, before = now))
+        }
         if (now?.to?.after != null && now.mayBeThere && !ref.straight) {
             // What may be there already doesn't go another way.
             change(board) { it.copy(notices = (it.notices + BoardNotice(ref.question, ref.asked, ref.option ?: ref.words.orEmpty(), ref.words != null, Dropped.Before)).distinct()) }
@@ -614,8 +627,8 @@ class BoardAnswers(
         return true
     }
 
-    /** What may have arrived of [a], which waits here: itself, or the answer it was to take the place of; null when nothing did. */
-    private fun unsure(a: BoardAnswer): BoardAnswer? = a.before ?: a.takeIf { it.maybe }?.copy(step = AnswerStep.Unsure, at = clock(), why = null, rest = false)
+    /** What may have arrived of [a], which waits here: itself (and those before it), or the answer it was to take the place of; null when nothing did. */
+    private fun unsure(a: BoardAnswer): BoardAnswer? = if (a.maybe) a.copy(step = AnswerStep.Unsure, at = clock(), why = null, rest = false) else a.before
 
     /** What goes for [a] may be there already. For one to a session's text that is only this very message: its machine tells it from the one before. */
     private fun tried(a: BoardAnswer): Boolean = if (a.to.after != null) a.maybe else unsure(a) != null
@@ -634,12 +647,12 @@ class BoardAnswers(
     private fun post(board: String, a: BoardAnswer) {
         if (a.straight) {
             // An earlier try of it, or what it takes the place of.
-            val before = a.before?.let(::located)
-            // Its machine looks for the same message, as old as it is.
-            val tried = before?.takeIf { it.to.answer == a.to.answer && it.mayBeThere }?.let { sender.firstTry(it.to.answer) ?: it.tried }
+            // Its machine looks for the same message, as old as it is: that goes out of the outbox here.
+            val before = a.before?.let(::located)?.let { b -> b.copy(tried = sender.firstTry(b.to.answer)?.takeIf { b.mayBeThere } ?: b.tried) }
+            val tried = before?.chain?.firstOrNull { it.to.answer == a.to.answer && it.mayBeThere }?.tried
             before?.let { release(board, it.to.answer) }
             // Going again itself, it still stands in the place of the one before.
-            val earlier = if (before?.to?.answer == a.to.answer) before.before else before
+            val earlier = before.without(a.to.answer)
             put(board, a.copy(tried = tried, step = AnswerStep.Waiting, rest = true, at = clock(), why = null, before = earlier?.takeIf { it.straight && it.mayBeThere }))
             settle(board)
             reader.look()
@@ -660,6 +673,9 @@ class BoardAnswers(
         // Held until now ([mayGo]).
         sender.recheck()
     }
+
+    /** The answers before one, less [id]. */
+    private fun BoardAnswer?.without(id: String): BoardAnswer? = this?.let { if (it.to.answer == id) it.before.without(id) else it.copy(before = it.before.without(id)) }
 
     /** Take answer [id] out of the outbox: what went with it waits here again. */
     private fun release(board: String, id: String) {
@@ -693,7 +709,7 @@ class BoardAnswers(
                 lost || missing.any { elsewhere(board, it) } || strayed(board, dialog, asker == null) -> {
                     // What may be there already doesn't go another way.
                     val (maybe, not) = its.partition { unsure(it) != null }
-                    val untold = maybe.filter { it.before != null }.map { BoardNotice(it.question, it.to.asked, it.label, it.to.words != null, Dropped.Before) }
+                    val untold = maybe.filter { !it.maybe && !it.saidBefore }.map { BoardNotice(it.question, it.to.asked, it.label, it.to.words != null, Dropped.Before) }
                     change(board) { s -> s.copy(answers = s.answers.map { if (it in maybe) unsure(it)!! else it }, notices = (s.notices + untold).distinct()) }
                     through(board, not.map { it.to }, refused = false)
                 }
@@ -814,8 +830,9 @@ class BoardAnswers(
                 continue
             }
             if (a.step == AnswerStep.AnsweredFirst && newest.asks(a.to) == false) {
-                // Answered, but not with this: words typed for it are still unsent.
+                // Answered, but not with this: words typed for it are still unsent, unless they may be that answer.
                 took += a
+                taken += a.chain.filter { it.maybe }.map { it.to }
                 sender.takeBack(a.to.answer)
                 continue
             }
@@ -860,7 +877,7 @@ class BoardAnswers(
             // Without a board there is no list to keep them in: they stay as they are.
             if (gone || asked || (q == null && newest.mayHide(t.question))) return@filter true
             // Nor is what may have arrived.
-            if (left.any { afloat(it) && it.to.asked == t.asked && it.to.words == t.words.trim() }) return@filter true
+            if (left.any { a -> a.chain.any { afloat(it) && it.to.asked == t.asked && it.to.words == t.words.trim() } }) return@filter true
             // What the session has isn't unsent.
             val arrived = taken.any { it.asked == t.asked && it.words == t.words.trim() && (t.dialog != null || (it.question == t.question && it.at == t.at)) }
             if (!arrived && t.words.isNotBlank()) {
@@ -904,8 +921,8 @@ class BoardAnswers(
                 val s = inText(board, q) ?: continue
                 val its = taken.filter { it.to.after != null && it.to.asker?.let(sender::session)?.sessionId == s.sessionId }
                 if (its.isEmpty()) continue
-                // While that is the last it said, or as what was asked then. In doubt it is asked: twice is better than never.
-                (its.firstOrNull { inPlaceOf(it.to, q) } ?: saidSince(board, q, s)?.last?.let { m -> its.firstOrNull { it.to.after?.id == m.id } })?.let { it.copy(to = it.to.copy(asker = q.from?.session)) }
+                // While that is the last it said, or as the very question that was asked then. In doubt it is asked: twice is better than never.
+                (its.firstOrNull { inPlaceOf(it.to, q) && it.to.asked == q.text } ?: saidSince(board, q, s)?.last?.let { m -> its.firstOrNull { it.to.after?.id == m.id } })?.let { it.copy(to = it.to.copy(asker = q.from?.session)) }
             }) ?: continue
             put(board, a.copy(to = a.to.under(q).copy(board = board), before = null))
         }
