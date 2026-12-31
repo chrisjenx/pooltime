@@ -245,7 +245,8 @@ fn money_can_not_be_raised_there() {
     p.app.lists.page.as_mut().unwrap().at = Spot::Area(Area::Money);
     p.key(KeyCode::Enter);
     p.has("╭─ Spending money ─");
-    p.has("To let it spend, set a limit on its page once it works.");
+    p.has("To let it spend, set a limit on its page after you approve.");
+    p.has("esc to close");
     p.hasnt("don't ask");
     p.key(KeyCode::Char('2'));
     p.key(KeyCode::Enter);
@@ -285,7 +286,7 @@ fn what_is_wrong_is_told_and_the_next_page_is_looked_at_anew() {
     let mut l = list(json!({"state": "reading", "started_at": NOW}));
     (l["rev"], l["messages"]) = (json!(6), said);
     p.come(&l);
-    p.has("It looks at what you wrote, and corrects the page.");
+    p.has("It corrects the page from what you wrote.");
     p.has("You wrote: “188 is done already”");
     assert_eq!(p.key(KeyCode::Enter), Action::None);
 
@@ -293,11 +294,13 @@ fn what_is_wrong_is_told_and_the_next_page_is_looked_at_anew() {
     other["found"].as_array_mut().unwrap().remove(0);
     p.key(KeyCode::Tab);
     next(&mut p, json!({"state": "ready", "page": other}));
-    p.has("this page is new: look at it again");
+    p.has("It corrected the page: read it again.");
+    p.has("enter to change the level");
     assert_eq!(p.page().at, Spot::Area(Area::Merge));
     // The level they had set is still theirs, and says so.
     p.has("you changed it here, from “ask about some”");
     p.quick(KeyCode::Tab);
+    p.has("you changed it");
     assert_eq!(p.quick(KeyCode::Enter), Action::None, "too soon");
     let body = yes(p.key(KeyCode::Enter));
     assert_eq!(body["shown"], other);
@@ -409,7 +412,23 @@ fn a_stage_says_what_its_name_may_not() {
         {"name": "tried", "group": "yours"},
         {"name": "merged", "group": "done", "check": "pr-merged"}]);
     let mut p = Page_::open(&ready(v), (120, 30));
-    p.has("your look (only visible; you, unless “Visible changes” lets it) → tried (you) → merged");
+    p.has("your look (only visible; unless “Visible changes” lets it) → tried (you) → merged");
+    // A name says nothing about who passes it.
+    let mut v = page();
+    v["stages"] = json!([
+        {"name": "your look", "group": "moving", "check": "pr-checks"},
+        {"name": "seen", "group": "yours", "area": "look", "words": true}]);
+    let mut p = Page_::open(&ready(v), (120, 30));
+    p.has("your look (passes without you) → seen (you, also by what you write, unless “Visible changes” lets it)");
+}
+
+#[test]
+fn the_first_page_comes_while_they_look_on() {
+    let mut p = Page_::open(&list(json!({"state": "reading"})), (80, 24));
+    p.has("It reads the project, and changes nothing.");
+    next(&mut p, json!({"state": "ready", "page": page()}));
+    p.has("1. Approve and start");
+    p.hasnt("read it again");
 }
 
 /// Long words, many things, and nothing at all.
@@ -490,12 +509,12 @@ fn shots() {
         q.app.setup_told(
             "l1",
             &ask,
-            Err(refused(400, "there is no page that waits for a yes")),
+            Err(refused(400, "this page was approved or replaced meanwhile")),
             q.now,
         );
         take(&f, "It didn't go through", &mut q);
         let mut l = list(json!({"state": "reading"}));
-        l["messages"] = json!({"M1": {"text": "we never squash, and 188 is done since yesterday",
+        l["messages"] = json!({"M1": {"text": "we never squash, and 188 is done since yesterday: the coupon was wrong, not the code",
             "at": NOW, "source": "pressed", "of_page": true}});
         l["rev"] = json!(6);
         p.app.setup_told("l1", &ask, Ok(6), p.now);

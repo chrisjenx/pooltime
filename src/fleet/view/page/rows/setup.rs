@@ -7,7 +7,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::super::super::model::{plain, wrap};
 use super::super::super::ui::{grey, AMBER};
-use super::super::setup::{How, Pick, Proposed};
+use super::super::setup::{said_of, How, Pick, Proposed};
 use super::super::{Fold, Spot};
 use super::decides::{fill, level, AREA, LEVEL};
 use super::{bold, ends, link_of, width, Builder, Row};
@@ -56,12 +56,20 @@ fn beside(s: &Stage) -> String {
         let kinds: Vec<_> = s.kinds.iter().map(|k| plain(k)).collect();
         out.push(format!("only {}", kinds.join(", ")));
     }
-    if s.group == Group::Yours {
-        out.push(match s.area {
-            None => "you".into(),
-            Some(a) => format!("you, unless “{}” lets it", a.name()),
-        });
+    // `your look` says whose it is, where that is so.
+    let named = s.name.to_lowercase().starts_with("you");
+    let mut whose: Vec<String> = Vec::new();
+    match s.group {
+        Group::Yours if !named => whose.push("you".into()),
+        Group::Yours => {}
+        _ if named => whose.push("passes without you".into()),
+        _ => {}
     }
+    if s.words {
+        whose.push("also by what you write".into());
+    }
+    whose.extend(s.area.map(|a| format!("unless “{}” lets it", a.name())));
+    out.extend(Some(whose.join(", ")).filter(|t| !t.is_empty()));
     match out.is_empty() {
         true => String::new(),
         false => format!(" ({})", out.join("; ")),
@@ -108,13 +116,7 @@ impl Builder<'_> {
     fn whole_page(&mut self, its: &Proposed, folds: bool) {
         self.stages(its);
         self.gap();
-        let from = match its.levels.iter().any(|p| !p.why.is_empty() && !p.kept) {
-            true if self.is_wide() => {
-                "set from how you worked · when two apply, the stricter counts"
-            }
-            true => "set from how you worked",
-            false => "when two apply, the stricter counts",
-        };
+        let from = "when two of these apply, the stricter counts";
         self.titled("How much it decides by itself", from);
         for p in &its.levels {
             self.pick(p);
@@ -200,9 +202,8 @@ impl Builder<'_> {
         p.suggests.as_ref().map(|s| s.level).filter(|l| *l > is)
     }
 
-    fn does(&self, a: Area, l: Level, brief: bool) -> String {
-        let o = self.read.does(a, l);
-        plain(o.map_or("", |o| if brief { &o.brief } else { &o.does }))
+    fn does(&self, a: Area, l: Level) -> String {
+        plain(self.read.does(a, l).map_or("", |o| &o.brief))
     }
 
     /// What stands under an area: beside a wide window's levels only why, else all about it.
@@ -220,7 +221,7 @@ impl Builder<'_> {
         if self.is_wide() {
             b.text(&why, TEXT, grey(), spot());
         } else {
-            let does = self.does(p.area, self.page.level_now(p).0, false);
+            let does = self.does(p.area, self.page.level_now(p).0);
             b.text(&does, 4, grey(), spot());
             b.text(&why, 4, grey(), spot());
         }
@@ -236,14 +237,20 @@ impl Builder<'_> {
         let left = fill(vec![self.lead(&spot, 0, 2), name], 2 + AREA);
         let mut left = [left, fill(level(is), LEVEL)].concat();
         if self.is_wide() {
-            left.push(Span::styled(self.does(p.area, is, true), grey()));
+            left.push(Span::styled(self.does(p.area, is), grey()));
         }
-        if let Some(l) = self.suggests(p) {
+        if let Some(l) = self
+            .suggests(p)
+            .filter(|_| self.is_wide() || !self.page.level_now(p).1)
+        {
             let gap = if self.is_wide() { "   " } else { "" };
             let text = Span::styled(format!("{gap}✦ it suggests “{}”", l.name()), grey());
             if width(&left) + text.width() <= self.width {
                 left.push(text);
             }
+        }
+        if self.page.level_now(p).1 && !self.is_wide() && !self.on(&spot) {
+            left.push(Span::styled("you changed it", grey()));
         }
         self.push(left, Some(spot.clone()));
         if self.is_wide() || self.on(&spot) {
@@ -290,11 +297,14 @@ impl Builder<'_> {
         let col = indent + col.filter(|c| *c > 0).map_or(0, |c| c + 2);
         let longest = its.found.iter().map(|f| f.title.width()).max();
         let beside = col + longest.unwrap_or(0) + 3;
+        let words = its.found.iter().map(|f| plain(&f.words).width()).max();
+        // All of them in one way.
+        let one = beside + words.unwrap_or(0) <= self.width;
         for f in &its.found {
             let (title, words) = (plain(&f.title), plain(&f.words));
             let lead = format!("{}{}", " ".repeat(indent), number(&f.link));
             let lead = fill(vec![Span::styled(lead, grey())], col);
-            if beside + words.width() <= self.width {
+            if one {
                 let left = fill([lead, vec![Span::raw(title)]].concat(), beside);
                 let line = [left, vec![Span::styled(words, grey())]].concat();
                 self.push(line, spot.clone());
@@ -432,7 +442,7 @@ impl Builder<'_> {
                 b.one_level(area, i + 1, o);
             }
             let note = match area {
-                Area::Money => Some("To let it spend, set a limit on its page once it works."),
+                Area::Money => Some("To let it spend, set a limit on its page after you approve."),
                 a => b.read.notes.get(&a).map(String::as_str),
             };
             if let Some(n) = note {
@@ -454,16 +464,14 @@ impl Builder<'_> {
     /// While there is no page to approve.
     pub(in super::super) fn setup_reads(mut self, how: &How) -> Vec<Row> {
         let amber = Style::new().fg(AMBER);
-        let of_page = |m: &&crate::fleet::list::Message| {
-            m.sorted_at.is_none() && m.more.get("of_page") == Some(&true.into())
-        };
-        let said = self.read.whole.messages.values().rfind(of_page);
-        let said = said.map(|m| plain(&m.text));
-        let stays = "You can leave: it goes on, and this page is there when you open it again.";
+        let said = said_of(self.read).map(plain);
+        let stays = "You can leave: it goes on, and the page is here when you come back.";
         match how {
             How::Reading(why) => {
                 let text = match said {
-                    Some(_) => "It looks at what you wrote, and corrects the page. That takes a few minutes.",
+                    Some(_) => {
+                        "It corrects the page from what you wrote. That takes a few minutes."
+                    }
                     None => "It reads the project, and changes nothing. That takes a few minutes.",
                 };
                 self.text(text, 0, Style::new(), None);

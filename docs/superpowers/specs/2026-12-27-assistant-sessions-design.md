@@ -892,6 +892,9 @@ row only says that the machine is offline.
 - The same page is there later, to change anything on it, with what the assistant used of the plan this week.
 - On the phone the button first goes to the levels, if they weren't on the screen yet, and approves only then.
 
+**Built** (31 December, pictures 4, 4b and 5): [as it is in the terminal](assets/2026-12-30-assistant-setup/built). The words of the levels are
+those of the assistant's own page, and what was found says beside its title what would be put on the list.
+
 ### How much it decides
 
 Ids are for the server; the words are what people see. A level that isn't described is not offered.

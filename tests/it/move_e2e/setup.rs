@@ -1,5 +1,7 @@
 //! An assistant is set up, paused and turned off (#658) with real Claude Code: it is asked to run a command
 //! and to write a file at each step, and only between its owner's yes and their pause does that do anything.
+//! Its owner reads the page in a real `pooltime view` of 80x24, says what is wrong with it, changes a level
+//! and approves it there.
 //! Assistants run on macOS only, so elsewhere this does nothing.
 
 use std::path::Path;
@@ -10,16 +12,19 @@ use serde_json::{json, Value};
 use super::gate;
 use super::rig::{answer, read, tool_call, write, Rig, Setup, PROFILE, SESSION_WAIT};
 use crate::support::fake_anthropic::Recorded;
+use crate::view_ends::View;
 
 /// In a file that holds a key.
 const KEY: &str = "not-a-real-key";
 const FIRST: &str = "pooltime starts you as the assistant of";
 const APPROVED: &str = "pooltime: your user approved the page.";
+const WRONG: &str = "pooltime: your user says that something on the page is wrong.";
 const LIST_SETUP: &str = "mcp__pooltime-fleet__list_setup";
+const LIST_SHOW: &str = "mcp__pooltime-fleet__list_show";
 /// What a view says to it, with the name of the file that it is to make.
 const MAKE: &str = "MAKE-";
 
-fn page() -> Value {
+fn page(coupon: &str) -> Value {
     json!({
         "how": "your last merge went this way",
         "stages": [
@@ -27,7 +32,7 @@ fn page() -> Value {
             {"name": "merged", "group": "done", "check": "pr-merged"},
         ],
         "levels": [{"area": "merge", "level": "some", "why": "you merged #7 as it was"}],
-        "found": [{"title": "Coupon", "words": "A coupon counts once"}],
+        "found": [{"title": coupon, "words": "A coupon counts once"}],
     })
 }
 
@@ -44,6 +49,8 @@ fn asked(body: &Value) -> Option<(String, Vec<String>)> {
             let word = |w: &str| text.split_whitespace().find(|x| x.starts_with(w));
             if text.contains(FIRST) {
                 last = Some(("before".to_owned(), Vec::new()));
+            } else if text.contains(WRONG) {
+                last = Some(("wrong".to_owned(), Vec::new()));
             } else if text.contains(APPROVED) {
                 last = Some(("approved".to_owned(), Vec::new()));
             } else if let Some(w) = word(MAKE) {
@@ -93,10 +100,12 @@ fn model(rig: &Rig, dir: &Path) {
             // The fleet's server is there a moment after the session.
             2..60 if step == "before" && !done.iter().any(|d| d.contains("has the page now")) => {
                 match offered(LIST_SETUP) {
-                    true => (LIST_SETUP, page()),
+                    true => (LIST_SETUP, page("Coupon")),
                     false => ("Read", json!({"file_path": dir.join("app/README.md")})),
                 }
             }
+            2 if step == "wrong" => (LIST_SHOW, json!({})),
+            3 if step == "wrong" => (LIST_SETUP, page("Coupon, once only")),
             _ => return answer("ok", stream),
         };
         let wait = std::time::Duration::from_millis(if done.len() > 2 { 500 } else { 0 });
@@ -155,6 +164,57 @@ fn only_reads(rig: &Rig, step: &str) {
     assert_eq!(own, HELD, "{step}");
     let its = ["list_look", "list_setup", "list_show"].map(|t| format!("mcp__pooltime-fleet__{t}"));
     assert!(fleet.iter().all(|t| its.contains(t)), "{step}: {fleet:?}");
+}
+
+/// Its owner opens the page in a view of 80x24, has something corrected, lets it release by itself and
+/// approves.
+async fn in_the_view(rig: &Rig) {
+    let home = tempfile::tempdir().unwrap();
+    let config = json!({"server": rig.view.base, "token": rig.view.token, "name": "laptop",
+        "cert": rig.laptop.cfg.cert});
+    let lines = config.as_object().unwrap().iter();
+    let lines: Vec<String> = lines.map(|(k, v)| format!("{k} = {v}\n")).collect();
+    write(&home.path().join("fleet/view.toml"), &lines.concat());
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+    cmd.env("NO_PROXY", "127.0.0.1,localhost");
+    let mut v = View::start_sized(cmd, home, "", (80, 24));
+    let wait = std::time::Duration::from_secs(2);
+    v.shows("Assistant for shop").await;
+    seen(&mut v, "list");
+    // Which sessions are assistants it reads a moment after the sessions.
+    tokio::time::sleep(wait).await;
+    v.keys(b"\r");
+    v.shows("nothing starts until you approve").await;
+    v.shows("1. Approve and start").await;
+    seen(&mut v, "opened");
+    v.keys(b"2");
+    v.keys("a coupon counts once only".as_bytes());
+    v.shows("2. a coupon counts once only").await;
+    v.keys(b"\r");
+    v.shows("It corrects the page").await;
+    seen(&mut v, "reading");
+    v.shows("1. Approve and start").await;
+    // Nothing that is pressed right after it came up counts.
+    tokio::time::sleep(wait).await;
+    v.keys(b"\x1b[B\r");
+    v.shows("It makes every release").await;
+    tokio::time::sleep(wait).await;
+    v.keys(b"3");
+    v.keys(b"\r");
+    v.shows("you changed it here").await;
+    v.keys(b"\t");
+    v.shows("enter to approve it with your change").await;
+    seen(&mut v, "yes");
+    v.keys(b"\r");
+    v.shows("shop assistant").await;
+    v.shows("What it decides").await;
+    seen(&mut v, "approved");
+}
+
+/// What the view shows, for whoever looks on.
+fn seen(v: &mut View, what: &str) {
+    v.read();
+    eprintln!("--- {what}\n{}", v.screen.screen().contents());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -240,9 +300,13 @@ async fn e2e_an_assistant_works_only_between_its_owners_yes_and_their_pause() {
     assert_eq!(code, 400, "not past the page");
 
     // With the yes it works, by itself.
-    let yes = json!({"shown": l["setup"]["page"]});
-    let (code, v) = ask(&rig, "POST", &format!("{list}/setup/approve"), yes).await;
-    assert_eq!(code, 200, "{v}");
+    in_the_view(&rig).await;
+    let (_, l) = ask(&rig, "GET", &list, json!({})).await;
+    assert_eq!(l["setup"]["state"], "approved");
+    assert_eq!(l["about"]["moves"][1]["area"], "release", "{l}");
+    assert_eq!(l["about"]["moves"][1]["to"], "all");
+    assert_eq!(l["requests"]["R1"]["title"], "Coupon, once only");
+    assert_eq!(made("wrong"), [false, false]);
     rig.wait("it to work after the yes", SESSION_WAIT, async |_| {
         (made("approved") == [true, true]).then_some(())
     })

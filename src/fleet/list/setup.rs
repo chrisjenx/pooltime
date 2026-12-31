@@ -330,7 +330,7 @@ impl Whole {
             .as_mut()
             .filter(|s| s.open_page().is_some())
         else {
-            return refuse("there is no page that waits for a yes");
+            return refuse("this page was approved or replaced meanwhile");
         };
         s.wrong_at = Some(now);
         let mut more = Map::new();
@@ -395,7 +395,7 @@ impl Whole {
     /// seen to it that they were shown just [`Whole::page`]. Only here does the assistant get to work.
     pub fn approve_page(&mut self, chosen: &[Chosen], view: &str, now: u64) -> Done {
         let (Some(shown), true) = (self.page(), self.is_set_up_now()) else {
-            return refuse("there is no page that waits for a yes");
+            return refuse("this page was approved or replaced meanwhile");
         };
         let setup = self.about.setup.as_ref().expect("it has a page");
         let page = setup.page.clone().expect("it has a page");

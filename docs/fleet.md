@@ -3412,6 +3412,22 @@ from. Everything else starts at *ask me*; you can set any level on the page, but
 `GET /fleet/v1/lists/{id}` says how far it is in `setup`: `state` is `reading`, `ready` (with the `page`), `failed` (with `why`; start again with
 `again`) or `approved`. Your yes to just that page sets its levels and stages, files what it found, turns it on and starts it again with all its tools.
 
+**You read and approve that page in `pooltime view`**: `Enter` on the assistant opens it, until you said yes. It says how work gets done, how
+much the assistant decides, what it found and which sessions it watches. In a small window the last two are one row each, which `Enter` unfolds.
+
+| Key | Does |
+|---|---|
+| `↑`/`↓` | move; the wheel and `PgUp`/`PgDn` scroll |
+| `Enter` on an area | shows its levels, with what each means; a number or `↑`/`↓`, then `Enter`, sets one. It counts with your yes |
+| `Tab` | goes to the answers, and back |
+| `1`, then `Enter` | approves the page with the levels you changed. Then the assistant starts, and its own page opens |
+| `2`, your words, then `Enter` | says what is wrong; the assistant corrects the page and shows it again. The levels you changed stay |
+| `Esc` | goes back to your sessions. The page stays, and so does what you changed and wrote |
+
+A yes counts only for what was on your screen: not within 1.5 seconds after the page came up or changed, not before all of the stages and
+levels were in view, and not for a page that was changed meanwhile. A page with something on it that this pooltime doesn't know can't be approved
+from it: update it first.
+
 - **Paused**, it can only read again, on its machine and by the server, and the server removes none of its finished sessions. Turned on, it goes
   on with its conversation.
 - **Turned off before your yes**, its session goes, and the list too if it was made for it.

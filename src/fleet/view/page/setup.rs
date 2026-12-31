@@ -25,7 +25,7 @@ use super::rows::{ends, Builder, Row};
 use super::{Do, Page, Spot, SAID_FOR, TOO_SOON};
 use crate::fleet::list::levels::{Area, Level};
 use crate::fleet::list::setup::{Found, Seen};
-use crate::fleet::list::{Running, Stage, MAX_TEXT};
+use crate::fleet::list::{Message, Running, Stage, MAX_TEXT};
 use crate::fleet::retry;
 
 /// How often a set-up is looked at whose state can change without the list.
@@ -122,6 +122,8 @@ pub(super) struct State {
     read_all: Cell<bool>,
     /// Something they said is on its way, or in the list of that `rev`.
     sent: Option<Option<u64>>,
+    /// The page is another than the one they saw before.
+    anew: Option<&'static str>,
     /// When it was last read.
     at: Option<Instant>,
 }
@@ -180,6 +182,14 @@ fn setting_up(read: &Read) -> Option<&How> {
     let how = read.setup.as_ref()?;
     let on = read.whole.about.running == Running::SettingUp;
     (on && !matches!(how, How::Approved(_))).then_some(how)
+}
+
+/// What the owner said is wrong with the page, as long as no other came.
+pub(super) fn said_of(read: &Read) -> Option<&str> {
+    let of_page =
+        |m: &&Message| m.sorted_at.is_none() && m.more.get("of_page") == Some(&json!(true));
+    let all = read.whole.messages.values();
+    all.rev().find(of_page).map(|m| m.text.as_str())
 }
 
 impl Page {
@@ -390,6 +400,7 @@ impl Page {
             return all(&["on its way… · esc to go back"]);
         }
         match &self.at {
+            Spot::Level(a, _) if self.can_pick(*a).len() < 2 => all(&["esc to close"]),
             Spot::Level(..) => all(&["↑/↓ to choose · enter to set · esc to cancel"]),
             Spot::Fold(f) => {
                 let does = match self.unfolded.contains(f) {
@@ -461,10 +472,15 @@ impl App {
         let rev = read.rev;
         p.words.setup.chosen = chosen;
         if before.as_ref() != Some(&how) {
+            let corrected = was.is_some_and(|r| said_of(r).is_some());
             p.setup_anew(now);
-            if let (Some(How::Reading(_) | How::Ready(_)), How::Ready(_)) = (&before, &how) {
-                p.note("this page is new: look at it again", now);
-            }
+            p.setup.anew = match (&before, &how) {
+                (Some(How::Reading(_)), How::Ready(_)) if corrected => {
+                    Some("It corrected the page: read it again.")
+                }
+                (Some(How::Ready(_)), How::Ready(_)) => Some("The page changed: read it again."),
+                _ => None,
+            };
         } else if matches!(p.setup.sent, Some(Some(sent)) if sent <= rev) {
             p.setup.sent = None;
         }
@@ -569,7 +585,7 @@ impl App {
             p.words.setup.wrong.clear();
             return Action::None;
         }
-        (p.note, p.words.failed) = (None, None);
+        (p.note, p.words.failed, p.setup.anew) = (None, None, None);
         if key.code == KeyCode::Esc {
             if typed {
                 p.go(Spot::Area(Area::Merge));
@@ -670,7 +686,13 @@ pub(super) fn layout(
     let inner = width.saturating_sub(2 * side);
     let builder = |room: usize| Builder::new(app, page, read, (inner, room, height), now, at);
 
-    let failed = failed(page, inner);
+    let mut failed = failed(page, inner);
+    if let Some(text) = page.setup.anew.filter(|_| failed.is_empty()) {
+        failed.push(Line::styled(
+            format!("  {text}"),
+            Style::new().fg(Color::White),
+        ));
+    }
     let after = match how {
         How::Ready(_) if page.setup.open.is_none() => builder(0).setup_answers(),
         _ => Vec::new(),
@@ -693,6 +715,13 @@ pub(super) fn layout(
         let y = first.unwrap_or(0) as isize;
         page.view.anchor.replace(Some((page.at.clone(), y)));
     }
+    // The first part goes as a whole: what is left of it would say nothing.
+    let part = 1 + rows.iter().position(|r| r.line.width() == 0).unwrap_or(0);
+    let its = rows.iter().position(|r| r.spot.as_ref() == Some(&page.at));
+    let cut = top > 0 && top < part && !facts.is_empty();
+    if cut && !page.view.loose.get() && its.is_none_or(|i| i >= part) {
+        top = part;
+    }
     let shown = (top, (top + room).min(rows.len()));
 
     let more = |n: usize, sign: &str| match n {
@@ -712,8 +741,7 @@ pub(super) fn layout(
     all.extend(rows[shown.0..shown.1].iter().cloned());
     all.push(Row::plain(more(rows.len() - shown.1, "↓")));
     if !after.is_empty() {
-        let red = |l: Line<'static>| Row::plain(l.style(Style::new().fg(RED)));
-        all.extend(failed.into_iter().map(red));
+        all.extend(failed.into_iter().map(Row::plain));
         all.extend(after.iter().cloned());
         all.push(blank());
     } else {
@@ -768,7 +796,7 @@ fn head(read: &Read, how: &How, width: usize) -> Line<'static> {
         false => format!("Assistant for {title}"),
     };
     let says = match how {
-        How::Newer => "",
+        How::Newer | How::Failed(_) => "",
         _ if width < 54 => "not approved yet",
         _ => "nothing starts until you approve",
     };
