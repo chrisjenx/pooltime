@@ -154,7 +154,11 @@ pub fn open(
         }
         SourceKind::View => {
             let cfg = ViewConfig::load(&fleet_dir)?;
-            Arc::new(FleetSource::new(Client::new(&cfg)?, "view", machine))
+            Arc::new(FleetSource::new(
+                Client::new(&cfg)?.passing_on("plugin"),
+                "view",
+                machine,
+            ))
         }
         SourceKind::Local | SourceKind::Auto => {
             Arc::new(LocalSource::new(LocalSetup::detect(&fleet_dir)))

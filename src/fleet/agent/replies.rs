@@ -26,9 +26,12 @@ use crate::fleet::claude::peek;
 use crate::fleet::claude::reply::{Service, Target, REPLY_UNSURE};
 use crate::fleet::claude::unwritten;
 use crate::fleet::claude::ClaudeCli;
-use crate::fleet::dialog::{self, DialogAnswer};
+use crate::fleet::dialog::{self, DialogAnswer, Said, Shown};
 use crate::fleet::plan;
-use crate::fleet::proto::{CommandResult, PastedImage, ANSWERED_FIRST, ANSWER_UNSURE, NO_HOOK};
+use crate::fleet::proto::{
+    CommandResult, PastedImage, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, MOVED_ON, NOT_AS_SHOWN,
+    NO_HOOK,
+};
 use crate::fleet::proto::{AT_PROMPT, ONLY_THERE};
 use crate::fsutil::{atomic_write, FileLock};
 use crate::util::{now_ms, random_hex};
@@ -178,6 +181,15 @@ impl Replies {
                 })
             })
             .collect()
+    }
+
+    /// When the last reply that `session` may have been given for a dialog that `is` it ended, as far as
+    /// that is known, whatever its id: its own sender may not know that it was the same. Blocking.
+    fn may_have(&self, session: &str, is: impl Fn(&str) -> bool) -> Option<u64> {
+        let all = self.read().into_values();
+        all.filter(|t| t.given && t.session == session && t.named.as_deref().is_some_and(&is))
+            .map(|t| t.ended.unwrap_or(t.last))
+            .max()
     }
 
     /// Blocking.
@@ -360,7 +372,7 @@ impl Outgoing<'_> {
                 self.session,
                 &transcript,
                 &id,
-                &answers,
+                &answers[..],
                 self.images,
                 (&self.image_dir, Some(by)),
             )
@@ -592,7 +604,13 @@ pub struct Answers<'a> {
     pub image_dir: PathBuf,
     /// As the command's.
     pub one_text: bool,
+    /// As the command's.
+    pub shown: Option<&'a [Shown]>,
 }
+
+/// How long after a try whose end nobody knows a dialog that is seen open may still take that one's
+/// answer. For one that isn't seen it is [`DOUBT_MS`].
+const MAY_STILL_TAKE_MS: u64 = 60_000;
 
 /// How long the background service may take over the text of an answer: with what the hook and the
 /// session are waited for, less than the server waits for all of it.
@@ -660,6 +678,103 @@ impl Answers<'_> {
         r
     }
 
+    /// The owner's answers to just what they were [`shown`](Answers::shown): to the hook that waits
+    /// beside the dialog, or nowhere. Compared on every try; only this dialog's own note that they are
+    /// in spares it.
+    async fn as_shown(&self, book: &Replies, key: &str, tried_ago: Option<u64>) -> CommandResult {
+        let now = now_ms();
+        let known = book.get(key);
+        if let Some(t) = &known {
+            if t.session != self.session || t.named.as_deref() != Some(self.dialog) {
+                return CommandResult::err(format!("{BAD_ANSWER}: its id is another reply's"));
+            }
+            if t.sent.is_some() {
+                return CommandResult {
+                    ok: true,
+                    ..CommandResult::default()
+                };
+            }
+        }
+        let given = known.as_ref().is_some_and(|t| t.given);
+        let transcript = self.cli.transcript_file(self.session, None).await.ok();
+        let rows = match &transcript {
+            Some(t) => dialogs::read(t).await,
+            None => None,
+        };
+        let real = |id: &str| rows.as_ref().map_or(id, |r| r.real(id)).to_owned();
+        let own = real(self.dialog);
+        let doubt = book.may_have(self.session, |id| real(id) == own);
+        let within = |t: Option<u64>, ms: u64| t.is_some_and(|t| now < t.saturating_add(ms));
+        // Nobody can see whether the dialog has an answer.
+        let unseen = || match doubt.or(tried_ago.map(|ago| now.saturating_sub(ago))) {
+            None => CommandResult::err(NO_HOOK),
+            t if within(t, DOUBT_MS) => CommandResult::err(ANSWER_UNSURE),
+            Some(_) => CommandResult::err(MOVED_ON),
+        };
+        let Some(transcript) = transcript else {
+            return unseen();
+        };
+        let may_have = doubt.is_some() || tried_ago.is_some();
+        let ended = known.as_ref().and_then(|t| t.ended.or(Some(t.last)));
+        let mut tried = known.unwrap_or_else(|| Tried::new(key, self.session, "", now));
+        (tried.last, tried.ended, tried.given) = (now, None, true);
+        tried.named = Some(self.dialog.to_owned());
+        if let Err(e) = book.put(key, tried.clone()) {
+            tracing::warn!("{e:#}");
+            return CommandResult::err(match may_have {
+                true => ANSWER_UNSURE.to_owned(),
+                false => format!("{e:#}"),
+            });
+        }
+        let said = Said {
+            answers: self.answers,
+            shown: self.shown,
+        };
+        let to = (self.image_dir.as_path(), Some(key));
+        let answer = self
+            .dialogs
+            .answer(self.session, &transcript, self.dialog, said, &[], to);
+        let mut r = answer.await;
+        let unsure = r.error.as_deref() == Some(ANSWER_UNSURE);
+        // Of this try, if its end isn't known: one that only can't tell about another doesn't put it off.
+        let over = match unsure {
+            true => Some(now_ms()),
+            false => ended.filter(|_| given).or_else(|| Some(now_ms())),
+        };
+        match r.error.as_deref() {
+            Some(NO_HOOK) if may_have => {
+                // It surely isn't in only where the dialog is seen to wait still, for a while.
+                let rows = dialogs::read(&transcript).await;
+                let waits = match rows {
+                    Some(rows) => {
+                        dialogs::is_open(&transcript, &rows, rows.real(self.dialog)).await
+                    }
+                    None => None,
+                };
+                if waits != Some(true) {
+                    r = unseen();
+                } else if within(doubt, MAY_STILL_TAKE_MS) {
+                    r = CommandResult::err(ANSWER_UNSURE);
+                }
+            }
+            Some(e) if e.starts_with(NOT_AS_SHOWN) && within(doubt, MAY_STILL_TAKE_MS) => {
+                r = CommandResult::err(ANSWER_UNSURE);
+            }
+            Some(e) if e.contains(MOVED_ON) && within(doubt, DOUBT_MS) => {
+                r = CommandResult::err(ANSWER_UNSURE);
+            }
+            _ => {}
+        }
+        if r.ok {
+            (tried.sent, tried.dialog) = (Some(now_ms()), Some(self.dialog.to_owned()));
+        } else {
+            tried.ended = over;
+            tried.given = given || unsure;
+        }
+        book.note(key, tried);
+        r
+    }
+
     /// What there is to say when the dialog's text went already, or may have.
     async fn after(&self, before: &Tried, transcript: &Path) -> CommandResult {
         let rows = dialogs::read(transcript).await.unwrap_or_default();
@@ -667,7 +782,8 @@ impl Answers<'_> {
             return CommandResult::err(ANSWER_UNSURE);
         };
         let shown = peek::questions(&serde_json::json!({"questions": done.raw}));
-        match done.took(&dialog::as_text(&shown, self.answers)) {
+        let answers = Said::from(self.answers).of(&done.raw, &shown);
+        match done.took(&dialog::as_text(&shown, &answers.unwrap_or_default())) {
             true => CommandResult {
                 ok: true,
                 ..CommandResult::default()
@@ -684,12 +800,13 @@ impl Answers<'_> {
         let rows = dialogs::read(transcript).await?;
         let raw = dialogs::raw_of(transcript, rows, self.dialog).await?;
         let shown = peek::questions(&serde_json::json!({"questions": raw}));
-        dialog::given(&raw, &shown, self.answers).ok()?;
-        let text = dialog::as_text(&shown, self.answers);
+        let answers = Said::from(self.answers).of(&raw, &shown).ok()?;
+        dialog::given(&raw, &shown, &answers).ok()?;
+        let text = dialog::as_text(&shown, &answers);
         let whole = shown.len() == 1
             && raw.as_array().is_some_and(|q| q.len() == 1)
             && self.images.is_empty()
-            && !dialog::picks_hidden(self.answers);
+            && !dialog::picks_hidden(&answers);
         (whole && !slash_command(&text)).then_some(text)
     }
 
@@ -707,6 +824,12 @@ impl Answers<'_> {
         let Ok(_turn) = tokio::time::timeout(REPLY_DEADLINE, book.turn(key)).await else {
             return CommandResult::err(ANSWER_UNSURE);
         };
+        if self.shown.is_some() {
+            return match id {
+                Some(id) => self.as_shown(&book, id, tried_ago).await,
+                None => CommandResult::err(format!("{BAD_ANSWER}: it has no id")),
+            };
+        }
         if self.one_text && id.is_none() {
             return self.hook_or_text(&book, key).await;
         }
@@ -1007,6 +1130,7 @@ mod tests {
                 images: &[],
                 image_dir: self.fleet.path().join("img"),
                 one_text: false,
+                shown: None,
             };
             all.deliver(self.fleet.path(), id, before.map(|(ago, _)| ago))
                 .await
@@ -1512,6 +1636,7 @@ mod tests {
                 images,
                 image_dir: self.fleet.path().join("img"),
                 one_text: true,
+                shown: None,
             };
             all.deliver(self.fleet.path(), None, None).await
         }
@@ -1640,6 +1765,7 @@ mod tests {
                 images: &[],
                 image_dir: s.fleet.path().join("img"),
                 one_text: true,
+                shown: None,
             };
             all.deliver(s.fleet.path(), None, None).await
         };
@@ -2192,5 +2318,263 @@ mod tests {
         std::fs::remove_file(&s.rig.transcript).unwrap();
         let r = s.answers(Some("a"), &[("Which color?", "Red")]).await;
         assert_eq!(r.error.as_deref(), Some(NO_HOOK));
+    }
+
+    impl Session {
+        /// The owner's answer `label` to `question`, which they were shown as this machine has it.
+        async fn as_seen(
+            &self,
+            (id, dialog): (&str, &str),
+            question: &Value,
+            label: &str,
+            tried_ago: Option<u64>,
+        ) -> CommandResult {
+            let shown: Vec<Shown> = vec![serde_json::from_value(question.clone()).unwrap()];
+            let answers = [DialogAnswer {
+                question: shown[0].question.clone(),
+                picked: vec![label.into()],
+                ..DialogAnswer::default()
+            }];
+            let all = Answers {
+                cli: &self.cli,
+                text: None,
+                dialogs: self.rig.profiles.dialogs(),
+                session: &self.rig.sid,
+                dialog,
+                answers: &answers,
+                images: &[],
+                image_dir: self.fleet.path().join("img"),
+                one_text: false,
+                shown: Some(&shown),
+            };
+            all.deliver(self.fleet.path(), Some(id), tried_ago).await
+        }
+    }
+
+    fn is(r: &CommandResult, why: &str) -> bool {
+        r.error.as_deref().is_some_and(|e| e.starts_with(why))
+    }
+
+    #[tokio::test]
+    async fn what_was_shown_goes_into_the_dialog_that_asks_it_and_once() {
+        let s = Session::new().await;
+        s.needs(AT_IT);
+        let c = s.asks(json!([color()])).await;
+        let session = async {
+            let got: Value = serde_json::from_str(&heard(c).await).unwrap();
+            s.answered(got["answers"].clone());
+        };
+        let at = ("a", "t1");
+        let q = color();
+        let (r, ()) = tokio::join!(s.as_seen(at, &q, "Blue", None), session);
+        assert!(r.ok, "{r:?}");
+        // Again, and without a note of it.
+        assert!(s.as_seen(at, &q, "Blue", Some(9)).await.ok);
+        assert!(s.as_seen(("b", "t1"), &q, "Blue", Some(9)).await.ok);
+        // Another answer, and its id for another dialog: that note says nothing of it.
+        assert!(is(
+            &s.as_seen(("c", "t1"), &q, "Red", None).await,
+            ANSWERED_FIRST
+        ));
+        s.rig.asks("t2", json!([color()]));
+        assert!(is(
+            &s.as_seen(("a", "t2"), &q, "Blue", None).await,
+            BAD_ANSWER
+        ));
+        assert!(s.sent().is_empty());
+    }
+
+    /// Whatever the sender says of an earlier try, and with a hook that would take it.
+    #[tokio::test]
+    async fn other_words_than_were_shown_are_refused_on_every_try() {
+        use crate::fleet::proto::NOT_AS_SHOWN;
+        let s = Session::new().await;
+        s.needs(AT_IT);
+        let c = s.asks(json!([color()])).await;
+        let mut other = color();
+        other["options"][0]["description"] = json!("Something it doesn't say");
+        for ago in [None, Some(5), Some(500_000)] {
+            let r = s.as_seen(("a", "t1"), &other, "Blue", ago).await;
+            assert!(is(&r, NOT_AS_SHOWN), "{ago:?}: {r:?}");
+        }
+        // The hook still waits, for the right one.
+        let session = async {
+            let got: Value = serde_json::from_str(&heard(c).await).unwrap();
+            s.answered(got["answers"].clone());
+        };
+        let q = color();
+        let (r, ()) = tokio::join!(s.as_seen(("b", "t1"), &q, "Blue", None), session);
+        assert!(r.ok && s.sent().is_empty(), "{r:?}");
+    }
+
+    /// Never as a text, though the dialog has one question; and unsure where it may be in.
+    #[tokio::test]
+    async fn without_a_hook_what_was_shown_goes_nowhere() {
+        let s = Session::new().await;
+        s.needs(AT_IT);
+        s.rig.asks("t1", json!([color()]));
+        let q = color();
+        assert!(is(&s.as_seen(("a", "t1"), &q, "Blue", None).await, NO_HOOK));
+        // It waits still, so nothing of an earlier try is in.
+        assert!(is(
+            &s.as_seen(("a", "t1"), &q, "Blue", Some(9)).await,
+            NO_HOOK
+        ));
+        // But for one that a hook took just now.
+        let book = Replies::new(s.fleet.path());
+        let noted = |ago: u64| {
+            let mut t = Tried::new("b", &s.rig.sid, "", now_ms() - ago);
+            (t.given, t.named, t.ended) = (true, Some("t1".into()), Some(now_ms() - ago));
+            book.put("b", t).unwrap();
+        };
+        noted(5_000);
+        for _ in 0..2 {
+            let r = s.as_seen(("b", "t1"), &q, "Blue", Some(9)).await;
+            assert!(is(&r, ANSWER_UNSURE), "{r:?}");
+        }
+        let ended = book.get("b").unwrap().ended.unwrap();
+        assert!(now_ms() - ended >= 5_000, "asking doesn't put it off");
+        noted(MAY_STILL_TAKE_MS + 1);
+        assert!(is(
+            &s.as_seen(("b", "t1"), &q, "Blue", Some(9)).await,
+            NO_HOOK
+        ));
+        assert!(s.sent().is_empty());
+    }
+
+    impl Session {
+        /// Notes that reply `id` was given to `dialog` this long ago, with an end nobody knows.
+        fn may_have(&self, id: &str, dialog: &str, ago: u64) {
+            let mut t = Tried::new(id, &self.rig.sid, "", now_ms() - ago);
+            (t.given, t.named, t.ended) = (true, Some(dialog.into()), Some(now_ms() - ago));
+            Replies::new(self.fleet.path()).put(id, t).unwrap();
+        }
+    }
+
+    /// The same press may come under another id, and what may have it is the dialog.
+    #[tokio::test]
+    async fn a_press_that_may_be_in_is_no_surer_under_another_id() {
+        use crate::fleet::proto::{MOVED_ON, NOT_AS_SHOWN};
+        let q = color();
+        let mut other = color();
+        other["options"][0]["description"] = json!("Something it doesn't say");
+        for (ago, open, gone) in [
+            (5_000, [ANSWER_UNSURE; 2], ANSWER_UNSURE),
+            (
+                MAY_STILL_TAKE_MS + 1,
+                [NO_HOOK, NOT_AS_SHOWN],
+                ANSWER_UNSURE,
+            ),
+            (DOUBT_MS + 1, [NO_HOOK, NOT_AS_SHOWN], MOVED_ON),
+        ] {
+            let s = Session::new().await;
+            s.needs(AT_IT);
+            s.rig.asks("t1", json!([color()]));
+            s.may_have("a", "t1", ago);
+            s.may_have("z", "t9", 1);
+            // No hook waits; then one does, beside a dialog that says something else.
+            for _ in 0..2 {
+                let r = s.as_seen(("b", "t1"), &q, "Blue", None).await;
+                assert!(is(&r, open[0]), "{ago}: {r:?}");
+            }
+            let mut input = s.rig.input();
+            input["tool_input"]["questions"] = json!([color()]);
+            let _c = s.rig.hook(&input).await;
+            until(|| s.rig.marked().as_deref() == Some("t1")).await;
+            for _ in 0..2 {
+                let r = s.as_seen(("c", "t1"), &other, "Blue", None).await;
+                assert!(is(&r, open[1]), "{ago}: {r:?}");
+            }
+            // One that isn't open, nor answered as far as can be seen.
+            s.may_have("d", "t7", ago);
+            for id in ["d", "e", "e"] {
+                let r = s.as_seen((id, "t7"), &q, "Blue", None).await;
+                assert!(is(&r, gone), "{ago} {id}: {r:?}");
+            }
+            // Nothing says that this one was ever given.
+            let r = s.as_seen(("f", "t8"), &q, "Blue", Some(5)).await;
+            assert!(is(&r, MOVED_ON), "{r:?}");
+        }
+    }
+
+    /// A stand-in's file says that the session goes on before the transcript has the answer.
+    #[tokio::test]
+    async fn an_answer_that_a_hook_just_took_is_not_too_late_for_a_dialog_not_written() {
+        let s = Session::new().await;
+        s.rig.waits_unwritten(&json!([color()]));
+        let mut input = s.rig.input();
+        input["tool_input"]["questions"] = json!([color()]);
+        let c = s.rig.hook(&input).await;
+        until(|| s.rig.marked().is_some()).await;
+        let id = s.rig.marked().unwrap();
+        assert!(unwritten::is_stand_in(&id));
+        let q = color();
+        let session = async {
+            heard(c).await;
+            let state = json!({"sessionId": s.rig.sid, "state": "working", "tempo": "active"});
+            std::fs::write(s.rig.state_file(), state.to_string()).unwrap();
+        };
+        let (first, ()) = tokio::join!(s.as_seen(("a", &id), &q, "Blue", None), session);
+        assert!(is(&first, ANSWER_UNSURE), "{first:?}");
+        for try_as in ["a", "b"] {
+            let r = s.as_seen((try_as, &id), &q, "Blue", Some(9)).await;
+            assert!(is(&r, ANSWER_UNSURE), "{try_as}: {r:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_words_never_count_as_the_answer_that_is_in_or_on_its_way() {
+        let mut other = color();
+        other["options"][0]["description"] = json!("Something it doesn't say");
+        let s = Session::new().await;
+        s.needs(AT_IT);
+        let c = s.asks(json!([color()])).await;
+        let q = color();
+        let session = async {
+            let got: Value = serde_json::from_str(&heard(c).await).unwrap();
+            // The hook has it, and the transcript doesn't yet.
+            let late = s.as_seen(("b", "t1"), &other, "Blue", None);
+            let write = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                s.answered(got["answers"].clone());
+            };
+            let (r, ()) = tokio::join!(late, write);
+            assert!(is(&r, ANSWER_UNSURE), "{r:?}");
+        };
+        let (r, ()) = tokio::join!(s.as_seen(("a", "t1"), &q, "Blue", None), session);
+        assert!(r.ok, "{r:?}");
+        let r = s.as_seen(("c", "t1"), &other, "Blue", None).await;
+        assert!(is(&r, ANSWERED_FIRST), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn without_a_transcript_nobody_says_that_nothing_arrived() {
+        use crate::fleet::proto::MOVED_ON;
+        use std::os::unix::fs::PermissionsExt;
+        for gone in [true, false] {
+            let s = Session::new().await;
+            s.needs(AT_IT);
+            s.rig.asks("t1", json!([color()]));
+            if gone {
+                std::fs::remove_file(&s.rig.transcript).unwrap();
+            } else {
+                let no = std::fs::Permissions::from_mode(0o000);
+                std::fs::set_permissions(&s.rig.transcript, no).unwrap();
+                if std::fs::File::open(&s.rig.transcript).is_ok() {
+                    continue; // root reads everything
+                }
+            }
+            let q = color();
+            let r = s.as_seen(("a", "t1"), &q, "Blue", None).await;
+            assert!(is(&r, NO_HOOK), "{gone}: {r:?}");
+            let r = s.as_seen(("b", "t1"), &q, "Blue", Some(9)).await;
+            assert!(is(&r, ANSWER_UNSURE), "{gone}: {r:?}");
+            s.may_have("c", "t1", 5_000);
+            let r = s.as_seen(("d", "t1"), &q, "Blue", None).await;
+            assert!(is(&r, ANSWER_UNSURE), "{gone}: {r:?}");
+            // And not for ever.
+            let r = s.as_seen(("e", "t2"), &q, "Blue", Some(DOUBT_MS + 1)).await;
+            assert!(is(&r, MOVED_ON), "{gone}: {r:?}");
+        }
     }
 }

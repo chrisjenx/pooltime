@@ -144,6 +144,13 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         eprintln!("{ASSISTANT_REMOVED}");
         return Ok(1);
     }
+    let inside = || std::env::var_os("CLAUDECODE").is_some_and(|v| !v.is_empty());
+    if matches!(args.cmd, Some(ViewCmd::Reply { .. })) && inside() {
+        anyhow::bail!(
+            "this sends the text as your own message, so it doesn't run inside a Claude Code \
+             session: run it in a terminal of your own (a session has SendMessage)"
+        );
+    }
     let dir = paths.fleet_dir();
     if let Some(ViewCmd::Join { code }) = args.cmd {
         let cfg = view::join(&dir, &code).await?;
@@ -211,7 +218,14 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
             | ViewCmd::Peek { .. }
             | ViewCmd::Stop { .. }
             | ViewCmd::Remove { .. }),
-        ) => return run_session(&Client::new(&cfg)?, args.profile.as_deref(), cmd).await,
+        ) => {
+            return run_session(
+                &Client::new(&cfg)?.passing_on("command"),
+                args.profile.as_deref(),
+                cmd,
+            )
+            .await
+        }
         cmd => cmd,
     };
     debug_assert!(cmd.is_none());

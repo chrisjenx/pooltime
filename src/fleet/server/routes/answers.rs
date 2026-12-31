@@ -7,11 +7,12 @@ use pooltime_plugin::{Peek, Question};
 use axum::http::StatusCode;
 
 use super::{ApiError, Shared};
+use crate::fleet::claude::peek::HIDDEN;
 use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::looks;
 use crate::fleet::proto::{
     Command, CommandResult, FleetSession, PastedImage, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER,
-    INTERRUPTED, MOVED_ON, NO_HOOK, STOPPED_FOR_MOVE,
+    INTERRUPTED, MOVED_ON, NOT_AS_SHOWN, NO_HOOK, STOPPED_FOR_MOVE,
 };
 use crate::fleet::server::registry::EnqueueError;
 use crate::fleet::server::CallError;
@@ -46,6 +47,20 @@ fn sayable(answers: &[DialogAnswer]) -> Result<(), ApiError> {
 
 /// The most of a question that a caller may have been shown.
 const MAX_SHOWN: usize = 2 * 1024;
+
+/// The one of `all` masked texts that `name` is the unmasked words of; itself where none or several
+/// are. Only the session's machine can tell whether the hidden part is the same.
+pub(super) fn masked_name<'a>(name: &str, all: impl Iterator<Item = &'a str> + Clone) -> String {
+    if all.clone().any(|t| t == name) {
+        return name.to_owned();
+    }
+    let masked = crate::fleet::claude::peek::redact(name);
+    let mut same = all.filter(|t| t.contains(HIDDEN) && *t == masked);
+    match (same.next(), same.next()) {
+        (Some(_), None) => masked,
+        _ => name.to_owned(),
+    }
+}
 
 /// Make each of `names` the name that one of the `questions` of the dialog open in a session at
 /// `cwd` has there: a caller may have it shorter, and without the home folder's name. One that fits
@@ -123,6 +138,8 @@ pub(super) async fn give_answers(
     Ok(given)
 }
 
+const ANSWERED_BEFORE: &str =
+    "that dialog was answered in the session first: your answer was not used";
 const OFFLINE: &str = "the session's machine is offline";
 const STOPPED: &str =
     "the session is stopped while it moves to another machine: see what it asks once it runs there";
@@ -155,6 +172,7 @@ async fn send_answers(
         tried_ms_ago: its.tried_ms_ago,
         text: (its.tried_ms_ago.and(its.text)).map(str::to_owned),
         one_text: its.one_text,
+        shown: None,
     };
     let sent = state.call(machine, command, state.settings.command_wait);
     let try_again = |why: &str| ApiError::new(StatusCode::CONFLICT, why).coded(TRY_AGAIN);
@@ -176,11 +194,7 @@ async fn send_answers(
     Err(match r.error.as_deref().unwrap_or_default() {
         NO_HOOK => return Ok(false),
         STOPPED_FOR_MOVE => try_again(STOPPED),
-        ANSWERED_FIRST => ApiError::new(
-            StatusCode::CONFLICT,
-            "that dialog was answered in the session first: your answer was not used",
-        )
-        .coded(FIRST),
+        ANSWERED_FIRST => ApiError::new(StatusCode::CONFLICT, ANSWERED_BEFORE).coded(FIRST),
         ANSWER_UNSURE => ApiError::new(
             StatusCode::GATEWAY_TIMEOUT,
             "the session did not confirm the answers: they may not have been delivered",
@@ -201,6 +215,69 @@ async fn send_answers(
             StatusCode::BAD_GATEWAY,
             "the session did not take the answers",
         ),
+    })
+}
+
+/// The code of answers that a dialog doesn't take as its owner saw it. Nothing was delivered, now or by
+/// an earlier try.
+const NOT_SHOWN: &str = "not_as_shown";
+
+/// Send the owner's answers into the very dialog they were `shown`, or nowhere: its machine compares
+/// the words with the dialog's own, on every try. There is no way from here to a message.
+pub(super) async fn answer_as_shown(
+    state: &Shared,
+    machine: &str,
+    command: Command,
+    wait: std::time::Duration,
+) -> Result<CommandResult, ApiError> {
+    let again = matches!(
+        command,
+        Command::Answer {
+            tried_ms_ago: Some(_),
+            ..
+        }
+    );
+    let refuse = |why: &str, code| ApiError::new(StatusCode::CONFLICT, why).coded(code);
+    let r = match state.call(machine, command, wait).await {
+        Ok(r) if r.ok => return Ok(r),
+        Ok(r) => r,
+        Err(CallError::Enqueue(EnqueueError::Offline(_))) => {
+            return Err(match again {
+                true => super::unsure(OFFLINE),
+                false => refuse(OFFLINE, TRY_AGAIN),
+            })
+        }
+        // An agent that took a try before can be one that takes none now.
+        Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => {
+            return Err(match again {
+                true => super::unsure("its machine takes no such answer now"),
+                false => refuse("its machine can't compare what you were shown", NOT_SHOWN),
+            })
+        }
+        Err(CallError::Timeout) => return Err(super::unsure("the machine did not answer")),
+    };
+    if moved_on(&r) {
+        return Err(dialog_over());
+    }
+    Err(match r.error.as_deref().unwrap_or_default() {
+        ANSWERED_FIRST => refuse(ANSWERED_BEFORE, FIRST),
+        STOPPED_FOR_MOVE => match again {
+            true => super::unsure(STOPPED),
+            false => refuse(STOPPED, TRY_AGAIN),
+        },
+        NO_HOOK => refuse(
+            "nothing waits beside that dialog that could take the answer",
+            NOT_SHOWN,
+        ),
+        e if e.starts_with(NOT_AS_SHOWN) => refuse(
+            "the session doesn't ask just what you were shown",
+            NOT_SHOWN,
+        ),
+        e if e.starts_with(BAD_ANSWER) => refuse("this answer can't be taken", REFUSED),
+        e if super::passes(e) && !again => {
+            refuse("the session can't take an answer right now", TRY_AGAIN)
+        }
+        _ => super::unsure("the session did not confirm it"),
     })
 }
 
@@ -830,5 +907,125 @@ mod tests {
         let (status, v) = post().await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["automated"], json!(["s2"]));
+    }
+
+    fn as_shown() -> Value {
+        let shown = json!([
+            {"question": "Which color?", "options": [{"label": "Red", "description": "Warm"}]},
+            {"question": "Which fruits?", "multi_select": true, "options": [{"label": "Apple"}]}]);
+        let mut body = with_answers();
+        body["shown"] = shown;
+        body
+    }
+
+    /// `body` for `s1` as `who`, whose machine says `answer` to answers (`None`: it knows no `shown`).
+    async fn sent_as(
+        who: impl FnOnce(&FleetState) -> String,
+        body: Value,
+        answer: Option<CommandResult>,
+    ) -> (StatusCode, Value, Vec<Command>) {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), HOUR);
+        let mut s = blocked();
+        s.dialog_hook = Some("t1".into());
+        let mut caps = ALL.to_vec();
+        caps.push(capability::DIALOG_ANSWERS);
+        caps.extend(answer.is_some().then_some(capability::SHOWN_ANSWERS));
+        state
+            .registry()
+            .report("m1", machine_report(&caps, vec![s]), Instant::now());
+        let f = fake(&state, move |_| answer.clone().unwrap_or_else(ok));
+        let who = who(&state);
+        let path = "/fleet/v1/sessions/s1/reply";
+        let (status, v) = send(&state, "POST", path, &who, Some(body)).await;
+        (status, v, f.commands())
+    }
+
+    fn phone(state: &FleetState) -> String {
+        token(state, Role::View, "phone")
+    }
+
+    #[tokio::test]
+    async fn what_was_shown_goes_to_the_machine_with_the_answers() {
+        let (status, v, sent) = sent_as(phone, as_shown(), Some(ok())).await;
+        assert_eq!((status, &v["result"]["ok"]), (StatusCode::OK, &json!(true)));
+        let [Command::Answer {
+            dialog,
+            shown: Some(shown),
+            send_id,
+            text: None,
+            one_text: false,
+            ..
+        }] = &sent[..]
+        else {
+            panic!("{sent:?}");
+        };
+        assert_eq!((dialog.as_str(), send_id.as_deref()), ("t1", Some("a-1")));
+        assert_eq!(shown[0].options[0].description.as_deref(), Some("Warm"));
+        assert!(shown[1].multi_select && !shown[0].multi_select);
+    }
+
+    /// Only a view its owner joined says what they were shown: no machine (so no session), and no
+    /// program that pooltime runs.
+    #[tokio::test]
+    async fn only_the_owners_own_view_answers_as_shown() {
+        type Who = fn(&FleetState) -> String;
+        let who: [(Who, StatusCode); 4] = [
+            (|s| token(s, Role::Machine, "m2"), StatusCode::FORBIDDEN),
+            (
+                |s| s.auth.issue_internal("plugins:x", Role::View).unwrap(),
+                StatusCode::FORBIDDEN,
+            ),
+            (|_| "ptf_nobody".into(), StatusCode::UNAUTHORIZED),
+            (|s| token(s, Role::Admin, "desk"), StatusCode::OK),
+        ];
+        for (who, want) in who {
+            let (status, v, sent) = sent_as(who, as_shown(), Some(ok())).await;
+            assert_eq!(status, want, "{v}");
+            assert_eq!(sent.is_empty(), want != StatusCode::OK, "{sent:?}");
+        }
+    }
+
+    /// Whatever its machine says, it never becomes a message.
+    #[tokio::test]
+    async fn what_was_shown_is_never_sent_as_a_message() {
+        let odd = format!("{NOT_AS_SHOWN}: an option says something else");
+        let bad = format!("{BAD_ANSWER}: its id is another reply's");
+        for (says, first, again) in [
+            (Some(NO_HOOK), "not_as_shown", "not_as_shown"),
+            (Some(&odd), "not_as_shown", "not_as_shown"),
+            (Some(&bad), "refused", "refused"),
+            (Some(ANSWERED_FIRST), "answered_first", "answered_first"),
+            (Some(MOVED_ON), "moved_on", "moved_on"),
+            (Some(STOPPED_FOR_MOVE), "try_again", ""),
+            (Some(ANSWER_UNSURE), "", ""),
+            (Some(INTERRUPTED), "", ""),
+            (None, "not_as_shown", ""),
+        ] {
+            for (ago, code) in [(None, first), (Some(700), again)] {
+                let mut body = as_shown();
+                body["tried_ms_ago"] = json!(ago);
+                let (status, v, sent) = sent_as(phone, body, says.map(CommandResult::err)).await;
+                let want = match code {
+                    "" => (StatusCode::GATEWAY_TIMEOUT, Value::Null),
+                    c => (StatusCode::CONFLICT, json!(c)),
+                };
+                assert_eq!((status, v["code"].clone()), want, "{says:?} {ago:?}: {v}");
+                assert_eq!(sent.len(), usize::from(says.is_some()));
+                let answers = |c: &Command| matches!(c, Command::Answer { shown: Some(_), .. });
+                assert!(sent.iter().all(answers), "{sent:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_to_what_was_shown_need_all_that_makes_them_safe() {
+        for missing in ["send_id", "dialog", "answers"] {
+            let mut body = as_shown();
+            body.as_object_mut().unwrap().remove(missing);
+            let (status, v, sent) = sent_as(phone, body, Some(ok())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{missing}: {v}");
+            assert!(sent.is_empty());
+        }
     }
 }

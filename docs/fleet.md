@@ -550,7 +550,8 @@ off = []                          # cleaners turned off here: worktrees, build-o
                                   # session-folders, temp-folders, processes, conversations
 report_only = []                  # cleaners that only plan and log here
 every_repo = true                 # worktrees of every project here, not only the --repo ones
-unclaimed_hours = 3               # how long a worktree that no session has sits untouched before removal
+unclaimed_hours = 3               # how long a worktree sits untouched before removal once its work landed and
+                                  # only done sessions have it; one no session has: 10 minutes
 worktree_idle_hours = 24          # ... a merged one that a session still has
 on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
 local_days = 30                   # ... one with commits only on its local branch (backup ref first)
@@ -694,7 +695,8 @@ when the server or the machine is too old to pass a profile on, rather than star
 in the machine's default profile. `reply`, `peek`,
 `stop` and `remove` take a session id or a unique start of one. Each prints a line, or with `--json` the
 server's answer (`ok`, `machine`, `session_id`, `error`, and `peek` for peek). The exit code is 1
-when the machine refuses.
+when the machine refuses. `reply` sends the text as your own message, so it refuses to run inside a Claude Code session
+(`CLAUDECODE` in its environment).
 
 The view follows the Claude Code profile it is started in, like `claude` does: with
 `CLAUDE_CONFIG_DIR=~/.claude-work` (set by direnv, say) it shows the work profile's sessions and
@@ -1973,6 +1975,30 @@ machine saves each and puts its path in the words or the note that name it (`[Im
 session can open it. An answer of labels alone has no place for one: add a note. A picture that no
 `words` or `note` names makes the answers not fit: `text` is then sent as one reply, as above.
 
+#### An answer to just what you were shown
+
+The question may stand somewhere else than in the session: on another session's [board](#a-sessions-board), whose text that
+session wrote. A view that takes your answer there sends it to the session that asked, with `shown`, the words you had before you:
+
+```json
+{"text": "Yes", "send_id": "…", "dialog": "toolu_…",
+ "answers": [{"question": "Merge #12?", "picked": ["Yes"]}],
+ "shown": [{"question": "Merge #12?", "options": [{"label": "Yes", "description": "It goes to main"}, {"label": "No"}]}]}
+```
+
+- The session's machine compares `shown` with the dialog's own words on every try, right before the answer goes in: the number and
+  order of the questions, each text, label and description, and whether several can be picked (`"multi_select": true`). A text with a
+  masked part counts where `•••` was there to see. An option with a preview, two options of one label and a character that doesn't show are refused.
+- Every question of the dialog needs an answer, and `dialog`, `answers` and `send_id` are required. `images` are refused.
+- It goes in through the hook, or nowhere: never as a message, and `text` isn't used.
+- Only a view or an admin that you joined can send `shown`. A machine's token, so any session, and pooltime's plugins get `403`.
+- The refusal of its own is `409`, `code: "not_as_shown"`: the dialog asks something else, a question has no answer, or no hook waits
+  beside it. Nothing was delivered, now or by a try before. The others are those of any reply
+  ([above](#a-reply-reaches-its-session-once)); `504` means that the session may have it, so send it again with the same id. That also
+  holds for a try under another id while an earlier one may be in: for a minute where the dialog is seen to wait still, and for 10
+  minutes where nobody can see what became of it. After that it is `not_as_shown`, or `moved_on`.
+- The server lists `reply_as_shown` and the machine `shown_answers`. Without both, leave `shown` out: an older one ignores it.
+
 **What it needs.** The pooltime plugin in the session's Claude Code profile, an agent that serves
 that profile, and a session in the fleet (a background one). In any other case the hook ends at
 once and says nothing, and the dialog is as without it. So it does when two questions, or two
@@ -2088,6 +2114,9 @@ questions yet.
   asked; `answer` then holds the words.
 - An answer is a plain reply to the session: an option's `send`, or `own_words` followed by what
   you typed.
+- Where `covers` names the dialog that a question of `from.session` stands for, a view can send your answer
+  [straight to that session](#an-answer-to-just-what-you-were-shown), also while this one is busy or down. For that the texts of the
+  question and its options have to be the dialog's own, word for word.
 - The file is at most 256 KiB, a regular file, and neither it, its `tmp` nor the job folder is a
   link: no file in a repository is a board. Code the session runs from a repository can still write
   one, as it can do anything else the session can.
@@ -3291,6 +3320,109 @@ config. What the Assistant stored in `fleet.db` is deleted when the fleet server
 Its rules files (`rules/*.md`) and `decisions.md` stay in the `assistant` folder beside `fleet.db`
 (`~/.pooltime/fleet/assistant/` by default): nothing reads or deletes them, and you can delete them by hand.
 
+## Assistants' lists
+
+An assistant is a session that runs a project's other sessions for you
+([#434](https://github.com/chrisjenx/pooltime/issues/434)). Its list, what you asked for and how far it is, lives
+on the fleet server, so it outlives the session and its machine. This part is being built: there is no
+command that sets one up yet, and without a list nothing is kept. In `pooltime view` a list has [a page](#the-page-of-a-list).
+
+A list belongs to one Claude Code profile and one project, or to none. The routes, all under
+`/fleet/v1/lists` and only with the token of a view or admin you joined; a machine's token, which is all
+that sessions have through pooltime, and pooltime's own plugins are refused. As everywhere in pooltime, a program
+that runs as your user on a machine with a view could use that view's token:
+
+| Route | Does |
+|---|---|
+| `GET /fleet/v1/lists` | the lists there are |
+| `POST /fleet/v1/lists` `{profile, project, title}` | makes one |
+| `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), and whether its pooltime is new enough to (`sends_words`) |
+| `POST /fleet/v1/lists/{id}` `{title, running, assistant}` | its title, whether its assistant works (`setting_up`, `on`, `paused`, `off`), and the session that is it |
+| `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
+| `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage` and `yes`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
+| `POST /fleet/v1/lists/{id}/requests/{R12}/drop` `{why}` | you don't want it any more |
+| `POST /fleet/v1/lists/{id}/left` `{at, seen}` | you left the page: when, by the server's clock, and which of your messages (`["M3"]`) were in view with what became of them |
+| `DELETE /fleet/v1/lists/{id}` | deletes it with all that is on it |
+
+A server that keeps them lists the capability `lists`. A standalone one started with a `config.toml` it can't
+read keeps them off until that is mended and it is restarted.
+
+### The page of a list
+
+`Enter` on an assistant in `pooltime view` opens its list over the whole window: what waits for your answer, what happened since you
+were last there, what you asked for by stage, and the field at the bottom. `Tab` opens the chat, `←` there on an empty line brings you back. An
+assistant without a list opens as any session. The bottom line always says what `Enter` does.
+
+| Key | Does |
+|---|---|
+| `↑`/`↓`, `PgUp`/`PgDn`, `Opt+↑`/`↓` | move by one, by a page, to the next part |
+| a number, then `Enter` | answers the open question. `Enter` alone never does, nor within 1.5 seconds after the question came up |
+| the last number | answers in your own words |
+| type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |
+| `Tab` with text in the field and a question open | makes the text your answer to it; `Esc` puts it back |
+| `→` on an empty field | opens the session of that row |
+| `Ctrl+F` | finds, also in what is done |
+| `Esc` | closes what is open, then clears typed text (twice), then goes back to the sessions |
+
+An answer goes out after 5 seconds, 10 for what can't be undone; until then `Enter` on it opens it again. Leaving the page
+doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. An answer still held then goes at once. While the fleet server can't be reached it is tried again
+every few seconds as long as the view runs. Pictures of a question open in your browser as one page from a private temporary folder; nothing in it runs or loads from the web.
+
+A permission prompt or a dialog of a session on the list's project stands among the questions, but is answered in that session: `→` opens it.
+How much an assistant decides by itself is not on the page yet: it decides nothing.
+
+### What the assistant can do and what is kept
+
+**What the assistant can do.** Its session, and no other, is shown the `list_*` tools of the [`pooltime-fleet` MCP
+server](#starting-and-ending-sessions-fleet_start-fleet_machines-fleet_stop-fleet_remove): it sorts what you wrote into requests, asks you, says who is on what and what comes next, and closes
+what is done. Which session calls is what the machine's `pooltime agent mcp header` says, by the process that runs it, not
+what the model says; it is no wall against a program on that machine, which has the machine's token. So the tools never do what
+is yours: a stage of yours passes by your answer to a question that names it, or, only where you agreed to that, by words of yours
+that are newer than the request, and the list shows which it was. Your last answer about a stage counts: a no takes an earlier yes back. It can't drop what you asked for, nor sort a message without saying
+what became of each part. A list goes along when its session [moves](#moving-a-session). A session that is made an assistant
+while it runs is shown the tools once it connects again (`pooltime fleet respawn`).
+
+**What you type in the project's sessions** gets to the list too, by itself. The server tells each machine, in the
+answer to its report, which of its sessions belong to a list: those of the list's profile and project, and the
+assistant. The machine's agent then reads what you typed there out of Claude Code's transcripts, every 2 seconds, from the moment
+the list was made: chat messages, short ones too, slash commands, messages you queued during a turn, and your answers in question
+dialogs, with what was asked. Of a picture only that there was one. It looks once more before a session is removed. It sends to
+`POST /fleet/v1/words`, which takes only the token of the machine that has the session. Sessions of other projects
+or profiles, or without a list, are not read. What you say while you refuse a permission or a plan isn't read yet.
+
+Each message is there once: the server keeps the id of every row it was sent, as long as the list, so a move, a fork, a
+restart or a second try adds nothing. What the agent couldn't send it sends later; where it stopped is in
+`words.json` in its folder (ids and positions, no text). A machine that is lost takes along what it had not sent yet.
+
+| `source` | Is |
+|---|---|
+| `pressed` | an answer you gave in a view, on a board too, noted once the session has it. One that was refused leaves nothing, and its question stays open |
+| `typed` | what you typed or picked in a session or sent from a view, and the prompt you started a session with |
+| `relayed` | what a plugin, such as Slack's, passed on |
+| `start` | the first prompt of a session where it can't be told who started it, or of an automated one; also what reaches the server more than 7 days after it was typed |
+
+Never taken for yours: what another session or an assistant sent (`SendMessage`, `fleet_start`, `fleet_answer`), what
+`pooltime view start` and `pooltime view reply` sent, since a program can run them as well as you, `claude -p`, a subagent's prompt, and
+what Claude Code itself writes. For that the server keeps a hash of what it passed on, until it is seen in the conversation or for 8 days:
+if it never gets there (it answered a permission prompt, say), one message of yours that says exactly the same within a day is taken for it. Only `pressed` is a yes of
+yours by itself; a program that types into your terminal can't be told from you.
+
+**What is kept.** What you wrote to the assistant and in those sessions, with credentials masked as in [transcripts](#session-transcripts) (as far as
+they are recognised), the requests it became, questions with your answers, and who changed what when. Each message says where it came from;
+only the server sets `pressed`, for what came with a view's token. It lies in `fleet.db` (mode 0600) on the
+fleet server, and in no log or notification.
+
+**For how long.** What is open stays. A closed request goes after 90 days (`[fleet.lists] keep_days`; 0: never), a
+message that no request came from 30 days after it was sorted. What is deleted is overwritten in the
+file; a backup or snapshot of the server's disk still has it.
+
+**Losing a machine** loses nothing of a list. The fleet server's own disk is the one place it lies, so back
+up `~/.pooltime/fleet/fleet.db` if you would miss it (`sqlite3 … ".backup FILE"` copies it while the server
+runs). It holds the fleet's token hashes too, so keep the copy as private.
+
+**A profile whose text must not be kept** gets no list: `claude-work` never, and those named in
+`[fleet.lists] refuse_profiles`. Naming one that has a list shuts that at once and deletes it after 7 days.
+
 ## Port tunnels
 
 A session's dev server (Vite on `127.0.0.1:5173`, an API on `3000`) listens only on its machine's
@@ -3573,22 +3705,41 @@ The agent removes linked git worktrees, never a repo's main checkout, of every p
   them. One made by hand elsewhere stays. `[cleanup] every_repo = false` leaves these projects'
   worktrees alone.
 
-How long one must sit untouched first depends on whether a session still has it. The time counts from the
+One that no session has waits only 10 minutes. How long another must sit untouched first depends on who has it. The time counts from the
 last change to its top folder, its last commit or checkout, or when a session that has it last worked with it,
 whichever is latest.
 
-**No session has it:** a worktree in a `.claude/worktrees/` goes after `unclaimed_hours` (3), merged or
-not. A session has a worktree when it is listed (sleeping, done or stopped ones too, and those open in a
-terminal) and it, or a subagent of it, works in it or named it in a tool call; being in the output of a
+**No session has it:** a worktree in a `.claude/worktrees/` goes on the next run once nothing changed in
+it for 10 minutes, merged or not. A session has a worktree when it is listed (sleeping, done or stopped ones too, and those open in a
+terminal) and it, or a subagent of it, works in it or named it in a tool call (also by a relative path in a command with
+`git worktree add`); being in the output of a
 command, as in `git worktree list`, or in the news that a subagent or command ended doesn't count, and a
 subagent's use counts for 2 days after it last worked. So does a background session of a Claude Code profile
 the agent doesn't serve (`~/.claude`, `~/.claude-*`), and a conversation of such a profile from the last 7
-days. When any of that, or what programs have open, can't be read, no worktree goes early. A terminal
-session that was closed is not listed any more, and its worktree goes. A subagent's never-pushed
-worktree keeps its limit below, as its session may still take the work over, unless that landed; commits
+days. When any of that, or what programs have open, can't be read, no worktree goes early. Commits
 on a detached HEAD that nothing else has never go.
 
-**Its work landed, and nobody is at it any more:** also after `unclaimed_hours`. That is so when only
+A session can also be on no list for a moment. It keeps its worktree:
+
+- while it starts: Claude Code locks the worktrees it makes for as long as the session's process runs, and a
+  background session has its job file before it is listed. One made by hand (`git worktree add`) shows
+  nothing until somebody works in it, and a name that a script puts together is never in the
+  conversation (of `fix-$i` in a `git worktree add` command, the start is). So a worktree stays for 10 minutes after it was made and after each commit or checkout in it;
+- while it moves to or from this machine, by the agent's record of the move, and after a start that failed
+  here and can be tried again. When a record can't be read, no worktree goes early, for 7 days. This is for
+  the worktree it takes along; others that it made here have no session any more once it is gone;
+- while it sleeps or waits to be resumed, by its job file. One that was damaged or lost, by a power cut say,
+  still counts for the session its folder is named after, and while there is one, for 3 hours, for any
+  background session of the profile that is on no list;
+- when its id changed (`/clear`): the job file names only the first and the current id, so what a background
+  session on no list wrote beside such a one counts for 3 hours, and so does what one in a terminal wrote
+  beside a listed terminal session;
+- while it is started again in a terminal (`claude --resume`): nothing on the disk says that a closed terminal
+  session will come back, so its worktree stays for 10 minutes after it last wrote. For 3 hours when a
+  restart of the machine cut it off, or when `claude agents` lists nothing for the profile, or a session
+  without an id.
+
+**Its work landed, and nobody is at it any more:** after `unclaimed_hours` (3). That is so when only
 subagents had it and none of them wrote anything for 3 hours (then also when they did nothing in it), or when the sessions that have it are done or
 stopped and wrote nothing for 3 hours. A session with a pin, a schedule, a question or a flag for you, a board
 or an open pull request, or one being moved, still has its worktree, and so does one where any of that can't be told. A done session whose work
@@ -3652,7 +3803,8 @@ Whatever the tier, a worktree is removed only when all of these hold:
   `projects/` written in the last 3 hours has it as its project folder or as a `"cwd"` field (a
   session that started in the main checkout and moved into the worktree; a transcript that only
   mentions the path in text doesn't count; subagents' transcripts do; a transcript that can't be read, or whose end is one
-  line too long to read, counts as naming every path; a long path matches Claude Code's shortened,
+  line too long to read, counts as naming every path; for a worktree that no session has, what a session
+  wrote that is certainly gone doesn't count; a long path matches Claude Code's shortened,
   hashed folder name by its first 200 characters), and no process of this user has a file in it open
   (an editor that has read a file and closed it again can't be seen: a clean worktree shown in one can go);
 - it has been untouched for its limit (above).
@@ -3664,7 +3816,8 @@ unmerged work, so that branch stays too, and so does one whose log names commits
 amended or dropped by a reset, as the log goes with the branch).
 
 **Folders git no longer knows.** What is left in a `.claude/worktrees/` once its worktree is gone: a
-folder that holds only empty folders (a build tool made them again) goes after `unclaimed_hours`, or
+folder that holds only empty folders (a build tool made them again) goes on the next run once nothing
+changed in it for 10 minutes, or
 after `stale_days` when a session has it or that can't be told, when nothing uses it. So does one with nothing
 but files in `build`, `target`, `.build`, `.gradle`, `.kotlin`, `DerivedData`, `node_modules` or `__pycache__`
 folders, or an IDE's `.idea/*.xml` and `*.iml`, when git's ignore rules in the main checkout (your own for every repo too) cover every one of them and none is a
@@ -4454,7 +4607,8 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   - A folder that is missing or can't be read whole (a memory folder moved away, a permissions
     problem) never counts as deleted, and neither does a file that can't be read.
   - A pass spreads at most 5 deletions, and no more than a quarter of one folder's files (two or
-    more, so emptying a folder of 2 or more files counts): past that, the deletions wait and the
+    more, so emptying a folder of 2 or more files counts): past that, the deletions wait (those
+    in the folder over the limit; the profile's own folders wait together) and the
     machines screen says how many files deleted there are still on the other machines, with the
     command that deletes them there too (`pooltime agent share --confirm-deletes`, run on that
     machine). If they are meant, run it; the next pass spreads
@@ -4462,6 +4616,8 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
     back. A folder of the profile itself (`skills`, `rules`) comes back by itself within a
     minute of being moved away, so don't move the old one back over it. Deleting a single file, such as the
     only `CLAUDE.md` or the only skill, spreads as usual.
+  - A note moved within its memory folder (into `archive/`, say) with its content unchanged isn't a
+    deletion: the other machines get it in its new place, then drop the old one, however many moved.
   - A folder that was missing at the previous pass and is back (a wiped and recreated config dir,
     a memory folder moved back) gets the server's copies of the files it lacks, unless the deletion
     is confirmed.
@@ -5614,6 +5770,9 @@ from their own judgement; the server can't check that.
 
 Anything else in the call is refused, so that nothing you said is dropped unseen.
 
+The transcript has a dialog's words in full, and the server only sees them with credentials masked (`•••`). So a question or a label
+may be named either way. The session's machine compares the full words: one that differs in the hidden part isn't taken.
+
 The server looks at the session first and sends the answer only when a dialog is open that has those questions and
 labels. It goes to the [hook that waits beside it](#each-question-of-a-dialog-its-own-answer). Where none does, a
 dialog of one question gets it as its one text, with a note after a dash, through Claude Code's background service. Right
@@ -5636,7 +5795,7 @@ The caller hears one of these:
 | What it hears | When |
 |---|---|
 | the session took the answer | it is in the dialog; says how many questions were skipped |
-| nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or nothing can hand it to the dialog (above, or its [process ended](#each-question-of-a-dialog-its-own-answer)), which the reason says. Where part of the question is hidden (`•••`) or nothing can hand it over, open the session and answer there; for a dialog of several questions right after an update, try again in a minute first |
+| nothing was sent | no dialog is open, another one is, the answer doesn't fit it or leaves a question out, the session can't be looked at or is stopped for a move, or nothing can hand it to the dialog (above, or its [process ended](#each-question-of-a-dialog-its-own-answer)), which the reason says. Where nothing can hand it over, open the session and answer there; for a dialog of several questions right after an update, try again in a minute first |
 | it was answered already | you or another view were first; this answer was not used |
 | not sure | nothing confirmed it: look at the session before sending it again |
 

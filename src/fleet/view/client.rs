@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 
 use crate::fleet::join::redeem;
 use crate::fleet::proto::{
-    AttachRequest, CommandResult, PastedImage, Snapshot, TunnelGrant, PROTOCOL_VERSION,
-    VERSION_HEADER,
+    AttachRequest, CommandResult, PastedImage, Snapshot, TunnelGrant, PASSED_ON_HEADER,
+    PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::route::{self, Http};
 use crate::fleet::server::moves::MoveRecord;
@@ -245,6 +245,8 @@ pub struct Client {
     token: String,
     /// See [`Client::unreadable`]; one for all clones.
     unreadable: Arc<AtomicBool>,
+    /// What it sends is not typed at a view ([`PASSED_ON_HEADER`]).
+    passes_on: Option<&'static str>,
 }
 
 /// A file, or part of one, from a machine ([`Client::file_part`]).
@@ -265,14 +267,26 @@ impl Client {
             server: cfg.server.trim_end_matches('/').to_owned(),
             token: cfg.token.clone(),
             unreadable: Default::default(),
+            passes_on: None,
         })
     }
 
+    /// This client passes words on, as `who`: `command` or `plugin`.
+    pub fn passing_on(mut self, who: &'static str) -> Client {
+        self.passes_on = Some(who);
+        self
+    }
+
     fn request(&self, method: reqwest::Method, path: &str) -> route::Req {
-        self.http
+        let req = self
+            .http
             .request(method, format!("{}/fleet/v1{path}", self.server))
             .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
-            .bearer_auth(&self.token)
+            .bearer_auth(&self.token);
+        match self.passes_on {
+            Some(who) => req.header(PASSED_ON_HEADER, who),
+            None => req,
+        }
     }
 
     async fn check(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
@@ -856,6 +870,61 @@ impl Client {
         }
     }
 
+    /// `GET /lists`: which assistants' lists there are.
+    pub async fn lists(&self) -> anyhow::Result<Vec<super::page::Head>> {
+        let got = self.write::<Value>(reqwest::Method::GET, "/lists", None);
+        Ok(super::page::heads(&got.await?))
+    }
+
+    /// `GET /lists/{id}`: all of one.
+    pub async fn list(&self, id: &str) -> anyhow::Result<Value> {
+        let path = format!("/lists/{}", crate::cli::client::seg(id));
+        self.write(reqwest::Method::GET, &path, None).await
+    }
+
+    /// Something the owner does with list `id`: the list's `rev` with it.
+    async fn list_change(&self, id: &str, what: &str, body: Value) -> anyhow::Result<u64> {
+        let path = format!("/lists/{}/{what}", crate::cli::client::seg(id));
+        let got = self.write::<Value>(reqwest::Method::POST, &path, Some(body));
+        Ok(got.await?["rev"].as_u64().unwrap_or(0))
+    }
+
+    /// Say something to the assistant of list `id`, about request `about`.
+    pub async fn list_say(
+        &self,
+        id: &str,
+        text: &str,
+        send_id: &str,
+        about: Option<u64>,
+    ) -> anyhow::Result<u64> {
+        let mut body = json!({ "text": text, "send_id": send_id });
+        if let Some(r) = about {
+            body["about"] = json!(format!("R{r}"));
+        }
+        self.list_change(id, "messages", body).await
+    }
+
+    /// Answer a question on a list, as it was shown.
+    pub async fn list_answer(&self, a: &super::page::Send) -> anyhow::Result<u64> {
+        let body = json!({ "shown": a.shown, "picked": a.picked, "words": a.words });
+        let what = format!("questions/Q{}/answer", a.question);
+        self.list_change(&a.list, &what, body).await
+    }
+
+    /// Drop request `n` of list `id`.
+    pub async fn list_drop(&self, id: &str, n: u64) -> anyhow::Result<u64> {
+        let body = json!({ "why": "dropped on the list's page" });
+        self.list_change(id, &format!("requests/R{n}/drop"), body)
+            .await
+    }
+
+    /// The owner left the page of a list.
+    pub async fn list_left(&self, left: &super::page::Left) -> anyhow::Result<u64> {
+        let seen: Vec<_> = left.seen.iter().map(|m| format!("M{m}")).collect();
+        let body = json!({ "at": left.at, "seen": seen });
+        self.list_change(&left.list, "left", body).await
+    }
+
     /// A write, its answer decoded as `T`: sent again when a proxy rate limits it.
     async fn write<T: serde::de::DeserializeOwned>(
         &self,
@@ -1181,6 +1250,7 @@ pub(super) mod tests {
             server: format!("http://127.0.0.1:{port}"),
             token: "t".into(),
             unreadable: Default::default(),
+            passes_on: None,
         };
         (client, seen)
     }
@@ -1317,6 +1387,7 @@ pub(super) mod tests {
             server,
             token,
             unreadable: Default::default(),
+            passes_on: None,
         }
     }
 
@@ -1350,6 +1421,7 @@ pub(super) mod tests {
             server: format!("http://127.0.0.1:{port}"),
             token: "t".into(),
             unreadable: Default::default(),
+            passes_on: None,
         };
         (client, seen)
     }

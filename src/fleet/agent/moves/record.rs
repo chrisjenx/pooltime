@@ -347,7 +347,7 @@ fn path_of(dir: &Path, id: &str) -> Result<PathBuf> {
 }
 
 /// Write `m` into `dir` (made private if missing).
-pub(super) fn save(dir: &Path, m: &AgentMove) -> Result<()> {
+pub(crate) fn save(dir: &Path, m: &AgentMove) -> Result<()> {
     let path = path_of(dir, &m.id)?;
     crate::fleet::tls::create_private_dir(dir)?;
     let bytes = serde_json::to_vec_pretty(m)?;
@@ -408,6 +408,58 @@ pub(super) fn load_all(dir: &Path) -> Vec<AgentMove> {
         }
     }
     out
+}
+
+/// The folders of the sessions that are on their way from or to this machine, by the records in
+/// `state_dir`: a session that moves here has its worktree before it is on any list. Also where its
+/// start failed after the move was committed, as that can be tried again while the manifest is kept.
+/// `None` when a record can't be read: it may name any folder. An unreadable one that nobody wrote to
+/// for longer than a move's record is kept is left out: nothing here can drive that move.
+pub(crate) fn folders_held(state_dir: &Path) -> Option<Vec<PathBuf>> {
+    use std::io::ErrorKind::NotFound;
+    let dir = state_dir.join(super::DIR);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        let path = e.ok()?.path();
+        // Beside a record lie the move's other files, `<id>.manifest.json` and the like.
+        let id = path.file_stem().and_then(|s| s.to_str());
+        if path.extension().is_none_or(|x| x != "json")
+            || path.file_name() == Some(std::ffi::OsStr::new(super::home::FILE))
+            || id.is_some_and(|id| !valid_id(id))
+        {
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == NotFound => continue,
+            Err(_) => return None,
+        };
+        let rec: AgentMove = match serde_json::from_slice(&bytes) {
+            Ok(rec) => rec,
+            Err(e) => {
+                tracing::warn!("move record {}: {e:#}", path.display());
+                let written = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
+                if written.elapsed().unwrap_or_default() > super::KEEP_FINISHED {
+                    continue;
+                }
+                return None;
+            }
+        };
+        let again = rec.side == MoveSide::Target
+            && rec.step == MoveStep::Failed
+            && dir.join(format!("{}.manifest.json", rec.id)).exists();
+        // A step only a newer build knows: it may go on once that is back.
+        if !rec.finished() || again || rec.step == MoveStep::Unknown {
+            out.extend(rec.workdir);
+            out.extend(rec.home.map(|h| h.top));
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]

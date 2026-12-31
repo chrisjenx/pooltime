@@ -1160,6 +1160,206 @@ fn many_deletions_or_an_emptied_folder_wait_for_a_confirmation() {
     assert_eq!(live(&f), before - 9);
 }
 
+/// A profile with one repo's memory of `n` notes on both machines, in step: the memory folders.
+fn notes_on_both(f: &Fx, n: usize) -> (Engine, Engine, [PathBuf; 2]) {
+    let (mut a, mut b) = (engine(f, 0, true), engine(f, 1, false));
+    let mems = [0, 1].map(|i| {
+        let h = &f.homes[i];
+        memory_dir(&h.join(".claude-personal"), &h.join("git/app"))
+    });
+    for (e, h) in [(&mut a, &f.homes[0]), (&mut b, &f.homes[1])] {
+        e.set_repo_places(vec![RepoPlace {
+            path: h.join("git/app"),
+            key: "git__github.com__acme__app".into(),
+        }]);
+    }
+    for i in 0..n {
+        write(&mems[0].join(format!("n{i}.md")), &format!("note {i}"));
+    }
+    pass(f, &mut a);
+    pass(f, &mut b);
+    (a, b, mems)
+}
+
+fn retire(mem: &Path, notes: std::ops::Range<usize>) {
+    std::fs::create_dir_all(mem.join("archive")).unwrap();
+    for i in notes {
+        std::fs::rename(
+            mem.join(format!("n{i}.md")),
+            mem.join(format!("archive/n{i}.md")),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn notes_moved_into_an_archive_folder_move_on_the_other_machine_too() {
+    let f = fx();
+    let (mut a, mut b, [lap, mini]) = notes_on_both(&f, 8);
+    // Most of the folder, and more than a pass deletes: `pass` fails on any warning.
+    retire(&lap, 0..7);
+    pass(&f, &mut a);
+    // The copies are on the server before an original goes.
+    pass(&f, &mut b);
+    assert_eq!(read(&mini.join("archive/n0.md")), "note 0");
+    assert_eq!(read(&mini.join("n0.md")), "note 0");
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    for i in 0..7 {
+        assert!(!mini.join(format!("n{i}.md")).exists(), "{i}");
+        assert_eq!(
+            read(&mini.join(format!("archive/n{i}.md"))),
+            format!("note {i}")
+        );
+    }
+    assert_eq!(read(&mini.join("n7.md")), "note 7");
+    // And back out again.
+    for i in 0..7 {
+        std::fs::rename(
+            lap.join(format!("archive/n{i}.md")),
+            lap.join(format!("n{i}.md")),
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        pass(&f, &mut a);
+        pass(&f, &mut b);
+    }
+    for i in 0..7 {
+        assert!(!mini.join(format!("archive/n{i}.md")).exists(), "{i}");
+        assert_eq!(read(&mini.join(format!("n{i}.md"))), format!("note {i}"));
+    }
+}
+
+#[test]
+fn an_only_note_gone_with_much_of_the_profile_waits_with_it() {
+    let f = fx();
+    let (mut a, mut b, [lap, mini]) = notes_on_both(&f, 1);
+    let c0 = f.homes[0].join(".claude-personal");
+    for n in ["a", "b", "c"] {
+        write(&c0.join(format!("rules/{n}.md")), n);
+    }
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    std::fs::remove_dir_all(c0.join("rules")).unwrap();
+    std::fs::remove_file(lap.join("n0.md")).unwrap();
+    let problems = pass_loose(&f, &mut a);
+    assert!(
+        problems.iter().any(|p| p.contains("app memory")),
+        "{problems:?}"
+    );
+    pass(&f, &mut b);
+    assert_eq!(read(&mini.join("n0.md")), "note 0");
+}
+
+#[test]
+fn a_mass_deletion_beside_a_move_still_waits() {
+    let f = fx();
+    let (mut a, mut b, [lap, mini]) = notes_on_both(&f, 20);
+    retire(&lap, 0..6);
+    for i in 6..12 {
+        std::fs::remove_file(lap.join(format!("n{i}.md"))).unwrap();
+    }
+    for _ in 0..3 {
+        let problems = pass_loose(&f, &mut a);
+        assert!(
+            problems.iter().any(|p| p.starts_with("6 files deleted")),
+            "{problems:?}"
+        );
+    }
+    pass(&f, &mut b);
+    for i in 0..6 {
+        assert!(!mini.join(format!("n{i}.md")).exists(), "{i}");
+    }
+    for i in 6..20 {
+        assert_eq!(read(&mini.join(format!("n{i}.md"))), format!("note {i}"));
+    }
+}
+
+#[test]
+fn a_changed_or_shared_copy_is_no_move() {
+    // Archived with other content: the notes as they were are gone.
+    let f = fx();
+    let (mut a, mut b, [lap, mini]) = notes_on_both(&f, 8);
+    retire(&lap, 0..6);
+    for i in 0..6 {
+        write(&lap.join(format!("archive/n{i}.md")), "retired");
+    }
+    for _ in 0..3 {
+        let problems = pass_loose(&f, &mut a);
+        assert!(
+            problems.iter().any(|p| p.starts_with("6 files deleted")),
+            "{problems:?}"
+        );
+    }
+    pass(&f, &mut b);
+    assert_eq!(read(&mini.join("n0.md")), "note 0");
+    // One copy stands for one note, not for many that read the same.
+    let f = fx();
+    let (mut a, _, [lap, _]) = notes_on_both(&f, 0);
+    for i in 0..8 {
+        write(&lap.join(format!("n{i}.md")), "same");
+    }
+    pass(&f, &mut a);
+    for i in 0..7 {
+        std::fs::remove_file(lap.join(format!("n{i}.md"))).unwrap();
+    }
+    for _ in 0..3 {
+        let problems = pass_loose(&f, &mut a);
+        assert!(
+            problems.iter().any(|p| p.starts_with("7 files deleted")),
+            "{problems:?}"
+        );
+    }
+}
+
+#[test]
+fn a_move_whose_copy_cannot_be_shared_keeps_the_original_elsewhere() {
+    let f = fx();
+    let (mut a, mut b, [lap, mini]) = notes_on_both(&f, 3);
+    retire(&lap, 0..1);
+    // The copy never gets to the server, however many passes try.
+    for _ in 0..3 {
+        let local = a.collect();
+        let idx = f.store.since(a.profile(), a.since(), 0).unwrap();
+        let changes = a.reconcile(&local, idx);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert!(!changes[0].deleted);
+        a.finish(true, None);
+    }
+    pass(&f, &mut b);
+    assert_eq!(read(&mini.join("n0.md")), "note 0");
+}
+
+#[test]
+fn a_held_back_folder_does_not_hold_back_another_ones_deletion() {
+    let f = fx();
+    let (mut a, mut b, [lap, mini]) = notes_on_both(&f, 8);
+    let c0 = f.homes[0].join(".claude-personal");
+    let c1 = f.homes[1].join(".claude-personal");
+    write(&c0.join("CLAUDE.md"), "mine");
+    for n in ["a", "b", "c"] {
+        write(&c0.join(format!("rules/{n}.md")), n);
+    }
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    // Most of the rules, and the only top file: the profile's own folders wait together, since a
+    // config dir made anew looks like this.
+    for p in ["rules/a.md", "rules/b.md", "CLAUDE.md"] {
+        std::fs::remove_file(c0.join(p)).unwrap();
+    }
+    std::fs::remove_file(lap.join("n0.md")).unwrap();
+    let problems = pass_loose(&f, &mut a);
+    assert!(
+        problems.iter().any(|p| p.starts_with("3 files deleted")),
+        "{problems:?}"
+    );
+    pass(&f, &mut b);
+    assert!(!mini.join("n0.md").exists());
+    assert_eq!(read(&c1.join("rules/a.md")), "a");
+    assert_eq!(read(&c1.join("CLAUDE.md")), "mine");
+}
+
 #[test]
 fn deleting_the_only_file_of_a_folder_spreads() {
     let f = fx();

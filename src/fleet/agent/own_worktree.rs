@@ -263,6 +263,9 @@ mod tests {
         c.env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap());
         c.arg("-C").arg(dir);
         c.args(["-c", "user.name=T", "-c", "user.email=user@example.com"]);
+        // A commit starts it in the background otherwise, and it removes the worktree that is just
+        // being added as a broken one (#668).
+        c.args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"]);
         let out = c.args(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {out:?}");
     }

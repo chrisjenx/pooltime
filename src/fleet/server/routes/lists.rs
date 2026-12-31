@@ -1,0 +1,765 @@
+//! `/fleet/v1/lists`: the assistants' lists ([`crate::fleet::server::lists`]) for their owner. Every
+//! route here goes through [`owner`]: a joined view or the admin, never a machine (so no session) nor a
+//! program that pooltime runs itself.
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+
+use super::{authorize, ApiError, Shared};
+use crate::fleet::claude::peek::redact;
+use crate::fleet::list::work::number;
+use crate::fleet::list::{Message, Running, Source, Whole, MAX_TEXT};
+use crate::fleet::proto::{capability, valid_github_project};
+use crate::fleet::server::auth::{Principal, Role};
+use crate::fleet::server::lists::{Head, ListError, ListStore};
+use crate::util::now_ms;
+
+/// Characters of a list's title.
+const MAX_TITLE: usize = 80;
+const MAX_PROJECT: usize = 200;
+
+impl From<ListError> for ApiError {
+    fn from(e: ListError) -> ApiError {
+        let (status, why) = match e {
+            ListError::Unknown => (StatusCode::NOT_FOUND, "there is no such list".into()),
+            ListError::Refused(why) => (StatusCode::FORBIDDEN, why),
+            ListError::Taken => (
+                StatusCode::CONFLICT,
+                "that profile has a list for this project already".into(),
+            ),
+            ListError::Said => (
+                StatusCode::CONFLICT,
+                "something else was said with that send_id: take a new one".into(),
+            ),
+            ListError::NotShown => (
+                StatusCode::CONFLICT,
+                "the question isn't just what you were shown: look at it again".into(),
+            ),
+            ListError::Bad(why) => (StatusCode::BAD_REQUEST, why),
+            // Never what it says: it could be the owner's words.
+            ListError::Failed(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the list can't be read or written on the fleet server".into(),
+            ),
+        };
+        ApiError::new(status, why)
+    }
+}
+
+fn bad(why: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, why)
+}
+
+/// The owner's own view, or refused.
+pub(super) fn owner(state: &Shared, headers: &HeaderMap) -> Result<Principal, ApiError> {
+    let p = authorize(state, headers, Role::View)?;
+    match p.is_internal() {
+        true => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "an assistant's list is only for its owner's own views",
+        )),
+        false => Ok(p),
+    }
+}
+
+/// Run `work` on the lists, off the async threads.
+async fn with<T: Send + 'static>(
+    state: &Shared,
+    work: impl FnOnce(&ListStore) -> Result<T, ListError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let Some(lists) = state.lists.clone() else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "this fleet server keeps no lists",
+        ));
+    };
+    let done = tokio::task::spawn_blocking(move || work(&lists)).await;
+    let failed = |e: tokio::task::JoinError| ListError::Failed(e.into());
+    Ok(done.map_err(failed)??)
+}
+
+/// A list as a view gets it: each request with the `stage` it stands at.
+fn shown(head: &Head, list: &Whole) -> Value {
+    let mut v = json!(head);
+    v["about"] = json!(list.about);
+    let numbered = |letter: char, all: Vec<(u64, Value)>| -> Map<String, Value> {
+        let name = |(n, v)| (format!("{letter}{n}"), v);
+        all.into_iter().map(name).collect()
+    };
+    let messages = list.messages.iter().map(|(n, m)| (*n, json!(m)));
+    let requests = list.requests.iter().map(|(n, r)| {
+        let mut v = json!(r);
+        v["stage"] = json!(list
+            .stage(*n)
+            .map(|s| json!({"name": s.name, "group": s.group})));
+        (*n, v)
+    });
+    let questions = list.questions.iter().map(|(n, q)| {
+        let mut v = json!(q);
+        v["open"] = json!(q.open());
+        v["answered"] = json!(list.answered(q));
+        (*n, v)
+    });
+    v["questions"] = numbered('Q', questions.collect()).into();
+    v["messages"] = numbered('M', messages.collect()).into();
+    v["requests"] = numbered('R', requests.collect()).into();
+    v
+}
+
+/// `GET /fleet/v1/lists`: which lists there are.
+pub(super) async fn all(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    owner(&state, &headers)?;
+    let all = with(&state, |l| l.all()).await?;
+    let one = |(head, about)| {
+        let mut v = json!(head);
+        v["about"] = json!(about);
+        v
+    };
+    let lists: Vec<Value> = all.into_iter().map(one).collect();
+    Ok(Json(json!({ "lists": lists })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Make {
+    profile: String,
+    /// Left out: an assistant of no project.
+    #[serde(default)]
+    project: String,
+    title: String,
+}
+
+fn title(t: &str) -> Result<String, ApiError> {
+    let t = t.trim();
+    let fine = !t.is_empty() && t.chars().count() <= MAX_TITLE && !t.contains(char::is_control);
+    fine.then(|| redact(t)).ok_or_else(|| {
+        bad(format!(
+            "a title has 1 to {MAX_TITLE} characters, on one line"
+        ))
+    })
+}
+
+/// `p` as the machines report a session's project: GitHub takes any case of `owner/repo`, they all say
+/// it in lower case. A subfolder and a folder's path stay as they are.
+fn project(p: &str) -> String {
+    let p = p.trim();
+    let mut parts = p.splitn(3, '/');
+    let (Some(owner), Some(repo)) = (parts.next(), parts.next()) else {
+        return p.into();
+    };
+    let github = format!("{owner}/{repo}").to_lowercase();
+    if !valid_github_project(&github) {
+        return p.into();
+    }
+    match parts.next() {
+        Some(folder) => format!("{github}/{folder}"),
+        None => github,
+    }
+}
+
+/// `POST /fleet/v1/lists`: make one.
+pub(super) async fn make(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<Make>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    if !crate::fleet::sync::valid_profile(&req.profile) {
+        return Err(bad("that is no profile's id"));
+    }
+    if req.project.len() > MAX_PROJECT || req.project.contains(char::is_control) {
+        return Err(bad("that is no project"));
+    }
+    let title = title(&req.title)?;
+    let (profile, project) = (req.profile, project(&req.project));
+    let head = with(&state, move |l| {
+        l.make(&profile, &project, &title, now_ms())
+    })
+    .await?;
+    tracing::info!(view = %p.name, list = %head.id, profile = %head.profile, "an assistant's list was made");
+    Ok(Json(json!(head)))
+}
+
+/// `GET /fleet/v1/lists/{id}`: all of it.
+pub(super) async fn read(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    owner(&state, &headers)?;
+    let (head, list, machines) = with(&state, move |l| {
+        let (head, list) = l.read(&id)?;
+        Ok((head, list, l.machines(&id, now_ms())?))
+    })
+    .await?;
+    let mut v = shown(&head, &list);
+    let reg = state.registry();
+    let machines = machines.into_iter().map(|(name, at)| {
+        let sends = reg.has_capability(&name, capability::OWNER_WORDS);
+        json!({ "name": name, "heard_at": at, "sends_words": sends })
+    });
+    v["machines"] = machines.collect::<Vec<_>>().into();
+    // The times on it are this server's.
+    v["now"] = json!(now_ms());
+    Ok(Json(v))
+}
+
+/// `DELETE /fleet/v1/lists/{id}`: it and all that is on it.
+pub(super) async fn delete(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let p = owner(&state, &headers)?;
+    let its = id.clone();
+    with(&state, move |l| l.delete(&its)).await?;
+    tracing::info!(view = %p.name, list = %id, "an assistant's list was deleted");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What the owner changes of a list itself; what is left out stays.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Set {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    running: Option<Running>,
+    /// The session that is its assistant from now on.
+    #[serde(default)]
+    assistant: Option<String>,
+}
+
+/// `POST /fleet/v1/lists/{id}`: change its title, whether its assistant works, or which session
+/// that is.
+pub(super) async fn set(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<Set>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let new_title = req.title.as_deref().map(title).transpose()?;
+    let session = match &req.assistant {
+        None => None,
+        Some(name) => Some(
+            (state.snapshot().sessions.into_iter())
+                .find(|s| s.info.is(name))
+                .ok_or_else(|| bad("no online machine has that session"))?,
+        ),
+    };
+    let who = format!("view {}", p.name);
+    let ((), rev) = with(&state, move |l| {
+        l.change(&id, (&who, "set"), now_ms(), |head, list| {
+            if let Some(s) = session {
+                if s.info.profile.as_deref() != Some(head.profile.as_str()) {
+                    let why = "that session belongs to another profile than the list";
+                    return Err(ListError::Bad(why.into()));
+                }
+                head.machine = Some(s.machine);
+                list.about.assistant = Some(s.info.session_id);
+            }
+            list.about.title = new_title.unwrap_or_else(|| list.about.title.clone());
+            list.about.running = req.running.unwrap_or(list.about.running);
+            Ok(())
+        })
+    })
+    .await?;
+    Ok(Json(json!({ "rev": rev })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Say {
+    text: String,
+    /// The view's own id for it: sent twice, it is there once.
+    send_id: String,
+    /// The request (`R12`) that it is about.
+    #[serde(default)]
+    about: Option<String>,
+}
+
+/// `POST /fleet/v1/lists/{id}/messages`: the owner says something to the assistant.
+pub(super) async fn say(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<Say>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let text = req.text.trim();
+    if text.is_empty() || text.len() > MAX_TEXT {
+        return Err(bad(format!(
+            "a message has 1 to {} KB of text",
+            MAX_TEXT / 1024
+        )));
+    }
+    if req.send_id.is_empty() || req.send_id.len() > 128 {
+        return Err(bad("send_id has 1 to 128 characters"));
+    }
+    let about = req.about.as_deref().map(|r| number('R', r));
+    let about = about.transpose().map_err(bad)?;
+    let now = now_ms();
+    let said = Message {
+        text: redact(text),
+        at: now,
+        source: Source::Pressed,
+        // By view, so that none can take another's id.
+        key: Some(format!("view:{}:{}", p.name, req.send_id)),
+        session: None,
+        session_name: None,
+        to: None,
+        asked: None,
+        picked: false,
+        pictures: 0,
+        about,
+        seen_at: None,
+        sorted_at: None,
+        read_at: None,
+        left_out: Vec::new(),
+        more: Map::new(),
+    };
+    let who = format!("view {}", p.name);
+    let ((n, _), rev) = with(&state, move |l| {
+        l.change(&id, (&who, "said"), now, |_, list| {
+            if let Some(r) = about.filter(|r| !list.requests.contains_key(r)) {
+                return Err(ListError::Bad(format!("there is no R{r}")));
+            }
+            let text = said.text.clone();
+            let (n, new) = list.hear(said);
+            let kept = &list.messages[&n];
+            match kept.text == text && kept.about == about {
+                true => Ok((n, new)),
+                false => Err(ListError::Said),
+            }
+        })
+    })
+    .await?;
+    Ok(Json(json!({ "message": format!("M{n}"), "rev": rev })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Left {
+    /// The `now` of the list as they last had it: what came after it they have not seen.
+    at: u64,
+    /// The messages (`M3`) of which they had in view what became of them.
+    #[serde(default)]
+    seen: Vec<String>,
+}
+
+/// `POST /fleet/v1/lists/{id}/left`: the owner left the list's page.
+pub(super) async fn left(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<Left>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let seen = req.seen.iter().map(|m| number('M', m));
+    let seen = seen.collect::<Result<Vec<u64>, _>>().map_err(bad)?;
+    let (who, now) = (format!("view {}", p.name), now_ms());
+    let at = req.at.min(now);
+    let ((), rev) = with(&state, move |l| {
+        l.change(&id, (&who, "left the page"), now, |_, list| {
+            // Another view may have left it later.
+            list.about.left_at = list.about.left_at.max(Some(at));
+            for n in seen {
+                let m = list.messages.get_mut(&n);
+                if let Some(m) = m.filter(|m| m.sorted_at.is_some_and(|s| s <= at)) {
+                    m.seen_at.get_or_insert(at);
+                }
+            }
+            Ok(())
+        })
+    })
+    .await?;
+    Ok(Json(json!({ "rev": rev })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Answers {
+    /// What the owner had before them: [`Question::asks`](crate::fleet::list::Question::asks).
+    shown: Value,
+    /// Which option, from 1.
+    #[serde(default)]
+    picked: Option<usize>,
+    #[serde(default)]
+    words: Option<String>,
+}
+
+/// `POST /fleet/v1/lists/{id}/questions/{question}/answer`: the owner answers a question of the
+/// assistant's, or changes their answer while the assistant hasn't got it. Refused when it isn't just
+/// what they were shown.
+pub(super) async fn answer(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((id, question)): Path<(String, String)>,
+    Json(req): Json<Answers>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let n = number('Q', &question).map_err(bad)?;
+    let words = req.words.as_deref().map(redact);
+    if words.as_ref().is_some_and(|w| w.len() > MAX_TEXT) {
+        return Err(bad(format!("at most {} KB of text", MAX_TEXT / 1024)));
+    }
+    let (who, now) = (format!("view {}", p.name), now_ms());
+    let ((), rev) = with(&state, move |l| {
+        l.change(&id, (&who, "answered"), now, |_, list| {
+            let its = list.questions.get(&n);
+            if its.is_some_and(|q| q.asks() != req.shown) {
+                return Err(ListError::NotShown);
+            }
+            let own = words.as_deref();
+            let done = list.answer(n, req.picked, own, Source::Pressed, now);
+            done.map_err(ListError::Bad)
+        })
+    })
+    .await?;
+    Ok(Json(json!({ "rev": rev })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Drop {
+    why: String,
+}
+
+/// `POST /fleet/v1/lists/{id}/requests/{request}/drop`: the owner doesn't want it any more.
+pub(super) async fn drop_request(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((id, request)): Path<(String, String)>,
+    Json(req): Json<Drop>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let (who, now) = (format!("view {}", p.name), now_ms());
+    let (_, rev) = with(&state, move |l| {
+        l.change(&id, (&who, "dropped"), now, |_, list| {
+            let done = list.drop_request(&request, &redact(&req.why), true, now);
+            done.map_err(ListError::Bad)
+        })
+    })
+    .await?;
+    Ok(Json(json!({ "rev": rev })))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path as FsPath;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::fleet::proto::{
+        MachineReport, SessionInfo, SessionState, PROTOCOL_VERSION, VERSION_HEADER,
+    };
+    use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, JOIN_TTL};
+    use crate::fleet::server::{FleetState, Settings};
+
+    fn server(dir: &FsPath) -> Arc<FleetState> {
+        let db = dir.join("fleet.db");
+        let settings = Settings {
+            fleet_db: Some(db.clone()),
+            stale_after: std::time::Duration::from_secs(3600),
+            ..Settings::default()
+        };
+        FleetState::new(FleetAuth::open(&db).unwrap(), settings)
+    }
+
+    fn token(s: &FleetState, role: Role, name: &str) -> String {
+        let url = "https://fleet.example";
+        let code = (s.auth)
+            .create_join_code(role, name, JOIN_TTL, url, CodeTrust::System)
+            .unwrap();
+        let code = JoinCode::decode(&code).unwrap().code;
+        s.auth.redeem(&code).unwrap().0
+    }
+
+    async fn send(
+        s: &Arc<FleetState>,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(format!("/fleet/v1/lists{path}"))
+            .header(VERSION_HEADER, PROTOCOL_VERSION)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let r = crate::fleet::server::router(s.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
+        let status = r.status();
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    fn shop() -> Value {
+        json!({"profile": "claude", "project": "o/shop", "title": "Shop"})
+    }
+
+    #[tokio::test]
+    async fn only_the_owners_own_views_reach_any_of_it() {
+        let d = tempfile::tempdir().unwrap();
+        let s = server(d.path());
+        let phone = token(&s, Role::View, "phone");
+        let (_, made) = send(&s, "POST", "", &phone, shop()).await;
+        let id = made["id"].as_str().unwrap().to_owned();
+        let gone = token(&s, Role::View, "old");
+        s.auth.revoke("old").unwrap();
+        let others = [
+            (token(&s, Role::Machine, "m1"), StatusCode::FORBIDDEN),
+            (
+                s.auth.issue_internal("plugins:x", Role::View).unwrap(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                s.auth.issue_internal("plugins:y", Role::Admin).unwrap(),
+                StatusCode::FORBIDDEN,
+            ),
+            (gone, StatusCode::UNAUTHORIZED),
+        ];
+        let one = format!("/{id}");
+        let say = format!("/{id}/messages");
+        let left = format!("/{id}/left");
+        let calls = [
+            ("GET", "", json!(null)),
+            ("POST", "", shop()),
+            ("GET", one.as_str(), json!(null)),
+            ("POST", &one, json!({"title": "Mine"})),
+            ("POST", &say, json!({"text": "x", "send_id": "1"})),
+            ("POST", &left, json!({"at": 1})),
+            ("DELETE", &one, json!(null)),
+        ];
+        for (who, want) in &others {
+            for (method, path, body) in &calls {
+                let (status, v) = send(&s, method, path, who, body.clone()).await;
+                assert_eq!(status, *want, "{method} {path}");
+                assert!(!v.to_string().contains("Shop"));
+            }
+        }
+        let desk = token(&s, Role::Admin, "desk");
+        let (status, v) = send(&s, "GET", &one, &desk, json!(null)).await;
+        assert_eq!(
+            (status, &v["about"]["title"]),
+            (StatusCode::OK, &json!("Shop"))
+        );
+        assert_eq!(v["rev"], 1, "nothing of theirs was taken");
+    }
+
+    #[tokio::test]
+    async fn what_the_owner_says_is_there_once() {
+        let d = tempfile::tempdir().unwrap();
+        let s = server(d.path());
+        let (phone, desk) = (
+            token(&s, Role::View, "phone"),
+            token(&s, Role::View, "desk"),
+        );
+        let (_, made) = send(&s, "POST", "", &phone, shop()).await;
+        let path = format!("/{}/messages", made["id"].as_str().unwrap());
+        let wish = |id: &str| json!({"text": " Paint it ", "send_id": id});
+        for (who, id, want) in [
+            (&phone, "1", "M1"),
+            (&phone, "1", "M1"),
+            (&phone, "2", "M2"),
+            (&desk, "1", "M3"),
+        ] {
+            let (status, v) = send(&s, "POST", &path, who, wish(id)).await;
+            assert_eq!((status, &v["message"]), (StatusCode::OK, &json!(want)));
+        }
+        let (_, v) = send(
+            &s,
+            "GET",
+            &path.replace("/messages", ""),
+            &desk,
+            json!(null),
+        )
+        .await;
+        let m = &v["messages"]["M1"];
+        assert_eq!(
+            (&m["text"], &m["source"]),
+            (&json!("Paint it"), &json!("pressed"))
+        );
+        for text in ["  ".to_owned(), "x".repeat(MAX_TEXT + 1)] {
+            let body = json!({"text": text, "send_id": "9"});
+            let (status, _) = send(&s, "POST", &path, &phone, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let other = json!({"text": "Burn it", "send_id": "1"});
+        assert_eq!(
+            send(&s, "POST", &path, &phone, other).await.0,
+            StatusCode::CONFLICT
+        );
+        let key = "ghp_FAKEFAKEFAKE";
+        let body = json!({"text": format!("use {key}"), "send_id": "3"});
+        let (_, said) = send(&s, "POST", &path, &phone, body).await;
+        let (_, v) = send(
+            &s,
+            "GET",
+            &path.replace("/messages", ""),
+            &desk,
+            json!(null),
+        )
+        .await;
+        let kept = v["messages"][said["message"].as_str().unwrap()].to_string();
+        assert!(kept.contains("use ") && !kept.contains(key), "{kept}");
+        // Nobody says by themselves where their words come from.
+        let body = json!({"text": "x", "send_id": "9", "source": "typed"});
+        let (status, _) = send(&s, "POST", &path, &phone, body).await;
+        assert!(status.is_client_error());
+    }
+
+    #[tokio::test]
+    async fn a_list_is_handed_only_to_a_session_of_its_profile() {
+        let d = tempfile::tempdir().unwrap();
+        let s = server(d.path());
+        let phone = token(&s, Role::View, "phone");
+        let session = |id: &str, profile: &str| SessionInfo {
+            session_id: id.into(),
+            profile: Some(profile.into()),
+            state: SessionState::Working,
+            ..SessionInfo::default()
+        };
+        let report = MachineReport {
+            machine: "m1".into(),
+            sessions: vec![session("s1", "claude"), session("s2", "claude-work")],
+            ..MachineReport::default()
+        };
+        s.registry().report("m1", report, Instant::now());
+        let (_, made) = send(&s, "POST", "", &phone, shop()).await;
+        let path = format!("/{}", made["id"].as_str().unwrap());
+        for id in ["s2", "s3"] {
+            let (status, _) = send(&s, "POST", &path, &phone, json!({"assistant": id})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{id}");
+        }
+        let set = json!({"assistant": "s1", "running": "on"});
+        assert_eq!(send(&s, "POST", &path, &phone, set).await.0, StatusCode::OK);
+        let (_, v) = send(&s, "GET", &path, &phone, json!(null)).await;
+        assert_eq!((&v["machine"], &v["rev"]), (&json!("m1"), &json!(2)));
+        assert_eq!(v["about"]["assistant"], "s1");
+        assert_eq!(
+            (&v["about"]["running"], &v["about"]["title"]),
+            (&json!("on"), &json!("Shop"))
+        );
+    }
+
+    /// What came of a message is seen once its page was left with it in view, and not what came later.
+    #[tokio::test]
+    async fn a_page_that_is_left_says_what_was_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let s = server(d.path());
+        let phone = token(&s, Role::View, "phone");
+        let (_, made) = send(&s, "POST", "", &phone, shop()).await;
+        let id = made["id"].as_str().unwrap();
+        let path = format!("/{id}");
+        let add = |_: &mut Head, l: &mut Whole| {
+            let r = json!({"title": "Paint", "words": "paint it", "asked_at": 1});
+            l.requests.insert(7, serde_json::from_value(r).unwrap());
+            for (n, sorted) in [(1, Some(20)), (2, Some(90)), (3, None)] {
+                let m = json!({"text": "x", "at": 1, "source": "pressed", "sorted_at": sorted});
+                l.messages.insert(n, serde_json::from_value(m).unwrap());
+            }
+            l.last.message = 3;
+            Ok(())
+        };
+        let lists = s.lists.clone().unwrap();
+        lists.change(id, ("x", "y"), 1, add).unwrap();
+        for (at, seen) in [(50, json!(["M1", "M2", "M3", "M9"])), (40, json!([]))] {
+            let body = json!({"at": at, "seen": seen});
+            let (status, _) = send(&s, "POST", &format!("{path}/left"), &phone, body).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let about = |r: &str| json!({"text": "in green", "send_id": r, "about": r});
+        let say = format!("{path}/messages");
+        let (status, _) = send(&s, "POST", &say, &phone, about("R7")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(&s, "POST", &say, &phone, about("R8")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (_, v) = send(&s, "GET", &path, &phone, json!(null)).await;
+        assert_eq!(v["about"]["left_at"], 50);
+        let seen = |m: &str| v["messages"][m]["seen_at"].as_u64();
+        assert_eq!((seen("M1"), seen("M2"), seen("M3")), (Some(50), None, None));
+        assert_eq!(v["messages"]["M4"]["about"], 7);
+        assert!(v["now"].as_u64().unwrap() > 50);
+    }
+
+    /// A request with its number and the stage worked out.
+    #[tokio::test]
+    async fn a_view_gets_the_stage_of_each_request() {
+        let d = tempfile::tempdir().unwrap();
+        let s = server(d.path());
+        let phone = token(&s, Role::View, "phone");
+        let (_, made) = send(&s, "POST", "", &phone, shop()).await;
+        let id = made["id"].as_str().unwrap();
+        let lists = s.lists.clone().unwrap();
+        let add = |_: &mut Head, l: &mut Whole| {
+            let stage = json!([{"name": "building", "group": "moving"}]);
+            l.about.stages = serde_json::from_value(stage).unwrap();
+            let r = json!({"title": "Paint", "words": "paint it", "asked_at": 1});
+            l.requests.insert(7, serde_json::from_value(r).unwrap());
+            Ok(())
+        };
+        lists.change(id, ("x", "y"), 1, add).unwrap();
+        let (_, v) = send(&s, "GET", &format!("/{id}"), &phone, json!(null)).await;
+        let want = json!({"name": "building", "group": "moving"});
+        assert_eq!(v["requests"]["R7"]["stage"], want);
+    }
+
+    #[test]
+    fn a_project_is_called_as_the_machines_call_it() {
+        for (p, want) in [
+            ("O/Shop", "o/shop"),
+            (" O/Shop/Apps/Web ", "o/shop/Apps/Web"),
+            ("~/Work/Shop", "~/Work/Shop"),
+            ("", ""),
+        ] {
+            assert_eq!(project(p), want);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_work_profile_and_nonsense_get_none() {
+        let d = tempfile::tempdir().unwrap();
+        let s = server(d.path());
+        let phone = token(&s, Role::View, "phone");
+        let of = |key: &str, v: &str| {
+            let mut b = shop();
+            b[key] = json!(v);
+            b
+        };
+        for (body, want) in [
+            (of("profile", "claude-work"), StatusCode::FORBIDDEN),
+            (of("profile", "../x"), StatusCode::BAD_REQUEST),
+            (of("title", " "), StatusCode::BAD_REQUEST),
+            (of("project", "a\nb"), StatusCode::BAD_REQUEST),
+            (shop(), StatusCode::OK),
+            (shop(), StatusCode::CONFLICT),
+        ] {
+            assert_eq!(
+                send(&s, "POST", "", &phone, body.clone()).await.0,
+                want,
+                "{body}"
+            );
+        }
+        let (_, v) = send(&s, "GET", "", &phone, json!(null)).await;
+        assert_eq!(v["lists"].as_array().unwrap().len(), 1);
+    }
+}

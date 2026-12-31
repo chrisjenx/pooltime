@@ -110,6 +110,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::TUNE,
         capability::RESPAWN,
         capability::REMOVE_FINISHED,
+        capability::OWNER_WORDS,
     ]
     .map(String::from)
     .to_vec();
@@ -167,6 +168,7 @@ pub fn add_moves(
 pub fn add_dialogs(report: &mut MachineReport, listening: bool) {
     if listening {
         report.capabilities.push(capability::DIALOG_ANSWERS.into());
+        report.capabilities.push(capability::SHOWN_ANSWERS.into());
     }
 }
 
@@ -469,6 +471,7 @@ mod tests {
             "tune",
             "respawn",
             "remove_finished",
+            "owner_words",
             "tunnel",
             "uploads",
             "attach",

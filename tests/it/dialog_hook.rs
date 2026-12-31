@@ -11,15 +11,18 @@ use std::time::{Duration, Instant};
 
 use pooltime::fleet::agent::dialogs::{listen, Serves};
 use pooltime::fleet::agent::profiles::ProfileSet;
-use pooltime::fleet::agent::AgentConfig;
+use pooltime::fleet::agent::{self, AgentConfig};
 use pooltime::fleet::claude::ClaudeCli;
 use pooltime::fleet::dialog::DialogAnswer;
 use pooltime::fleet::plan::Answer;
 use pooltime::fleet::prompt::Verdict;
-use pooltime::fleet::proto::{SessionInfo, MOVED_ON};
+use pooltime::fleet::proto::{capability, SessionInfo, SessionState, MOVED_ON};
+use pooltime::fleet::server::auth::{CodeTrust, Role, JOIN_TTL};
+use pooltime::fleet::server::Settings;
 use serde_json::{json, Value};
 
-use crate::support::procs;
+use crate::fleet_server::{machine, start, Fleet};
+use crate::support::{eventually, procs};
 
 const SID: &str = "aaaaaaaa-0000-4000-8000-000000000001";
 /// Far more than anything here takes.
@@ -86,6 +89,32 @@ impl Home {
         let mut open = std::fs::File::options();
         let mut f = (open.create(true).append(true).open(&self.transcript)).unwrap();
         writeln!(f, "{v}").unwrap();
+    }
+
+    /// Joins the fleet of `f` as `mini-1`.
+    async fn join(&mut self, f: &Fleet) {
+        let fleet = self.root.join("fleet");
+        std::fs::remove_file(AgentConfig::path(&fleet)).unwrap();
+        let trust = CodeTrust::Pinned(&f.fingerprint);
+        let code = (f.auth.auth)
+            .create_join_code(Role::Machine, "mini-1", JOIN_TTL, &f.base, trust)
+            .unwrap();
+        agent::join(&fleet, &code).await.unwrap();
+        self.cfg = AgentConfig::load(&fleet).unwrap();
+        self.cfg.claude = vec!["sh".into(), self.claude()];
+        self.cfg.claude_config_dir = Some(self.root.join("claude"));
+        self.cfg.auto_update = false;
+        self.cfg.cleanup.enabled = false;
+    }
+
+    /// A Claude Code that lists the session.
+    fn claude(&self) -> String {
+        let row = json!([{"id": "job1", "sessionId": SID, "name": "cards", "cwd": self.root,
+            "kind": "background", "state": "blocked", "pid": std::process::id()}]);
+        let script = format!("case \"$1\" in\n  --version) echo '2.1.99 (Claude Code)' ;;\n  agents) echo '{row}' ;;\nesac\n");
+        let path = self.root.join("claude.sh");
+        std::fs::write(&path, script).unwrap();
+        path.to_string_lossy().into()
     }
 
     fn agent(&self) -> Agent {
@@ -240,6 +269,127 @@ async fn a_question_open_while_the_agent_restarts_is_answered_after_it() {
     let (r, ()) = tokio::join!(answer, session);
     assert!(r.ok, "{r:?}");
     last.stop().await;
+}
+
+/// The session at a dialog, and the one whose board has its question, which is down or at work: what the
+/// owner presses reaches the dialog from the server, and the other hears nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_pressed_while_the_boards_session_is_down_or_busy_is_the_owners_and_ends_the_question(
+) {
+    for down in [true, false] {
+        answered_past_the_board(down).await;
+    }
+}
+
+async fn answered_past_the_board(down: bool) {
+    // Its machine is down once it has said nothing for so long; the other's agent asks all the time.
+    let mut settings = Settings::default();
+    if down {
+        settings.stale_after = Duration::from_secs(5);
+    }
+    let f = start(settings).await;
+    let mut home = Home::new();
+    home.join(&f).await;
+    let questions = json!([{"question": "Merge #12?", "header": "Merge", "options": [
+        {"label": "Yes", "description": "It goes to main"}, {"label": "No"}]}]);
+    home.row(json!({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "AskUserQuestion",
+         "input": {"questions": questions}}]}}));
+    let mut cli = ClaudeCli::new(vec!["sh".into(), home.claude()]);
+    cli.config_dir = home.cfg.claude_config_dir.clone();
+    let _agent = Stops(tokio::spawn({
+        let run = agent::run(home.cfg.clone(), cli, std::future::pending::<()>());
+        async move {
+            let _ = run.await;
+        }
+    }));
+
+    // The session with the board, on another machine that takes everything a machine can.
+    let mini = f.join(Role::Machine, "mini-2").await;
+    let mut board = machine("mini-2", &["app"], 1);
+    board.sessions[0].state = SessionState::Working;
+    let all = [
+        capability::REPLY,
+        capability::DIALOG_ANSWERS,
+        capability::SHOWN_ANSWERS,
+    ];
+    board.capabilities.extend(all.map(str::to_owned));
+    f.report(&mini, &board).await;
+
+    let view = f.join(Role::View, "phone").await;
+    let hook = home.hook(&questions);
+    eventually("the hook waits beside the dialog", || async {
+        let snap: Value = (f.req("GET", "/fleet/v1/sessions", Some(&view), None).await)
+            .json()
+            .await
+            .unwrap_or(Value::Null);
+        let all = snap["sessions"].as_array().cloned().unwrap_or_default();
+        all.iter()
+            .any(|s| s["session_id"] == SID && s["dialog_hook"] == "t1")
+            && all.iter().any(|s| s["session_id"] == "mini-2-s0") != down
+    })
+    .await;
+
+    let path = format!("/fleet/v1/sessions/{SID}/reply");
+    let body = |description: &str, id: &str| {
+        json!({"text": "Yes", "send_id": id, "dialog": "t1",
+            "answers": [{"question": "Merge #12?", "picked": ["Yes"]}],
+            "shown": [{"question": "Merge #12?", "options": [
+                {"label": "Yes", "description": description}, {"label": "No"}]}]})
+    };
+    // A board that said something else of it, first and on a repeat; and a machine's own word.
+    for ago in [Value::Null, json!(900)] {
+        let mut other = body("Nothing happens", "a-0");
+        other["tried_ms_ago"] = ago;
+        let r = f.req("POST", &path, Some(&view), Some(other)).await;
+        assert_eq!(r.status(), 409);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["code"], "not_as_shown", "{v}");
+    }
+    if !down {
+        let own = body("It goes to main", "a-0");
+        let r = f.req("POST", &path, Some(&mini), Some(own)).await;
+        assert_eq!(r.status(), 403);
+    }
+
+    let session = async {
+        let out: Value = serde_json::from_str(&printed(hook).await).unwrap();
+        let updated = &out["hookSpecificOutput"]["decision"]["updatedInput"];
+        assert_eq!(updated["answers"], json!({"Merge #12?": "Yes"}));
+        home.row(json!({"type": "user", "toolUseResult": {"answers": updated["answers"]},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}}));
+    };
+    let pressed = body("It goes to main", "a-1");
+    let press = f.req("POST", &path, Some(&view), Some(pressed.clone()));
+    let (r, ()) = tokio::join!(press, session);
+    let status = r.status();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(
+        (status.as_u16(), &v["result"]["ok"]),
+        (200, &json!(true)),
+        "{v}"
+    );
+
+    // Nothing is asked any more, and the same press again changes nothing.
+    let rows = pooltime::fleet::claude::peek::dialogs(&home.transcript).unwrap();
+    assert!(rows.open.is_empty() && rows.done.len() == 1);
+    let r = f.req("POST", &path, Some(&view), Some(pressed)).await;
+    assert_eq!(r.status(), 200);
+    let path = "/fleet/v1/commands?wait=0";
+    let sent: Value = (f.req("GET", path, Some(&mini), None).await)
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sent, json!([]), "to the board's session");
+}
+
+/// Ends the task it has.
+struct Stops(tokio::task::JoinHandle<()>);
+
+impl Drop for Stops {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// The same beside a plan: approved with its own input, or sent back with the owner's words.

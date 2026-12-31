@@ -40,6 +40,13 @@ data class DialogAnswer(
     val words: String? = null,
 )
 
+/** A question of a dialog as its owner had it on screen, its texts whole and as they came (`dialog::Shown`). */
+@Serializable
+data class ShownQuestion(val question: String, val options: List<ShownOption> = emptyList())
+
+@Serializable
+data class ShownOption(val label: String, val description: String? = null)
+
 /**
  * The question of a session's board a message answers, whole. It goes only while the newest board
  * asks exactly this ([Outbox.mayAnswer]): its text means nothing, or something else, to another.
@@ -59,9 +66,26 @@ data class BoardRef(
     /** The label of the option picked, or null when [words] were typed. */
     val option: String? = null,
     val words: String? = null,
-    /** The reply as it goes to the session. */
+    /** The reply as it goes to the session that publishes the board. */
     val send: String,
-)
+    /**
+     * The open dialog of session [asker] this is a question of: the answer goes there, not to the
+     * board's session. With [shown], as it stood on screen when its owner answered. Null: it goes
+     * through the board's session.
+     */
+    val dialog: String? = null,
+    val asker: String? = null,
+    val shown: ShownQuestion? = null,
+    /** [asker] didn't take it, so it goes through the board's session. */
+    val through: Boolean = false,
+) {
+    /** Whether both answer one question: a dialog's by its words there, any other by its id on the board. */
+    fun sameQuestion(o: BoardRef): Boolean = when {
+        dialog != null && o.dialog != null -> dialog == o.dialog && asked == o.asked
+        dialog == null && o.dialog == null -> question == o.question
+        else -> question == o.question && asked == o.asked
+    }
+}
 
 /**
  * A message the owner sent to a session, kept on this device from the tap on Send until the
@@ -110,7 +134,14 @@ data class OutMessage(
     val after: String? = null,
     /** What it answers on the session's board. */
     val board: BoardRef? = null,
-)
+    /** The other questions of the same dialog it answers too, all of one board. */
+    val also: List<BoardRef> = emptyList(),
+    /** The questions of [dialog] as their owner saw them: it goes into that dialog, asking exactly this, or nowhere. */
+    val shown: List<ShownQuestion> = emptyList(),
+) {
+    /** All that it answers on a board. */
+    val refs: List<BoardRef> get() = listOfNotNull(board) + also
+}
 
 /** Whether the session may have [m]: only then can its conversation show it. */
 fun mayBeThere(m: OutMessage): Boolean = m.maybe || m.state == OutState.Sending || m.state == OutState.Unsure || m.state == OutState.Taken
@@ -141,6 +172,9 @@ enum class Failure {
 
     /** The question it answers is over. */
     Over,
+
+    /** It surely went nowhere: the dialog doesn't ask what its owner saw, or can't be answered from afar. */
+    NotAsShown,
 }
 
 fun failureOf(e: Throwable): Failure = when {
@@ -151,6 +185,7 @@ fun failureOf(e: Throwable): Failure = when {
     e is ApiError.Forbidden -> Failure.Final
     e is ApiError.Server -> when {
         e.code == MOVED_ON || e.code == ANSWERED_FIRST -> Failure.Over
+        e.code == NOT_AS_SHOWN -> Failure.NotAsShown
         // Its session moves or restarts, or its machine is away: nothing was taken.
         e.code == TRY_AGAIN -> Failure.NotSent
         // The session isn't listed: its machine may be on its way back ([Outbox] says when it is gone).
@@ -164,6 +199,7 @@ fun failureOf(e: Throwable): Failure = when {
 /** The server's codes for an answer to a question that is over. */
 private const val MOVED_ON = "moved_on"
 private const val ANSWERED_FIRST = "answered_first"
+private const val NOT_AS_SHOWN = "not_as_shown"
 
 /** And for a message that can't be taken just now. */
 private const val TRY_AGAIN = "try_again"

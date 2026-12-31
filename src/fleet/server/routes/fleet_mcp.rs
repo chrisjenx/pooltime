@@ -6,7 +6,7 @@
 //! listed apart from the owner's and removed once finished), `fleet_needs_you` (tell the
 //! owner a session needs them while it keeps working), `fleet_answer` (hand the owner's answer
 //! to another session's open question dialog), and `fleet_tune` (change the model and effort of a
-//! running session). Claude Code has no native tool that
+//! running session). An assistant's session is shown the `list_*` tools besides ([`list_tools`]). Claude Code has no native tool that
 //! starts a session; the agent writes this server's entry (`pooltime-fleet`) into the default
 //! profile, authenticated by the machine token through the same `headersHelper` as the broker.
 //!
@@ -27,7 +27,8 @@ use bytes::Bytes;
 use pooltime_plugin::Question;
 use serde_json::{json, Value};
 
-use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
+use super::list_tools;
+use super::{ApiError, Shared, StartOrigin, StartRequest};
 use crate::claude_code::pins::newest_of_family;
 use crate::fleet::claude::tune::words;
 use crate::fleet::dialog::{self, DialogAnswer};
@@ -35,6 +36,7 @@ use crate::fleet::proto::{
     capability, effective_location, model_change, placement_rule, Automated, Command, ModelInfo,
     EFFORTS,
 };
+use crate::fleet::server::lists::Speaker;
 use crate::fleet::server::peers;
 use crate::fleet::server::placement::Work;
 use crate::fleet::server::FleetState;
@@ -73,6 +75,7 @@ async fn handle(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let caller = super::mcp::machine(&state, &headers, "the fleet's MCP tools")?.name;
+
     let Ok(Value::Object(msg)) = serde_json::from_slice::<Value>(&body) else {
         let r = rpc_error(Value::Null, PARSE_ERROR, "expected one JSON-RPC message");
         return Ok((StatusCode::BAD_REQUEST, r).into_response());
@@ -89,10 +92,29 @@ async fn handle(
         return Ok(rpc_error(id, INVALID_REQUEST, "method must be a string"));
     };
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let of_list = |n: &str| n.starts_with("list_");
+    let assistant = match method {
+        "ping" => None,
+        "tools/call" if !params["name"].as_str().is_some_and(of_list) => None,
+        _ => list_tools::assistant(&state, &caller, &profile, &headers).await,
+    };
     let result = match method {
-        "initialize" => initialize(&params, on_light_machine(&state, &caller)),
+        "initialize" => {
+            let mut v = initialize(&params, on_light_machine(&state, &caller));
+            if assistant.is_some() {
+                let said = v["instructions"].as_str().unwrap_or_default();
+                v["instructions"] = json!(said.to_owned() + list_tools::INSTRUCTIONS);
+            }
+            v
+        }
         "ping" => json!({}),
-        "tools/list" => tools(),
+        "tools/list" => {
+            let mut v = tools();
+            if let (Some(_), Some(all)) = (&assistant, v["tools"].as_array_mut()) {
+                all.extend(list_tools::tools());
+            }
+            v
+        }
         "tools/call" => {
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             match params.get("name").and_then(Value::as_str) {
@@ -107,6 +129,9 @@ async fn handle(
                 Some("fleet_needs_you") => fleet_needs_you(&state, &caller, &profile, &args).await,
                 Some("fleet_answer") => fleet_answer(&state, &caller, &profile, &args).await,
                 Some("fleet_tune") => fleet_tune(&state, &caller, &profile, &args).await,
+                Some(name) if of_list(name) => {
+                    list_tools::call(&state, assistant, &caller, &profile, name, args).await
+                }
                 Some(name @ ("fleet_fetch" | "fleet_show_app" | "fleet_action_status")) => {
                     tool_error(removed_tool(name))
                 }
@@ -446,11 +471,11 @@ fn session_schema() -> Value {
     })
 }
 
-fn text(t: impl Into<String>, is_error: bool) -> Value {
+pub(super) fn text(t: impl Into<String>, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": t.into() }], "isError": is_error })
 }
 
-fn tool_error(t: impl Into<String>) -> Value {
+pub(super) fn tool_error(t: impl Into<String>) -> Value {
     text(t, true)
 }
 
@@ -550,7 +575,7 @@ fn local_refused(machine: &str, instead: &str) -> Value {
     ))
 }
 
-async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Value) -> Value {
+async fn fleet_start(state: &Shared, caller: &str, profile: &str, args: &Value) -> Value {
     if !caller_serves(state, caller, profile) {
         return not_served(profile);
     }
@@ -661,7 +686,8 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         work,
         ..StartRequest::default()
     };
-    let out = start_session(state, req, StartOrigin::Fleet { automated }).await;
+    let origin = StartOrigin::Fleet { automated };
+    let out = super::start_noted(state, req, origin, Speaker::Program).await;
     let out = match out {
         Ok(o) => o,
         Err(e) => {
@@ -756,7 +782,7 @@ fn in_profile(state: &FleetState, s: &crate::fleet::proto::FleetSession, profile
 }
 
 /// Why [`find_session`] found none, as a sentence.
-enum Missing {
+pub(super) enum Missing {
     /// Nothing listed is called that (yet).
     Unknown(String),
     Ambiguous(String),
@@ -773,7 +799,7 @@ impl From<Missing> for String {
 /// The live session in `profile` that `name` names: its session id (or another it goes by, such
 /// as `$CLAUDE_CODE_SESSION_ID` in one that was cleared or resumed), its job id, or its exact
 /// name (one session only).
-fn find_session(
+pub(super) fn find_session(
     state: &FleetState,
     profile: &str,
     name: &str,
@@ -1108,6 +1134,22 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
     let answered = passed.answers.iter_mut().map(|a| &mut a.question);
     let names = answered.chain(&mut passed.skipped);
     super::answers::own_names(&s.info.cwd, asked, names);
+    // The caller reads the dialog unmasked: its words are sent on as they are, and its machine compares
+    // them with the real ones. Here they only have to name something.
+    let given = passed.answers.clone();
+    let texts = || asked.iter().map(|q| q.question.as_str());
+    for a in &mut passed.answers {
+        a.question = super::answers::masked_name(&a.question, texts());
+        if let Some(q) = asked.iter().find(|q| q.question == a.question) {
+            for label in &mut a.picked {
+                let labels = q.options.iter().map(|o| o.label.as_str());
+                *label = super::answers::masked_name(label, labels);
+            }
+        }
+    }
+    for name in &mut passed.skipped {
+        *name = super::answers::masked_name(name, texts());
+    }
     let there = format!("open {shown} on {} and answer it there", s.machine);
     let how = match dialog::hides(asked) {
         true => format!("Part of what it asks is hidden here: {there}"),
@@ -1128,8 +1170,20 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
             left - skipped
         ));
     }
-    let sent = super::answers::answer_dialog(state, &s, &passed.dialog, passed.answers);
-    let (outcome, said) = match sent.await {
+    // Passed on by a session: never the owner's own press.
+    let words = dialog::as_text(asked, &given);
+    let noted = super::words::tell(state, Speaker::Program, id, &words, Some(&passed.dialog)).await;
+    let noted = match noted {
+        Ok(n) => n,
+        Err(e) => return refuse(e.message().trim_end_matches(": nothing was sent").into()),
+    };
+    let sent = super::answers::answer_dialog(state, &s, &passed.dialog, given).await;
+    let arrived = match &sent {
+        Ok(()) => true,
+        Err(e) => e.0 == axum::http::StatusCode::GATEWAY_TIMEOUT,
+    };
+    super::words::went(state, noted, arrived).await;
+    let (outcome, said) = match sent {
         Ok(()) => {
             let skipped = match left {
                 0 => String::new(),
@@ -3311,6 +3365,7 @@ mod tests {
                 tried_ms_ago: None,
                 text: None,
                 one_text: true,
+                shown: None,
             };
             assert_eq!(*seen.lock().unwrap(), [want]);
         }
@@ -3468,29 +3523,41 @@ mod tests {
         }
     }
 
-    /// The caller can't name what it isn't shown: only the session has it.
+    /// The caller reads it unmasked: what it names is found by its masked copy, and its machine gets the
+    /// caller's own words, as only that can tell whether the hidden part is the same.
     #[tokio::test]
-    async fn fleet_answer_says_when_part_of_the_question_is_hidden() {
-        for (in_label, hidden) in [(true, true), (false, true), (false, false)] {
+    async fn fleet_answer_takes_a_dialog_with_a_hidden_part() {
+        let own = "Is token=FAKE1 the key?";
+        for (question, label, goes) in [
+            (own, "Use token=FAKE2", true),
+            ("Is token=••• the key?", "Use token=•••", true),
+            ("Is token=FAKE1 a key?", "Use token=FAKE2", false),
+            (own, "Take token=FAKE2", false),
+        ] {
             let mut p = a_dialog();
             let q = &mut p.question.as_mut().unwrap().questions[0];
-            match (hidden, in_label) {
-                (true, true) => q.options[1].label = "Use •••".into(),
-                (true, false) => q.question = "Is ••• the key?".into(),
-                _ => {}
-            }
+            q.question = "Is token=••• the key?".into();
+            q.options[1].label = "Use token=•••".into();
             let d = tempfile::tempdir().unwrap();
             let state = fleet(d.path());
             let (laptop, task, seen) = at_a_dialog(&state, ANSWERS, Some(p), taken());
-            let args = json!({"session": "s-1111", "dialog": "t1",
-                "answers": [{"question": "Is FAKE the key?", "picked": ["Use FAKE"]}]});
+            let args = json!({"session": "s-1111", "dialog": "t1", "skipped": ["Which fruits?"],
+                "answers": [{"question": question, "picked": [label]}]});
             let r = call_tool(&state, &laptop, "fleet_answer", args).await;
             task.abort();
             let t = result_text(&r);
-            let says = "hidden here: open \"watch slack\" on mini-1 and answer it there";
-            assert_eq!(t.contains(says), hidden, "{t}");
-            assert_eq!(t.contains("word for word"), !hidden, "{t}");
-            assert!(seen.lock().unwrap().is_empty());
+            assert_eq!(r["isError"], !goes, "{t}");
+            let seen = seen.lock().unwrap();
+            if goes {
+                let [Command::Answer { answers, .. }] = &seen[..] else {
+                    panic!("{seen:?}");
+                };
+                assert_eq!(answers[0].question, question);
+                assert_eq!(answers[0].picked, [label]);
+            } else {
+                let says = "hidden here: open \"watch slack\" on mini-1 and answer it there";
+                assert!(t.contains(says) && seen.is_empty(), "{t}");
+            }
         }
     }
 

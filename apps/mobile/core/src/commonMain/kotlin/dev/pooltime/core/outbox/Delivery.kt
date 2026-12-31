@@ -127,7 +127,7 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
             at.link is Link.Failed -> waits(WaitsOn.Access(at.link.error.message ?: "the server refuses this phone"))
             m.why == Outbox.LOCKED -> waits(WaitsOn.Access("this phone's access was revoked"))
             at.link != Link.Live -> waits(WaitsOn.Connection)
-            m.card != null && m.why == null && m.card != at.open && m.card != at.session?.dialogHook -> waits(WaitsOn.Conversation)
+            m.card != null && m.shown.isEmpty() && m.why == null && m.card != at.open && m.card != at.session?.dialogHook -> waits(WaitsOn.Conversation)
             at.held -> waits(WaitsOn.Board)
             new && at.first != null && at.first != m.id -> waits(WaitsOn.Turn)
             new && m.why == null -> Delivery.Sending

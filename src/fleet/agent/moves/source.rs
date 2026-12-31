@@ -1463,6 +1463,9 @@ async fn fail(ctx: &MoveCtx, prof: Option<&MoveProfile>, rec: &mut AgentMove, e:
     }
 }
 
+/// How [`called_off_text`] ends: its reason can have lines.
+pub const CALLED_OFF_ENDS: &str = "Start again what you stopped and carry on.";
+
 /// What a session told to wind down is told when its move is called off: it was asked to
 /// clean its build output first ([`WIND_DOWN`]), which no abort can undo.
 fn called_off_text(to: &str, reason: &str, machine: &str) -> String {

@@ -46,6 +46,14 @@ const KEYS: &[&str] = &[
     "secret_access_key",
 ];
 
+/// Words that start a sentence after `credential: …` and are nobody's credential.
+const PROSE: &[&str] = &[
+    "a", "all", "an", "and", "any", "are", "as", "at", "both", "by", "can", "do", "each", "for",
+    "from", "has", "how", "if", "in", "is", "it", "its", "no", "none", "not", "of", "on", "one",
+    "only", "or", "see", "that", "the", "their", "there", "these", "they", "this", "those", "to",
+    "two", "was", "we", "what", "when", "where", "which", "who", "why", "with", "you", "your",
+];
+
 /// Shortest tail after a token prefix that counts as a token.
 const MIN_TOKEN: usize = 4;
 
@@ -58,7 +66,7 @@ fn token_char(c: char) -> bool {
 }
 
 /// Byte length of the leading run of `s` whose chars satisfy `f`.
-fn run(s: &str, f: impl Fn(char) -> bool) -> usize {
+fn run(s: &str, mut f: impl FnMut(char) -> bool) -> usize {
     s.chars().take_while(|c| f(*c)).map(char::len_utf8).sum()
 }
 
@@ -139,10 +147,28 @@ fn token_at(s: &str) -> Option<(usize, usize)> {
     (n >= MIN_TOKEN).then_some((p.len(), p.len() + n))
 }
 
+/// Whether the first `n` bytes of `s` are one of the [`PROSE`] words, whole.
+fn prose(s: &str, n: usize) -> bool {
+    let word = s[..n].trim_end_matches(['.', ':']);
+    let after = s[n..].trim_start_matches([',', ';', ')', '?', '!']);
+    PROSE.iter().any(|p| word.eq_ignore_ascii_case(p))
+        && (after.is_empty() || after.starts_with(char::is_whitespace))
+}
+
+/// The longest name with dots in it that is looked at as one.
+const MAX_DOTTED: usize = 256;
+
 /// A credential-like key with its value at the start of `s`: `key=value`, `key: value`,
 /// `"key": "value"`, `Bearer value`; (bytes to keep, bytes to skip).
 fn keyed_at(s: &str) -> Option<(usize, usize)> {
-    let id_len = run(s, |c| word_char(c) || c == '.');
+    // A name after a dot is looked at by itself later, so a long row of them needs no end here: that
+    // would take time by the square of its length.
+    let (mut at, mut dotted) = (0, false);
+    let id_len = run(s, |c| {
+        at += 1;
+        dotted |= c == '.';
+        (word_char(c) || c == '.') && (at <= MAX_DOTTED || !dotted)
+    });
     if id_len == 0 {
         return None;
     }
@@ -190,6 +216,12 @@ fn keyed_at(s: &str) -> Option<(usize, usize)> {
         }
         _ => run(&s[j..], token_char),
     };
+    // `credential: one of the notes` is a sentence. Anything else is hidden, a plain word too: it
+    // may be a password.
+    let spaced = s[..j].ends_with([' ', '\t']) && s[..j].trim_end().ends_with(':');
+    if spaced && prose(&s[j..], n) {
+        return None;
+    }
     (n > 0).then_some((keep, j + n))
 }
 
@@ -215,6 +247,25 @@ mod tests {
     }
 
     #[test]
+    fn a_long_name_with_dots_is_quick_and_still_masked() {
+        let start = std::time::Instant::now();
+        let long = "a.".repeat(200_000);
+        assert_eq!(r(&long), long);
+        assert_eq!(
+            r(&format!("{long}token=FAKE123")),
+            format!("{long}token=•••")
+        );
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        let word = "a".repeat(1000);
+        assert_eq!(
+            r(&format!("{word}_token=FAKE1")),
+            format!("{word}_token=•••")
+        );
+        assert_eq!(r("my.app_token=FAKE1"), "my.app_token=•••");
+    }
+
+    #[test]
     fn values_after_credential_keys_in_any_syntax() {
         assert_eq!(r("token=FAKE123"), "token=•••");
         assert_eq!(r("GITHUB_TOKEN: FAKE123 next"), "GITHUB_TOKEN: ••• next");
@@ -236,6 +287,37 @@ mod tests {
         // Words that merely contain a key name are left alone.
         assert_eq!(r("tokenizer=fast mytoken"), "tokenizer=fast mytoken");
         assert_eq!(r("the token is ready"), "the token is ready");
+    }
+
+    #[test]
+    fn prose_after_a_credential_word_is_shown_and_a_value_is_not() {
+        for t in [
+            "Which credential: one of the notes names it?",
+            "the password: see the wiki",
+            "Token: none.",
+            "auth: not needed, secret: the one in the vault",
+            "credentials: (none)",
+        ] {
+            assert_eq!(r(t), t);
+        }
+        for (t, shown) in [
+            ("password: hunter", "password: •••"),
+            ("password: hunter is mine", "password: ••• is mine"),
+            ("password: one2three", "password: •••"),
+            ("password: one-two-three", "password: •••"),
+            ("password: the.fake.value", "password: •••"),
+            ("password: No!FAKE", "password: •••!FAKE"),
+            ("password=one", "password=•••"),
+            ("password:one", "password:•••"),
+            (r#""password": "one""#, r#""password": "•••""#),
+            ("token: see Bearer FAKEFAKE", "token: see Bearer •••"),
+            (
+                "credential: one of xoxb-FAKE-0000",
+                "credential: one of xoxb-•••",
+            ),
+        ] {
+            assert_eq!(r(t), shown, "{t}");
+        }
     }
 
     #[test]

@@ -1,6 +1,8 @@
 package dev.pooltime.core.board
 
 import dev.pooltime.core.outbox.BoardRef
+import dev.pooltime.core.outbox.ShownOption
+import dev.pooltime.core.outbox.ShownQuestion
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.sessions.Group
@@ -54,7 +56,26 @@ data class Board(
     val unread: List<String?> = emptyList(),
     /** The sessions it looks after, by any id they go by. */
     val manages: List<String> = emptyList(),
+    /** The open dialogs of other sessions its questions stand for. */
+    val covers: List<Cover> = emptyList(),
 ) {
+    /** The dialog that [q] is a question of; null when the board names none, or several, of its asker. */
+    fun dialogOf(q: BoardQuestion): String? =
+        q.from?.session?.ifBlank { null }?.let { s -> covers.filter { it.session == s }.map { it.dialog }.distinct().singleOrNull() }
+
+    /** The questions that stand here for [dialog], answered ones too. */
+    fun questionsOf(dialog: String): List<BoardQuestion> = questions.filter { (it.open || it.kept) && dialogOf(it) == dialog }
+
+    /**
+     * Whether [q] is what [ref] answers. A dialog's question is known by its words there, whatever
+     * number the board gives it. While the board names no dialog for it, it has to be the same in all.
+     */
+    fun same(ref: BoardRef, q: BoardQuestion): Boolean =
+        if (ref.dialog == null) ref.sameAs(q) else q.text == ref.asked && (dialogOf(q)?.let { it == ref.dialog } ?: (ref.sameAs(q) && q.from?.session == ref.asker))
+
+    /** The open question that [ref] answers, or that stands in its place under the same id; one of a dialog has no such place. */
+    fun find(ref: BoardRef): BoardQuestion? = if (ref.dialog == null) open(ref.question) else questions.firstOrNull { it.open && same(ref, it) }
+
     /** Question [id], or null when it isn't open here. */
     fun open(id: String): BoardQuestion? = questions.firstOrNull { it.id == id && it.open }
 
@@ -63,7 +84,7 @@ data class Board(
 
     /** Whether this board asks exactly what [ref] answers, and would take that answer; null when nothing can tell. */
     fun asks(ref: BoardRef): Boolean? = when {
-        questions.any { it.id == ref.question } -> open(ref.question)?.let { ref.fits(it) && ref.sawAll(it) } == true
+        find(ref) != null || questions.any { it.id == ref.question } -> find(ref)?.let { same(ref, it) && ref.fits(it) && ref.sawAll(it) } == true
         else -> if (mayHide(ref.question)) null else false
     }
 }
@@ -74,9 +95,14 @@ fun BoardRef.sameAs(q: BoardQuestion): Boolean = q.id == question && q.text == a
 /** Whether [q] shows what its owner looked at when they answered: its detail and its pictures. */
 fun BoardRef.sawAll(q: BoardQuestion): Boolean = look == null || look == q.look
 
-/** Whether this is still an answer to [q]: the same question, with this option or these words sent the same way. */
+/** Whether this is still an answer to [q], the question it is for ([Board.same]): with this option or these words, sent the same way. */
 fun BoardRef.fits(q: BoardQuestion): Boolean =
-    sameAs(q) && if (option != null) q.options.any { it.label == option && q.reply(it) == send } else q.reply(words.orEmpty()) == send
+    // Into a dialog go the label or the words, not the board's reply.
+    if (dialog != null) shown == q.shown && q.plain
+    else sameAs(q) && if (option != null) q.options.any { it.label == option && q.reply(it) == send } else q.reply(words.orEmpty()) == send
+
+/** A dialog of [session] that the board stands for, by the id of its call. */
+data class Cover(val session: String, val dialog: String)
 
 data class BoardQuestion(
     val id: String,
@@ -121,6 +147,15 @@ data class BoardQuestion(
         h.toULong().toString(16)
     }
 
+    /** Its own words and those of its choices, as its asker's machine compares them. */
+    val shown: ShownQuestion get() = ShownQuestion(text, options.map { ShownOption(it.label, it.description.ifEmpty { null }) })
+
+    /** What stands for a masked credential is part of it: its owner reads less than the session wrote. */
+    val hides: Boolean get() = HIDDEN in text || options.any { HIDDEN in it.label || HIDDEN in it.description }
+
+    /** An answer says no more than what stands on screen: [sends] and [sendsBefore] have nothing to add. */
+    val plain: Boolean get() = sendsBefore == null && options.none { sends(it) != null }
+
     /** The reply that picks [option]. */
     fun reply(option: BoardOption): String = option.send?.takeIf { it.isNotBlank() } ?: reply(option.label)
 
@@ -140,6 +175,9 @@ data class BoardQuestion(
     companion object {
         const val OPEN = "open"
         const val KEPT = "kept"
+
+        /** `peek::HIDDEN`. */
+        private const val HIDDEN = "•••"
     }
 }
 
@@ -196,7 +234,11 @@ fun parseBoard(text: String): Board {
         if (q != null && questions.none { it.id == q.id }) questions += q else unread += (e as? JsonObject)?.text("id")?.ifBlank { null }
     }
     val manages = top.list("manages").mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.ifBlank { null } }
-    return Board(top.text("title").orEmpty().trim(), questions, unread, manages)
+    val covers = top.list("covers").mapNotNull { e ->
+        val c = e as? JsonObject ?: return@mapNotNull null
+        Cover(c.text("session")?.ifBlank { null } ?: return@mapNotNull null, c.text("dialog")?.ifBlank { null } ?: return@mapNotNull null)
+    }
+    return Board(top.text("title").orEmpty().trim(), questions, unread, manages, covers)
 }
 
 private fun question(o: JsonObject): BoardQuestion? = BoardQuestion(

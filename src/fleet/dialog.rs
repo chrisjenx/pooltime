@@ -42,6 +42,79 @@ pub struct DialogAnswer {
     pub note: Option<String>,
 }
 
+/// A question as the owner had it before them when they answered: never masked or shortened by who
+/// sends it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shown {
+    pub question: String,
+    /// They could pick several.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub multi_select: bool,
+    pub options: Vec<ShownOption>,
+}
+
+impl Shown {
+    /// As a view has the question.
+    pub fn question(&self) -> Question {
+        let options = self
+            .options
+            .iter()
+            .map(|o| pooltime_plugin::QuestionOption {
+                label: o.label.clone(),
+                description: o.description.clone(),
+                ..Default::default()
+            });
+        Question {
+            question: self.question.clone(),
+            header: None,
+            multi_select: self.multi_select,
+            options: options.collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShownOption {
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Answers, and what the owner was shown when they gave them, where that has to be compared.
+#[derive(Clone, Copy, Debug)]
+pub struct Said<'a> {
+    pub answers: &'a [DialogAnswer],
+    pub shown: Option<&'a [Shown]>,
+}
+
+impl<'a> From<&'a [DialogAnswer]> for Said<'a> {
+    fn from(answers: &'a [DialogAnswer]) -> Said<'a> {
+        Said {
+            answers,
+            shown: None,
+        }
+    }
+}
+
+impl<'a> From<&'a Vec<DialogAnswer>> for Said<'a> {
+    fn from(answers: &'a Vec<DialogAnswer>) -> Said<'a> {
+        answers.as_slice().into()
+    }
+}
+
+impl Said<'_> {
+    /// The answers with each question and label named as in `masked`, a view's copy of the `raw`
+    /// questions. Refused when the owner was shown something else than `raw` asks.
+    pub fn of(&self, raw: &Value, masked: &[Question]) -> Result<Vec<DialogAnswer>, String> {
+        match self.shown {
+            Some(shown) => as_shown(raw, masked, shown, self.answers),
+            None => Ok(renamed(raw, masked, self.answers)),
+        }
+    }
+}
+
 /// `text` as the answer to `q`: the options it names, where it is nothing but them (several with
 /// `, ` between them where the question takes that), else the owner's words, after any such options.
 pub fn from_text(q: &Question, text: &str) -> DialogAnswer {
@@ -126,6 +199,162 @@ pub fn options_apart(raw: &Value, shown: &[Question]) -> bool {
     (shown.iter().enumerate()).all(|(i, q)| {
         (raw.get(i)).is_some_and(|r| (0..q.options.len()).all(|o| !looks_like_another(r, q, o)))
     })
+}
+
+/// Which of `all`, each by its own words and by its masked copy, is meant by `name`: the one that says
+/// it in its own words, else in a copy that shows that something is hidden. `None` unless it is one.
+fn meant<'a>(
+    name: &str,
+    all: impl Iterator<Item = (Option<&'a str>, &'a str)> + Clone,
+) -> Option<usize> {
+    let one = |is: &dyn Fn(Option<&str>, &str) -> bool| {
+        let mut at = all.clone().enumerate().filter(|(_, (o, m))| is(*o, m));
+        match (at.next(), at.next()) {
+            (Some((i, _)), None) => Ok(Some(i)),
+            (None, _) => Ok(None),
+            _ => Err(()),
+        }
+    };
+    match one(&|own, _| own == Some(name)) {
+        Ok(None) if name.contains(HIDDEN) => one(&|_, masked| masked == name).ok()?,
+        at => at.ok()?,
+    }
+}
+
+fn raw_question(raw: &Value, i: usize) -> Option<&str> {
+    raw.get(i)?.get("question")?.as_str()
+}
+
+/// `answers` with each name that is one of `raw`'s own, or its masked copy, as `masked` has it. A name
+/// that is neither stays: it fits nothing, or several, which is refused later.
+fn renamed(raw: &Value, masked: &[Question], answers: &[DialogAnswer]) -> Vec<DialogAnswer> {
+    let one = |a: &DialogAnswer| {
+        let mut a = a.clone();
+        let names =
+            (masked.iter().enumerate()).map(|(i, q)| (raw_question(raw, i), q.question.as_str()));
+        let Some(i) = meant(&a.question, names) else {
+            return a;
+        };
+        a.question.clone_from(&masked[i].question);
+        for label in &mut a.picked {
+            let options = &masked[i].options;
+            let names = (options.iter().enumerate())
+                .map(|(o, opt)| (raw_label(&raw[i], o), opt.label.as_str()));
+            if let Some(o) = meant(label, names) {
+                label.clone_from(&options[o].label);
+            }
+        }
+        a
+    };
+    answers.iter().map(one).collect()
+}
+
+/// Whether `text` has a character that doesn't show, so that it could be another text than it looks, or
+/// that turns or breaks the text around it. How an emoji is drawn may be said right after it.
+fn hides_something(text: &str) -> bool {
+    let odd = |c: char| {
+        unseen(c)
+            || super::proto::hides(c)
+            || (c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+            || matches!(c,
+                '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{2028}' | '\u{2029}' | '\u{2065}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0d}'
+                | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+    };
+    let mut shows = false;
+    for c in text.chars() {
+        let style = matches!(c, '\u{fe0e}' | '\u{fe0f}');
+        if odd(c) || (style && !shows) {
+            return true;
+        }
+        shows = !style && !c.is_whitespace();
+    }
+    false
+}
+
+/// Whether the owner who saw `shown` saw `own`: word for word, or its masked copy with the hidden part
+/// there to see. Never where `own` has something that doesn't show or turns the text around.
+fn saw(own: &str, shown: &str) -> bool {
+    !hides_something(own)
+        && (own == shown || (shown.contains(HIDDEN) && super::claude::peek::redact(own) == shown))
+}
+
+/// `answers` by the names of `masked`, once it is sure that `shown` is all that the `raw` questions
+/// ask and that each of them is answered. Says what differs, in no words of theirs.
+fn as_shown(
+    raw: &Value,
+    masked: &[Question],
+    shown: &[Shown],
+    answers: &[DialogAnswer],
+) -> Result<Vec<DialogAnswer>, String> {
+    let no = |why: &str| Err(why.to_owned());
+    let Some(asked) = raw.as_array().filter(|a| a.len() == masked.len()) else {
+        return no("it can't be read");
+    };
+    if asked.len() != shown.len() {
+        return no("it has another number of questions");
+    }
+    // As the owner would have it: what isn't there says nothing.
+    let text = |v: &Value, k: &str| match v.get(k) {
+        None | Some(Value::Null) => Some(String::new()),
+        Some(t) => t.as_str().map(str::to_owned),
+    };
+    let same = |v: &Value, k: &str, s: &str| text(v, k).is_some_and(|own| saw(&own, s));
+    for ((q, m), s) in asked.iter().zip(masked).zip(shown) {
+        if !same(q, "question", &s.question) {
+            return no("a question says something else");
+        }
+        if m.multi_select != s.multi_select {
+            return no("a question takes another number of options");
+        }
+        let none = Vec::new();
+        let options = match q.get("options") {
+            None | Some(Value::Null) => &none,
+            Some(o) => match o.as_array() {
+                Some(o) => o,
+                None => return no("it can't be read"),
+            },
+        };
+        if options.len() != s.options.len() {
+            return no("a question has another number of options");
+        }
+        for (o, s) in options.iter().zip(&s.options) {
+            let description = s.description.as_deref().unwrap_or_default();
+            if !same(o, "label", &s.label) || !same(o, "description", description) {
+                return no("an option says something else");
+            }
+            if !text(o, "preview").is_some_and(|p| p.trim().is_empty()) {
+                return no("an option has a preview");
+            }
+        }
+    }
+    let one_each = |q: &Question| {
+        let mut seen = std::collections::HashSet::new();
+        q.options.iter().all(|o| seen.insert(&o.label))
+    };
+    if !distinct(masked) || !masked.iter().all(one_each) {
+        return no("two of its questions or options look the same");
+    }
+    let mut out = Vec::new();
+    for a in answers {
+        let Some(i) = shown.iter().position(|s| s.question == a.question) else {
+            return no("an answer names no question that was shown");
+        };
+        let mut a = a.clone();
+        a.question.clone_from(&masked[i].question);
+        for label in &mut a.picked {
+            let Some(o) = shown[i].options.iter().position(|o| o.label == *label) else {
+                return no("a picked label was not shown");
+            };
+            label.clone_from(&masked[i].options[o].label);
+        }
+        out.push(a);
+    }
+    if places(masked, &out)?.len() != masked.len() {
+        return no("a question has no answer");
+    }
+    Ok(out)
 }
 
 /// Whether `answers` pick a label that hides something. Only the session's machine can fill that
@@ -547,5 +776,194 @@ mod tests {
         );
         assert_eq!(as_text(&all[..1], &answers[..1]), "Red — darker");
         assert_eq!(as_text(&all, &answers[..1]), "Color: Red — darker");
+    }
+
+    /// `raw` as a view that shows it unmasked has it.
+    fn seen(raw: &Value) -> Vec<Shown> {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        let one = |q: &Value| Shown {
+            question: text(&q["question"]),
+            multi_select: q["multiSelect"] == true,
+            options: (q["options"].as_array().unwrap().iter())
+                .map(|o| ShownOption {
+                    label: text(&o["label"]),
+                    description: o["description"].as_str().map(str::to_owned),
+                })
+                .collect(),
+        };
+        raw.as_array().unwrap().iter().map(one).collect()
+    }
+
+    fn masked(raw: &Value) -> Vec<Question> {
+        super::super::claude::peek::questions(&json!({"questions": raw}))
+    }
+
+    fn merge() -> Value {
+        json!([
+            {"question": "Merge #12? auth: \"docs only\"", "header": "Merge", "multiSelect": false,
+             "options": [{"label": "Yes", "description": "It goes to main"}, {"label": "No"}]},
+            {"question": "Which fruits?", "multiSelect": true,
+             "options": [{"label": "token=FAKE1", "description": ""}, {"label": "Plum"}]},
+        ])
+    }
+
+    #[test]
+    fn answers_to_what_was_shown_fit_the_dialog_that_asks_just_that() {
+        let raw = merge();
+        let masked = masked(&raw);
+        assert!(masked[0].question.contains(HIDDEN));
+        let own = seen(&raw);
+        let answers = [
+            a("Which fruits?", &["token=FAKE1", "Plum"], None, None),
+            a(&own[0].question, &["Yes"], None, None),
+        ];
+        let said = Said {
+            answers: &answers,
+            shown: Some(&own),
+        };
+        let g = given(&raw, &masked, &said.of(&raw, &masked).unwrap()).unwrap();
+        assert_eq!(g.answers[&own[0].question], "Yes");
+        assert_eq!(g.answers["Which fruits?"], "token=FAKE1, Plum");
+        // Or its masked copy, where they saw that something is hidden.
+        let mut hidden = own.clone();
+        hidden[0].question.clone_from(&masked[0].question);
+        let answers = [
+            a(&masked[0].question, &["No"], None, None),
+            a("Which fruits?", &[], Some("none"), None),
+        ];
+        let said = Said {
+            answers: &answers,
+            shown: Some(&hidden),
+        };
+        let g = given(&raw, &masked, &said.of(&raw, &masked).unwrap()).unwrap();
+        assert_eq!(g.answers[&own[0].question], "No");
+    }
+
+    #[test]
+    fn a_dialog_that_asks_anything_else_than_was_shown_is_refused() {
+        type Change = fn(&mut Value, &mut Vec<Shown>, &mut Vec<DialogAnswer>);
+        let cases: [(&str, Change); 18] = [
+            ("only the hidden part differs", |r, _, _| {
+                r[0]["question"] = json!("Merge #12? auth: \"drop the database\"");
+            }),
+            ("a word", |_, s, a| {
+                s[0].question = "Merge #13?".into();
+                a[0].question.clone_from(&s[0].question);
+            }),
+            ("a space", |_, s, _| s[0].options[0].label.push(' ')),
+            ("a label", |r, _, _| {
+                r[0]["options"][1]["label"] = json!("Never")
+            }),
+            ("a hidden label", |r, _, _| {
+                r[1]["options"][0]["label"] = json!("token=FAKE2");
+            }),
+            ("a description", |r, _, _| {
+                r[0]["options"][0]["description"] = json!("It drops the database");
+            }),
+            ("a description more", |r, _, _| {
+                r[0]["options"][1]["description"] = json!("Not now");
+            }),
+            ("a preview", |r, _, _| {
+                r[0]["options"][0]["preview"] = json!("+1")
+            }),
+            ("the order", |_, s, _| s[0].options.reverse()),
+            ("the questions' order", |_, s, _| s.reverse()),
+            ("an option more", |r, _, _| {
+                r[0]["options"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"label": "Later"}));
+            }),
+            ("a question more", |r, _, _| {
+                r.as_array_mut()
+                    .unwrap()
+                    .push(json!({"question": "Sure?", "options": []}));
+            }),
+            ("several to pick", |r, _, _| {
+                r[0]["multiSelect"] = json!(true)
+            }),
+            ("a character that doesn't show", |r, s, a| {
+                r[0]["options"][0]["label"] = json!("Y\u{200b}es");
+                s[0].options[0].label = "Y\u{200b}es".into();
+                a[0].picked = vec!["Y\u{200b}es".into()];
+            }),
+            ("not every question answered", |_, _, a| {
+                a.pop();
+            }),
+            ("a question answered twice", |_, _, a| a[1] = a[0].clone()),
+            ("two options of one label", |r, s, _| {
+                r[0]["options"][1] = json!({"label": "Yes"});
+                s[0].options[1].label = "Yes".into();
+            }),
+            ("a label nobody saw", |_, _, a| {
+                a[0].picked = vec!["Sure".into()]
+            }),
+        ];
+        for (what, change) in cases {
+            let mut raw = merge();
+            let mut shown = seen(&raw);
+            let mut answers = vec![
+                a(&shown[0].question, &["Yes"], None, None),
+                a("Which fruits?", &["Plum"], None, None),
+            ];
+            change(&mut raw, &mut shown, &mut answers);
+            let said = Said {
+                answers: &answers,
+                shown: Some(&shown),
+            };
+            let why = said.of(&raw, &masked(&raw)).expect_err(what);
+            assert!(!why.contains("Merge") && !why.contains("FAKE"), "{why}");
+        }
+    }
+
+    #[test]
+    fn what_does_not_show_is_never_what_the_owner_saw() {
+        let odd = "\u{34f}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}\u{180e}\u{180f}\u{200b}\u{200d}\u{2028}\
+            \u{2029}\u{202e}\u{2065}\u{2800}\u{3164}\u{fe00}\u{fe0d}\u{ffa0}\u{fff9}\u{fffb}\u{1bca0}\u{1d173}\
+            \u{e0001}\u{e0041}\u{e0100}\u{e0fff}\u{ad}\u{feff}\u{7}\u{1b}\u{85}";
+        for c in odd.chars() {
+            let text = format!("Keep{c} it?");
+            assert!(!saw(&text, &text), "{:x}", u32::from(c));
+        }
+        // How an emoji is drawn, right after it.
+        for text in [
+            "Ship it \u{2764}\u{fe0f}?",
+            "\u{2714}\u{fe0e} caf\u{e9}\n\u{1f680}",
+            "Für\u{a0}2\u{202f}€?",
+        ] {
+            assert!(saw(text, text), "{text}");
+        }
+        for text in [
+            "\u{fe0f}Ship",
+            "Ship \u{fe0f}it",
+            "\u{2764}\u{fe0f}\u{fe0f}",
+        ] {
+            assert!(!saw(text, text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_a_questions_own_words_or_its_masked_copy() {
+        let raw = merge();
+        let masked = masked(&raw);
+        let own = &seen(&raw)[0].question;
+        let fits = |q: &str, label: &str| {
+            let answers = [a(q, &[label], None, None)];
+            let said = Said::from(&answers[..]).of(&raw, &masked).unwrap();
+            places(&masked, &said).is_ok()
+        };
+        assert!(fits(own, "Yes") && fits(&masked[0].question, "Yes"));
+        assert!(fits("Which fruits?", "token=FAKE1"));
+        assert!(fits("Which fruits?", &masked[1].options[0].label));
+        assert!(!fits("Merge #12? auth: \"something else\"", "Yes"));
+        assert!(!fits("Which fruits?", "token=FAKE2"));
+        // Two that look the same: the answer would name either.
+        let two = json!([{"question": "Use?", "options": [{"label": "token=FAKE1"}, {"label": "token=FAKE2"}]}]);
+        let shown = super::tests::masked(&two);
+        for (label, ok) in [("token=FAKE2", false), ("token=•••", false)] {
+            let answers = [a("Use?", &[label], None, None)];
+            let said = Said::from(&answers[..]).of(&two, &shown).unwrap();
+            assert_eq!(given(&two, &shown, &said).is_ok(), ok, "{label}");
+        }
     }
 }

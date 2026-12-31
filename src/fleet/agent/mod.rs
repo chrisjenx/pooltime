@@ -45,6 +45,7 @@ pub mod update;
 pub mod uploads;
 pub mod usage;
 pub mod watch;
+pub mod words;
 pub mod worktrees;
 
 use std::path::Path;

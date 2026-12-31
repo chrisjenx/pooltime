@@ -30,6 +30,8 @@ mod answers;
 mod elsewhere;
 mod fleet_mcp;
 pub(crate) mod inference;
+mod list_tools;
+mod lists;
 mod mcp;
 mod moves;
 mod peers;
@@ -37,6 +39,7 @@ mod prompt;
 mod sync;
 mod transcript;
 mod uploads;
+mod words;
 
 type Shared = Arc<FleetState>;
 
@@ -218,6 +221,27 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/notify", post(notify))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
+        .route("/fleet/v1/lists", get(lists::all).post(lists::make))
+        .route(
+            "/fleet/v1/lists/{id}",
+            get(lists::read).post(lists::set).delete(lists::delete),
+        )
+        .route("/fleet/v1/lists/{id}/messages", post(lists::say))
+        .route("/fleet/v1/lists/{id}/left", post(lists::left))
+        .route(
+            "/fleet/v1/lists/{id}/questions/{question}/answer",
+            post(lists::answer),
+        )
+        .route(
+            "/fleet/v1/lists/{id}/requests/{request}/drop",
+            post(lists::drop_request),
+        )
+        .route(
+            crate::fleet::words::PATH,
+            post(words::heard).layer(axum::extract::DefaultBodyLimit::max(
+                crate::fleet::words::BODY_LIMIT,
+            )),
+        )
         .route("/fleet/v1/assistant", any(old_assistant))
         .route("/fleet/v1/assistant/{*rest}", any(old_assistant))
         .merge(sync::routes())
@@ -691,6 +715,7 @@ async fn report(
     state.record_versions(&p.name, &report);
     let machine = p.name.clone();
     let moves = report.moves.clone();
+    let words = words::wanted(&state, &p.name, &report).await;
     state.registry().report(&p.name, report, Instant::now());
     if let Err(e) = state.settle_pins() {
         tracing::warn!("a new pin's place: {e:#}");
@@ -710,6 +735,7 @@ async fn report(
         update: Some(state.fleet_update_for(&machine)),
         inference_relay,
         inference_relay_urls,
+        words,
     };
     Ok(Json(answer).into_response())
 }
@@ -1041,10 +1067,34 @@ async fn dispatch(
     headers: HeaderMap,
     Json(req): Json<StartRequest>,
 ) -> Result<Json<CommandOutcome>, ApiError> {
-    authorize(&state, &headers, Role::View)?;
-    start_session(&state, req, StartOrigin::View)
+    let who = authorize(&state, &headers, Role::View)?;
+    let speaker = words::speaker(&who, &headers);
+    start_noted(&state, req, StartOrigin::View, speaker)
         .await
         .map(Json)
+}
+
+/// [`start_session`], with a note of whose words the session starts with. Not in a task of its own: a
+/// start whose caller goes away is withdrawn. Its note then stays, as the session may have started.
+async fn start_noted(
+    state: &FleetState,
+    req: StartRequest,
+    origin: StartOrigin,
+    speaker: super::lists::Speaker,
+) -> Result<CommandOutcome, ApiError> {
+    let told = words::tell(state, speaker, "", &req.prompt, None).await?;
+    let out = start_session(state, req, origin).await;
+    match &out {
+        Ok(o) if o.result.ok => {
+            let id = o.result.session.as_ref().map(|s| s.session_id.clone());
+            let id = id.or_else(|| o.result.session_id.clone());
+            words::started(state, told, id.unwrap_or_default()).await;
+        }
+        // It may have started all the same.
+        Err(e) if e.0 == StatusCode::GATEWAY_TIMEOUT => {}
+        _ => words::went(state, told, false).await,
+    }
+    out
 }
 
 /// Start a session: place it (as `origin` allows), queue the dispatch and wait for the agent's
@@ -1305,6 +1355,10 @@ struct ReplyRequest {
     /// they can't go in one by one.
     #[serde(default)]
     answers: Vec<crate::fleet::dialog::DialogAnswer>,
+    /// What the owner had before them when they gave `answers`: those go into the dialog that asks
+    /// just that, or nowhere, and `text` isn't used. Only from the owner's own views.
+    #[serde(default)]
+    shown: Option<Vec<crate::fleet::dialog::Shown>>,
 }
 
 /// `id` as a reply's own id, or a 400.
@@ -1516,7 +1570,7 @@ async fn session_action(
     Path((session_id, action)): Path<(String, String)>,
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Json<CommandOutcome>, ApiError> {
-    authorize(&state, &headers, Role::View)?;
+    let who = authorize(&state, &headers, Role::View)?;
     let body = body.map_err(|e| {
         let large = action == "reply" && e.status() == StatusCode::PAYLOAD_TOO_LARGE;
         let e = ApiError::new(e.status(), e.body_text());
@@ -1615,14 +1669,40 @@ async fn session_action(
                     "answers need the dialog they are for",
                 ));
             }
-            answers = req.answers;
-            Command::Reply {
-                session_id: session_id.clone(),
-                text: req.text,
-                images: req.images,
-                dialog: req.dialog,
-                send_id: send_id(req.send_id)?,
-                tried_ms_ago: req.tried_ms_ago,
+            if let Some(shown) = req.shown {
+                // A program pooltime runs is not its owner's press.
+                if words::speaker(&who, &headers) != super::lists::Speaker::Owner {
+                    let why = "only the owner's own views can say what the owner was shown";
+                    return Err(ApiError::new(StatusCode::FORBIDDEN, why));
+                }
+                let whole = !req.answers.is_empty() && req.images.is_empty();
+                let (Some(id), true) = (send_id(req.send_id)?, whole) else {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "answers to what was shown need `answers` and a `send_id`, and take no images",
+                    ));
+                };
+                Command::Answer {
+                    session_id: session_id.clone(),
+                    dialog: req.dialog.unwrap_or_default(),
+                    answers: req.answers,
+                    images: Vec::new(),
+                    send_id: Some(id),
+                    tried_ms_ago: req.tried_ms_ago,
+                    text: None,
+                    one_text: false,
+                    shown: Some(shown),
+                }
+            } else {
+                answers = req.answers;
+                Command::Reply {
+                    session_id: session_id.clone(),
+                    text: req.text,
+                    images: req.images,
+                    dialog: req.dialog,
+                    send_id: send_id(req.send_id)?,
+                    tried_ms_ago: req.tried_ms_ago,
+                }
             }
         }
         "rewind" => {
@@ -1657,6 +1737,9 @@ async fn session_action(
                 Command::Reply {
                     tried_ms_ago: Some(_),
                     ..
+                } | Command::Answer {
+                    tried_ms_ago: Some(_),
+                    ..
                 }
             );
             match (away, again) {
@@ -1687,11 +1770,65 @@ async fn session_action(
     let out = match command {
         command @ Command::Reply { .. } => {
             let told = state.registry().news_at(&session_id);
+            let speaker = words::speaker(&who, &headers);
+            let Command::Reply { text, dialog, .. } = &command else {
+                unreachable!("it is a reply");
+            };
+            // As with a start, the note stays where the view goes away before it is known what came of it.
+            let noted = words::tell(&state, speaker, &session_id, text, dialog.as_deref()).await?;
             let out = view_reply(&state, machine, &session_id, command, &answers, wait).await;
+            let sent = match &out {
+                Ok(o) => o.result.ok || answers::unsure(&o.result),
+                Err(e) => e.0 == StatusCode::GATEWAY_TIMEOUT,
+            };
+            words::went(&state, noted, sent).await;
             if out.as_ref().is_ok_and(|o| o.result.ok) {
                 state.wrote_to(&session_id, told);
             }
             out
+        }
+        command @ Command::Answer { .. } => {
+            let told = state.registry().news_at(&session_id);
+            let (st, to, by) = (state.clone(), machine.clone(), who.name.clone());
+            // Its own task: a view that goes away doesn't keep the answer from being noted.
+            let sent = tokio::spawn(async move {
+                let its = match &command {
+                    Command::Answer {
+                        session_id,
+                        dialog,
+                        answers,
+                        shown: Some(shown),
+                        ..
+                    } => Some((
+                        session_id.clone(),
+                        dialog.clone(),
+                        (answers.clone(), shown.clone()),
+                    )),
+                    _ => None,
+                };
+                let sent = answers::answer_as_shown(&st, &to, command, wait).await;
+                // Only what has arrived: one that was refused leaves its question open.
+                if let (Ok(_), Some((session, dialog, said))) = (&sent, its) {
+                    words::pressed(&st, &by, session, dialog, said).await;
+                }
+                sent
+            });
+            let sent = sent
+                .await
+                .unwrap_or_else(|_| Err(unsure("the server failed while it was sent")));
+            let outcome = match &sent {
+                Ok(_) => "taken",
+                Err(e) => e.code().unwrap_or("unsure"),
+            };
+            tracing::info!(session = %session_id, by = %who.name, outcome, "the owner's answer to a dialog");
+            sent.map(|result| {
+                state.wrote_to(&session_id, told);
+                Json(CommandOutcome {
+                    machine,
+                    result,
+                    placement: None,
+                })
+            })
         }
         command => run_command_for(&state, machine, command, wait).await,
     };
