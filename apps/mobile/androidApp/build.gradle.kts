@@ -40,8 +40,13 @@ android {
         versionName = if (commit.isEmpty()) appRelease else "$appRelease ($commit)"
     }
     buildTypes {
+        // What a release of pooltime carries (release.yml): shrunk, for 64-bit ARM phones, and unsigned
+        // here; the release job signs it with the app's own key (packaging/android/sign-apk.sh).
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            ndk { abiFilters += "arm64-v8a" }
         }
     }
     compileOptions {

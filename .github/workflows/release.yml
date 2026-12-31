@@ -17,6 +17,11 @@ name: Release
 #                   crates/pooltime-release-sign, so its release job fails.
 # build           the three release binaries (tarballs, per-asset .sha256): macOS on Apple silicon
 #                 and Linux musl on x86_64 and arm64. There is no Intel Mac build.
+# app             the phone app (Android, 64-bit ARM), shrunk and unsigned. It never sees a secret.
+# app-sign        signs it with the app's own key (packaging/android/sign-apk.sh; the
+#                 POOLTIME_APP_SIGNING_KEY secret of the app-signing environment, for main only) and
+#                 checks that the key is the one whose certificate is packaging/android/app-signing.crt.
+#                 A tag from before that has no app.
 # release         signs SHA256SUMS (Ed25519 + ML-DSA-65, crates/pooltime-release-sign; needs the
 #                 POOLTIME_RELEASE_SIGNING_KEYS secret, and fails without it), uploads the binaries,
 #                 SHA256SUMS and its signatures to the draft release, then publishes it, so
@@ -36,6 +41,10 @@ on:
     inputs:
       tag:
         description: "Existing release tag to build and publish (e.g. v1.15.0); empty builds main as a check"
+        type: string
+        default: ""
+      app_lineage:
+        description: "Only without a tag: base64 of what rotate-app-key.sh wrote, to sign the checked app for a phone whose app has an older key (AGENTS.md)"
         type: string
         default: ""
 
@@ -96,6 +105,7 @@ jobs:
           RELEASE_CREATED: ${{ needs.release-please.outputs.release_created }}
           RP_TAG: ${{ needs.release-please.outputs.tag_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           build=false
@@ -116,6 +126,9 @@ jobs:
             tag="$INPUT_TAG"
             build=true
             publish=true
+            # What is built from it gets signed: only what has been on main.
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$tag" --jq .status)
+            [[ "$status" == behind || "$status" == identical ]] || { echo "::error::${tag} is not a commit of main (${status})"; exit 1; }
             echo "::notice::manual run: building and publishing ${tag}"
           else
             build=true
@@ -147,6 +160,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    # What each target built, for the release job to compare with the files it gets.
+    outputs:
+      sums-aarch64-apple-darwin: ${{ steps.package.outputs.sums-aarch64-apple-darwin }}
+      sums-x86_64-unknown-linux-musl: ${{ steps.package.outputs.sums-x86_64-unknown-linux-musl }}
+      sums-aarch64-unknown-linux-musl: ${{ steps.package.outputs.sums-aarch64-unknown-linux-musl }}
     strategy:
       fail-fast: true
       matrix:
@@ -203,6 +221,7 @@ jobs:
           [ "$code" != 3 ]
 
       - name: Package
+        id: package
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -228,6 +247,7 @@ jobs:
             fi
             cat "${f}.sha256"
           done
+          echo "sums-${TARGET}=$(cat ./*.tar.gz.sha256 | base64 | tr -d '\n')" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -235,10 +255,126 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  app:
+    name: build (phone app)
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      built: ${{ steps.has.outputs.built }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          persist-credentials: false
+
+      - name: Whether this release has an app
+        id: has
+        run: |
+          # A tag from before the app was part of a release has no script to sign it.
+          if [ -f packaging/android/sign-apk.sh ]; then
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::a tag from before releases had the phone app"
+          fi
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.has.outputs.built == 'true'
+        with:
+          distribution: zulu
+          java-version: "21"
+
+      - name: SDK platform 37.1
+        if: steps.has.outputs.built == 'true'
+        run: (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;37.0.0" > /dev/null
+
+      # No cache from other runs: what is built here is what the tag says.
+      - name: Build
+        if: steps.has.outputs.built == 'true'
+        working-directory: apps/mobile
+        run: ./gradlew --no-daemon --no-build-cache :androidApp:assembleRelease --stacktrace
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.has.outputs.built == 'true'
+        with:
+          name: app-unsigned
+          path: apps/mobile/androidApp/build/outputs/apk/release/androidApp-release-unsigned.apk
+          if-no-files-found: error
+
+  # A job of its own: the build above runs Gradle plugins and libraries, and none of them is ever on
+  # a machine that has the key.
+  app-sign:
+    name: sign the phone app
+    needs: [plan, app]
+    if: ${{ !cancelled() && needs.app.result == 'success' && needs.app.outputs.built == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: app-signing
+    permissions:
+      contents: read
+    outputs:
+      sums: ${{ steps.sign.outputs.sums }}
+    steps:
+      # The scripts that see the key come from main, not from the tag a run by hand names.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app-unsigned
+          path: unsigned
+
+      - name: Android's signing tool
+        run: (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;37.0.0" > /dev/null
+
+      - name: Sign and check
+        id: sign
+        env:
+          POOLTIME_APP_SIGNING_KEY: ${{ secrets.POOLTIME_APP_SIGNING_KEY }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+          LINEAGE: ${{ inputs.app_lineage }}
+        run: |
+          set -euo pipefail
+          if [ -z "$POOLTIME_APP_SIGNING_KEY" ]; then
+            echo "::error::the POOLTIME_APP_SIGNING_KEY secret is not set; the phone app must be signed"
+            exit 1
+          fi
+          lineage=()
+          if [ -n "$LINEAGE" ]; then
+            [ "$PUBLISH" != true ] || { echo "::error::app_lineage is for a run without a tag"; exit 1; }
+            base64 -d <<<"$LINEAGE" > "$RUNNER_TEMP/lineage"
+            lineage=("$RUNNER_TEMP/lineage")
+          fi
+          mkdir -p dist
+          export APKSIGNER="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          asset="pooltime-${VERSION}-android.apk"
+          packaging/android/sign-apk.sh unsigned/androidApp-release-unsigned.apk "dist/$asset" \
+            packaging/android/app-signing.crt ${lineage[@]+"${lineage[@]}"}
+          cd dist
+          sha256sum "$asset" | tee "$asset.sha256"
+          echo "sums=$(base64 -w0 < "$asset.sha256")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-android
+          path: dist/*
+          if-no-files-found: error
+
   release:
     name: publish release
-    needs: [plan, build]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.plan.outputs.publish == 'true' }}
+    needs: [plan, build, app, app-sign]
+    # The app is part of the release: one that has it and couldn't build or sign it isn't published
+    # (re-run the failed jobs). A tag from before the app has none (app-sign is skipped).
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' && needs.plan.outputs.publish == 'true'
+      && needs.app.result == 'success'
+      && (needs.app-sign.result == 'success' || needs.app.outputs.built == 'false') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -249,12 +385,24 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # The list is what the jobs said they made, not what lies in the artifacts: any job of this run
+      # could upload one, or replace another's, and what is listed here gets signed.
       - name: Combine checksums
         working-directory: dist
+        env:
+          MAC: ${{ needs.build.outputs.sums-aarch64-apple-darwin }}
+          LINUX_X86: ${{ needs.build.outputs.sums-x86_64-unknown-linux-musl }}
+          LINUX_ARM: ${{ needs.build.outputs.sums-aarch64-unknown-linux-musl }}
+          APP: ${{ needs.app-sign.outputs.sums }}
         run: |
           set -euo pipefail
-          cat ./*.tar.gz.sha256 | sort -k2 > SHA256SUMS
+          for s in "$MAC" "$LINUX_X86" "$LINUX_ARM"; do [ -n "$s" ] || { echo "::error::a build said nothing of what it made"; exit 1; }; done
+          for s in "$MAC" "$LINUX_X86" "$LINUX_ARM" "$APP"; do base64 -d <<<"$s"; done | sort -k2 > SHA256SUMS
           sha256sum -c SHA256SUMS
+          while read -r sum f; do printf '%s  %s\n' "$sum" "$f" > "$f.sha256"; done < SHA256SUMS
+          # Nothing but them and their .sha256 files is published.
+          diff <(LC_ALL=C ls) <({ awk '{print $2; print $2 ".sha256"}' SHA256SUMS; echo SHA256SUMS; } | LC_ALL=C sort) \
+            || { echo "::error::the artifacts hold other files than the builds made"; exit 1; }
           cat SHA256SUMS
 
       # Sign SHA256SUMS with Ed25519 and ML-DSA-65 (post-quantum). pooltime refuses to install a
