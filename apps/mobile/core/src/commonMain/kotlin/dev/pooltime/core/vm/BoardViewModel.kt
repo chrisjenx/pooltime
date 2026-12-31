@@ -290,7 +290,7 @@ class BoardViewModel(
         val asks = mutableListOf<BoardItem>()
         val way = mutableListOf<BoardItem>()
         for (q in questions) if (q.open) {
-            val a = given.of(q.id)
+            val a = given.of(board!!, q)
             if (a?.underWay == true && !answers.asksAgain(key, a)) way += BoardItem(q.id, q.text, Stand.OnItsWay, q, a, reads = reads) else asks += BoardItem(q.id, q.text, Stand.Asks, q, a)
         }
         return standing + asks.sortedBy { !it.question!!.prepared } +

@@ -87,9 +87,6 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
         return true
     }
 
-    /** The question of answer [ref] has another id on its board now. */
-    fun renumber(ref: BoardRef) = outbox.renumber(ref)
-
     /** Take answer [id] back; false when it is on its way, or not kept any more. */
     fun takeBack(id: String): Boolean = find(id)?.let { outbox.takeBack(it.id) } != null
 

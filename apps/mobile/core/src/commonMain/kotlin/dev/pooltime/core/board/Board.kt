@@ -66,8 +66,15 @@ data class Board(
     /** The questions that stand here for [dialog], answered ones too. */
     fun questionsOf(dialog: String): List<BoardQuestion> = questions.filter { (it.open || it.kept) && dialogOf(it) == dialog }
 
-    /** Whether [q] is what [ref] answers: also not the same words in another dialog. */
-    fun same(ref: BoardRef, q: BoardQuestion): Boolean = ref.sameAs(q) && (ref.dialog == null || dialogOf(q).let { it == null || it == ref.dialog })
+    /**
+     * Whether [q] is what [ref] answers. A dialog's question is known by its words there, whatever
+     * number the board gives it; by that number too only while the board names no dialog for it.
+     */
+    fun same(ref: BoardRef, q: BoardQuestion): Boolean =
+        if (ref.dialog == null) ref.sameAs(q) else q.text == ref.asked && (dialogOf(q)?.let { it == ref.dialog } ?: (q.id == ref.question))
+
+    /** The open question that [ref] answers, or that stands in its place under the same id; one of a dialog has no such place. */
+    fun find(ref: BoardRef): BoardQuestion? = if (ref.dialog == null) open(ref.question) else questions.firstOrNull { it.open && same(ref, it) }
 
     /** Question [id], or null when it isn't open here. */
     fun open(id: String): BoardQuestion? = questions.firstOrNull { it.id == id && it.open }
@@ -77,7 +84,7 @@ data class Board(
 
     /** Whether this board asks exactly what [ref] answers, and would take that answer; null when nothing can tell. */
     fun asks(ref: BoardRef): Boolean? = when {
-        questions.any { it.id == ref.question } -> open(ref.question)?.let { same(ref, it) && ref.fits(it) && ref.sawAll(it) } == true
+        find(ref) != null || questions.any { it.id == ref.question } -> find(ref)?.let { same(ref, it) && ref.fits(it) && ref.sawAll(it) } == true
         else -> if (mayHide(ref.question)) null else false
     }
 }
@@ -88,9 +95,11 @@ fun BoardRef.sameAs(q: BoardQuestion): Boolean = q.id == question && q.text == a
 /** Whether [q] shows what its owner looked at when they answered: its detail and its pictures. */
 fun BoardRef.sawAll(q: BoardQuestion): Boolean = look == null || look == q.look
 
-/** Whether this is still an answer to [q]: the same question, with this option or these words sent the same way. */
+/** Whether this is still an answer to [q], the question it is for ([Board.same]): with this option or these words, sent the same way. */
 fun BoardRef.fits(q: BoardQuestion): Boolean =
-    sameAs(q) && (shown == null || shown == q.shown) && if (option != null) q.options.any { it.label == option && q.reply(it) == send } else q.reply(words.orEmpty()) == send
+    // Into a dialog go the label or the words, not the board's reply.
+    if (dialog != null) shown == q.shown && q.plain
+    else sameAs(q) && if (option != null) q.options.any { it.label == option && q.reply(it) == send } else q.reply(words.orEmpty()) == send
 
 /** A dialog of [session] that the board stands for, by the id of its call. */
 data class Cover(val session: String, val dialog: String)

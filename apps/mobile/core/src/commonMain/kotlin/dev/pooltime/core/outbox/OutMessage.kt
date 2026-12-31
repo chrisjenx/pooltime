@@ -78,7 +78,14 @@ data class BoardRef(
     val shown: ShownQuestion? = null,
     /** [asker] didn't take it, so it goes through the board's session. */
     val through: Boolean = false,
-)
+) {
+    /** Whether both answer one question: a dialog's by its words there, any other by its id on the board. */
+    fun sameQuestion(o: BoardRef): Boolean = when {
+        dialog != null && o.dialog != null -> dialog == o.dialog && asked == o.asked
+        dialog == null && o.dialog == null -> question == o.question
+        else -> question == o.question && asked == o.asked
+    }
+}
 
 /**
  * A message the owner sent to a session, kept on this device from the tap on Send until the

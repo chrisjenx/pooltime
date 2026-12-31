@@ -170,12 +170,6 @@ class Outbox(
         delete(id)
     }
 
-    /** Answer [ref] is known on its board as this by now: its question has another id there. */
-    fun renumber(ref: BoardRef) {
-        fun BoardRef.now() = if (answer == ref.answer) ref else this
-        for (m in _messages.value) if (m.refs.any { it.answer == ref.answer }) save(m.copy(board = m.board?.now(), also = m.also.map { it.now() }))
-    }
-
     /** Forget message [id]: the owner took it back, or its session's conversation shows it. */
     fun delete(id: String) {
         // Tried again later when the disk doesn't take it.
