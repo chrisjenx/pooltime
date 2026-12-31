@@ -1,0 +1,391 @@
+//! What the owner does about how much the assistant decides: answer a change or take it back, set a
+//! level, a rule or a limit, undo a decision. Nothing here happens without a press, and what goes to
+//! the server is what stood on the screen.
+
+use std::collections::BTreeSet;
+use std::time::Instant;
+
+use serde_json::{json, Value};
+
+use super::super::app::{within, Action, App};
+use super::super::input::Input;
+use super::data::Read;
+use super::rows::Row;
+use super::{Behind, Do, Held, HeldState, Key, Open, Page, Send, Spot, TOO_SOON};
+use crate::fleet::list::levels::{Area, Change, Decision, Level, Said, What};
+
+/// What a change can be answered with, before the owner's own words.
+pub(super) const SAYS: [&str; 3] = [
+    "Yes, from now on",
+    "No, keep asking me",
+    "No, and don't suggest it again",
+];
+
+/// Whether the page can show all that a yes to `c` is to. What it can't it leaves out.
+pub(super) fn here(c: &Change) -> bool {
+    match c.what {
+        What::Level { .. } | What::Rule { .. } => true,
+        // They get a screen of their own (#349).
+        What::Stages { .. } | What::Check { .. } => false,
+    }
+}
+
+/// What a change has come to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Went {
+    /// They said yes, and it is so.
+    Holds,
+    /// They said yes, and it is so no longer.
+    Back,
+    No,
+}
+
+pub(super) fn went(read: &Read, n: u64, c: &Change) -> Went {
+    if c.verdict.as_ref().is_none_or(|v| v.said != Said::Yes) {
+        return Went::No;
+    }
+    let l = &read.whole;
+    let holds = match c.what {
+        What::Level { area, .. } => l.moved(area).is_some_and(|m| m.change == Some(n)),
+        What::Rule { .. } => rule_of(read, n).is_some(),
+        What::Stages { .. } | What::Check { .. } => false,
+    };
+    if holds {
+        Went::Holds
+    } else {
+        Went::Back
+    }
+}
+
+/// The rule that change `n` made, while it holds.
+fn rule_of(read: &Read, n: u64) -> Option<u64> {
+    let mut all = read.whole.rules_of(None);
+    all.find(|(_, r)| r.change == Some(n)).map(|(l, _)| l)
+}
+
+/// The areas of a decision in which the assistant could be made to ask again.
+pub(super) fn again(read: &Read, d: &Decision) -> Vec<Area> {
+    let all = d.areas.keys().copied();
+    all.filter(|a| read.whole.level(*a) > Level::Ask).collect()
+}
+
+impl Held {
+    /// A yes to a change.
+    pub(super) fn is_yes(&self) -> bool {
+        matches!(self.key, Key::Change(_)) && self.picked == Some(1)
+    }
+
+    /// The seconds until it goes.
+    pub(super) fn left(&self, now: Instant) -> u128 {
+        let left = self.due.saturating_duration_since(now);
+        left.as_millis().div_ceil(1000)
+    }
+}
+
+impl Send {
+    /// What the owner said to a change.
+    pub fn said(&self) -> anyhow::Result<Said> {
+        Ok(match (self.picked, &self.words) {
+            (Some(1), None) => Said::Yes,
+            (Some(2), None) => Said::No,
+            (Some(3), None) => Said::Never,
+            (None, Some(_)) => Said::Words,
+            _ => anyhow::bail!("that is no answer to a change"),
+        })
+    }
+}
+
+/// Note which rows of the open change were in view, `shown` being the window's.
+pub(super) fn was_read(page: &Page, rows: &[Row], shown: (usize, usize)) {
+    let Some(key @ Key::Change(_)) = page.open_question() else {
+        return;
+    };
+    let its = |r: &Row| match &r.spot {
+        Some(Spot::Question(k) | Spot::Read(k, _)) => k == key,
+        _ => false,
+    };
+    let all: Vec<usize> = (0..rows.len()).filter(|i| its(&rows[*i])).collect();
+    // Other rows in another window.
+    let size = (page.view.size.get().0, all.len());
+    let mut read = page.view.read.borrow_mut();
+    if read.0 != size {
+        *read = (size, BTreeSet::new());
+    }
+    let seen = all.iter().enumerate();
+    let seen = seen.filter(|(_, row)| (shown.0..shown.1).contains(*row));
+    read.1.extend(seen.map(|(i, _)| i));
+    page.view.read_all.set(read.1.len() == all.len());
+}
+
+impl super::Words {
+    /// The list has what was written as a rule or a limit: it need not stand there any longer.
+    pub(super) fn set_as_written(&mut self, read: &Read) {
+        let same = |a: &str, b: &str| a.split_whitespace().eq(b.split_whitespace());
+        let l = &read.whole;
+        self.rules.retain(|area, i| {
+            let mut its = l.rules_of(Some(*area));
+            i.is_empty() || !its.any(|(_, r)| same(&r.text, &i.text))
+        });
+        let limit = crate::fleet::list::levels::Sum::read(&self.limit.text).ok();
+        if limit.is_some() && limit.as_ref() == l.limit() {
+            self.limit = Input::default();
+        }
+    }
+}
+
+impl Page {
+    /// The level that choice `n` of the open levels is, from 1.
+    pub(super) fn nth_level(&self, n: usize) -> Option<Spot> {
+        let Some(Open::Levels(a)) = self.open else {
+            return None;
+        };
+        let its = self.read.as_ref()?.offered.get(&a)?;
+        Some(Spot::Level(a, its.get(n.checked_sub(1)?)?.level))
+    }
+
+    fn set(&mut self, what: String, body: Value, not: &'static str, now: Instant) -> Action {
+        self.words.failed = None;
+        self.note("on its way…", now);
+        Action::Page(Do::Set {
+            list: self.list.clone(),
+            what,
+            body,
+            not,
+        })
+    }
+
+    fn too_soon(&mut self, now: Instant) -> bool {
+        let soon = within(self.came_up, now, TOO_SOON);
+        if soon {
+            self.note("not sent: enter again", now);
+        }
+        soon
+    }
+
+    /// Close "What it decides", as it was before.
+    pub(super) fn from_behind(&mut self) {
+        if let Some(b) = self.behind.take() {
+            self.open = b.open;
+            self.undoing = None;
+            self.at = Spot::Decides;
+            self.view.top.set(b.top);
+            self.view.anchor.replace(None);
+        }
+    }
+}
+
+impl App {
+    pub(super) fn change(&self, n: u64) -> Option<&Change> {
+        self.page_read()?.whole.changes.get(&n)
+    }
+
+    /// Changes that are new get a row, below the others.
+    pub(super) fn changes_sync(&mut self) {
+        let p = self.lists.page.as_mut().expect("it is open");
+        let Some(read) = &p.read else { return };
+        for (n, c) in &read.whole.changes {
+            if c.open() && here(c) && !p.changes.contains(n) {
+                p.changes.push(*n);
+            }
+        }
+    }
+
+    /// Hold the answer to change `n`. No other question opens after it.
+    pub(super) fn answer_change(
+        &mut self,
+        n: u64,
+        picked: Option<usize>,
+        words: Option<String>,
+        now: Instant,
+    ) {
+        let key = Key::Change(n);
+        let p = self.lists.page.as_mut().expect("it is open");
+        if p.open_question() != Some(&key) || p.too_soon(now) {
+            return;
+        }
+        let yes = picked == Some(1);
+        if yes && !p.view.read_all.get() {
+            return p.note("not sent: go through all of it first, with ↑ and ↓", now);
+        }
+        let Some(shown) = self.change(n).filter(|c| here(c)).map(Change::asks) else {
+            return;
+        };
+        self.hold(key.clone(), shown, picked, words, yes, now);
+        self.close_answered(&key, false, now);
+    }
+
+    /// Their yes to change `n` is none: it hasn't gone, or what was before is so again.
+    fn take_back(&mut self, n: u64, now: Instant) -> Action {
+        let key = Key::Change(n);
+        if self.held(&key).is_some() {
+            let can = self.can_change(&key);
+            let list = self.page().list.clone();
+            let held = &mut self.lists.held;
+            held.retain(|h| !(can && h.key == key && h.list == list));
+            if can {
+                self.page().at = Spot::Question(key);
+            }
+            return Action::None;
+        }
+        let Some((read, c)) = self.page_read().zip(self.change(n)) else {
+            return Action::None;
+        };
+        if went(read, n, c) != Went::Holds {
+            return Action::None;
+        }
+        let (what, body) = match c.what {
+            What::Level { area, from, .. } => {
+                ("levels".into(), json!({ "area": area, "level": from }))
+            }
+            _ => match rule_of(read, n) {
+                Some(l) => (format!("rules/L{l}/end"), Value::Null),
+                None => return Action::None,
+            },
+        };
+        let p = self.page();
+        p.at = Spot::Question(key);
+        p.set(what, body, "Not taken back", now)
+    }
+
+    /// Put `area` at `level`, as the page shows what that does.
+    fn set_level(&mut self, area: Area, level: Level, now: Instant) -> Action {
+        let Some(read) = self.page_read() else {
+            return Action::None;
+        };
+        let from = read.whole.level(area);
+        let does = read.does(area, level).map(|o| o.does.clone());
+        let p = self.page();
+        let money = (area, level) == (Area::Money, Level::All);
+        if level == from && !money {
+            p.open = None;
+            p.at = Spot::Levels(area);
+            return Action::None;
+        }
+        if p.too_soon(now) {
+            return Action::None;
+        }
+        let limit = p.words.limit.text.trim().to_owned();
+        if money && limit.is_empty() {
+            p.note("type the limit first, such as 50 €", now);
+            return Action::None;
+        }
+        let mut body = json!({ "area": area, "level": level, "from": from, "does": does });
+        if money {
+            body["limit"] = limit.into();
+        } else {
+            p.open = None;
+            p.at = Spot::Levels(area);
+        }
+        p.set("levels".into(), body, "Not changed", now)
+    }
+
+    /// `enter` with a rule or a limit that is typed; `None`: neither is.
+    pub(super) fn enter_written(&mut self, now: Instant) -> Option<Action> {
+        let p = self.page();
+        match p.at.clone() {
+            Spot::Level(Area::Money, Level::All) => {
+                Some(self.set_level(Area::Money, Level::All, now))
+            }
+            // It stands there until the list has it.
+            Spot::HowTo(a) => {
+                let text = p.words.rules.get(&a)?.text.trim().to_owned();
+                let body = json!({ "area": a, "text": text });
+                let some = !text.is_empty();
+                Some(match some {
+                    true => p.set("rules".into(), body, "The rule was not taken", now),
+                    false => Action::None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// `enter` on something of what the assistant decides.
+    pub(super) fn do_levels(&mut self, at: Spot, now: Instant) -> Action {
+        let p = self.page();
+        match at {
+            Spot::Back(n) => return self.take_back(n, now),
+            Spot::Decides => {
+                p.behind = Some(Behind {
+                    area: None,
+                    open: p.open.take(),
+                    top: p.view.top.replace(0),
+                });
+                p.view.anchor.replace(None);
+                p.at = Spot::Area(Area::Merge);
+            }
+            Spot::Area(a) => {
+                let b = p.behind.as_mut();
+                if let Some(b) = b {
+                    b.area = (b.area != Some(a)).then_some(a);
+                }
+                (p.open, p.undoing) = (None, None);
+            }
+            Spot::Levels(a) => {
+                let is = p.read.as_ref().map_or(Level::Ask, |r| r.whole.level(a));
+                p.open = Some(Open::Levels(a));
+                p.came_up = Some(now);
+                p.at = Spot::Level(a, is);
+            }
+            Spot::Level(a, l) => return self.set_level(a, l, now),
+            Spot::Rule(n) => p.turn(Open::Rule(n)),
+            Spot::EndRule(n) => {
+                let area = p.behind.as_ref().and_then(|b| b.area);
+                p.open = None;
+                p.at = area.map_or(Spot::Nowhere, Spot::HowTo);
+                let not = "The rule was not removed";
+                return p.set(format!("rules/L{n}/end"), Value::Null, not, now);
+            }
+            Spot::Decision(n) => p.turn(Open::Decision(n)),
+            Spot::Undo(n) => {
+                p.undoing = Some(n);
+                p.came_up = Some(now);
+                p.at = Spot::UndoNo(n);
+            }
+            Spot::UndoNo(n) => {
+                p.undoing = None;
+                p.at = Spot::Undo(n);
+            }
+            Spot::UndoYes(n) => {
+                if p.too_soon(now) {
+                    return Action::None;
+                }
+                (p.undoing, p.open) = (None, None);
+                p.at = Spot::Decision(n);
+                return p.set(
+                    format!("decisions/D{n}/undo"),
+                    Value::Null,
+                    "Not undone",
+                    now,
+                );
+            }
+            Spot::Again(n, a) => {
+                p.open = None;
+                p.at = Spot::Decision(n);
+                let body = json!({ "area": a, "level": Level::Ask });
+                return p.set("levels".into(), body, "Not changed", now);
+            }
+            _ => {}
+        }
+        p.view.loose.set(false);
+        Action::None
+    }
+
+    /// Whether their yes to `key` is held, or holds: `enter` on it does nothing.
+    pub(super) fn said_yes(&self, key: &Key) -> bool {
+        let Key::Change(n) = key else { return false };
+        match self.held(key) {
+            Some(h) => h.is_yes() && h.state != HeldState::Sending,
+            None => (self.page_read().zip(self.change(*n)))
+                .is_some_and(|(r, c)| went(r, *n, c) == Went::Holds),
+        }
+    }
+}
+
+impl Page {
+    fn turn(&mut self, open: Open) {
+        self.undoing = None;
+        self.came_up = Some(Instant::now());
+        self.open = (self.open.as_ref() != Some(&open)).then_some(open);
+    }
+}
