@@ -51,9 +51,9 @@ const COMES_UP: Duration = Duration::from_secs(60);
 const EVERY: Duration = Duration::from_secs(2);
 /// A page in which something was written this lately is in use.
 const IN_USE: Duration = Duration::from_secs(600);
-/// The most pictures of one answer, the largest, and all together.
 /// How long what the page sends may take to arrive.
 const BODY: Duration = Duration::from_secs(30);
+/// The most pictures of one answer, the largest, and all together.
 const PICTURES: usize = 8;
 const LARGEST: usize = 10 << 20;
 const TOGETHER: usize = 40 << 20;
@@ -241,13 +241,14 @@ impl Pages {
         let pages = self.clone();
         self.0.rt.spawn(async move {
             let made = match pages.make(of).await {
-                Ok((_, file)) => {
+                Ok((key, file)) => {
                     let url = format!("file://{}", file.display());
                     let opened =
                         tokio::task::spawn_blocking(move || crate::cli::client::open_browser(&url));
                     match opened.await {
                         Ok(true) => Ok(()),
                         _ => {
+                            pages.all().remove(&hashed(&key));
                             let _ = std::fs::remove_file(&file);
                             Err("There is no browser here to open the question in.")
                         }
@@ -289,7 +290,9 @@ impl Pages {
             tokio::time::sleep(COMES_UP).await;
             if let Some(pages) = pages.upgrade().filter(|_| one.now().by.is_none()) {
                 let pages = Pages(pages);
-                pages.all().remove(&its);
+                if pages.all().remove(&its).is_none() {
+                    return;
+                }
                 let _ = std::fs::remove_file(&one.file);
                 (pages.0.say)(
                     "The question's page never came up in your browser: open it again.".into(),
@@ -361,13 +364,16 @@ impl Pages {
             .ending
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.0.ends.notify_waiters();
-        // A page that didn't come up yet has nobody to call any more.
-        for p in self.all().values().filter(|p| p.now().by.is_none()) {
-            let _ = std::fs::remove_file(&p.file);
-        }
         let going = || self.all().values().any(|p| p.now().on_its_way());
         while going() {
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Remove the files of pages that didn't come up: with the view they have nobody to call.
+    pub fn tidy(&self) {
+        for p in self.all().values().filter(|p| p.now().by.is_none()) {
+            let _ = std::fs::remove_file(&p.file);
         }
     }
 

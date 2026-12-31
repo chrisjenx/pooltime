@@ -729,6 +729,15 @@ async fn what_is_held_goes_when_the_view_ends() {
         .unwrap();
     assert_eq!(f.sent().len(), 1);
     assert!(t.pages.settled(Instant::now()));
+    // One that didn't come up leaves nothing behind.
+    let of = Of::Board {
+        session: "s-lead".into(),
+        id: None,
+    };
+    let (_, file) = t.pages.make(of).await.unwrap();
+    assert!(file.exists());
+    t.pages.tidy();
+    assert!(!file.exists());
     drop(t.dir);
 }
 

@@ -512,6 +512,9 @@ fn ui_loop(
     for s in app.held_due(now, true) {
         sends.push(send_dismissal(&rt, &client, &tx, s));
     }
+    if let Some(pages) = &app.pages {
+        pages.tidy();
+    }
     if let Some(pages) = app.pages.clone().filter(ask_page::Pages::going) {
         sends.push(rt.spawn(async move { pages.end().await }));
     }

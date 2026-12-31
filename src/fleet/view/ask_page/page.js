@@ -14,6 +14,7 @@ let drawn = ''; // which state is on screen
 let whyDrawn;
 let since = performance.now();
 let typed = 0;
+let edits = 0;
 let gone = false;
 
 const el = (name, props = {}, ...inside) => {
@@ -184,7 +185,10 @@ function one(q, i) {
   return box;
 }
 // The view has those that were on their way once: they no longer count there.
-const drop = all => all.filter(p => p.id).forEach(p => call('drop', { id: p.id }).catch(() => {}));
+const drop = all => all.forEach(p => {
+  p.out = true;
+  if (p.id) call('drop', { id: p.id }).catch(() => {});
+});
 // Pictures count wherever they are pasted or dropped, and a file never opens in the page's place.
 const target = e => given.find(g => g.own?.contains(e.target)) ?? given[0];
 addEventListener('dragover', e => e.preventDefault());
@@ -204,6 +208,7 @@ const full = g => g.picked.size || g.words.trim() || g.pictures.length;
 let button, said;
 function changed() {
   typed = Date.now();
+  edits++;
   button.disabled = !given.every(full);
   said.textContent = '';
   for (const g of given) g.hint();
@@ -268,14 +273,18 @@ async function send(e) {
   if (soon()) return void (said.textContent = 'Not sent yet. Press Send again.');
   button.disabled = true;
   // The question can change while its pictures are on their way: the press was for this one.
-  const { version } = ask, pressed = given;
+  const { version } = ask, pressed = given.map(g => ({ ...g, pictures: [...g.pictures] })), was = edits;
   try {
     const all = [];
     for (const g of pressed) {
-      for (const p of g.pictures) p.id ??= (await (await call('picture', p.file, p.file.type)).json()).id;
+      for (const p of g.pictures) {
+        p.id ??= (await (await call('picture', p.file, p.file.type)).json()).id;
+        if (p.out) drop([p]); // taken out while it was on its way
+      }
       all.push({ picked: [...g.picked], words: g.words, pictures: g.pictures.map(p => p.id) });
     }
     if (ask.version !== version || drawn !== 'open') return;
+    if (edits !== was) return void (said.textContent = 'Not sent: you changed it meanwhile. Press Send again.');
     take(await (await call('answer', { version, answers: all })).json());
   } catch (err) {
     if (err.status === undefined || err.status === 403) return lost();

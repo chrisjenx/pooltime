@@ -126,6 +126,21 @@ const tests = {
     await p.press(p.main.querySelector('.added').querySelector('button'));
     assert.deepEqual(p.calls.at(-1), ['drop', { id: 'p1' }]);
   },
+  async 'a picture taken out while it is on its way goes nowhere'() {
+    let arrive;
+    const p = await open({ now: () => asks('v1', 'Build it?'), picture: () => new Promise(d => (arrive = d)), drop: () => ({}), answer: () => ({ state: 'held', left: 5 }) });
+    p.pick(0);
+    await p.paste([png], ['Files']);
+    p.wait(2000);
+    await p.send();
+    await p.press(p.main.querySelector('.added').querySelector('button'));
+    arrive({ id: 'p1' });
+    await settle();
+    assert.deepEqual([p.sent(), p.calls.at(-1)], [[], ['drop', { id: 'p1' }]]);
+    assert.match(p.main.textContent, /Press Send again/);
+    await p.send();
+    assert.deepEqual(p.sent()[0].answers[0].pictures, []);
+  },
   async 'no text takes long'() {
     const p = await open({ now: () => asks('v1', '?', { wrote: '`'.repeat(40000) + '['.repeat(40000) + '[a]('.repeat(9000) }) });
     const t = performance.now();

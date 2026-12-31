@@ -176,6 +176,11 @@ fn session<'a>(snap: &'a Snapshot, id: &str) -> Option<&'a FleetSession> {
     here.or_else(|| snap.offline_sessions.iter().find(|s| s.info.is(id)))
 }
 
+fn asks(i: &SessionInfo, dialog: &str) -> bool {
+    let mut its = [&i.dialog, &i.dialog_hook].into_iter();
+    its.any(|d| d.as_deref() == Some(dialog))
+}
+
 fn has_board(snap: &Snapshot, id: &str) -> bool {
     session(snap, id).is_some_and(|s| s.info.board.is_some())
 }
@@ -279,8 +284,10 @@ pub async fn read(client: &Client, links: &Links, of: &mut Of) -> anyhow::Result
             dialog,
             of: board,
         } => {
-            // One that can't be read just now is no board that is gone.
-            let its = match board.as_ref().filter(|(s, _)| has_board(&snap, s)) {
+            // One that can't be read just now is no board that is gone. A dialog that is over is that without it.
+            let asked = self::session(&snap, &session)
+                .is_some_and(|s| is_stand_in(&dialog) || asks(&s.info, &dialog));
+            let its = match board.as_ref().filter(|(s, _)| asked && has_board(&snap, s)) {
                 Some((s, id)) => Some(board_question(client, &snap, s, Some(id)).await?),
                 None => None,
             };
@@ -417,12 +424,7 @@ async fn dialog_question(
         return over("Its session is gone.");
     };
     let mut id = id.to_owned();
-    let open = |i: &SessionInfo, id: &str| {
-        [&i.dialog, &i.dialog_hook]
-            .iter()
-            .any(|d| d.as_deref() == Some(id))
-    };
-    if !open(&s.info, &id) {
+    if !asks(&s.info, &id) {
         // Its call was written meanwhile; the words are compared wherever it goes.
         match s
             .info
