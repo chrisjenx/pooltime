@@ -461,13 +461,6 @@ static BARE_SITE: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// Which project `gh` is to look at, which can stand before what it is to do.
 static REPO: LazyLock<Regex> = LazyLock::new(|| made(r"\s(?:-R|--repo)[\s=]\S+"));
-/// Plain words that curl puts into the address it asks (`-G`): they send nothing of the machine.
-static ASKS_WITH: LazyLock<Regex> = LazyLock::new(|| {
-    made(
-        r#"\s(?:-d|--data(?:-\w+)?)[\s=]+(?:[\w.-]+=[\w.:/+-]*|"[\w.-]+=[\w.:/+ -]*"|'[\w.-]+=[^'@]*')"#,
-    )
-});
-static GETS: LazyLock<Regex> = LazyLock::new(|| made(r"\bcurl\b.*\s(?:-G|--get)\s"));
 /// Between the words of a command that Python has as a list.
 static LIST: LazyLock<Regex> = LazyLock::new(|| made(r#"['"]\s*,\s*['"]"#));
 
@@ -586,12 +579,8 @@ pub fn rules(script: &str) -> Vec<Spot> {
         let text = &l.text;
         let flat = LIST.replace_all(text, " ");
         let flat = REPO.replace_all(&flat, "");
-        let asks = GETS.is_match(text).then(|| ASKS_WITH.replace_all(text, ""));
         for (kind, rule) in RULES.iter() {
-            let is = match &asks {
-                Some(asks) if *kind == Kind::Sends => rule.is_match(asks),
-                _ => rule.is_match(text) || rule.is_match(&flat),
-            };
+            let is = rule.is_match(text) || rule.is_match(&flat);
             if (!l.comment || *kind == Kind::Talks) && is {
                 add(*kind);
             }

