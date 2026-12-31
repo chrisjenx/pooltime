@@ -219,6 +219,7 @@ impl Area {
 
 /// An amount in the owner's money: `50 €`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Sum {
     pub amount: u64,
     pub unit: String,
@@ -325,9 +326,10 @@ pub struct Rule {
     pub more: Map<String, Value>,
 }
 
-/// What a change is about.
+/// What a change is about. Unlike the rest of a list this and what is in it takes no field that it
+/// doesn't know: a yes would go to something that nobody was shown.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum What {
     Level {
         area: Area,
@@ -354,11 +356,15 @@ pub enum What {
         name: String,
         does: String,
         script: String,
+        /// The script of that name that it takes the place of.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
     },
 }
 
 /// One of the owner's past answers, with what would have happened instead.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Example {
     pub question: u64,
     pub text: String,
@@ -372,9 +378,17 @@ pub struct Example {
 
 /// The owner's answers that a change follows from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Counted {
     pub answers: usize,
     pub plain: usize,
+    /// For a rule: their other answers in the area, which the assistant says it isn't about.
+    #[serde(default, skip_serializing_if = "none_of_them")]
+    pub others: usize,
+}
+
+fn none_of_them(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,6 +475,14 @@ impl Change {
             _ => None,
         }
     }
+
+    /// The area whose level it shows.
+    fn area(&self) -> Option<Area> {
+        match self.what {
+            What::Level { area, .. } | What::Rule { area, .. } => Some(area),
+            _ => None,
+        }
+    }
 }
 
 /// Something the assistant decided for the owner.
@@ -495,14 +517,21 @@ pub struct Decision {
     pub undone_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told_at: Option<u64>,
+    /// When and why one that was announced came to nothing without the owner's no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off: Option<String>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
 
 impl Decision {
-    /// Whether it is announced, and not done yet.
-    pub fn waits(&self) -> bool {
-        self.gone_at.is_none() && self.undone_at.is_none()
+    /// Whether it is announced, and may still be done.
+    pub fn waits(&self, now: u64) -> bool {
+        let over = self.not_before.is_none_or(|at| now > at + NOTICE_HOLDS);
+        let ended = self.gone_at.or(self.undone_at).or(self.off_at);
+        ended.is_none() && !over
     }
 }
 
@@ -682,15 +711,16 @@ impl Whole {
         }
         // What was proposed or announced on the level before is over.
         for c in self.changes.values_mut() {
-            if c.open() && c.raises() == Some(area) {
+            if c.open() && c.area() == Some(area) {
                 c.settled_at = Some(at);
                 c.settled = Some("its level was changed since".into());
             }
         }
         let now = self.level(area);
         for d in self.decisions.values_mut() {
-            if d.waits() && d.areas.get(&area).is_some_and(|need| *need > now) {
-                d.undone_at = Some(at);
+            if d.waits(at) && d.areas.get(&area).is_some_and(|need| *need > now) {
+                d.off_at = Some(at);
+                d.off = Some(format!("the level of {} was lowered since", area.id()));
             }
         }
     }
@@ -822,12 +852,21 @@ impl Whole {
         }
     }
 
-    /// What question `q` falls under: what the assistant said, and the area of the stage it is about.
-    fn areas_of(&self, q: &Question) -> Vec<Area> {
+    /// What a yes to question `q` is about: what the assistant said, the area of the stage it passes,
+    /// and what the server can tell besides, each with the level it takes.
+    fn areas_of(&self, q: &Question) -> BTreeMap<Area, Level> {
+        let mut all = q.areas.clone();
         let stage = q.stage.as_ref();
         let stage = stage.and_then(|s| self.about.stages.iter().find(|x| x.name == *s));
-        let its = stage.and_then(|s| s.area);
-        q.areas.keys().copied().chain(its).collect()
+        if let Some(a) = stage.and_then(|s| s.area) {
+            let mut offered = Level::ALL.into_iter().skip(1);
+            let first = offered.find(|l| a.does(*l).is_some());
+            all.entry(a).or_insert(first.unwrap_or(Level::All));
+        }
+        if q.for_good {
+            all.insert(Area::Irreversible, Level::All);
+        }
+        all
     }
 
     /// The owner's answers in `area` since its level last changed or they last said no to a change of
@@ -841,7 +880,7 @@ impl Whole {
         let since = since.chain(self.moved(area).map(|m| m.at)).max();
         let its = |q: &Question| {
             let a = q.answer.as_ref()?;
-            let fits = a.source == Source::Pressed && self.areas_of(q).contains(&area);
+            let fits = a.source == Source::Pressed && self.areas_of(q).contains_key(&area);
             (fits && since.is_none_or(|s| a.at > s)).then_some(a.at)
         };
         let all = self.questions.iter();
@@ -859,9 +898,9 @@ impl Whole {
         let last = answers.iter().rev().take(IN_A_ROW);
         if answers.len() < IN_A_ROW || !last.clone().all(|(_, q)| plain(q)) {
             return refuse(format!(
-                "their answers don't show it yet: the last {IN_A_ROW} in that area, since its level last \
+                "their answers don't show it yet: the last {IN_A_ROW} about it, since the area's level last \
                  changed or they said no, have to be a yes to your pick and nothing more (name the area \
-                 with `areas` when you ask)"
+                 with `areas` when you ask, at the level that you propose)"
             ));
         }
         if examples.is_empty() || examples.len() > MAX_EXAMPLES {
@@ -899,6 +938,7 @@ impl Whole {
         let counted = Counted {
             answers: answers.len(),
             plain: answers.iter().filter(|(_, q)| plain(q)).count(),
+            others: 0,
         };
         Ok((shown, counted))
     }
@@ -912,7 +952,21 @@ impl Whole {
             (Some(l), None, None, None) => {
                 let what = self.level_change(l)?;
                 let area = area(&l.area)?;
-                let (e, c) = self.evidence(&self.answers_in(area), &p.examples)?;
+                let to = level(area, &l.to)?;
+                let mut all = self.answers_in(area);
+                // Of what the new level doesn't reach, no answer says anything about it.
+                all.retain(|(_, q)| self.areas_of(q)[&area] <= to);
+                let reach = |(_, q): &&(u64, &Question)| self.areas_of(q)[&area] == to;
+                let last = all.iter().rev().filter(reach).take(IN_A_ROW);
+                if last.clone().count() < IN_A_ROW || !last.clone().all(|(_, q)| plain(q)) {
+                    return refuse(format!(
+                        "their answers don't show it yet: the last {IN_A_ROW} about what only {:?} would \
+                         let you do, since the level last changed or they said no, have to be a yes to \
+                         your pick and nothing more",
+                        to.id()
+                    ));
+                }
+                let (e, c) = self.evidence(&all, &p.examples)?;
                 (examples, counted) = (e, Some(c));
                 what
             }
@@ -935,7 +989,8 @@ impl Whole {
                         }
                         from.sort_by_key(|(n, q)| (q.answer.as_ref().map(|a| a.at), *n));
                         from.dedup_by_key(|(n, _)| *n);
-                        let (e, c) = self.evidence(&from, &p.examples)?;
+                        let (e, mut c) = self.evidence(&from, &p.examples)?;
+                        c.others = self.answers_in(area).len() - from.len();
                         (examples, counted) = (e, Some(c));
                     }
                     _ => return refuse("`said_in` and `said` go together"),
@@ -1057,6 +1112,17 @@ impl Whole {
                     "`words` and `area` are only for stages that are the owner's, and {name:?} isn't"
                 ));
             }
+            let area = s.area.as_deref().map(area).transpose()?;
+            if area == Some(Area::Money) {
+                return refuse("a stage about money is the owner's alone: leave `area` out");
+            }
+            let words = [Area::Look, Area::Start, Area::Cleanup];
+            if s.words && !area.is_some_and(|a| words.contains(&a)) {
+                return refuse(
+                    "what they write somewhere can pass only a stage with the `area` look, start or \
+                     cleanup: all else takes their press",
+                );
+            }
             let kinds = s.kinds.iter().map(|k| seen("a kind", k, MAX_TITLE));
             stages.push(Stage {
                 name,
@@ -1065,7 +1131,7 @@ impl Whole {
                 check: None,
                 words: s.words,
                 kinds: kinds.collect::<Done<_>>()?,
-                area: s.area.as_deref().map(area).transpose()?,
+                area,
                 more: Map::new(),
             });
         }
@@ -1090,6 +1156,7 @@ impl Whole {
             name: seen("a check's name", &c.name, MAX_TITLE)?,
             does: seen("`does`", &c.does, MAX_LINE)?,
             script: script.to_owned(),
+            before: (self.about.checks.get(c.name.trim())).map(|c| c.script.clone()),
         })
     }
 
@@ -1183,17 +1250,41 @@ impl Whole {
                     more: Map::new(),
                 });
             }
-            What::Rule { area, text, .. } => {
+            What::Rule {
+                area, text, level, ..
+            } => {
                 never_suggested(area)?;
+                if self.level(area) != level {
+                    return old();
+                }
                 self.new_rule(area, text, Some(n), now)?;
             }
             What::Stages { before, stages } => {
                 if self.about.stages != before {
                     return old();
                 }
+                // What is the owner's from now on, no session's word has passed.
+                let theirs = |all: &[Stage], name: &str| {
+                    all.iter()
+                        .any(|s| s.name == name && s.group == Group::Yours)
+                };
+                for r in self.requests.values_mut().filter(|r| r.closed_at.is_none()) {
+                    r.passed.retain(|name, p| {
+                        let new = theirs(&stages, name) && !theirs(&before, name);
+                        !new || p.by >= By::Check
+                    });
+                }
                 self.about.stages = stages;
             }
-            What::Check { name, does, script } => {
+            What::Check {
+                name,
+                does,
+                script,
+                before,
+            } => {
+                if self.about.checks.get(&name).map(|c| &c.script) != before.as_ref() {
+                    return old();
+                }
                 let check = Check {
                     does,
                     digest: crate::release::sha256_hex(script.as_bytes()),
@@ -1258,16 +1349,21 @@ impl Whole {
             gone_at: None,
             undone_at: None,
             told_at: None,
+            off_at: None,
+            off: None,
             more: Map::new(),
         };
-        self.may(&new, now)?;
         let twice = |(_, x): &(&u64, &Decision)| {
-            let lately = x.waits() || now.saturating_sub(x.at) < HOUR;
-            lately && x.undone_at.is_none() && x.what == new.what && x.request == new.request
+            let lately = x.waits(now) || now.saturating_sub(x.at) < HOUR;
+            lately
+                && x.undone_at.or(x.off_at).is_none()
+                && x.what == new.what
+                && x.request == new.request
         };
         if let Some((n, _)) = self.decisions.iter().find(twice) {
             return refuse(format!("D{n} is that decision already"));
         }
+        self.may(&new, now)?;
         let announced = new.areas.contains_key(&Area::Irreversible);
         self.last.decision += 1;
         let n = self.last.decision;
@@ -1291,6 +1387,9 @@ impl Whole {
         if d.undone_at.is_some() {
             return refuse(format!("the owner doesn't want D{n}: don't do it"));
         }
+        if let Some(why) = &d.off {
+            return refuse(format!("D{n} is off: {why}. Announce it anew"));
+        }
         let Some(from) = d.not_before.filter(|_| d.gone_at.is_none()) else {
             return refuse(format!("D{n} was yours to do already"));
         };
@@ -1312,6 +1411,21 @@ impl Whole {
         Ok(n)
     }
 
+    /// The assistant won't do what it announced.
+    pub fn call_off(&mut self, name: &str, why: &str, now: u64) -> Done<u64> {
+        let n = number('D', name)?;
+        let why = seen("the reason", why, MAX_LINE)?;
+        match self.decisions.get_mut(&n) {
+            Some(d) if d.waits(now) => {
+                d.off_at = Some(now);
+                d.off = Some(why);
+                Ok(n)
+            }
+            Some(_) => refuse(format!("D{n} isn't announced any more")),
+            None => refuse(format!("there is no D{n}")),
+        }
+    }
+
     fn done(&mut self, n: u64, now: u64) {
         let d = self.decisions.get_mut(&n).expect("it is there");
         d.gone_at = Some(now);
@@ -1328,7 +1442,7 @@ impl Whole {
             return refuse("nothing is yours to decide before your user turned this assistant on");
         }
         if let Some(r) = d.request {
-            self.may_about(r, d)?;
+            self.may_pass(r, d)?;
         } else if d.stage.is_some() {
             return refuse("`stage` goes with `request`");
         }
@@ -1357,22 +1471,22 @@ impl Whole {
                 ));
             }
         }
+        self.may_about(d)?;
         match (&d.cost, d.areas.contains_key(&Area::Money)) {
             (None, false) => Ok(()),
             (Some(_), false) => refuse("what costs something falls under `money` too"),
             (None, true) => refuse("say what it costs: `cost`, such as 12 €"),
-            (Some(cost), true) => self.affords(cost, now),
+            (Some(cost), true) => self.affords(cost, self.spent_but(d, now)),
         }
     }
 
-    fn affords(&self, cost: &Sum, now: u64) -> Done {
+    fn affords(&self, cost: &Sum, spent: u64) -> Done {
         let Some(limit) = self.limit() else {
             return refuse("they set no limit to spend up to: ask them with list_ask");
         };
         if cost.unit != limit.unit {
             return refuse(format!("say `cost` in {}, as their limit is", limit.unit));
         }
-        let spent = self.spent(now);
         if spent.saturating_add(cost.amount) > limit.amount {
             return refuse(format!(
                 "that is above their limit: {limit} in 30 days, of which {spent} are spent. Ask them with \
@@ -1385,10 +1499,20 @@ impl Whole {
     /// What was spent by decisions in [`MONTH`], in the limit's currency. What was taken back counts:
     /// the money may be gone.
     pub fn spent(&self, now: u64) -> u64 {
+        self.sum(now, |_| true)
+    }
+
+    /// The same without `not`, which is only announced.
+    fn spent_but(&self, not: &Decision, now: u64) -> u64 {
+        self.sum(now, |d| d != not)
+    }
+
+    fn sum(&self, now: u64, counts: impl Fn(&Decision) -> bool) -> u64 {
         let unit = self.limit().map(|l| &l.unit);
         let lately = |d: &&Decision| {
-            (d.gone_at.is_some() || d.waits())
-                && now.saturating_sub(d.gone_at.unwrap_or(d.at)) < MONTH
+            let at = d.gone_at.unwrap_or(d.at);
+            let spent = d.gone_at.is_some() || d.waits(now);
+            spent && now.saturating_sub(at) < MONTH && counts(d)
         };
         let costs = self.decisions.values().filter(lately);
         let costs = costs.filter_map(|d| d.cost.as_ref());
@@ -1396,62 +1520,163 @@ impl Whole {
         costs.fold(0, u64::saturating_add)
     }
 
-    /// Whether what `d` is about is still the owner's, since they were asked or have answered.
-    fn may_about(&self, r: u64, d: &Decision) -> Done {
-        if let Some(stage) = &d.stage {
-            let s = self.stage_of(r, stage)?;
-            if s.group != Group::Yours {
-                return refuse(format!(
-                    "{stage} isn't the owner's: say that it passed with list_pass"
-                ));
-            }
-            match s.area {
-                None => {
-                    return refuse(format!(
-                        "{stage} is the owner's alone: ask them with list_ask"
-                    ))
-                }
-                Some(a) if !d.areas.contains_key(&a) => {
-                    return refuse(format!("{stage} falls under `{}` too", a.id()))
-                }
-                Some(_) => {}
-            }
-            let own = self.requests[&r].passed.get(stage);
-            if own.is_some_and(|p| p.by > By::Session) {
-                return refuse(format!("R{r} has passed {stage} already"));
-            }
-            // With their parts and what they are a part of: a no there holds here too.
-            for n in self.with_family(r) {
-                if let Some((q, _)) = self.turned_down(n, stage) {
-                    return refuse(format!(
-                        "their last answer about {stage} was no yes (Q{q}): ask them again"
-                    ));
-                }
-            }
+    /// Whether decision `d` may pass its stage of request `r`.
+    fn may_pass(&self, r: u64, d: &Decision) -> Done {
+        let Some(stage) = &d.stage else {
+            return Ok(());
+        };
+        let s = self.stage_of(r, stage)?;
+        if s.group != Group::Yours {
+            return refuse(format!(
+                "{stage} isn't the owner's: say that it passed with list_pass"
+            ));
         }
-        for n in self.with_family(r) {
-            let about = self.questions.iter().filter(|(_, q)| q.request == Some(n));
-            let its = |q: &Question| {
-                let same = d.stage.is_some() && q.stage == d.stage;
-                same || self.areas_of(q).iter().any(|a| d.areas.contains_key(a))
-            };
-            let about: Vec<_> = about.filter(|(_, q)| its(q)).collect();
-            let at = |q: &Question| q.answer.as_ref().map_or(q.at, |a| a.at);
-            let open = about.iter().find(|(_, q)| q.open());
-            let last = open.or(about.iter().max_by_key(|(n, q)| (at(q), **n)));
-            // Taking the question back doesn't make it the assistant's.
-            if let Some((q, _)) = last.filter(|(_, q)| q.answer.is_none()) {
+        match s.area {
+            None => {
                 return refuse(format!(
-                    "you asked them that (Q{q}), so it stays theirs to answer: ask them with list_ask"
-                ));
+                    "{stage} is the owner's alone: ask them with list_ask"
+                ))
             }
-            if let Some((q, _)) = last.filter(|(_, q)| !plain(q)) {
+            Some(a) if !d.areas.contains_key(&a) => {
+                return refuse(format!("{stage} falls under `{}` too", a.id()))
+            }
+            Some(_) => {}
+        }
+        if self.requests[&r].passed.contains_key(stage) {
+            return refuse(format!("R{r} has passed {stage} already"));
+        }
+        // With its parts and what it is a part of: a no there holds here too.
+        for n in self.with_family(r) {
+            if let Some((q, _)) = self.turned_down(n, stage) {
                 return refuse(format!(
-                    "their last answer about that was no plain yes (Q{q}): ask them again"
+                    "their last answer about {stage} was no yes (Q{q}): ask them again"
                 ));
             }
         }
         Ok(())
+    }
+
+    /// Whether something about request `r` bears on a decision about request `on` (none: about
+    /// none), and if so, whether only because it can't be told apart.
+    fn bears_on(&self, r: Option<u64>, on: Option<u64>) -> Option<Bears> {
+        let Some(r) = r else {
+            return Some(Bears::Maybe);
+        };
+        if on.is_some_and(|on| self.with_family(on).contains(&r)) {
+            return Some(Bears::Surely);
+        }
+        let its = self.requests.get(&r)?;
+        match its.closed_at {
+            // The assistant can drop what is its own and file it anew.
+            Some(_) => (its.dropped && !its.by_owner).then_some(Bears::Dropped),
+            None => on.is_none().then_some(Bears::Maybe),
+        }
+    }
+
+    /// What the owner was asked or decided about request `on`, or about none, and that is no yes.
+    fn noes(&self, on: Option<u64>) -> Vec<No<'_>> {
+        let asked = self.questions.iter().filter_map(|(n, q)| {
+            let bears = self.bears_on(q.request, on)?;
+            let areas: Vec<Area> = self.areas_of(q).into_keys().collect();
+            let answer = q.answer.as_ref();
+            // One that asks leave for nothing is only in the way as long as it is open.
+            let any = areas.is_empty() && q.stage.is_none();
+            let counts = match (q.open(), any, answer) {
+                (true, true, _) => bears == Bears::Surely,
+                (true, false, _) => true,
+                (false, true, _) => false,
+                (false, false, None) => bears != Bears::Dropped,
+                (false, false, Some(_)) => !yes(q),
+            };
+            counts.then(|| No {
+                name: format!("Q{n}"),
+                at: answer.map(|a| a.at).or(q.settled_at).unwrap_or(q.at),
+                request: q.request,
+                stage: q.stage.as_deref(),
+                areas,
+                any,
+                bears,
+                open: q.open(),
+                answered: answer.is_some(),
+            })
+        });
+        let undone = self.decisions.iter().filter_map(|(n, d)| {
+            Some(No {
+                name: format!("D{n}"),
+                at: d.undone_at?,
+                request: d.request,
+                stage: d.stage.as_deref(),
+                areas: d.areas.keys().copied().collect(),
+                any: false,
+                bears: self.bears_on(d.request, on)?,
+                open: false,
+                answered: true,
+            })
+        });
+        asked.chain(undone).collect()
+    }
+
+    /// Whether the owner has said since `no` that it may be done after all, as far as it is about
+    /// `areas`: a yes that names them, or, where it can't be told what the no was about, a raise.
+    fn lifted(&self, no: &No<'_>, on: Option<u64>, areas: &[Area]) -> bool {
+        if no.open {
+            return false;
+        }
+        let said = self.questions.values().any(|q| {
+            let its = self.areas_of(q);
+            let covers = areas.iter().all(|a| its.contains_key(a));
+            let same = match areas.is_empty() {
+                true => no.stage.is_some() && q.stage.as_deref() == no.stage,
+                false => covers,
+            };
+            let later = q.answer.as_ref().is_some_and(|a| a.at > no.at);
+            later && yes(q) && same && self.bears_on(q.request, on).is_some()
+        });
+        let raised = |a: &Area| {
+            self.about.moves.iter().any(|m| {
+                let up = matches!(m.by, Mover::Owner | Mover::Yes) && m.to > m.from;
+                m.area == *a && up && m.at > no.at
+            })
+        };
+        let vague = no.bears != Bears::Surely && !areas.is_empty();
+        said || vague && areas.iter().all(raised)
+    }
+
+    /// Whether what `d` is about is still the owner's, since they were asked, have said no or took
+    /// it back.
+    fn may_about(&self, d: &Decision) -> Done {
+        for no in self.noes(d.request) {
+            let shared = no.areas.iter().copied();
+            let shared: Vec<Area> = shared.filter(|a| d.areas.contains_key(a)).collect();
+            let stage = no.stage.is_some() && no.stage == d.stage.as_deref();
+            let about = no.any || stage || !shared.is_empty();
+            if !about || self.lifted(&no, d.request, &shared) {
+                continue;
+            }
+            let name = &no.name;
+            let why = match (no.answered, no.open) {
+                (true, _) => {
+                    format!("they said no to that or took it back ({name}), and that holds")
+                }
+                (false, true) => format!("they were asked ({name}), so it is theirs to answer"),
+                (false, false) => {
+                    format!("they were asked ({name}), so it stays theirs to answer")
+                }
+            };
+            return refuse(format!(
+                "{why}. Ask with list_ask, with `areas`, `yes` and the `request` it is about"
+            ));
+        }
+        Ok(())
+    }
+
+    /// What keeps request `n` from leaving what it is a part of: a no there would no longer hold for it.
+    pub(super) fn tied(&self, n: u64) -> Option<String> {
+        let noes = self.noes(Some(n)).into_iter();
+        let mut its =
+            noes.filter(|no| no.bears == Bears::Surely && no.request != Some(n) && !no.any);
+        its.find(|no| !self.lifted(no, Some(n), &no.areas))
+            .map(|no| no.name)
     }
 
     /// Request `n`, what it is a part of, and its parts.
@@ -1471,7 +1696,7 @@ impl Whole {
         if d.undone_at.is_some() {
             return Ok(());
         }
-        if d.undo.is_none() && !d.waits() {
+        if d.undo.is_none() && !d.waits(now) {
             return refuse(format!(
                 "D{n} is done and can't be taken back. You can have it ask you again from now on"
             ));
@@ -1508,9 +1733,16 @@ impl Whole {
     /// the level down. Done when it gets the answer: until then the owner can change it.
     pub(super) fn lower_after_answers(&mut self, now: u64) {
         let against = |(n, q): (&u64, &Question)| {
-            let picked = q.answer.as_ref()?.picked?;
-            let new = q.taken_at.is_none() && q.pick.is_some_and(|p| p != picked);
-            (new && !q.areas.is_empty()).then(|| (*n, q.areas.clone()))
+            let a = q.answer.as_ref().filter(|_| q.taken_at.is_none())?;
+            // Not where the owner allowed more than it had thought.
+            let no = q.pick.is_some() && q.pick == q.yes && a.picked? != q.pick?;
+            let could = |(area, need): (&Area, &Level)| self.level(*area) >= *need;
+            // What was set since says more than the answer.
+            let since =
+                |(area, _): (&Area, &Level)| self.moved(*area).is_some_and(|m| m.at >= a.at);
+            let fits =
+                !q.areas.is_empty() && q.areas.iter().all(could) && !q.areas.iter().any(since);
+            (no && fits).then(|| (*n, q.areas.clone()))
         };
         let all: Vec<_> = self.questions.iter().filter_map(against).collect();
         for (n, areas) in all {
@@ -1541,7 +1773,8 @@ impl Whole {
             open.any(|r| r.passed.values().any(|p| p.decision == Some(n)))
         };
         let over = self.decisions.iter();
-        let over = over.filter(|(n, d)| old(d.at) && !used(**n, &self.requests));
+        let over =
+            over.filter(|(n, d)| old(d.gone_at.unwrap_or(d.at)) && !used(**n, &self.requests));
         let decisions: Vec<u64> = over.map(|(n, _)| *n).collect();
         self.decisions.retain(|n, _| !decisions.contains(n));
         let over = |n: &u64, r: &Rule| {
@@ -1562,10 +1795,39 @@ impl Whole {
     }
 }
 
-/// Whether the owner's answer to `q` was what the assistant would have done, and no more.
+/// How sure it is that something is about the same thing as a decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bears {
+    Surely,
+    /// One of the two names no request.
+    Maybe,
+    /// Its request was dropped by the assistant, which may have filed it anew.
+    Dropped,
+}
+
+/// Something that is no yes of the owner's.
+struct No<'a> {
+    name: String,
+    at: u64,
+    request: Option<u64>,
+    stage: Option<&'a str>,
+    areas: Vec<Area>,
+    /// It may be about anything.
+    any: bool,
+    bears: Bears,
+    open: bool,
+    answered: bool,
+}
+
+/// Whether the owner pressed the yes of `q`.
+fn yes(q: &Question) -> bool {
+    let a = q.answer.as_ref().filter(|a| a.source == Source::Pressed);
+    q.yes.is_some() && a.is_some_and(|a| a.picked == q.yes)
+}
+
+/// Whether they did, and it was what the assistant would have done.
 fn plain(q: &Question) -> bool {
-    let picked = q.answer.as_ref().and_then(|a| a.picked);
-    picked.is_some() && picked == q.yes.or(q.pick) && q.pick.is_none_or(|p| picked == Some(p))
+    yes(q) && q.pick.is_none_or(|p| Some(p) == q.yes)
 }
 
 /// Money moves only by the owner's own hand, and never on a suggestion.
@@ -1661,7 +1923,7 @@ mod tests {
     fn asked(l: &mut Whole, area: &str, picked: Option<usize>, now: u64) -> u64 {
         let ask = json!({
             "text": format!("Merge at {now}?"), "kind": "merge", "pick": 1, "why": "x",
-            "options": [{"label": "Yes"}, {"label": "No"}], "areas": {area: "some"},
+            "options": [{"label": "Yes"}, {"label": "No"}], "areas": {area: "some"}, "yes": 1,
         });
         let ask: Ask = serde_json::from_value(ask).unwrap();
         let q = l.ask(ask, now).unwrap();
@@ -1783,7 +2045,7 @@ mod tests {
         let mut l = list();
         at(&mut l, Area::Irreversible, Level::All, 5);
         let d = l.decide(decide(areas.clone()), 10).unwrap();
-        assert!(l.decisions[&d].waits());
+        assert!(l.decisions[&d].waits(20));
         refused(l.go("D1", 10 + NOTICE - 1), "another 1h");
         let mut late = l.clone();
         refused(late.go("D1", 11 + NOTICE + NOTICE_HOLDS), "anew");
@@ -1797,7 +2059,8 @@ mod tests {
         let mut lower = l.clone();
         at(&mut lower, Area::Irreversible, Level::Ask, 20);
         at(&mut lower, Area::Irreversible, Level::All, 21);
-        refused(lower.go("D1", 10 + NOTICE), "doesn't want");
+        refused(lower.go("D1", 10 + NOTICE), "is off: the level");
+        assert!(lower.decisions[&1].undone_at.is_none(), "not their no");
         l.go("D1", 10 + NOTICE).unwrap();
         refused(l.go("D1", 11 + NOTICE), "already");
         refused(l.undo(1, 12 + NOTICE), "can't be taken back");
@@ -1831,8 +2094,9 @@ mod tests {
             "above",
         );
         // Taking it back doesn't bring the money back.
-        l.decisions.get_mut(&1).unwrap().undone_at = Some(12);
-        refused(l.decide(spend("b", "21 €"), 13), "of which 30");
+        let mut undone = l.clone();
+        undone.decisions.get_mut(&1).unwrap().undone_at = Some(12);
+        assert_eq!(undone.spent(13), 30);
         l.decide(spend("b", "20 €"), 13).unwrap();
         l.decide(spend("c", "50 €"), 13 + MONTH).unwrap();
         // Another limit is a raise too, and has to have been shown.
@@ -1907,6 +2171,7 @@ mod tests {
         let counted = Counted {
             answers: 4,
             plain: 3,
+            others: 0,
         };
         assert_eq!(its.counted, Some(counted));
         assert_eq!(
@@ -1927,6 +2192,9 @@ mod tests {
             asked(&mut never, "merge", Some(1), now);
         }
         for to in ["some", "all"] {
+            for q in never.questions.values_mut() {
+                q.areas = named_areas(&BTreeMap::from([("merge".into(), to.into())])).unwrap();
+            }
             refused(never.propose(up(to, &[7]), DAY * 9), "proposed again");
         }
         // After a no it starts from new answers.
@@ -1940,6 +2208,7 @@ mod tests {
         for now in [10, 20, 30] {
             let q = asked(&mut l, "merge", Some(1), now);
             let areas = BTreeMap::from([(Area::Money, Level::All)]);
+            assert!(l.questions[&q].yes.is_some());
             l.questions.get_mut(&q).unwrap().areas = areas;
         }
         let examples = json!([{"question": "Q1", "would": "x"}]);
@@ -2151,13 +2420,253 @@ mod tests {
         l.answer_change(2, Said::Yes, None, "desk", 40).unwrap();
         let c = &l.about.checks["out"];
         assert_eq!(c.digest, crate::release::sha256_hex(c.script.as_bytes()));
+        // Another script of that name shows the one it replaces.
+        l.propose(check("exit 1"), 50).unwrap();
+        assert_eq!(l.changes[&3].asks()["what"]["before"], "exit 0");
+    }
+
+    /// Merging is at `all`, and R1 was asked about, with `more` in the question.
+    fn asked_r1(more: Value, picked: Option<usize>) -> Whole {
+        let mut l = list();
+        at(&mut l, Area::Merge, Level::All, 5);
+        ask_about(&mut l, json!("R1"), more, picked, 10);
+        l
+    }
+
+    fn ask_about(l: &mut Whole, r: Value, more: Value, picked: Option<usize>, now: u64) -> u64 {
+        let mut a = json!({"text": format!("Merge it, {now}?"), "kind": "merge", "request": r,
+            "options": [{"label": "Yes"}, {"label": "No"}], "areas": {"merge": "some"}, "yes": 1});
+        for (k, x) in more.as_object().unwrap() {
+            a[k] = x.clone();
+        }
+        let q = l.ask(serde_json::from_value(a).unwrap(), now).unwrap();
+        if picked.is_some() {
+            l.answer(q, picked, None, Source::Pressed, now + 1).unwrap();
+        }
+        q
+    }
+
+    fn merge_of(r: Value) -> Decide {
+        decide(json!({"areas": {"merge": "some"}, "request": r}))
+    }
+
+    /// Each way around a no that a review found.
+    #[test]
+    fn their_no_holds_whatever_the_assistant_calls_it() {
+        // Its own pick was the no: that is no yes either.
+        let l = asked_r1(json!({"pick": 2, "why": "x"}), Some(2));
+        refused(l.clone().decide(merge_of(json!("R1")), 20), "that holds");
+        // Without naming the request, or on a part of it, or once that part is on its own.
+        refused(l.clone().decide(merge_of(json!(null)), 20), "that holds");
+        let mut part = l.clone();
+        part.requests.get_mut(&2).unwrap().parent = Some(1);
+        refused(part.decide(merge_of(json!("R2")), 20), "that holds");
+        let out = super::super::work::Set {
+            part_of: Some(String::new()),
+            ..Default::default()
+        };
+        refused(part.set("R2", out, None, 20), "holds for it too");
+        // A yes to something else about it.
+        let mut other = l.clone();
+        let look =
+            json!({"areas": {}, "yes": null, "text": "Is blue right?", "pick": 1, "why": "x"});
+        ask_about(&mut other, json!("R1"), look, Some(1), 20);
+        refused(other.decide(merge_of(json!("R1")), 30), "that holds");
+        // Another request isn't in it, and neither the owner's raise nor time lifts it.
+        l.clone().decide(merge_of(json!("R2")), 20).unwrap();
+        let mut raised = l.clone();
+        at(&mut raised, Area::Merge, Level::Ask, 20);
+        at(&mut raised, Area::Merge, Level::All, 21);
+        refused(raised.decide(merge_of(json!("R1")), 22), "that holds");
+        raised.decide(merge_of(json!(null)), 22).unwrap();
+        // Their yes to just that does.
+        let mut l = l;
+        ask_about(&mut l, json!("R1"), json!({}), Some(1), 30);
+        l.decide(merge_of(json!("R1")), 40).unwrap();
+
+        // What was its own, dropped and filed anew.
+        let mut l = asked_r1(json!({}), Some(2));
+        l.tell(12);
+        at(&mut l, Area::Merge, Level::Some, 11);
+        l.requests.get_mut(&1).unwrap().own = Some("found it".into());
+        l.drop_request("R1", "x", false, 13).unwrap();
+        refused(l.decide(merge_of(json!("R2")), 20), "that holds");
+        // Asked and not answered, about anything of it.
+        let open = asked_r1(json!({"areas": {}, "yes": null}), None);
+        refused(
+            open.clone().decide(merge_of(json!("R1")), 20),
+            "theirs to answer",
+        );
+        let mut back = open;
+        back.settle("Q1", "never mind", 20).unwrap();
+        back.decide(merge_of(json!("R1")), 21).unwrap();
+    }
+
+    #[test]
+    fn a_question_says_what_it_asks_leave_for() {
+        let mut l = list();
+        let ask = |v: Value| -> Ask {
+            let mut a = json!({"text": "Merge it?", "kind": "merge",
+                "options": [{"label": "Yes"}, {"label": "No"}]});
+            for (k, x) in v.as_object().unwrap() {
+                a[k] = x.clone();
+            }
+            serde_json::from_value(a).unwrap()
+        };
+        refused(l.ask(ask(json!({})), 1), "say in `areas`");
+        refused(
+            l.ask(ask(json!({"areas": {"merge": "some"}})), 1),
+            "is the `yes`",
+        );
+        refused(
+            l.ask(ask(json!({"areas": {}, "for_good": true})), 1),
+            "is the `yes`",
+        );
+        let q = l
+            .ask(ask(json!({"areas": {"merge": "some"}, "yes": 1})), 1)
+            .unwrap();
+        assert_eq!(l.questions[&q].asks()["areas"], json!({"merge": "some"}));
+        let good = json!({"text": "Delete it?", "areas": {}, "for_good": true, "yes": 1});
+        let q = l.ask(ask(good), 1).unwrap();
+        let its = l.areas_of(&l.questions[&q]);
+        assert_eq!(its.get(&Area::Irreversible), Some(&Level::All));
+    }
+
+    #[test]
+    fn what_was_taken_back_isnt_decided_again() {
+        let mut l = list();
+        at(&mut l, Area::Merge, Level::All, 5);
+        let stage = |need: &str, what: &str| {
+            decide(
+                json!({"areas": {"merge": need}, "request": "R1", "stage": "your merge",
+                "what": what}),
+            )
+        };
+        l.decide(stage("all", "a"), 10).unwrap();
+        refused(l.decide(stage("all", "b"), 11), "passed your merge already");
+        l.undo(1, 12).unwrap();
+        assert_eq!(l.level(Area::Merge), Level::Some);
+        refused(l.decide(stage("some", "a"), 13), "took it back (D1)");
+        refused(l.decide(merge_of(json!(null)), 13), "took it back (D1)");
+        ask_about(&mut l, json!("R1"), json!({}), Some(1), 20);
+        l.decide(stage("some", "a"), 30).unwrap();
+    }
+
+    #[test]
+    fn evidence_is_about_just_what_is_proposed() {
+        let mut l = list();
+        for now in [10, 20, 30] {
+            asked(&mut l, "merge", Some(1), now);
+        }
+        let up = |to: &str| {
+            propose(json!({"level": {"area": "merge", "to": to}, "why": "x",
+                "examples": [{"question": "Q1", "would": "x"}]}))
+        };
+        refused(l.clone().propose(up("all"), 40), "what only \"all\"");
+        l.clone().propose(up("some"), 40).unwrap();
+        // Noes that it picked itself are no yeses.
+        let mut noes = list();
+        for now in [10, 20, 30] {
+            let more = json!({"pick": 2, "why": "x"});
+            ask_about(&mut noes, json!(null), more, Some(2), now);
+        }
+        refused(noes.propose(up("some"), 40), "don't show it yet");
+        // A rule says how many other answers there were.
+        asked(&mut l, "merge", Some(2), 40);
+        let rule = json!({"rule": {"area": "merge", "text": "a newer library is a fix",
+            "today": "It asks."}, "why": "x", "answers": ["Q1", "Q2", "Q3"],
+            "examples": [{"question": "Q1", "would": "x"}]});
+        l.propose(propose(rule), 50).unwrap();
+        let its = &l.changes[&1];
+        assert_eq!(its.counted.unwrap().others, 1);
+        assert_eq!(its.asks()["counted"]["others"], 1);
+        // And its yes is to the level that it showed.
+        at(&mut l, Area::Merge, Level::All, 60);
+        refused(
+            l.answer_change(1, Said::Yes, None, "desk", 61),
+            "changed since",
+        );
+    }
+
+    #[test]
+    fn announced_anew_or_called_off() {
+        let late = 11 + NOTICE + NOTICE_HOLDS;
+        let d = || {
+            decide(
+                json!({"areas": {"irreversible": "all", "money": "all"}, "undo": null,
+            "cost": "30 €"}),
+            )
+        };
+        let mut l = list();
+        at(&mut l, Area::Irreversible, Level::All, 5);
+        at(&mut l, Area::Money, Level::All, 5);
+        l.decide(d(), 10).unwrap();
+        refused(l.decide(d(), 11), "D1 is that decision already");
+        // It doesn't stand in its own way, but in that of others.
+        l.clone().go("D1", 10 + NOTICE).unwrap();
+        assert_eq!(l.spent(11), 30);
+        let mut old = l.clone();
+        refused(old.go("D1", late), "anew");
+        assert_eq!(old.decide(d(), late), Ok(2));
+        l.call_off("D1", "not needed", 12).unwrap();
+        refused(l.go("D1", 10 + NOTICE), "is off: not needed");
+        assert_eq!((l.spent(13), l.decide(d(), 13)), (0, Ok(2)));
+        // Called off by the assistant, it isn't the owner's no.
+        assert_eq!(l.level(Area::Irreversible), Level::All);
+    }
+
+    #[test]
+    fn an_old_answer_doesnt_undo_what_the_owner_set_since() {
+        let mut l = list();
+        at(&mut l, Area::Merge, Level::Some, 5);
+        asked(&mut l, "merge", Some(2), 10);
+        at(&mut l, Area::Merge, Level::All, 20);
+        l.tell(30);
+        assert_eq!(l.level(Area::Merge), Level::All);
+        // Nor does one about what it couldn't have decided.
+        let q = asked(&mut l, "merge", Some(2), 40);
+        let both = BTreeMap::from([(Area::Merge, Level::Some), (Area::Look, Level::All)]);
+        l.questions.get_mut(&q).unwrap().areas = both;
+        l.tell(50);
+        assert_eq!(l.level(Area::Merge), Level::All);
+    }
+
+    #[test]
+    fn a_stage_that_becomes_the_owners_loses_a_sessions_word() {
+        let mut l = list();
+        l.pass("R1", "building", "s1", 5).unwrap();
+        let stage = |v: Value| propose(json!({"why": "x", "stages": [v]}));
+        for bad in ["merge", "release", "irreversible"] {
+            let s = json!({"name": "a", "group": "yours", "area": bad, "words": true});
+            refused(l.propose(stage(s), 10), "their press");
+        }
+        let s = json!({"name": "a", "group": "yours", "words": true});
+        refused(l.propose(stage(s), 10), "their press");
+        let s = json!({"name": "a", "group": "yours", "area": "money"});
+        refused(l.propose(stage(s), 10), "alone");
+        let s = json!({"name": "building", "group": "yours", "area": "look", "words": true});
+        l.propose(stage(s), 10).unwrap();
+        l.answer_change(1, Said::Yes, None, "desk", 20).unwrap();
+        assert!(l.requests[&1].passed.is_empty());
+    }
+
+    /// A version that knows more: this one doesn't take a yes to what it can't show.
+    #[test]
+    fn a_change_with_more_in_it_isnt_read() {
+        let what = json!({"kind": "check", "name": "a", "does": "b", "script": "c"});
+        let c = json!({"what": what, "at": 1, "mood": "good"});
+        let read: Change = serde_json::from_value(c.clone()).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), c);
+        let mut more = c;
+        more["what"]["as_root"] = json!(true);
+        assert!(serde_json::from_value::<Change>(more).is_err());
     }
 
     #[test]
     fn a_yes_is_to_all_that_was_shown() {
         let mut l = list();
         let p = propose(
-            json!({"why": "x", "stages": [{"name": "a", "group": "yours", "words": true}]}),
+            json!({"why": "x", "stages": [{"name": "a", "group": "yours", "area": "look", "words": true}]}),
         );
         l.propose(p, 10).unwrap();
         let asks = l.changes[&1].asks();

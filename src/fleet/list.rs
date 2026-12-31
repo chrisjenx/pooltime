@@ -407,7 +407,7 @@ impl Question {
     pub fn asks(&self) -> Value {
         const ASKS: &[&str] = &[
             "text", "options", "pick", "why", "detail", "pictures", "run", "for_good", "request",
-            "stage", "yes",
+            "stage", "yes", "areas", "rule",
         ];
         let mut v = serde_json::to_value(self).unwrap_or_default();
         if let Some(o) = v.as_object_mut() {

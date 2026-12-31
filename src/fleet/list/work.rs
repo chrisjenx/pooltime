@@ -163,7 +163,7 @@ pub struct Ask {
     pub stage: Option<String>,
     pub yes: Option<usize>,
     /// The areas it falls under, each with the level that would let the assistant decide it.
-    pub areas: BTreeMap<String, String>,
+    pub areas: Option<BTreeMap<String, String>>,
     pub rule: Option<String>,
 }
 
@@ -417,6 +417,13 @@ impl Whole {
             None => None,
             Some(step) => Some(self.step(n, step, now)?),
         };
+        if parent.is_some_and(|p| p != self.requests[&n].parent) {
+            if let Some(no) = self.tied(n) {
+                return refuse(format!(
+                    "R{n} stays a part of what it is: there the owner gave no yes ({no}), and that holds for it too"
+                ));
+            }
+        }
         many("links", set.links.as_deref().unwrap_or_default())?;
         if let Some(kind) = &kind {
             self.keeps_their_stages(n, kind.as_deref())?;
@@ -753,7 +760,7 @@ impl Whole {
             None => None,
         };
         let stage = match (request, a.stage.as_deref().and_then(some), yes) {
-            (_, None, None) => None,
+            (_, None, _) => None,
             (Some(r), Some(s), Some(_)) if self.stage_of(r, s)?.group == Group::Yours => {
                 Some(s.to_owned())
             }
@@ -783,7 +790,19 @@ impl Whole {
             }
             short("the machine it is for (`on`)", &run.on, MAX_LABEL)?;
         }
-        let areas = named_areas(&a.areas)?;
+        let areas = match &a.areas {
+            Some(areas) => named_areas(areas)?,
+            None if stage.is_some() => BTreeMap::new(),
+            None => {
+                return refuse(
+                    "say in `areas` what a yes lets you do, such as {\"merge\": \"some\"}, or {} when it asks \
+                     leave for nothing",
+                )
+            }
+        };
+        if yes.is_none() && !(areas.is_empty() && !a.for_good) {
+            return refuse("say which option is the `yes` to what it asks leave for");
+        }
         let rule = match a.rule.as_deref().and_then(some) {
             Some(l) => Some(self.live_rule(l)?),
             None => None,
@@ -1102,7 +1121,7 @@ impl Whole {
         let r = self.requests.get(&n).filter(|r| r.closed_at.is_none())?;
         let waits = |(_, q): &(u64, &Question)| q.open();
         let parts = self.parts(n);
-        let announced = |d: &Decision| d.request == Some(n) && d.waits();
+        let announced = |d: &Decision| d.request == Some(n) && d.waits(now);
         if self.decisions.values().any(announced) {
             return None;
         }
@@ -1413,6 +1432,7 @@ mod tests {
             text: text.into(),
             options: options.iter().map(option).collect(),
             kind: "look".into(),
+            areas: Some(BTreeMap::new()),
             ..Ask::default()
         }
     }

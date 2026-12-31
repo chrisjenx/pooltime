@@ -121,6 +121,8 @@ pub(super) fn tools() -> Vec<Value> {
         "properties": areas,
         "additionalProperties": false,
     });
+    let mut asks_leave = areas.clone();
+    asks_leave["description"] = json!("What a yes lets you do: every area that falls under, each with the lowest level that would let you do it without asking ({\"merge\": \"some\"} for a fix). Goes with `yes`. {} when it asks leave for nothing. Can be left out only with `stage`");
     let area = json!({ "type": "string", "enum": Area::ALL.map(Area::id) });
     let mut add = new_schema("What is to be done");
     add["answer"] = json!({ "type": "string", "description": "The question (Q7) whose answer it comes from: then it is the user's" });
@@ -250,17 +252,17 @@ pub(super) fn tools() -> Vec<Value> {
                 "for_good": { "type": "boolean", "description": "What it leads to can't be undone" },
                 "request": { "type": "string", "description": "The request it is about" },
                 "stage": { "type": "string", "description": "The stage of the user's that a yes passes" },
-                "yes": { "type": "integer", "description": "The number of the option that is that yes" },
-                "areas": areas,
+                "yes": { "type": "integer", "description": "The number of the option that is the yes" },
+                "areas": asks_leave,
                 "rule": { "type": "string", "description": "The rule (L2) of theirs that makes you ask" },
             }),
             &["text", "kind"],
         ),
         tool(
             "list_settle",
-            "Take back a question or proposal of yours that is none any more. Never one the user could still want to answer.",
+            "Take back a question, a proposal or an announced decision of yours that is none any more. Never one the user could still want to answer.",
             json!({
-                "question": { "type": "string", "description": "The question, such as Q7, or the proposal, such as C2" },
+                "question": { "type": "string", "description": "The question, such as Q7, the proposal (C2) or the announced decision (D4)" },
                 "why": { "type": "string", "description": "Why it is over, in words the user reads" },
             }),
             &["question", "why"],
@@ -294,7 +296,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "list_propose",
-            "Propose to your user a change of how you work: a higher level for an area, a rule, the stages, or a script that checks one. Give one of the four. Nothing of it holds before their yes, which they give on the page of the list and nowhere else; list_show tells you. Propose a level or rule only where their answers clearly show that they want it (their last three in that area were a plain yes to your pick), or a rule they asked for in their own words. Never for spending money. At most two a day.",
+            "Propose to your user a change of how you work: a higher level for an area, a rule, the stages, or a script that checks one. Give one of the four. Nothing of it holds before their yes, which they give on the page of the list and nowhere else; list_show tells you. Propose a level or rule only where their answers clearly show that they want it (their last three about just that were a plain yes to your pick), or a rule they asked for in their own words. Never for spending money. At most two a day.",
             json!({
                 "level": {
                     "type": "object",
@@ -633,6 +635,10 @@ fn work(
                     let n = l.settle_change(&a.question, &a.why, now)?;
                     return Ok(format!("C{n} is off their list."));
                 }
+                if a.question.trim().starts_with(['D', 'd']) {
+                    let n = l.call_off(&a.question, &a.why, now)?;
+                    return Ok(format!("D{n} is off. Don't do it."));
+                }
                 let n = l.settle(&a.question, &a.why, now)?;
                 Ok(format!("Q{n} is off their list."))
             };
@@ -668,7 +674,7 @@ fn work(
                 let d: Decide = read(args)?;
                 let decide = move |l: &mut Whole| {
                     let n = l.decide(d, now)?;
-                    Ok(match l.decisions[&n].waits() {
+                    Ok(match l.decisions[&n].waits(now) {
                         true => format!(
                             "D{n} is announced. DON'T DO IT YET: your user has a day to say no. Once \
                              list_show says that its time has come, call list_decide with `go`."
@@ -1026,6 +1032,17 @@ fn decisions(l: &Whole, all: bool, look: &Look) -> Vec<String> {
     for (n, d) in &l.decisions {
         let lately = |at: Option<u64>| at.is_some_and(|at| look.now.saturating_sub(at) < LATELY);
         let what = &d.what;
+        let soon = d.off_at.or_else(|| {
+            let ended = d.gone_at.or(d.undone_at).is_some() || d.waits(look.now);
+            (!ended).then_some(d.at)
+        });
+        if let Some(at) = soon {
+            if all || look.now.saturating_sub(at) < 5 * LATELY {
+                let why = d.off.as_deref().unwrap_or("it was announced too long ago");
+                out.push(format!("D{n} {what} · off, don't do it: {why}"));
+            }
+            continue;
+        }
         let after = match (d.undone_at, d.gone_at, d.not_before) {
             (Some(_), None, _) if all || lately(d.told_at) => {
                 "the user doesn't want it: DON'T do it".into()
@@ -1539,7 +1556,7 @@ mod tests {
         let next = json!({"what": "buy paint", "look": "2d"});
         let set = json!({"request": "R1", "line": "sanded", "next": next});
         rig.tool("list_set", set).await.unwrap();
-        let ask = json!({"text": "Which green?", "kind": "look", "request": "R1"});
+        let ask = json!({"text": "Which green?", "kind": "look", "request": "R1", "areas": {}});
         rig.tool("list_ask", ask).await.unwrap();
         rig.say("And the fence").await;
         let mut before = rig.view("GET", "/ID", json!(null)).await.1;
@@ -1609,11 +1626,11 @@ mod tests {
         assert!(why.contains("the owner's to decide"), "{why}");
         for n in 1..=3 {
             let ask = json!({"text": format!("Merge #{n}?"), "kind": "merge", "pick": 1, "why": "x",
-                "options": [{"label": "Yes"}, {"label": "No"}], "areas": {"merge": "some"}});
+                "options": [{"label": "Yes"}, {"label": "No"}], "areas": {"merge": "some"}, "yes": 1});
             rig.tool("list_ask", ask).await.unwrap();
             let q = &rig.view("GET", "/ID", json!(null)).await.1["questions"][format!("Q{n}")];
             let mut shown = q.clone();
-            let gone = ["kind", "at", "open", "answered", "areas"];
+            let gone = ["kind", "at", "open", "answered"];
             shown
                 .as_object_mut()
                 .unwrap()
