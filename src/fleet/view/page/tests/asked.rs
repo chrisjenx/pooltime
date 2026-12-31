@@ -1306,3 +1306,91 @@ fn an_edited_text_comes_back_once_and_a_narrow_window_says_there_is_more() {
     p.read(vec![ask("Which one?", false, &many)]);
     p.has("↓ more of this question");
 }
+
+/// Each dialog of a session has its own end.
+#[test]
+fn only_the_dialog_that_was_closed_says_so() {
+    let mut f = able();
+    at_dialog(&mut f, "sale", "d1", "Which colour?", 8 * MINUTE);
+    let mut p = page_of(f.clone(), (104, 60));
+    p.read(vec![colour()]);
+    at_dialog(&mut f, "sale", "d2", "Which size?", 8 * MINUTE);
+    p.app.set_snapshot(f.clone());
+    goes_on(&mut f, "sale");
+    p.app.set_snapshot(f);
+    let mut l = day();
+    l["questions"] = json!({});
+    l["rev"] = json!(6);
+    l["closed"] = json!([{"session": "s-sale", "name": "Shop: sale", "dialog": "d2", "sure": true,
+        "asked": "Which size?", "why": "there is one size", "at": NOW}]);
+    p.come(&l);
+    p.has("Which colour?  no longer waits for you");
+    let screen = p.screen();
+    assert_eq!(
+        screen.matches("closed by the assistant").count(),
+        1,
+        "{screen}"
+    );
+}
+
+/// Refused, it still waits, also under an id that stands in.
+#[test]
+fn a_refused_answer_leaves_the_dialog_waiting() {
+    let mut f = able();
+    at_dialog(
+        &mut f,
+        "sale",
+        "unwritten:1",
+        "Which colour for the sale banner?",
+        8 * MINUTE,
+    );
+    let mut p = page_of(f, (104, 52));
+    p.read(vec![colour()]);
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    let sent = p.held().remove(0);
+    p.app
+        .answer_sent(&sent, Err(refused(409, Some("not_as_shown"))), p.now);
+    p.has("1 to answer");
+    p.hasnt("no longer waits");
+}
+
+/// What another machine says is never taken on trust: a dialog without questions, or with a part that
+/// is hidden here.
+#[test]
+fn an_empty_dialog_and_a_hidden_part_do_no_harm() {
+    let mut f = able();
+    at_dialog(
+        &mut f,
+        "sale",
+        "unwritten:1",
+        "Use key abc123 for it?",
+        8 * MINUTE,
+    );
+    let empty = OpenQuestion {
+        tool_use_id: "unwritten:1".into(),
+        questions: Vec::new(),
+        at: None,
+    };
+    of(&mut f, "sale").info.question = Some(empty);
+    let mut p = page_of(f.clone(), (104, 52));
+    p.app.set_snapshot(f.clone());
+    of(&mut f, "sale").info.question = None;
+    p.app.set_snapshot(f.clone());
+    p.read(vec![ask(
+        "Use key ••• for it?",
+        false,
+        &[("Yes", ""), ("No", "")],
+    )]);
+    p.key(KeyCode::Char('3'));
+    p.write("later");
+    at_dialog(
+        &mut f,
+        "sale",
+        "toolu_1",
+        "Use key abc123 for it?",
+        8 * MINUTE,
+    );
+    p.app.set_snapshot(f);
+    p.has("3 ✎ later");
+}

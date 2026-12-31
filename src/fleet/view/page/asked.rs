@@ -139,7 +139,8 @@ impl Asks {
 
     /// Its first question, as far as that tells one dialog from another.
     fn first(&self) -> String {
-        plain(&self.questions[0].question)
+        let first = self.questions.first();
+        first.map_or(String::new(), |q| plain(&q.question))
     }
 
     /// Whether it can be answered on the page.
@@ -360,8 +361,15 @@ pub fn tried_again(e: &anyhow::Error) -> Option<bool> {
 /// Whether the dialog that `s` is listed with starts with the question `first`.
 fn asks_first(s: &FleetSession, first: &str) -> bool {
     let listed = s.info.asked.as_ref().map(|a| plain(&a.text));
-    // The list has only the start of a long one.
-    listed.is_some_and(|l| !l.is_empty() && first.starts_with(l.trim_end_matches('…')))
+    // The list has only the start of a long one, and all of what is hidden here.
+    let (first, hidden) = match first.split_once(HIDDEN) {
+        Some((start, _)) => (start.trim_end(), true),
+        None => (first, false),
+    };
+    listed.is_some_and(|l| {
+        !l.is_empty()
+            && (first.starts_with(&l) || hidden && !first.is_empty() && l.starts_with(first))
+    })
 }
 
 impl Lists {
@@ -465,7 +473,8 @@ impl App {
         let open = open.filter(|k| self.dialog_here(k)).cloned();
         let known = open.and_then(|k| {
             let s = data::session(self, k.session()?)?;
-            let q = s.info.question.clone()?;
+            let q = s.info.question.clone();
+            let q = q.filter(|q| !q.questions.is_empty())?;
             match &k {
                 Key::Dialog(s, id) if *id == q.tool_use_id => {
                     Some((id.clone(), Asks::new(s, q.questions, true)))
@@ -754,7 +763,9 @@ impl App {
             return;
         };
         let text = h.reply.as_ref().map_or(String::new(), |r| r.text.clone());
-        self.lists.answered(&h.key, h.asks.as_ref(), now);
+        if !matches!(came, Came::Refused(_)) {
+            self.lists.answered(&h.key, h.asks.as_ref(), now);
+        }
         let open = self.lists.page.as_ref().is_some_and(|p| p.list == s.list);
         let told = match came {
             Came::Taken => {

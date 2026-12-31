@@ -15,6 +15,7 @@ use super::super::news::cut;
 use super::super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
 use super::data::{self, Became, Place, Read};
 use super::{asked::Reading, Fold, Held, HeldState, Key, Page, Spot};
+use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::list::closing::Closing;
 use crate::fleet::list::{By, Question, Running, Source};
 
@@ -416,11 +417,7 @@ impl<'a> Builder<'a> {
             };
             return self.ended(spot, sign, &r.title, (how, style), right, 0);
         }
-        let closing = match &r.key {
-            Key::Session(id) | Key::Dialog(id, _) => self.read.closing(id, r.at),
-            _ => None,
-        };
-        if let Some(c) = closing {
+        if let Some(c) = self.closed_in(r) {
             let how = (closed_by(c), grey());
             return self.ended(spot, ("–", grey()), &r.title, how, right, 0);
         }
@@ -431,6 +428,19 @@ impl<'a> Builder<'a> {
             None => "no longer waits for you".into(),
         };
         self.ended(spot, ("–", grey()), &r.title, (how, grey()), right, 0);
+    }
+
+    /// What of `r` the assistant closed.
+    fn closed_in(&self, r: &super::Row) -> Option<&'a Closing> {
+        match &r.key {
+            Key::Session(s) => self.read.closing(s, r.at),
+            Key::Dialog(s, id) => self.read.closed.iter().rev().find(|c| {
+                // Closed under the id of its call, it may have been read before it had that.
+                let same = is_stand_in(id) && plain(&c.asked) == r.title;
+                c.session == *s && (c.dialog == *id || same)
+            }),
+            _ => None,
+        }
     }
 
     /// The row of a question that waits no longer, with how it ended. Where `right`, or the `most`
@@ -837,12 +847,8 @@ impl<'a> Builder<'a> {
         };
         // One that stands among the questions says it there.
         let stands = |c: &Closing| {
-            let its = |r: &super::Row| match &r.key {
-                Key::Session(id) | Key::Dialog(id, _) => *id == c.session,
-                _ => false,
-            };
-            let mut rows = self.page.rows.iter().filter(|r| its(r));
-            rows.any(|r| !self.app.waits(&r.key) && self.read.closing(&c.session, r.at) == Some(c))
+            let mut rows = self.page.rows.iter();
+            rows.any(|r| !self.app.waits(&r.key) && self.closed_in(r) == Some(c))
         };
         let closed = self.read.closed.iter().filter(|c| c.at > since);
         let closed: Vec<Closing> = closed.filter(|c| !stands(c)).cloned().collect();
