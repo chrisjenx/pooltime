@@ -648,6 +648,18 @@ fn gather(
             line: format!("{}: {}", titled(&o.list, *n), due.why.line()),
         });
     }
+    for (n, d) in o.list.decisions.iter().filter(|(_, d)| d.waits(now)) {
+        let Some(at) = d.not_before.filter(|at| *at <= now) else {
+            continue;
+        };
+        out.push(Item {
+            about: format!("{DUE}D{n}"),
+            which: at.to_string(),
+            kind: Kind::Time,
+            since: at,
+            line: format!("D{n}: the day for your user's no to it is over"),
+        });
+    }
     let follows = |a: &String| a.starts_with(DUE) || a.starts_with(MISSED);
     let still = |a: &String| stands.contains(a) || out.iter().any(|i| i.about == *a);
     let told = o.desk.told.iter().filter(|(_, t)| t.which != OVER);

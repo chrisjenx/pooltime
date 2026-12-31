@@ -82,12 +82,12 @@ impl Whole {
         if r.who.iter().any(|w| its_own(&w.id)) {
             return None;
         }
-        let noted = self.moved(n).max(r.line_at.unwrap_or(0));
+        let noted = self.got_on(n).max(r.line_at.unwrap_or(0));
         (now.saturating_sub(noted) >= DAY).then_some(noted + DAY)
     }
 
     /// When request `n` last got on, or was answered about: not when its line was last said.
-    pub(super) fn moved(&self, n: u64) -> u64 {
+    pub(super) fn got_on(&self, n: u64) -> u64 {
         let r = &self.requests[&n];
         let answered = |(_, q): (u64, &super::Question)| q.answer.as_ref().map(|a| a.at);
         (r.passed.values().map(|p| p.at))

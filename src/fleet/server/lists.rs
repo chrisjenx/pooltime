@@ -21,6 +21,7 @@ use serde::Serialize;
 use super::mcp::WORK_PROFILE;
 use super::FleetState;
 use crate::config::ListsCfg;
+use crate::fleet::list::levels::{Change, Decision, Rule};
 use crate::fleet::list::{About, Message, Question, Request, Whole};
 
 const DAY: u64 = 24 * 3600 * 1000;
@@ -34,6 +35,9 @@ const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 const MESSAGE: &str = "message";
 const REQUEST: &str = "request";
 const QUESTION: &str = "question";
+const CHANGE: &str = "change";
+const RULE: &str = "rule";
+const DECISION: &str = "decision";
 
 /// Why a list isn't read or changed.
 #[derive(Debug)]
@@ -237,6 +241,9 @@ impl ListStore {
         write(tx, id, MESSAGE, &was.messages, &list.messages)?;
         write(tx, id, REQUEST, &was.requests, &list.requests)?;
         write(tx, id, QUESTION, &was.questions, &list.questions)?;
+        write(tx, id, CHANGE, &was.changes, &list.changes)?;
+        write(tx, id, RULE, &was.rules, &list.rules)?;
+        write(tx, id, DECISION, &was.decisions, &list.decisions)?;
         tx.execute(
             "UPDATE lists SET machine = ?2, about = ?3, rev = ?4, last = ?5 WHERE id = ?1",
             params![
@@ -254,14 +261,19 @@ impl ListStore {
                 params![id, kind, n as i64, now as i64, who, what],
             )
         };
-        for n in changed(&was.messages, &list.messages) {
-            note(MESSAGE, n)?;
-        }
-        for n in changed(&was.requests, &list.requests) {
-            note(REQUEST, n)?;
-        }
-        for n in changed(&was.questions, &list.questions) {
-            note(QUESTION, n)?;
+        let all = [
+            (MESSAGE, changed(&was.messages, &list.messages)),
+            (REQUEST, changed(&was.requests, &list.requests)),
+            (QUESTION, changed(&was.questions, &list.questions)),
+            (CHANGE, changed(&was.changes, &list.changes)),
+            (RULE, changed(&was.rules, &list.rules)),
+            (DECISION, changed(&was.decisions, &list.decisions)),
+        ];
+        for (kind, n) in all
+            .iter()
+            .flat_map(|(k, all)| all.iter().map(move |n| (k, n)))
+        {
+            note(kind, *n)?;
         }
         if was.about != list.about || was_head.machine != head.machine {
             note("list", 0)?;
@@ -327,6 +339,9 @@ impl ListStore {
                 (REQUEST, gone.requests),
                 (MESSAGE, gone.messages),
                 (QUESTION, gone.questions),
+                (CHANGE, gone.changes),
+                (RULE, gone.rules),
+                (DECISION, gone.decisions),
             ];
             if gone.iter().any(|(_, all)| !all.is_empty()) {
                 tx.execute("UPDATE lists SET rev = rev + 1 WHERE id = ?1", [&id])?;
@@ -379,6 +394,9 @@ fn load(tx: &Transaction<'_>, id: &str) -> Result<(Head, Whole), ListError> {
         messages: items::<Message>(tx, id, MESSAGE)?,
         requests: items::<Request>(tx, id, REQUEST)?,
         questions: items::<Question>(tx, id, QUESTION)?,
+        changes: items::<Change>(tx, id, CHANGE)?,
+        rules: items::<Rule>(tx, id, RULE)?,
+        decisions: items::<Decision>(tx, id, DECISION)?,
         last: serde_json::from_str(&last)?,
     };
     Ok((head, whole))

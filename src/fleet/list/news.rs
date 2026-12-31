@@ -265,6 +265,22 @@ pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool) -> Vec<Item> {
             line,
         ));
     }
+    let answered = l.changes.iter().filter(|(_, c)| c.taken_at.is_none());
+    for (n, c) in answered {
+        // Their own words are a message, and told as that.
+        let Some(v) = c.verdict.as_ref().filter(|v| v.message.is_none()) else {
+            continue;
+        };
+        let line = format!("C{n}: your user answered what you proposed");
+        out.push(item(format!("C{n}"), String::new(), Kind::Said, v.at, line));
+    }
+    let undone = l.decisions.iter().filter(|(_, d)| d.told_at.is_none());
+    for (n, d) in undone {
+        let Some(at) = d.undone_at else { continue };
+        let line = format!("D{n}: your user took back what you decided");
+        let about = format!("undone:{n}");
+        out.push(item(about, String::new(), Kind::Said, at, line));
+    }
     let dropped = |r: &super::Request| r.by_owner && r.told_at.is_none();
     for (n, r) in l.requests.iter().filter(|(_, r)| dropped(r)) {
         let line = format!("R{n}: your user doesn't want it any more");
@@ -649,5 +665,26 @@ mod tests {
             m.sorted_at = Some(9);
         }
         assert!(of(&l).is_empty());
+    }
+
+    /// What they answered to a proposal, or took back, is told until the assistant looked.
+    #[test]
+    fn an_answered_change_and_an_undone_decision_are_news() {
+        let mut l = Whole::default();
+        let what = json!({"kind": "check", "name": "a", "does": "b", "script": "c"});
+        let v = json!({"said": "yes", "at": 5, "digest": "", "view": "desk"});
+        let c = json!({"what": what, "at": 1, "verdict": v});
+        l.changes.insert(2, serde_json::from_value(c).unwrap());
+        let d = json!({"what": "a", "why": "b", "areas": {}, "at": 1, "gone_at": 1});
+        l.decisions.insert(3, serde_json::from_value(d).unwrap());
+        let about = |l: &Whole| -> Vec<String> {
+            let all = of_the_owner(l, |_| false).into_iter();
+            all.map(|i| i.about).collect()
+        };
+        assert_eq!(about(&l), ["C2"]);
+        l.decisions.get_mut(&3).unwrap().undone_at = Some(6);
+        assert_eq!(about(&l), ["C2", "undone:3"]);
+        l.tell(7);
+        assert!(about(&l).is_empty());
     }
 }

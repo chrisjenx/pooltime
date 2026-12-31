@@ -1056,7 +1056,7 @@ async fn a_restart_neither_loses_nor_repeats_what_is_due() {
                 json!({"your look": {"by": "owner", "proof": "x", "at": NOW}}),
             )
             .unwrap();
-            l.requests.get_mut(&2).unwrap().line_at = Some(NOW);
+            l.requests.get_mut(&2).unwrap().asked_at = NOW;
         });
         let mut told = Vec::new();
         for hour in 0..100 {
@@ -1137,4 +1137,24 @@ async fn a_short_look_is_on_time_each_time() {
         rig.shown(at + SECOND);
         next_step(&rig, n, json!({"what": "x", "look": at + HOUR}));
     }
+}
+
+#[tokio::test]
+async fn an_announced_decision_comes_up_once_its_day_is_over() {
+    let rig = Rig::new(Running::On);
+    let at = NOW + 2 * HOUR;
+    let d = json!({"what": "a secret", "why": "b", "areas": {}, "at": NOW, "not_before": at});
+    rig.change(|_, l| {
+        l.decisions.insert(4, serde_json::from_value(d).unwrap());
+    });
+    assert!(!rig.hears(at - 1).await);
+    let told = rig.look(at, Takes::Yes).await;
+    assert!(
+        told[0].0.contains("D4: the day for your user's no"),
+        "{told:?}"
+    );
+    assert!(!told[0].0.contains("secret"));
+    rig.shown(at + SECOND);
+    rig.change(|_, l| l.decisions.get_mut(&4).unwrap().gone_at = Some(at));
+    assert!(!rig.hears(at + 5 * HOUR).await);
 }

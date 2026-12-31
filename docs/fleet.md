@@ -3339,8 +3339,13 @@ that runs as your user on a machine with a view could use that view's token:
 | `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), and whether its pooltime is new enough to (`sends_words`) |
 | `POST /fleet/v1/lists/{id}` `{title, running, assistant}` | its title, whether its assistant works (`setting_up`, `on`, `paused`, `off`), and the session that is it |
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
-| `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage` and `yes`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
+| `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/drop` `{why}` | you don't want it any more |
+| `POST /fleet/v1/lists/{id}/changes/{C2}/answer` `{shown, said, words}` | your answer to a change of how it works: `yes`, `no`, `never` (nor propose it again) or `words`. `shown` is the change as the list has it: `what`, `why`, `examples`, `counted`, `said` and `said_in`, those it has. Anything else is refused (409). A SHA-256 of it is kept with your answer |
+| `POST /fleet/v1/lists/{id}/levels` `{area, level, from, does, limit}` | how much it decides in an [area](#how-much-an-assistant-decides). To raise one, `from` (the level it is at) and `does` (what the new one lets it do) have to be what the list's `areas` says |
+| `POST /fleet/v1/lists/{id}/rules` `{area, text}` | a rule in your own words |
+| `POST /fleet/v1/lists/{id}/rules/{L1}/end` | a rule holds no longer |
+| `POST /fleet/v1/lists/{id}/decisions/{D4}/undo` | takes back what it decided, or says no to what it announced |
 | `POST /fleet/v1/lists/{id}/left` `{at, seen}` | you left the page: when, by the server's clock, and which of your messages (`["M3"]`) were in view with what became of them |
 | `DELETE /fleet/v1/lists/{id}` | deletes it with all that is on it |
 
@@ -3369,7 +3374,43 @@ doesn't lose it, nor what you wrote and haven't sent: that is there again until 
 every few seconds as long as the view runs. Pictures of a question open in your browser as one page from a private temporary folder; nothing in it runs or loads from the web.
 
 A permission prompt or a dialog of a session on the list's project stands among the questions, but is answered in that session: `→` opens it.
-How much an assistant decides by itself is not on the page yet: it decides nothing.
+How much an assistant decides by itself is not on the page yet.
+
+### How much an assistant decides
+
+There are seven areas, each at one of three levels. An assistant decides nothing before it is turned on (`running`: `on`).
+
+| Area (`id`) | ask me (`ask`) | ask about some (`some`) | don't ask (`all`) |
+|---|---|---|---|
+| Merging (`merge`) | before every merge | merges fixes once all checks are green | everything, once checked and reviewed by another session |
+| Releases (`release`) | before every release | releases fixes once all checks are green | every release |
+| Visible changes (`look`) | pictures first, also for a fix | asks unless it matches pictures you approved | shows them afterwards |
+| Starting work (`start`) | what it finds waits for you | starts fixes it finds | starts whatever it finds |
+| Cleaning up (`cleanup`) | before removing any session | its own finished sessions | also ones you started |
+| Spending money (`money`) | anything beyond your Claude plan | | up to a limit you set for 30 days |
+| Can't be undone (`irreversible`) | before each | | says it first, and waits 24 hours for your no |
+
+Cleaning up starts at `some`, all others at `ask`.
+
+**Before it does something by itself** it says so with `list_decide`: what, why, every area it falls under with the level that this takes, the
+rule it goes by if there is one, and how it is taken back. The server refuses it when one of these areas is at a lower level, so the
+strictest counts, when it doesn't know an area, and for a stage of yours that names no area. **What the server sees is what the assistant says of the
+deed, not the deed itself**, so every decision is on the list with its areas for you to check.
+
+**Your no holds**, whatever the level is. A question says what a yes to it lets the assistant do (`areas`). What you were asked and
+haven't said yes to, also when the question was taken back, and what you took back, it can't decide for that request, its parts and what it is a part of,
+until you press yes to a question about the same request that goes as far. A decision that names no request is refused as long as any no in its area holds. A no to a question that
+named no request counts for all of its area, until you say yes to such a question or raise the level; for one request your yes about that is enough.
+
+**Up only by you.** Levels, rules, stages and checks change by a request with the token of a view or admin you joined, and by nothing the
+assistant can call. It can propose a higher level (`list_propose`) when your last three answers about just what that level adds were a plain yes to
+its pick, and a rule on three such answers it names (the change says how many others there are in the area) or on words of yours; at most two in a day, never what you said not to
+propose again, and never for spending money. A yes is to the exact words shown, and is refused when the level, the stages or the check changed since. A
+rule says how to decide; it lifts no level. Only stages about looks, starting work and cleaning up can be set to pass by what you write.
+
+**Down by itself.** The assistant may lower a level at any time. When you take a decision back, its areas go below the level it took, and a rule the
+assistant had proposed for it ends. The same when you choose against its pick in something it could have decided, unless you set the level since.
+What it had announced on a level that is lowered is off, and so is what it didn't do within 7 days after the 24 hours.
 
 ### What the assistant can do
 
@@ -3439,7 +3480,7 @@ to views and the app with each session (`job`), unless the list is off. The assi
 **Following up.** Each open request has a session on it, a question to you, or a next step: what comes then, and when it is looked at
 again or which request it waits for. The assistant is told of a request, and started for it, when
 
-- that time has come, or what it waited for is closed;
+- that time has come, or what it waited for is closed; so is it of a decision it announced, once the 24 hours for your no are over;
 - nobody is on it and it has no next step, an hour after a session was first on it, a stage passed or you answered about it. A machine that has been away for a day
   counts as nobody, and so does a session that ended a week ago and still says what it waits for;
 - all of its stages passed and it is still open, or it stands at a stage of yours and no question asks you: after an hour too, the latter after a
@@ -3476,12 +3517,12 @@ What was told is kept as ids and times in `fleet.db`, without words, and goes wi
 ### What is kept, and for how long
 
 **What is kept.** What you wrote to the assistant and in those sessions, with credentials masked as in [transcripts](#session-transcripts) (as far as
-they are recognised), the requests it became, questions with your answers, and who changed what when. Each message says where it came from;
+they are recognised), the requests it became, questions with your answers, proposals, levels, rules and decisions, and who changed what when. Each message says where it came from;
 only the server sets `pressed`, for what came with a view's token. It lies in `fleet.db` (mode 0600) on the
 fleet server, and in no log or notification.
 
 **For how long.** What is open stays. A closed request goes after 90 days (`[fleet.lists] keep_days`; 0: never), a
-message that no request came from 30 days after it was sorted. What is deleted is overwritten in the
+message that no request came from 30 days after it was sorted. A decision, an answered proposal and a rule that ended go after `keep_days` too, but not before 30 days; what you never want proposed again stays, and so does a no as long as it holds. What is deleted is overwritten in the
 file; a backup or snapshot of the server's disk still has it.
 
 **Losing a machine** loses nothing of a list. The fleet server's own disk is the one place it lies, so back
