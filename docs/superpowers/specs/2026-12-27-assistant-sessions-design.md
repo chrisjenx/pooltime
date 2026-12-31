@@ -346,7 +346,7 @@ the suggestion is added when it comes.
 
 ### The list
 
-**Decided** (30 December): it gets a page of its own (part 3). What follows is the panel of the try-out; its rules hold for the page too.
+**Decided** (30 December): it gets a page of its own (part 3), drawn in "The list's page in the view" below. What follows is the panel of the try-out; its rules hold for the page too.
 
 ```
  shop                                            3 to answer · 9 open · 4 finished
@@ -578,6 +578,157 @@ Made for the try-out or because of it, and of use without an assistant:
 | Permission prompts counted by kind (#577) | 1.82.0 |
 | Sessions go on by themselves after a reboot or a power cut (#613) | 1.84.0 |
 
+## The list's page in the view (#660)
+
+**Decided:** the owner approved the ten pictures on 30 December, and that the chat takes the whole window. The pictures are the
+design; the text says what they can't show. The project in them is made up. Not built yet: it follows the list in pooltime (#659).
+
+| | |
+|---|---|
+| 1 | [A morning with 8 questions and 25 requests](assets/assistant-page/01-a-day.png) |
+| 2 | [Back after five hours](assets/assistant-page/02-back-after-hours.png) |
+| 3 | [Answering](assets/assistant-page/03-answering.png) |
+| 4 | [Typing a wish, an idea or a question](assets/assistant-page/04-typing.png) |
+| 5 | [The chat, and back](assets/assistant-page/05-the-chat.png) |
+| 6 | [Further down, and one request opened](assets/assistant-page/06-further-down.png) |
+| 7 | [A small terminal](assets/assistant-page/07-small.png) |
+| 8 | [When nothing waits](assets/assistant-page/08-nothing-waits.png) |
+| 9 | [When something goes wrong](assets/assistant-page/09-when-it-goes-wrong.png) |
+| 10 | [Long questions, several choices, a command for the owner](assets/assistant-page/10-other-questions.png) |
+
+```
+shop assistant                                                          8 to answer · 12 in work
+
+ ? Show the delivery day in the cart like this?                                      cart    3h
+   Today the cart says “2 to 4 days”. 9 customers asked for the day last month.
+
+ ❯ ▣ See 2 pictures: today, new   in your browser
+   1 Yes  ✦ my pick: you wanted less to read, and this is one line
+   2 Yes, but only on phones
+   3 No, leave it as it is
+   4 ✎ In my own words
+
+ ? Which line for the empty cart?                                                    cart    2h
+ ? Release now? 2 fixes, both checked                                                        1h
+
+Since yesterday, 18:40
+ ▸ went out  2   Postcode check, Faster search
+ ▸ decided without you  2   merged Order mails go out twice, removed a finished session
+
+What you asked for
+ stands still  1
+   Search by colour             its session ended in the night, a new one starts now         6h
+ building  5
+   Coupons can be combined      3 of 5 parts done                                            1d
+ …
+──────────────────────────────────────────────────────────────────────────────── ↓ 25 requests ──
+❯ tell the assistant what you want, or ask it something
+─────────────────────────────────────────────────────────────────────────────────────────────────
+  enter to see the pictures · 1-4 to choose · tab for the chat              esc closes the question
+```
+
+### What stands on it, from the top
+
+1. **The name, and two numbers**: what waits for an answer, and what is in work (without what hasn't started or waits for an answer).
+   The row under it is always there and mostly empty: trouble with the assistant itself stands there, so nothing moves when it comes.
+2. **The questions**, the oldest on top, new ones closed at the end. A permission prompt is one of them. The one that is open shows
+   all it takes to answer.
+3. **Since they were last here**, with the time: answers to what they typed, what went out, and what was decided without them, each
+   with its rule and a way to take it back or to be asked again. While they are here, what they type stands in this place too, as
+   *Just now*.
+4. **What they asked for**, by stage: first what stands still, with what happens next, then the project's stages in their order.
+   What waits for an answer, what hasn't started and what is done are one line each.
+5. **One line each** for what the assistant found by itself, its rules (and how often its pick was theirs), its sessions, and
+   pausing, turning off or changing the set-up.
+
+At the bottom, always: the field, and a line that says what `enter` does now. Orange is only for what needs the owner.
+
+### Keys
+
+| Key | |
+|---|---|
+| `↑` `↓` | from choice to choice, then from row to row; `PgUp` `PgDn` a page, `opt+↑/↓` to the next part |
+| a number | goes to that choice of the open question, while the field is empty. In a question that takes several it ticks. Typing on makes it text, and the choice or tick goes back |
+| `enter` | does what the bottom line says. A text that is only a number is never sent |
+| typing | goes into the field, but on *In my own words*, on *Deny* and on *Tell the assistant something about this*, where it goes there |
+| `tab` | the chat. With text in the field and a question open: moves the text to that question's *In my own words*; `enter` then sends it, `esc` puts it back |
+| `→` | with an empty field: opens the session of the row they are on |
+| `←` | in the chat or a session, on an empty line: back to the same spot of the page. On the page it does nothing |
+| `esc` | closes what is open; else clears typed text at the second press (`ctrl+y` brings it back); else back to the session list |
+| `ctrl+f` | finds, also in what is done and answered |
+
+A click on a row is that row and `enter`. All else is as in the session list, a new line and line editing included.
+
+### Answering
+
+- **Nothing is picked when a question opens.** The cursor stands on its pictures, on *Show all of it*, on the command to copy, or
+  nowhere. So `enter` alone never answers, and any answer is a number and `enter`.
+- **An `enter` too soon** (within 1.5 seconds after the question came up) isn't taken: `not sent: enter again`. A number counts at once.
+- **After an answer** the question folds to one line and the next one opens. For 5 seconds the answer hasn't gone: `↑` and `enter`
+  open it again. The same as long as it couldn't be handed over, and the row says why. Changed after it arrived, the session is
+  told.
+- **What can't be undone** says so in red, has no pick of the assistant's, and its choice names what happens ("Delete the 340 orders
+  for good"). After it no other question opens, and it goes only after 10 seconds, so `enter` right there still changes it.
+- **A permission prompt** keeps the rules of today's box: nothing picked, no number answers it (the bottom line then says `↓ to choose`), all of
+  the call has to have been in view before Allow can be picked, and words typed on Deny go with it.
+- **Each choice** has under it what the session said about it. *In my own words* is always the last.
+- **Pictures** open in the browser, with what was said around them; the question stays open.
+- **A question that ends without them** keeps its row, with how it ended. Answered and ended rows go when they leave the page.
+
+### What they type
+
+- It is kept by pooltime before the assistant reads it, and stands under *Just now* at once, in their words, on two rows: the words, and what
+  became of them. So an answer or a state fills a row that is there already.
+- One message can become several things. The new rows come below, and the questions above never move.
+  - **A wish**: its title, and who is on it.
+  - **A question**: the answer, its first line saying it. `enter` shows the rest. While something is looked up: by whom.
+  - **An idea for later**: where it is kept.
+  - **Something about a request, or an answer to a question**: which one it was taken for. Words from the field are never sent to a
+    session as the owner's answer.
+- An answer stays under *Since …* until they have left the page once with it in view. After that it is under *done*, and `ctrl+f` finds it.
+- If the assistant is busy or down it says so there (`waits for mini-1`). If the message couldn't be kept it stays in the field:
+  `Not sent: … Enter tries again.`
+
+### What stays still
+
+- Nothing opens, closes or folds by itself. A row that changes its stage moves only while the cursor isn't among the requests, and an open
+  request stays where it is.
+- When rows come in above it, the row the cursor is on stays at its height in the window.
+- How many rows a long stage shows is worked out when the page opens or the window changes. What is in work is never folded; the
+  page scrolls, and the rule over the field says what is further down.
+
+### The chat
+
+The assistant's own session over the whole window. pooltime keeps the top row for itself: the project, how many questions wait, and the way back.
+The place in the list and the text in the field are kept. A wide window doesn't show both side by side: the owner chose one at a time.
+
+### Small windows
+
+- The open question comes first, whole, with its choices. Longer than the window: its start, *Show all of it*, what it asks, the choices.
+- Under 20 rows the other questions become one line, and the field has one rule instead of two. Under 60 columns the session's name goes,
+  and the reason for a pick stands with *Show all of it*.
+
+### What it needs from the list (#659)
+
+Beside what the try-out's files hold: when the owner last left the page; for each question whether it can't be undone, a caption for each
+picture and the text of each choice; for each message what became of each part, with the answer as text; for each decision its rule
+and whether, and how, it can be taken back; for each request the next step in one line, and the group of its stage.
+
+What the owner has to approve besides (#349: a rule, a stage, a check) stands among the questions, in its exact words. A longer one
+opens over the whole window. That screen is drawn with #659.
+
+### What the try-out's panel had, and where it is
+
+Everything it showed has a place. *Nudge* and *not this* are now *Tell the assistant something about this* and *Drop it…*, which first
+says what happens to the session and its pull request. `not watching` and `assistant down` are the row under the name. The page to
+approve a set-up is #658's.
+
+### How it was checked
+
+Somebody new to it was the owner for a day with 8 questions and 25 requests, in a large and a small window, twice. What that changed: a
+second `enter` could have allowed a command, nothing told what had happened in five hours away, what can't be undone looked like
+any other question, and answers pushed the list down.
+
 ## The parts, one by one (proposed)
 
 The two assistants go on with today's tools until the part that replaces each of them is out.
@@ -601,7 +752,7 @@ The two assistants go on with today's tools until the part that replaces each of
      retention page say what is kept, where and for how long. A profile whose text must not be kept can't have an assistant yet,
      and there is no setting for that any more: this part adds one.
    - *Done when* the machine of an assistant can be lost and nothing of its list is.
-3. **The list's page in the view** (#660), drawn in every state and approved before it is built. Opening an assistant shows it,
+3. **The list's page in the view** (#660), as drawn and approved on 30 December (its own section above). Opening an assistant shows it,
    over the whole window. It has a field for ideas, wishes, suggestions and questions, which the assistant sorts, finds out about,
    files, answers, hands out or follows up. The chat can be seen from there. The view takes the press, so an answer goes straight
    to its session, once a reply from the command line can be told apart from a press (#349).
