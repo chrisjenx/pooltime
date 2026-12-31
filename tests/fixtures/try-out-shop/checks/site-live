@@ -1,0 +1,5 @@
+#!/usr/bin/env -S python3 -I
+"""Whether the shop's site answers."""
+import json, sys
+links = json.load(sys.stdin)["links"]
+print("passed\tthe site answers" if links else "not yet\tnothing is linked")

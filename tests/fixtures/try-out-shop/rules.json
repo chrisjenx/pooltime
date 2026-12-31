@@ -1,0 +1,27 @@
+[
+ {
+  "id": "L1",
+  "text": "A colour that is in the logo needs no look",
+  "kind": "look",
+  "at": 1798003780,
+  "from": "Q4"
+ },
+ {
+  "id": "L2",
+  "text": "Say Buy, never Purchase",
+  "kind": "wording",
+  "at": 1798003960,
+  "from": "Q5"
+ },
+ {
+  "id": "L3",
+  "text": "Merge on Fridays too",
+  "kind": "merge",
+  "at": 1798004140,
+  "from": "Q6",
+  "ended": {
+   "at": 1798004140,
+   "said": ""
+  }
+ }
+]

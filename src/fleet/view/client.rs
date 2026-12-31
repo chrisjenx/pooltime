@@ -899,6 +899,24 @@ impl Client {
         self.write(reqwest::Method::GET, &path, None).await
     }
 
+    /// `POST /lists/take-over`: what taking over the files in `body` does, or do it.
+    pub async fn take_over(&self, body: Value) -> anyhow::Result<Value> {
+        self.write(reqwest::Method::POST, "/lists/take-over", Some(body))
+            .await
+    }
+
+    /// `DELETE /lists/{id}`: a list and all that is on it.
+    pub async fn list_delete(&self, id: &str) -> anyhow::Result<()> {
+        let path = format!("/lists/{}", crate::cli::client::seg(id));
+        let req = self.request(reqwest::Method::DELETE, &path);
+        let resp = req.timeout(COMMAND_TIMEOUT).send().await;
+        let resp = resp.context("reach the fleet server")?;
+        match resp.status().is_success() {
+            true => Ok(()),
+            false => Self::decode::<Value>(resp).await.map(drop),
+        }
+    }
+
     /// Something the owner does with list `id`: the list's `rev` with it.
     async fn list_change(&self, id: &str, what: &str, body: Value) -> anyhow::Result<u64> {
         let path = format!("/lists/{}/{what}", crate::cli::client::seg(id));

@@ -390,7 +390,7 @@ pub fn became(read: &Read, n: u64) -> Vec<Became> {
 /// How often the assistant's pick was the owner's, of how many answers to a question with one.
 pub fn picks(read: &Read) -> (usize, usize) {
     let answered = read.whole.questions.values().filter_map(|q| {
-        let a = q.answer.as_ref()?;
+        let a = q.answer.as_ref().filter(|_| !q.imported())?;
         Some(a.picked == Some(q.pick?))
     });
     answered.fold((0, 0), |(same, all), s| (same + usize::from(s), all + 1))

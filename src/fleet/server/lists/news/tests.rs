@@ -471,6 +471,25 @@ async fn a_result_is_told_also_when_its_session_is_gone_by_then() {
     assert!(told[0].0.contains("no session is on it"), "{told:?}");
 }
 
+/// The files of a list before may name any session, also one that this profile is to know nothing of.
+#[tokio::test]
+async fn a_session_of_another_profile_is_no_news() {
+    for (profile, told) in [("claude", true), ("claude-work", false)] {
+        let rig = Rig::new(Running::On);
+        let w1 = |state| SessionInfo {
+            name: "Secret client".into(),
+            profile: Some(profile.into()),
+            ..session("w1", state, None)
+        };
+        rig.report(vec![idle("a1"), w1(SessionState::Working)]);
+        rig.request("w1");
+        rig.report(vec![idle("a1"), w1(SessionState::Done)]);
+        let mut all = rig.look(NOW, Takes::Yes).await;
+        all.extend(rig.look(NOW + 4 * MINUTE, Takes::Yes).await);
+        assert_eq!(format!("{all:?}").contains("Secret"), told, "{all:?}");
+    }
+}
+
 #[tokio::test]
 async fn one_that_doesnt_start_is_tried_again_and_its_owner_told_once() {
     let rig = Rig::new(Running::On);

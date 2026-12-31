@@ -342,7 +342,7 @@ fn day() -> Value {
         let one = |(i, v): (usize, &Value)| (format!("{letter}{}", i + 1), v.clone());
         Value::Object(all.iter().enumerate().map(one).collect())
     };
-    let old = json!({"text": "all of it", "at": NOW - 10 * DAY, "source": "imported"});
+    let old = json!({"text": "all of it", "at": NOW - 10 * DAY, "source": "typed"});
     json!({
         "id": "l1", "profile": "claude", "project": "o/shop", "machine": "mini-1", "rev": 5,
         "made_at": NOW - 30 * DAY, "now": NOW,
@@ -627,6 +627,18 @@ fn after_what_can_not_be_undone_enter_changes_it() {
     p.quick(KeyCode::Enter);
     assert!(p.app.lists.held.is_empty());
     assert_eq!(p.page().open_question(), Some(&Key::Asked(4)));
+}
+
+/// Words that only a taken-over list's files say are the owner's are not shown as if they were seen.
+#[test]
+fn words_from_a_list_before_say_so() {
+    let mut now = day();
+    now["messages"]["M1"]["source"] = json!("imported");
+    let mut p = Page_::open(&now, (104, 60));
+    p.quick(KeyCode::Esc);
+    p.app.lists.page.as_mut().unwrap().at = Spot::Request(8);
+    p.key(KeyCode::Enter);
+    p.has("You, in the list before: “people should be able to use two coupons at once");
 }
 
 /// While it stands open here, it was answered in the app, or its asker needs it no longer.

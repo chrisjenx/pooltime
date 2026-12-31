@@ -331,7 +331,10 @@ impl<'a> Builder<'a> {
         let pressed = |a: &crate::fleet::list::Answer| a.source == Source::Pressed;
         if held.is_none() && !q.answer.as_ref().is_some_and(pressed) {
             // Not from a page like this one.
-            let how = format!("answered in its session: {answer}");
+            let how = match q.imported() {
+                true => format!("answered in the list before: {answer}"),
+                false => format!("answered in its session: {answer}"),
+            };
             let right = right(self);
             return self.ended(&spot, ("–", grey()), &r.title, (how, grey()), right, 0);
         }
@@ -1071,7 +1074,14 @@ impl<'a> Builder<'a> {
         let right = self.who("", Some(data::since(r)));
         self.push(ends(left, right, self.width), Some(head.clone()));
         let words = match &r.own {
-            None => format!("You: “{}”", r.words.trim()),
+            None => {
+                let from = r.from.and_then(|m| l.messages.get(&m));
+                let who = match from.map(|m| m.source) {
+                    Some(Source::Imported) => "You, in the list before",
+                    _ => "You",
+                };
+                format!("{who}: “{}”", r.words.trim())
+            }
             Some(why) => format!("The assistant found it: {}", why.trim()),
         };
         self.text(&words, 5, Style::new(), Some(head.clone()));
@@ -1103,7 +1113,11 @@ impl<'a> Builder<'a> {
             if let Some(a) = l.answered(q) {
                 let at = q.answer.as_ref().map_or(0, |a| a.at);
                 let day = data::day(at, self.at, None);
-                let text = format!("{} → {}: you, {day}", plain(&q.text), plain(&a));
+                let who = match q.imported() {
+                    true => "the list before says you",
+                    false => "you",
+                };
+                let text = format!("{} → {}: {who}, {day}", plain(&q.text), plain(&a));
                 self.text(&text, 5, grey(), Some(head.clone()));
             }
         }

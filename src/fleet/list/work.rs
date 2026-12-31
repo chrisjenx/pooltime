@@ -21,21 +21,21 @@ use crate::fleet::claude::pulls::item;
 pub(super) const MAX_TITLE: usize = 40;
 /// Characters of a question, the decision first.
 const MAX_QUESTION: usize = 140;
-const MAX_OPTIONS: usize = 4;
+pub(super) const MAX_OPTIONS: usize = 4;
 pub(super) const MAX_LABEL: usize = 80;
 /// Characters of a line on how a request stands, or of what comes next.
 pub(super) const MAX_LINE: usize = 160;
 /// Characters of a note, a proof or a reason.
-const MAX_NOTE: usize = 2000;
+pub(super) const MAX_NOTE: usize = 2000;
 /// The most that the owner is asked to run: whole, or they can't know what it does.
 const MAX_RUN: usize = 900;
 const MAX_RUN_LINES: usize = 10;
 /// How many things of one sort a request or question takes.
-const MAX_MANY: usize = 20;
+pub(super) const MAX_MANY: usize = 20;
 /// How many pull requests are left as they are.
 const MAX_LEFT: usize = 100;
 /// The furthest a next step may lie ahead.
-const FAR: u64 = 92 * 24 * 3600 * 1000;
+pub(super) const FAR: u64 = 92 * 24 * 3600 * 1000;
 /// Characters of a message that the overview has: of a longer one the assistant asks for the rest.
 pub const SHOWN: usize = 4000;
 
@@ -199,6 +199,22 @@ pub(super) fn many<T>(what: &str, all: &[T]) -> Done {
         true => refuse(format!("at most {MAX_MANY} {what}")),
         false => Ok(()),
     }
+}
+
+/// Whether the owner can read `run` whole before they run it.
+pub(super) fn can_be_run(run: &ToRun) -> Done {
+    let plain = |c: char| c == '\n' || (' '..='~').contains(&c);
+    if some(&run.text).is_none() || !run.text.chars().all(plain) {
+        return refuse("a command has plain characters only: what they copy must be what they see");
+    }
+    if run.text.len() > MAX_RUN || run.text.lines().count() > MAX_RUN_LINES {
+        return refuse(
+            "too long to read before running it: have a session put it in a script in the \
+             repository, and give the line that runs that",
+        );
+    }
+    short("the machine it is for (`on`)", &run.on, MAX_LABEL)?;
+    Ok(())
 }
 
 impl Whole {
@@ -385,8 +401,14 @@ impl Whole {
         match (answer.and_then(some), own.and_then(some)) {
             (Some(q), None) => {
                 let n = number('Q', q)?;
-                let answered = self.questions.get(&n).is_some_and(|q| q.answer.is_some());
-                if !answered {
+                let its = self.questions.get(&n);
+                if its.is_some_and(|q| q.imported()) {
+                    return refuse(format!(
+                        "Q{n} was answered in the list before this one, which nobody saw here: file it \
+                         with `own` and why, or ask them"
+                    ));
+                }
+                if !its.is_some_and(|q| q.answer.is_some()) {
                     return refuse(format!("Q{n} has no answer of the owner's"));
                 }
                 r.answer = Some(n);
@@ -791,19 +813,7 @@ impl Whole {
             return refuse("give each picture's full path");
         }
         if let Some(run) = &a.run {
-            let plain = |c: char| c == '\n' || (' '..='~').contains(&c);
-            if some(&run.text).is_none() || !run.text.chars().all(plain) {
-                return refuse(
-                    "a command has plain characters only: what they copy must be what they see",
-                );
-            }
-            if run.text.len() > MAX_RUN || run.text.lines().count() > MAX_RUN_LINES {
-                return refuse(
-                    "too long to read before running it: have a session put it in a script in the \
-                     repository, and give the line that runs that",
-                );
-            }
-            short("the machine it is for (`on`)", &run.on, MAX_LABEL)?;
+            can_be_run(run)?;
         }
         let areas = match &a.areas {
             Some(areas) => named_areas(areas)?,
@@ -1072,7 +1082,11 @@ impl Whole {
             let mut said = format!("- {}", r.words);
             for (q, x) in self.asked_about(n) {
                 if let Some(a) = self.answered(x) {
-                    said.push_str(&format!("\n- Q{q}: {} → {a}", x.text));
+                    let how = match x.imported() {
+                        true => format!(" ({})", super::NO_YES),
+                        false => String::new(),
+                    };
+                    said.push_str(&format!("\n- Q{q}: {} → {a}{how}", x.text));
                 }
             }
             return refuse(format!(
