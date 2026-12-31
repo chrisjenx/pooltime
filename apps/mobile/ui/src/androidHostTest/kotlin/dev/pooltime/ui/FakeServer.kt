@@ -8,6 +8,7 @@ import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.notify.Notifier
 import dev.pooltime.core.notify.WaitingAlert
 import dev.pooltime.core.proto.FleetJson
+import dev.pooltime.core.proto.LastMessage
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.TranscriptEntry
 import dev.pooltime.core.proto.TranscriptPage
@@ -50,6 +51,9 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
 
     /** Sessions that take no answer to a dialog from here ([dev.pooltime.core.outbox.Outbox.NOT_AS_SHOWN]). */
     val turnsAway = CopyOnWriteArrayList<String>()
+
+    /** What sessions said last. */
+    val lastSaid = java.util.concurrent.ConcurrentHashMap<String, LastMessage>()
 
     @Volatile
     var refusalStatus = HttpStatusCode.InternalServerError
@@ -119,6 +123,10 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
                 promptGate?.await()
                 val (status, text) = promptReply ?: error("the connection broke")
                 respond(text, status, json)
+            }
+            path.endsWith("/peek") -> {
+                val last = lastSaid[path.split('/').let { it[it.size - 2] }]?.let { FleetJson.encodeToString(LastMessage.serializer(), it) }
+                respond("""{"machine":"mini-1","result":{"ok":true,"peek":{"last":$last}}}""", HttpStatusCode.OK, json)
             }
             req.method == HttpMethod.Post && "/sessions/" in path -> {
                 sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text

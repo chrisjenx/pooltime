@@ -23,6 +23,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
@@ -58,9 +59,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -70,6 +74,7 @@ import dev.pooltime.core.board.Asker
 import dev.pooltime.core.board.BoardPicture
 import dev.pooltime.core.board.BoardQuestion
 import dev.pooltime.core.board.DetailPart
+import dev.pooltime.core.board.Finished
 import dev.pooltime.core.board.PictureState
 import dev.pooltime.core.board.Ticket
 import dev.pooltime.core.board.boardTag
@@ -103,6 +108,7 @@ enum class BoardTab { ForYou, Chat }
 const val FOR_YOU_TAB = "board-for-you"
 const val CHAT_TAB = "board-chat"
 const val QUESTION = "board-question"
+const val SAID = "board-said"
 const val PLACE = "board-place"
 const val QUESTION_LIST = "board-list"
 const val CALM = "board-calm"
@@ -193,19 +199,20 @@ internal fun AskerLine(ui: BoardUi, item: BoardItem, now: Long, onOpenSession: (
     if (item.question == null && still == null) return Spacer(modifier)
     val from: Asker? = still?.let { Asker(it.session.name.ifBlank { "Session" }, it.session.sessionId) } ?: item.question?.from?.takeIf { it.name.isNotBlank() }
     val style = MaterialTheme.typography.labelMedium
-    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        if (from != null) {
-            val open = from.session in ui.sessions
-            Text(
-                from.name,
-                style = style,
-                color = if (open) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false).then(if (open) Modifier.clickable(onClickLabel = "Open the session") { onOpenSession(from.session) } else Modifier).padding(vertical = room),
-            )
+    val old = age(now, askedAt(item))
+    val open = from != null && from.session in ui.sessions
+    val link = if (open) Modifier.clickable(onClickLabel = "Open the session") { onOpenSession(from!!.session) } else Modifier
+    val color = if (open) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+    if (ui.finished != null) {
+        // Over all that it wrote last, with the answer finished under it: one text, as it may need two lines.
+        val line = buildAnnotatedString {
+            if (from != null) withStyle(SpanStyle(color = color)) { append(from.name) }
+            for (part in listOf(old, "wrote last:")) if (part.isNotEmpty()) append(if (length > 0) " · $part" else part)
         }
-        val old = age(now, askedAt(item))
+        return Text(line, modifier.then(link).padding(vertical = room), style = style, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+    }
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        if (from != null) Text(from.name, style = style, color = color, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false).then(link).padding(vertical = room))
         if (old.isNotEmpty()) Text((if (from != null) " · " else "") + old, style = style, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
     }
 }
@@ -321,6 +328,18 @@ internal fun QuestionBody(
         }
             if (q != null && item.stand == Stand.Asks) answers?.invoke(q)
         }
+    }
+}
+
+/** In the question's place while its answer is shown finished: the whole last message of the session that asks. */
+@Composable
+internal fun SaidBody(finished: Finished, links: LinkHandler, modifier: Modifier = Modifier, lead: (@Composable () -> Unit)? = null) = key(finished.answer.answer) {
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(SAID).padding(horizontal = Spacing.edge).padding(bottom = Spacing.m)) {
+        lead?.invoke()
+        QuestionText(
+            finished.said, links, Modifier.fillMaxWidth().leadingRule(MaterialTheme.colorScheme.outlineVariant).padding(vertical = Spacing.s),
+            style = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurfaceVariant),
+        )
     }
 }
 

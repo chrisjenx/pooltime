@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
@@ -53,6 +54,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
@@ -75,11 +77,14 @@ import dev.pooltime.core.board.AnswerStep
 import dev.pooltime.core.board.BoardAnswers
 import dev.pooltime.core.board.BoardOption
 import dev.pooltime.core.board.BoardQuestion
+import dev.pooltime.core.board.Finished
 import dev.pooltime.core.board.Unsent
+import dev.pooltime.core.board.askerOf
 import dev.pooltime.core.board.goesTo
 import dev.pooltime.core.board.quoted
 import dev.pooltime.core.board.slow
 import dev.pooltime.core.board.standLine
+import dev.pooltime.core.board.throughLine
 import dev.pooltime.core.markdown.withoutMarks
 import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.vm.BoardItem
@@ -106,17 +111,25 @@ const val NOTICE_BAR = "board-notice"
 const val WAITING_BAR = "board-waiting"
 const val STAND = "board-stand"
 
+/** Test tags of the finished message, and of the line over it. */
+const val FINISHED = "board-finished"
+const val FINISHED_LINE = "board-finished-line"
+const val LOOKING_BAR = "board-looking"
+
 /** An answer that waits on this phone for longer than this is said to. */
 private const val WAITS_MS = 1_500L
 
 /** What the answers' buttons do. */
 class AnswerActions(
     val onPick: (BoardQuestion, BoardOption) -> Unit,
-    /** False when it wasn't taken. */
+    /** False when it wasn't taken; true also when it is shown finished first. */
     val onSay: (BoardQuestion, String) -> Boolean,
     val words: (BoardQuestion) -> String,
     val onType: (BoardQuestion, words: String) -> Unit,
     val onUndo: () -> Unit,
+    /** Send what is shown finished, or go back to its question. */
+    val onSend: () -> Unit,
+    val onBack: () -> Unit,
     /** Take back one that waits on this phone for the others of its dialog. */
     val onTakeBack: (questionId: String) -> Unit,
     val onAgain: (questionId: String) -> Unit,
@@ -154,13 +167,47 @@ internal fun AnswerArea(ui: BoardUi, actions: AnswerActions, focus: ComposerFocu
         // Under a picture only what can be done something about: it needs the room.
         NewsBars(if (viewer) ui.copy(notice = null) else ui, actions, heldOnly = typing)
         if (item == null) return@Column
+        if (ui.finishing) LookingBar(askerOf(item.question), actions.onBack)
         Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
             val q = item.question?.takeIf { item.stand == Stand.Asks && desk == null }
             val place = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)).testTag(ANSWERS)
-            if (q != null && !viewer) Box(place) { key(questionKey(item)) { WordsBar(ui, item, q, actions, focus, typing, choices) } }
+            val finished = ui.finished
+            if (finished != null) AskPanel(place) { FinishedPanel(ui, item, finished, actions) }
+            else if (q != null && !viewer) Box(place) { key(questionKey(item)) { WordsBar(ui, item, q, actions, focus, typing, choices) } }
             else AskPanel(place) {
                 if (desk != null) PromptChoices(desk, focus) else if (q != null) key(questionKey(item)) { Answers(ui, item, q, actions, focus, typing) } else StandPanel(ui, item, actions)
             }
+        }
+    }
+}
+
+/** They answered, and what the session that asks wrote last isn't here yet. */
+@Composable
+private fun LookingBar(asker: String, onBack: () -> Unit) = Bar(Modifier.testTag(LOOKING_BAR)) {
+    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.5.dp)
+    BarText("Getting what $asker wrote last…")
+    TextButton(onClick = onBack) { Text("Cancel", maxLines = 1) }
+}
+
+/** The message that answers a session's text, as the session gets it: nothing goes before Send. However long it is, the two buttons stay in reach. */
+@Composable
+private fun FinishedPanel(ui: BoardUi, item: BoardItem, finished: Finished, actions: AnswerActions) {
+    val c = MaterialTheme.colorScheme
+    val asker = askerOf(item.question)
+    Column(Modifier.fillMaxWidth().padding(horizontal = Spacing.edge).padding(top = Spacing.m, bottom = Spacing.s)) {
+        Text(
+            if (finished.gone) "$asker has gone on since, so this can’t be sent" else if (ui.offline) "Answers are off for now" else "Goes to $asker as your message",
+            style = if (finished.gone) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelMedium,
+            color = if (finished.gone) c.error else c.onSurfaceVariant,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag(FINISHED_LINE),
+        )
+        Surface(shape = MaterialTheme.shapes.large, color = c.primaryContainer, contentColor = c.onPrimaryContainer, modifier = Modifier.fillMaxWidth().padding(vertical = Spacing.s).alpha(if (finished.gone) 0.6f else 1f)) {
+            // Word for word: marks and all. High enough that the answer under the quoted line shows on a small phone with large text.
+            Text(finished.message, Modifier.heightIn(max = windowShare(0.3f, max = Dp.Infinity)).verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 10.dp).testTag(FINISHED), style = MaterialTheme.typography.bodyLarge)
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = actions.onBack) { Text("Back", maxLines = 1) }
+            if (!finished.gone) Button(onClick = actions.onSend, enabled = !ui.offline) { Text("Send", maxLines = 1) }
         }
     }
 }
@@ -211,7 +258,7 @@ private fun WordsBar(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: An
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         AnswerState(ui, item, q, actions, Modifier.heightIn(max = windowShare(0.3f, max = Dp.Infinity)).verticalScroll(rememberScrollState()).padding(horizontal = Spacing.m).padding(top = Spacing.s))
-        OwnWords(q, !ui.offline, actions, focus, takeFocus = false, modifier = Modifier.padding(horizontal = Spacing.m, vertical = Spacing.xxs))
+        OwnWords(ui, q, actions, focus, takeFocus = false, modifier = Modifier.padding(horizontal = Spacing.m, vertical = Spacing.xxs))
     }
 }
 
@@ -261,18 +308,18 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
             if (picked != null) {
                 // Not at its intrinsic height: that leaves out the line its tag wraps to.
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s), verticalAlignment = Alignment.CenterVertically) {
-                    Option(picked, on, filled = true, marked = given?.to?.option == picked.label, went = given?.underWay == true, tag = if (q.prepared) "${ui.name}’s pick" else "Suggested", modifier = Modifier.weight(1f), sends = q.sends(picked)) { actions.onPick(q, picked) }
+                    Option(picked, on && !(ui.away && ui.through(picked)), filled = true, marked = given?.to?.option == picked.label, went = given?.underWay == true, tag = if (q.prepared) "${ui.name}’s pick" else "Suggested", modifier = Modifier.weight(1f), sends = q.sends(picked), note = if (ui.through(picked)) throughLine(q, ui.name) else null) { actions.onPick(q, picked) }
                     if (!writing) Pencil { writing = true }
                 }
             }
             if (others.isNotEmpty() || (picked == null && !writing)) {
-                Others(q, others, pencil = picked == null && !writing, onWrite = { writing = true }) { o, m ->
-                    Option(o, on, filled = false, marked = given?.to?.option == o.label, went = given?.underWay == true, modifier = m, sends = q.sends(o)) { actions.onPick(q, o) }
+                Others({ q.sends(it) == null && !ui.through(it) }, others, pencil = picked == null && !writing, onWrite = { writing = true }) { o, m ->
+                    Option(o, on && !(ui.away && ui.through(o)), filled = false, marked = given?.to?.option == o.label, went = given?.underWay == true, modifier = m, sends = q.sends(o), note = if (ui.through(o)) throughLine(q, ui.name) else null) { actions.onPick(q, o) }
                 }
             }
         }
         if (writing) Column {
-            OwnWords(q, on, actions, focus, takeFocus = true)
+            OwnWords(ui, q, actions, focus, takeFocus = true)
             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
         }
     }
@@ -280,18 +327,18 @@ private fun Answers(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: Ans
 
 /**
  * The options besides the pick: two share a row where both labels fit on one line there; a longer
- * one has a row of its own and wraps. [pencil]: the way to one's own words at the end of the last.
+ * one, or one with more to say than its label (not [bare]), has a row of its own and wraps. [pencil]: the way to one's own words at the end of the last.
  */
 @Composable
-private fun Others(q: BoardQuestion, others: List<BoardOption>, pencil: Boolean, onWrite: () -> Unit, option: @Composable (BoardOption, Modifier) -> Unit) {
+private fun Others(bare: (BoardOption) -> Boolean, others: List<BoardOption>, pencil: Boolean, onWrite: () -> Unit, option: @Composable (BoardOption, Modifier) -> Unit) {
     val measurer = rememberTextMeasurer()
     val style = optionStyle()
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val whole = with(LocalDensity.current) { (maxWidth - if (pencil) PencilWidth + Spacing.s else 0.dp).roundToPx() }
         val gap = with(LocalDensity.current) { Spacing.s.roundToPx() }
         val sides = with(LocalDensity.current) { (CentredSides * 2).roundToPx() }
-        val rows = remember(q, others, whole, style) {
-            fun short(o: BoardOption) = q.sends(o) == null && measurer.measure(o.label, style).size.width <= (whole - gap) / 2 - sides
+        val rows = remember(others, others.map(bare), whole, style) {
+            fun short(o: BoardOption) = bare(o) && measurer.measure(o.label, style).size.width <= (whole - gap) / 2 - sides
             val out = mutableListOf<List<BoardOption>>()
             for (o in others) {
                 val last = out.lastOrNull()?.singleOrNull()
@@ -346,6 +393,8 @@ private fun Option(
     tag: String? = null,
     /** What it sends, when the label doesn't tell. */
     sends: String? = null,
+    /** Which way it goes, when that isn't the usual one. */
+    note: String? = null,
     onClick: () -> Unit,
 ) {
     val c = MaterialTheme.colorScheme
@@ -358,7 +407,7 @@ private fun Option(
         border = if (marked) BorderStroke(2.dp, if (went) c.onSurface else c.error) else if (filled) null else BorderStroke(1.dp, c.outline),
         modifier = modifier.heightIn(min = 48.dp),
     ) {
-        val centred = tag == null && sends == null
+        val centred = tag == null && sends == null && note == null
         Column(
             Modifier.padding(horizontal = if (centred) CentredSides else OptionSides, vertical = 10.dp),
             verticalArrangement = Arrangement.Center,
@@ -377,18 +426,20 @@ private fun Option(
                 }
             }
             if (sends != null) Text("Sends “$sends”", style = MaterialTheme.typography.bodyMedium)
+            if (note != null) Text(note, style = MaterialTheme.typography.bodyMedium)
         }
     }
 }
 
 /** The owner's own answer: kept as it is typed, and until the session is known to have it. */
 @Composable
-private fun OwnWords(q: BoardQuestion, on: Boolean, actions: AnswerActions, focus: ComposerFocus, takeFocus: Boolean, modifier: Modifier = Modifier) {
+private fun OwnWords(ui: BoardUi, q: BoardQuestion, actions: AnswerActions, focus: ComposerFocus, takeFocus: Boolean, modifier: Modifier = Modifier) {
     // Each question's own ([questionKey]), also after the app was stopped: never another one's words.
     var text by rememberSaveable(stateSaver = TextFieldValue.Saver) {
         mutableStateOf(actions.words(q).let { TextFieldValue(it, TextRange(it.length)) })
     }
     if (takeFocus) LaunchedEffect(Unit) { focus.request() }
+    val through = ui.through(text.text)
     Column(modifier) {
         Row(verticalAlignment = Alignment.Bottom) {
             Icon(Icons.Default.Edit, null, Modifier.padding(start = Spacing.xs, bottom = 14.dp).size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -414,14 +465,15 @@ private fun OwnWords(q: BoardQuestion, on: Boolean, actions: AnswerActions, focu
                     onClick = {
                         if (actions.onSay(q, text.text)) focus.release()
                     },
-                    enabled = on,
+                    enabled = !ui.offline && !(ui.away && through),
                     modifier = Modifier.padding(vertical = Spacing.xs).size(40.dp),
                 ) { Icon(Icons.Default.Send, "Send", Modifier.size(20.dp)) }
             }
         }
-        q.sendsBefore?.let {
+        // A session that asked in its text gets the words alone.
+        (if (through) throughLine(q, ui.name) else q.sendsBefore?.takeIf { ui.said == null }?.let { "Sends “$it” and then your words" })?.let {
             Text(
-                "Sends “$it” and then your words",
+                it,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = Spacing.xs, vertical = Spacing.xs),

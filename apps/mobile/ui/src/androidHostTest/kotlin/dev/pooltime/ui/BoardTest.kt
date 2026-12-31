@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -33,9 +34,11 @@ import dev.pooltime.core.notify.AppForeground
 import dev.pooltime.core.proto.Block
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.Capability
+import dev.pooltime.core.proto.LastMessage
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.PortInfo
 import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.With
 import dev.pooltime.core.proto.TranscriptEntry
@@ -47,6 +50,7 @@ import dev.pooltime.ui.screens.board.ANSWERS
 import dev.pooltime.ui.screens.board.CALM
 import dev.pooltime.ui.screens.board.CHAT_TAB
 import dev.pooltime.ui.screens.board.FAILED_BAR
+import dev.pooltime.ui.screens.board.FINISHED
 import dev.pooltime.ui.screens.board.FOR_YOU_TAB
 import dev.pooltime.ui.screens.board.HOLD_BAR
 import dev.pooltime.ui.screens.board.NOTICE_BAR
@@ -58,6 +62,7 @@ import dev.pooltime.ui.screens.board.QUESTION
 import dev.pooltime.ui.screens.board.QUESTIONS_SHEET
 import dev.pooltime.ui.screens.board.QUESTION_LIST
 import dev.pooltime.ui.screens.board.QUESTION_PANE
+import dev.pooltime.ui.screens.board.SAID
 import dev.pooltime.ui.screens.board.UNREAD
 import dev.pooltime.ui.screens.board.WAITING_BAR
 import dev.pooltime.ui.screens.transcript.QUESTION_CARD
@@ -1041,4 +1046,153 @@ class BoardTest {
 
     @Test
     fun anAnswerGoesStraightInTheDark() = answersGoStraight(ThemeMode.Dark)
+
+    /** `Shop: cards` asks in its text, on another machine, and the board shows it. */
+    private fun textual(version: Int = 1, works: Boolean = false): Snapshot {
+        val all = dialog(version = version)
+        val cards = all.sessions[1].copy(needs = "Shall I merge #12?", state = if (works) SessionState.Working else SessionState.Blocked, status = if (works) SessionStatus.Busy else null)
+        return all.copy(
+            machines = all.machines.map { if (it.name == "mini-2") it.copy(capabilities = it.capabilities + Capability.REPLY_AFTER) else it },
+            serverCapabilities = all.serverCapabilities + Capability.REPLY_AFTER,
+            sessions = listOf(all.sessions[0].let { it.copy(board = it.board?.copy(waiting = 1)) }, cards),
+        )
+    }
+
+    private val merge = asked("Q1", "Merge the new cart card?", "Yes" to "", "Yes, but tomorrow morning" to "", "No" to "").replace(""","description":""""", "")
+    private val said = "The cart card is done. All 212 tests pass, and the price now stands first.\n\nIt changes the checkout page for everyone as soon as it is merged.\n\nShall I merge #12?"
+    private val longSaid = "The cart card is done. Here is all that changed:\n\n" + listOf(
+        "The price stands first, in the size of the title", "The picture takes what is left of the height", "The two buttons stay side by side down to 320 dp",
+        "An empty cart shows the way back to the shop", "The coupon field moved under the total", "The total no longer jumps when a line is removed",
+        "Prices in other currencies wrap between the number and the sign", "The old card and its 14 styles are gone",
+    ).joinToString("\n") { "- $it" } + "\n\n## What I checked\n\nAll 212 tests pass, 9 of them new. I looked at it on a small phone, a large one and a tablet, in light and dark, and with text at twice its size. The page loads as fast as before.\n\nIt changes the checkout page for everyone as soon as it is merged. Going back takes one revert, and no data changes.\n\nShall I merge #12?"
+
+    private fun inText(question: String) = boardOf(question).decodeToString().replace("{\"v\":1,", """{"v":1,"covers":[{"session":"cards","needs":"Shall I merge #12?"}],""").encodeToByteArray()
+
+    private fun asksInText(theme: ThemeMode = ThemeMode.Light, text: String = said) {
+        server = FakeServer(textual(), mapOf("shop" to chat))
+        server.files["$folder/board.json"] = inText(merge)
+        server.lastSaid["cards"] = LastMessage("m1", text)
+        show(theme)
+        shown("Merge the new cart card?")
+        shown("Goes through shop: Shop: cards may ask you again")
+    }
+
+    private fun textStates(theme: ThemeMode) {
+        val name = theme.name.lowercase()
+        asksInText(theme)
+        rule.onAllNodesWithText("Goes through shop: Shop: cards may ask you again").assertCountEquals(1)
+        shot("text-through-$name")
+        server.files["$folder/board.json"] = inText(asked("Q1", "Merge the new cart card?", "Yes" to "", "No" to ""))
+        server.push(textual(version = 2))
+        until("two choices") { rule.onAllNodesWithText("Yes, but tomorrow morning").fetchSemanticsNodes().isEmpty() }
+        shot("text-question-$name")
+        tap("Yes")
+        tagged(FINISHED)
+        rule.onNodeWithText("You asked: “Shall I merge #12?”\n\nYes").assertIsDisplayed()
+        rule.onNodeWithText("Goes to Shop: cards as your message").assertIsDisplayed()
+        inside(SAID, "It changes the checkout page for everyone").assertIsDisplayed()
+        rule.onNodeWithText("Merge the new cart card?").assertDoesNotExist()
+        shot("text-finished-$name")
+        // It goes on, before they send.
+        server.push(textual(version = 2, works = true))
+        shown("Shop: cards has gone on since, so this can’t be sent")
+        rule.onNodeWithText("Send").assertDoesNotExist()
+        shot("text-gone-on-$name")
+        tap("Back")
+        shown("Merge the new cart card?")
+        assertEquals(emptyList<String>(), replies)
+    }
+
+    @Test
+    fun aTextAnswerIsSeenFinishedFirst() = textStates(ThemeMode.Light)
+
+    @Test
+    fun aTextAnswerIsSeenFinishedFirstInTheDark() = textStates(ThemeMode.Dark)
+
+    private fun longMessage(theme: ThemeMode) {
+        asksInText(theme, longSaid)
+        tap("No")
+        tagged(FINISHED)
+        rule.onNodeWithText("Send").assertIsDisplayed()
+        rule.onNodeWithText("Back").assertIsDisplayed()
+        shot("text-long-${theme.name.lowercase()}")
+        inside(SAID, "Shall I merge #12?").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("Send").assertIsDisplayed()
+        shot("text-long-end-${theme.name.lowercase()}")
+    }
+
+    @Test
+    fun aLongLastMessageLeavesTheButtonsInReach() = longMessage(ThemeMode.Light)
+
+    @Test
+    fun aLongLastMessageLeavesTheButtonsInReachInTheDark() = longMessage(ThemeMode.Dark)
+
+    private fun smallAndLarge(theme: ThemeMode) {
+        asksInText(theme)
+        rule.onNodeWithTag(OWN_WORDS).performTextInput("Yes, but wait until the search is done, and tell me when it is live. Then look at the old card once more, and take out what nobody uses.")
+        Thread.sleep(550)
+        rule.onNodeWithContentDescription("Send").performClick()
+        tagged(FINISHED)
+        rule.onNodeWithText("Send").assertIsDisplayed()
+        rule.onNodeWithText("Back").assertIsDisplayed()
+        inside(SAID, "The cart card is done").assertIsDisplayed()
+        shot("text-finished-small-large-text-${theme.name.lowercase()}")
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi", fontScale = 2.0f)
+    fun onASmallPhoneWithLargeTextTheButtonsStay() = smallAndLarge(ThemeMode.Light)
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xxhdpi", fontScale = 2.0f)
+    fun onASmallPhoneWithLargeTextTheButtonsStayInTheDark() = smallAndLarge(ThemeMode.Dark)
+
+    @Test
+    fun aFinishedMessageGoesToTheSessionThatAsks() {
+        asksInText()
+        // The board's own wording goes the old way, at a tap.
+        tap("Yes, but tomorrow morning")
+        tagged(HOLD_BAR)
+        inside(HOLD_BAR, "Undo").performClick()
+        shown("Merge the new cart card?")
+        rule.onNodeWithTag(OWN_WORDS).performTextInput("After lunch")
+        Thread.sleep(550)
+        rule.onNodeWithContentDescription("Send").performClick()
+        tagged(FINISHED)
+        rule.onNodeWithTag(OWN_WORDS).assertDoesNotExist()
+        tap("Back")
+        // What they typed is still there; so it is after the phone's own back.
+        rule.onNode(hasTestTag(OWN_WORDS) and hasText("After lunch")).assertIsDisplayed()
+        Thread.sleep(550)
+        rule.onNodeWithContentDescription("Send").performClick()
+        tagged(FINISHED)
+        rule.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+        gone(FINISHED)
+        assertEquals(emptyList<String>(), replies)
+        tap("Yes")
+        tagged(FINISHED)
+        // A turned phone keeps it.
+        rule.activityRule.scenario.recreate()
+        content()
+        tagged(FINISHED)
+        tap("Send")
+        gone(FINISHED)
+        rule.onNodeWithTag(CHAT_TAB).performClick()
+        until("sent") { replies.isNotEmpty() }
+        val sent = server.sent.single { "/reply " in it }
+        assertTrue(sent, sent.startsWith("/sessions/cards/reply ") && """"after":{"id":"m1","line":"Shall I merge #12?"}""" in sent)
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
+        shown("Shop: cards has “Yes” since")
+    }
+
+    @Test
+    @Config(qualifiers = "w851dp-h882dp-xhdpi")
+    fun unfoldedTheFinishedMessageStandsBesideTheList() {
+        asksInText()
+        tap("Yes")
+        tagged(FINISHED)
+        inside(QUESTION_PANE, "Goes to Shop: cards as your message").assertIsDisplayed()
+        inside(QUESTION_LIST, "Merge the new cart card?").assertIsDisplayed()
+        shot("text-finished-unfolded")
+    }
 }
