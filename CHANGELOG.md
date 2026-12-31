@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.87.0](https://github.com/chrisjenx/pooltime/compare/v1.86.0...v1.87.0) (2026-12-31)
+
+
+### Features
+
+* **app:** update the Android app from an APK linked in a chat, and save any file ([#654](https://github.com/chrisjenx/pooltime/issues/654)) ([7fa5766](https://github.com/chrisjenx/pooltime/commit/7fa5766b89f83735eddeabae4c2d4dca077f90d1)), refs [#614](https://github.com/chrisjenx/pooltime/issues/614)
+* client keys show how much of a subscription they use ([#655](https://github.com/chrisjenx/pooltime/issues/655)) ([dacd135](https://github.com/chrisjenx/pooltime/commit/dacd1350661ce9d35cb771a28294b5a8c4f2aee2))
+* **fleet:** machines in the server's own network connect to it directly ([#651](https://github.com/chrisjenx/pooltime/issues/651)) ([e60b4a6](https://github.com/chrisjenx/pooltime/commit/e60b4a68e1576c55abaab6fcf8a5558de4f94637))
+
 ## [1.86.0](https://github.com/chrisjenx/pooltime/compare/v1.85.1...v1.86.0) (2026-12-30)
 
 
