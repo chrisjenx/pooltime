@@ -839,13 +839,10 @@ fn the_plugin_s_hook_is_silent_without_pooltime_on_the_path() {
     assert_eq!(run(), (Some(0), String::new(), String::new()));
     // An older pooltime doesn't know the command: it says so on stderr and exits 2.
     let fake = dir.path().join("pooltime");
-    std::fs::write(
+    crate::support::scripts::script(
         &fake,
         "#!/bin/sh\necho \"$*\"\necho no such command >&2\nexit 2\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     assert_eq!(
         run(),
         (Some(0), "agent notify-hook\n".into(), String::new())

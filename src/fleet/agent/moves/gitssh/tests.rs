@@ -1,8 +1,6 @@
 //! The git ways on one machine: local bare repos for the remote, and an `ssh` stand-in that runs
 //! the command here as the other machine's SSH server would.
 
-use std::os::unix::fs::PermissionsExt;
-
 use super::*;
 use crate::fleet::proto::{GitPlan, GitPushed, GitRemote, MoveSide, MoveStep};
 
@@ -52,8 +50,8 @@ fn write(p: &Path, body: &str) {
 }
 
 fn exe(p: &Path, body: &str) {
-    write(p, body);
-    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    crate::test_scripts::script(p, body);
 }
 
 /// `s` quoted for `sh`.
