@@ -15,7 +15,9 @@ THEIRS = re.compile(r"\b(waits?|waiting) for (you|the owner)\b(?! to (try|see|te
 
 def hours(store):
     night = store.settings().get("night", NIGHT)
-    return night if night and len(night) == 2 else None
+    if night == []:
+        return None
+    return night if isinstance(night, list) and len(night) == 2 and all(type(h) is int and 0 <= h < 24 for h in night) else NIGHT
 
 
 def is_night(store, at):
@@ -51,7 +53,7 @@ def when(store, text):
             raise Refused(f"When is {text!r}? look= takes {FORMS}.") from None
     if at <= now():
         raise Refused(f"{text} is over ({time.strftime('%-d %b %H:%M', time.localtime(at))}). look= takes {FORMS}.")
-    if at > now() + FAR * 86400:
+    if at > now() + (FAR + 1) * 86400:
         raise Refused(f"At most {FAR} days ahead: then it gets a new time.")
     return at, clock
 
@@ -156,15 +158,22 @@ class Steps:
         return any(r["id"] in about(q) or not about(q) and q["who"] in r["who"] for q in self.asking)
 
     def sign(self, r):
-        """The last that happened with it: noted, answered, or done by its sessions."""
-        return max([r["last_sign"], *(self.sessions.get(n, {}).get("last") or 0 for n in r["who"]), *(q.get("answered_at") or 0 for q in self.questions if r["id"] in about(q))])
+        """When it was last noted or answered."""
+        return max([r["last_sign"], *(q.get("answered_at") or 0 for q in self.questions if r["id"] in about(q))])
+
+    @staticmethod
+    def works(s, noted):
+        """Whether a session is at it: also one that rested a while ago only. What was last seen of one whose machine is away counts no longer than that,
+        and something it left running no longer than a day. A dialog is no work: its question is on the list, or was settled."""
+        quiet = now() - max(s.get("last") or 0, noted)
+        return quiet <= QUIET or bool(s.get("active") or s.get("prompt")) and now() - (s.get("away") or now()) <= QUIET and (quiet <= SHARED or bool(s.get("prompt")))
 
     def on(self, r):
         """(whether a session is on it, the one that only has it beside others). One that isn't seen yet may have been started just now."""
         beside = None
         for name in r["who"]:
             s = self.sessions.get(name)
-            if not (now() - r["last_sign"] < NOBODY if s is None else s.get("active") or s.get("dialogs") or s.get("prompt") or now() - max(s.get("last") or 0, r["last_sign"]) <= QUIET):
+            if not (self.works(s, r["last_sign"]) if s else now() - r["last_sign"] < NOBODY):
                 continue
             others = sum(name in x["who"] for x in self.open) - 1
             if not others or now() - r["last_sign"] <= SHARED:
@@ -183,15 +192,16 @@ class Steps:
             if n["look"] > now():
                 return None
             return "time", f"it is time to look again{', and it still waits for ' + left(n) if left(n) else ''}. Next: {n['what']}", n["look"]
+        sign, (on, beside) = self.sign(r), self.on(r)
+        if self.store.yours(self.data, r):  # a session that is on it may still change what they said no to
+            return ("yours", f"it stands at {r['stage']}, which is the owner's, and no question asks them", sign) if now() - sign > (SHARED if on else NOBODY if grace else -1) else None
         if any(p["parent"] == r["id"] for p in self.open):
             return None  # its parts have theirs
-        sign, (on, beside) = self.sign(r), self.on(r)
-        if self.store.yours(self.data, r):
-            return ("yours", f"it stands at {r['stage']}, which is the owner's, and no question asks them", sign) if not grace or now() - sign > NOBODY else None
         if on:
             return None
         if beside:
             return "beside", f"no next step: {beside[0]} has it beside {beside[1]} other{'s' * (beside[1] > 1)}, and nothing was noted on it for {(now() - r['last_sign']) // 3600}h", r["last_sign"]
+        sign = max([sign, *(self.sessions.get(n, {}).get("last") or 0 for n in r["who"])])
         if grace and now() - sign <= NOBODY:
             return None
         return "nobody", f"no next step, and {', '.join(r['who']) + (' sleeps or is gone' if len(r['who']) == 1 else ' sleep or are gone') if r['who'] else 'nobody on it'}", sign
@@ -200,8 +210,8 @@ class Steps:
 def happened(a):
     """What came of something on GitHub, in a few words, or None as long as it hasn't happened."""
     if a["kind"] == "release":
-        got = gh(["release", "view", "-R", a["repo"], "--json", "tagName,publishedAt"], 30)
-        return f"{got['tagName']} is out" if stamp(got["publishedAt"]) > a["at"] else None
+        got = gh(["release", "list", "-R", a["repo"], "--exclude-drafts", "--exclude-pre-releases", "--limit", "1", "--json", "tagName,publishedAt"], 30)
+        return f"{got[0]['tagName']} is out" if got and stamp(got[0]["publishedAt"]) > a["at"] else None
     got = gh(["api", f"repos/{a['repo']}/issues/{a['id']}", "--jq", "{state, pull: (.pull_request != null), merged: .pull_request.merged_at}"], 30)
     if got["state"] != "closed":
         return None
@@ -257,7 +267,12 @@ def news(store, state):
     for rid in [rid for rid in told if rid not in still]:
         del told[rid]
     due, night = [(r, steps.due(r)) for r in steps.open], is_night(store, now())
-    due = [(r, why) for r, why in due if why and now() - told.get(r["id"], 0) >= AGAIN and (not night or why[0] == "time" and r["next"].get("clock"))]
+
+    def says(r, why):
+        before = told.get(r["id"], 0)
+        new = why[0] in ("time", "happened") and before < why[2]  # told before this came
+        return (new or now() - before >= AGAIN) and (not night or new and why[0] == "time" and r["next"].get("clock"))
+    due = [(r, why) for r, why in due if why and says(r, why)]
     if not due or now() - state.get("due_at", 0) < GATHER or store.read("read.json", {}).get("lines", 0) < state.get("due_line", 0):
         return None  # nothing, or the last such news hasn't been read yet
     due.sort(key=lambda x: (("happened", "time", "yours", "nobody", "beside").index(x[1][0]), x[1][2]))

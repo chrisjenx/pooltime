@@ -38,7 +38,7 @@ class Steps(unittest.TestCase):
 
     def github(self, number, **what):
         with open(f"{self.fake}/{number}", "w") as f:
-            json.dump(what, f)
+            json.dump(([what] if what else []) if number == "release" else what, f)
 
     def add(self, *titles, **more):
         return [self.s.change("added", lambda d, t=t: self.s.new(d, {"title": t, **more}))["id"] for t in titles]
@@ -113,14 +113,15 @@ class Steps(unittest.TestCase):
         midnight = int(time.mktime((*time.localtime(time.time())[:2], time.localtime(time.time()).tm_mday + 1, 0, 0, 0, 0, 0, -1)))
         self.s.set(night=[22, 8])
         self.ahead = midnight + HOUR - self.real()  # one o'clock
-        self.change(b, next={"what": "see it start", "look": midnight + 2 * HOUR, "clock": True, "after": [], "at": 1})
+        self.asks("set", b, "next=see it start", time.strftime("look=%Y-%m-%d 02:00", time.localtime(midnight + HOUR)))
         self.change(a, next={"what": "draw it", "look": midnight + 2 * HOUR, "clock": False, "after": [], "at": 1})
         self.assertEqual(self.look(), "")
         said = self.look(hours=1.1)
         self.assertIn(f"- {b} ", said)
         self.assertNotIn(f"- {a} ", said)
-        self.assertEqual(self.look(hours=3), "")
-        self.assertIn(f"- {a} ", self.look(hours=3))
+        self.assertEqual(self.look(hours=4.5), "")  # said once: the second time waits for the morning
+        said = self.look(hours=2)
+        self.assertTrue(f"- {a} " in said and f"- {b} " in said)
 
     # what counts as being on it
 
@@ -147,6 +148,16 @@ class Steps(unittest.TestCase):
         self.assertIn(f"{b} Fewer steps: no next step: cart has it beside 1 other, and nothing was noted on it for 25h", said)
         self.assertNotIn(f"- {a} ", said)
 
+    def test_the_owners_stage_is_named_though_its_session_is_busy_or_a_part_is_open(self):
+        rid, = self.add("Bigger buttons")
+        part, = self.add("Its colours", parent=rid)
+        self.asks("set", part, "next=pick them", "look=4w")
+        self.change(rid, who=["cart"])
+        self.s.passed(rid, "Working", "session", "built")
+        self.assertEqual(self.look(session(), hours=5), "")  # it may still change what they said no to
+        self.ahead += 20 * HOUR
+        self.assertIn("no question asks them", self.look(session(written=int(time.time()))))
+
     def test_a_request_with_parts_waits_for_them(self):
         top, = self.add("New cart")
         part, = self.add("Its colours", parent=top)
@@ -164,6 +175,60 @@ class Steps(unittest.TestCase):
         self.s.answered(qid, "No")
         self.assertEqual(self.look(), "")  # the answer is being worked on
         self.assertIn(f"- {rid} ", self.look(hours=2))
+
+    def test_what_only_looks_like_work_does_not_hide_it(self):
+        """A settled question whose dialog stands there still, something left running."""
+        rid, = self.add("Bigger buttons")
+        self.change(rid, who=["cart"])
+        start = int(time.time())
+        dialog = [{"key": "toolu_1", "questions": [{"question": "Which one?", "options": [{"label": "A"}, {"label": "B"}]}]}]
+        for here in (session(tempo="blocked", state="blocked", dialogs=dialog, written=start), session(tempo="idle", running=["vite"], written=start)):
+            with self.subTest(here["running"]):
+                self.ahead = 0
+                self.change(rid, last_sign=start)
+                self.s.write("collect.json", {"seen": {}, "said": {}, "missed": {}, "looks": 0})
+                self.s.write("questions.json", [])
+                self.look(here)
+                asked = self.s.read("questions.json", [])
+                if asked:
+                    self.assertEqual(self.look(here, hours=30), "")  # the owner has it
+                    self.s.write("questions.json", [{**q, "open": False, "settled": "no longer needed", "answered_at": int(time.time())} for q in asked])
+                self.assertIn(f"- {rid} ", self.look(here, hours=30))
+
+    def test_what_was_last_seen_on_a_machine_that_is_away_counts_for_hours_only(self):
+        rid, = self.add("Bigger buttons")
+        self.change(rid, who=["cart"])
+        got = []
+        for hours, here in ((0, {"sessions": [session()]}), (1, None), (3, None), (3, None)):
+            self.ahead += hours * HOUR
+            collect.Collector(self.s).took({".": here})
+            got.append(sum(e["text"].startswith(HEAD) for e in self.s.lines("events.jsonl")))
+        self.assertEqual(got, [0, 0, 0, 1])
+
+    def test_a_permission_prompt_is_the_owners(self):
+        rid, = self.add("Bigger buttons")
+        self.change(rid, who=["cart"])
+        here = session(tempo="blocked", state="blocked", needs="approve Bash: rm x", written=int(time.time()))
+        self.assertEqual([self.look(here, hours=h) for h in (0, 30, 30)], [""] * 3)
+
+    def test_a_machine_never_reached_yet_holds_it_back(self):
+        self.s.set(machines=[".", "m2"])
+        self.add("Bigger buttons")
+        self.assertEqual(self.look(hours=5), "")
+        self.ahead += 60
+        collect.Collector(self.s).took({".": {"sessions": []}, "m2": {"sessions": []}})
+        self.assertEqual(sum(e["text"].startswith(HEAD) for e in self.s.lines("events.jsonl")), 1)
+
+    def test_a_fault_in_it_stops_no_other_news(self):
+        with mock.patch.object(steps, "news", side_effect=ValueError("odd")):
+            self.look()
+            self.look(session())
+            self.look(session())
+        self.assertEqual(sum(e["text"].startswith("new session") for e in self.s.lines("events.jsonl")), 1)
+        self.assertIn("odd", self.s.lines("collect.log")[0]["error"])
+        for odd in (22, ["22:00", "08:00"], [22], None):
+            self.s.set(night=odd)
+            self.assertEqual(steps.hours(self.s), [22, 8])
 
     # what it waits for
 
@@ -205,6 +270,23 @@ class Steps(unittest.TestCase):
         self.assertEqual(self.look(hours=5 * 24), "")
         self.assertIn("it is time to look again, and it still waits for #12", self.look(hours=3 * 24))
 
+    def test_what_happens_right_after_a_reminder_is_told_at_once(self):
+        rid, = self.add("Bigger buttons")
+        self.github(12, state="open", pull=True, merged=None)
+        self.asks("set", rid, "next=look at it", "after=#12", "look=5h")
+        self.assertIn("still waits for #12", self.look(hours=6))
+        self.github(12, state="closed", pull=True, merged="2026-01-01T00:00:00Z")
+        self.ahead += 600
+        steps.look(self.s)
+        self.assertIn("#12 is merged", self.look(hours=0.5))
+        self.assertEqual(self.look(hours=1), "")
+
+    def test_a_first_release_can_be_waited_for(self):
+        rid, = self.add("Bigger buttons")
+        self.github("release")
+        self.asks("set", rid, "next=look at it", "after=release")
+        self.assertEqual(steps.left(self.of(rid)["next"]), "the next release")
+
     def test_one_that_cannot_be_read_does_not_stop_the_others(self):
         a, b = self.add("Bigger buttons", "Fewer steps")
         for n, r in ((12, a), (13, b)):
@@ -244,8 +326,10 @@ class Steps(unittest.TestCase):
         self.assertEqual((at.tm_hour, at.tm_min), (8, 0))  # the days have one hour: they come up together
         self.asks("set", rid, "next=draw it twice")
         self.assertEqual(time.localtime(self.of(rid)["next"]["look"]), at)
-        self.asks("set", rid, "who=cart")
-        self.assertIsNone(self.of(rid)["next"])  # somebody has it now
+        for _ in range(2):  # also the one that had it: it was told to carry on
+            self.asks("set", rid, "who=cart")
+            self.assertIsNone(self.of(rid)["next"])
+            self.asks("set", rid, "next=x", "look=92d")
         self.asks("set", rid, "next=x", "look=3d")
         self.asks("set", rid, "next=")
         self.assertIsNone(self.of(rid)["next"])

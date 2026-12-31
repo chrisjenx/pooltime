@@ -16,7 +16,7 @@ asks set R key=value .. title state who links kind parent (who and links: comma 
 asks set R next="switch the second app too" look=3d     its next step, when nobody is on it: what comes then, in 60 characters the owner reads, and when it is looked
                         at again: 4h, 3d, 2w, 17:00, 2027-01-31. Or after=R12,#12,release: once that has happened (look= is then the latest, a week without it).
                         It wakes you then, and again until it has a new time (look= alone), somebody on it, a question to the owner (--for R), or is closed.
-                        A session you put on it takes it away; next= does too
+                        who=NAME takes it away: that session has it now. next= does too
 asks note R TEXT        a line in its history
 asks pass R STAGE --by session --proof TEXT
 asks check [R]          runs the approved checks
@@ -208,7 +208,7 @@ def main():
             store.one_job(data, r, [name for name in r["who"] if name not in before])
             if steps:
                 r["next"] = step(store, r, steps, after)
-            elif set(r["who"]) - set(before):
+            elif r["who"] and any(pair.startswith("who=") for pair in plain[1:]):
                 r["next"] = None  # somebody has it now
             r["last_sign"] = now()
             store.move_on(data, r)

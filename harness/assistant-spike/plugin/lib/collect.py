@@ -115,7 +115,7 @@ class Collector:
                     self.event(state, f"gone: {seen['name']}", key=f"gone:{sid}:{seen['last']}")
             elif not seen.get("mine"):
                 old = next((o for o in store.read("sessions.json", {"sessions": []})["sessions"] if o["id"] == sid), None)
-                shown += [old] if old else []
+                shown += [{**old, "away": old.get("away") or now()}] if old else []
         state["met"] = sorted({*met, *(m for m, a in answers.items() if a is not None)})
         self.settle(state, latest, open_keys, set(latest) | {sid for sid, seen in state["seen"].items() if seen["gone"]})
         ruled = {r.get("kind") for r in store.rules()} | {q.get("kind") for q in store.read("questions.json", []) if q.get("rule")}
@@ -351,7 +351,10 @@ class Collector:
 
     def follow_up(self, state):
         """The requests that are due, as one piece of news."""
-        text = None if self.unseen(state) else steps.news(self.store, state)
+        try:
+            text = None if self.unseen(state) else steps.news(self.store, state)
+        except Exception as why:  # noqa: BLE001 - the other news doesn't wait for this
+            text = self.store.add_line("collect.log", {"at": now(), "error": f"follow up: {type(why).__name__}: {why}"})
         if text:
             self.event(state, text, key=f"due:{now()}")
             state["due_line"] = len(self.store.lines("events.jsonl"))

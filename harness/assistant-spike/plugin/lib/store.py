@@ -519,7 +519,7 @@ class Store:
         from steps import Steps
         steps = Steps(self)
         due = [(r, steps.due(r)) for r in steps.open]
-        return [(r, now() - why[2]) for r, why in due if why and why[0] in ("nobody", "time", "happened") and now() - why[2] > QUIET]
+        return [(r, now() - why[2]) for r, why in due if why and why[0] in ("nobody", "time", "happened") and now() - why[2] > QUIET and not steps.on(r)[0]]
 
     @staticmethod
     def yours(data, request):
