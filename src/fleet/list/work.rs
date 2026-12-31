@@ -29,6 +29,8 @@ const MAX_RUN_LINES: usize = 10;
 const MAX_MANY: usize = 20;
 /// The furthest a next step may lie ahead.
 const FAR: u64 = 92 * 24 * 3600 * 1000;
+/// Characters of a message that the overview has: of a longer one the assistant asks for the rest.
+pub const SHOWN: usize = 4000;
 
 /// Why something isn't done.
 pub type Refused = String;
@@ -267,6 +269,8 @@ impl Whole {
             passed: Default::default(),
             closed_at: None,
             dropped: false,
+            by_owner: false,
+            told_at: None,
             note: None,
             different: None,
             more: Map::new(),
@@ -297,7 +301,14 @@ impl Whole {
             return refuse(format!("M{n} is sorted already: use list_add or list_set"));
         }
         let (whole, at) = (m.text.clone(), m.at);
+        let unread = m.read_at.is_none() && whole.chars().count() > SHOWN;
         match nothing.and_then(some) {
+            Some(_) if unread => {
+                return refuse(format!(
+                    "you have seen only the start of M{n}: read all of it with list_show and \
+                     `message` first"
+                ))
+            }
             Some(why) if requests.is_empty() && left_out.is_empty() => left_out.push(LeftOut {
                 quote: whole.clone(),
                 why: note("the reason", why)?,
@@ -400,6 +411,9 @@ impl Whole {
             Some(step) => Some(self.step(n, step, now)?),
         };
         many("links", set.links.as_deref().unwrap_or_default())?;
+        if let Some(kind) = &kind {
+            self.keeps_their_stages(n, kind.as_deref())?;
+        }
         let r = self.requests.get_mut(&n).expect("it is open");
         if let Some(t) = set.title {
             r.title = short("a title", &t, MAX_TITLE)?;
@@ -428,6 +442,45 @@ impl Whole {
             self.requests.get_mut(&n).expect("it is open").next = next;
         }
         Ok(n)
+    }
+
+    /// Refused when request `n`, once it is of `kind`, would no longer go through a stage of the
+    /// owner's that it hasn't passed. The first kind it gets says what it is.
+    fn keeps_their_stages(&self, n: u64, kind: Option<&str>) -> Done {
+        let r = &self.requests[&n];
+        let then = stages_for(&self.about.stages, kind);
+        let asked = |s: &Stage| {
+            let mut about = self.questions.values().filter(|q| q.request == Some(n));
+            about.any(|q| q.stage.as_ref() == Some(&s.name))
+        };
+        let goes = stages_for(&self.about.stages, r.kind.as_deref())
+            .into_iter()
+            .filter(|s| s.group == Group::Yours && !r.passed.contains_key(&s.name))
+            .filter(|s| r.kind.is_some() || asked(s))
+            .find(|s| !then.iter().any(|t| t.name == s.name));
+        match goes {
+            Some(s) => refuse(format!(
+                "as that kind R{n} would go past {:?}, which is the owner's. Ask them about that \
+                 stage with list_ask",
+                s.name
+            )),
+            None if r.kind.is_some() && kind.is_none() => {
+                refuse("a request that has a kind keeps one: give the other kind")
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The owner's last answer about `stage` of request `n`, when it was no yes: its question's
+    /// number, and when.
+    fn turned_down(&self, n: u64, stage: &str) -> Option<(u64, u64)> {
+        let its = |q: &Question| q.request == Some(n) && q.stage.as_deref() == Some(stage);
+        let about = self.questions.iter().filter(|(_, q)| its(q));
+        let last = about
+            .filter_map(|(m, q)| Some((*m, q, q.answer.as_ref()?)))
+            .max_by_key(|(m, _, a)| (a.at, *m))?;
+        let (m, q, a) = last;
+        (a.picked.is_none() || a.picked != q.yes).then_some((m, a.at))
     }
 
     /// A session has one job from its start to its end: what isn't a part of that goes to a new one,
@@ -562,6 +615,15 @@ impl Whole {
         }
         if message.at <= asked_at {
             return refuse(format!("M{m} is no answer to R{n}: it is older"));
+        }
+        if let Some((q, at)) = self.turned_down(n, stage) {
+            if message.at <= at {
+                return refuse(format!("M{m} is older than their answer to Q{q}, no yes"));
+            }
+        }
+        let has = self.requests[&n].passed.get(stage).map(|p| p.by);
+        if has.is_some_and(|by| by > By::Words) {
+            return refuse(format!("R{n} has passed {stage} already"));
         }
         if uncovered(&message.text, &[said]).is_err() {
             return refuse(format!(
@@ -793,8 +855,22 @@ impl Whole {
             }
             self.messages.remove(&m);
         }
+        let undid = (self.questions.get_mut(&n)).and_then(|q| q.answer.as_mut()?.undid.take());
         for r in self.requests.values_mut() {
             r.passed.retain(|_, p| p.question != Some(n));
+        }
+        let open = |r: &u64| self.requests.get(r).is_some_and(|r| r.closed_at.is_none());
+        let its = request.filter(open).zip(stage);
+        let mut now_undid = None;
+        if let Some((r, stage)) = &its {
+            let r = self.requests.get_mut(r).expect("it is open");
+            if let Some(p) = undid {
+                r.passed.entry(stage.clone()).or_insert(p);
+            }
+            // Their last word on a stage counts: anything but the yes takes an earlier one back.
+            if picked != yes || source == Source::Pressed {
+                now_undid = r.passed.remove(stage);
+            }
         }
         let message = own.map(|text| {
             let said = Message {
@@ -806,6 +882,7 @@ impl Whole {
                 session_name: None,
                 to: Some(n),
                 sorted_at: None,
+                read_at: None,
                 left_out: Vec::new(),
                 more: Map::new(),
             };
@@ -816,10 +893,10 @@ impl Whole {
             message,
             at: now,
             source,
+            undid: now_undid,
             more: Map::new(),
         });
-        let open = |r: &u64| self.requests.get(r).is_some_and(|r| r.closed_at.is_none());
-        if let (Some(r), Some(stage), Some(label)) = (request.filter(open), stage, label) {
+        if let (Some((r, stage)), Some(label)) = (its, label) {
             if picked == yes && source == Source::Pressed {
                 let proof = format!("Q{n}: {label:?}");
                 self.mark(r, &stage, By::Owner, proof, Some(n), now);
@@ -898,10 +975,18 @@ impl Whole {
         if !theirs && parts.iter().any(|p| self.requests[p].own.is_none()) {
             return refuse(format!("a part of R{n} is the owner's: only they drop it"));
         }
+        if !theirs {
+            for m in parts.iter().chain([&n]) {
+                if let Some(why) = self.unread(*m) {
+                    return refuse(why);
+                }
+            }
+        }
         for m in parts.iter().chain([&n]) {
             let r = self.requests.get_mut(m).expect("it is there");
             r.closed_at = Some(now);
             r.dropped = true;
+            r.by_owner = theirs;
             r.note = Some(why.clone());
             for q in self.questions.values_mut() {
                 if q.request == Some(*m) && q.open() {
@@ -913,6 +998,19 @@ impl Whole {
         Ok(n)
     }
 
+    /// An answer of the owner's about request `n` that nothing was done with yet.
+    fn unread(&self, n: u64) -> Option<String> {
+        self.asked_about(n).into_iter().find_map(|(q, x)| {
+            let a = x.answer.as_ref()?;
+            if x.taken_at.is_none() {
+                return Some(format!("the owner answered Q{q}: read it with list_show"));
+            }
+            let m = a.message?;
+            let unsorted = self.messages.get(&m).is_some_and(|m| m.sorted_at.is_none());
+            unsorted.then(|| format!("M{m}, their answer to Q{q}, is not sorted"))
+        })
+    }
+
     /// Why request `n` can't be closed as done; `None`: it can.
     fn keeps_open(&self, n: u64) -> Option<String> {
         let parts = self.requests.iter().filter(|(_, r)| r.parent == Some(n));
@@ -921,6 +1019,15 @@ impl Whole {
             .collect();
         if !open.is_empty() {
             return Some(format!("parts of it are open: {}", open.join(", ")));
+        }
+        if let Some((q, _)) = self.asked_about(n).iter().find(|(_, q)| q.open()) {
+            return Some(format!(
+                "Q{q} about it waits for the owner. If it is none any more, take it back with \
+                 list_settle"
+            ));
+        }
+        if let Some(why) = self.unread(n) {
+            return Some(why);
         }
         let (stages, r, parts) = (&self.about.stages, &self.requests[&n], self.parts(n));
         let left = match parts.is_empty() {
@@ -932,7 +1039,7 @@ impl Whole {
     }
 
     /// What the assistant has to do about request `n` now; `None`: it goes its way. `alive` says
-    /// whether a session is still there.
+    /// whether a session is there and has not ended.
     pub fn due(&self, n: u64, now: u64, alive: impl Fn(&str) -> bool) -> Option<String> {
         let r = self.requests.get(&n).filter(|r| r.closed_at.is_none())?;
         let waits = |(_, q): &(u64, &Question)| q.open();
@@ -943,15 +1050,23 @@ impl Whole {
         if self.keeps_open(n).is_none() && !self.about.stages.is_empty() {
             return Some("everything passed: close it".into());
         }
-        if self.stage(n).is_some_and(|s| s.group == Group::Yours) {
-            return Some("it waits for the owner, and no question asks them".into());
+        if let Some(s) = self.stage(n).filter(|s| s.group == Group::Yours) {
+            // After a no it is worked on again, until something passed since.
+            let built = r.passed.values().map(|p| p.at).max().unwrap_or(0);
+            let again = self.turned_down(n, &s.name).filter(|(_, at)| *at >= built);
+            if again.is_none() {
+                return Some("it waits for the owner, and no question asks them".into());
+            }
         }
         if r.who.iter().any(|w| alive(&w.id)) {
             return None;
         }
         let Some(next) = &r.next else {
             return Some(match r.who.first() {
-                Some(w) => format!("its session is gone ({}), and it has no next step", w.name),
+                Some(w) => format!(
+                    "its session has ended ({}), and it has no next step",
+                    w.name
+                ),
                 None => "nobody is on it, and it has no next step".into(),
             });
         };
@@ -965,17 +1080,14 @@ impl Whole {
         (next.look <= now).then(|| format!("it is time to look; next: {}", next.what))
     }
 
-    /// The assistant got the answers that came since: the owner can't change them any more. Their
-    /// questions' numbers.
-    pub fn take_answers(&mut self, now: u64) -> Vec<u64> {
-        let mut taken = Vec::new();
-        for (n, q) in &mut self.questions {
-            if q.answer.is_some() && q.taken_at.is_none() {
-                q.taken_at = Some(now);
-                taken.push(*n);
-            }
+    /// The assistant is told what came since: the owner can't change those answers any more.
+    pub fn tell(&mut self, now: u64) {
+        for q in self.questions.values_mut().filter(|q| q.answer.is_some()) {
+            q.taken_at.get_or_insert(now);
         }
-        taken
+        for r in self.requests.values_mut().filter(|r| r.by_owner) {
+            r.told_at.get_or_insert(now);
+        }
     }
 }
 
@@ -1270,8 +1382,9 @@ mod tests {
         );
         l.answer(1, Some(1), None, Source::Pressed, 24).unwrap();
         assert!(passed(&l) && !l.messages.contains_key(&m));
-        assert_eq!(l.take_answers(25), [1]);
-        assert!(l.take_answers(26).is_empty());
+        l.tell(25);
+        l.tell(26);
+        assert_eq!(l.questions[&1].taken_at, Some(25));
         refused(l.answer(1, Some(2), None, Source::Pressed, 27), "already");
         assert!(passed(&l));
         for (picked, own) in [
@@ -1287,6 +1400,72 @@ mod tests {
                 "one of the options",
             );
         }
+    }
+
+    /// Asked again after more work, a no takes the first yes back, and changing it brings that back.
+    #[test]
+    fn the_owners_last_answer_counts() {
+        let mut l = list();
+        let r = request(&mut l, "Cart", "screen");
+        l.pass(&r, "building", "x", 19).unwrap();
+        for text in ["Like this?", "And like this?"] {
+            let q = Ask {
+                request: Some(r.clone()),
+                stage: Some("your look".into()),
+                yes: Some(1),
+                ..ask(text, &["Yes", "No"])
+            };
+            l.ask(q, 20).unwrap();
+        }
+        let by = |l: &Whole| l.requests[&1].passed.get("your look").map(|p| p.question);
+        let press = |l: &mut Whole, q, n, at| l.answer(q, Some(n), None, Source::Pressed, at);
+        press(&mut l, 1, 1, 21).unwrap();
+        press(&mut l, 2, 2, 22).unwrap();
+        assert_eq!(by(&l), None);
+        press(&mut l, 2, 1, 23).unwrap();
+        assert_eq!(by(&l), Some(Some(2)));
+        l.answer(2, None, Some("not yet"), Source::Pressed, 24)
+            .unwrap();
+        assert_eq!(by(&l), None);
+        assert_eq!(
+            l.questions[&2]
+                .answer
+                .as_ref()
+                .unwrap()
+                .undid
+                .as_ref()
+                .unwrap()
+                .question,
+            Some(1)
+        );
+        press(&mut l, 2, 2, 25).unwrap();
+        l.tell(26);
+        // It is worked on again; once that is built, they are asked again.
+        l.set(&r, Set::default(), who("s1"), 27).unwrap();
+        assert_eq!(l.due(1, 28, |_| true), None);
+        refused(l.close(&r, "x", Some("nothing"), 28), "your look");
+        l.pass(&r, "building", "y", 29).unwrap();
+        assert!(l.due(1, 30, |_| true).unwrap().contains("no question"));
+        // Nor does another kind get past them.
+        for kind in ["code", ""] {
+            let kind = Set {
+                kind: Some(kind.into()),
+                ..Set::default()
+            };
+            refused(l.set(&r, kind, None, 30), "kind");
+        }
+    }
+
+    #[test]
+    fn a_long_message_is_read_before_it_is_nothing() {
+        let mut l = list();
+        say(&mut l, &"log ".repeat(SHOWN), 1, Source::Typed);
+        refused(
+            l.sort("M1", vec![], vec![], Some("a log"), 2),
+            "only the start",
+        );
+        l.messages.get_mut(&1).unwrap().read_at = Some(3);
+        l.sort("M1", vec![], vec![], Some("a log"), 4).unwrap();
     }
 
     #[test]
@@ -1390,7 +1569,13 @@ mod tests {
             ..ask("Which green?", &["Light", "Dark"])
         };
         l.ask(q, 21).unwrap();
+        refused(
+            l.close(&r, "painted", Some("nothing"), 21),
+            "waits for the owner",
+        );
         l.answer(1, Some(2), None, Source::Pressed, 22).unwrap();
+        refused(l.close(&r, "painted", Some("nothing"), 22), "answered Q1");
+        l.tell(22);
         let why = l.close(&r, "painted", None, 23).unwrap_err();
         assert!(
             why.contains("Paint the shed green") && why.contains("Dark"),
@@ -1425,7 +1610,7 @@ mod tests {
         l.set(&a, Set::default(), who("s1"), 20).unwrap();
         assert_eq!(due(&l, 1, 20), None);
         l.set(&a, Set::default(), who("s2"), 20).unwrap();
-        has(due(&l, 1, 20), "is gone");
+        has(due(&l, 1, 20), "has ended");
         let step = |what: &str, look: Option<&str>, after: &[&str]| Set {
             next: Some(Step {
                 what: what.into(),
@@ -1467,6 +1652,7 @@ mod tests {
         l.ask(q, 22).unwrap();
         assert_eq!(due(&l, 2, 22), None);
         l.answer(1, Some(1), None, Source::Pressed, 23).unwrap();
+        l.tell(23);
         has(due(&l, 2, 23), "close it");
         l.close(&b, "done", Some("nothing"), 24).unwrap();
         assert_eq!(due(&l, 2, 24), None);
@@ -1494,7 +1680,7 @@ mod tests {
         let m = l.last.message;
         l.sort(&format!("M{m}"), vec![], vec![], Some("an answer"), 14)
             .unwrap();
-        l.take_answers(14);
+        l.tell(14);
         let gone = l.forget(100, 50, 20);
         assert_eq!(
             (gone.questions, gone.messages),

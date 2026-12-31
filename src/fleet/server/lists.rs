@@ -416,13 +416,40 @@ fn erase(tx: &Transaction<'_>, id: &str) -> Result<bool, ListError> {
     Ok(tx.execute("DELETE FROM lists WHERE id = ?1", [id])? > 0)
 }
 
-/// Drop what is over, now and once an hour. Needs a tokio runtime.
+/// Write down where the assistants' sessions moved to: the records of the moves go after some days.
+pub(super) fn follow(state: &FleetState, lists: &ListStore) -> Result<(), ListError> {
+    for (head, about) in lists.all()? {
+        let to = (about.assistant.as_deref())
+            .and_then(|s| state.registry().moved_to(s).map(str::to_owned));
+        if to.is_none() || to == head.machine {
+            continue;
+        }
+        lists.change(
+            &head.id,
+            ("server", "moved"),
+            crate::util::now_ms(),
+            |h, l| {
+                // Not when the owner chose another session just now.
+                if l.about.assistant == about.assistant {
+                    h.machine = to;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Drop what is over, and note the moves, now and once an hour. Needs a tokio runtime.
 pub fn spawn(state: &Arc<FleetState>) {
     let weak: Weak<FleetState> = Arc::downgrade(state);
     tokio::spawn(async move {
-        while let Some(lists) = weak.upgrade().and_then(|s| s.lists.clone()) {
-            let swept =
-                tokio::task::spawn_blocking(move || lists.sweep(crate::util::now_ms())).await;
+        while let Some((state, lists)) = weak
+            .upgrade()
+            .and_then(|s| Some((s.clone(), s.lists.clone()?)))
+        {
+            let work = move || follow(&state, &lists).and(lists.sweep(crate::util::now_ms()));
+            let swept = tokio::task::spawn_blocking(work).await;
             if let Ok(Err(e)) = swept {
                 tracing::warn!(error = ?kind_of(&e), "the assistants' lists were not swept");
             }

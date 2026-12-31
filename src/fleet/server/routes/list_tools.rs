@@ -15,15 +15,16 @@ use serde_json::{json, Value};
 
 use super::fleet_mcp::{find_session, text, tool_error};
 use crate::fleet::claude::peek::redact;
-use crate::fleet::list::work::{number, Ask, New, Set, Step};
-use crate::fleet::list::{By, LeftOut, Message, Request, Running, Source, Who, Whole};
-use crate::fleet::proto::{FleetSession, SESSION_HEADER};
+use crate::fleet::list::work::{number, Ask, New, Set, Step, SHOWN};
+use crate::fleet::list::{By, Group, LeftOut, Message, Request, Running, Source, Who, Whole};
+use crate::fleet::proto::{FleetSession, SessionState, SESSION_HEADER};
 use crate::fleet::server::lists::{Head, ListError};
 use crate::fleet::server::FleetState;
 use crate::util::now_ms;
 
-/// Characters of an owner's message that the overview has.
-const SHOWN: usize = 4000;
+/// How long an answer, or what the owner dropped, is told again: a reply can get lost, and a
+/// conversation is compacted.
+const LATELY: u64 = 3 * 24 * 3600 * 1000;
 
 /// The assistant that calls: its list, and its session.
 pub(super) struct Assistant {
@@ -48,12 +49,14 @@ pub(super) async fn assistant(
         .await
         .ok()?;
     let its = |(h, a): &(Head, crate::fleet::list::About)| {
-        let here = h.machine.as_deref();
-        // A move that is done takes the assistant along.
-        let moved = session.info.moved_from.is_some() && session.info.moved_from.as_deref() == here;
-        h.profile == profile
-            && a.assistant.as_deref().is_some_and(|s| session.info.is(s))
-            && (here == Some(caller) || moved)
+        let Some(id) = a.assistant.as_deref() else {
+            return false;
+        };
+        // A move takes the assistant along: by the server's own record, never by what a machine
+        // reports of a session.
+        let to = state.registry().moved_to(id).map(str::to_owned);
+        let place = to.as_deref().or(h.machine.as_deref());
+        h.profile == profile && session.info.is(id) && place == Some(caller)
     };
     let (head, _) = all.ok()?.into_iter().find(its)?;
     Some(Assistant {
@@ -106,10 +109,11 @@ pub(super) fn tools() -> Vec<Value> {
     vec![
         tool(
             "list_show",
-            "Your user's list as it is now: messages you have not sorted yet, answers that came, what is open, and what needs you (marked TO DO). With `request`, all that is known of one. An answer it shows you is yours from then on: the user can't change it any more, so act on it at once.",
+            "Your user's list as it is now: messages you have not sorted yet, answers that came, what is open, and what needs you (marked TO DO). The stages stand first: a request goes through them in that order, and `check` names what tells that one passed. With `request`, all that is known of one. Answers and what the user dropped are told again for three days; do each once. An answer it shows you is yours from then on: the user can't change it any more, so act on it at once.",
             json!({
                 "request": request,
-                "all": { "type": "boolean", "description": "Also what is closed" },
+                "message": { "type": "string", "description": "All of a long message, such as M3" },
+                "all": { "type": "boolean", "description": "Also what is closed, and every answer" },
             }),
             &[],
         ),
@@ -260,6 +264,8 @@ struct Show {
     #[serde(default)]
     request: Option<String>,
     #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
     all: bool,
 }
 
@@ -370,7 +376,7 @@ fn not_itself(mine: &FleetSession, who: &[Who]) -> Result<(), String> {
     }
 }
 
-/// How the list looks to `there`, the ids of the sessions that are listed now.
+/// How the list looks now; `there` are the ids of the sessions that are listed and have not ended.
 struct Look {
     now: u64,
     there: HashSet<String>,
@@ -393,8 +399,15 @@ fn work(
                     let n = number('R', &r)?;
                     return one(l, n).ok_or_else(|| format!("there is no R{n}"));
                 }
-                let new = l.take_answers(now);
-                Ok(overview(l, &new, a.all, &look))
+                if let Some(m) = a.message {
+                    let n = number('M', &m)?;
+                    let m = l.messages.get_mut(&n);
+                    let m = m.ok_or_else(|| format!("there is no M{n}"))?;
+                    m.read_at.get_or_insert(now);
+                    return Ok(format!("M{n}, {}:\n{}", origin(m), m.text));
+                }
+                l.tell(now);
+                Ok(overview(l, a.all, &look))
             };
             ("got the answers", Box::new(show))
         }
@@ -512,7 +525,13 @@ pub(super) async fn call(
     };
     mask(&mut args);
     let here = state.snapshot();
+    let over = [
+        SessionState::Done,
+        SessionState::Failed,
+        SessionState::Stopped,
+    ];
     let there = (here.sessions.iter().chain(&here.offline_sessions))
+        .filter(|s| !over.contains(&s.info.state))
         .map(|s| s.info.session_id.clone())
         .collect();
     let look = Look {
@@ -613,15 +632,56 @@ fn origin(m: &Message) -> String {
     }
 }
 
-fn overview(l: &Whole, new: &[u64], all: bool, look: &Look) -> String {
+/// The stages in their order, with what passes each.
+fn stages(l: &Whole) -> Option<String> {
+    let one = |s: &crate::fleet::list::Stage| {
+        let mut about = Vec::new();
+        match s.group {
+            Group::Yours if s.words => about.push("the user's, also by what they write".into()),
+            Group::Yours => about.push("the user's".into()),
+            Group::Waiting => about.push("until somebody is on it".into()),
+            Group::Moving | Group::Done => {}
+        }
+        about.extend(s.check.as_ref().map(|c| format!("check {c}")));
+        if !s.kinds.is_empty() {
+            about.push(format!("only {}", s.kinds.join(", ")));
+        }
+        match about.is_empty() {
+            true => s.name.clone(),
+            false => format!("{} ({})", s.name, about.join("; ")),
+        }
+    };
+    let all: Vec<_> = l.about.stages.iter().map(one).collect();
+    (!all.is_empty()).then(|| format!("Stages: {}", all.join(" → ")))
+}
+
+/// What the owner dropped, and who still works on it.
+fn dropped(n: u64, r: &Request, look: &Look) -> String {
+    let when = ago(look.now, r.closed_at.unwrap_or(look.now));
+    let why = r.note.as_deref().unwrap_or_default();
+    let mut out = format!("R{n} {} DROPPED by the user {when} ago: {why}", r.title);
+    let on = r.who.iter().filter(|w| look.there.contains(&w.id));
+    let on: Vec<_> = on.map(|w| w.name.as_str()).collect();
+    if !on.is_empty() {
+        let _ = write!(
+            out,
+            " · TO DO: {} still on it: tell them to stop",
+            on.join(", ")
+        );
+    }
+    out
+}
+
+fn overview(l: &Whole, all: bool, look: &Look) -> String {
     let mut out = Vec::new();
+    let lately = |at: Option<u64>| at.is_some_and(|at| look.now.saturating_sub(at) < LATELY);
     for (n, m) in l.messages.iter().filter(|(_, m)| m.sorted_at.is_none()) {
         let to =
             m.to.map(|q| format!(", the answer to Q{q}"))
                 .unwrap_or_default();
         let text: String = m.text.chars().take(SHOWN).collect();
         let cut = match text.len() < m.text.len() {
-            true => "\n(longer: sorting names the parts that are missing)",
+            true => "\n(there is more: list_show with `message` has all of it)",
             false => "",
         };
         out.push(format!(
@@ -630,11 +690,22 @@ fn overview(l: &Whole, new: &[u64], all: bool, look: &Look) -> String {
             origin(m)
         ));
     }
-    for n in new {
-        let q = &l.questions[n];
+    let is_over = |r: Option<u64>| {
+        let r = r.and_then(|r| l.requests.get(&r));
+        r.is_some_and(|r| r.closed_at.is_some())
+    };
+    for (n, q) in &l.questions {
+        let Some(a) = &q.answer else { continue };
+        if !(all || lately(q.taken_at) && !is_over(q.request)) {
+            continue;
+        }
+        let said = match q.taken_at == Some(look.now) {
+            true => "ANSWERED".to_owned(),
+            false => format!("answered {} ago", ago(look.now, a.at)),
+        };
         let about = q.request.map(|r| format!(" (R{r})")).unwrap_or_default();
         let answer = l.answered(q).unwrap_or_default();
-        out.push(format!("Q{n} ANSWERED{about}: {}\n→ {answer}", q.text));
+        out.push(format!("Q{n} {said}{about}: {}\n→ {answer}", q.text));
     }
     for (n, q) in l.questions.iter().filter(|(_, q)| q.open()) {
         let about = q.request.map(|r| format!(" (R{r})")).unwrap_or_default();
@@ -644,12 +715,18 @@ fn overview(l: &Whole, new: &[u64], all: bool, look: &Look) -> String {
             q.text
         ));
     }
+    let gone = l
+        .requests
+        .iter()
+        .filter(|(_, r)| r.by_owner && lately(r.told_at));
+    out.extend(gone.map(|(n, r)| dropped(*n, r, look)));
     let open = |r: &Request| all || r.closed_at.is_none();
     let rows = l.requests.iter().filter(|(_, r)| open(r));
     out.extend(rows.map(|(n, _)| line(l, *n, look)));
     if out.is_empty() {
-        return "Nothing is open.".into();
+        out.push("Nothing is open.".into());
     }
+    out.splice(..0, stages(l));
     out.join("\n")
 }
 
@@ -732,13 +809,17 @@ mod tests {
             state: SessionState::Working,
             ..SessionInfo::default()
         };
+        report_as(s, machine, ids.iter().map(session).collect());
+    }
+
+    fn report_as(s: &FleetState, machine: &str, sessions: Vec<SessionInfo>) {
         let report = MachineReport {
             machine: machine.into(),
             profiles: vec![ProfileInfo {
                 id: "claude".into(),
                 ..ProfileInfo::default()
             }],
-            sessions: ids.iter().map(session).collect(),
+            sessions,
             ..MachineReport::default()
         };
         s.registry().report(machine, report, Instant::now());
@@ -951,7 +1032,22 @@ mod tests {
             (&json!(true), &json!("a1"))
         );
 
-        let answer = |text: &str, picked: u64| json!({"shown": {"text": text, "options": ["Yes", "No"]}, "picked": picked});
+        let mut other = q.clone();
+        let o = other.as_object_mut().unwrap();
+        o.retain(|k, _| !["kind", "at", "open", "answered"].contains(&k.as_str()));
+        let shown = other.clone();
+        let answer = |text: &str, picked: u64| {
+            let mut shown = shown.clone();
+            shown["text"] = json!(text);
+            json!({"shown": shown, "picked": picked})
+        };
+        // A view that doesn't show what a yes does gets none.
+        other.as_object_mut().unwrap().shift_remove("stage");
+        let blind = json!({"shown": other, "picked": 1});
+        assert_eq!(
+            rig.view("POST", "/ID/questions/Q1/answer", blind).await.0,
+            409
+        );
         let path = "/ID/questions/Q1/answer";
         assert_eq!(
             rig.view("POST", path, answer("Blue like this?", 1)).await.0,
@@ -989,7 +1085,8 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("everything passed: close it"), "{said}");
-        assert!(!show().await.unwrap().contains("ANSWERED"), "once");
+        let again = show().await.unwrap();
+        assert!(again.contains("Q1 answered 0m ago (R1): Green"), "{again}");
         let late = rig.view("POST", path, answer("Green like this?", 2)).await;
         assert_eq!(late.0, 400);
 
@@ -1002,7 +1099,8 @@ mod tests {
         let mut close = close;
         close["different"] = json!("nothing");
         rig.tool("list_close", close).await.unwrap();
-        assert_eq!(show().await.unwrap(), "Nothing is open.");
+        let end = "Stages: asked (until somebody is on it) → building → your look (the user's)\nNothing is open.";
+        assert_eq!(show().await.unwrap(), end);
     }
 
     /// It does nothing while its owner has it paused or off, and still sees the list.
@@ -1058,6 +1156,18 @@ mod tests {
             tools_of(&rig, &rig.m2, Some("a1")).await.is_empty(),
             "only claimed"
         );
+        let claims = SessionInfo {
+            session_id: "x".into(),
+            other_ids: vec!["a1".into()],
+            moved_from: Some("m1".into()),
+            profile: Some("claude".into()),
+            ..SessionInfo::default()
+        };
+        report_as(&rig.state, "m2", vec![claims]);
+        for s in ["x", "a1"] {
+            assert!(tools_of(&rig, &rig.m2, Some(s)).await.is_empty(), "{s}");
+        }
+        report(&rig.state, "m2", &["a1", "w2"]);
         rig.state
             .registry()
             .set_moves(std::collections::HashMap::from([(
@@ -1075,6 +1185,24 @@ mod tests {
         let v = rig.view("GET", "/ID", json!(null)).await.1;
         assert_eq!(v["machine"], "m2");
         assert!(tools_of(&rig, &rig.m1, Some("a1")).await.is_empty());
+        // Twice on without a call in between, and the records of it gone.
+        let to = |m: &str, from: &str| {
+            std::collections::HashMap::from([(
+                "a1".to_owned(),
+                crate::fleet::server::registry::MoveOverlay {
+                    holder: Some(m.into()),
+                    moved_from: Some(from.into()),
+                    ..Default::default()
+                },
+            )])
+        };
+        report(&rig.state, "m2", &["w2"]);
+        report(&rig.state, "m1", &["a1", "w1"]);
+        rig.state.registry().set_moves(to("m1", "m3"));
+        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 8);
+        crate::fleet::server::lists::follow(&rig.state, rig.state.lists.as_ref().unwrap()).unwrap();
+        rig.state.registry().set_moves(Default::default());
+        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 8);
     }
 
     #[tokio::test]
@@ -1091,10 +1219,15 @@ mod tests {
             .await
             .unwrap_err()
             .contains("only they"));
+        let on = json!({"request": "R1", "who": ["Shop: w2"]});
+        rig.tool("list_set", on).await.unwrap();
         let (status, _) = rig
             .view("POST", "/ID/requests/R1/drop", json!({"why": "sold it"}))
             .await;
         assert_eq!(status, 200);
+        let told = rig.tool("list_show", json!({})).await.unwrap();
+        let want = "R1 Shed DROPPED by the user 0m ago: sold it · TO DO: Shop: w2 still on it";
+        assert!(told.contains(want), "{told}");
         let all = rig.tool("list_show", json!({"all": true})).await.unwrap();
         assert!(all.contains("R1 Shed · dropped"), "{all}");
     }

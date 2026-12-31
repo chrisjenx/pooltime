@@ -126,6 +126,9 @@ pub struct Message {
     /// When the assistant said what became of all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sorted_at: Option<u64>,
+    /// When the assistant was shown all of one that is too long for the overview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOut>,
     #[serde(flatten)]
@@ -227,6 +230,11 @@ pub struct Request {
     /// It was closed without being done.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dropped: bool,
+    /// The owner dropped it, not the assistant; and when the assistant was told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_owner: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told_at: Option<u64>,
     /// At closing: what was done and decided, or why it was dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -282,6 +290,10 @@ pub struct Answer {
     pub message: Option<u64>,
     pub at: u64,
     pub source: Source,
+    /// What had passed the question's stage before, and doesn't count since this answer. It is back
+    /// when the owner changes the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undid: Option<Passed>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -336,6 +348,20 @@ impl Question {
     /// Whether it waits for the owner.
     pub fn open(&self) -> bool {
         self.answer.is_none() && self.settled_at.is_none()
+    }
+
+    /// All of it that an answer is to: what it asks, and what a yes does. A view says with an answer
+    /// that it showed just this.
+    pub fn asks(&self) -> Value {
+        const ASKS: &[&str] = &[
+            "text", "options", "pick", "why", "detail", "pictures", "run", "for_good", "request",
+            "stage", "yes",
+        ];
+        let mut v = serde_json::to_value(self).unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.retain(|k, _| ASKS.contains(&k.as_str()));
+        }
+        v
     }
 }
 
@@ -459,13 +485,20 @@ fn stages_for<'a>(stages: &'a [Stage], kind: Option<&str>) -> Vec<&'a Stage> {
 ///
 /// What only leads up to a later stage goes with it: a merged change isn't being built any more, and
 /// one that a session was on, or that is a part of, doesn't wait to be begun. The owner's own stage
-/// never goes that way.
+/// never goes that way, and one with a check only by what another check says.
 fn left<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
     let its = stages_for(stages, r.kind.as_deref());
-    let far = its.iter().rposition(|s| r.passed.contains_key(&s.name));
+    let far = |checked: bool| {
+        its.iter().rposition(|s| {
+            let p = r.passed.get(&s.name);
+            p.is_some_and(|p| !checked || p.by == By::Check)
+        })
+    };
+    let (said, checked) = (far(false), far(true));
     let begun = |r: &Request| r.begun_at.is_some() || !r.who.is_empty() || !r.passed.is_empty();
     let begun = begun(r) || parts.iter().any(|p| begun(p) || p.closed_at.is_some());
     let open = |(n, s): &(usize, &Stage)| {
+        let far = if s.check.is_some() { checked } else { said };
         let behind = far.is_some_and(|far| *n < far) && s.group != Group::Yours;
         let waits = s.group == Group::Waiting && begun;
         !(r.passed.contains_key(&s.name) || behind || waits)
@@ -575,6 +608,8 @@ mod tests {
             passed: passed.iter().map(by).collect(),
             closed_at: None,
             dropped: false,
+            by_owner: false,
+            told_at: None,
             note: None,
             different: None,
             more: Map::new(),
@@ -633,6 +668,20 @@ mod tests {
         assert_eq!(at(&merged, &[&new]), "building", "a new part");
     }
 
+    /// What a session says of a later stage says nothing about a check before it.
+    #[test]
+    fn a_word_takes_no_check_along() {
+        let mut all = stages();
+        all[3].check = Some("pr-merged".into());
+        let mut r = request(&["building", "your look", "out"]);
+        let at = |r: &Request| stands_at(&all, r, &[]).map(|s| s.name.clone());
+        assert_eq!(at(&r), None, "a check of a later one does");
+        for by in [By::Session, By::Words, By::Owner] {
+            r.passed.get_mut("out").unwrap().by = by;
+            assert_eq!(at(&r).as_deref(), Some("merged"), "{by:?}");
+        }
+    }
+
     #[test]
     fn a_stage_is_only_for_its_kinds() {
         let mut all = stages();
@@ -668,6 +717,7 @@ mod tests {
             session_name: None,
             to: None,
             sorted_at,
+            read_at: None,
             left_out: Vec::new(),
             more: Map::new(),
         }

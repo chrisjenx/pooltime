@@ -298,6 +298,7 @@ pub(super) async fn say(
         session_name: None,
         to: None,
         sorted_at: None,
+        read_at: None,
         left_out: Vec::new(),
         more: Map::new(),
     };
@@ -316,19 +317,11 @@ pub(super) async fn say(
     Ok(Json(json!({ "message": format!("M{n}"), "rev": rev })))
 }
 
-/// What the owner had before them when they answered.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ShownQuestion {
-    text: String,
-    #[serde(default)]
-    options: Vec<String>,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Answers {
-    shown: ShownQuestion,
+    /// What the owner had before them: [`Question::asks`](crate::fleet::list::Question::asks).
+    shown: Value,
     /// Which option, from 1.
     #[serde(default)]
     picked: Option<usize>,
@@ -354,11 +347,8 @@ pub(super) async fn answer(
     let (who, now) = (format!("view {}", p.name), now_ms());
     let ((), rev) = with(&state, move |l| {
         l.change(&id, (&who, "answered"), now, |_, list| {
-            let same = list.questions.get(&n).is_none_or(|q| {
-                let labels = q.options.iter().map(|o| &o.label);
-                q.text == req.shown.text && labels.eq(req.shown.options.iter())
-            });
-            if !same {
+            let its = list.questions.get(&n);
+            if its.is_some_and(|q| q.asks() != req.shown) {
                 return Err(ListError::NotShown);
             }
             let own = words.as_deref();
