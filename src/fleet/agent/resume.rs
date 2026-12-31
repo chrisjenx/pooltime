@@ -1419,16 +1419,16 @@ fn find(
     all
 }
 
-/// Whether somebody stopped the session since it was last seen at work, which has the last word. What ends
-/// in a shutdown looks stopped too, so only for one whose machine stayed up, or that slept by then.
+/// Whether somebody stopped the session since it was last seen at work, which has the last word.
 async fn stopped_since(p: &ProfileCli, r: &Resume) -> Option<bool> {
-    if r.rebooted && r.was.asleep.is_none() {
-        return Some(false);
-    }
-    let since = r.was.asleep.unwrap_or(r.down);
+    let since = stop_counts_from(&r.was, r.down);
     let (dir, job) = (p.dir.clone(), r.was.job.clone());
     let stopped = tokio::task::spawn_blocking(move || ended::stopped(&dir, &job, since));
     stopped.await.ok()
+}
+
+fn stop_counts_from(was: &Was, down: u64) -> u64 {
+    was.asleep.unwrap_or(down)
 }
 
 /// Whether Claude Code itself ended its process.
@@ -1506,7 +1506,7 @@ fn look_up(f: &mut Found, profiles: &ProfileSet) {
     };
     f.was.what = was::settle(f.was.what, f.down, job.as_ref(), &end, written);
     f.stopped = job.as_ref().and_then(|j| j.state.as_deref()) == Some("stopped")
-        || (f.was.asleep).is_some_and(|at| ended::stopped(dir, &f.was.job, at));
+        || ended::stopped(dir, &f.was.job, stop_counts_from(&f.was, f.down));
     f.there = dir.join("jobs").join(&f.was.job).is_dir();
     f.readable = job.is_some();
     f.kept = board::is_there(dir, &f.was.job) && keeper_is_here();

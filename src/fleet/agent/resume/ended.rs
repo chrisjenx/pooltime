@@ -50,14 +50,18 @@ pub fn look(config_dir: &Path, job: &str) -> Ended {
     }
 }
 
-/// What became of `job`, which slept since `at` while its commands ran on. That needs no log: a long wait
-/// may outlast it.
+/// What became of `job`, which slept since `at` while its commands ran on. That needs no line in the log:
+/// a long wait may outlast it.
 pub fn asleep(config_dir: &Path, job: &str, at: u64) -> Ended {
     if stopped(config_dir, job, at) {
         return Ended::Other;
     }
-    match waits(config_dir, job, at) {
-        true => Ended::Waits(at),
+    if waits(config_dir, job, at) {
+        return Ended::Waits(at);
+    }
+    match log(config_dir).is_some_and(|l| started(&l, job, at)) {
+        // While no agent was there to see it, say.
+        true => look(config_dir, job),
         false => Ended::Due(at),
     }
 }
@@ -73,13 +77,17 @@ fn waits(config_dir: &Path, job: &str, at: u64) -> bool {
     !all.is_empty() && all.iter().all(|(pid, began)| runs(*pid, began))
 }
 
-/// Whether `job` was stopped since `since` (Unix ms), and hasn't been started again.
+/// Whether pooltime was told to stop `job` since `since` (Unix ms). The log doesn't count here: what ends
+/// in a shutdown looks stopped there, too.
 pub fn stopped(config_dir: &Path, job: &str, since: u64) -> bool {
-    let killed = format!("bg settled {job} (killed)");
-    let log = log(config_dir).unwrap_or_default();
-    let last = log.lines().rev().find(|l| l.contains(job));
-    last.is_some_and(|l| l.contains(&killed) && at(l).is_some_and(|at| at >= since))
-        || jobfiles::stopped_at(config_dir, job).is_some_and(|at| at >= since)
+    jobfiles::stopped_at(config_dir, job).is_some_and(|at| at >= since)
+}
+
+/// Whether the log has more of `job` after `since` than the end of its process.
+fn started(log: &str, job: &str, since: u64) -> bool {
+    let settled = format!("bg settled {job} (");
+    let mut its = log.lines().rev().filter(|l| l.contains(job));
+    its.any(|l| !l.contains(&settled) && at(l).is_some_and(|at| at > since))
 }
 
 /// When Claude Code's service ended the process of `job` because it was idle (Unix ms). `None`: it
@@ -236,6 +244,13 @@ mod tests {
         assert_eq!(asleep(dir.path(), JOB, at), Ended::Waits(at));
         adopt(at + 200, &[&gone]);
         assert_eq!(asleep(dir.path(), JOB, at), Ended::Due(at));
+
+        // It was started since, and finished: that is no command that ended.
+        let later = line(&format!("claimed-spare {JOB} (fleet)")).replace("21:05", "22:05");
+        let killed = line(&format!("settled {JOB} (killed)")).replace("21:05", "22:06");
+        std::fs::write(dir.path().join("daemon.log"), later + &killed).unwrap();
+        assert_eq!(asleep(dir.path(), JOB, at), Ended::Other);
+        std::fs::write(dir.path().join("daemon.log"), "").unwrap();
 
         // Its user stopped it while it slept, which Claude Code notes nowhere.
         jobfiles::set_stopped(dir.path(), JOB);

@@ -734,6 +734,26 @@ async fn one_stopped_while_it_slept_stays_so_after_a_power_cut() {
     }
 }
 
+/// In a logout Claude Code's service ends as well, and its sessions look stopped in its log.
+#[tokio::test]
+async fn one_that_ended_in_a_logout_was_not_stopped() {
+    let mut m = Machine::new(&["aa000036", "aa000037"]);
+    let [cut, stopped] = ["aa000036", "aa000037"];
+    m.look(&m.agent()).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    for j in [cut, stopped] {
+        m.logged(&format!("settled {j} (killed)"));
+    }
+    crate::fleet::claude::jobfiles::set_stopped(&m.f.dir(0), stopped);
+    m.all_run(None);
+    let a = m.agent();
+    m.look(&a).await;
+    m.until(&a, cut, Step::Resumed).await;
+    m.started(cut, 1).await;
+    m.wait().await;
+    assert_eq!((m.starts(stopped), m.step(stopped)), (0, None));
+}
+
 /// Its process ends before Claude Code's word of the command got to it, and that comes only once.
 #[tokio::test]
 async fn one_woken_that_ends_at_once_is_told_by_pooltime() {
