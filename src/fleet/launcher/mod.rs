@@ -349,8 +349,7 @@ done
                 .replacen('\n', &format!("\nV={v}\nLOG='{}'\n", log.display()), 1);
             let at = slots::slot_bin(dir, v);
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-            std::fs::write(&at, body).unwrap();
-            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_scripts::script(&at, body);
         }
 
         /// The log, once it has `n` lines.

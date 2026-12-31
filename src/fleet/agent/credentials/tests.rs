@@ -224,10 +224,8 @@ async fn describe_never_shows_a_value() {
 }
 
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_scripts::script(&p, format!("#!/bin/sh\n{body}\n"));
     p
 }
 

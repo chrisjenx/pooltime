@@ -237,8 +237,8 @@ case "$url" in
 https://claude.ai/install.sh)
     cat <<'EOF'
 mkdir -p "$HOME/.local/bin"
-printf '#!/bin/sh\necho 2.1.0\n' > "$HOME/.local/bin/claude"
-chmod +x "$HOME/.local/bin/claude"
+echo 'echo 2.1.0' > "$HOME/.local/bin/claude.body"
+ln -f "$HOME/.fake/launcher" "$HOME/.local/bin/claude"
 EOF
     ;;
 *)
@@ -255,20 +255,22 @@ esac"#,
     ),
 ];
 
-/// Homebrew, put in the sandbox when it "has" brew: it installs the stubs above.
+/// Homebrew, put in the sandbox when it "has" brew: it installs the stubs above, as
+/// `test_scripts::script` makes them.
 const BREW_STUB: &str = r#"#!/bin/sh
 printf 'brew %s\n' "$*" >> "$FAKE_LOG"
 F="$HOME/.fake"
 bin="$HOME/brew/bin"
+stub() { cat > "$bin/$1.body"; ln -f "$F/launcher" "$bin/$1"; }
 case "$1" in
 install)
     shift
     for f in "$@"; do
         case "$f" in
-        chrisjenx/tap/pooltime) cp "$F/pooltime-stub" "$bin/pooltime"; chmod +x "$bin/pooltime"; touch "$F/brewed-pooltime" ;;
-        gh) printf '#!/bin/sh\n[ "$1 $2" = "auth status" ] && [ -f "$HOME/.fake/gh-auth" ]\n' > "$bin/gh"; chmod +x "$bin/gh" ;;
-        bitwarden-cli) printf '#!/bin/sh\n' > "$bin/bw"; chmod +x "$bin/bw" ;;
-        *) printf '#!/bin/sh\n' > "$bin/$f"; chmod +x "$bin/$f" ;;
+        chrisjenx/tap/pooltime) stub pooltime < "$F/pooltime-stub"; touch "$F/brewed-pooltime" ;;
+        gh) echo '[ "$1 $2" = "auth status" ] && [ -f "$HOME/.fake/gh-auth" ]' | stub gh ;;
+        bitwarden-cli) stub bw < /dev/null ;;
+        *) stub "$f" < /dev/null ;;
         esac
     done
     ;;
@@ -357,9 +359,10 @@ impl Sandbox {
         let host = root.join("host");
         host_tools(&host);
         for (name, body) in STUBS {
-            write_exec(&stubs.join(name), &format!("#!/bin/sh\n{body}\n"));
+            crate::test_scripts::script(&stubs.join(name), &format!("#!/bin/sh\n{body}\n"));
         }
         std::fs::write(home.join(".fake/pooltime-stub"), POOLTIME_STUB).unwrap();
+        crate::test_scripts::launcher(&home.join(".fake/launcher"), "/bin/sh");
         // What the user types at the terminal: y to the sudo question (and, being a line, what
         // the stub pooltime takes for a terminal).
         let tty = root.join("tty");
@@ -396,19 +399,19 @@ impl Sandbox {
     }
 
     fn with_brew(&self) {
-        write_exec(&self.home.join("brew/bin/brew"), BREW_STUB);
+        crate::test_scripts::script(&self.home.join("brew/bin/brew"), BREW_STUB);
     }
 
     /// pooltime already installed (from Homebrew).
     fn with_pooltime(&self) {
         let bin = self.home.join("brew/bin/pooltime");
-        write_exec(&bin, POOLTIME_STUB);
+        crate::test_scripts::script(&bin, POOLTIME_STUB);
         self.flag("brewed-pooltime");
     }
 
     fn with_claude(&self) {
         std::fs::create_dir_all(self.home.join(".local/bin")).unwrap();
-        write_exec(
+        crate::test_scripts::script(
             &self.home.join(".local/bin/claude"),
             "#!/bin/sh\necho 2.1.0\n",
         );
@@ -657,7 +660,7 @@ fn a_one_liner_that_cannot_fetch_fails_saying_why() {
         let dir = tempfile::tempdir().unwrap();
         let curl = dir.path().join("curl");
         // A real curl prints its `curl: (22) …` line only without -s (or with -S).
-        write_exec(
+        crate::test_scripts::script(
             &curl,
             &format!(
                 "#!/bin/sh
@@ -948,7 +951,7 @@ fn shell_profiles_are_left_alone_when_nothing_went_into_local_bin() {
     sb.with_brew();
     sb.with_pooltime();
     std::fs::create_dir_all(sb.home.join("brew/bin")).unwrap();
-    write_exec(&sb.home.join("brew/bin/claude"), "#!/bin/sh\necho 2.1.0\n");
+    crate::test_scripts::script(&sb.home.join("brew/bin/claude"), "#!/bin/sh\necho 2.1.0\n");
     let (status, out) = sb.run(&opts());
     assert_eq!(status, 0, "{out}");
     assert!(!sb.home.join(".profile").exists(), "{out}");

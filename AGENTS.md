@@ -19,6 +19,12 @@ cargo build --profile debugging               # full debug info for a debugger (
 cargo run -q -p pooltime --bin pooltime -- --help
 ```
 
+On a Mac that others work on too, run only the tests your change touches (`cargo test <module>::`) and
+leave the whole suite to CI. `scripts/test-runner.sh`, which `cargo test` starts test programs
+through, gives local runs low priority. A test that starts a script makes it with
+`script()` (`tests/support/scripts.rs`; `crate::test_scripts` in unit tests): macOS checks each newly
+written executable for about 0.6 s, one at a time for the whole machine.
+
 Rust stable, edition 2021. Workspace members: the `pooltime` crate (`src/`, lib + bin),
 `harness/` and, under `crates/`, `pooltime-plugin` (the plugin protocol), `pooltime-plugin-slack` and
 `pooltime-release-sign`.
@@ -28,7 +34,7 @@ Rust stable, edition 2021. Workspace members: the `pooltime` crate (`src/`, lib 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test <module>::                         # what the change touches; CI runs the whole suite
 scripts/check-docs.sh                         # doc blocks tagged `sh run`, subcommands, links and anchors, config keys
 scripts/check-private-info.sh --staged        # no private IPs, home paths, emails, keys or private terms in added lines
 ```

@@ -1191,9 +1191,7 @@ mod tests {
              exit 1\n",
             d = dir.display()
         );
-        std::fs::write(&bin, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_scripts::script(&bin, script);
         bin
     }
 

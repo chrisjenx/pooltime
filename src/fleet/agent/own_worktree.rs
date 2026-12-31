@@ -246,7 +246,7 @@ fn about_git(name: &OsStr) -> bool {
 mod tests {
     use super::super::config::OwnWorktrees;
     use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
 
     /// A project with worktrees, a session in one of them, and an agent's settings.
     struct Rig {
@@ -316,8 +316,7 @@ mod tests {
         /// A script in git's place.
         fn fake_git(&self, script: &str) -> PathBuf {
             let at = self.root.path().join("fake-git");
-            std::fs::write(&at, format!("#!/bin/sh\n{script}\n")).unwrap();
-            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_scripts::script(&at, format!("#!/bin/sh\n{script}\n"));
             at
         }
 

@@ -1166,16 +1166,13 @@ fn use_remote_over_ssh_never_shows_the_key() {
     std::fs::create_dir_all(&bin).unwrap();
     let args = laptop.dir.path().join("ssh-args");
     let script = bin.join("ssh");
-    std::fs::write(
+    crate::support::scripts::script(
         &script,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho {key}\n",
             args.display()
         ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let url = format!("http://127.0.0.1:{}", host.port);
     let mut c = laptop.command(&["pool", "use-remote", &url, "--ssh", "pool-host"]);
     let path = format!(
