@@ -439,7 +439,8 @@ pub fn report(store: &Store, now: OffsetDateTime, range: Range) -> anyhow::Resul
 pub struct ClientQuota {
     /// Everything the pool's accounts used; `None` when none was sampled rising in the window.
     pub pool: Option<f64>,
-    /// Each client's part, in the order asked for; all `None` when `pool` is.
+    /// Each client's part, in the order asked for; `None` when `pool` is, or when none of the
+    /// accounts that served it was sampled rising.
     pub clients: Vec<Option<f64>>,
 }
 
@@ -492,7 +493,13 @@ pub fn client_quota(
             ClientQuota {
                 pool: split.known.then(|| consumed.values().sum()),
                 clients: (0..clients.len())
-                    .map(|i| split.estimate(by_client.get(&i).unwrap_or(&none)))
+                    .map(|i| {
+                        let used = by_client.get(&i).unwrap_or(&none);
+                        // Served only by accounts not measured: unknown, not nothing.
+                        let weighs = used.values().any(|w| *w > 0.0);
+                        let measured = used.keys().any(|a| consumed.contains_key(a));
+                        split.estimate(used).filter(|_| measured || !weighs)
+                    })
                     .collect(),
             }
         })
@@ -789,6 +796,7 @@ mod tests {
                 ("b", NOW - 3 * DAY, None, 20),
                 ("c", NOW - 60, Some("key:ci"), 10),
                 ("d", NOW - 50, Some("key:gone"), 30),
+                ("e", NOW - 40, Some("key:other"), 500),
             ] {
                 let row = RequestRow {
                     id: id.into(),
@@ -801,7 +809,7 @@ mod tests {
                 };
                 let attempt = AttemptRow {
                     n: 1,
-                    account: "acct-a".into(),
+                    account: if id == "e" { "acct-b" } else { "acct-a" }.into(),
                     provider: "anthropic".into(),
                     outcome: "completed".into(),
                     ..AttemptRow::default()
@@ -815,6 +823,7 @@ mod tests {
         let clients = [
             ("key:ci".to_string(), NOW - 3 * DAY),
             ("key:new".to_string(), NOW),
+            ("key:other".to_string(), 0),
         ];
         let q = client_quota(&store, NOW, &clients, &[NOW - DAY, NOW - 7 * DAY]).unwrap();
         let near = |got: Option<f64>, want: f64| {
@@ -825,6 +834,7 @@ mod tests {
         near(q[1].pool, 0.6);
         near(q[1].clients[0], 0.6 * 20.0 / 80.0);
         near(q[1].clients[1], 0.0);
+        assert_eq!(q[1].clients[2], None, "only on acct-b, never measured");
         // Nothing sampled in the window: unknown.
         let q = client_quota(&store, NOW, &clients, &[NOW + 1]).unwrap();
         assert_eq!((q[0].pool, q[0].clients[0]), (None, None));

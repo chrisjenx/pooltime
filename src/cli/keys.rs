@@ -155,17 +155,13 @@ fn ago(v: &Value, now: OffsetDateTime) -> Option<String> {
 /// The dashboard rounds the same way (`subPct` in `web/app.js`).
 fn sub_pct(est: f64) -> String {
     let p = est * 100.0;
-    let s = match p {
+    let scale = match p {
         ..0.005 => return "<0.01%".to_string(),
-        ..1.0 => format!("{p:.2}"),
-        ..10.0 => format!("{p:.1}"),
-        _ => format!("{p:.0}"),
+        ..1.0 => 100.0,
+        ..10.0 => 10.0,
+        _ => 1.0,
     };
-    let s = match s.contains('.') {
-        true => s.trim_end_matches('0').trim_end_matches('.'),
-        false => &s,
-    };
-    format!("{s}%")
+    format!("{}%", (p * scale).round() / scale)
 }
 
 const WEEK: time::Duration = time::Duration::days(7);
@@ -204,7 +200,10 @@ fn table(v: &Value, now: OffsetDateTime) -> String {
             n("last_24h", "errors"),
             n("last_7d", "requests"),
             n("last_7d", "errors"),
-            n("last_7d", "sessions"),
+            // A pool from before 1.87 does not count them.
+            k["last_7d"]["sessions"]
+                .as_i64()
+                .map_or("-".to_string(), |s| s.to_string()),
             sub,
             k["created_at"]
                 .as_str()
@@ -291,6 +290,9 @@ mod tests {
             (0.004, "0.4%"),
             (0.03, "3%"),
             (0.0144, "1.4%"),
+            (0.0125, "1.3%"),
+            (0.00125, "0.13%"),
+            (0.0999, "10%"),
             (0.118, "12%"),
             (0.2, "20%"),
             (1.0, "100%"),
