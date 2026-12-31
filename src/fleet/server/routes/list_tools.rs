@@ -122,7 +122,7 @@ pub(super) fn tools() -> Vec<Value> {
         "additionalProperties": false,
     });
     let mut asks_leave = areas.clone();
-    asks_leave["description"] = json!("What a yes lets you do: every area that falls under, each with the lowest level that would let you do it without asking ({\"merge\": \"some\"} for a fix). Goes with `yes`. {} when it asks leave for nothing. Can be left out only with `stage`");
+    asks_leave["description"] = json!("What a yes lets you do: every area that falls under, each with the lowest level that would let you do it without asking ({\"merge\": \"some\"} for a fix). Goes with `yes`. {} when it asks leave for nothing. Can be left out only with a `stage` that has an area");
     let area = json!({ "type": "string", "enum": Area::ALL.map(Area::id) });
     let mut add = new_schema("What is to be done");
     add["answer"] = json!({ "type": "string", "description": "The question (Q7) whose answer it comes from: then it is the user's" });
@@ -854,6 +854,7 @@ fn stages(l: &Whole) -> Option<String> {
             Group::Waiting => about.push("until somebody is on it".into()),
             Group::Moving | Group::Done => {}
         }
+        about.extend(s.area.map(|a| format!("area {}", a.id())));
         about.extend(s.check.as_ref().map(|c| format!("check {c}")));
         if !s.kinds.is_empty() {
             about.push(format!("only {}", s.kinds.join(", ")));
@@ -1360,7 +1361,7 @@ mod tests {
             .contains("list_ask"));
 
         let ask = json!({"text": "Green like this?", "kind": "look", "request": "R1",
-            "options": [{"label": "Yes"}, {"label": "No"}], "stage": "your look", "yes": 1,
+            "options": [{"label": "Yes"}, {"label": "No"}], "stage": "your look", "yes": 1, "areas": {},
             "pictures": [{"path": "/w/shed.png"}]});
         assert!(rig.tool("list_ask", ask).await.unwrap().contains("Q1"));
         let q = rig.view("GET", "/ID", json!(null)).await.1["questions"]["Q1"].clone();

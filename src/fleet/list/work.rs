@@ -792,7 +792,7 @@ impl Whole {
         }
         let areas = match &a.areas {
             Some(areas) => named_areas(areas)?,
-            None if stage.is_some() => BTreeMap::new(),
+            None if stage.as_deref().is_some_and(|s| self.has_area(s)) => BTreeMap::new(),
             None => {
                 return refuse(
                     "say in `areas` what a yes lets you do, such as {\"merge\": \"some\"}, or {} when it asks \
@@ -845,6 +845,11 @@ impl Whole {
         self.last.question += 1;
         self.questions.insert(self.last.question, question);
         Ok(self.last.question)
+    }
+
+    fn has_area(&self, stage: &str) -> bool {
+        let mut all = self.about.stages.iter();
+        all.any(|s| s.name == stage && s.area.is_some())
     }
 
     /// Take a question back that is none any more.

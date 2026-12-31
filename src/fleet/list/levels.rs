@@ -1326,6 +1326,8 @@ impl Whole {
             return refuse("name every area that it falls under, in `areas`");
         }
         let request = match d.request.as_deref().and_then(some) {
+            // Clearing away comes after closing.
+            Some(r) if d.stage.as_deref().and_then(some).is_none() => Some(self.request(r)?),
             Some(r) => Some(self.open_request(r)?.0),
             None => None,
         };
@@ -1406,7 +1408,7 @@ impl Whole {
             return refuse(format!("D{n} was announced too long ago: announce it anew"));
         }
         let d = d.clone();
-        if let Some(r) = d.request {
+        if let Some(r) = d.request.filter(|_| d.stage.is_some()) {
             self.open_request(&format!("R{r}"))?;
         }
         self.may(&d, now)?;
@@ -1630,7 +1632,6 @@ impl Whole {
         // A yes about a part, or about something else, says nothing of the whole.
         let about = |r: Option<u64>| {
             r == no.request
-                || r.is_some() && r == whole(no.request)
                 || r.is_some() && r == on && (no.request.is_none() || whole(on) == no.request)
                 || r.is_none() && on.is_none()
         };
@@ -1657,7 +1658,10 @@ impl Whole {
     fn may_about(&self, d: &Decision) -> Done {
         for no in self.noes(d.request) {
             let shared = d.areas.iter().filter(|(a, _)| no.areas.contains_key(a));
-            let shared: BTreeMap<Area, Level> = shared.map(|(a, l)| (*a, *l)).collect();
+            let shared: BTreeMap<Area, Level> = match no.any {
+                true => d.areas.clone(),
+                false => shared.map(|(a, l)| (*a, *l)).collect(),
+            };
             let stage = no.stage.is_some() && no.stage == d.stage.as_deref();
             let about = no.any || stage || !shared.is_empty();
             if !about || self.lifted(&no, d.request, &shared, d.stage.as_deref()) {
@@ -1698,15 +1702,37 @@ impl Whole {
             .map(|no| no.name)
     }
 
-    /// The noes that hold and that nothing else on the list keeps: those about no request, and what
-    /// was taken back about an open one.
+    /// What the owner said that is kept as long as it counts: each no about an open request or about
+    /// none, and each yes that such a no gave way to.
     pub(super) fn standing(&self) -> Vec<String> {
         let open = |r: Option<u64>| {
             r.is_none_or(|r| self.requests.get(&r).is_some_and(|r| r.closed_at.is_none()))
         };
         let noes = self.noes(None).into_iter().filter(|no| open(no.request));
-        let holds = noes.filter(|no| !self.lifted(no, no.request, no.areas, no.stage));
-        holds.map(|no| no.name).collect()
+        // For its own request a raise lifts none.
+        let noes: Vec<_> = noes
+            .map(|no| No {
+                bears: match no.request {
+                    Some(_) => Bears::Surely,
+                    None => Bears::Maybe,
+                },
+                ..no
+            })
+            .collect();
+        let gave_way = |q: &Question| {
+            let shares = |no: &No<'_>| {
+                let same = no.stage.is_some() && no.stage == q.stage.as_deref();
+                same || no.areas.keys().any(|a| q.areas.contains_key(a))
+            };
+            let at = q.answer.as_ref().map_or(0, |a| a.at);
+            yes(q) && noes.iter().any(|no| no.at < at && shares(no))
+        };
+        let yeses = self.questions.iter().filter(|(_, q)| gave_way(q));
+        let yeses = yeses.map(|(n, _)| format!("Q{n}"));
+        let holds = noes
+            .iter()
+            .filter(|no| !self.lifted(no, no.request, no.areas, no.stage));
+        holds.map(|no| no.name.clone()).chain(yeses).collect()
     }
 
     /// Request `n` is closed: nothing that is announced about it is done any more.
@@ -2580,6 +2606,14 @@ mod tests {
             let got = l.decide(merge_of(on.clone()), 30);
             assert_eq!(got.is_err(), holds, "yes to {yes}, then {on}: {got:?}");
         }
+        // Joining what they said yes to brings none.
+        let mut l = after(json!("R2"), json!({}), false);
+        let join = super::super::work::Set {
+            part_of: Some("R2".into()),
+            ..Default::default()
+        };
+        l.set("R1", join, None, 25).unwrap();
+        refused(l.decide(merge_of(json!("R1")), 30), "that holds");
         // A yes to less than what is decided.
         let mut l = after(json!("R1"), json!({}), false);
         let all = decide(json!({"areas": {"merge": "all"}, "request": "R1"}));
@@ -2608,7 +2642,37 @@ mod tests {
             }
             let d = json!({"areas": {"merge": "some"}, "request": "R1", "stage": "new your merge"});
             refused(l.decide(decide(d), 20), "that holds");
+            ask_about(&mut l, json!("R1"), json!({}), Some(1), 30);
+            l.decide(merge_of(json!("R1")), 40).unwrap();
         }
+    }
+
+    #[test]
+    fn a_question_about_a_stage_of_no_area_names_what_it_is_about() {
+        let mut l = list();
+        let ask = |stage: &str| -> Ask {
+            let a = json!({"text": "Fine?", "kind": "x", "request": "R1", "stage": stage,
+                "options": [{"label": "Yes"}], "yes": 1});
+            serde_json::from_value(a).unwrap()
+        };
+        refused(l.ask(ask("your look"), 1), "say in `areas`");
+        let q = l.ask(ask("your merge"), 1).unwrap();
+        assert_eq!(l.questions[&q].areas[&Area::Merge], Level::Some);
+    }
+
+    /// Cleaning up comes after closing, and a no about one request is none about another.
+    #[test]
+    fn what_is_closed_can_be_cleared_away() {
+        let mut l = list();
+        let more = json!({"areas": {"cleanup": "some"}});
+        ask_about(&mut l, json!("R1"), more, Some(2), 10);
+        l.requests.get_mut(&2).unwrap().closed_at = Some(12);
+        let clear = |r: Value| decide(json!({"areas": {"cleanup": "some"}, "request": r}));
+        refused(l.decide(clear(json!(null)), 20), "name its `request`");
+        refused(l.decide(clear(json!("R1")), 20), "that holds");
+        l.decide(clear(json!("R2")), 20).unwrap();
+        l.requests.get_mut(&1).unwrap().closed_at = Some(30);
+        refused(l.decide(clear(json!("R1")), 31), "that holds");
     }
 
     #[test]
@@ -2641,8 +2705,40 @@ mod tests {
             l.forget(later + long, DAY, DAY).decisions.is_empty(),
             "it holds"
         );
+        at(&mut l, Area::Merge, Level::All, later + long);
+        assert!(
+            l.forget(later + 2 * long, DAY, DAY).decisions.is_empty(),
+            "a raise is no yes to R1"
+        );
+        refused(
+            l.decide(merge_of(json!("R1")), later + 2 * long),
+            "that holds",
+        );
         l.requests.get_mut(&1).unwrap().closed_at = Some(later + long);
         assert_eq!(l.forget(later + long + 1, long, DAY).decisions, [1]);
+    }
+
+    /// The yes that a no gave way to is there as long as the no.
+    #[test]
+    fn a_no_doesnt_come_back() {
+        let mut l = list();
+        at(&mut l, Area::Merge, Level::All, 5);
+        l.decide(decide(json!({"areas": {"merge": "all"}})), 10)
+            .unwrap();
+        l.undo(1, 20).unwrap();
+        l.tell(21);
+        let all = json!({"areas": {"merge": "all"}});
+        ask_about(&mut l, json!(null), all, Some(1), 30);
+        l.tell(32);
+        for days in [31, 60, 89, 91, 130, 200] {
+            l.forget(days * DAY, 90 * DAY, 30 * DAY);
+            let d = json!({"areas": {"merge": "some"}, "what": format!("day {days}")});
+            l.decide(decide(d), days * DAY).unwrap();
+        }
+        assert!(
+            l.questions.is_empty() && !l.decisions.contains_key(&1),
+            "both go in the end"
+        );
     }
 
     #[test]

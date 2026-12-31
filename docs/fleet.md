@@ -3399,7 +3399,7 @@ deed, not the deed itself**, so every decision is on the list with its areas for
 
 **Your no holds**, whatever the level is. A question says what a yes to it lets the assistant do (`areas`). What you were asked and
 haven't said yes to, also when the question was taken back, and what you took back, it can't decide for that request, its parts and what it is a part of,
-until you press yes to a question about the same that goes as far. A decision that names no request is refused as long as any no in its area holds. A no to a question that
+until you press yes to a question about the same request that goes as far. A decision that names no request is refused as long as any no in its area holds. A no to a question that
 named no request counts for all of its area, until you say yes to such a question or raise the level; for one request your yes about that is enough.
 
 **Up only by you.** Levels, rules, stages and checks change by a request with the token of a view or admin you joined, and by nothing the
