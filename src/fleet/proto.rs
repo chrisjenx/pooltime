@@ -141,6 +141,9 @@ pub mod capability {
     pub const OWNER_WORDS: &str = "owner_words";
     /// Asks GitHub about a project's open pull requests ([`super::Command::Pulls`]).
     pub const PULLS: &str = "pulls";
+    /// Runs the checks of an assistant's list: says how each link stands ([`super::Pulls::links`]), and
+    /// runs a script that the owner approved ([`super::Command::RunCheck`]).
+    pub const LIST_CHECKS: &str = "list_checks";
     /// Takes Allow or Deny for a permission prompt ([`super::Command::AnswerPrompt`]) where Claude
     /// Code's hook waits beside it ([`super::SessionInfo::prompt_hooks`]), and says what it asks
     /// ([`super::Command::Prompts`]); listed while the agent listens for the hooks. (1.77's
@@ -748,6 +751,40 @@ pub struct Pulls {
     /// When the project's latest release came out, in Unix milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub released_at: Option<u64>,
+    /// How each of the links asked about stands. `None` from agents without
+    /// [`capability::LIST_CHECKS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub links: Option<BTreeMap<String, Linked>>,
+}
+
+/// How a pull request or an issue stands.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Linked {
+    /// It is a pull request, whatever its address says.
+    pub pull: bool,
+    /// `open`, `merged` or `closed`; empty when it can't be seen.
+    pub state: String,
+    /// For a pull request, the checks of its last commit: `green`, `red`, `running` or `none`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub checks: String,
+    /// For a merged one that this was asked about: the newest release of its project, if it is in there;
+    /// empty when that could not be told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+}
+
+/// What an approved script said ([`Command::RunCheck`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckSaid {
+    /// The run it answers for.
+    pub run: String,
+    /// SHA-256 of what was run.
+    pub digest: String,
+    /// `passed`, `not yet` or `unknown`.
+    pub said: String,
+    pub why: String,
 }
 
 /// An open pull request.
@@ -3283,8 +3320,29 @@ pub enum Command {
         project: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         links: Vec<String>,
+        /// Those of `links` for which it is also asked whether they are in their project's newest
+        /// release; agents without [`capability::LIST_CHECKS`] ignore it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        released: Vec<String>,
         /// The profile whose GitHub sign-in is used where the machine has none.
         profile: String,
+    },
+    /// Run a script that the owner approved for a check of an assistant's list, in the checkout of
+    /// `project`, and answer what it says ([`CheckSaid`]).
+    RunCheck {
+        /// Names this one run; the answer repeats it.
+        run: String,
+        /// `owner/repo`, or a folder in it.
+        project: String,
+        /// The profile whose GitHub sign-in the script gets.
+        profile: String,
+        script: String,
+        /// SHA-256 of `script`, as the owner approved it. Anything else isn't run.
+        digest: String,
+        /// The request (`R12`) and what it links: handed over as they are, never as a part of the script.
+        request: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        links: Vec<String>,
     },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn
@@ -3617,6 +3675,7 @@ impl Command {
                 Some(capability::PROMPT_ANSWERS)
             }
             Command::Pulls { .. } => Some(capability::PULLS),
+            Command::RunCheck { .. } => Some(capability::LIST_CHECKS),
             Command::SetModel { .. } => Some(capability::SESSION_MODEL),
             Command::Tune { .. } => Some(capability::TUNE),
             Command::Respawn { .. } => Some(capability::RESPAWN),
@@ -3704,6 +3763,9 @@ pub struct CommandResult {
     /// [`Command::Pulls`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pulls: Option<Pulls>,
+    /// [`Command::RunCheck`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckSaid>,
     /// [`Command::Transcript`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<super::transcript::TranscriptPage>,

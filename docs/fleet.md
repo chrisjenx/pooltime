@@ -3336,7 +3336,7 @@ that runs as your user on a machine with a view could use that view's token:
 |---|---|
 | `GET /fleet/v1/lists` | the lists there are |
 | `POST /fleet/v1/lists` `{profile, project, title}` | makes one |
-| `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), and whether its pooltime is new enough to (`sends_words`) |
+| `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), whether its pooltime is new enough to (`sends_words`), and to run [checks](#checks) (`runs_checks`). `own_checks` are pooltime's four; what a stage's check last said stands in the request's `waiting` |
 | `POST /fleet/v1/lists/{id}` `{title, running, assistant}` | its title, whether its assistant works (`setting_up`, `on`, `paused`, `off`), and the session that is it |
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
 | `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
@@ -3345,6 +3345,7 @@ that runs as your user on a machine with a view could use that view's token:
 | `POST /fleet/v1/lists/{id}/levels` `{area, level, from, does, limit}` | how much it decides in an [area](#how-much-an-assistant-decides). To raise one, `from` (the level it is at) and `does` (what the new one lets it do) have to be what the list's `areas` says |
 | `POST /fleet/v1/lists/{id}/rules` `{area, text}` | a rule in your own words |
 | `POST /fleet/v1/lists/{id}/rules/{L1}/end` | a rule holds no longer |
+| `POST /fleet/v1/lists/{id}/checks/end` `{name}` | a script you approved runs no longer |
 | `POST /fleet/v1/lists/{id}/decisions/{D4}/undo` | takes back what it decided, or says no to what it announced |
 | `POST /fleet/v1/lists/{id}/left` `{at, seen}` | you left the page: when, by the server's clock, and which of your messages (`["M3"]`) were in view with what became of them |
 | `DELETE /fleet/v1/lists/{id}` | deletes it with all that is on it |
@@ -3411,6 +3412,48 @@ rule says how to decide; it lifts no level. Only stages about looks, starting wo
 **Down by itself.** The assistant may lower a level at any time. When you take a decision back, its areas go below the level it took, and a rule the
 assistant had proposed for it ends. The same when you choose against its pick in something it could have decided, unless you set the level since.
 What it had announced on a level that is lowered is off, and so is what it didn't do within 7 days after the 24 hours.
+
+### Checks
+
+A stage can name a check (`check`). Then that alone passes it: no session's word does, and no check of a later stage. A stage of yours takes none, nor does one that waits for
+somebody to begin. The assistant proposes which stage goes by which check (`list_propose`), and it holds once you said yes. What sessions
+said of that stage before counts no more; a yes of yours does.
+
+Four are pooltime's own. They go by the pull requests and issues that the request links:
+
+| `check` | Passes when |
+|---|---|
+| `pr-merged` | one at least is merged and none is open |
+| `pr-checks` | the checks of each one's last commit are green; skipped ones count as green, none at all doesn't |
+| `issue-closed` | every issue it links is closed |
+| `in-release` | none is open, and each merged one is in the newest release of its project: the merge is the release's commit or one before it |
+
+A pull request that was closed without a merge is left out as long as there is another. The links are the assistant's to set, so each pass names what it went by (`#7 merged`), those of other projects first.
+What passed this way is taken back when GitHub says otherwise while the request is open: a check that turns red, an issue that is
+opened again, a second pull request. GitHub is asked in the same call as for [what stands still](#news-and-how-an-assistant-is-woken), every ten minutes while a stage waits for one of these, and an hour after a call that failed.
+
+A request with parts goes past such a stage with one of its parts, unless it links something itself that the check is about, by its address (`/pull/` or `/issues/`): then that is looked at. A part that
+was dropped counts for nothing.
+
+Whatever a check said is for the links that it saw: when those change, it has to say it anew. Nor can a request change to a kind that doesn't go through a stage with a check.
+
+**Scripts** tell the rest, such as whether a site is live. The assistant proposes one with all of its text, and nothing of it runs before your yes. From
+then on just that text runs, and only for a stage that names it:
+
+- The server keeps its SHA-256 and compares it before each run, and so does the machine. Another text of that name needs another yes, and until then the old one runs.
+- A machine that is up and has the project runs it, the one you work at only when no other has it, in the project's checkout as it is there. The text goes straight to
+  `/bin/sh`, `bash` or `python3` (its first line says which), not through a file, and what the request links is handed over beside it, as arguments and as JSON on standard input, never as a part of it.
+- It has a minute. After that, and when it ends, whatever it started is ended too, unless that made itself independent.
+- It prints one line: `passed`, `not yet` or `unknown`, and after a colon or a tab why. Anything else, an error or no answer passes nothing.
+- An answer counts for that one run, and only if the list still waits for just that: not once the stages, the links or the script changed, nor while the list is paused. A pass ends too when the request's links or the script change: then it runs anew.
+- It gets every link of the request or doesn't run: each has to be a whole one (`https://…`).
+- It runs once no stage before it, nor one of an open part, waits for you or for another check, every ten minutes, and every hour after it said the same for a day. One at a time for each list.
+
+A program that has a machine's token can answer for a run that this machine was given, as with all that machines report. It is **no sandbox**: a script can do what your user can on that machine, so read it before your yes. It gets the profile's GitHub sign-in (`GH_TOKEN`), but not the rest of the agent's
+environment. A file of the checkout that it starts is not a part of what you approved, and sessions can change that. `POST …/checks/end` takes a script back;
+a stage that names it then waits until you approve one of that name or other stages.
+
+Why a stage still waits stands on the request, also when nothing can look: no machine that is up has the project, or its pooltime is too old. Checks run only while the list is `on`.
 
 ### What the assistant can do
 
@@ -3533,7 +3576,7 @@ It is left out while
 - a bot makes releases with it (branches `release-please--…` and `changeset-release/…`);
 - the assistant left it as it is on purpose (`list_leave`, with the reason), until somebody does something on it.
 
-GitHub is asked once an hour for each list that is `on`, with one call for all of it, also for what the requests wait for. The server has a machine do it
+GitHub is asked once an hour for each list that is `on` (every ten minutes while a stage waits for one of [pooltime's own checks](#checks)), with one call for all of it, also for what the requests wait for. The server has a machine do it
 that has the project and a pooltime that can (`gh api graphql`, with its own sign-in or the profile's), another one each time. A call that fails waits an hour too, and
 what was said more than three hours ago tells of nothing. Up to 100 open pull requests are looked at, those that stood longest first; 25 where
 GitHub gives up on that many, which is a second call. Only

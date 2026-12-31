@@ -9,6 +9,7 @@
 //! back as they were. A list with a value it doesn't know (a new [`Group`], say) it can't read, and
 //! leaves as it is.
 
+pub mod checks;
 pub mod closing;
 pub mod levels;
 pub mod news;
@@ -214,6 +215,9 @@ pub struct Passed {
     pub question: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<u64>,
+    /// For what a check said: what it was about, the links and which check ([`checks::Run::about`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
     /// The assistant decided it for the owner, within what they let it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<u64>,
@@ -289,6 +293,9 @@ pub struct Request {
     /// What passed, by the name of the stage.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub passed: BTreeMap<String, Passed>,
+    /// Why a stage that a check passes hasn't yet, by its name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiting: BTreeMap<String, checks::Waits>,
     /// The stages of the owner's that their last answer was no yes to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turned_down: Vec<String>,
@@ -586,21 +593,15 @@ fn stages_for<'a>(stages: &'a [Stage], kind: Option<&str>) -> Vec<&'a Stage> {
 ///
 /// What only leads up to a later stage goes with it: a merged change isn't being built any more, and
 /// one that a session was on, or that is a part of, doesn't wait to be begun. The owner's own stage
-/// never goes that way, and one with a check only by what another check says.
+/// never goes that way, nor does one with a check: only its own check tells.
 fn left<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
     let its = stages_for(stages, r.kind.as_deref());
-    let far = |checked: bool| {
-        its.iter().rposition(|s| {
-            let p = r.passed.get(&s.name);
-            p.is_some_and(|p| !checked || p.by == By::Check)
-        })
-    };
-    let (said, checked) = (far(false), far(true));
+    let far = its.iter().rposition(|s| r.passed.contains_key(&s.name));
     let begun = |r: &Request| r.begun_at.is_some() || !r.who.is_empty() || !r.passed.is_empty();
     let begun = begun(r) || parts.iter().any(|p| begun(p) || p.closed_at.is_some());
     let open = |(n, s): &(usize, &Stage)| {
-        let far = if s.check.is_some() { checked } else { said };
-        let behind = far.is_some_and(|far| *n < far) && s.group != Group::Yours;
+        let goes_along = s.group != Group::Yours && s.check.is_none();
+        let behind = goes_along && far.is_some_and(|far| *n < far);
         let waits = s.group == Group::Waiting && begun;
         !(r.passed.contains_key(&s.name) || behind || waits)
     };
@@ -614,10 +615,15 @@ fn left<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Sta
 
 /// What is left of `r` itself. What one of its parts got past, it did for the whole, unless a session
 /// is or was on the whole too: then that has work of its own. Nor does a yes to a part outweigh the
-/// owner's no to the whole.
+/// owner's no to the whole; and where the whole links something that a check is about, that check tells.
 fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
+    let looked_at = |s: &Stage| {
+        let check = s.check.as_deref();
+        check.is_some_and(|c| r.links.iter().any(|l| checks::is_about(c, l)))
+    };
     let past = |s: &Stage| {
-        parts.iter().any(|p| {
+        // One that was dropped got nowhere.
+        parts.iter().filter(|p| !p.dropped).any(|p| {
             let named = |x: &&Stage| x.name == s.name;
             stages_for(stages, p.kind.as_deref()).iter().any(named)
                 && !left(stages, p, &[]).iter().any(named)
@@ -625,7 +631,7 @@ fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a 
     };
     let mut own = left(stages, r, parts);
     let worked = r.begun_at.is_some() || !r.who.is_empty();
-    own.retain(|s| worked || r.turned_down.contains(&s.name) || !past(s));
+    own.retain(|s| worked || r.turned_down.contains(&s.name) || looked_at(s) || !past(s));
     own
 }
 
@@ -689,6 +695,7 @@ mod tests {
                 at: 1,
                 question: None,
                 message: None,
+                about: None,
                 decision: None,
                 more: Map::new(),
             };
@@ -710,6 +717,7 @@ mod tests {
             line_at: None,
             next: None,
             passed: passed.iter().map(by).collect(),
+            waiting: BTreeMap::new(),
             turned_down: Vec::new(),
             closed_at: None,
             dropped: false,
@@ -773,15 +781,14 @@ mod tests {
         assert_eq!(at(&merged, &[&new]), "building", "a new part");
     }
 
-    /// What a session says of a later stage says nothing about a check before it.
+    /// Whatever passed a later stage says nothing about a check before it, another check neither.
     #[test]
     fn a_word_takes_no_check_along() {
         let mut all = stages();
         all[3].check = Some("pr-merged".into());
         let mut r = request(&["building", "your look", "out"]);
         let at = |r: &Request| stands_at(&all, r, &[]).map(|s| s.name.clone());
-        assert_eq!(at(&r), None, "a check of a later one does");
-        for by in [By::Session, By::Words, By::Owner] {
+        for by in [By::Session, By::Words, By::Check, By::Owner] {
             r.passed.get_mut("out").unwrap().by = by;
             assert_eq!(at(&r).as_deref(), Some("merged"), "{by:?}");
         }

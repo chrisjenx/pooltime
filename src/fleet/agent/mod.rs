@@ -2,6 +2,7 @@
 //! commands the server sends.
 
 pub mod adopt;
+pub mod checks;
 pub mod cleanup;
 pub mod clone;
 pub mod colors;

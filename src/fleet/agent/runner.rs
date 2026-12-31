@@ -3658,6 +3658,7 @@ async fn execute(
             | Command::Respawn { .. }
             | Command::Rewind { dry_run: false, .. }
             | Command::FetchUpload { .. }
+            | Command::RunCheck { .. }
     );
     // A file create or read: too small to move off this thread.
     let claim = if once {
@@ -4738,16 +4739,23 @@ async fn handle(
                 ..Default::default()
             })
         }
+        Command::RunCheck { .. } => Ok(CommandResult {
+            ok: true,
+            check: Some(super::checks::run(cfg, profiles, command).await?),
+            ..Default::default()
+        }),
         Command::Pulls {
             project,
             links,
+            released,
             profile,
         } => {
             let dir = profiles.get(profile).map(|p| p.dir.clone());
-            let (project, links) = (project.clone(), links.clone());
+            let (project, links, released) = (project.clone(), links.clone(), released.clone());
             let ask = move || {
                 let signin = dir.and_then(|d| crate::fleet::claude::pr_status::profile_signin(&d));
-                crate::fleet::claude::pulls::ask(Path::new("gh"), &project, &links, signin.as_ref())
+                let gh = Path::new("gh");
+                crate::fleet::claude::pulls::ask(gh, &project, &links, &released, signin.as_ref())
             };
             let pulls = tokio::task::spawn_blocking(ask).await?;
             Ok(CommandResult {
@@ -4866,6 +4874,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Dispatch { .. }
         | Command::ListFiles { .. }
         | Command::Pulls { .. }
+        | Command::RunCheck { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
@@ -4916,6 +4925,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Dispatch { .. }
         | Command::ListFiles { .. }
         | Command::Pulls { .. }
+        | Command::RunCheck { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
@@ -4927,7 +4937,8 @@ fn session_of(command: &Command) -> Option<&str> {
     }
 }
 
-/// Whether the command changes what the next report says about sessions.
+/// Whether the command changes what the next report says about sessions, or an update has to wait for it: a
+/// check's script would go on without its time limit.
 fn changes_sessions(command: &Command) -> bool {
     !matches!(
         command,
@@ -4979,6 +4990,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::TranscriptWatch { .. } => "transcript_watch",
         Command::ListFiles { .. } => "list_files",
         Command::Pulls { .. } => "pulls",
+        Command::RunCheck { .. } => "run_check",
         Command::Rewind { .. } => "rewind",
         Command::RewindPoints { .. } => "rewind_points",
         Command::OpenTunnel { .. } => "open_tunnel",
@@ -5020,7 +5032,7 @@ fn target_of(command: &Command) -> &str {
         Command::Dispatch { repo, .. } => repo,
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
-        Command::Pulls { project, .. } => project,
+        Command::Pulls { project, .. } | Command::RunCheck { project, .. } => project,
         Command::FetchUpload { upload_id, .. } => upload_id,
         Command::MoveStart { session_id, .. }
         | Command::MoveUnpack { session_id, .. }

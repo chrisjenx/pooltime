@@ -277,6 +277,7 @@ impl Whole {
             line_at: None,
             next: None,
             passed: Default::default(),
+            waiting: BTreeMap::new(),
             turned_down: Vec::new(),
             closed_at: None,
             dropped: false,
@@ -440,7 +441,12 @@ impl Whole {
             r.line = short("the line", &l, MAX_LINE)?;
             r.line_at = Some(now);
         }
-        r.links = set.links.unwrap_or_else(|| std::mem::take(&mut r.links));
+        if let Some(links) = set.links.filter(|l| *l != r.links) {
+            r.links = links;
+            // What a check said was of the others, also one that is there no more.
+            r.passed.retain(|_, p| p.by != By::Check);
+            r.waiting.clear();
+        }
         r.kind = kind.unwrap_or_else(|| r.kind.take());
         r.parent = parent.unwrap_or(r.parent);
         if let Some(who) = who {
@@ -463,7 +469,7 @@ impl Whole {
     }
 
     /// Refused when request `n`, once it is of `kind`, would no longer go through a stage that it
-    /// hasn't passed, and that is the owner's or has a check. The first kind it gets says what it is.
+    /// hasn't passed, and that is the owner's, or one that has a check, passed or not. The first kind it gets says what it is.
     fn keeps_their_stages(&self, n: u64, kind: Option<&str>) -> Done {
         let r = &self.requests[&n];
         let then = stages_for(&self.about.stages, kind);
@@ -474,8 +480,11 @@ impl Whole {
         let goes = stages_for(&self.about.stages, r.kind.as_deref())
             .into_iter()
             .filter(|s| s.group == Group::Yours || s.check.is_some())
-            .filter(|s| !r.passed.contains_key(&s.name))
-            .filter(|s| r.kind.is_some() || asked(s))
+            // What a check passed counts for its links, and those may still change.
+            .filter(|s| match r.passed.get(&s.name) {
+                None => r.kind.is_some() || asked(s),
+                Some(p) => s.check.is_some() && p.by == By::Check,
+            })
             .find(|s| !then.iter().any(|t| t.name == s.name));
         match goes {
             Some(s) => refuse(format!(
@@ -694,6 +703,7 @@ impl Whole {
             at: now,
             question,
             message: None,
+            about: None,
             decision: None,
             more: Map::new(),
         };

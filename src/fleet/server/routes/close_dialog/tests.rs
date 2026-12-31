@@ -18,6 +18,7 @@ const CAN: &[&str] = &[
     capability::REPLY,
     capability::DIALOG_ANSWERS,
     capability::CLOSE_DIALOGS,
+    capability::SHOWN_ANSWERS,
 ];
 
 /// Session `a1` on `m1` is the assistant of the list for `o/shop`. On `m2`, `w1` of that project has

@@ -336,6 +336,7 @@ pub(super) fn tools() -> Vec<Value> {
                             "words": { "type": "boolean", "description": "For `yours`: what they write in a message can pass it" },
                             "area": { "type": "string", "enum": Area::ALL.map(Area::id), "description": "For `yours`: the area whose level can let you pass it. Without one only they do" },
                             "kinds": { "type": "array", "items": { "type": "string" }, "description": "The kinds of request it is for; all when left out" },
+                            "check": { "type": "string", "description": "For `moving` and `done`: what alone passes it, instead of your word. By what the request links: `pr-merged`, `pr-checks` (all green), `issue-closed`, `in-release` (merged and in the newest release). Or the name of a script they approved" },
                         },
                         "required": ["name", "group"],
                         "additionalProperties": false,
@@ -346,7 +347,7 @@ pub(super) fn tools() -> Vec<Value> {
                     "properties": {
                         "name": { "type": "string" },
                         "does": { "type": "string", "description": "What it tells, in a line" },
-                        "script": { "type": "string", "description": "All of it. Only just this is ever run" },
+                        "script": { "type": "string", "description": "All of it, first line #!/bin/sh, #!/bin/bash or #!/usr/bin/env python3. Only just this is ever run: about every ten minutes, in the project's checkout on some machine, for a minute at most. Its arguments are the request's links (also on stdin: {\"request\": \"R3\", \"links\": []}). It prints one line: `passed: why`, `not yet: why` or `unknown: why`. It should only look, and start no file of the checkout: sessions change those" },
                     },
                     "required": ["name", "does", "script"],
                     "additionalProperties": false,
@@ -843,6 +844,9 @@ fn line(l: &Whole, n: u64, look: &Look) -> String {
     let _ = write!(out, " · {state}");
     if let (false, Some(at)) = (r.line.is_empty(), r.line_at) {
         let _ = write!(out, " · {} (said {} ago)", r.line, ago(look.now, at));
+    }
+    if let Some(w) = stage.and_then(|s| r.waiting.get(s)) {
+        let _ = write!(out, " · its check, {} ago: {}", ago(look.now, w.at), w.why);
     }
     let who: Vec<_> = r.who.iter().map(|w| w.name.as_str()).collect();
     if !who.is_empty() {

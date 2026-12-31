@@ -1,5 +1,7 @@
-//! What GitHub says of a project's open pull requests, for the assistant that follows them up: one call
-//! for all of it. Only numbers, times and branches: what others wrote there stays there.
+//! What GitHub says of a project's open pull requests, for the assistant that follows them up, and of
+//! what its requests link, for their checks: one call for all of it, and one more when something merged may
+//! be in a release. Only numbers, times, branches and the names of releases: what others wrote there stays
+//! there.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -8,7 +10,7 @@ use serde_json::Value;
 
 use super::pr_status::{ask_gh, failure_reason, FAILED, NOT_SEEN};
 use super::state::parse_iso_ms;
-use crate::fleet::proto::{valid_github_project, OpenPull, Pulls};
+use crate::fleet::proto::{valid_github_project, Linked, OpenPull, Pulls};
 use crate::secrets::Secret;
 
 /// How many links are asked about at most.
@@ -60,7 +62,9 @@ fn query(project: &str, links: &[(String, u64)], page: usize) -> String {
     for (i, (project, n)) in links.iter().enumerate() {
         let _ = write!(
             q,
-            " l{i}:{}{{issueOrPullRequest(number:{n}){{...on Issue{{state}} ...on PullRequest{{state}}}}}}",
+            " l{i}:{}{{latestRelease{{tagName publishedAt}} issueOrPullRequest(number:{n}){{__typename \
+             ...on Issue{{state}} ...on PullRequest{{state mergedAt mergeCommit{{oid}} \
+             commits(last:1){{nodes{{commit{{statusCheckRollup{{state}}}}}}}}}}}}}}",
             repository(project)
         );
     }
@@ -130,14 +134,103 @@ fn read(links: &[String], out: &str, err: &str) -> Result<Pulls, String> {
             .map(|(_, l)| l.clone())
             .collect(),
         released_at: released.and_then(parse_iso_ms),
+        links: Some(
+            (links.iter().enumerate())
+                .map(|(i, l)| {
+                    (
+                        l.clone(),
+                        linked(&data[format!("l{i}")]["issueOrPullRequest"]),
+                    )
+                })
+                .collect(),
+        ),
     })
 }
 
-/// Ask with `gh`. Blocking.
+fn linked(v: &Value) -> Linked {
+    let pull = v["__typename"] == "PullRequest";
+    let state = match v["state"].as_str() {
+        Some("OPEN") => "open",
+        Some("MERGED") => "merged",
+        Some("CLOSED") => "closed",
+        _ => "",
+    };
+    let rollup = &v["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
+    let checks = match rollup.as_str() {
+        _ if !pull => "",
+        None => "none",
+        Some("SUCCESS") => "green",
+        Some("FAILURE" | "ERROR") => "red",
+        // `PENDING`, `EXPECTED`, or something new: not green in any case.
+        Some(_) => "running",
+    };
+    Linked {
+        pull,
+        state: state.into(),
+        checks: checks.into(),
+        release: None,
+    }
+}
+
+/// The name of a tag or commit as it may stand in a query, and before the owner.
+fn plain(name: &str) -> bool {
+    let fine = |c: char| c.is_ascii_alphanumeric() || "._+/@-".contains(c);
+    !name.is_empty() && name.len() <= 60 && name.chars().all(fine)
+}
+
+/// A merged pull request, and the newest release of its project, which came out after the merge.
+struct Merge {
+    link: usize,
+    commit: String,
+    /// `None`: it has a name that can't be asked about.
+    tag: Option<String>,
+}
+
+/// Those of `links` that may be in the newest release, by the answer `data` to [`query`].
+fn merges(data: &Value, links: &[String], released: &[String]) -> Vec<Merge> {
+    let one = |(i, l): (usize, &String)| {
+        let of = &data[format!("l{i}")];
+        let (pr, newest) = (&of["issueOrPullRequest"], &of["latestRelease"]);
+        let at = |v: &Value| v.as_str().and_then(parse_iso_ms);
+        let out = at(&newest["publishedAt"])? >= at(&pr["mergedAt"])?;
+        let (tag, commit) = (
+            newest["tagName"].as_str()?,
+            pr["mergeCommit"]["oid"].as_str()?,
+        );
+        let wanted = released.contains(l) && pr["state"] == "MERGED";
+        (wanted && out && plain(commit)).then(|| Merge {
+            link: i,
+            commit: commit.into(),
+            tag: Some(tag.to_owned()).filter(|t| plain(t)),
+        })
+    };
+    links.iter().enumerate().filter_map(one).collect()
+}
+
+/// Which of `merges` are in that release: their commit is the release's own, or one before it.
+fn compare(items: &[(String, u64)], merges: &[Merge]) -> String {
+    let mut q = String::from("query{");
+    for m in merges {
+        let Some(tag) = &m.tag else { continue };
+        let _ = write!(
+            q,
+            " l{}:{}{{ref(qualifiedName:\"refs/tags/{}\"){{compare(headRef:\"{}\"){{status}}}}}}",
+            m.link,
+            repository(&items[m.link].0),
+            tag,
+            m.commit
+        );
+    }
+    q.push('}');
+    q
+}
+
+/// Ask with `gh`, for `released` also whether they are in a release. Blocking.
 pub fn ask(
     gh: &Path,
     project: &str,
     links: &[String],
+    released: &[String],
     signin: Option<&Secret>,
 ) -> Result<Pulls, String> {
     if !valid_github_project(project) {
@@ -148,13 +241,45 @@ pub fn ask(
     let ask = |page| {
         let q = format!("query={}", query(project, &items, page));
         ask_gh(gh, &["api", "graphql", "-f", &q], signin, |out, err| {
-            read(&links, out, err)
+            let said = read(&links, out, err)?;
+            let v: Value = serde_json::from_str(out).unwrap_or(Value::Null);
+            Ok((said, merges(&v["data"], &links, released)))
         })
     };
-    match ask(PAGES[0]) {
+    let (mut said, merges) = match ask(PAGES[0]) {
         Err(why) if why == FAILED => ask(PAGES[1]),
         said => said,
+    }?;
+    let asks = merges.iter().any(|m| m.tag.is_some());
+    let q = format!("query={}", compare(&items, &merges));
+    let compare = || {
+        ask_gh(gh, &["api", "graphql", "-f", &q], signin, |out, err| {
+            let v: Value = serde_json::from_str(out).unwrap_or(Value::Null);
+            match &v["data"] {
+                // The other sign-in sees all of them, or none does.
+                Value::Object(all) if all.values().any(Value::is_null) => Err(NOT_SEEN.into()),
+                Value::Object(_) => Ok(v["data"].clone()),
+                _ => Err(failure_reason(&format!("{out}\n{err}"))),
+            }
+        })
+    };
+    let found = match asks {
+        true => compare(),
+        false => Err(FAILED.into()),
+    };
+    let all = said.links.as_mut().expect("just read");
+    for m in merges {
+        let of = found.as_ref().map(|d| &d[format!("l{}", m.link)]);
+        let status = of.ok().and_then(|d| d["ref"]["compare"]["status"].as_str());
+        let release = match status {
+            Some("BEHIND" | "IDENTICAL") => m.tag,
+            Some(_) => None,
+            // It could not be told.
+            None => Some(String::new()),
+        };
+        all.entry(links[m.link].clone()).or_default().release = release;
     }
+    Ok(said)
 }
 
 #[cfg(test)]
@@ -205,7 +330,7 @@ mod tests {
             "https://github.com/a\"b/c/pull/1",
         ]
         .map(str::to_owned);
-        let got = ask(&gh, "acme/shop", &links, None).unwrap();
+        let got = ask(&gh, "acme/shop", &links, &[], None).unwrap();
         let ms = |d: u8| parse_iso_ms(&day(d)).unwrap();
         let open: Vec<_> = (got.open.iter())
             .map(|p| (p.number, p.moved_at, p.draft, p.branch.as_deref()))
@@ -222,11 +347,81 @@ mod tests {
         let c = calls(dir.path());
         assert_eq!(c.len(), 1, "{c:?}");
         assert!(c[0]
-            .contains(r#"l1:repository(owner:"acme",name:"other"){issueOrPullRequest(number:4)"#));
+            .contains(r#"l1:repository(owner:"acme",name:"other"){latestRelease{tagName publishedAt} issueOrPullRequest(number:4)"#));
         assert!(!c[0].contains("l3"), "no such name goes into a query");
         let braces = |b: char| c[0].matches(b).count();
         assert_eq!(braces('{'), braces('}'));
         assert!(!c[0].contains("title") && !c[0].contains("body"));
+    }
+
+    #[test]
+    fn it_says_how_each_link_stands_and_whether_it_is_out() {
+        let pr = |state: &str, merged: Option<u8>, checks: &str| {
+            json!({"__typename": "PullRequest", "state": state, "mergedAt": merged.map(day),
+                "mergeCommit": {"oid": "c0ffee"},
+                "commits": {"nodes": [{"commit": {"statusCheckRollup":
+                    if checks.is_empty() { json!(null) } else { json!({"state": checks}) }}}]}})
+        };
+        let of = |v: Value| {
+            json!({"latestRelease": {"tagName": "v2", "publishedAt": day(5)},
+            "issueOrPullRequest": v})
+        };
+        let answer = json!({"data": {
+            "repository": {"latestRelease": null, "pullRequests": {
+                "pageInfo": {"hasNextPage": false}, "nodes": []}},
+            "l0": of(pr("MERGED", Some(3), "SUCCESS")),
+            "l1": of(pr("MERGED", Some(4), "FAILURE")),
+            "l2": of(pr("MERGED", Some(6), "PENDING")),
+            "l3": of(pr("OPEN", None, "")),
+            "l4": of(json!({"__typename": "Issue", "state": "CLOSED"})),
+            "l5": of(json!(null)),
+            "l6": of(pr("MERGED", Some(3), "SUCCESS")),
+        }});
+        let is = |status: &str| json!({"ref": {"compare": {"status": status}}});
+        // `v2` is after the first, and before or beside the second; of the last nothing is said.
+        let second =
+            json!({"data": {"l0": is("BEHIND"), "l1": is("DIVERGED"), "l6": {"ref": null}}});
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            dir.path(),
+            &format!("case \"$*\" in *compare*) echo '{second}';; *) echo '{answer}';; esac"),
+        );
+        let links: Vec<_> = (1..=7)
+            .map(|n| format!("https://github.com/acme/shop/issues/{n}"))
+            .collect();
+        let got = ask(&gh, "acme/shop", &links, &links, None).unwrap().links;
+        let got = got.unwrap();
+        let of = |n: usize| {
+            let l = &got[&links[n]];
+            (
+                l.pull,
+                l.state.as_str(),
+                l.checks.as_str(),
+                l.release.as_deref(),
+            )
+        };
+        assert_eq!(of(0), (true, "merged", "green", Some("v2")));
+        assert_eq!(of(1), (true, "merged", "red", None));
+        assert_eq!(of(2), (true, "merged", "running", None), "merged after it");
+        assert_eq!(of(3), (true, "open", "none", None));
+        assert_eq!(of(4), (false, "closed", "", None));
+        assert_eq!(of(5), (false, "", "", None));
+        assert_eq!(of(6), (true, "merged", "green", Some("")), "not known");
+        let c = calls(dir.path());
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert!(c[1].contains(r#"refs/tags/v2"){compare(headRef:"c0ffee")"#));
+        assert!(!c[1].contains("l2:") && !c[1].contains("l3:"), "{c:?}");
+        // Where no release matters, one call does.
+        ask(&gh, "acme/shop", &links, &[], None).unwrap();
+        assert_eq!(calls(dir.path()).len(), 3);
+        // One whose name can't go into a query can't be told, which is no "not yet".
+        let odd = answer.to_string().replace("\"v2\"", "\"v 2\"");
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(dir.path(), &format!("echo '{odd}'"));
+        let got = ask(&gh, "acme/shop", &links, &links, None).unwrap().links;
+        assert_eq!(got.unwrap()[&links[0]].release.as_deref(), Some(""));
+        assert_eq!(calls(dir.path()).len(), 1);
+        assert!(!plain("v1\"){x}") && !plain("") && plain("app@1.2+b/3"));
     }
 
     #[test]
@@ -241,7 +436,7 @@ mod tests {
             ("echo 'API rate limit exceeded' >&2; exit 1", "rate limited"),
         ] {
             let gh = fake_gh(dir.path(), body);
-            let got = ask(&gh, "acme/shop", &[], None).unwrap_err();
+            let got = ask(&gh, "acme/shop", &[], &[], None).unwrap_err();
             assert!(got.contains(why), "{got}");
         }
         // One that GitHub gives up on is asked again for fewer; a sign-in that can't see it gives way.
@@ -255,11 +450,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let gh = fake_gh(dir.path(), &body);
             let token = Secret::new("not-a-token");
-            assert!(!ask(&gh, "acme/shop", &[], Some(&token)).unwrap().all);
+            assert!(!ask(&gh, "acme/shop", &[], &[], Some(&token)).unwrap().all);
             assert_eq!(calls(dir.path()).len(), 2);
         }
         let gh = Path::new("/nonexistent/gh");
-        assert!(ask(gh, "~/shop", &[], None)
+        assert!(ask(gh, "~/shop", &[], &[], None)
             .unwrap_err()
             .contains("no project"));
     }
