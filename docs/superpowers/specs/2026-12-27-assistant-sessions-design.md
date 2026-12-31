@@ -602,9 +602,9 @@ the set-up's, and one example was replaced; the layout is the approved one. Buil
 | 15 | [A script that wants a yes](assets/assistant-page/15-a-script.png) |
 | 16 | [A long script, or a small window](assets/assistant-page/16-a-long-script.png) |
 | 17 | [When it changed](assets/assistant-page/17-when-it-changed.png) |
-| 18 | [Steps, sessions, a schedule, several at once](assets/assistant-page/18-steps-sessions-schedules.png) |
+| 18 | [Steps, sessions, a schedule](assets/assistant-page/18-steps-sessions-schedules.png) |
 | 19 | [After the yes](assets/assistant-page/19-after-the-yes.png) |
-| 20 | [When there is no yes](assets/assistant-page/20-when-it-does-not-go-through.png) |
+| 20 | [When something is missing](assets/assistant-page/20-when-it-does-not-go-through.png) |
 | 21 | [The same on the phone](assets/assistant-page/21-on-the-phone.png) |
 
 ```
@@ -715,29 +715,50 @@ and their signs are those of the set-up (#658).
 
 ### A script, steps, sessions: what else needs their yes (#349)
 
-**Proposed**, drawn on 31 December: pictures 15 to 21. The owner has seen a longer version and wanted it shorter. This is the shorter one, and waits for their yes. Not built.
+**Decided** (31 December, on pictures): the owner found a first version too long and approved the short one, if it is clear why it asks, what
+the script does, and that an automatic check has read it. Pictures 15 to 21 have these three; what they show beside a script and the edge cases follow
+from the same form. Not built.
 
-It is a change like the one above: same place, sign, frame, choices, 10 seconds and way back. What differs is that there is something to read before a yes.
+It is a change like the one above: same place, sign, frame, choices and way back. What differs is that there is something to read before a yes.
 
-- **The first line says that it would run by itself from now on.** People take it for the permission prompt of one command.
-- **Open, it shows** what the script does, where it runs, its exact words, and that it can do there whatever the owner can. Why, who wrote it
-  and past examples open on a press.
-- **"Nobody checked it"** covers the script and what is said about it: both come from sessions. It never says that a script is safe. The result
-  of an automatic check (#715) would take the place of this line.
+- **The first line says that it would run by itself from now on.** People take it for the permission prompt of one command. Then one line
+  each: why (what goes wrong today), what it does, where it runs, and what the automatic check said. Then the exact words, and that it can do
+  there whatever the owner can. Who wrote it, past examples and what it is given open on a press.
+- **What the automatic check said (#715)** is one of three: it `found nothing dangerous`, it `has a doubt` and which, or nothing has checked it. Never
+  "safe", and never a check that didn't happen: a result counts only for exactly the text shown. "Why" and "what it does" are the words of a
+  session, and the text of a doubt is shown as data.
 - **The yes comes once all of the script was in view**; no is there from the start. A script that doesn't fit is one row and has the whole
   window when opened; the choices are only in the frame. Until then `1` stays in its place, grey, with the reason, so no number changes its
   meaning.
-- **The rules of a permission prompt hold** for lines that seem to delete (red, counted, named in the yes), odd characters, and what can't be
-  shown whole (masked, over 32 KB, characters that don't show): no yes then. Long lines wrap here, so that nothing is out of sight.
-- **Another script for the same step** shows the lines that differ, and every line that seems to delete, changed or not. The rest had their
-  yes. More differences than fit are one row, too. The old script runs until the yes.
-- **Changed while it is open:** nothing moves, the yes turns grey, and one row shows what is new. The yes names the digest of the words shown;
-  the server refuses it when they changed since, and the frame says `Not approved`.
-- **Steps** say what becomes of open requests. **Sessions** are named with their machine and what they were asked; they stay the owner's. **A
+- **As in a permission prompt**, lines that seem to delete are red, counted and named in the yes, and while something is masked there is no yes.
+  The server takes only scripts of plain characters up to 8000, so nothing else is hidden; what it can't show whole gets no yes all the same.
+  Long lines wrap here, so that nothing is out of sight.
+- **What a yes covers:** the text of the script, the step or steps it decides, why, what it does, the script it replaces and the result of the check, all as shown. The machines
+  are only information: any that is up and has the project may run it. A file of the project that the script starts isn't covered.
+- **Another script for a step** shows the lines that differ, and every line that seems to delete, changed or not. A difference is enough only
+  against a text that has their yes or that was wholly in view in this frame; else all of the new one has to be. The old script runs until the
+  yes.
+- **Changed while it is open:** nothing moves, the yes turns grey, and one row shows what is new. A yes is never carried over to other words.
+  This holds in the 10 seconds after a yes too: it goes with what was on the screen at the press, and when the server refuses it, `✓ Changed`
+  becomes `Not approved`. Leaving the page sends it at once, as an answer.
+- **No reply from the server** is `Not confirmed`, as the yes may have arrived. Sending it again does no harm.
+- **Steps** show the whole way before and after. Each step that is new, moved, gone or changed says who or what passes it, for what kind of
+  request, whether the assistant may at its level, and whether written words may. One that loses its check says so in amber.
+- **Sessions** are named with their machine and what they were asked. What the frame says about removing them follows the level of cleaning up. **A
   schedule** shows the exact words its session gets, and comes with #663.
-- **Several at once** only when a list of the try-out moves in: one row each, every script to be opened, one yes.
+- **Several at once** stay several changes, one row each, also when a list of the try-out moves in.
 - **How work gets done here** is one more line at the end of the page (on the phone in the menu): each step, what passes it, since when, whether
-  its script runs, and the way to take it back. Only the owner can: without a script a session's word is enough again.
+  its script runs, and the way to take it back. Only the owner can: a session's word is enough again then, also after a second script.
+
+**What the server lacks for it** (31 December):
+
+- A script's change names no step. Today the script needs one yes and the step that uses it another. It has to be one change, applied together.
+- Taking a script back leaves its step waiting for another one. It has to take the check from the step in the same press.
+- A change doesn't say which session wrote it, and has no place for the result of the check.
+- A script that changed is a new change beside the old one, or after it was withdrawn. The new one has to name the one it follows.
+- Sessions to take on are no kind of change yet.
+
+Until a yes does what its frame says, the page doesn't offer it.
 
 Checked twice by somebody who had never seen such a script. What that changed: nothing said who vouches for it, "read" claimed more than anybody
 can know, and a line that deletes could hide among the unchanged ones.
