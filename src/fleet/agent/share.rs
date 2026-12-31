@@ -85,6 +85,11 @@ approval, a look at a mock)? Call `fleet_needs_you` before you wait, even if you
 and even if they said to go ahead once it is done; settle it after. A script that waits for them
 counts. A line in a status message reaches nobody. One-off news worth a buzz: `PushNotification`.
 
+**Asking the user.** They see only the question, on a phone, hours later. Write it for somebody who has
+read nothing: what it is about, why you ask, everything the answer needs (the text or list itself), what
+each option brings. No names from inside the work, no edge cases. About a look: one picture, today beside
+new, what is new marked.
+
 **Sign-ins.** The user's laptop sign-ins (`gh` and others) reach every machine; never start a
 login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' <cmd>`.
 
@@ -178,6 +183,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "60b0a36d7a52ef8837ee1848234b3bb43ca145cd910269d960e501b661331815",
     // Before it said how to wait on GitHub without using up its hourly limit.
     "41b391981f8c09d83f7cbfdef7b2a9598928a15ebeacdce10e95e496f20f3558",
+    // Before it said how to ask the user a question.
+    "2afd0331e65eb56869cacd38357fd92c0e6c2362a95c096cd3994ab5eda3bb9d",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1162,9 +1169,9 @@ mod tests {
         // from an agent inside this one, 5200 until automated sessions were tagged,
         // 5400 until sessions shared emulators, 5900 until a message woke a sleeping one,
         // 6200 until sessions said when they needed the user, 6400 until they waited on
-        // GitHub's events rather than polling).
+        // GitHub's events rather than polling, 7600 until it said how to ask a question).
         assert!(
-            FLEET_RULE_TEXT.len() < 7600,
+            FLEET_RULE_TEXT.len() < 7900,
             "{} bytes",
             FLEET_RULE_TEXT.len()
         );
@@ -1172,7 +1179,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "2afd0331e65eb56869cacd38357fd92c0e6c2362a95c096cd3994ab5eda3bb9d"
+            "affbe2640b9889d33a1f84499e9c8d2767056cb772ed7db6fb5e53f5ab6218da"
         );
     }
 
