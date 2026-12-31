@@ -1998,6 +1998,49 @@ session wrote. A view that takes your answer there sends it to the session that 
   minutes where nobody can see what became of it. After that it is `not_as_shown`, or `moved_on`.
 - The server lists `reply_as_shown` and the machine `shown_answers`. Without both, leave `shown` out: an older one ignores it.
 
+#### An answer to a question in a session's text
+
+Where a session asked with no dialog, a view can send your answer as your own next message there, but only while that question is
+still the last thing the session said. `peek` tells that message: `last`, `{id, text}`. The view shows it to you whole, and the finished
+message under it, before it sends:
+
+```json
+{"text": "Yes", "send_id": "…", "after": {"id": "1f0c…", "line": "Shall I merge #12?"},
+ "answers": [{"question": "Shall I merge #12?", "picked": ["Yes"]}]}
+```
+
+The session's machine puts the message together (`text` isn't used):
+
+```
+You asked: “Shall I merge #12?”
+
+Yes
+```
+
+- Claude Code writes a message in parts, a row in the transcript for each. `last` has all of its texts, with a blank line between
+  two, and `id` is the `uuid` of the row with the last one. It is left out where it isn't known, and for a message over 20,000 characters.
+- `answers` has one entry with one `picked` or `words`, no `note`, and `line` as its `question`. `after` with `dialog`, `shown` or
+  `images` is a `400`. Only a view or an admin that you joined can send it, as with `shown`.
+- The machine looks right before each request to Claude Code's background service. The session runs and does nothing (a command it left
+  in the background doesn't count), no dialog or prompt is open, nothing is queued, and nothing came in after the message: not from you,
+  another session or a schedule. The message is never queued, and a stopped session isn't started for it.
+- `line` is a whole line of the message without the spaces around it, there once, and at most 300 characters. It has no quotation marks
+  (an apostrophe inside a word is fine), hidden part (`•••`), character that doesn't show, word that starts with `@`, tag or `[Image`.
+- The answer is no slash command and has none of the last three. A `picked` one is a whole line or list item of the message, or `Yes` or `No`.
+- One answer goes to each message, whoever sends it. A repeat is looked for in the transcript first, so a refusal means that nothing
+  arrived, now or by a try before.
+
+| Answer | What it means |
+|---|---|
+| `409`, `not_as_shown` | the line, the answer or the choice isn't allowed, the machine is too old, or the session has stopped |
+| `409`, `moved_on` | something came in after the message |
+| `409`, `answered_first` | the message had another answer |
+| `409`, `try_again` | the session is at something, or its machine is away |
+| `504` | it may have arrived: send it again with the same `send_id` |
+
+What is left is the time of that one request: a prompt that opens within it could get the words, as with any reply. The server and the
+machine both list `reply_after`.
+
 **What it needs.** The pooltime plugin in the session's Claude Code profile, an agent that serves
 that profile, and a session in the fleet (a background one). In any other case the hook ends at
 once and says nothing, and the dialog is as without it. So it does when two questions, or two
@@ -2115,7 +2158,8 @@ questions yet.
   you typed.
 - Where `covers` names the dialog that a question of `from.session` stands for, a view can send your answer
   [straight to that session](#an-answer-to-just-what-you-were-shown), also while this one is busy or down. For that the texts of the
-  question and its options have to be the dialog's own, word for word.
+  question and its options have to be the dialog's own, word for word. Where that session asked in its text, a view can send it
+  [as your next message there](#an-answer-to-a-question-in-a-sessions-text).
 - The file is at most 256 KiB, a regular file, and neither it, its `tmp` nor the job folder is a
   link: no file in a repository is a board. Code the session runs from a repository can still write
   one, as it can do anything else the session can.

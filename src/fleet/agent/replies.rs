@@ -36,6 +36,10 @@ use crate::fleet::proto::{AT_PROMPT, ONLY_THERE};
 use crate::fsutil::{atomic_write, FileLock};
 use crate::util::{now_ms, random_hex};
 
+mod after;
+
+pub use after::Following;
+
 const FILE: &str = "replies.json";
 /// Longer than a view keeps trying.
 const KEEP_MS: u64 = 14 * 24 * 60 * 60 * 1000;
@@ -64,6 +68,9 @@ pub struct Tried {
     /// The dialog it was for, whichever way it went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     named: Option<String>,
+    /// The `send_id` of an answer to a message, which is noted by that message ([`Following`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
     /// The session may have been given it: a try whose end nobody knows, here or, before the
     /// first one here, on another machine.
     #[serde(default)]
@@ -96,6 +103,7 @@ impl Tried {
             text: false,
             dialog: None,
             named: None,
+            by: None,
             given: false,
             copy: false,
             elsewhere: false,
@@ -194,11 +202,24 @@ impl Replies {
 
     /// Blocking.
     fn put(&self, id: &str, t: Tried) -> anyhow::Result<()> {
+        self.put_if(id, t, |_| true).map(drop)
+    }
+
+    /// Notes `t`, unless what is noted by now isn't as it `may` be. Whether it did. Blocking.
+    fn put_if(
+        &self,
+        id: &str,
+        t: Tried,
+        may: impl FnOnce(Option<&Tried>) -> bool,
+    ) -> anyhow::Result<bool> {
         let now = t.at.max(t.last);
-        let kept = || -> anyhow::Result<()> {
+        let kept = || -> anyhow::Result<bool> {
             // Another agent process may run here for a moment, while one takes over.
             let _lock = FileLock::acquire(&self.dir.join("replies.lock"))?;
             let mut all = self.read();
+            if !may(all.get(id)) {
+                return Ok(false);
+            }
             all.insert(id.to_owned(), t);
             all.retain(|_, t| now.saturating_sub(t.last) < KEEP_MS);
             if all.len() > MAX_KEPT {
@@ -208,7 +229,7 @@ impl Replies {
                 all.retain(|_, t| t.last >= oldest);
             }
             atomic_write(&self.dir.join(FILE), &serde_json::to_vec(&all)?, 0o600)?;
-            Ok(())
+            Ok(true)
         };
         kept().with_context(|| format!("keep {FILE}"))
     }
@@ -468,7 +489,7 @@ impl Outgoing<'_> {
                 }
                 if tried.copy {
                     // Asked first: what shows by now may be the reply itself.
-                    let past = self.past(service, tried.end()).await;
+                    let past = past(self.cli, self.session, service, tried.end()).await;
                     tokio::time::sleep(CATCH_UP).await;
                     arrived = look.settled(&tried, 0).await;
                     if !past && matches!(arrived, Ok(None)) {
@@ -520,18 +541,6 @@ impl Outgoing<'_> {
         done.map(|_| None)
     }
 
-    /// Whether a try that ended then with no answer is no reason any more to hold the next one
-    /// back: another service runs by now, the session went on without it, or it is long ago.
-    async fn past(&self, service: Service, ended: u64) -> bool {
-        let new = match service {
-            Service::Up(since) => since > ended,
-            Service::Stuck => false,
-            Service::Gone => true,
-        };
-        new || now_ms() >= ended + HUNG_MS
-            || (self.cli.wrote_last(self.session).await).is_some_and(|at| at > ended)
-    }
-
     /// The dialog it is for: the one it names, or whose hook it goes to.
     fn is_for(&self, by: &str) -> Option<String> {
         if let Some(d) = self.dialog.filter(|d| !d.is_empty()) {
@@ -541,6 +550,18 @@ impl Outgoing<'_> {
         let asked = to_hook.then(|| self.dialogs.only_question(self.session, self.dialog, by));
         asked.flatten().map(|(id, _)| id)
     }
+}
+
+/// Whether a try that ended then with no answer is no reason any more to hold the next one
+/// back: another service runs by now, the session went on without it, or it is long ago.
+async fn past(cli: &ClaudeCli, session: &str, service: Service, ended: u64) -> bool {
+    let new = match service {
+        Service::Up(since) => since > ended,
+        Service::Stuck => false,
+        Service::Gone => true,
+    };
+    new || now_ms() >= ended + HUNG_MS
+        || (cli.wrote_last(session).await).is_some_and(|at| at > ended)
 }
 
 /// Why a text for a dialog that is not in the transcript didn't go, where that will pass.
@@ -931,7 +952,7 @@ impl Answers<'_> {
 
 /// Whether `text` starts with a slash command, which Claude Code runs rather than answers with. A
 /// path is none.
-fn slash_command(text: &str) -> bool {
+pub(in crate::fleet) fn slash_command(text: &str) -> bool {
     let word = text.split_whitespace().next().unwrap_or_default();
     word.strip_prefix('/').is_some_and(|name| {
         let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.');

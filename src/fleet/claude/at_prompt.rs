@@ -32,6 +32,23 @@ enum Stands {
     Doubt,
 }
 
+/// Whether a session waits for its owner's next words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rests {
+    Yes,
+    /// It is at something, or nobody can say.
+    No,
+    /// No process of it is there.
+    Gone,
+}
+
+#[derive(Default)]
+struct Processes {
+    its: Vec<(Option<u32>, Value)>,
+    /// A file that may be the session's can't be read.
+    unread: bool,
+}
+
 impl Guard {
     /// Whether words may go there now. `service`: whether the background service runs the session.
     pub(super) async fn clear<F>(&self, service: impl FnOnce() -> F) -> bool
@@ -67,48 +84,16 @@ impl Guard {
             true => Stands::Before,
             false => Stands::Away,
         };
-        let ids = [
-            Some(&*self.session_id),
-            of("sessionId"),
-            of("resumeSessionId"),
-        ];
-        let its = |v: &Value| {
-            let is = |k: &str| v.get(k).and_then(Value::as_str);
-            is("jobId") == Some(&self.job_id)
-                || (is("sessionId")).is_some_and(|s| ids.contains(&Some(s)))
+        let Ok(Processes { its, unread }) = self.processes(state.as_ref()) else {
+            return Stands::Prompt;
         };
-        let dir = self.config_dir.join("sessions");
-        let files = match std::fs::read_dir(&dir) {
-            Ok(files) => files,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return before(),
-            Err(_) => return Stands::Prompt,
-        };
-        let (mut runs, mut doubt, mut unread) = (false, false, false);
-        for file in files {
-            let Ok(path) = file.map(|f| f.path()) else {
-                unread = true;
-                continue;
-            };
-            if path.extension().is_none_or(|e| e != "json") {
-                continue;
-            }
-            let pid: Option<u32> = path.file_stem().and_then(|s| s.to_str()?.parse().ok());
-            // A machine that lost its power leaves files behind.
-            if pid.is_some_and(|p| !entry::pid_alive(p)) {
-                continue;
-            }
-            match read(&path) {
-                Ok(Some(v)) if its(&v) && v.get("pooltimePeer").is_none() => {
-                    runs = true;
-                    if !takes_words(&v) {
-                        match pid.is_none_or(|p| wrote(p, &v)) {
-                            true => return Stands::Prompt,
-                            false => doubt = true,
-                        }
-                    }
+        let (runs, mut doubt) = (!its.is_empty(), false);
+        for (pid, v) in &its {
+            if !takes_words(v) {
+                match pid.is_none_or(|p| wrote(p, v)) {
+                    true => return Stands::Prompt,
+                    false => doubt = true,
                 }
-                Ok(_) => {}
-                Err(()) => unread = true,
             }
         }
         if doubt {
@@ -121,6 +106,91 @@ impl Guard {
             (false, false) => before(),
         }
     }
+
+    /// What the live processes of the session say of themselves; none when nobody wrote anything.
+    fn processes(&self, state: Option<&Value>) -> std::io::Result<Processes> {
+        let of = |k: &str| state.and_then(|s| s.get(k)?.as_str());
+        let ids = [
+            Some(&*self.session_id),
+            of("sessionId"),
+            of("resumeSessionId"),
+        ];
+        let its = |v: &Value| {
+            let is = |k: &str| v.get(k).and_then(Value::as_str);
+            is("jobId") == Some(&self.job_id)
+                || (is("sessionId")).is_some_and(|s| ids.contains(&Some(s)))
+        };
+        let mut out = Processes::default();
+        let files = match std::fs::read_dir(self.config_dir.join("sessions")) {
+            Ok(files) => files,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        for file in files {
+            let Ok(path) = file.map(|f| f.path()) else {
+                out.unread = true;
+                continue;
+            };
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let pid: Option<u32> = path.file_stem().and_then(|s| s.to_str()?.parse().ok());
+            // A machine that lost its power leaves files behind.
+            if pid.is_some_and(|p| !entry::pid_alive(p)) {
+                continue;
+            }
+            match read(&path) {
+                Ok(Some(v)) if its(&v) && v.get("pooltimePeer").is_none() => {
+                    out.its.push((pid, v));
+                }
+                Ok(_) => {}
+                Err(()) => out.unread = true,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the session runs and does nothing: no turn, no prompt or dialog, and nothing queued.
+    pub(super) fn rests(&self) -> Rests {
+        let state = super::peek::read_state(&self.config_dir, &self.job_id);
+        let Ok(Processes { mut its, unread }) = self.processes(state.as_ref()) else {
+            return Rests::No;
+        };
+        if cfg!(target_os = "macos") {
+            // Another process may have the number of a dead one. On Linux only the service can tell.
+            its.retain(|(pid, v)| pid.is_none_or(|p| wrote(p, v)));
+        }
+        if unread {
+            return Rests::No;
+        }
+        if its.is_empty() {
+            return Rests::Gone;
+        }
+        // `shell`: the turn is over, and a command it left in the background runs on.
+        let idle = |v: &Value| matches!(v["status"].as_str(), Some("idle" | "shell"));
+        let free = its.iter().all(|(_, v)| idle(v))
+            && state.is_some_and(|s| {
+                let of = |k: &str| s.get(k).and_then(Value::as_str).unwrap_or_default();
+                of("queuedPrompt").trim().is_empty()
+                    && s.pointer("/inFlight/queued").and_then(Value::as_u64) <= Some(0)
+                    && !at_prompt(of("needs"))
+            });
+        match free {
+            true => Rests::Yes,
+            false => Rests::No,
+        }
+    }
+}
+
+/// Whether a session `needs` an answer to a dialog, or a yes to a plan or a call, in the words that Claude
+/// Code itself uses (`approve plan`, `approve Bash: ls`). Words of the session's own may speak of an
+/// approval too.
+fn at_prompt(needs: &str) -> bool {
+    let what = needs.trim_start().strip_prefix("approve ");
+    let first = what.and_then(|w| w.split_whitespace().next());
+    crate::fleet::dialog::is_line(needs)
+        || what == Some("plan")
+        || first.is_some_and(|w| w.ends_with(':'))
 }
 
 /// Whether words may go to the session whose process says `v` of itself. A plan is a permission prompt
@@ -198,13 +268,20 @@ mod tests {
             std::fs::write(file, v.to_string()).unwrap();
         }
 
-        fn stands(&self) -> Stands {
-            let g = Guard {
+        fn guard(&self) -> Guard {
+            Guard {
                 config_dir: self.0.path().to_path_buf(),
                 session_id: "s-1".into(),
                 job_id: JOB.into(),
-            };
-            g.stands()
+            }
+        }
+
+        fn stands(&self) -> Stands {
+            self.guard().stands()
+        }
+
+        fn rests(&self) -> Rests {
+            self.guard().rests()
         }
     }
 
@@ -349,5 +426,74 @@ mod tests {
             let ended = g.ended(|| async { Runs::of(present, service) }).await;
             assert_eq!(ended, want, "{present:?} {service:?}");
         }
+    }
+
+    #[test]
+    fn a_session_rests_only_where_everything_says_so() {
+        let me = std::process::id();
+        let at = |v: Value, state: Value| {
+            let r = Rig::new("");
+            let job = r.0.path().join("jobs").join(JOB).join("state.json");
+            std::fs::write(job, state.to_string()).unwrap();
+            r.says(me, v);
+            r.rests()
+        };
+        let idle = || json!({"jobId": JOB, "status": "idle"});
+        let state = |k: &str, v: Value| json!({"sessionId": "s-1", k: v});
+        for (status, want) in [
+            ("idle", Rests::Yes),
+            ("shell", Rests::Yes),
+            ("busy", Rests::No),
+            ("waiting", Rests::No),
+            ("something new", Rests::No),
+        ] {
+            let v = json!({"jobId": JOB, "status": status});
+            assert_eq!(at(v, state("needs", json!(""))), want, "{status}");
+        }
+        let none = json!({"jobId": JOB});
+        assert_eq!(at(none, state("needs", json!(""))), Rests::No);
+        for (k, v, want) in [
+            ("needs", json!("approval to merge #12"), Rests::Yes),
+            ("inFlight", json!({"queued": 0}), Rests::Yes),
+            ("needs", json!("answer: Go?"), Rests::No),
+            ("needs", json!("approve plan"), Rests::No),
+            ("needs", json!("approve Bash: ls"), Rests::No),
+            ("queuedPrompt", json!("carry on"), Rests::No),
+            ("inFlight", json!({"queued": 1}), Rests::No),
+        ] {
+            assert_eq!(at(idle(), state(k, v.clone())), want, "{k}: {v}");
+        }
+        let other = json!({"jobId": "other", "status": "idle"});
+        assert_eq!(at(other, json!({})), Rests::Gone);
+        // Two processes of it: both have to.
+        let r = Rig::new("");
+        r.says(me, idle());
+        assert_eq!(r.rests(), Rests::Yes);
+        r.says(
+            std::os::unix::process::parent_id(),
+            json!({"jobId": JOB, "status": "busy"}),
+        );
+        assert_eq!(r.rests(), Rests::No);
+        // One that can't be read is a doubt, and so is the job's file.
+        let r = Rig::new("");
+        std::fs::write(r.0.path().join("sessions/x.json"), "{").unwrap();
+        assert_eq!(r.rests(), Rests::No);
+        let r = Rig::new("");
+        r.says(me, idle());
+        std::fs::write(r.0.path().join("jobs").join(JOB).join("state.json"), "{").unwrap();
+        assert_eq!(r.rests(), Rests::No);
+        let r = Rig::new("");
+        r.says(i32::MAX as u32, idle());
+        assert_eq!(r.rests(), Rests::Gone);
+    }
+
+    /// After a crash another process may have its number.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_that_is_another_does_not_rest() {
+        let r = Rig::new("");
+        let v = json!({"jobId": JOB, "status": "idle", "procStart": "8123456"});
+        r.says(std::process::id(), v);
+        assert_eq!(r.rests(), Rests::Gone);
     }
 }

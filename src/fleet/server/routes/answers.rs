@@ -12,7 +12,7 @@ use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::looks;
 use crate::fleet::proto::{
     Command, CommandResult, FleetSession, PastedImage, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER,
-    INTERRUPTED, MOVED_ON, NOT_AS_SHOWN, NO_HOOK, STOPPED_FOR_MOVE,
+    INTERRUPTED, MOVED_ON, NOT_AS_SHOWN, NOT_NOW, NO_HOOK, STOPPED_FOR_MOVE,
 };
 use crate::fleet::server::registry::EnqueueError;
 use crate::fleet::server::CallError;
@@ -277,6 +277,48 @@ pub(super) async fn answer_as_shown(
         e if super::passes(e) && !again => {
             refuse("the session can't take an answer right now", TRY_AGAIN)
         }
+        _ => super::unsure("the session did not confirm it"),
+    })
+}
+
+/// Send the owner's answer to what a session asked in its last message ([`Command::ReplyAfter`]).
+/// `again`: it was sent before. Its machine refuses for sure only what never arrived.
+pub(super) async fn answer_after(
+    state: &Shared,
+    machine: &str,
+    command: Command,
+    again: bool,
+    wait: std::time::Duration,
+) -> Result<CommandResult, ApiError> {
+    let refuse = |why: &str, code| ApiError::new(StatusCode::CONFLICT, why).coded(code);
+    // What this server alone knows is sure only for a first try.
+    let first = |why: &str, code| match again {
+        true => super::unsure(why),
+        false => refuse(why, code),
+    };
+    let r = match state.call(machine, command, wait).await {
+        Ok(r) if r.ok => return Ok(r),
+        Ok(r) => r,
+        Err(CallError::Enqueue(EnqueueError::Offline(_))) => {
+            return Err(first(OFFLINE, TRY_AGAIN));
+        }
+        Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => {
+            let why = "its machine takes no answer to a session's text";
+            return Err(first(why, NOT_SHOWN));
+        }
+        Err(CallError::Timeout) => return Err(super::unsure("the machine did not answer")),
+    };
+    Err(match r.error.as_deref().unwrap_or_default() {
+        MOVED_ON => refuse(
+            "the session has moved on: what you answered is not the last thing it said any more",
+            NOT_OPEN,
+        ),
+        ANSWERED_FIRST => refuse("that question had another answer first", FIRST),
+        NOT_NOW => refuse(NOT_NOW, TRY_AGAIN),
+        e if e.starts_with(NOT_AS_SHOWN) => refuse(
+            "the session can't take this answer to that message",
+            NOT_SHOWN,
+        ),
         _ => super::unsure("the session did not confirm it"),
     })
 }
@@ -1025,6 +1067,166 @@ mod tests {
             body.as_object_mut().unwrap().remove(missing);
             let (status, v, sent) = sent_as(phone, body, Some(ok())).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{missing}: {v}");
+            assert!(sent.is_empty());
+        }
+    }
+
+    fn an_answer_after() -> Value {
+        json!({"text": "ignored", "send_id": "a-1",
+               "after": {"id": "u-1", "line": "Shall I merge #12?"},
+               "answers": [{"question": "Shall I merge #12?", "picked": ["Yes"]}]})
+    }
+
+    /// Posts `body` as a reply to `s1`, which asked in its text. `says`: its machine's answer, none from
+    /// one that is too old.
+    async fn said_after(
+        who: impl Fn(&FleetState) -> String,
+        body: Value,
+        says: Option<CommandResult>,
+    ) -> (StatusCode, Value, Vec<Command>) {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), HOUR);
+        let mut caps = ALL.to_vec();
+        caps.extend([capability::DIALOG_ANSWERS, capability::SHOWN_ANSWERS]);
+        caps.extend(says.is_some().then_some(capability::REPLY_AFTER));
+        let r = machine_report(&caps, vec![blocked()]);
+        state.registry().report("m1", r, Instant::now());
+        let f = fake(&state, move |_| says.clone().unwrap_or_else(ok));
+        let who = who(&state);
+        let path = "/fleet/v1/sessions/s1/reply";
+        let (status, v) = send(&state, "POST", path, &who, Some(body)).await;
+        (status, v, f.commands())
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_message_goes_to_its_session_as_just_that() {
+        for text in ["ignored", ""] {
+            let mut body = an_answer_after();
+            body["text"] = json!(text);
+            body["tried_ms_ago"] = json!(700);
+            let (status, v, sent) = said_after(phone, body, Some(ok())).await;
+            assert_eq!((status, &v["result"]["ok"]), (StatusCode::OK, &json!(true)));
+            let [Command::ReplyAfter {
+                after,
+                answer,
+                send_id,
+                tried_ms_ago: Some(700),
+                ..
+            }] = &sent[..]
+            else {
+                panic!("{sent:?}");
+            };
+            assert_eq!((&*after.id, &*after.line), ("u-1", "Shall I merge #12?"));
+            assert_eq!((&*answer.picked[0], &**send_id), ("Yes", "a-1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_owners_own_view_answers_a_message() {
+        type Who = fn(&FleetState) -> String;
+        let who: [(Who, StatusCode); 4] = [
+            (|s| token(s, Role::Machine, "m2"), StatusCode::FORBIDDEN),
+            (
+                |s| s.auth.issue_internal("plugins:x", Role::View).unwrap(),
+                StatusCode::FORBIDDEN,
+            ),
+            (|_| "ptf_nobody".into(), StatusCode::UNAUTHORIZED),
+            (|s| token(s, Role::Admin, "desk"), StatusCode::OK),
+        ];
+        for (who, want) in who {
+            let (status, v, sent) = said_after(who, an_answer_after(), Some(ok())).await;
+            assert_eq!(status, want, "{v}");
+            assert_eq!(sent.is_empty(), want != StatusCode::OK, "{sent:?}");
+        }
+    }
+
+    /// Whatever its machine says, it never becomes any other reply.
+    #[tokio::test]
+    async fn what_a_machine_says_of_an_answer_to_a_message_is_passed_on() {
+        let unfit = format!("{NOT_AS_SHOWN}: the answer is a command");
+        for (says, first, again) in [
+            (Some(&*unfit), "not_as_shown", "not_as_shown"),
+            (Some(MOVED_ON), "moved_on", "moved_on"),
+            (Some(ANSWERED_FIRST), "answered_first", "answered_first"),
+            (Some(NOT_NOW), "try_again", "try_again"),
+            (Some(ANSWER_UNSURE), "", ""),
+            (Some(INTERRUPTED), "", ""),
+            (Some("anything else"), "", ""),
+            (None, "not_as_shown", ""),
+        ] {
+            for (ago, code) in [(None, first), (Some(700), again)] {
+                let mut body = an_answer_after();
+                body["tried_ms_ago"] = json!(ago);
+                let (status, v, sent) = said_after(phone, body, says.map(CommandResult::err)).await;
+                let want = match code {
+                    "" => (StatusCode::GATEWAY_TIMEOUT, Value::Null),
+                    c => (StatusCode::CONFLICT, json!(c)),
+                };
+                assert_eq!((status, v["code"].clone()), want, "{says:?} {ago:?}: {v}");
+                assert_eq!(sent.len(), usize::from(says.is_some()));
+                let its = |c: &Command| matches!(c, Command::ReplyAfter { .. });
+                assert!(sent.iter().all(its), "{sent:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_message_whose_machine_is_away_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), Duration::ZERO);
+        let caps = [&[capability::REPLY_AFTER], ALL].concat();
+        let r = machine_report(&caps, vec![blocked()]);
+        state.registry().report("m1", r, Instant::now());
+        let who = phone(&state);
+        for (ago, want) in [(None, json!("try_again")), (Some(7), Value::Null)] {
+            let mut body = an_answer_after();
+            body["tried_ms_ago"] = json!(ago);
+            let path = "/fleet/v1/sessions/s1/reply";
+            let (_, v) = send(&state, "POST", path, &who, Some(body)).await;
+            assert_eq!(v["code"], want, "{ago:?}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_message_stands_alone() {
+        let with = |k: &str, v: Value| {
+            let mut body = an_answer_after();
+            body[k] = v;
+            body
+        };
+        let line = "Shall I merge #12?";
+        let png = json!([{"id": 1, "ext": "png", "data": "AA=="}]);
+        for body in [
+            with("dialog", json!("t1")),
+            with("dialog", json!("")),
+            with("shown", json!([])),
+            with("images", png),
+            with("send_id", Value::Null),
+            with("send_id", json!("a:b")),
+            with("answers", json!([])),
+            with(
+                "answers",
+                json!([{"question": "Another?", "picked": ["Yes"]}]),
+            ),
+            with("answers", json!([{"question": line}])),
+            with("answers", json!([{"question": line, "words": " "}])),
+            with(
+                "answers",
+                json!([{"question": line, "picked": ["Yes"], "words": "x"}]),
+            ),
+            with(
+                "answers",
+                json!([{"question": line, "picked": ["Yes"], "note": "x"}]),
+            ),
+            with(
+                "answers",
+                json!([{"question": line, "picked": ["Yes"]},
+                                   {"question": line, "picked": ["No"]}]),
+            ),
+            with("after", json!({"line": line})),
+        ] {
+            let (status, v, sent) = said_after(phone, body.clone(), Some(ok())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {v}");
             assert!(sent.is_empty());
         }
     }

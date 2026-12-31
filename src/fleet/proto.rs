@@ -133,6 +133,8 @@ pub mod capability {
     /// Compares what the owner was shown with the dialog's own words before it answers that
     /// ([`super::Command::Answer`]'s `shown`); listed with [`DIALOG_ANSWERS`].
     pub const SHOWN_ANSWERS: &str = "shown_answers";
+    /// Takes an answer to what a session asked in its last message ([`super::Command::ReplyAfter`]).
+    pub const REPLY_AFTER: &str = "reply_after";
     /// Takes Allow or Deny for a permission prompt ([`super::Command::AnswerPrompt`]) where Claude
     /// Code's hook waits beside it ([`super::SessionInfo::prompt_hooks`]), and says what it asks
     /// ([`super::Command::Prompts`]); listed while the agent listens for the hooks. (1.77's
@@ -1828,6 +1830,9 @@ pub mod server_capability {
     /// Takes `shown` with a reply's `answers`: they go into the dialog that has those very words, or
     /// nowhere, on machines with [`super::capability::SHOWN_ANSWERS`].
     pub const REPLY_AS_SHOWN: &str = "reply_as_shown";
+    /// Takes `after` with a reply's `answers`: they go to the session while the message they answer is
+    /// its last one, or nowhere, on machines with [`super::capability::REPLY_AFTER`].
+    pub const REPLY_AFTER: &str = "reply_after";
     /// Pairs port tunnels (`/fleet/v1/tunnels`).
     pub const TUNNEL: &str = "tunnel";
     /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).
@@ -3029,6 +3034,10 @@ pub const NOT_AS_SHOWN: &str = "the dialog is not as it was shown";
 /// The hook took it, and the session did not go on in time: it may have the answer.
 pub const ANSWER_UNSURE: &str = "the session did not confirm the answer";
 
+/// An agent's refusal of a [`Command::ReplyAfter`] that passes: the session is at something, though
+/// nothing came in after the message. Nothing was sent, now or by a try before.
+pub const NOT_NOW: &str = "the session is at something: try again when it is done";
+
 /// A command for one agent. Unknown kinds decode to `Unsupported` so an older agent can answer
 /// with an error instead of failing to parse.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3148,6 +3157,21 @@ pub enum Command {
         /// [`capability::SHOWN_ANSWERS`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shown: Option<Vec<super::dialog::Shown>>,
+    },
+    /// The owner's answer to what the session asked in its text, as their own next message there: only
+    /// while the message with that question is the session's last and it waits for them. Never queued,
+    /// and never for a session that has stopped. The agent makes the message. Refused with
+    /// [`NOT_AS_SHOWN`], [`MOVED_ON`], [`ANSWERED_FIRST`] and [`NOT_NOW`], each only once it is sure that
+    /// nothing arrived, and with [`ANSWER_UNSURE`]. Only sent for the owner's own views, to agents
+    /// listing [`capability::REPLY_AFTER`].
+    ReplyAfter {
+        session_id: String,
+        after: super::after::After,
+        answer: super::dialog::DialogAnswer,
+        /// As a [`Command::Reply`]'s.
+        send_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tried_ms_ago: Option<u64>,
     },
     /// What the session's permission prompts ask that a hook waits beside ([`PermissionPrompt`]).
     /// Only sent for a view, to agents listing [`capability::PROMPT_ANSWERS`].
@@ -3493,6 +3517,7 @@ impl Command {
             Command::Reply { .. } => Some(capability::REPLY),
             Command::Answer { shown: Some(_), .. } => Some(capability::SHOWN_ANSWERS),
             Command::Answer { .. } => Some(capability::DIALOG_ANSWERS),
+            Command::ReplyAfter { .. } => Some(capability::REPLY_AFTER),
             Command::Prompts { .. } | Command::AnswerPrompt { .. } => {
                 Some(capability::PROMPT_ANSWERS)
             }

@@ -726,3 +726,111 @@ async fn e2e_a_message_sent_again_arrives_once() {
     }
     assert_eq!(typed(&rig.laptop.transcript(&s.sid).unwrap(), text), 1);
 }
+
+const LOOKED: &str = "I looked at it.\n\nShall I merge #12?\n\n- Merge now\n- Wait";
+
+/// The owner's answer to what a session asked in its text, as the phone app sends it: it is the next
+/// message of its user, whatever that session was told before, also with a command in the background.
+/// Never while the session is at work or stopped, and then nothing of it waits for later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_an_answer_to_a_message_is_the_next_one_of_its_user() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    rig.fake.route("/v1/messages", |r: &Recorded, _| {
+        let body = r.json();
+        let stream = body["stream"].as_bool().unwrap_or(false);
+        let (said, all) = (user_text(&body), body["messages"].to_string());
+        for (word, id, behind) in [
+            ("WAIT-IT", "toolu_wait", false),
+            ("SHELL-IT", "toolu_shell", true),
+        ] {
+            if said.contains(word) && !all.contains(id) {
+                let input = json!({"command": if behind { "sleep 300" } else { "sleep 8" },
+                    "description": "Wait", "run_in_background": behind});
+                return rig::tool_call(id, "Bash", &input, stream);
+            }
+        }
+        rig::answer(LOOKED, stream)
+    });
+    let s = rig.start_session(&worktree(&rig, "ask")).await;
+    let last = async || {
+        let path = format!("/fleet/v1/sessions/{}/peek", s.sid);
+        let r = rig.view.req("POST", &path).json(&json!({})).send().await;
+        let v: Value = r.unwrap().json().await.unwrap();
+        v["result"]["peek"]["last"].clone()
+    };
+    let body = |id: &str, last: &Value, label: &str| {
+        json!({"text": label, "send_id": id, "after": {"id": last["id"], "line": "Shall I merge #12?"},
+               "answers": [{"question": "Shall I merge #12?", "picked": [label]}]})
+    };
+    // Sent until the session takes it: its turn may just be ending.
+    let press = async |body: &Value| {
+        rig.wait("the answer to be taken", rig::SESSION_WAIT, async |_| {
+            let (code, out) = reply(&rig, &s.sid, body.clone()).await;
+            (out["code"] != "try_again").then_some((code, out))
+        })
+        .await
+    };
+    let answer = |label: &str| format!("You asked: “Shall I merge #12?”\n\n{label}");
+    let mut before = last().await;
+    for (n, tell) in ["WAIT-IT", "SHELL-IT"].into_iter().enumerate() {
+        let (code, out) = reply(&rig, &s.sid, json!({ "text": tell })).await;
+        assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+        if n == 1 {
+            // At work since the last one.
+            let (code, out) = reply(&rig, &s.sid, body("late", &before, "Wait")).await;
+            assert_eq!(code, 409, "{out}");
+            assert_ne!(out["code"], "not_as_shown", "{out}");
+        }
+        let asked = rig
+            .wait("the question", rig::SESSION_WAIT, async |_| {
+                let last = last().await;
+                (last["text"] == LOOKED && last["id"] != before["id"]).then_some(last)
+            })
+            .await;
+        let label = ["Yes", "Merge now"][n];
+        let id = format!("a-{n}");
+        let (code, out) = press(&body(&id, &asked, label)).await;
+        assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+        rig.wait("the session to have it", rig::SESSION_WAIT, async |r| {
+            let t = rig::read(&r.laptop.transcript(&s.sid)?);
+            let rows = t
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+            let mut its = rows.filter(|r| r["message"]["content"] == *answer(label));
+            let row = its.next()?;
+            assert_eq!(
+                (&row["type"], &row["origin"]["kind"]),
+                (&json!("user"), &json!("human"))
+            );
+            assert!(its.next().is_none());
+            Some(())
+        })
+        .await;
+        let mut again = body(&id, &asked, label);
+        again["tried_ms_ago"] = json!(900);
+        let (code, out) = reply(&rig, &s.sid, again).await;
+        assert_eq!((code, &out["result"]["ok"]), (200, &json!(true)), "{out}");
+        let (code, out) = reply(&rig, &s.sid, body("other", &asked, "No")).await;
+        assert_eq!(
+            (code, &out["code"]),
+            (409, &json!("answered_first")),
+            "{out}"
+        );
+        before = rig
+            .wait("its next question", rig::SESSION_WAIT, async |_| {
+                let last = last().await;
+                (last["text"] == LOOKED && last["id"] != asked["id"]).then_some(last)
+            })
+            .await;
+    }
+    // A stopped one is left alone.
+    let path = format!("/fleet/v1/sessions/{}/stop", s.sid);
+    let r = rig.view.req("POST", &path).send().await.unwrap();
+    assert!(r.status().is_success());
+    let (code, out) = press(&body("a-9", &before, "Wait")).await;
+    assert_eq!((code, &out["code"]), (409, &json!("not_as_shown")), "{out}");
+    assert_eq!(rig.laptop.job(&s.sid)["queuedPrompt"], Value::Null);
+    let t = rig::read(&rig.laptop.transcript(&s.sid).unwrap());
+    assert!(!t.contains("\\n\\nWait\""), "{t}");
+}
