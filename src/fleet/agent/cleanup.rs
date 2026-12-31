@@ -864,13 +864,17 @@ fn mark_claimed(wt: &mut Worktree, claims: Option<&claims::Claims>) {
 }
 
 /// The machine as it counts for `wt`, when that is another than `seen`: one whose work landed isn't
-/// used by a session that is over.
-fn without_over(
+/// used by a session that is over, and one that no session has not by one that is gone.
+fn without_ended(
     wt: &Worktree,
     seen: &live::Snapshot,
     claims: Option<&claims::Claims>,
 ) -> Option<live::Snapshot> {
-    let over = &claims?.over;
+    let claims = claims?;
+    if !wt.claimed {
+        return Some(seen.without_gone(&claims.gone));
+    }
+    let over = &claims.over;
     let there = |s: &SessionInfo| {
         live::over(s) && over.contains(&s.session_id) && live::inside(Path::new(&s.cwd), &wt.path)
     };
@@ -947,7 +951,7 @@ pub fn run_pass_with(
         report.claims = claims;
         for wt in wts {
             let idle = wt.idle(now);
-            let quieter = without_over(&wt, &snap, report.claims.as_ref());
+            let quieter = without_ended(&wt, &snap, report.claims.as_ref());
             let in_use = match &quieter {
                 Some(seen) => works_in(&wt, seen),
                 None => cwds.is_none_or(|c| wt.contains_any(c)),
@@ -1681,7 +1685,7 @@ fn remove_worktree(
     let in_use = match owner {
         // The snapshot below judges the sessions, the owner discounted.
         Some(_) => false,
-        None => match without_over(&now, &seen, claims.as_ref()) {
+        None => match without_ended(&now, &seen, claims.as_ref()) {
             Some(quieter) => {
                 seen = quieter;
                 works_in(&now, &seen)
@@ -1709,14 +1713,17 @@ const TRANSCRIPT_TTL: Duration = Duration::from_secs(120);
 struct Fresh {
     clis: Vec<ClaudeCli>,
     home: Option<PathBuf>,
+    /// The agent's state folder, with the records of its moves.
+    state_dir: Option<PathBuf>,
     rt: tokio::runtime::Handle,
     transcripts: std::sync::Mutex<Option<(std::time::Instant, Vec<live::TranscriptHit>)>>,
 }
 
 impl Fresh {
-    fn new(clis: &[ClaudeCli]) -> Self {
+    fn new(clis: &[ClaudeCli], state_dir: Option<PathBuf>) -> Self {
         Fresh {
             clis: clis.to_vec(),
+            state_dir,
             home: crate::config::home_dir(),
             rt: tokio::runtime::Handle::current(),
             transcripts: std::sync::Mutex::new(None),
@@ -1782,6 +1789,11 @@ impl Live for Fresh {
     }
 
     fn claims(&self) -> Option<claims::Claims> {
+        // Before the sessions: a move that ends meanwhile has started its session by then.
+        let moving = match &self.state_dir {
+            Some(dir) => super::moves::record::folders_held(dir)?,
+            None => Vec::new(),
+        };
         let served: Vec<PathBuf> = self.clis.iter().map(|c| c.resolved_config_dir()).collect();
         let unserved = claims::unserved(self.home.as_deref()?, &served)?;
         // Done, and it wrote nothing for a while: `done` alone only means that a turn ended.
@@ -1814,10 +1826,24 @@ impl Live for Fresh {
             listed.insert(s.session_id.clone(), s.session_id);
         }
         // Those open in a terminal too, which `sessions` leaves out.
-        for id in self.clis.iter().flat_map(|c| c.listed()).map(|l| l.id) {
-            listed.entry(id.clone()).or_insert(id);
+        let mut unsure = std::collections::BTreeSet::new();
+        for cli in &self.clis {
+            let everyone = cli.listed();
+            if everyone.is_empty() || everyone.iter().any(|l| l.id.is_empty()) {
+                unsure.insert(cli.resolved_config_dir());
+            }
+            for id in everyone.into_iter().map(|l| l.id) {
+                listed.entry(id.clone()).or_insert(id);
+            }
         }
-        let mut claims = claims::find(&served, &listed, &unserved, SystemTime::now())?;
+        let booted = super::resume::this_boot().1;
+        let listing = claims::Listing {
+            ids: listed,
+            unsure,
+            booted: booted.map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
+        };
+        let mut claims = claims::find(&served, &listing, &unserved, SystemTime::now())?;
+        claims.moving = moving;
         claims.over = over.difference(&claims.asked).cloned().collect();
         Some(claims)
     }
@@ -1926,7 +1952,7 @@ pub async fn run_once(
             None
         }
     };
-    let live = Fresh::new(clis);
+    let live = Fresh::new(clis, opts.state_dir.clone());
     tokio::task::spawn_blocking(move || {
         let no = prs::NoPrs;
         let home = crate::config::home_dir();
@@ -1972,7 +1998,7 @@ pub async fn run_events(
     evs: Vec<events::Event>,
     opts: Options,
 ) -> PassReport {
-    let live = Fresh::new(clis);
+    let live = Fresh::new(clis, opts.state_dir.clone());
     tokio::task::spawn_blocking(move || {
         let no = prs::NoPrs;
         // The session itself may be gone from the list: its event still says where it was.
@@ -4325,16 +4351,12 @@ mod tests {
             )
         };
         let hours = |h: u64| Duration::from_secs(h * 3600);
-        // Some session has them, nobody can tell, or they were just worked in.
-        for (live, idle) in [
-            (&Has(&NAMES) as &dyn Live, hours(5)),
-            (&nobody(), hours(5)),
-            (&Has(&[]), hours(2)),
-        ] {
-            let r = pass(live, idle);
+        // Some session has them, or nobody can tell.
+        for live in [&Has(&NAMES) as &dyn Live, &nobody()] {
+            let r = pass(live, hours(5));
             assert!(r.removed.is_empty(), "{:?}", r.removed);
         }
-        let r = pass(&Has(&["pushed"]), hours(5));
+        let r = pass(&Has(&["pushed"]), hours(1));
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         for (name, sha) in NAMES.iter().zip(&heads) {
             let kept = Command::new("git")
@@ -4351,6 +4373,181 @@ mod tests {
                 _ => assert!(!f.wt[name].exists() && kept == *sha, "{name}"),
             }
         }
+    }
+
+    /// A machine as [`Fresh`] reads it: one profile, whose `claude` lists `list`.
+    struct Machine {
+        f: Fixture,
+        profile: PathBuf,
+        rt: tokio::runtime::Runtime,
+    }
+
+    impl Machine {
+        /// A worktree per name, merged, clean and last touched 20 minutes ago.
+        fn new(names: &[&'static str]) -> Machine {
+            let f = unlisted(names);
+            for p in f.wt.values() {
+                age(p, Duration::from_secs(20 * 60));
+            }
+            let profile = f.repo.parent().unwrap().join("home/.claude");
+            std::fs::create_dir_all(&profile).unwrap();
+            // `Fresh` blocks on its handle, which a current-thread runtime never drives.
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let m = Machine { f, profile, rt };
+            m.lists("[{\"kind\":\"interactive\",\"sessionId\":\"other\",\"cwd\":\"/\"}]");
+            m
+        }
+
+        fn state_dir(&self) -> PathBuf {
+            self.profile.parent().unwrap().join("fleet")
+        }
+
+        fn lists(&self, list: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            let to = self.profile.with_file_name("claude");
+            std::fs::write(&to, format!("#!/bin/sh\ncat <<'E'\n{list}\nE\n")).unwrap();
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// The conversation `id`, started in the main checkout, that went to work in `wt`.
+        fn talked(&self, id: &str, background: bool, wt: &str, ago: Duration) {
+            let mut row = serde_json::json!({"type": "user", "cwd": self.f.wt[wt],
+                "message": {"content": "go on"}});
+            if background {
+                row["sessionKind"] = "bg".into();
+            }
+            let to = self.profile.join(format!("projects/-app/{id}.jsonl"));
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(&to, format!("{row}\n")).unwrap();
+            filetime::set_file_mtime(&to, (SystemTime::now() - ago).into()).unwrap();
+        }
+
+        fn job(&self, id: &str, state: &str) {
+            let dir = self.profile.join("jobs").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("state.json"), state).unwrap();
+        }
+
+        /// Which worktrees are left after the next cleanup run.
+        fn left(&self) -> Vec<&'static str> {
+            let mut cli = ClaudeCli::new(vec![self
+                .profile
+                .with_file_name("claude")
+                .to_string_lossy()
+                .into_owned()]);
+            cli.config_dir = Some(self.profile.clone());
+            let _in = self.rt.enter();
+            let live = Fresh {
+                home: self.profile.parent().map(Path::to_path_buf),
+                ..Fresh::new(&[cli], Some(self.state_dir()))
+            };
+            let pass = run_pass_with(
+                &self.f.repos(),
+                &CleanupConfig::default(),
+                live.cwds().as_deref(),
+                &HashMap::new(),
+                false,
+                SystemTime::now(),
+                None,
+                &live,
+                &Extras::default(),
+            );
+            assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+            let there = self.f.wt.iter().filter(|(_, p)| p.is_dir());
+            there.map(|(n, _)| *n).collect()
+        }
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn the_worktree_of_a_removed_session_goes_on_the_next_run() {
+        let m = Machine::new(&["removed", "never-had"]);
+        // It wrote until a moment ago; Claude Code keeps the conversation of a removed session.
+        m.talked("aaaaaaaa-1", true, "removed", MINUTE);
+        assert_eq!(m.left(), [""; 0]);
+        // Also as the machine's last session: nothing is listed then.
+        let m = Machine::new(&["removed"]);
+        m.talked("aaaaaaaa-1", true, "removed", MINUTE);
+        m.lists("[]");
+        assert_eq!(m.left(), [""; 0]);
+    }
+
+    /// The worktree is there before the session is on any list.
+    #[test]
+    fn the_worktree_of_a_starting_session_stays() {
+        let m = Machine::new(&["job", "just-made", "other"]);
+        // Claude Code writes the job's file before the session is listed.
+        let at = serde_json::json!({"sessionId": "bbbbbbbb-1", "cwd": m.f.wt["job"]});
+        m.job("bbbbbbbb", &at.to_string());
+        // Nothing says yet who made it.
+        age(&m.f.wt["just-made"], 2 * MINUTE);
+        assert_eq!(m.left(), ["job", "just-made"]);
+    }
+
+    #[test]
+    fn the_worktree_of_a_moving_session_stays_until_its_move_is_over() {
+        use crate::fleet::agent::moves::record::{save, AgentMove};
+        use crate::fleet::proto::{MoveSide, MoveStep};
+        let m = Machine::new(&["arrives", "leaves", "retry", "gave-up", "over"]);
+        let dir = m.state_dir().join(crate::fleet::agent::moves::DIR);
+        for (name, side, step) in [
+            ("arrives", MoveSide::Target, MoveStep::Unpacking),
+            ("leaves", MoveSide::Source, MoveStep::CleaningUp),
+            ("retry", MoveSide::Target, MoveStep::Failed),
+            ("gave-up", MoveSide::Target, MoveStep::Failed),
+            ("over", MoveSide::Source, MoveStep::Done),
+        ] {
+            let mut rec = AgentMove::new(name, "cccccccc-1", side, "elsewhere");
+            rec.step = step;
+            rec.workdir = Some(m.f.wt[name].join("src"));
+            save(&dir, &rec).unwrap();
+        }
+        // Its start failed once the session had left the other machine: it can be tried again.
+        std::fs::write(dir.join("retry.manifest.json"), "{}").unwrap();
+        assert_eq!(m.left(), ["arrives", "leaves", "retry"]);
+        // A record that can't be read may name any.
+        std::fs::write(dir.join("odd.json"), "{").unwrap();
+        assert_eq!(m.left(), ["arrives", "leaves", "retry"]);
+        let fresh = Machine::new(&["w"]);
+        let dir = fresh.state_dir().join(crate::fleet::agent::moves::DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("odd.json"), "{").unwrap();
+        assert_eq!(fresh.left(), ["w"]);
+    }
+
+    /// After a restart of the machine, or of the terminal session itself.
+    #[test]
+    fn the_worktree_of_a_session_that_is_resumed_stays() {
+        let m = Machine::new(&["cleared", "damaged", "nobodys", "sleeps", "terminal"]);
+        // Asleep: only its job's file is left of it, and the listing is not back yet.
+        let job = serde_json::json!({"sessionId": "dddddddd-1", "resumeSessionId": "dddddddd-2"});
+        m.job("dddddddd", &job.to_string());
+        m.talked("dddddddd-2", true, "sleeps", 200 * MINUTE);
+        // The power went while Claude Code wrote the file.
+        m.job("eeeeeeee", "");
+        m.talked("eeeeeeee-1", true, "damaged", 200 * MINUTE);
+        // It may be this one's, which went on under another id after a `/clear`.
+        m.talked("ffffffff-1", true, "cleared", 20 * MINUTE);
+        // Closed to be started again.
+        m.talked("99999999-1", false, "terminal", 2 * MINUTE);
+        m.lists("[]");
+        assert_eq!(m.left(), ["cleared", "damaged", "sleeps", "terminal"]);
+    }
+
+    #[test]
+    fn the_worktree_of_a_closed_terminal_session_goes_minutes_later() {
+        let m = Machine::new(&["closed"]);
+        m.talked("99999999-1", false, "closed", 15 * MINUTE);
+        // The list has a session that it can't name.
+        m.lists("[{\"kind\":\"interactive\",\"cwd\":\"/\"}]");
+        assert_eq!(m.left(), ["closed"]);
+        m.lists("[{\"kind\":\"interactive\",\"sessionId\":\"other\",\"cwd\":\"/\"}]");
+        assert_eq!(m.left(), [""; 0]);
     }
 
     /// Done, quiet, and its work landed: its worktree goes. One with other work is asked instead.
@@ -4864,7 +5061,7 @@ mod tests {
         // A session may have these: who has one can't be told in this pass.
         let maybe_had = make("maybe-had/app");
         age_all(&maybe_had, 2 * DAY);
-        age_all(&new, DAY / 24);
+        age_all(&new, 2 * MINUTE);
         // Somebody's own folder behind a link.
         let mine = f.repo.parent().unwrap().join("mine");
         std::fs::create_dir_all(mine.join("app/src")).unwrap();
@@ -5039,7 +5236,10 @@ mod tests {
         for id in ["term", "bg", "gone"] {
             std::fs::write(
                 project.join(format!("{id}.jsonl")),
-                format!("{{\"cwd\":\"/r/app/.claude/worktrees/of-{id}\"}}\n"),
+                format!(
+                    "{{\"type\":\"user\",\"sessionKind\":\"bg\",\
+                     \"cwd\":\"/r/app/.claude/worktrees/of-{id}\"}}\n"
+                ),
             )
             .unwrap();
         }
@@ -5052,7 +5252,7 @@ mod tests {
         cli.config_dir = Some(profile);
         let home = d.path().to_path_buf();
         let claims = tokio::task::spawn_blocking(move || {
-            let mut fresh = Fresh::new(&[cli]);
+            let mut fresh = Fresh::new(&[cli], None);
             fresh.home = Some(home);
             fresh.claims()
         })
@@ -5088,7 +5288,7 @@ mod tests {
             [Duration::ZERO, DAY].map(|ago| {
                 let at = SystemTime::now() - ago;
                 filetime::set_file_mtime(&log, at.into()).unwrap();
-                let mut fresh = Fresh::new(std::slice::from_ref(&cli));
+                let mut fresh = Fresh::new(std::slice::from_ref(&cli), None);
                 fresh.home = Some(home.clone());
                 let w = Path::new("/r/app/.claude/worktrees/w");
                 fresh.claims().unwrap().by(w)
@@ -5384,7 +5584,7 @@ mod tests {
             .build()
             .unwrap();
         let _in = rt.enter();
-        let f = Fresh::new(&[cli]);
+        let f = Fresh::new(&[cli], None);
         assert_eq!(f.transcripts(false).unwrap().len(), 1);
         // A session starts writing here after the pass's scan.
         std::fs::write(proj.join("s2.jsonl"), "{\"cwd\":\"/w/b\"}\n").unwrap();

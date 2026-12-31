@@ -1,10 +1,11 @@
 //! Which worktrees some session still has, also when it works from another folder: a session in
 //! the main checkout that made one and uses it by its path, its subagents, and sessions of a
-//! Claude Code profile this agent doesn't serve. A worktree no session has goes without its long
-//! idle wait, so whatever can't be read makes every worktree count as claimed.
+//! Claude Code profile this agent doesn't serve; and a session that is on no list just now, as it
+//! moves here or is started again. A worktree no session has goes without a wait, so whatever can't
+//! be read makes every worktree count as claimed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufRead, Seek, SeekFrom};
+use std::io::{BufRead, Read as _, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -24,6 +25,23 @@ const UNSERVED_FOR: Duration = Duration::from_secs(7 * 86_400);
 /// without it, and is asked by what it does itself.
 const SUBAGENT_FOR: Duration = Duration::from_secs(2 * 86_400);
 
+/// A session in a terminal is on no list between its end and its next start (`claude --resume`), and
+/// nothing on disk says that it will come back: its worktrees stay its own for this long after it last
+/// wrote. A background session has a job file as long as it exists, and needs no such time.
+const RESTARTS_WITHIN: Duration = Duration::from_secs(10 * 60);
+
+/// What Claude Code lists of the served profiles.
+#[derive(Clone, Debug, Default)]
+pub struct Listing {
+    /// Each id that a session goes by, with the one it is known by.
+    pub ids: HashMap<String, String>,
+    /// The profiles whose list doesn't show that a session in a terminal is gone: it is empty, or
+    /// has a session without an id.
+    pub unsure: BTreeSet<PathBuf>,
+    /// When the machine started.
+    pub booted: Option<SystemTime>,
+}
+
 /// Names of worktrees in a `.claude/worktrees/` (whatever the project: one name too many only
 /// keeps more), each with the ids of the sessions that have it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -38,6 +56,10 @@ pub struct Claims {
     pub asked: BTreeSet<String>,
     /// When a session, or a subagent of it, last worked with a worktree (ms since 1970).
     pub used: BTreeMap<String, u64>,
+    /// The folders of sessions on their way from or to this machine.
+    pub moving: Vec<PathBuf>,
+    /// The sessions of served profiles that are certainly gone, and when each last wrote.
+    pub gone: BTreeMap<String, SystemTime>,
 }
 
 /// Who has a worktree.
@@ -63,6 +85,9 @@ impl Claims {
     /// [`Claims::has`] for a session other than `owner`.
     pub fn has_besides(&self, path: &Path, owner: Option<&str>) -> bool {
         let Some(n) = name_of(path) else { return true };
+        if self.moves(path) {
+            return true;
+        }
         let by = |names: &Names| {
             let mut ids = names.get(&n).into_iter().flatten();
             ids.any(|id| owner != Some(id))
@@ -75,12 +100,19 @@ impl Claims {
         let Some(n) = name_of(path) else {
             return By::Session;
         };
+        if self.moves(path) {
+            return By::Session;
+        }
         match (self.own.get(&n), self.helpers.get(&n)) {
             (Some(ids), _) if !ids.is_subset(&self.over) => By::Session,
             (Some(_), _) => By::Done,
             (None, Some(_)) => By::Subagent,
             (None, None) => By::Nobody,
         }
+    }
+
+    fn moves(&self, path: &Path) -> bool {
+        self.moving.iter().any(|f| live::inside(f, path))
     }
 
     /// When a session last worked with the worktree at `path`, as far as conversations say when.
@@ -129,7 +161,8 @@ fn named_in(text: &[u8], out: &mut BTreeSet<String>) {
 /// Nor what pooltime's own notices name, or the news that a subagent or command ended
 /// ([`without_notices`]): it gives a finished subagent's worktree to nobody.
 fn worked_with(line: &[u8], out: &mut BTreeSet<String>) {
-    if memchr::memmem::find(line, FOLDER).is_none() {
+    let has = |what: &[u8]| memchr::memmem::find(line, what).is_some();
+    if !has(FOLDER) && !has(ADDS) {
         return;
     }
     let Ok(mut v) = serde_json::from_slice::<Value>(line) else {
@@ -146,6 +179,14 @@ fn worked_with(line: &[u8], out: &mut BTreeSet<String>) {
                 *s = without_notices(s);
             }
         }
+    }
+    let parts = v.pointer("/message/content").and_then(Value::as_array);
+    for p in parts
+        .into_iter()
+        .flatten()
+        .filter(|p| p["type"] == "tool_use")
+    {
+        made_by(p["input"]["command"].as_str().unwrap_or_default(), out);
     }
     let mut named = |v: &Value| named_in(v.to_string().as_bytes(), out);
     let kind = v["type"].as_str().unwrap_or_default();
@@ -168,6 +209,18 @@ fn worked_with(line: &[u8], out: &mut BTreeSet<String>) {
         // Copies of whole requests, tool answers and all.
         k if k.starts_with("api-request") => {}
         _ => named(&v),
+    }
+}
+
+/// The command that makes a worktree.
+const ADDS: &[u8] = b"worktree add";
+
+/// The worktrees that `command` may make by a relative path or in a loop (`cd .claude/worktrees; for
+/// n in a b; do git worktree add ../$n`): each of its words may be the name of one.
+fn made_by(command: &str, out: &mut BTreeSet<String>) {
+    if command.as_bytes().windows(ADDS.len()).any(|w| w == ADDS) {
+        let words = command.split(|c: char| !(c.is_ascii_alphanumeric() || "-_.+@#~".contains(c)));
+        out.extend(words.filter(|w| !w.is_empty()).map(str::to_owned));
     }
 }
 
@@ -292,37 +345,89 @@ fn seen_in(path: &Path) -> std::io::Result<Seen> {
     Ok(seen)
 }
 
-/// The worktrees that the sessions `listed` (each id they go by, with the one they are known by)
-/// of the `served` profiles have by their conversations, and those in the jobs and newer
-/// conversations of the `unserved` ones. `None` when any of it can't be read. Blocking.
+/// The conversation at `path` last went on in a background session, by the newest message at its end.
+/// False when that can't be told, as for one in a terminal.
+fn in_background(path: &Path) -> bool {
+    const TAIL: u64 = 1 << 20;
+    let read = || {
+        let mut f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
+        let mut end = Vec::new();
+        f.read_to_end(&mut end).ok()?;
+        end.rsplit(|b| *b == b'\n').find_map(|line| {
+            let row: Value = serde_json::from_slice(line).ok()?;
+            let message = matches!(row["type"].as_str()?, "user" | "assistant");
+            message.then(|| row["sessionKind"] == "bg")
+        })
+    };
+    read().unwrap_or(false)
+}
+
+/// Whether the session that wrote `t`, in a profile whose list and jobs don't have it, may go on:
+/// started again a moment later, or after a restart of the machine that cut it off.
+fn may_go_on(
+    t: &live::Transcript,
+    sure: bool,
+    damaged: bool,
+    booted: Option<SystemTime>,
+    now: SystemTime,
+) -> bool {
+    let ago = now.duration_since(t.written).unwrap_or_default();
+    if ago > live::ACTIVITY_WINDOW {
+        return false;
+    }
+    // It has a job file for as long as it exists; one that can't be read may be this one's.
+    if in_background(&t.path) {
+        return damaged;
+    }
+    !sure || ago < RESTARTS_WITHIN || booted.is_none_or(|b| t.written < b)
+}
+
+/// The worktrees that the sessions of the `served` profiles that are `listed`, or may be about to be,
+/// have by their conversations, and those in the jobs and newer conversations of the `unserved` ones.
+/// `None` when any of it can't be read. Blocking.
 pub fn find(
     served: &[PathBuf],
-    listed: &HashMap<String, String>,
+    listed: &Listing,
     unserved: &[PathBuf],
     now: SystemTime,
 ) -> Option<Claims> {
     let mut claims = Claims::default();
+    // Those that may be back, though one of their conversations looks as if they were gone.
+    let mut back = BTreeSet::new();
     let profiles = served.iter().map(|d| (d, true));
     for (dir, served) in profiles.chain(unserved.iter().map(|d| (d, false))) {
         // A job also names its worktree, and the ids its session had before (`/clear`, a resume).
         let jobs = jobs(dir)?;
-        for (id, text) in &jobs {
+        for j in &jobs {
             let mut names = BTreeSet::new();
-            named_in(text.as_bytes(), &mut names);
-            Claims::add(&mut claims.own, id, names);
+            named_in(j.text.as_bytes(), &mut names);
+            Claims::add(&mut claims.own, &j.session, names);
         }
+        let damaged = jobs.iter().any(|j| j.damaged);
+        let sure = !listed.unsure.contains(dir);
         for t in live::transcripts(dir)? {
             let ago = now.duration_since(t.written).unwrap_or_default();
             if t.subagent && ago > SUBAGENT_FOR {
+                // Too long ago for anything here to look at.
                 continue;
             }
-            let of_job = || jobs.iter().find(|(_, j)| j.contains(&t.session_id));
-            let session = match listed.get(&t.session_id) {
+            let of_job = || jobs.iter().find(|j| j.is_of(&t.session_id));
+            let session = match listed.ids.get(&t.session_id) {
                 Some(id) => id,
                 None => match of_job() {
-                    Some((id, _)) => id,
+                    Some(j) => &j.session,
                     None if !served && ago <= UNSERVED_FOR => &t.session_id,
-                    None => continue,
+                    None if served && may_go_on(&t, sure, damaged, listed.booted, now) => {
+                        back.insert(t.session_id.clone());
+                        &t.session_id
+                    }
+                    None => {
+                        let last = claims.gone.entry(t.session_id).or_insert(t.written);
+                        *last = (*last).max(t.written);
+                        continue;
+                    }
                 },
             };
             // One at work now counts like its session.
@@ -341,18 +446,43 @@ pub fn find(
             }
         }
     }
+    claims.gone.retain(|id, _| !back.contains(id));
     Some(claims)
 }
 
-/// The state files of a profile's background sessions, by the session's id.
-fn jobs(profile: &Path) -> Option<Vec<(String, String)>> {
+/// The state file of a background session.
+struct Job {
+    /// Its folder's name: how its session's id starts.
+    id: String,
+    session: String,
+    text: String,
+    /// It can't be read as one: the power went while it was written, say.
+    damaged: bool,
+}
+
+impl Job {
+    /// The conversation `id` is its session's.
+    fn is_of(&self, id: &str) -> bool {
+        self.text.contains(id) || (self.damaged && !self.id.is_empty() && id.starts_with(&self.id))
+    }
+}
+
+/// Those of a profile.
+fn jobs(profile: &Path) -> Option<Vec<Job>> {
     let mut out = Vec::new();
     for job in live::entries(&profile.join("jobs"))? {
         match std::fs::read(job.join("state.json")) {
             Ok(text) => {
                 let state: Value = serde_json::from_slice(&text).unwrap_or_default();
-                let id = state["sessionId"].as_str().unwrap_or_default().to_owned();
-                out.push((id, String::from_utf8_lossy(&text).into_owned()));
+                let session = state["sessionId"].as_str().unwrap_or_default().to_owned();
+                out.push(Job {
+                    id: (job.file_name().unwrap_or_default())
+                        .to_string_lossy()
+                        .into(),
+                    session,
+                    text: String::from_utf8_lossy(&text).into_owned(),
+                    damaged: !state.is_object(),
+                });
             }
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
             Err(_) => return None,
@@ -409,7 +539,12 @@ mod tests {
             &p.join("projects/-r-app/old.jsonl"),
             "{\"cwd\":\"/r/app/.claude/worktrees/left\"}\n",
         );
-        let listed = HashMap::from([("s1".to_owned(), "s1".to_owned())]);
+        let hours = SystemTime::now() - Duration::from_secs(4 * 3600);
+        filetime::set_file_mtime(p.join("projects/-r-app/old.jsonl"), hours.into()).unwrap();
+        let listed = Listing {
+            ids: HashMap::from([("s1".to_owned(), "s1".to_owned())]),
+            ..Listing::default()
+        };
         let look = || find(std::slice::from_ref(&p), &listed, &[], SystemTime::now()).unwrap();
         let c = look();
         assert!(c.has(&wt("one")) && c.has(&wt("one/sub")) && c.has(&wt("two")));
@@ -486,6 +621,55 @@ mod tests {
         assert!(look().has(&wt("three")) && look().has(&wt("one")));
     }
 
+    /// Whose conversation nobody lists: when it still has its worktree.
+    #[test]
+    fn a_session_on_no_list_has_its_worktree_while_it_may_go_on() {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let now = SystemTime::now();
+        let has = |kind: &str, ago: u32, booted: Option<u32>, unsure: bool| {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join(".claude");
+            let t = p.join("projects/-r-app/s1.jsonl");
+            let row = |kind: &str| {
+                serde_json::json!({"type": "user", "cwd": "/r/app/.claude/worktrees/w",
+                    "sessionKind": kind, "message": {"content": "\"sessionKind\":\"bg\""}})
+            };
+            // What it was before doesn't count.
+            put(&t, &format!("{}\n{}\n", row("bg"), row(kind)));
+            filetime::set_file_mtime(&t, (now - MINUTE * ago).into()).unwrap();
+            let listed = Listing {
+                unsure: unsure.then(|| p.clone()).into_iter().collect(),
+                booted: booted.map(|b| now - MINUTE * b),
+                ..Listing::default()
+            };
+            let c = find(&[p], &listed, &[], now).unwrap();
+            assert_ne!(c.has(&wt("w")), c.gone.contains_key("s1"));
+            c.has(&wt("w"))
+        };
+        let up = Some(9999);
+        assert!(!has("bg", 0, up, true), "removed");
+        assert!(has("", 5, up, false) && !has("", 15, up, false));
+        assert!(has("", 15, up, true), "the list proves nothing");
+        assert!(has("", 15, Some(10), false), "cut off by a restart");
+        assert!(has("", 15, None, false));
+        assert!(!has("", 200, Some(10), true));
+    }
+
+    #[test]
+    fn a_worktree_made_by_a_relative_path_is_claimed() {
+        let made = |command: &str| {
+            let mut out = BTreeSet::new();
+            let row = serde_json::json!({"type": "assistant", "cwd": "/r/app", "message":
+                {"content": [{"type": "tool_use", "input": {"command": command}}]}});
+            worked_with(row.to_string().as_bytes(), &mut out);
+            out
+        };
+        assert!(made("set -e\ngit worktree add -b fix ../one origin/main").contains("one"));
+        let two = made("cd .claude/worktrees; for n in a b; do git worktree add \"$n\"; done");
+        assert!(two.contains("a") && two.contains("b"));
+        assert!(made("git worktree list; ls ../one").is_empty());
+    }
+
     #[test]
     fn a_conversation_says_when_it_last_used_a_worktree_and_what_it_asked() {
         let mut seen = Seen::default();
@@ -535,7 +719,7 @@ mod tests {
         put(&d.path().join(".claude.json"), "{}");
         let others = unserved(d.path(), std::slice::from_ref(&served)).unwrap();
         assert_eq!(others, std::slice::from_ref(&other));
-        let c = find(&[served], &HashMap::new(), &others, SystemTime::now()).unwrap();
+        let c = find(&[served], &Listing::default(), &others, SystemTime::now()).unwrap();
         assert!(c.has(&wt("asleep")) && c.has(&wt("new")) && !c.has(&wt("old")));
     }
 
@@ -545,7 +729,7 @@ mod tests {
         // `projects` is a file: listing it fails with something else than "not there".
         put(&d.path().join(".claude/projects"), "");
         let p = [d.path().join(".claude")];
-        assert_eq!(find(&p, &HashMap::new(), &[], SystemTime::now()), None);
-        assert_eq!(find(&[], &HashMap::new(), &p, SystemTime::now()), None);
+        assert_eq!(find(&p, &Listing::default(), &[], SystemTime::now()), None);
+        assert_eq!(find(&[], &Listing::default(), &p, SystemTime::now()), None);
     }
 }

@@ -71,7 +71,7 @@ pub(crate) fn create_dirs(dir: &Path) -> Result<()> {
 }
 
 /// The records' folder in the agent's folder.
-const DIR: &str = "moves";
+pub(crate) const DIR: &str = "moves";
 
 struct Held {
     rec: AgentMove,

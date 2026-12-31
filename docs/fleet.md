@@ -550,7 +550,8 @@ off = []                          # cleaners turned off here: worktrees, build-o
                                   # session-folders, temp-folders, processes, conversations
 report_only = []                  # cleaners that only plan and log here
 every_repo = true                 # worktrees of every project here, not only the --repo ones
-unclaimed_hours = 3               # how long a worktree that no session has sits untouched before removal
+unclaimed_hours = 3               # how long a worktree sits untouched before removal once its work landed and
+                                  # only done sessions have it; one no session has goes on the next run
 worktree_idle_hours = 24          # ... a merged one that a session still has
 on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
 local_days = 30                   # ... one with commits only on its local branch (backup ref first)
@@ -3573,22 +3574,36 @@ The agent removes linked git worktrees, never a repo's main checkout, of every p
   them. One made by hand elsewhere stays. `[cleanup] every_repo = false` leaves these projects'
   worktrees alone.
 
-How long one must sit untouched first depends on whether a session still has it. The time counts from the
+One that no session has goes on the next run. How long another must sit untouched first depends on who has it. The time counts from the
 last change to its top folder, its last commit or checkout, or when a session that has it last worked with it,
 whichever is latest.
 
-**No session has it:** a worktree in a `.claude/worktrees/` goes after `unclaimed_hours` (3), merged or
+**No session has it:** a worktree in a `.claude/worktrees/` goes on the next run, without a wait, merged or
 not. A session has a worktree when it is listed (sleeping, done or stopped ones too, and those open in a
-terminal) and it, or a subagent of it, works in it or named it in a tool call; being in the output of a
+terminal) and it, or a subagent of it, works in it or named it in a tool call (also by a relative path in a command with
+`git worktree add`); being in the output of a
 command, as in `git worktree list`, or in the news that a subagent or command ended doesn't count, and a
 subagent's use counts for 2 days after it last worked. So does a background session of a Claude Code profile
 the agent doesn't serve (`~/.claude`, `~/.claude-*`), and a conversation of such a profile from the last 7
-days. When any of that, or what programs have open, can't be read, no worktree goes early. A terminal
-session that was closed is not listed any more, and its worktree goes. A subagent's never-pushed
-worktree keeps its limit below, as its session may still take the work over, unless that landed; commits
+days. When any of that, or what programs have open, can't be read, no worktree goes early. Commits
 on a detached HEAD that nothing else has never go.
 
-**Its work landed, and nobody is at it any more:** also after `unclaimed_hours`. That is so when only
+A session can also be on no list for a moment. It keeps its worktree:
+
+- while it starts: Claude Code locks the worktrees it makes for as long as the session's process runs, and a
+  background session has its job file before it is listed. One made by hand (`git worktree add`) shows
+  nothing until somebody works in it, so a worktree stays for its first 10 minutes;
+- while it moves to or from this machine, by the agent's record of the move, and after a start that failed
+  here and can be tried again. When a record can't be read, no worktree goes early;
+- while it sleeps or waits to be resumed, by its job file. One that was damaged, by a power cut say, still
+  counts for the session it is named after, and while there is one, for 3 hours, for any background session
+  of the profile that is on no list;
+- while it is started again in a terminal (`claude --resume`): nothing on the disk says that a closed terminal
+  session will come back, so its worktree stays for 10 minutes after it last wrote. For 3 hours when a
+  restart of the machine cut it off, or when `claude agents` lists nothing for the profile, or a session
+  without an id.
+
+**Its work landed, and nobody is at it any more:** after `unclaimed_hours` (3). That is so when only
 subagents had it and none of them wrote anything for 3 hours (then also when they did nothing in it), or when the sessions that have it are done or
 stopped and wrote nothing for 3 hours. A session with a pin, a schedule, a question or a flag for you, a board
 or an open pull request, or one being moved, still has its worktree, and so does one where any of that can't be told. A done session whose work
@@ -3652,7 +3667,8 @@ Whatever the tier, a worktree is removed only when all of these hold:
   `projects/` written in the last 3 hours has it as its project folder or as a `"cwd"` field (a
   session that started in the main checkout and moved into the worktree; a transcript that only
   mentions the path in text doesn't count; subagents' transcripts do; a transcript that can't be read, or whose end is one
-  line too long to read, counts as naming every path; a long path matches Claude Code's shortened,
+  line too long to read, counts as naming every path; for a worktree that no session has, what a session
+  wrote that is certainly gone doesn't count; a long path matches Claude Code's shortened,
   hashed folder name by its first 200 characters), and no process of this user has a file in it open
   (an editor that has read a file and closed it again can't be seen: a clean worktree shown in one can go);
 - it has been untouched for its limit (above).
@@ -3664,7 +3680,8 @@ unmerged work, so that branch stays too, and so does one whose log names commits
 amended or dropped by a reset, as the log goes with the branch).
 
 **Folders git no longer knows.** What is left in a `.claude/worktrees/` once its worktree is gone: a
-folder that holds only empty folders (a build tool made them again) goes after `unclaimed_hours`, or
+folder that holds only empty folders (a build tool made them again) goes on the next run once nothing
+changed in it for 10 minutes, or
 after `stale_days` when a session has it or that can't be told, when nothing uses it. So does one with nothing
 but files in `build`, `target`, `.build`, `.gradle`, `.kotlin`, `DerivedData`, `node_modules` or `__pycache__`
 folders, or an IDE's `.idea/*.xml` and `*.iml`, when git's ignore rules in the main checkout (your own for every repo too) cover every one of them and none is a

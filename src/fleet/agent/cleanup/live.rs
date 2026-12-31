@@ -292,6 +292,23 @@ impl Snapshot {
         out
     }
 
+    /// Without what the sessions `gone` wrote, for a worktree that no session has: they are on no list
+    /// any more ([`super::claims::Claims::gone`]). One that wrote since then, or is listed now, counts.
+    pub fn without_gone(&self, gone: &std::collections::BTreeMap<String, SystemTime>) -> Snapshot {
+        let mut out = self.clone();
+        let listed = |id: &String| {
+            let mut all = self.sessions.iter().flatten();
+            all.any(|s| s.session_id == *id || s.other_ids.contains(id))
+        };
+        if let Some(transcripts) = &mut out.transcripts {
+            transcripts.retain(|t| {
+                gone.get(&t.session_id).is_none_or(|last| t.written > *last)
+                    || listed(&t.session_id)
+            });
+        }
+        out
+    }
+
     /// Why `path` is in use (or must be taken as in use); `None` when nothing uses it.
     pub fn why_live(&self, path: &Path, owner: Option<&Owner>, now: SystemTime) -> Option<String> {
         let canon = path.canonicalize().ok();
