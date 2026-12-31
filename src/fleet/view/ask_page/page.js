@@ -14,7 +14,6 @@ let drawn = ''; // which state is on screen
 let since = performance.now();
 let typed = 0;
 let gone = false;
-let note = '';
 
 const el = (name, props = {}, ...inside) => {
   const { on, ...rest } = props;
@@ -95,12 +94,13 @@ function markdown(text) {
 
 const large = el('dialog', { on: { click: () => large.close() } });
 document.body.append(large);
+function enlarge(img) {
+  large.replaceChildren(el('img', { src: img.src, alt: img.alt }));
+  large.showModal();
+}
 function picture(p, n) {
   const img = el('img', { alt: p.caption || `Picture ${n + 1}` });
-  img.addEventListener('click', () => {
-    large.replaceChildren(el('img', { src: img.src, alt: img.alt }));
-    large.showModal();
-  });
+  img.addEventListener('click', () => enlarge(img));
   const it = el('figure', {}, el('figcaption', {}, p.caption), img);
   call('shown', { n }).then(r => r.blob()).then(b => (img.src = URL.createObjectURL(b)))
     .catch(e => img.replaceWith(el('span', { className: 'dim' }, `Not here: ${e.message}`)));
@@ -108,13 +108,14 @@ function picture(p, n) {
 }
 
 function wrote() {
-  const text = el('div', { className: 'text' }, markdown(ask.wrote ?? ''));
-  const all = el('button', { type: 'button', className: 'quiet', hidden: true, on: { click: () => { text.classList.remove('long'); all.remove(); } } }, 'Show all of it');
+  // The end of a long text is what stands nearest to the question: the rest is a press away.
+  const text = el('div', { className: 'text' }, el('div', {}, markdown(ask.wrote ?? '')));
+  const all = el('button', { type: 'button', className: 'quiet', hidden: true, on: { click: () => { text.classList.remove('long'); all.remove(); } } }, 'Show what came before');
   requestAnimationFrame(() => {
-    if (text.scrollHeight > 420) { text.classList.add('long'); all.hidden = false; }
+    if (text.scrollHeight > 520) { text.classList.add('long'); all.hidden = false; }
   });
-  const where = [ask.project, ask.machine, ask.at].filter(Boolean).join(' · ');
-  return el('section', { className: 'wrote' }, el('p', { className: 'dim' }, el('b', {}, ask.who), ` wrote · ${where}`), text, all,
+  const where = [ask.project, ask.machine].filter(Boolean).map(x => el('span', {}, ` · ${x}`));
+  return el('section', { className: 'wrote' }, el('p', { className: 'dim from' }, 'From ', el('b', {}, ask.who), where), all, text,
     ask.pictures.length ? el('div', { className: 'pics' }, ask.pictures.map(picture)) : null);
 }
 
@@ -132,36 +133,41 @@ function one(q, i) {
       changed();
     });
     box.append(el('label', { className: 'option', on: { pointerdown: () => (was = input.checked) } }, input,
-      el('span', {}, el('b', {}, o.label), q.pick === n + 1 ? el('span', { className: 'pick' }, 'suggested') : null,
-        o.text ? el('span', { className: 'dim' }, o.text) : null,
-        q.pick === n + 1 && q.why ? el('span', { className: 'dim' }, q.why) : null)));
+      el('span', {}, el('b', {}, o.label), o.text ? el('span', { className: 'dim' }, o.text) : null,
+        q.pick === n + 1 ? el('span', { className: 'pick' }, q.why ? `Suggested: ${q.why}` : 'Suggested') : null)));
     return input;
   });
-  const words = el('textarea', { value: g.words, placeholder: q.options.length ? 'Or say it in your own words' : 'Your answer', ariaLabel: 'Your own words' });
+  const words = el('textarea', { value: g.words, ariaLabel: 'Your own words' });
   const added = el('div', { className: 'added' });
   const file = el('input', { type: 'file', accept: TYPES.join(), multiple: true, hidden: true, on: { change: () => { add(file.files); file.value = ''; } } });
-  const own = el('div', { className: 'own' }, words, added, el('div', { className: 'foot' },
-    el('span', { className: 'dim' }, 'Paste or drop pictures here'), file,
-    el('button', { type: 'button', className: 'quiet', on: { click: () => file.click() } }, 'Add a picture')));
+  const no = el('div', { className: 'no', role: 'status', hidden: true });
+  const own = el('div', { className: 'own' }, words, added, no, el('div', { className: 'foot dim' }, 'Paste or drop pictures, or ', file,
+    el('button', { type: 'button', className: 'quiet', on: { click: () => file.click() } }, 'choose them')));
+  g.hint = () => {
+    const picked = [...g.picked].map(n => q.options[n - 1].label).join(', ');
+    words.placeholder = !q.options.length ? 'Your answer' : picked ? `Add to “${picked}” (optional)` : 'Or write your own answer';
+  };
+  g.hint();
   const thumbs = () => {
     added.hidden = !g.pictures.length;
-    added.replaceChildren(...g.pictures.map(p => el('span', {}, el('img', { src: p.url, alt: p.file.name }),
+    added.replaceChildren(...g.pictures.map(p => el('span', {}, el('img', { src: p.url, alt: p.file.name, on: { click: e => enlarge(e.target) } }),
       el('button', { type: 'button', ariaLabel: 'Remove this picture', on: { click: () => { g.pictures = g.pictures.filter(x => x !== p); thumbs(); changed(); } } }, '×'))));
   };
   function add(files) {
+    let why = '';
     for (const f of files) {
-      if (!TYPES.includes(f.type)) note = `${f.name || 'That'} is no picture that can be sent: PNG, JPEG, GIF or WebP.`;
-      else if (f.size > LARGEST) note = `${f.name || 'That picture'} is larger than 10 MB.`;
-      else if (given.flatMap(g => g.pictures).length >= MOST) note = `At most ${MOST} pictures.`;
+      if (!TYPES.includes(f.type)) why = 'Not added: only PNG, JPEG, GIF or WebP.';
+      else if (f.size > LARGEST) why = 'Not added: larger than 10 MB.';
+      else if (given.flatMap(g => g.pictures).length >= MOST) why = `Not added: ${MOST} pictures at most.`;
       else g.pictures.push({ file: f, url: URL.createObjectURL(f) });
     }
+    [no.textContent, no.hidden] = [why, !why];
     thumbs();
     changed();
   }
   g.add = add;
   words.addEventListener('input', () => { g.words = words.value; changed(); });
-  words.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(e); });
-  own.addEventListener('dragover', e => own.classList.add('over'));
+  own.addEventListener('dragover', () => own.classList.add('over'));
   own.addEventListener('dragleave', e => { if (!own.contains(e.relatedTarget)) own.classList.remove('over'); });
   own.addEventListener('drop', () => own.classList.remove('over'));
   thumbs();
@@ -177,7 +183,7 @@ addEventListener('drop', e => {
   if (e.isTrusted && drawn === 'open' && e.dataTransfer.files.length) target(e).add(e.dataTransfer.files);
 });
 addEventListener('paste', e => {
-  if (!e.isTrusted || drawn !== 'open' || !e.clipboardData.files.length) return;
+  if (!e.isTrusted || drawn !== 'open' || !e.clipboardData.files.length || e.clipboardData.types.includes('text/plain')) return; // words copied from a document bring a picture of themselves
   e.preventDefault();
   target(e).add(e.clipboardData.files);
 });
@@ -187,8 +193,8 @@ let button, said;
 function changed() {
   typed = Date.now();
   button.disabled = !given.every(full);
-  said.textContent = note;
-  note = '';
+  said.textContent = '';
+  for (const g of given) g.hint();
 }
 
 function answers() {
@@ -197,12 +203,14 @@ function answers() {
     el('p', {}, [...[...given[i].picked].map(n => q.options[n - 1].label), given[i].words.trim()].filter(Boolean).join('\n')),
     given[i].pictures.length ? el('div', { className: 'added' }, given[i].pictures.map(p => el('span', {}, el('img', { src: p.url, alt: '' })))) : null));
 }
-const card = (kind, title, ...inside) => el('section', { className: `card ${kind}`, role: 'status' }, el('h2', {}, title), ...inside);
+const card = (kind, title, ...inside) => el('section', { className: `card ${kind}`, role: 'status' }, typeof title === 'string' ? el('h2', {}, title) : title, ...inside);
+const takeBack = () => el('button', { type: 'button', on: { click: back } }, 'Take back');
+const head = (title, ...more) => el('div', { className: 'head' }, el('h2', {}, title), ...more);
 const kept = () => {
   const words = given.map(g => g.words.trim()).filter(Boolean).join('\n\n');
   if (!given.some(full)) return [];
-  const copy = el('button', { type: 'button', on: { click: () => navigator.clipboard.writeText(words).then(() => (copy.textContent = 'Copied')) } }, 'Copy your words');
-  return [el('p', { className: 'dim' }, 'What you had here, not sent:'), ...answers(), words ? el('div', { className: 'go' }, copy) : null];
+  const copy = el('button', { type: 'button', on: { click: () => navigator.clipboard.writeText(words).then(() => (copy.textContent = 'Copied')) } }, 'Copy text');
+  return [el('p', { className: 'dim' }, 'Not sent:'), ...answers(), words ? el('div', { className: 'go' }, copy) : null];
 };
 
 function draw(now) {
@@ -216,17 +224,16 @@ function draw(now) {
     open: () => {
       button = el('button', { type: 'button', className: 'send', on: { click: send } }, 'Send');
       said = el('span', { className: 'dim', role: 'status' });
-      return [...ask.questions.map(one), el('div', { className: 'go' }, button, said)];
+      const keys = el('span', { className: 'dim keys' }, /Mac/.test(navigator.platform) ? '⌘ Enter' : 'Ctrl Enter');
+      return [...ask.questions.map(one), el('div', { className: 'go' }, button, keys, said)];
     },
     terminal: () => [...asked(), card('over', "This can't be undone", el('p', {}, 'Answer it in pooltime view.'))],
-    held: () => [...asked(), card('', el('span', {}, `Goes to ${ask.who} in `, el('span', { className: 'left' }, `${now.left}`), ' s'), ...answers(),
-      el('div', { className: 'go' }, el('button', { type: 'button', on: { click: back } }, 'Take back')))],
-    sending: () => [...asked(), card('', `Sending to ${ask.who} …`, ...answers())],
-    waiting: () => [...asked(), card('', `Waits for ${ask.who}`, el('p', {}, now.why ?? ''), ...answers(),
-      el('div', { className: 'go' }, el('button', { type: 'button', on: { click: back } }, 'Take back')))],
+    held: () => [...asked(), card('way', head(el('span', {}, 'Sending in ', el('span', { className: 'left' }, `${now.left}`), ' s'), takeBack()), ...answers())],
+    sending: () => [...asked(), card('way', 'Sending …', ...answers())],
+    waiting: () => [...asked(), card('way', head('Not there yet, trying again', takeBack()), el('p', {}, now.why ?? ''), ...answers())],
     sent: () => [...asked(), card('sent', `✓ ${ask.who} has your answer`, ...answers(), el('p', { className: 'dim' }, 'You can close this page.'))],
-    over: () => [...asked(), card('over', 'This question is over', el('p', {}, now.why ?? ''), ...kept())],
-    gone: () => [...asked(), card('over', 'pooltime view was closed', el('p', {}, 'This page can no longer send. Open the question again from pooltime view.'), ...kept())],
+    over: () => [...asked(), card(given.some(full) ? 'over' : '', 'This question is over', el('p', {}, now.why ?? ''), ...kept())],
+    gone: () => [...asked(), card('over', 'This page can no longer send', el('p', {}, 'Open the question again from pooltime view.'), ...kept())],
   }[state]();
   main.replaceChildren(...(ask.wrote || ask.pictures.length ? [wrote()] : [el('p', { className: 'dim' }, `${ask.who} asks`)]), ...below);
   if (state === 'open') changed(), (typed = 0);
@@ -239,9 +246,10 @@ const soon = () => performance.now() - since < SETTLED;
 for (const what of ['focus', 'resize']) addEventListener(what, () => (since = performance.now()));
 document.addEventListener('visibilitychange', () => (since = performance.now()));
 
+document.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.repeat) send(e); });
 async function send(e) {
   if (!e.isTrusted || drawn !== 'open' || button.disabled) return;
-  if (soon()) return void (said.textContent = 'Press once more.');
+  if (soon()) return void (said.textContent = 'Not sent yet. Press Send again.');
   button.disabled = true;
   try {
     const all = [];
@@ -266,7 +274,7 @@ function lost() {
   // Another program could have the port by now: it is told nothing more.
   gone = true;
   if (ask) draw({});
-  else main.replaceChildren(card('over', 'Open it again from pooltime view', el('p', {}, 'This page can be opened once, and only while pooltime view runs.')));
+  else main.replaceChildren(card('', 'This page can no longer send', el('p', {}, 'Open the question again from pooltime view.')));
 }
 function take(now) {
   if (now.ask && now.ask.version !== ask?.version) {
