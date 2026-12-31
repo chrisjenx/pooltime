@@ -2,6 +2,7 @@ package dev.pooltime.core.net
 
 import io.ktor.http.fromHttpToGmtDate
 import dev.pooltime.core.outbox.DialogAnswer
+import dev.pooltime.core.outbox.ShownQuestion
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.ErrorBody
 import dev.pooltime.core.proto.FleetJson
@@ -312,11 +313,12 @@ class FleetApi(
         triedMsAgo: Long? = null,
         dialog: String? = null,
         answers: List<DialogAnswer>? = null,
+        shown: List<ShownQuestion>? = null,
     ): CommandOutcome {
         require(text.isNotBlank()) { "a reply cannot be empty" }
         return command(
             "/sessions/${seg(sessionId)}/reply",
-            FleetJson.encodeToString(ReplyRequest.serializer(), ReplyRequest(text, images, sendId, triedMsAgo, dialog, answers)),
+            FleetJson.encodeToString(ReplyRequest.serializer(), ReplyRequest(text, images, sendId, triedMsAgo, dialog, answers, shown)),
         )
     }
 
@@ -820,6 +822,7 @@ private data class ReplyRequest(
     @SerialName("tried_ms_ago") val triedMsAgo: Long? = null,
     val dialog: String? = null,
     val answers: List<DialogAnswer>? = null,
+    val shown: List<ShownQuestion>? = null,
 )
 
 sealed interface TranscriptEvent {

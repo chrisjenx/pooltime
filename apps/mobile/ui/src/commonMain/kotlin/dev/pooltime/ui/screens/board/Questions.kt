@@ -75,6 +75,7 @@ import dev.pooltime.core.board.Ticket
 import dev.pooltime.core.board.boardTag
 import dev.pooltime.core.markdown.withoutMarks
 import dev.pooltime.core.board.detailParts
+import dev.pooltime.core.board.hiddenLine
 import dev.pooltime.core.board.standLine
 import dev.pooltime.core.board.standWord
 import dev.pooltime.core.prompt.straight
@@ -144,15 +145,16 @@ private fun TabPill(text: String, selected: Boolean, accent: Color?, modifier: M
 fun BoardAgeLine(ui: BoardUi, onRetry: () -> Unit) {
     val at = ui.at ?: return
     val error = ui.error
-    if (!ui.loaded || (!ui.offline && error == null)) return
+    val off = ui.offline || ui.away
+    if (!ui.loaded || (!off && error == null)) return
     Row(Modifier.fillMaxWidth().padding(horizontal = Spacing.edge), verticalAlignment = Alignment.CenterVertically) {
         Text(
-            "List from ${clockTime(at, nowMs())}" + if (error != null && !ui.offline) ". The newer one didn't load: $error" else "",
+            "List from ${clockTime(at, nowMs())}" + if (error != null && !off) ". The newer one didn't load: $error" else "",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.weight(1f).padding(vertical = Spacing.xs),
         )
-        if (error != null && !ui.offline) TextButton(onClick = onRetry) { Text("Retry") }
+        if (error != null && !off) TextButton(onClick = onRetry) { Text("Retry") }
     }
 }
 
@@ -291,6 +293,7 @@ internal fun QuestionBody(
             if (item.prompt != null) Text(item.asked, style = MaterialTheme.typography.titleMedium)
             else QuestionText(item.asked, links, Modifier.onGloballyPositioned(reading::placed), style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 23.sp, letterSpacing = 0.2.sp, color = MaterialTheme.colorScheme.onSurface))
             if (q == null) return@Column
+            hiddenLine(q)?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             if (q.pictures.isNotEmpty()) {
                 Column {
                     Label(remember(q) { boardTag(q) }.orEmpty())

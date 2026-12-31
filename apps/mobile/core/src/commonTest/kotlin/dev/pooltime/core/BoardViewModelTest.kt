@@ -9,6 +9,7 @@ import dev.pooltime.core.board.BoardPictures
 import dev.pooltime.core.board.BoardReader
 import dev.pooltime.core.board.Boards
 import dev.pooltime.core.board.PictureState
+import dev.pooltime.core.board.hiddenLine
 import dev.pooltime.core.board.standLine
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
@@ -121,6 +122,16 @@ class BoardViewModelTest {
         /** The stream says something at once. */
         var connects = true
         val replies = mutableListOf<String>()
+        val bodies = mutableListOf<String>()
+
+        /** Session `a1` on `mini-2` asks what the board shows, in a dialog. Null: the fleet has no such session. */
+        var askerProfile: String? = null
+        var askers = false
+        var straight = true
+        var askerOnline = true
+        var notAsShown = false
+        var askerRefuses: (suspend () -> Nothing)? = null
+        var profile: String? = null
         var refuse: (suspend () -> Nothing)? = null
         var replyStatus = HttpStatusCode.OK
         var replyBody = """{"machine":"mini-1","result":{"ok":true}}"""
@@ -146,11 +157,15 @@ class BoardViewModelTest {
                     respond(if (status != HttpStatusCode.OK) """{"error":"no such file"}""" else if ("/j2/" in name) other!! else file, status, json)
                 }
                 req.method == HttpMethod.Post -> {
-                    val text = FleetJson.parseToJsonElement(req.body.toByteArray().decodeToString()).jsonObject.getValue("text").jsonPrimitive.content
+                    val body = req.body.toByteArray().decodeToString()
+                    val text = FleetJson.parseToJsonElement(body).jsonObject.getValue("text").jsonPrimitive.content
+                    bodies += body
+                    val asker = "/sessions/a1/" in path
                     replies += text
                     log += "${path.substringAfter("/sessions/").substringBefore('/')} $text"
-                    refuse?.invoke()
-                    respond(replyBody, replyStatus, json)
+                    if (asker) askerRefuses?.invoke() else refuse?.invoke()
+                    if (asker && notAsShown) respond("""{"error":"it asks something else","code":"not_as_shown"}""", HttpStatusCode.Conflict, json)
+                    else respond(if (asker) """{"machine":"mini-2","result":{"ok":true}}""" else replyBody, if (asker) HttpStatusCode.OK else replyStatus, json)
                 }
                 else -> error(path)
             }
@@ -191,7 +206,7 @@ class BoardViewModelTest {
         var needs: String? = null
         var outbox = outbox()
         private fun outbox() = Outbox(driver, repo.state, app, clock) { m, images, ago ->
-            repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null })
+            repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null }, m.shown.ifEmpty { null })
         }
 
         init {
@@ -208,7 +223,7 @@ class BoardViewModelTest {
         }
 
         private fun row() = FleetSession(
-            machine = machine, sessionId = id, jobId = "j1", name = "shop assistant", state = state, status = status, activity = activity, finishedAt = finishedAt, needs = needs, with = with,
+            machine = machine, sessionId = id, jobId = "j1", name = "shop assistant", state = state, status = status, activity = activity, finishedAt = finishedAt, needs = needs, with = with, profile = profile,
             board = BoardInfo("shop", 3, "${file.hashCode()}", "/home/user/j1/board.json").takeIf { hasBoard }, dialogHook = hook,
         )
 
@@ -219,11 +234,24 @@ class BoardViewModelTest {
             other?.let { row().copy(sessionId = "s2", jobId = "j2", name = "bakery assistant", board = BoardInfo("bakery", 1, "${it.hashCode()}", "/home/user/j2/board.json")) },
         )
 
+        private fun asker() = FleetSession(machine = "mini-2", sessionId = "a1", jobId = "ja", name = "Shop: cards", state = SessionState.Blocked, status = SessionStatus.Waiting, profile = askerProfile)
+            .let { if (askerOnline) it else it.copy(offlineSince = 1) }
+
+        /** The board's questions are those of a dialog of session `a1`, which can take answers from here. */
+        fun asks(vararg questions: String, dialog: String = "t1") {
+            askers = true
+            askerProfile = "home"
+            profile = "home"
+            file = dialogBoard(dialog, *questions)
+        }
+
+        fun dialogBoard(dialog: String, vararg questions: String) = """{"v":1,"title":"shop","covers":[{"session":"a1","dialog":"$dialog"}],"questions":[${questions.joinToString(",")}]}"""
+
         private fun snapshot() = Snapshot(
-            machines = listOf(MachineInfo(name = machine, online = online, capabilities = listOf(Capability.PROMPT_ANSWERS) + if (once) listOf(Capability.REPLY_ONCE) else emptyList())),
-            serverCapabilities = listOf(Capability.PROMPT_ANSWERS) + if (once) listOf(Capability.REPLY_ONCE) else emptyList(),
-            sessions = if (online) rows() else emptyList(),
-            offlineSessions = if (online) emptyList() else rows().map { it.copy(offlineSince = 1) },
+            machines = listOfNotNull(MachineInfo(name = "mini-2", online = askerOnline, capabilities = listOf(Capability.SHOWN_ANSWERS)).takeIf { askers }) + listOf(MachineInfo(name = machine, online = online, capabilities = listOf(Capability.PROMPT_ANSWERS) + if (once) listOf(Capability.REPLY_ONCE) else emptyList())),
+            serverCapabilities = listOf(Capability.PROMPT_ANSWERS) + listOf(Capability.REPLY_AS_SHOWN).filter { straight } + if (once) listOf(Capability.REPLY_ONCE) else emptyList(),
+            sessions = (if (online) rows() else emptyList()) + listOfNotNull(asker().takeIf { askers && askerOnline }),
+            offlineSessions = (if (online) emptyList() else rows().map { it.copy(offlineSince = 1) }) + listOfNotNull(asker().takeIf { askers && !askerOnline }),
         )
 
         private suspend fun ByteChannel.event(s: Snapshot) {
@@ -2124,5 +2152,229 @@ class BoardViewModelTest {
         f.close(vm)
         advanceTimeBy(Prompts.LEAVE_MS + 1)
         assertTrue(f.prompts.of("a").value.items.isEmpty())
+    }
+
+    /** A question of the dialog that session `a1` has open. */
+    private fun asked(id: String, text: String = "$id?", yes: String = "It goes out today", state: String = "open") =
+        """{"id":"$id","text":"$text","at":100,"state":"$state","from":{"name":"Shop: cards","session":"a1"},"options":[{"label":"Yes","send":"$id: 1","description":"$yes"},{"label":"No","send":"$id: 2"}],"own_words":"$id: "}"""
+
+    private fun BoardViewModel.says(id: String) = standLine(now.items.first { it.id == id }, "shop", 0) { 0 }
+
+    @Test
+    fun anAnswerGoesStraightToTheSessionThatAskedWhateverTheBoardsOwnDoes() = runTest {
+        for (what in listOf("busy", "asks itself", "its machine is away")) {
+            val f = Fleet(this)
+            f.asks(asked("Q1"), q("Q2"))
+            val vm = f.open()
+            when (what) {
+                "busy" -> f.works()
+                "asks itself" -> { f.hook = "t9"; f.push() }
+                else -> { f.online = false; f.push() }
+            }
+            assertTrue(!vm.now.offline, what)
+            assertTrue(vm.yes("Q1"), what)
+            assertEquals("“Yes” goes to Shop: cards in 5 s", standLine(vm.now.items.first { it.id == "Q1" }, "shop", vm.answer("Q1")!!.at - 5_000), what)
+            advanceTimeBy(5_100)
+            runCurrent()
+            assertEquals(listOf("a1 Yes"), f.log.filter { "file" !in it }, what)
+            val body = FleetJson.parseToJsonElement(f.bodies.single()).jsonObject
+            assertEquals("\"t1\"", body["dialog"].toString(), what)
+            assertEquals("""[{"question":"Q1?","picked":["Yes"]}]""", body["answers"].toString(), what)
+            assertEquals("""[{"question":"Q1?","options":[{"label":"Yes","description":"It goes out today"},{"label":"No"}]}]""", body["shown"].toString(), what)
+            assertTrue(body["send_id"] != null, what)
+            assertEquals(AnswerStep.Sent, vm.answer("Q1")?.step, what)
+            assertTrue(vm.says("Q1")!!.startsWith("Shop: cards has “Yes” since"), vm.says("Q1"))
+            // The board lists it until its session comes round, and nobody is asked again.
+            f.online = true
+            f.hook = null
+            f.rests()
+            advanceTimeBy(3_600_000)
+            f.push()
+            assertEquals(Stand.OnItsWay, vm.now.items.first { it.id == "Q1" }.stand, what)
+            // Nor when it comes back with it under another number.
+            f.file = f.dialogBoard("t1", asked("Q7", text = "Q1?"), q("Q2"))
+            f.push()
+            assertEquals(listOf("Q2"), vm.now.asks.map { it.id }, what)
+            assertEquals(1, f.replies.size, what)
+            // The same words in another dialog are another question.
+            f.file = f.dialogBoard("t2", asked("Q7", text = "Q1?"), q("Q2"))
+            f.push()
+            assertEquals(listOf("Q7", "Q2"), vm.now.asks.map { it.id }, what)
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun whatTheAskerDoesNotTakeGoesThroughTheBoardOnce() = runTest {
+        val f = Fleet(this)
+        f.asks(asked("Q1"))
+        f.notAsShown = true
+        val vm = f.open()
+        vm.yes("Q1")
+        vm.leave()
+        f.refuse = { throw IllegalStateException("cut off") }
+        runCurrent()
+        assertEquals(listOf("a1 Yes", "s1 Q1: 1"), f.log.filter { "file" !in it })
+        val ids = f.bodies.map { FleetJson.parseToJsonElement(it).jsonObject["send_id"].toString() }
+        assertEquals(2, ids.toSet().size, "one id never stands for both")
+        f.refuse = null
+        advanceTimeBy(600_000)
+        assertEquals(1, f.log.count { it.startsWith("a1 ") })
+    }
+
+    @Test
+    fun anAnswerThatGoesThroughTheBoardSaysSo() = runTest {
+        val f = Fleet(this)
+        f.asks(asked("Q1"))
+        f.notAsShown = true
+        val vm = f.open()
+        f.online = false
+        f.push()
+        vm.yes("Q1")
+        vm.leave()
+        runCurrent()
+        assertEquals("Shop: cards didn't take it directly, so it goes through shop once mini-1 is back", vm.says("Q1"))
+        f.online = true
+        f.push()
+        assertEquals(listOf("a1 Yes", "s1 Q1: 1"), f.log.filter { "file" !in it })
+        assertTrue(vm.says("Q1")!!.startsWith("shop has “Yes” since"))
+    }
+
+    @Test
+    fun whatMayHaveArrivedNeverGoesThroughTheBoard() = runTest {
+        val f = Fleet(this)
+        f.asks(asked("Q1"))
+        val vm = f.open()
+        f.askerRefuses = { throw IllegalStateException("cut off") }
+        vm.yes("Q1")
+        vm.leave()
+        runCurrent()
+        assertTrue(vm.answer("Q1")!!.maybe)
+        // The server is an older one by now.
+        f.straight = false
+        f.push()
+        advanceTimeBy(600_000)
+        assertEquals(AnswerStep.Unsure, vm.answer("Q1")?.step)
+        vm.again("Q1")
+        vm.leave()
+        advanceTimeBy(600_000)
+        assertTrue(f.log.none { it.startsWith("s1 ") }, "${f.log}")
+        // It says what it is again, and the same answer goes the same way.
+        f.straight = true
+        f.askerRefuses = null
+        f.push()
+        vm.again("Q1")
+        vm.leave()
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals(AnswerStep.Sent, vm.answer("Q1")?.step)
+    }
+
+    @Test
+    fun aDialogGetsAllItsAnswersAsOne() = runTest {
+        val f = Fleet(this)
+        f.asks(asked("Q1"), asked("Q2"), asked("Q3"), q("Q9"))
+        val vm = f.open()
+        vm.yes("Q1")
+        vm.leave()
+        runCurrent()
+        assertEquals("“Yes” is kept on this phone and goes to Shop: cards once you've answered its other 2 questions", vm.says("Q1"))
+        vm.say(vm.question("Q3"), "in green")
+        vm.leave()
+        runCurrent()
+        assertEquals("“Yes” is kept on this phone and goes to Shop: cards once you've answered its other question", vm.says("Q1"))
+        assertEquals("Q9", vm.shown, "the next one in line")
+        // Taken back while it waits, and after the app was closed.
+        val again = f.restart()
+        again.takeBack("Q1")
+        assertEquals("Q1", again.shown)
+        assertNull(again.answer("Q1"))
+        again.pick(again.question("Q1"), again.question("Q1").options[1])
+        again.yes("Q2")
+        runCurrent()
+        assertEquals(emptyList(), f.replies)
+        assertEquals("“No” is kept on this phone and goes to Shop: cards with your other answer", again.says("Q1"))
+        again.leave()
+        runCurrent()
+        val body = FleetJson.parseToJsonElement(f.bodies.single()).jsonObject
+        assertEquals("""[{"question":"Q1?","picked":["No"]},{"question":"Q2?","picked":["Yes"]},{"question":"Q3?","picked":[],"words":"in green"}]""", body["answers"].toString())
+        assertEquals(listOf(AnswerStep.Sent, AnswerStep.Sent, AnswerStep.Sent), listOf("Q1", "Q2", "Q3").map { again.answer(it)?.step })
+        assertEquals(listOf("Q9"), again.now.asks.map { it.id })
+        assertEquals(1, f.replies.size)
+    }
+
+    @Test
+    fun whatWasAnsweredElsewhereGoesThroughTheBoard() = runTest {
+        val f = Fleet(this)
+        f.asks(asked("Q1"), asked("Q2"))
+        val vm = f.open()
+        vm.yes("Q1")
+        vm.leave()
+        runCurrent()
+        assertEquals(emptyList(), f.replies)
+        f.file = f.dialogBoard("t1", asked("Q1"), asked("Q2", state = "kept"))
+        f.push()
+        assertEquals(listOf("s1 Q1: 1"), f.log.filter { "file" !in it })
+    }
+
+    @Test
+    fun aDialogOfWhichOneQuestionChangedIsAnsweredAnew() = runTest {
+        val f = Fleet(this)
+        f.asks(asked("Q1"), asked("Q2"))
+        f.askerOnline = false
+        val vm = f.open()
+        vm.yes("Q1")
+        vm.yes("Q2")
+        vm.leave()
+        runCurrent()
+        assertEquals("“Yes” is kept on this phone and goes to Shop: cards once mini-2 is back", vm.says("Q1"))
+        assertEquals(1, f.outbox.messages.value.size)
+        f.file = f.dialogBoard("t1", asked("Q1"), asked("Q2", yes = "It deletes the shop"))
+        f.push()
+        // What they saw when they answered is what counts.
+        assertEquals("“Yes” was not sent. The answers to this have changed: Q2?", vm.now.notice)
+        assertEquals(listOf("Q2"), vm.now.asks.map { it.id })
+        assertEquals("“Yes” is kept on this phone and goes to Shop: cards once you've answered its other question", vm.says("Q1"))
+        f.askerOnline = true
+        f.push()
+        advanceTimeBy(60_000)
+        assertEquals(emptyList(), f.replies)
+        vm.yes("Q2")
+        vm.leave()
+        runCurrent()
+        assertTrue("It deletes the shop" in f.bodies.single())
+    }
+
+    @Test
+    fun withoutAWayStraightItGoesAsItAlwaysDid() = runTest {
+        val ways = mapOf<String, Fleet.() -> Unit>(
+            "an older server" to { straight = false },
+            "another profile" to { askerProfile = "work" },
+            "a profile nobody knows" to { profile = null; askerProfile = null },
+            "no such session" to { askers = false },
+            "two dialogs" to { file = file.replace("\"covers\":[", "\"covers\":[{\"session\":\"a1\",\"dialog\":\"t0\"},") },
+            "no dialog" to { file = file.replace("\"dialog\"", "\"needs\"") },
+            "a reply that says more than its label" to { file = file.replace("\"send\":\"Q1: 2\"", "\"send\":\"Q1: delete it\"") },
+        )
+        for ((what, way) in ways) {
+            val f = Fleet(this)
+            f.asks(asked("Q1"))
+            f.way()
+            val vm = f.open()
+            vm.yes("Q1")
+            vm.leave()
+            runCurrent()
+            assertEquals(listOf("s1 Q1: 1"), f.log.filter { "file" !in it }, what)
+            assertTrue("shown" !in f.bodies.single(), what)
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun aQuestionWithAHiddenPartSaysSo() = runTest {
+        val f = Fleet(this)
+        f.asks(asked("Q1", text = "Use token=•••?"), asked("Q2", yes = "with •••"), asked("Q3"))
+        val vm = f.open()
+        assertEquals(listOf("••• is a part that is hidden here", "••• is a part that is hidden here", null), listOf("Q1", "Q2", "Q3").map { hiddenLine(vm.question(it)) })
     }
 }

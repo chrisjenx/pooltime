@@ -158,7 +158,7 @@ class Outbox(
         val images = imagesOf(id)
         val now = OutMessage(newId(), m.session, m.job, m.name, m.text, createdAt = clock(), known = m.known + known, after = after ?: m.after, board = m.board)
         // Otherwise not an answer any more, but words for the session.
-        val fresh = if (m.card != null && m.card == open) now.copy(card = m.card, plan = m.plan, dialog = m.dialog, answers = m.answers) else now
+        val fresh = if (m.card != null && m.card == open) now.copy(card = m.card, plan = m.plan, dialog = m.dialog, answers = m.answers, also = m.also, shown = m.shown) else now
         add(fresh, images)
         delete(id)
     }
@@ -341,13 +341,19 @@ class Outbox(
                 if (waiting.isEmpty() || !mayGo(session)) break // Until the sessions' state changes.
                 val s = session(session) ?: break
                 // What the conversation shows is newer than the session's state.
-                val late = waiting.firstOrNull { it.card != open[session] && !(it.maybe && machineChecks(it)) && answerTooLate(it, s) }
+                val late = waiting.firstOrNull { it.shown.isEmpty() && it.card != open[session] && !(it.maybe && machineChecks(it)) && answerTooLate(it, s) }
                 if (late != null) {
                     over(late)
                     continue
                 }
+                // Not to a server or a machine that would send it as a message.
+                val refused = waiting.firstOrNull { it.shown.isNotEmpty() && !it.maybe && asShown(session) == false }
+                if (refused != null) {
+                    save(refused.copy(state = OutState.Refused, why = NOT_AS_SHOWN))
+                    continue
+                }
                 // An answer goes before what waits for its question.
-                val m = waiting.firstOrNull { if (it.card != null) stillAsked(it, s) else !held(it) && !heldByQuestion(it, s, clock()) } ?: break
+                val m = waiting.firstOrNull { if (it.shown.isNotEmpty()) (it.maybe || asShown(session) == true) && !held(it) else if (it.card != null) stillAsked(it, s) else !held(it) && !heldByQuestion(it, s, clock()) } ?: break
                 val wait = (due[m.id] ?: 0) - ticks()
                 if (wait > 0) {
                     withTimeoutOrNull(wait) { woken.receive() }
@@ -378,6 +384,13 @@ class Outbox(
         return Capability.REPLY_ONCE in snap.serverCapabilities && Capability.REPLY_ONCE in on.capabilities
     }
 
+    /** Whether an answer goes into the very dialog its owner saw or nowhere, and once; null when that isn't known now. */
+    private fun asShown(session: String): Boolean? = fleet.value.snapshot?.let { snap ->
+        (snap.sessions + snap.offlineSessions).firstOrNull { it.sessionId == session }?.let { takesShown(snap, it) }
+    }
+
+    private fun once(m: OutMessage): Boolean? = if (m.shown.isEmpty()) once(m.session) else asShown(m.session)
+
     private fun mayGo(session: String): Boolean {
         if (offlineMark(fleet.value.snapshot, session) != null || !fresh()) return false
         if (session(session) != null) {
@@ -403,7 +416,7 @@ class Outbox(
     private fun fresh(): Boolean = fleet.value.let { it.link == Link.Live && !it.cached }
 
     private suspend fun attempt(m: OutMessage) {
-        if (m.maybe) when (once(m.session)) {
+        if (m.maybe) when (once(m)) {
             true -> {}
             false -> {
                 save(m.copy(state = OutState.Unsure))
@@ -428,8 +441,9 @@ class Outbox(
             val why = reasonOf(e)
             when (failureOf(e)) {
                 Failure.NotSent -> later(m) { it.copy(state = OutState.Waiting, why = why, maybe = m.maybe) }
-                Failure.Maybe -> if (once(m.session) != false) later(m) { it.copy(state = OutState.Waiting, why = why) } else update(m.id) { it.copy(state = OutState.Unsure, why = why) }
+                Failure.Maybe -> if (once(m) != false) later(m) { it.copy(state = OutState.Waiting, why = why) } else update(m.id) { it.copy(state = OutState.Unsure, why = why) }
                 Failure.Final -> update(m.id) { it.copy(state = OutState.Refused, why = why, maybe = m.maybe) }
+                Failure.NotAsShown -> update(m.id) { it.copy(state = OutState.Refused, why = NOT_AS_SHOWN, maybe = false) }
                 Failure.Over -> update(m.id) { it.copy(state = OutState.Refused, why = OVER, maybe = m.maybe) }
             }
         }
@@ -462,9 +476,16 @@ class Outbox(
         /** [OutMessage.why] of an answer to a question that is over. */
         const val OVER = "over"
 
+        /** [OutMessage.why] of an answer the asking session didn't take from here: it surely isn't there. */
+        const val NOT_AS_SHOWN = "not_as_shown"
+
         private val BACKOFF = longArrayOf(1_000, 3_000, 10_000, 30_000, 60_000)
     }
 }
+
+/** Whether an answer can go straight into a dialog of [s], held there against what its owner saw. */
+fun takesShown(snap: Snapshot, s: FleetSession): Boolean =
+    Capability.REPLY_AS_SHOWN in snap.serverCapabilities && snap.machines.any { it.name == s.machine && Capability.SHOWN_ANSWERS in it.capabilities }
 
 /** What the server or the machine said about a failed try; null when none of them said anything. */
 private fun reasonOf(e: Exception): String? = when (e) {
@@ -478,5 +499,5 @@ private fun reasonOf(e: Exception): String? = when (e) {
 /** The outbox of the sessions in [repo]. */
 fun Outbox(driver: SqlDriver, repo: SessionsRepository, scope: CoroutineScope, clock: () -> Long = ::nowMs): Outbox =
     Outbox(driver, repo.state, scope, clock, ticks = TimeSource.Monotonic.markNow().let { t -> { t.elapsedNow().inWholeMilliseconds } }) { m, images, ago ->
-        repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null })
+        repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null }, m.shown.ifEmpty { null })
     }

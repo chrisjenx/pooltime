@@ -955,4 +955,86 @@ class BoardTest {
         assertEquals(emptyList<String>(), replies)
         shot("waiting-light")
     }
+
+    /** `Shop: cards` asks two things in one dialog, on another machine, and the board shows them. [away]: the board's own machine is. */
+    private fun dialog(away: Boolean = false, version: Int = 1): Snapshot {
+        val all = snapshot(version, 2)
+        val (shop, asker) = all.sessions.map { it.copy(profile = "home") }
+        val cards = asker.copy(machine = "mini-2", state = SessionState.Blocked, with = With("shop assistant", "shop"))
+        return all.copy(
+            machines = listOf(MachineInfo(name = "mini-1", online = !away, capabilities = listOf("reply")), MachineInfo(name = "mini-2", online = true, capabilities = listOf("reply", Capability.SHOWN_ANSWERS))),
+            serverCapabilities = listOf(Capability.REPLY_AS_SHOWN),
+            sessions = if (away) listOf(cards) else listOf(shop, cards),
+            offlineSessions = if (away) listOf(shop.copy(offlineSince = now - 60_000)) else emptyList(),
+        )
+    }
+
+    private fun asked(id: String, text: String, vararg options: Pair<String, String>) =
+        """{"id":"$id","text":"$text","at":${now / 1000 - 3660},"own_words":"$id: ","from":{"name":"Shop: cards","session":"cards"},
+            "options":[${options.withIndex().joinToString(",") { (i, o) -> """{"label":"${o.first}","send":"$id: ${i + 1}","description":"${o.second}","pick":${i == 0}}""" }}]}"""
+
+    private fun covering(vararg questions: String) = boardOf(*questions).decodeToString().replace("{\"v\":1,", """{"v":1,"covers":[{"session":"cards","dialog":"t1"}],""").encodeToByteArray()
+
+    private fun answersGoStraight(theme: ThemeMode) {
+        val name = theme.name.lowercase()
+        val merge = asked("Q1", "Put the new cart card live today?", "Yes" to "It goes out with tonight's release", "Wait" to "Until the search is done too")
+        val colour = asked("Q2", "Which colour for the pay button?", "Green" to "As on the old card", "Blue" to "As the rest of the shop")
+        val key = asked("Q3", "Try the card with the shop's test key, token=•••?", "Yes" to "Only on the test shop", "No" to "I leave it out")
+        server = FakeServer(dialog(), mapOf("shop" to chat))
+        server.files["$folder/board.json"] = covering(merge, colour)
+        show(theme)
+        shown("Put the new cart card live today?")
+        rule.mainClock.autoAdvance = false
+        tap("Yes")
+        rule.mainClock.advanceTimeBy(300)
+        rule.onNode(hasContentDescription("“Yes” goes to Shop: cards in 5 seconds") and hasAnyAncestor(hasTestTag(HOLD_BAR))).assertIsDisplayed()
+        shot("straight-holding-$name")
+        rule.mainClock.autoAdvance = true
+        // The other question of its dialog has no answer yet.
+        rule.onNodeWithTag(CHAT_TAB).performClick()
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
+        tagged(WAITING_BAR)
+        inside(WAITING_BAR, "“Yes” is kept on this phone and goes to Shop: cards once you've answered its other question").assertIsDisplayed()
+        shot("straight-waiting-bar-$name")
+        inside(WAITING_BAR, "Show").performClick()
+        shown("Put the new cart card live today?")
+        inside(ANSWERS, "Undo").assertIsDisplayed()
+        shot("straight-waiting-$name")
+        assertEquals(emptyList<String>(), replies)
+        rule.onNodeWithTag(PLACE).performClick()
+        tagged(QUESTIONS_SHEET)
+        inside(QUESTIONS_SHEET, "Which colour for the pay button?").performClick()
+        gone(QUESTIONS_SHEET)
+        tap("Green")
+        rule.onNodeWithTag(CHAT_TAB).performClick()
+        until("sent") { replies.isNotEmpty() }
+        assertTrue(server.sent.last { "/reply " in it }.startsWith("/sessions/cards/reply "))
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
+        // Nothing needs an answer, so the list itself is there.
+        shown("Shop: cards has “Yes” since")
+        shot("straight-sent-$name")
+        assertEquals(1, replies.size)
+        // A part is hidden, and its session takes no answer from here; the board's machine is away by now.
+        server.files["$folder/board.json"] = covering(key)
+        server.push(dialog(version = 2))
+        shown("Try the card with the shop's test key")
+        shown("••• is a part that is hidden here")
+        // What was answered is not "no longer asked".
+        rule.onNodeWithTag(NOTICE_BAR).assertDoesNotExist()
+        shot("straight-hidden-$name")
+        server.turnsAway += "cards"
+        server.push(dialog(away = true, version = 2))
+        tap("Yes")
+        rule.onNodeWithTag(CHAT_TAB).performClick()
+        until("turned away") { replies.size == 2 }
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
+        shown("Shop: cards didn't take it directly, so it goes through shop once mini-1 is back")
+        shot("straight-through-$name")
+    }
+
+    @Test
+    fun anAnswerGoesStraightToTheSessionThatAsks() = answersGoStraight(ThemeMode.Light)
+
+    @Test
+    fun anAnswerGoesStraightInTheDark() = answersGoStraight(ThemeMode.Dark)
 }

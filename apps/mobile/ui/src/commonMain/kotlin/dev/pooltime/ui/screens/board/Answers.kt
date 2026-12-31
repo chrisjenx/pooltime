@@ -76,6 +76,7 @@ import dev.pooltime.core.board.BoardAnswers
 import dev.pooltime.core.board.BoardOption
 import dev.pooltime.core.board.BoardQuestion
 import dev.pooltime.core.board.Unsent
+import dev.pooltime.core.board.goesTo
 import dev.pooltime.core.board.quoted
 import dev.pooltime.core.board.slow
 import dev.pooltime.core.board.standLine
@@ -116,6 +117,8 @@ class AnswerActions(
     val words: (BoardQuestion) -> String,
     val onType: (BoardQuestion, words: String) -> Unit,
     val onUndo: () -> Unit,
+    /** Take back one that waits on this phone for the others of its dialog. */
+    val onTakeBack: (questionId: String) -> Unit,
     val onAgain: (questionId: String) -> Unit,
     val onSelect: (itemId: String) -> Unit,
     val onNoticed: () -> Unit,
@@ -441,6 +444,7 @@ private fun StandPanel(ui: BoardUi, item: BoardItem, actions: AnswerActions) {
         (a?.to?.words ?: item.unsent?.words ?: item.question?.answer?.takeIf { it.length > 48 })?.let { Quote(it) }
         when {
             a?.step == AnswerStep.Holding -> TextButton(onClick = actions.onUndo, modifier = Modifier.align(Alignment.End)) { Text("Undo") }
+            a?.rest == true -> TextButton(onClick = { actions.onTakeBack(item.id) }, modifier = Modifier.align(Alignment.End)) { Text("Undo") }
             a?.step == AnswerStep.NotSeen || a?.step == AnswerStep.AtMachine || slow(a, now) -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End)) {
                 TextButton(onClick = actions.onOpenChat) { Text("Open chat") }
                 // Never for one that the session has: it would get it twice.
@@ -499,7 +503,7 @@ fun NewsBars(ui: BoardUi, actions: AnswerActions, modifier: Modifier = Modifier,
                     trackColor = Color.Transparent,
                 )
                 // Read out once, not each second.
-                BarText(standLine(held, ui.name, now).orEmpty(), spoken = "${quoted(a.label)} goes to ${ui.name} in ${BoardAnswers.HOLD_MS / 1000} seconds")
+                BarText(standLine(held, ui.name, now).orEmpty(), spoken = "${quoted(a.label)} goes to ${goesTo(held, ui.name)} in ${BoardAnswers.HOLD_MS / 1000} seconds")
                 TextButton(onClick = actions.onUndo) { Text("Undo", maxLines = 1) }
             }
         }

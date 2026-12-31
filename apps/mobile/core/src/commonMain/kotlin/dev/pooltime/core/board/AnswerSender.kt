@@ -2,6 +2,7 @@ package dev.pooltime.core.board
 
 import dev.pooltime.core.outbox.BoardRef
 import dev.pooltime.core.outbox.Delivery
+import dev.pooltime.core.outbox.DialogAnswer
 import dev.pooltime.core.outbox.OutMessage
 import dev.pooltime.core.outbox.OutState
 import dev.pooltime.core.outbox.Outbox
@@ -10,6 +11,7 @@ import dev.pooltime.core.outbox.WaitsOn
 import dev.pooltime.core.outbox.Why
 import dev.pooltime.core.outbox.deliveryOf
 import dev.pooltime.core.outbox.heldByQuestion
+import dev.pooltime.core.outbox.takesShown
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.SessionsState
@@ -31,8 +33,8 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
 
     /** [mayGo]: whether an answer may go now. [onShown]: told of one the conversation shows, and as which row, before it leaves the outbox. */
     fun connect(mayGo: (BoardRef) -> Boolean, onShown: (BoardRef, String) -> Unit) {
-        outbox.mayAnswer = { m -> m.board?.let(mayGo) == true }
-        outbox.onShown = { m, row -> m.board?.let { onShown(it, row) } }
+        outbox.mayAnswer = { m -> m.refs.isNotEmpty() && m.refs.all(mayGo) }
+        outbox.onShown = { m, row -> m.refs.forEach { onShown(it, row) } }
     }
 
     /** What [connect] says may have changed. */
@@ -42,6 +44,41 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
     fun send(session: FleetSession, ref: BoardRef, known: Set<String>) {
         outbox.add(OutMessage(outbox.id(), session.sessionId, session.jobId, session.name, ref.send, createdAt = clock(), known = known, board = ref))
     }
+
+    /**
+     * The session [asker] as the fleet lists it, when an answer given on the board of [keeper] can go
+     * straight into a dialog of it: another session of the same profile, on a machine and a server
+     * that hold the answer against what was shown.
+     */
+    fun straight(keeper: FleetSession, asker: String): FleetSession? {
+        val snap = fleet.value.snapshot ?: return null
+        val s = (snap.sessions + snap.offlineSessions).let { all -> all.firstOrNull { it.sessionId == asker } ?: all.firstOrNull { asker in it.otherIds } }
+        return s?.takeIf { it.sessionId != keeper.sessionId && it.profile != null && it.profile == keeper.profile && takesShown(snap, it) }
+    }
+
+    /** What is known of the fleet is the server's, and current. */
+    fun fresh(): Boolean = fleet.value.let { it.link == Link.Live && !it.cached }
+
+    /** Keep the answers [refs] to all the questions of one dialog of [asker], in its order, and send them there as one. [maybe]: an earlier try may have arrived. Throws when they can't be kept. */
+    fun sendStraight(asker: FleetSession, refs: List<BoardRef>, maybe: Boolean) {
+        val one = refs.first()
+        val at = clock()
+        fun said(r: BoardRef) = r.option ?: r.words.orEmpty()
+        outbox.add(
+            OutMessage(
+                outbox.id(), asker.sessionId, asker.jobId, asker.name, refs.singleOrNull()?.let(::said) ?: refs.joinToString("\n") { "${it.asked} ${said(it)}" },
+                createdAt = at, firstTry = at.takeIf { maybe }, maybe = maybe, card = one.dialog, dialog = one.dialog,
+                answers = refs.map { DialogAnswer(it.asked, listOfNotNull(it.option), it.words) },
+                board = one, also = refs.drop(1), shown = refs.mapNotNull { it.shown },
+            ),
+        )
+    }
+
+    /** The answers that go with [id], in one message; empty when it isn't kept. */
+    fun together(id: String): List<BoardRef> = find(id)?.refs.orEmpty()
+
+    /** The asking session surely has nothing of answer [id], and doesn't take it from here. */
+    fun turnedAway(id: String): Boolean = find(id)?.let { it.state == OutState.Refused && it.why == Outbox.NOT_AS_SHOWN } == true
 
     /** Send answer [ref] again; false when no message of it is kept. Throws when it can't be kept. */
     fun again(ref: BoardRef, known: Set<String>): Boolean {
@@ -59,7 +96,7 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
     fun waiting(id: String): Boolean = find(id)?.state == OutState.Waiting
 
     /** The answers that go by themselves once they may. */
-    fun waiting(): List<BoardRef> = outbox.messages.value.mapNotNull { m -> m.board.takeIf { m.state == OutState.Waiting } }
+    fun waiting(): List<BoardRef> = outbox.messages.value.flatMap { m -> if (m.state == OutState.Waiting) m.refs else emptyList() }
 
     /** Answer [id] must not go any more; what stays of it in the chat says so. */
     fun over(id: String) {
@@ -109,5 +146,5 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
     }
 
     /** The newest message of answer [id]: sent again it is another one. */
-    private fun find(id: String): OutMessage? = outbox.messages.value.lastOrNull { it.board?.answer == id }
+    private fun find(id: String): OutMessage? = outbox.messages.value.lastOrNull { m -> m.refs.any { it.answer == id } }
 }

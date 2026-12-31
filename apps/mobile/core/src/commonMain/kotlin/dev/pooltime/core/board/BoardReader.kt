@@ -57,6 +57,7 @@ class BoardReader(
 
         /** It isn't tried again by itself. */
         var gaveUp = false
+        var turning = false
         var loading: Job? = null
         var retry: Job? = null
     }
@@ -113,6 +114,12 @@ class BoardReader(
         val version = boardOf(live(key))?.version ?: return null
         return place(key).newest.takeIf { it.version == version }?.board
     }
+
+    /** A newer board of [key] was read, and [reading] has it in a moment: the answers were held against it already. */
+    fun turning(key: String): Boolean = place(key).turning
+
+    /** The newest board of [key] that was read, also from this device: its session or machine may be away. */
+    fun known(key: String): Board? = current(key) ?: place(key).newest.board
 
     /**
      * The session of [key] has had no board for a while: it took its questions back. Not at once, as
@@ -185,7 +192,12 @@ class BoardReader(
                 val snap = fleet.value.snapshot
                 // Only a copy: on a full disk there is none.
                 runCatching { cache.save(key, BoardCache.Saved(text, info.version, at), snap?.let { it.sessions + it.offlineSessions }.orEmpty().map(::boardKey)) }
-                onRead(key)
+                p.turning = true
+                try {
+                    onRead(key)
+                } finally {
+                    p.turning = false
+                }
                 p.reading.value = p.newest
             } catch (e: TimeoutCancellationException) {
                 failed(p, "${s.machine} didn't send it in ${FETCH_MS / 1000} s")

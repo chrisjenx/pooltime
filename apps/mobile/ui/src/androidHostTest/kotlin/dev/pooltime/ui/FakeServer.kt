@@ -48,6 +48,9 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
     @Volatile
     var note: String? = null
 
+    /** Sessions that take no answer to a dialog from here ([dev.pooltime.core.outbox.Outbox.NOT_AS_SHOWN]). */
+    val turnsAway = CopyOnWriteArrayList<String>()
+
     @Volatile
     var refusalStatus = HttpStatusCode.InternalServerError
 
@@ -119,7 +122,8 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
             }
             req.method == HttpMethod.Post && "/sessions/" in path -> {
                 sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text
-                refusal?.let { respond("""{"error":"$it"}""", refusalStatus, json) }
+                if (turnsAway.any { "/sessions/$it/reply" in path }) respond("""{"error":"it asks something else","code":"not_as_shown"}""", HttpStatusCode.Conflict, json)
+                else refusal?.let { respond("""{"error":"$it"}""", refusalStatus, json) }
                     ?: respond("""{"machine":"mini-1","result":{"ok":true${note?.let { ""","error":"$it"""" }.orEmpty()}}}""", HttpStatusCode.OK, json)
             }
             else -> respond("""{"error":"not here"}""", HttpStatusCode.NotFound, json)

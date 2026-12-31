@@ -101,6 +101,8 @@ data class BoardUi(
     val error: String? = null,
     /** Nothing can be sent now: answers are off, and what is typed is kept. */
     val offline: Boolean = false,
+    /** Its session's machine is away: the list is as old as it says. What goes straight to another session still can ([offline] says so). */
+    val away: Boolean = false,
     /** Something the owner should know that has no question to stand by: an answer that was not sent, or a question no longer asked. */
     val notice: String? = null,
     /** How many of its questions can't be shown here. */
@@ -308,6 +310,8 @@ class BoardViewModel(
 
     /** [own]: its owner asked for what shows now, so their next tap is meant for it. */
     private fun refresh(own: Boolean = false) {
+        // With the old list, what the new one no longer asks would stand here as never answered.
+        if (reader.turning(key)) return
         val reading = reader.reading(key).value
         reading.board?.takeIf { it !== board }?.let(::onBoard)
         val items = items()
@@ -329,6 +333,7 @@ class BoardViewModel(
         val info = boardOf(session)
         val snap = repo.state.value.snapshot
         val link = repo.state.value.link
+        val away = offlineMark(snap, follower.id) != null
         _ui.value = BoardUi(
             info = info,
             name = board?.title?.ifBlank { null } ?: info?.title?.ifBlank { null } ?: session?.name.orEmpty(),
@@ -338,7 +343,8 @@ class BoardViewModel(
             at = reading.at,
             error = reading.error,
             // Connecting is not offline: an answer waits its 5 seconds first.
-            offline = link is Link.Reconnecting || link is Link.Failed || offlineMark(snap, follower.id) != null,
+            offline = link is Link.Reconnecting || link is Link.Failed || (away && current?.question?.let { answers.straight(key, it) } != true),
+            away = away,
             notice = answers.of(key).value.notices.firstOrNull()?.let(::noticeLine) ?: notice,
             unread = board?.unread?.size ?: 0,
             sessions = snap?.let(::listed).orEmpty().mapTo(HashSet()) { it.sessionId },
@@ -402,6 +408,11 @@ class BoardViewModel(
         if (taken) selected = after(question, order)
         refresh()
         return taken
+    }
+
+    /** Take back the answer to [question], which waits on this phone for the others of its dialog. */
+    fun takeBack(question: String) {
+        if (answers.takeBack(key, question)) select(question)
     }
 
     /** Take back the answer that has not gone yet, and show its question. */
