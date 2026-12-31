@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.88.0](https://github.com/chrisjenx/pooltime/compare/v1.87.0...v1.88.0) (2026-12-31)
+
+
+### Features
+
+* **fleet:** a stage of a request passes by a check, not by a session's word ([#701](https://github.com/chrisjenx/pooltime/issues/701)) ([a67dfa9](https://github.com/chrisjenx/pooltime/commit/a67dfa99e8904e77fce2dbf6b7e8ebafe712f86a))
+* **fleet:** a try-out assistant's list can be taken over into pooltime ([#704](https://github.com/chrisjenx/pooltime/issues/704)) ([4abc06b](https://github.com/chrisjenx/pooltime/commit/4abc06bb9c13dab6dde778efc582d8cd227abe70))
+* **fleet:** an answer on a board goes straight to the session that asked ([#666](https://github.com/chrisjenx/pooltime/issues/666)) ([3d2d2a5](https://github.com/chrisjenx/pooltime/commit/3d2d2a516b565730bc5810730019b94918ed6747))
+* **fleet:** an assistant closes a question that is over, and its session goes on ([#702](https://github.com/chrisjenx/pooltime/issues/702)) ([c93eaf1](https://github.com/chrisjenx/pooltime/commit/c93eaf101471b78cd317e4882a2c2ac5ebc8806b))
+* **fleet:** an assistant decides only as far as its owner lets it ([#692](https://github.com/chrisjenx/pooltime/issues/692)) ([99b1610](https://github.com/chrisjenx/pooltime/commit/99b1610c5db711c14336bcb09c402f6dda73961c))
+* **fleet:** an assistant follows up what stands still, and leaves it for the morning at night ([#697](https://github.com/chrisjenx/pooltime/issues/697)) ([98258e6](https://github.com/chrisjenx/pooltime/commit/98258e6d494ab2eb015eb098d6890c4f493acff9))
+* **fleet:** an assistant hears of pull requests that nobody goes on with ([#699](https://github.com/chrisjenx/pooltime/issues/699)) ([a3f6033](https://github.com/chrisjenx/pooltime/commit/a3f6033f339eb0ca205b0005fa821e9b156ad57f))
+* **fleet:** an assistant is told what happened, and woken for it ([#693](https://github.com/chrisjenx/pooltime/issues/693)) ([412ce50](https://github.com/chrisjenx/pooltime/commit/412ce5003de70ea2f35ebef12cf714c8be8a6857))
+* **fleet:** an assistant knows what each session is for, and hears when one leaves that ([#696](https://github.com/chrisjenx/pooltime/issues/696)) ([577f408](https://github.com/chrisjenx/pooltime/commit/577f4082bdd4e82cce408bb5a80ef5351f327971))
+* **fleet:** an assistant works on its list with tools of its own ([#687](https://github.com/chrisjenx/pooltime/issues/687)) ([2a60079](https://github.com/chrisjenx/pooltime/commit/2a600799ee090a4deb59105b61a91d21a1acb10b))
+* **fleet:** the fleet server can keep an assistant's list ([#676](https://github.com/chrisjenx/pooltime/issues/676)) ([3f24e8b](https://github.com/chrisjenx/pooltime/commit/3f24e8bd196592aa9046f7950abcbb6c78c3a3d2))
+* **fleet:** the server can set up a project's assistant that only reads until its owner's yes ([#710](https://github.com/chrisjenx/pooltime/issues/710)) ([afb183c](https://github.com/chrisjenx/pooltime/commit/afb183c4fd49b2dbf2d2d3d4108072f1513d57d7))
+* **fleet:** what the owner types reaches the assistant's list ([#688](https://github.com/chrisjenx/pooltime/issues/688)) ([cc030cc](https://github.com/chrisjenx/pooltime/commit/cc030cc0858766bd01fe2c2042b331b96ec27cfd))
+* **view:** an assistant's list has a page, to answer, ask and add wishes on ([#689](https://github.com/chrisjenx/pooltime/issues/689)) ([805ead0](https://github.com/chrisjenx/pooltime/commit/805ead0f222b37217b47bbfa25d3fdce19b9aa49))
+
+
+### Bug Fixes
+
+* **fleet:** a hook stays beside its dialog while the job's file is being written ([#672](https://github.com/chrisjenx/pooltime/issues/672)) ([660596e](https://github.com/chrisjenx/pooltime/commit/660596e1ae51df58d95087e617cf0161ccd74f63))
+* **fleet:** a question closed twice at once is closed for both ([#712](https://github.com/chrisjenx/pooltime/issues/712)) ([376bc54](https://github.com/chrisjenx/pooltime/commit/376bc54b6ec48b243bf64b3ae9b40a7a01d24738))
+* **fleet:** a session that was just being resumed when the power went again goes on ([#705](https://github.com/chrisjenx/pooltime/issues/705)) ([0c025fd](https://github.com/chrisjenx/pooltime/commit/0c025fd7fe47845c7c8818eba3d0cc53ad4c6767))
+* **fleet:** a worktree that no session has goes on the next cleanup run, not hours later ([#670](https://github.com/chrisjenx/pooltime/issues/670)) ([ac1013c](https://github.com/chrisjenx/pooltime/commit/ac1013c0f53ac8d6dea285e6264417c77c8a7af7))
+* **sync:** a note moved into archive/ and a key's name in prose no longer raise a warning ([#681](https://github.com/chrisjenx/pooltime/issues/681)) ([8414274](https://github.com/chrisjenx/pooltime/commit/8414274ae7614454d19896287783369102ed917d))
+
 ## [1.87.0](https://github.com/chrisjenx/pooltime/compare/v1.86.0...v1.87.0) (2026-12-31)
 
 
