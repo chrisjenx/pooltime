@@ -97,14 +97,11 @@ pub fn ends(left: Vec<Span<'static>>, right: Vec<Span<'static>>, room: usize) ->
 
 /// Who ended a session's question, and why.
 fn closed_by(c: &Closing) -> String {
-    let sure = match c.sure {
-        true => "",
-        false => " (its session didn't confirm it)",
+    let what = match c.sure {
+        true => "closed by the assistant, no longer needed",
+        false => "the assistant tried to close it as no longer needed; nobody confirmed that",
     };
-    format!(
-        "closed by the assistant, no longer needed{sure}: {}",
-        plain(&c.why)
-    )
+    format!("{what}: {}", plain(&c.why))
 }
 
 pub struct Builder<'a> {

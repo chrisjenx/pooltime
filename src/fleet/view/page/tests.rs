@@ -908,7 +908,9 @@ fn a_question_that_the_assistant_closed_says_who_and_why() {
     p.has(by);
     now["closed"] = closed(false, MINUTE);
     let mut p = Page_::open(&now, (104, 60));
-    p.has("no longer needed (its session didn't confirm it): the form was dropped");
+    p.has(
+        "the assistant tried to close it as no longer needed; nobody confirmed that: the form was",
+    );
     // They were here since.
     now["about"]["left_at"] = json!(NOW);
     let mut p = Page_::open(&now, (104, 60));

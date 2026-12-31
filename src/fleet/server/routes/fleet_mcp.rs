@@ -1190,6 +1190,7 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
     super::words::went(state, noted, arrived).await;
     let (outcome, said) = match sent {
         Ok(()) => {
+            super::words::landed(state, id, &passed.dialog).await;
             let skipped = match left {
                 0 => String::new(),
                 _ => format!(" The dialog is closed, with {left} of its {of} questions skipped."),

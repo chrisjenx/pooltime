@@ -183,6 +183,8 @@ struct Held {
     by: Option<String>,
     /// As its [`Hello`]'s.
     closes: bool,
+    /// What it was given closes the dialog, and is nobody's answer.
+    closing: bool,
     /// Gone once an answer was taken: the first one counts.
     give: Option<oneshot::Sender<Taken>>,
 }
@@ -200,6 +202,8 @@ impl Held {
 /// A dialog whose hook went off with an answer lately.
 struct Handed {
     by: Option<String>,
+    /// As in [`Held`].
+    closing: bool,
     session: String,
     raw: Value,
     shown: Vec<Question>,
@@ -253,6 +257,14 @@ impl Dialogs {
         }
         let handed = self.handed();
         handed.get(id).map(|h| (h.raw.clone(), h.shown.clone()))
+    }
+
+    /// Whether what is on its way to the dialog `id` closes it. `None`: nothing is.
+    fn closes_now(&self, id: &str) -> Option<bool> {
+        if let Some(h) = self.held().get(id) {
+            return h.give.is_none().then_some(h.closing);
+        }
+        self.handed().get(id).map(|h| h.closing)
     }
 
     /// The dialog of `session` that takes one text as its answer, by its id and its only question:
@@ -451,8 +463,12 @@ impl Dialogs {
                 false => CommandResult::err(ANSWERED_FIRST),
             };
         }
-        if self.on_its_way(id).is_some() {
-            return CommandResult::err(ANSWERED_FIRST);
+        let closed = |d: &DialogDone| d.closed_with(&message);
+        // Closed by an earlier try, or by one beside this: what comes of that is told here too.
+        match self.closes_now(id) {
+            Some(true) => return outcome(transcript, id, CONFIRM, closed, ANSWERED_FIRST).await,
+            Some(false) => return CommandResult::err(ANSWERED_FIRST),
+            None => {}
         }
         if is_open(transcript, &rows, real).await == Some(false) {
             return CommandResult::err(MOVED_ON);
@@ -467,20 +483,25 @@ impl Dialogs {
             match held.get_mut(id) {
                 None => return CommandResult::err(NO_HOOK),
                 Some(h) if h.session != session => return CommandResult::err(MOVED_ON),
+                Some(h) if h.give.is_none() && h.closing => None,
                 Some(h) if h.give.is_none() => return CommandResult::err(ANSWERED_FIRST),
                 Some(h) if !h.closes => return CommandResult::err(OLD_HOOK),
-                Some(h) => h.give.take(),
+                Some(h) => {
+                    h.closing = true;
+                    h.give.take()
+                }
             }
+        };
+        let Some(give) = give else {
+            return outcome(transcript, id, CONFIRM, closed, ANSWERED_FIRST).await;
         };
         let (told, has) = oneshot::channel();
         let say = Say::Close(Closed {
             closed: message.clone(),
         });
-        let sent = give.is_some_and(|g| g.send((say, told)).is_ok());
-        if !sent || has.await.is_err() {
+        if give.send((say, told)).is_err() || has.await.is_err() {
             return CommandResult::err(NO_HOOK);
         }
-        let closed = |d: &DialogDone| d.closed_with(&message);
         outcome(transcript, id, CONFIRM, closed, ANSWERED_FIRST).await
     }
 }
@@ -789,6 +810,7 @@ async fn beside(
             by: None,
             // Only one that is told its dialog knows that this is meant.
             closes: closes && again,
+            closing: false,
             give: Some(give),
         };
         dialogs.held().insert(id.clone(), held);
@@ -835,6 +857,7 @@ async fn wait(
                 if let Some(h) = dialogs.held().get(id).filter(|h| h.hook == hook) {
                     let handed = Handed {
                         by: h.by.clone(),
+                        closing: h.closing,
                         session: h.session.clone(),
                         raw: h.raw.clone(),
                         shown: h.shown.clone(),
@@ -1435,6 +1458,30 @@ pub(super) mod tests {
         let (r, ()) = tokio::join!(rig.answer("t1", &red), session);
         assert!(r.ok, "{r:?}");
         refused(rig.close("t1").await, ANSWERED_FIRST);
+    }
+
+    /// A second call while the first is on its way is no sign of an answer: both hear what came of it.
+    #[tokio::test]
+    async fn a_dialog_closed_twice_at_once_is_closed_for_both() {
+        let rig = Rig::new(true).await;
+        rig.open_for_somebody(false);
+        let c = rig.closable("t1").await;
+        let session = async {
+            let got = heard(c).await;
+            let said: Closed = serde_json::from_str(got.lines().last().unwrap()).unwrap();
+            // The hook is gone, and the session has shown nothing of it yet.
+            until(|| rig.marked().is_none()).await;
+            let shows = async {
+                tokio::time::sleep(LOOK * 5).await;
+                rig.denied("t1", &said.closed);
+            };
+            tokio::join!(rig.close("t1"), shows).0
+        };
+        let (first, beside, later) = tokio::join!(rig.close("t1"), rig.close("t1"), session);
+        assert!(
+            first.ok && beside.ok && later.ok,
+            "{first:?} {beside:?} {later:?}"
+        );
     }
 
     /// A hook of a pooltime from before this would end at the word, with the dialog still open.

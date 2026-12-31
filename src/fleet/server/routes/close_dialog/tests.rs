@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Body;
 use pooltime_plugin::{Peek, Question, QuestionOption};
@@ -325,6 +325,25 @@ async fn what_the_owner_began_to_answer_is_theirs() {
     assert_eq!(rig.view(path, begun).await.0, 204);
     rig.refused("w1", "began to answer").await;
 
+    // By an id that the session had before.
+    let rig = Rig::new().await;
+    let mut renamed = at_a_dialog("w1", "o/shop");
+    renamed.other_ids = vec!["old-w1".into()];
+    report(&rig.state, "m2", CAN, vec![renamed]);
+    let begun = json!({"session": "old-w1", "dialog": "t1"});
+    assert_eq!(rig.view(path, begun).await.0, 204);
+    rig.refused("w1", "began to answer").await;
+
+    // An answer while its machine is away.
+    let rig = Rig::new().await;
+    let reply = json!({"text": "Red", "dialog": "t1", "send_id": "r-1",
+        "answers": [{"question": "Which color?", "picked": ["Red"]}]});
+    report(&rig.state, "m2", CAN, vec![]);
+    let status = rig.view("/sessions/w1/reply", reply).await.0;
+    assert!(status >= 400, "{status}");
+    report(&rig.state, "m2", CAN, vec![at_a_dialog("w1", "o/shop")]);
+    rig.refused("w1", "began to answer").await;
+
     // An answer that didn't arrive.
     let rig = Rig::new().await;
     rig.says(said(false, STOPPED_FOR_MOVE));
@@ -395,7 +414,7 @@ async fn what_the_machine_refuses_is_not_on_the_list() {
     // Another dialog than the one that was looked at, and no reason.
     for args in [
         json!({"session": "w1", "dialog": "t0", "why": "over"}),
-        json!({"session": "w1", "dialog": "t1", "why": " \n"}),
+        json!({"session": "w1", "dialog": "t1", "why": " \n\u{200b}"}),
         json!({"session": "w1", "dialog": "t1"}),
     ] {
         rig.sent.lock().unwrap().clear();
@@ -415,7 +434,8 @@ async fn a_try_that_nobody_confirmed_is_asked_for_again() {
     assert_eq!(rig.closed().await[0]["sure"], false);
     // A refusal that says nothing of the first try leaves it there.
     rig.says(said(false, MAY_BE_ANSWERED));
-    rig.close("w1").await.unwrap_err();
+    let e = rig.close("w1").await.unwrap_err();
+    assert!(!e.contains("Nothing was closed"), "nobody knows: {e}");
     assert_eq!(rig.closed().await[0]["sure"], false);
     rig.says(said(true, ""));
     let args = json!({"session": "w1", "dialog": "t1", "why": "other words"});
@@ -428,6 +448,77 @@ async fn a_try_that_nobody_confirmed_is_asked_for_again() {
         (closed.as_array().unwrap().len(), &closed[0]["sure"]),
         (1, &json!(true))
     );
+}
+
+/// Two calls for one dialog: what the one hears takes nothing of the other's from the owner's list.
+#[tokio::test]
+async fn a_second_call_hides_no_closing_from_its_owner() {
+    let rig = Rig::new().await;
+    let lists = rig.state.lists.clone().unwrap();
+    let mine = |id: &str| id == "a1";
+    let of = |why: &str, at: u64| Closing {
+        session: "w1".into(),
+        name: "Shop: w1".into(),
+        dialog: "t1".into(),
+        asked: "Which color?".into(),
+        why: why.into(),
+        at,
+        sure: false,
+    };
+    let now = now_ms();
+    let note = |c| lists.closing(&rig.id, mine, c, None).unwrap();
+    let (first, again) = note(of("one", now));
+    assert!(!again);
+    let (second, again) = note(of("two", now));
+    assert!(again && second == first, "the same try");
+    // Whichever of them comes back first.
+    for order in [[true, false], [false, true]] {
+        for is in order {
+            lists.closed(&rig.id, &first, is).unwrap();
+        }
+        let all = lists.closings(&rig.id).unwrap();
+        assert!(
+            matches!(&all[..], [c] if c.sure && c.why == "one"),
+            "{all:?}"
+        );
+    }
+    // Nor does an answer that came for it.
+    lists.not_closed("w1", "t1").unwrap();
+    assert_eq!(lists.closings(&rig.id).unwrap().len(), 1);
+}
+
+/// The owner answered after a try that nobody confirmed: it was not closed.
+#[tokio::test]
+async fn an_answer_takes_an_unconfirmed_try_off_the_list() {
+    let rig = Rig::new().await;
+    rig.says(said(false, ANSWER_UNSURE));
+    rig.close("w1").await.unwrap_err();
+    assert_eq!(rig.closed().await[0]["sure"], false);
+    rig.says(said(true, ""));
+    let shown = serde_json::to_value(color().question.unwrap().questions).unwrap();
+    let reply = json!({"text": "Red", "dialog": "t1", "send_id": "r-1", "shown": shown,
+        "answers": [{"question": "Which color?", "picked": ["Red"]}]});
+    let (status, v) = rig.view("/sessions/w1/reply", reply).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(rig.closed().await, json!([]));
+}
+
+#[tokio::test]
+async fn nothing_is_closed_where_two_dialogs_may_be_open() {
+    let rig = Rig::new().await;
+    let one = || at_a_dialog("w1", "o/shop");
+    let several = SessionInfo {
+        dialogs: true,
+        ..one()
+    };
+    let differ = SessionInfo {
+        dialog_hook: Some("t2".into()),
+        ..one()
+    };
+    for s in [several, differ] {
+        report(&rig.state, "m2", CAN, vec![s]);
+        rig.refused("w1", "more than one dialog").await;
+    }
 }
 
 #[tokio::test]

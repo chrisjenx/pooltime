@@ -76,15 +76,15 @@ impl ListStore {
 
     /// Note that list `id`'s assistant closes a dialog, which `opened` then, before it does. Refused, with
     /// nothing noted, unless the list is on, `is_it` its assistant, and the owner began no answer. Of one
-    /// that it tried to close before, and nobody knows whether that worked, the first try is answered: with
-    /// the same words the session's machine can tell.
+    /// that it tried to close before, or is closing right now, that try is answered, and `true`: with the
+    /// same words the session's machine can tell.
     pub fn closing(
         &self,
         id: &str,
         is_it: impl Fn(&str) -> bool,
         c: Closing,
         opened: Option<u64>,
-    ) -> Result<Closing, ListError> {
+    ) -> Result<(Closing, bool), ListError> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (head, list) = load(&tx, id)?;
@@ -105,7 +105,7 @@ impl ListStore {
         let sql = format!("{READ} WHERE list = ?1 AND session = ?2 AND dialog = ?3");
         let before = tx.query_row(&sql, params![id, c.session, c.dialog], read);
         if let Some(before) = before.optional()? {
-            return Ok(before);
+            return Ok((before, true));
         }
         tx.execute(
             "INSERT INTO list_closings (list, session, dialog, name, asked, why, at, sure)
@@ -123,19 +123,46 @@ impl ListStore {
         )?;
         renew(&tx, id)?;
         tx.commit()?;
-        Ok(c)
+        Ok((c, false))
     }
 
-    /// What came of `c` of list `id`: it is closed, or (`false`) nothing was done for sure.
+    /// What came of `c` of list `id`: it is closed, or (`false`) nothing was done for sure. One that is
+    /// closed is on the list whatever another call for it noted meanwhile, and stays there.
     pub fn closed(&self, id: &str, c: &Closing, is: bool) -> Result<(), ListError> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let sql = match is {
-            true => "UPDATE list_closings SET sure = 1 WHERE list = ?1 AND session = ?2 AND dialog = ?3 AND at = ?4",
-            false => "DELETE FROM list_closings WHERE list = ?1 AND session = ?2 AND dialog = ?3 AND at = ?4",
-        };
-        tx.execute(sql, params![id, c.session, c.dialog, c.at as i64])?;
+        if is {
+            // Not for a list that is gone by now.
+            load(&tx, id)?;
+            let at = c.at as i64;
+            tx.execute(
+                "INSERT OR REPLACE INTO list_closings (list, session, dialog, name, asked, why, at, sure)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+                params![id, c.session, c.dialog, c.name, c.asked, c.why, at],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM list_closings
+                 WHERE list = ?1 AND session = ?2 AND dialog = ?3 AND at = ?4 AND sure = 0",
+                params![id, c.session, c.dialog, c.at as i64],
+            )?;
+        }
         renew(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// `dialog` of `session` has its owner's answer, so a try to close it that nobody confirmed did not.
+    pub fn not_closed(&self, session: &str, dialog: &str) -> Result<(), ListError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let its = "FROM list_closings WHERE session = ?1 AND dialog = ?2 AND sure = 0";
+        let of = params![session, dialog];
+        tx.execute(
+            &format!("UPDATE lists SET rev = rev + 1 WHERE id IN (SELECT list {its})"),
+            of,
+        )?;
+        tx.execute(&format!("DELETE {its}"), of)?;
         tx.commit()?;
         Ok(())
     }

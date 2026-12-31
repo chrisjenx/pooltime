@@ -1742,6 +1742,15 @@ async fn session_action(
             ))
         }
     };
+    // Also where it doesn't arrive.
+    if let Command::Reply {
+        dialog: Some(dialog),
+        ..
+    }
+    | Command::Answer { dialog, .. } = &command
+    {
+        words::begun(&state, &session_id, dialog).await;
+    }
     let machine = {
         let reg = state.registry();
         let now = Instant::now();
@@ -1783,14 +1792,6 @@ async fn session_action(
             .is_some_and(|s| s.info.pinned != *pinned),
         _ => false,
     };
-    if let Command::Reply {
-        dialog: Some(dialog),
-        ..
-    }
-    | Command::Answer { dialog, .. } = &command
-    {
-        words::begun(&state, &session_id, dialog).await;
-    }
     let out = match command {
         command @ Command::Reply { .. } => {
             let told = state.registry().news_at(&session_id);
@@ -1833,6 +1834,7 @@ async fn session_action(
                 let sent = answers::answer_as_shown(&st, &to, command, wait).await;
                 // Only what has arrived: one that was refused leaves its question open.
                 if let (Ok(_), Some((session, dialog, said))) = (&sent, its) {
+                    words::landed(&st, &session, &dialog).await;
                     words::pressed(&st, &by, session, dialog, said).await;
                 }
                 sent

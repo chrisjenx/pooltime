@@ -3464,11 +3464,12 @@ It is refused, and the dialog stays open, when
 - you answered it, or began to: you picked or typed something for it in `pooltime view` or the app, or an answer of yours was sent. That
   holds for as long as the dialog is open. Nothing is closed either while the app shows that session or somebody has it open with
   `claude attach` or `claude agents`. What you picked there and left again without an answer pooltime can't see;
-- another dialog is open there than the one the assistant looked at;
+- another dialog is open there than the one the assistant looked at, or perhaps more than one;
 - its machine's pooltime is too old for it or `[dialogs] answers` is off there, or the question was asked while an older one ran. The assistant is told so.
 
 It goes through the [hook that waits beside the dialog](#each-question-of-a-dialog-its-own-answer) or not at all, and what comes first counts, your
-answer or this. Where the session didn't confirm it, the page says that too.
+answer or this: what you begin to pick in the seconds while it is on its way comes too late. Where nobody confirmed it, the page says that the
+assistant tried, until your answer arrives. A view or app older than this version doesn't tell the server that you began, so update them too.
 
 For views: `POST /fleet/v1/dialogs/begun` with `{"session": "…", "dialog": "toolu_…"}` says that you began to answer, never what.
 The machine lists `close_dialogs`, and a list has what was closed under `closed`.

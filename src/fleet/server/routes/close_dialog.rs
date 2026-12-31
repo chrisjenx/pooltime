@@ -6,6 +6,8 @@
 //! It is for question dialogs alone: a permission prompt or a plan is only the owner's. Every doubt
 //! leaves the dialog open.
 
+use std::time::Instant;
+
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
@@ -15,8 +17,10 @@ use serde_json::{json, Value};
 
 use super::fleet_mcp::{find_session, text, tool_error};
 use super::list_tools::{self, Assistant};
+use super::words::MAX_ID;
 use super::{ApiError, Shared};
 use crate::fleet::claude::peek::redact;
+use crate::fleet::dialog;
 use crate::fleet::list::closing::Closing;
 use crate::fleet::proto::{
     capability, Command, CommandResult, FleetSession, ANSWERED_FIRST, ANSWER_UNSURE, INTERRUPTED,
@@ -65,9 +69,6 @@ pub(super) struct Begun {
     dialog: String,
 }
 
-/// Characters of an id.
-const MAX_ID: usize = 200;
-
 /// `POST /fleet/v1/dialogs/begun`: in a view its owner picked or typed something for that dialog. Never
 /// what.
 pub(super) async fn begun(
@@ -81,7 +82,14 @@ pub(super) async fn begun(
         let why = "it takes the ids of a session and of its dialog";
         return Err(ApiError::new(StatusCode::BAD_REQUEST, why));
     }
-    super::words::begun(&state, &req.session, &req.dialog).await;
+    // By another of its ids: the one it is reported under, as for its answer.
+    let named = state.registry().session_named(&req.session, Instant::now());
+    let session = named.map_or(req.session, |s| s.info.session_id);
+    if !super::words::begun(&state, &session, &req.dialog).await {
+        // A view says it again.
+        let why = "the fleet server can't note that right now";
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, why));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -160,6 +168,13 @@ async fn look(
             "{its} waits at a permission prompt or a plan, and those are only your user's"
         ));
     }
+    let two = matches!((&s.info.dialog, &s.info.dialog_hook), (Some(a), Some(b)) if a != b);
+    if s.info.dialogs || two {
+        // Nor can a view say of which one its owner began to answer.
+        return refuse(format!(
+            "{its} may have more than one dialog open: look again later"
+        ));
+    }
     let Some((s, peek)) = super::answers::peek_session(state, &s.info.session_id).await else {
         return refuse(format!(
             "couldn't look at {its} on {} to see what is open there",
@@ -203,14 +218,14 @@ async fn close(
     me: Assistant,
     s: FleetSession,
     open: OpenQuestion,
-    (dialog, why): (&str, Option<&str>),
+    (id, why): (&str, Option<&str>),
 ) -> Result<String, String> {
     let its = called(&s);
-    let why = why.map(|w| line(w, usize::MAX)).unwrap_or_default();
+    let why = why.map(dialog::reason).unwrap_or_default();
     if why.is_empty() || why.chars().count() > MAX_WHY {
         return refuse(format!("`why` takes 1 to {MAX_WHY} characters"));
     }
-    if dialog != open.tool_use_id {
+    if id != open.tool_use_id {
         return refuse(format!(
             "another dialog is open in {its} than the one you name: look at that one first, without \
              `dialog`"
@@ -233,7 +248,7 @@ async fn close(
     let closing = Closing {
         session: s.info.session_id.clone(),
         name: redact(&s.info.name),
-        dialog: dialog.to_owned(),
+        dialog: id.to_owned(),
         asked: line(&asked.join(" · "), MAX_ASKED),
         why,
         at: now_ms(),
@@ -273,15 +288,14 @@ async fn closes(
     closing: Closing,
     opened: Option<u64>,
 ) -> Result<String, String> {
-    let (list, info, began) = (me.list.clone(), me.session.info.clone(), closing.at);
+    let (list, info) = (me.list.clone(), me.session.info.clone());
     let noted = on_lists(state, move |l| {
         l.closing(&list, |id| info.is(id), closing, opened)
     });
-    let closing = match noted.await {
-        Ok(c) => c,
+    let (closing, again) = match noted.await {
+        Ok(noted) => noted,
         Err(e) => return refuse(ApiError::from(e).message()),
     };
-    let again = closing.at != began;
     let command = Command::CloseDialog {
         session_id: s.info.session_id.clone(),
         dialog: closing.dialog.clone(),
@@ -309,6 +323,10 @@ async fn closes(
         Ended::Closed => Ok(format!(
             "The dialog of {its} is closed, and the session goes on. It was told that this is not \
              your user's answer, and your user sees it on their list."
+        )),
+        Ended::Not if again && why != ANSWERED => Err(format!(
+            "{its}: {why}. This try closed nothing, but nobody confirmed what came of an earlier one: look at \
+             it again with this tool, without `dialog`."
         )),
         Ended::Not => refuse(format!("{its}: {why}")),
         Ended::Unsure => Err(format!(

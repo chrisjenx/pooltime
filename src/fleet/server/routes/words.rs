@@ -17,6 +17,9 @@ use crate::fleet::server::FleetState;
 use crate::fleet::words::{Heard, Wanted, MAX_ROWS};
 use crate::util::now_ms;
 
+/// Characters of the id of a session or a dialog.
+pub(super) const MAX_ID: usize = 200;
+
 /// Run `work` on the lists, where this server keeps any; what fails is only said to have.
 async fn quietly<T: Send + 'static>(
     state: &FleetState,
@@ -125,14 +128,23 @@ pub(super) async fn tell(
 }
 
 /// The owner begins to answer `dialog` of `session`, or their answer is on its way: it is theirs, and no
-/// assistant closes it any more.
-pub(super) async fn begun(state: &FleetState, session: &str, dialog: &str) {
-    if dialog.trim().is_empty() {
-        return;
+/// assistant closes it any more. Whether that is noted, where there is anything to note.
+pub(super) async fn begun(state: &FleetState, session: &str, dialog: &str) -> bool {
+    if state.lists.is_none() || dialog.trim().is_empty() || dialog.len() > MAX_ID {
+        return true;
     }
     let (session, dialog) = (session.to_owned(), dialog.to_owned());
     let work = move |l: &ListStore| l.begun(&session, &dialog, now_ms());
-    quietly(state, "an answer that was begun", work).await;
+    quietly(state, "an answer that was begun", work)
+        .await
+        .is_some()
+}
+
+/// The owner's answer to `dialog` of `session` arrived: a try to close it that nobody confirmed did not.
+pub(super) async fn landed(state: &FleetState, session: &str, dialog: &str) {
+    let (session, dialog) = (session.to_owned(), dialog.to_owned());
+    let work = move |l: &ListStore| l.not_closed(&session, &dialog);
+    quietly(state, "an answered question", work).await;
 }
 
 /// What became of them: `sent` is false where nothing was, for sure.
