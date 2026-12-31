@@ -19,8 +19,9 @@ const BETWEEN: usize = 2;
 /// No column gets narrower to make room.
 const COLUMN: usize = 6;
 
-static LINK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^!?\[([^\]\n]+)\]\(<?([^)\n]*?)>?\)").expect("it is tested"));
+static LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^!?\[([^\]\n]{1,500})\]\(<?([^)\n]*?)>?\)").expect("it is tested")
+});
 static ITEM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\s*)([-*•+]|\d{1,3}[.)])\s+(.*)$").expect("it is tested"));
 
@@ -43,7 +44,8 @@ pub fn rows(text: &str, room: usize) -> Vec<Row> {
             }
             continue;
         }
-        if fence.is_some() {
+        // Code in a line may have three marks too.
+        if fence.is_some() && !start.trim_start_matches('`').contains('`') {
             code = fence;
             continue;
         }
@@ -62,8 +64,11 @@ pub fn rows(text: &str, room: usize) -> Vec<Row> {
             table(all, room, &mut out);
             continue;
         }
-        if start.starts_with('#') {
-            let title = start.trim_start_matches('#').trim();
+        // `#7` and `#!/bin/sh` are none.
+        let title = start.trim_start_matches('#');
+        let marks = start.len() - title.len();
+        if (1..=6).contains(&marks) && (title.is_empty() || title.starts_with(' ')) {
+            let title = title.trim();
             let mut title = inline(title);
             title.iter_mut().for_each(|c| c.1 = true);
             out.extend(wrapped(&title, room));
@@ -171,7 +176,22 @@ fn marked(line: &str, strong: bool, out: &mut Text) {
 /// before that. None in `2**3` or `src/**/*.rs`.
 fn bold(before: Option<char>, rest: &str) -> Option<(&str, &str)> {
     let opens = before.is_none_or(|c| c.is_whitespace() || "([{\"'“‘—–:*_".contains(c));
-    let (inside, after) = rest.split_once("**").filter(|_| opens)?;
+    // The next `**` that is not in code.
+    let mut at = 0;
+    let end = loop {
+        let left = rest[at..].find(['`', '*']).filter(|_| opens)? + at;
+        let here = &rest[left..];
+        if here.starts_with("**") {
+            break left;
+        }
+        let ticks = here.len() - here.trim_start_matches('`').len();
+        let (mark, code) = here.split_at(ticks);
+        at = match code.find(mark).filter(|_| ticks > 0) {
+            Some(len) => left + ticks + len + ticks,
+            None => left + ticks.max(1),
+        };
+    };
+    let (inside, after) = (&rest[..end], &rest[end + 2..]);
     let edge = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace() && !matches!(c, '*' | '/'));
     let whole = edge(inside.chars().next()) && edge(inside.chars().last());
     whole.then_some((inside, after))
@@ -338,6 +358,15 @@ mod tests {
             ("`a/**/b` and **`x`**, **so**", "a/**/b and x, so"),
             ("a ` alone, **open", "a ` alone, **open"),
             ("``a ` b``", "a ` b"),
+            ("#720 is merged and #7 waits", "#720 is merged and #7 waits"),
+            ("#!/bin/sh", "#!/bin/sh"),
+            (
+                "```npm test``` passes.\nShall I go on?",
+                "npm test passes.\nShall I go on?",
+            ),
+            ("**Use `2**3` here**", "Use 2**3 here"),
+            ("**Pass `**kwargs` on**, please", "Pass **kwargs on, please"),
+            ("**a *b* c** d", "a *b* c d"),
         ] {
             assert_eq!(text(said, 80), want);
         }
