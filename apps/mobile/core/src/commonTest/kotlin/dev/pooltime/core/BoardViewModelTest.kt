@@ -3793,6 +3793,41 @@ class BoardViewModelTest {
     }
 
     @Test
+    fun anAnswerThatArrivedIsNoneToWhatItsQuestionBecame() = runTest {
+        for (how in listOf("tapped", "typed", "again")) {
+            val f = Fleet(this)
+            val vm = if (how == "typed") unsure(f, words = "after lunch") else unsure(f)
+            // It did arrive. The session asks two things now, so no answer to them is shown finished.
+            f.last = "m2" to "Merged.\n\nShall I delete the branch?\n\nOr shall I keep it?"
+            f.askerNeeds = "Shall I delete the branch?"
+            f.file = f.textBoard(inText(text = "Delete the branch?"), q("Q2"))
+            f.push()
+            runCurrent()
+            val now = vm.question("Q1")
+            assertEquals("Delete the branch?", now.text, how)
+            vm.select("Q1")
+            fun answer() = if (how == "tapped") vm.pick(now, now.options.first { it.label == "Yes" }) else vm.say(now, "after lunch")
+            if (how == "again") assertTrue(vm.again("Q1")) else {
+                answer()
+                // What it says by now is read.
+                runCurrent()
+                vm.back()
+                // Then they leave before it is looked at again.
+                answer()
+                assertNull(vm.now.finished, how)
+            }
+            vm.leave()
+            runCurrent()
+            f.push()
+            advanceTimeBy(1_000)
+            assertTrue(f.told.none { it.startsWith("s1") }, "$how: ${f.sent}")
+            assertTrue("Q1" in vm.now.asks.map { it.id }, "$how: ${vm.now.items}")
+            assertTrue(vm.answer("Q1")?.step !in listOf(AnswerStep.Sent, AnswerStep.AtMachine), "$how: ${vm.answer("Q1")}")
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
     fun wordsOfAnEarlierAnswerThatMayHaveArrivedAreNeverCalledUnsent() = runTest {
         for (code in listOf("answered_first", "moved_on")) {
             val f = Fleet(this)

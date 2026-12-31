@@ -560,8 +560,9 @@ class BoardAnswers(
         val now = given(board, q)?.let(::located)
         // A second tap, or an answer on its way: not another one.
         if (now != null && now.underWay && !asksAgain(board, now)) return false
-        // The same for the same message is that very answer: its machine knows it by its id.
-        now?.chain?.firstOrNull { it.to.after != null && it.mayBeThere && it.says(ref) && (if (ref.straight) it.to.after.id == ref.after?.id else true) }?.let {
+        // The same for the same message is that very answer: its machine knows it by its id. Where the message
+        // isn't known that is so only while the question reads as it did.
+        now?.chain?.firstOrNull { it.to.after != null && it.mayBeThere && it.says(ref) && (if (ref.straight) it.to.after.id == ref.after?.id else it.to.asked == ref.asked) }?.let {
             return hold(board, it.copy(to = it.to.under(q), why = null, maybe = true, rest = false, before = now))
         }
         if (now?.to?.after != null && now.mayBeThere && !ref.straight) {
@@ -575,8 +576,9 @@ class BoardAnswers(
     /** Send again the answer to [q], as its owner reads that now: one that failed, or that the session does not seem to have. */
     fun again(board: String, q: BoardQuestion): Boolean {
         val a = given(board, q)?.let(::located)?.takeIf { it.mayGoAgain } ?: return false
-        // The very message that may have arrived: its owner saw it finished, and its machine knows it.
-        val to = if (a.to.after != null && a.mayBeThere) a.to.under(q) else aim(a.to.under(q), q)
+        // The very message that may have arrived: its owner saw it finished, and its machine knows it. To what
+        // the board asks by now in the same place it is no answer.
+        val to = if (a.to.after == null || !a.mayBeThere) aim(a.to.under(q), q) else if (a.to.asked == q.text) a.to.under(q) else a.to
         // Another way it is another answer: what is known of one, or kept of it to send, says nothing of the other.
         if (a.to.wait != to.wait) return hold(board, BoardAnswer(to.copy(answer = newId()), rows = a.rows, before = a))
         return hold(board, a.copy(to = to, why = null, maybe = a.maybe || a.step != AnswerStep.Failed, before = a))
