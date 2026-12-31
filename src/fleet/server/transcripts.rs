@@ -30,6 +30,13 @@ impl Hubs {
         }
     }
 
+    /// Whether a view has the session's conversation on its screen.
+    pub fn watched(&self, session_id: &str) -> bool {
+        let map = lock(&self.0);
+        map.get(session_id)
+            .is_some_and(|tx| tx.receiver_count() > 0)
+    }
+
     /// Send `batch` to the session's views; how many got it (0 drops the session's hub).
     pub fn publish(&self, session_id: &str, batch: Arc<str>) -> usize {
         let mut map = lock(&self.0);

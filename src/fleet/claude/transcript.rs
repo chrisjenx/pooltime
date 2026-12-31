@@ -764,6 +764,16 @@ pub(super) fn split_reply_images(text: &str) -> Option<(String, Vec<Block>)> {
     Some((rest.to_owned(), images))
 }
 
+/// Whether a transcript's `line` is a compaction of the session's own conversation.
+pub fn is_compaction(line: &[u8]) -> bool {
+    memchr::memmem::find(line, b"\"compact_boundary\"").is_some()
+        && serde_json::from_slice::<Value>(line).is_ok_and(|row| {
+            row["type"] == "system"
+                && row["subtype"] == "compact_boundary"
+                && row["isSidechain"] != true
+        })
+}
+
 /// A compaction: Claude Code's `system` row of subtype `compact_boundary`, with what its
 /// `compactMetadata` says (trigger, tokens before and after).
 fn compact_entry(row: &Value, offset: u64, agent_id: Option<&str>) -> Option<TranscriptEntry> {

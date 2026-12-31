@@ -2982,8 +2982,12 @@ fn local_statusline(sl: &mut Value, bin: &Path) {
 }
 
 /// This machine's `pooltime` for a shared status line: on `PATH`, else the usual install
-/// places, else the running binary when it is a `pooltime`.
+/// places, else the running binary when it is a `pooltime`. An end-to-end test's agent takes only
+/// the one in its own home folder.
 pub fn find_pooltime(home: &Path) -> Option<PathBuf> {
+    if crate::config::thread_home_is_set() {
+        return Some(home.join(".local/bin/pooltime")).filter(|f| f.is_file());
+    }
     let on_path = std::env::var_os("PATH").and_then(|p| {
         std::env::split_paths(&p)
             .map(|d| d.join("pooltime"))

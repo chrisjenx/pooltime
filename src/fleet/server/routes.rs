@@ -27,6 +27,7 @@ use crate::fleet::proto::{
 use crate::server::auth::{bearer_of, FleetClient};
 
 mod answers;
+mod close_dialog;
 mod elsewhere;
 mod fleet_mcp;
 pub(crate) mod inference;
@@ -36,6 +37,7 @@ mod mcp;
 mod moves;
 mod peers;
 mod prompt;
+pub(super) mod setup;
 mod sync;
 mod transcript;
 mod uploads;
@@ -218,14 +220,23 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/push/unregister", post(push_unregister))
         .route("/fleet/v1/push/prefs", post(push_prefs))
         .route("/fleet/v1/presence", post(presence))
+        .route("/fleet/v1/dialogs/begun", post(close_dialog::begun))
         .route("/fleet/v1/notify", post(notify))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
         .route("/fleet/v1/lists", get(lists::all).post(lists::make))
         .route(
+            "/fleet/v1/lists/take-over",
+            // It reads its body itself, once it knows who sends it.
+            post(lists::take_over),
+        )
+        .route(
             "/fleet/v1/lists/{id}",
             get(lists::read).post(lists::set).delete(lists::delete),
         )
+        .route("/fleet/v1/assistants", post(setup::start))
+        .route("/fleet/v1/lists/{id}/setup/approve", post(setup::approve))
+        .route("/fleet/v1/lists/{id}/setup/wrong", post(setup::wrong))
         .route("/fleet/v1/lists/{id}/messages", post(lists::say))
         .route("/fleet/v1/lists/{id}/left", post(lists::left))
         .route(
@@ -235,6 +246,21 @@ pub fn router(state: Shared) -> Router {
         .route(
             "/fleet/v1/lists/{id}/requests/{request}/drop",
             post(lists::drop_request),
+        )
+        .route(
+            "/fleet/v1/lists/{id}/changes/{change}/answer",
+            post(lists::answer_change),
+        )
+        .route("/fleet/v1/lists/{id}/levels", post(lists::set_level))
+        .route("/fleet/v1/lists/{id}/rules", post(lists::add_rule))
+        .route("/fleet/v1/lists/{id}/checks/end", post(lists::end_check))
+        .route(
+            "/fleet/v1/lists/{id}/rules/{rule}/end",
+            post(lists::end_rule),
+        )
+        .route(
+            "/fleet/v1/lists/{id}/decisions/{decision}/undo",
+            post(lists::undo),
         )
         .route(
             crate::fleet::words::PATH,
@@ -1046,6 +1072,9 @@ pub(crate) struct StartRequest {
     /// project's weight says.
     #[serde(default)]
     pub(crate) work: Option<super::placement::Work>,
+    /// It gets no tool that runs or changes anything. The server's own to say ([`setup`]).
+    #[serde(skip)]
+    pub(crate) read_only: bool,
 }
 
 /// Who asks for a new session, which decides where it may go.
@@ -1148,6 +1177,10 @@ pub(crate) async fn start_session(
     if !req.images.is_empty() {
         needs.push(capability::IMAGES);
     }
+    if req.read_only {
+        // It is told its news as another session's message is.
+        needs.extend([capability::ASSISTANTS, capability::PEERS_INBOUND]);
+    }
     let wanted_profile = req.profile.clone().unwrap_or_default();
     let target = match super::placement::parse_target(req.machine.as_deref()) {
         super::placement::Target::Auto if origin == (StartOrigin::Fleet { automated: true }) => {
@@ -1232,6 +1265,7 @@ pub(crate) async fn start_session(
                     .effort
                     .clone()
                     .filter(|e| !e.trim().is_empty() && e != "default"),
+                read_only: req.read_only,
             };
             let (id, rx) = reg
                 .enqueue_placed(&placed, command, now)
@@ -1726,6 +1760,15 @@ async fn session_action(
             ))
         }
     };
+    // Also where it doesn't arrive.
+    if let Command::Reply {
+        dialog: Some(dialog),
+        ..
+    }
+    | Command::Answer { dialog, .. } = &command
+    {
+        words::begun(&state, &session_id, dialog).await;
+    }
     let machine = {
         let reg = state.registry();
         let now = Instant::now();
@@ -1809,6 +1852,7 @@ async fn session_action(
                 let sent = answers::answer_as_shown(&st, &to, command, wait).await;
                 // Only what has arrived: one that was refused leaves its question open.
                 if let (Ok(_), Some((session, dialog, said))) = (&sent, its) {
+                    words::landed(&st, &session, &dialog).await;
                     words::pressed(&st, &by, session, dialog, said).await;
                 }
                 sent
@@ -1878,6 +1922,7 @@ async fn view_reply(
         };
         match answers::give_answers(state, &machine, session_id, (answers, images), its).await {
             Ok(true) => {
+                words::landed(state, session_id, dialog).await;
                 return Ok(Json(CommandOutcome {
                     machine,
                     result: CommandResult {
@@ -1886,7 +1931,7 @@ async fn view_reply(
                         ..CommandResult::default()
                     },
                     placement: None,
-                }))
+                }));
             }
             Ok(false) => {}
             // Unless it was their text that answered it: the machine knows.

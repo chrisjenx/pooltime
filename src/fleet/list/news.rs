@@ -22,6 +22,8 @@ const SELDOM: u64 = HOUR;
 const IN_TURN: u64 = 2 * MINUTE;
 /// The same thing again, while it still is so: so long after the last time, by how often it was told.
 const AGAIN: [u64; 4] = [4 * HOUR, 8 * HOUR, 16 * HOUR, DAY];
+/// A pull request that nobody went on with, again: so long after the last time.
+const STILL: u64 = 4 * DAY;
 /// The next of its sort from the same session, by how often one was told within a day.
 const NEXT: [u64; 5] = [0, 5 * MINUTE, 15 * MINUTE, HOUR, 4 * HOUR];
 /// How often an assistant is told without its owner having said something.
@@ -29,6 +31,8 @@ const AN_HOUR: usize = 6;
 const A_DAY: usize = 40;
 /// And how often with that.
 const OWNER_AN_HOUR: usize = 30;
+/// What only follows up comes so long after other news at least: what is due then goes together.
+const GATHER: u64 = 30 * MINUTE;
 /// Lines in one piece of news.
 const LINES: usize = 12;
 
@@ -46,16 +50,35 @@ pub enum Kind {
     Gone,
     Done,
     Idle,
+    /// A run of its schedule didn't happen.
+    Missed,
+    /// The next step of a request: the time that the assistant set has come, or what it waited for is over.
+    Time,
+    /// A request stands still.
+    Due,
+    /// Nobody goes on with an open pull request.
+    Still,
+    /// A sign that it left the one job it is for.
+    Strays,
 }
 
 impl Kind {
     /// How long it has to be so.
     fn hold(self) -> u64 {
         match self {
-            Kind::Said | Kind::Idle => 0,
+            Kind::Said | Kind::Idle | Kind::Time | Kind::Due | Kind::Still => 0,
             Kind::Failed | Kind::Done => MINUTE,
-            Kind::Heard | Kind::Waits | Kind::Gone => 3 * MINUTE,
+            // A machine that is back runs what is overdue first.
+            Kind::Missed => 10 * MINUTE,
+            Kind::Heard | Kind::Waits | Kind::Gone | Kind::Strays => 3 * MINUTE,
         }
+    }
+}
+
+impl Kind {
+    /// Whether it can wait: until the night is over, and for more of it.
+    pub fn follows_up(self) -> bool {
+        matches!(self, Kind::Missed | Kind::Time | Kind::Due | Kind::Still)
     }
 }
 
@@ -134,10 +157,15 @@ fn due(item: &Item, desk: &Desk, now: u64) -> bool {
     match desk.told.get(&item.about) {
         // It didn't look at the last piece of news, so it may never have got it.
         Some(t) if t.at == desk.told_at && desk.unread_now() && t.which == item.which => true,
+        // Said once: it may be meant to be so.
+        Some(t) if t.which == item.which && item.kind == Kind::Strays => false,
+        Some(t) if t.which == item.which && item.kind == Kind::Still => past(t.at) >= STILL,
         Some(t) if t.which == item.which => {
             let seen = if shown { desk.shown_at } else { 0 };
             past(t.at.max(seen)) >= after(&AGAIN, t.times.saturating_sub(1))
         }
+        // Never sooner than it asked for itself.
+        Some(_) if item.kind == Kind::Time => true,
         Some(t) if past(t.at) < DAY => past(t.at) >= after(&NEXT, t.times),
         _ if shown => past(desk.shown_at) >= AGAIN[0],
         _ => true,
@@ -167,10 +195,11 @@ pub fn pick(items: &[Item], desk: &Desk, seat: Seat, now: u64) -> Vec<usize> {
         && due
             .iter()
             .any(|i| said(i) && (seat == Seat::Free || past(items[*i].since) >= IN_TURN));
+    let rests = |i: &usize| items[*i].kind.follows_up() && past(desk.told_at) < GATHER;
     let for_others = seat == Seat::Free
         && lately(HOUR, false) < AN_HOUR
         && lately(DAY, false) < A_DAY
-        && due.iter().any(|i| !said(i) && ripe(i));
+        && due.iter().any(|i| !said(i) && ripe(i) && !rests(i));
     if !for_owner && !for_others {
         return Vec::new();
     }
@@ -217,6 +246,10 @@ pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool) -> Vec<Item> {
                 Kind::Heard,
                 format!("M{n}: a session was started with words that may be your user's"),
             ),
+            (Source::Imported, _) => (
+                Kind::Heard,
+                format!("M{n}: something in the list before this one is not sorted yet"),
+            ),
             (_, Some(s)) if assistant(s) => (
                 Kind::Heard,
                 format!("M{n}: what your user wrote in your chat is not sorted yet"),
@@ -241,6 +274,22 @@ pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool) -> Vec<Item> {
             line,
         ));
     }
+    let answered = l.changes.iter().filter(|(_, c)| c.taken_at.is_none());
+    for (n, c) in answered {
+        // Their own words are a message, and told as that.
+        let Some(v) = c.verdict.as_ref().filter(|v| v.message.is_none()) else {
+            continue;
+        };
+        let line = format!("C{n}: your user answered what you proposed");
+        out.push(item(format!("C{n}"), String::new(), Kind::Said, v.at, line));
+    }
+    let undone = l.decisions.iter().filter(|(_, d)| d.told_at.is_none());
+    for (n, d) in undone {
+        let Some(at) = d.undone_at else { continue };
+        let line = format!("D{n}: your user took back what you decided");
+        let about = format!("undone:{n}");
+        out.push(item(about, String::new(), Kind::Said, at, line));
+    }
     let dropped = |r: &super::Request| r.by_owner && r.told_at.is_none();
     for (n, r) in l.requests.iter().filter(|(_, r)| dropped(r)) {
         let line = format!("R{n}: your user doesn't want it any more");
@@ -258,6 +307,53 @@ pub fn sessions_on(l: &Whole) -> Vec<(String, String, Vec<u64>)> {
             match out.iter_mut().find(|(id, ..)| *id == w.id) {
                 Some((.., of)) => of.push(*n),
                 None => out.push((w.id.clone(), w.name.clone(), vec![*n])),
+            }
+        }
+    }
+    out
+}
+
+/// Whether one of `links`, as an assistant wrote them, is the pull request at `url`: by its address or
+/// a page of it, `owner/repo#7`, or `#7`.
+pub fn links_to(links: &[String], url: &str) -> bool {
+    let bare = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        let s = s
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
+        s.trim_start_matches("www.").to_owned()
+    };
+    let page = bare(url);
+    let page = page.trim_end_matches('/');
+    let Some((repo, number)) = page.split_once("/pull/") else {
+        return links.iter().any(|l| bare(l).trim_end_matches('/') == page);
+    };
+    let repo = repo.split_once('/').map_or(repo, |(_, r)| r);
+    let short = [format!("{repo}#{number}"), format!("#{number}")];
+    let word = |w: &str| {
+        let w = bare(w.trim_matches(|c: char| !c.is_alphanumeric() && c != '#'));
+        let more = |rest: &str| !rest.starts_with(|c: char| c.is_ascii_digit());
+        w.strip_prefix(page).is_some_and(more) || short.contains(&w)
+    };
+    links
+        .iter()
+        .any(|l| l.split([' ', ',', '(', ')']).any(word))
+}
+
+/// What each session named on the list is for: the request that names it, an open one first, then the
+/// one closed last.
+pub fn jobs(l: &Whole) -> HashMap<String, u64> {
+    let mut out: HashMap<String, u64> = HashMap::new();
+    let rank = |n: &u64| {
+        l.requests[n]
+            .closed_at
+            .map_or((1, u64::MAX - n), |at| (0, at))
+    };
+    for (n, r) in &l.requests {
+        for w in &r.who {
+            let held = out.entry(w.id.clone()).or_insert(*n);
+            if rank(n) > rank(held) {
+                *held = *n;
             }
         }
     }
@@ -358,6 +454,7 @@ mod tests {
             (Kind::Waits, 3 * MINUTE),
             (Kind::Gone, 3 * MINUTE),
             (Kind::Done, MINUTE),
+            (Kind::Missed, 10 * MINUTE),
         ] {
             let at = |now| pick(&[item("x", kind, NOW)], &Desk::default(), Seat::Free, now);
             assert_eq!(at(NOW + wait).len(), 1, "{kind:?}");
@@ -481,6 +578,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_sign_that_a_session_strays_is_told_once() {
+        let strays = |_| vec![item("pr:x", Kind::Strays, NOW - HOUR)];
+        assert_eq!(times(8 * DAY, strays), 1);
+    }
+
+    #[test]
+    fn a_pull_request_that_stands_still_is_told_every_four_days() {
+        let still = |_| vec![item("pull:7", Kind::Still, NOW - HOUR)];
+        assert_eq!(times(4 * DAY, still), 1);
+        assert_eq!(times(9 * DAY, still), 3);
+    }
+
+    #[test]
+    fn a_link_names_a_pull_request_in_many_ways() {
+        let url = "https://github.com/acme/shop/pull/7";
+        for (link, is) in [
+            (url, true),
+            ("https://github.com/Acme/Shop/pull/7/", true),
+            ("https://github.com/acme/shop/pull/7/files", true),
+            ("https://github.com/acme/shop/pull/7#issuecomment-1", true),
+            ("github.com/acme/shop/pull/7", true),
+            ("acme/shop#7", true),
+            ("#7", true),
+            ("the fix (#7), merged", true),
+            ("https://github.com/acme/shop/pull/71", false),
+            ("https://github.com/acme/shop/issues/7", false),
+            ("https://github.com/acme/other/pull/7", false),
+            ("acme/other#7", false),
+            ("#71", false),
+            ("7", false),
+            ("", false),
+        ] {
+            assert_eq!(links_to(&[link.to_owned()], url), is, "{link}");
+        }
+        assert!(!links_to(&[], url));
+    }
+
+    #[test]
+    fn a_sessions_job_is_its_open_request_or_the_last_closed() {
+        let r = |who: &str, closed: Option<u64>| {
+            let v = json!({"title": "x", "words": "x", "asked_at": 1, "closed_at": closed,
+                "who": [{"id": who, "name": who}]});
+            serde_json::from_value(v).unwrap()
+        };
+        let mut l = Whole::default();
+        for (n, who, closed) in [
+            (1, "a", Some(9)),
+            (2, "a", None),
+            (3, "a", Some(10)),
+            (4, "b", Some(7)),
+            (5, "b", Some(5)),
+            (6, "c", None),
+            (7, "c", None),
+        ] {
+            l.requests.insert(n, r(who, closed));
+        }
+        let want = [("a", 2), ("b", 4), ("c", 6)].map(|(s, n)| (s.to_owned(), n));
+        assert_eq!(jobs(&l), HashMap::from(want));
+    }
+
     fn list(messages: serde_json::Value) -> Whole {
         Whole {
             messages: serde_json::from_value(messages).unwrap(),
@@ -523,5 +681,26 @@ mod tests {
             m.sorted_at = Some(9);
         }
         assert!(of(&l).is_empty());
+    }
+
+    /// What they answered to a proposal, or took back, is told until the assistant looked.
+    #[test]
+    fn an_answered_change_and_an_undone_decision_are_news() {
+        let mut l = Whole::default();
+        let what = json!({"kind": "check", "name": "a", "does": "b", "script": "c"});
+        let v = json!({"said": "yes", "at": 5, "digest": "", "view": "desk"});
+        let c = json!({"what": what, "at": 1, "verdict": v});
+        l.changes.insert(2, serde_json::from_value(c).unwrap());
+        let d = json!({"what": "a", "why": "b", "areas": {}, "at": 1, "gone_at": 1});
+        l.decisions.insert(3, serde_json::from_value(d).unwrap());
+        let about = |l: &Whole| -> Vec<String> {
+            let all = of_the_owner(l, |_| false).into_iter();
+            all.map(|i| i.about).collect()
+        };
+        assert_eq!(about(&l), ["C2"]);
+        l.decisions.get_mut(&3).unwrap().undone_at = Some(6);
+        assert_eq!(about(&l), ["C2", "undone:3"]);
+        l.tell(7);
+        assert!(about(&l).is_empty());
     }
 }

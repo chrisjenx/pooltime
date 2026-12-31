@@ -117,12 +117,13 @@ The fleet server inside the daemon. See [Fleet mode](fleet.md#running-the-server
 
 ### `[fleet.lists]`
 
-What [assistants' lists](fleet.md#assistants-lists) keep. Needs `pooltime service restart`.
+What [assistants' lists](fleet.md#assistants-lists) keep, and when their assistants are left alone. Needs `pooltime service restart`.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `refuse_profiles` | `[]` | profile ids whose text must not be kept, besides `claude-work`, which is always refused: they get no list. A list that such a profile has is shut at once and deleted after 7 days |
-| `keep_days` | `90` | how many days a request stays after it was closed; 0: for good |
+| `keep_days` | `90` | how many days a request stays after it was closed, and an assistant's decisions and answered proposals (at least 30); 0: for good |
+| `night` | `[22, 8]` | from and to which hour of your day an assistant isn't [woken to follow up](fleet.md#news-and-how-an-assistant-is-woken); `[]`: it always is |
 
 ### `[fleet.push]`
 

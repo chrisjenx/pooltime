@@ -1075,6 +1075,8 @@ fn queued_by_others(dir: &Path, job: &str) -> bool {
 struct Talk {
     /// pooltime's and Claude Code's own messages since the machine went down, as they are in the file.
     said: String,
+    /// Those of them that the session has read: the others only waited for it.
+    read: String,
     /// Somebody else has written to the session since it was back.
     spoken: bool,
     /// The model has answered since then.
@@ -1109,6 +1111,13 @@ fn talk(transcript: &Path, down: u64, up: u64) -> Talk {
         if at >= down && ours && kind != "assistant" {
             talk.said.push_str(line);
             talk.said.push('\n');
+        }
+        // One read in the middle of a turn is no row of its user's.
+        let within = row.pointer("/attachment/type").and_then(|t| t.as_str());
+        let read = kind == "user" || within == Some("queued_command");
+        if at >= down && ours && read && !flag("isSidechain") {
+            talk.read.push_str(line);
+            talk.read.push('\n');
         }
         if !matches!(kind, "user" | "assistant") || flag("isSidechain") {
             continue;
@@ -1216,11 +1225,24 @@ fn find(
         look_up(&mut f, profiles);
         f
     };
+    // Started, and the machine went down before it got to anything: what it was at before still holds.
+    let cut_short = |r: &Resume| {
+        let was = before.sessions.get(&r.session);
+        r.fresh() && (!r.seen || was.is_some_and(|w| !took_up(r, w, now.machine, profiles)))
+    };
+    let cut_short: Vec<&str> = (old.iter())
+        .filter(|r| !same && cut_short(r))
+        .map(|r| r.session.as_str())
+        .collect();
     let mut all = Vec::new();
     for (id, was) in &before.sessions {
         let earlier = old.iter().find(|r| r.session == *id);
         if earlier.is_some_and(|r| {
-            r.open() || r.step == Step::GaveUp || (r.fresh() && (same || !r.seen)) || just
+            r.open()
+                || r.step == Step::GaveUp
+                || (same && r.fresh())
+                || cut_short.contains(&id.as_str())
+                || just
         }) {
             continue;
         }
@@ -1243,11 +1265,11 @@ fn find(
     if same {
         return all;
     }
-    // Not resumed yet when the machine went down again, or so late that no look had seen it. One that was
-    // given up stays that.
+    // Not resumed yet when the machine went down again, or so late that it hadn't taken it up. One that
+    // was given up stays that.
     for r in old {
         let gave_up = r.why.filter(|_| r.step == Step::GaveUp);
-        if !(gave_up.is_some() || r.open() || (r.fresh() && !r.seen)) {
+        if !(gave_up.is_some() || r.open() || cut_short.contains(&r.session.as_str())) {
             continue;
         }
         let mut f = found(&r.session, &r.was, r.down, r.tries.clone());
@@ -1261,7 +1283,8 @@ fn find(
         let first = note::first_line(now.machine, r.down, r.up, r.rebooted);
         let arrived = |d: &Path| {
             let said = transcript_of(d, &r.was.job, &r.session);
-            said.is_some_and(|t| talk(&t, r.down, r.up).said.contains(&first))
+            // One that only waited in the process it had then is gone with that.
+            said.is_some_and(|t| talk(&t, r.down, r.up).read.contains(&first))
                 || queued(d, &r.was.job, &first)
         };
         let told = dir.is_some_and(arrived);
@@ -1285,6 +1308,23 @@ fn find(
         all.push(f);
     }
     all
+}
+
+/// Whether a session has gone on since its last start, by its conversation. Its process is there, and
+/// looks idle, for a moment before it has read its message or armed its schedules (`was`: at the last
+/// look).
+fn took_up(r: &Resume, was: &Was, machine: &str, profiles: &ProfileSet) -> bool {
+    if r.step == Step::Started && !was.what.rests() {
+        return true;
+    }
+    let since = r.tries.last().copied().unwrap_or(r.up);
+    let transcript = (profiles.get(&r.was.profile))
+        .and_then(|p| transcript_of(p.dir.as_path(), &r.was.job, &r.session));
+    transcript.is_some_and(|t| {
+        let talk = talk(&t, since, since);
+        let first = note::first_line(machine, r.down, r.up, r.rebooted);
+        talk.worked || talk.spoken || talk.read.contains(&first)
+    })
 }
 
 /// Read what the files say of `f`.

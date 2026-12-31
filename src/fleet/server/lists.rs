@@ -2,11 +2,16 @@
 //! each thing on it, with a history. Nothing is cached, so two generations of the server never
 //! disagree. The text is the owner's own: it is in no log, and an error never repeats it.
 
+mod checks;
+mod closings;
 mod heard;
 pub(super) mod news;
+mod pulls;
+mod takeover;
 
 pub use heard::{Deed, Pressed, Speaker, Told};
-pub(super) use news::assistants;
+pub(super) use news::{assistants, at_work};
+pub use takeover::{TakenOver, Wish};
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,6 +26,7 @@ use serde::Serialize;
 use super::mcp::WORK_PROFILE;
 use super::FleetState;
 use crate::config::ListsCfg;
+use crate::fleet::list::levels::{Change, Decision, Rule};
 use crate::fleet::list::{About, Message, Question, Request, Whole};
 
 const DAY: u64 = 24 * 3600 * 1000;
@@ -34,6 +40,9 @@ const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 const MESSAGE: &str = "message";
 const REQUEST: &str = "request";
 const QUESTION: &str = "question";
+const CHANGE: &str = "change";
+const RULE: &str = "rule";
+const DECISION: &str = "decision";
 
 /// Why a list isn't read or changed.
 #[derive(Debug)]
@@ -115,8 +124,11 @@ impl ListStore {
              );
              CREATE INDEX IF NOT EXISTS list_history_of ON list_history (list, kind, n);",
         )?;
+        conn.execute_batch(closings::TABLES)?;
         conn.execute_batch(heard::TABLES)?;
         conn.execute_batch(news::TABLES)?;
+        conn.execute_batch(pulls::TABLES)?;
+        conn.execute_batch(takeover::TABLES)?;
         Ok(ListStore {
             conn: Mutex::new(conn),
             cfg,
@@ -150,6 +162,22 @@ impl ListStore {
         title: &str,
         now: u64,
     ) -> Result<Head, ListError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let head = self.make_in(&tx, profile, project, title, now)?;
+        tx.commit()?;
+        Ok(head)
+    }
+
+    /// [`ListStore::make`] as a part of `tx`.
+    fn make_in(
+        &self,
+        tx: &Transaction<'_>,
+        profile: &str,
+        project: &str,
+        title: &str,
+        now: u64,
+    ) -> Result<Head, ListError> {
         self.allowed(profile)?;
         let head = Head {
             id: crate::util::random_hex(8),
@@ -163,22 +191,17 @@ impl ListStore {
             title: title.into(),
             ..About::default()
         };
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
         let made = tx.execute(
             "INSERT OR IGNORE INTO lists (id, profile, project, about, rev, last, made_at)
              VALUES (?1, ?2, ?3, ?4, 1, '{}', ?5)",
             params![head.id, profile, project, json(&about)?, now as i64],
         )?;
-        match made {
-            0 => Err(ListError::Taken),
-            _ => {
-                let sql = "INSERT INTO list_noting (list, at) VALUES (?1, ?2)";
-                tx.execute(sql, params![head.id, now as i64])?;
-                tx.commit()?;
-                Ok(head)
-            }
+        if made == 0 {
+            return Err(ListError::Taken);
         }
+        let sql = "INSERT INTO list_noting (list, at) VALUES (?1, ?2)";
+        tx.execute(sql, params![head.id, now as i64])?;
+        Ok(head)
     }
 
     /// Every list that may be read, by profile and project.
@@ -237,6 +260,9 @@ impl ListStore {
         write(tx, id, MESSAGE, &was.messages, &list.messages)?;
         write(tx, id, REQUEST, &was.requests, &list.requests)?;
         write(tx, id, QUESTION, &was.questions, &list.questions)?;
+        write(tx, id, CHANGE, &was.changes, &list.changes)?;
+        write(tx, id, RULE, &was.rules, &list.rules)?;
+        write(tx, id, DECISION, &was.decisions, &list.decisions)?;
         tx.execute(
             "UPDATE lists SET machine = ?2, about = ?3, rev = ?4, last = ?5 WHERE id = ?1",
             params![
@@ -254,14 +280,19 @@ impl ListStore {
                 params![id, kind, n as i64, now as i64, who, what],
             )
         };
-        for n in changed(&was.messages, &list.messages) {
-            note(MESSAGE, n)?;
-        }
-        for n in changed(&was.requests, &list.requests) {
-            note(REQUEST, n)?;
-        }
-        for n in changed(&was.questions, &list.questions) {
-            note(QUESTION, n)?;
+        let all = [
+            (MESSAGE, changed(&was.messages, &list.messages)),
+            (REQUEST, changed(&was.requests, &list.requests)),
+            (QUESTION, changed(&was.questions, &list.questions)),
+            (CHANGE, changed(&was.changes, &list.changes)),
+            (RULE, changed(&was.rules, &list.rules)),
+            (DECISION, changed(&was.decisions, &list.decisions)),
+        ];
+        for (kind, n) in all
+            .iter()
+            .flat_map(|(k, all)| all.iter().map(move |n| (k, n)))
+        {
+            note(kind, *n)?;
         }
         if was.about != list.about || was_head.machine != head.machine {
             note("list", 0)?;
@@ -287,6 +318,7 @@ impl ListStore {
             .prepare("SELECT id, profile, shut_at FROM lists")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
+        closings::sweep(&tx, now)?;
         heard::sweep(&tx, now)?;
         news::sweep(&tx, now)?;
         for (id, profile, shut_at) in rows {
@@ -327,6 +359,9 @@ impl ListStore {
                 (REQUEST, gone.requests),
                 (MESSAGE, gone.messages),
                 (QUESTION, gone.questions),
+                (CHANGE, gone.changes),
+                (RULE, gone.rules),
+                (DECISION, gone.decisions),
             ];
             if gone.iter().any(|(_, all)| !all.is_empty()) {
                 tx.execute("UPDATE lists SET rev = rev + 1 WHERE id = ?1", [&id])?;
@@ -379,6 +414,9 @@ fn load(tx: &Transaction<'_>, id: &str) -> Result<(Head, Whole), ListError> {
         messages: items::<Message>(tx, id, MESSAGE)?,
         requests: items::<Request>(tx, id, REQUEST)?,
         questions: items::<Question>(tx, id, QUESTION)?,
+        changes: items::<Change>(tx, id, CHANGE)?,
+        rules: items::<Rule>(tx, id, RULE)?,
+        decisions: items::<Decision>(tx, id, DECISION)?,
         last: serde_json::from_str(&last)?,
     };
     Ok((head, whole))
@@ -443,12 +481,15 @@ fn erase(tx: &Transaction<'_>, id: &str) -> Result<bool, ListError> {
     for table in [
         "list_items",
         "list_history",
+        "list_closings",
         "list_heard",
         "list_sessions",
         "list_noting",
         "list_news",
         "list_news_times",
         "list_desk",
+        "list_pulls",
+        "list_taken",
     ] {
         tx.execute(&format!("DELETE FROM {table} WHERE list = ?1"), [id])?;
     }
@@ -487,6 +528,7 @@ pub(super) fn follow(state: &FleetState, lists: &ListStore) -> Result<(), ListEr
 /// ([`news`]). Needs a tokio runtime.
 pub fn spawn(state: &Arc<FleetState>) {
     news::spawn(state);
+    super::routes::setup::spawn(state);
     let weak: Weak<FleetState> = Arc::downgrade(state);
     tokio::spawn(async move {
         while let Some((state, lists)) = weak

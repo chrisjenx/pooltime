@@ -4,48 +4,55 @@
 //!
 //! A refusal is a sentence for the assistant to act on.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::Map;
 
+use super::levels::{named_areas, Decision};
+use super::steps::{Due, Why};
 use super::{
-    left, stages_for, Answer, By, Choice, Group, LeftOut, Message, Next, Passed, Picture, Question,
-    Request, Source, Stage, ToRun, Who, Whole,
+    left, stages_for, Answer, By, Choice, Group, Leaves, LeftOut, Message, Next, Passed, Picture,
+    Question, Request, Source, Stage, ToRun, Who, Whole,
 };
+use crate::fleet::claude::pulls::item;
 
 /// Characters of a title.
-const MAX_TITLE: usize = 40;
+pub(super) const MAX_TITLE: usize = 40;
 /// Characters of a question, the decision first.
 const MAX_QUESTION: usize = 140;
-const MAX_OPTIONS: usize = 4;
-const MAX_LABEL: usize = 80;
+pub(super) const MAX_OPTIONS: usize = 4;
+pub(super) const MAX_LABEL: usize = 80;
 /// Characters of a line on how a request stands, or of what comes next.
-const MAX_LINE: usize = 160;
+pub(super) const MAX_LINE: usize = 160;
 /// Characters of a note, a proof or a reason.
-const MAX_NOTE: usize = 2000;
+pub(super) const MAX_NOTE: usize = 2000;
 /// The most that the owner is asked to run: whole, or they can't know what it does.
 const MAX_RUN: usize = 900;
 const MAX_RUN_LINES: usize = 10;
 /// How many things of one sort a request or question takes.
-const MAX_MANY: usize = 20;
+pub(super) const MAX_MANY: usize = 20;
+/// How many pull requests are left as they are.
+const MAX_LEFT: usize = 100;
 /// The furthest a next step may lie ahead.
-const FAR: u64 = 92 * 24 * 3600 * 1000;
+pub(super) const FAR: u64 = 92 * 24 * 3600 * 1000;
 /// Characters of a message that the overview has: of a longer one the assistant asks for the rest.
 pub const SHOWN: usize = 4000;
 
 /// Why something isn't done.
 pub type Refused = String;
-type Done<T = ()> = Result<T, Refused>;
+pub(super) type Done<T = ()> = Result<T, Refused>;
 
-fn refuse<T>(why: impl Into<String>) -> Done<T> {
+pub(super) fn refuse<T>(why: impl Into<String>) -> Done<T> {
     Err(why.into())
 }
 
-fn some(text: &str) -> Option<&str> {
+pub(super) fn some(text: &str) -> Option<&str> {
     Some(text.trim()).filter(|t| !t.is_empty())
 }
 
 /// `text` as `what`, on one line of 1 to `max` characters.
-fn short(what: &str, text: &str, max: usize) -> Done<String> {
+pub(super) fn short(what: &str, text: &str, max: usize) -> Done<String> {
     let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match one.chars().count() {
         0 => refuse(format!("{what} is empty")),
@@ -55,7 +62,7 @@ fn short(what: &str, text: &str, max: usize) -> Done<String> {
 }
 
 /// `text` as `what`, up to [`MAX_NOTE`] characters.
-fn note(what: &str, text: &str) -> Done<String> {
+pub(super) fn note(what: &str, text: &str) -> Done<String> {
     match some(text) {
         None => refuse(format!("{what} is empty")),
         Some(t) if t.chars().count() > MAX_NOTE => {
@@ -72,7 +79,7 @@ const FILLER: &[&str] = &[
 ];
 
 /// The words of `text`, in lower case.
-fn words(text: &str) -> Vec<String> {
+pub(super) fn words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
@@ -81,7 +88,7 @@ fn words(text: &str) -> Vec<String> {
 
 /// The parts of the owner's message `whole` that none of `quotes` covers, or the first quote that
 /// isn't in it. Compared word by word, whatever the spaces and marks between.
-fn uncovered<'a>(whole: &str, quotes: &[&'a str]) -> Result<Vec<String>, &'a str> {
+pub(super) fn uncovered<'a>(whole: &str, quotes: &[&'a str]) -> Result<Vec<String>, &'a str> {
     let all = words(whole);
     let mut covered = vec![false; all.len()];
     for quote in quotes {
@@ -159,6 +166,9 @@ pub struct Ask {
     pub request: Option<String>,
     pub stage: Option<String>,
     pub yes: Option<usize>,
+    /// The areas it falls under, each with the level that would let the assistant decide it.
+    pub areas: Option<BTreeMap<String, String>>,
+    pub rule: Option<String>,
 }
 
 /// The number in `name` (`R12`) of a thing with `letter`.
@@ -184,15 +194,31 @@ fn span(text: &str) -> Option<u64> {
     (n > 0).then(|| n.checked_mul(hours * 3600 * 1000))?
 }
 
-fn many<T>(what: &str, all: &[T]) -> Done {
+pub(super) fn many<T>(what: &str, all: &[T]) -> Done {
     match all.len() > MAX_MANY {
         true => refuse(format!("at most {MAX_MANY} {what}")),
         false => Ok(()),
     }
 }
 
+/// Whether the owner can read `run` whole before they run it.
+pub(super) fn can_be_run(run: &ToRun) -> Done {
+    let plain = |c: char| c == '\n' || (' '..='~').contains(&c);
+    if some(&run.text).is_none() || !run.text.chars().all(plain) {
+        return refuse("a command has plain characters only: what they copy must be what they see");
+    }
+    if run.text.len() > MAX_RUN || run.text.lines().count() > MAX_RUN_LINES {
+        return refuse(
+            "too long to read before running it: have a session put it in a script in the \
+             repository, and give the line that runs that",
+        );
+    }
+    short("the machine it is for (`on`)", &run.on, MAX_LABEL)?;
+    Ok(())
+}
+
 impl Whole {
-    fn request(&self, name: &str) -> Done<u64> {
+    pub(super) fn request(&self, name: &str) -> Done<u64> {
         let n = number('R', name)?;
         match self.requests.contains_key(&n) {
             true => Ok(n),
@@ -201,7 +227,7 @@ impl Whole {
     }
 
     /// An open request, to be changed.
-    fn open_request(&mut self, name: &str) -> Done<(u64, &mut Request)> {
+    pub(super) fn open_request(&mut self, name: &str) -> Done<(u64, &mut Request)> {
         let n = self.request(name)?;
         let r = self.requests.get_mut(&n).expect("it is there");
         match r.closed_at {
@@ -267,6 +293,7 @@ impl Whole {
             line_at: None,
             next: None,
             passed: Default::default(),
+            waiting: BTreeMap::new(),
             turned_down: Vec::new(),
             closed_at: None,
             dropped: false,
@@ -374,8 +401,14 @@ impl Whole {
         match (answer.and_then(some), own.and_then(some)) {
             (Some(q), None) => {
                 let n = number('Q', q)?;
-                let answered = self.questions.get(&n).is_some_and(|q| q.answer.is_some());
-                if !answered {
+                let its = self.questions.get(&n);
+                if its.is_some_and(|q| q.imported()) {
+                    return refuse(format!(
+                        "Q{n} was answered in the list before this one, which nobody saw here: file it \
+                         with `own` and why, or ask them"
+                    ));
+                }
+                if !its.is_some_and(|q| q.answer.is_some()) {
                     return refuse(format!("Q{n} has no answer of the owner's"));
                 }
                 r.answer = Some(n);
@@ -411,6 +444,13 @@ impl Whole {
             None => None,
             Some(step) => Some(self.step(n, step, now)?),
         };
+        if parent.is_some_and(|p| p != self.requests[&n].parent) {
+            if let Some(no) = self.tied(n) {
+                return refuse(format!(
+                    "R{n} stays a part of what it is: there the owner gave no yes ({no}), and that holds for it too"
+                ));
+            }
+        }
         many("links", set.links.as_deref().unwrap_or_default())?;
         if let Some(kind) = &kind {
             self.keeps_their_stages(n, kind.as_deref())?;
@@ -423,7 +463,12 @@ impl Whole {
             r.line = short("the line", &l, MAX_LINE)?;
             r.line_at = Some(now);
         }
-        r.links = set.links.unwrap_or_else(|| std::mem::take(&mut r.links));
+        if let Some(links) = set.links.filter(|l| *l != r.links) {
+            r.links = links;
+            // What a check said was of the others, also one that is there no more.
+            r.passed.retain(|_, p| p.by != By::Check);
+            r.waiting.clear();
+        }
         r.kind = kind.unwrap_or_else(|| r.kind.take());
         r.parent = parent.unwrap_or(r.parent);
         if let Some(who) = who {
@@ -446,7 +491,7 @@ impl Whole {
     }
 
     /// Refused when request `n`, once it is of `kind`, would no longer go through a stage that it
-    /// hasn't passed, and that is the owner's or has a check. The first kind it gets says what it is.
+    /// hasn't passed, and that is the owner's, or one that has a check, passed or not. The first kind it gets says what it is.
     fn keeps_their_stages(&self, n: u64, kind: Option<&str>) -> Done {
         let r = &self.requests[&n];
         let then = stages_for(&self.about.stages, kind);
@@ -457,8 +502,11 @@ impl Whole {
         let goes = stages_for(&self.about.stages, r.kind.as_deref())
             .into_iter()
             .filter(|s| s.group == Group::Yours || s.check.is_some())
-            .filter(|s| !r.passed.contains_key(&s.name))
-            .filter(|s| r.kind.is_some() || asked(s))
+            // What a check passed counts for its links, and those may still change.
+            .filter(|s| match r.passed.get(&s.name) {
+                None => r.kind.is_some() || asked(s),
+                Some(p) => s.check.is_some() && p.by == By::Check,
+            })
             .find(|s| !then.iter().any(|t| t.name == s.name));
         match goes {
             Some(s) => refuse(format!(
@@ -479,7 +527,7 @@ impl Whole {
 
     /// The owner's last answer about `stage` of request `n`, when it was no yes: its question's
     /// number, and when. A yes that was not pressed passes nothing, so it doesn't end a no either.
-    fn turned_down(&self, n: u64, stage: &str) -> Option<(u64, u64)> {
+    pub(super) fn turned_down(&self, n: u64, stage: &str) -> Option<(u64, u64)> {
         let its = |q: &Question| q.request == Some(n) && q.stage.as_deref() == Some(stage);
         let about = self.questions.iter().filter(|(_, q)| its(q));
         let last = about
@@ -524,9 +572,7 @@ impl Whole {
         let mut after = Vec::new();
         for a in &step.after {
             let a = a.trim();
-            let link = a.starts_with("https://github.com/")
-                && (a.contains("/pull/") || a.contains("/issues/"));
-            if link || a == "release" {
+            if item(a).is_some() || a == "release" {
                 after.push(a.to_owned());
                 continue;
             }
@@ -562,12 +608,14 @@ impl Whole {
             what,
             look: now + look,
             after,
+            said_at: Some(now),
+            over: Default::default(),
             more: Map::new(),
         }))
     }
 
     /// The stage `name` that is for request `n`.
-    fn stage_of(&self, n: u64, name: &str) -> Done<&Stage> {
+    pub(super) fn stage_of(&self, n: u64, name: &str) -> Done<&Stage> {
         let its = stages_for(&self.about.stages, self.requests[&n].kind.as_deref());
         its.iter().find(|s| s.name == name).copied().ok_or_else(|| {
             let all: Vec<_> = its.iter().map(|s| s.name.as_str()).collect();
@@ -662,7 +710,7 @@ impl Whole {
         Ok(n)
     }
 
-    fn mark(
+    pub(super) fn mark(
         &mut self,
         n: u64,
         stage: &str,
@@ -677,6 +725,8 @@ impl Whole {
             at: now,
             question,
             message: None,
+            about: None,
+            decision: None,
             more: Map::new(),
         };
         let r = self.requests.get_mut(&n).expect("it is there");
@@ -742,11 +792,12 @@ impl Whole {
             return refuse("say in one line why you pick that: `why`");
         }
         let request = match a.request.as_deref().and_then(some) {
+            Some(r) if a.stage.as_deref().and_then(some).is_none() => Some(self.request(r)?),
             Some(r) => Some(self.open_request(r)?.0),
             None => None,
         };
         let stage = match (request, a.stage.as_deref().and_then(some), yes) {
-            (_, None, None) => None,
+            (_, None, _) => None,
             (Some(r), Some(s), Some(_)) if self.stage_of(r, s)?.group == Group::Yours => {
                 Some(s.to_owned())
             }
@@ -762,20 +813,26 @@ impl Whole {
             return refuse("give each picture's full path");
         }
         if let Some(run) = &a.run {
-            let plain = |c: char| c == '\n' || (' '..='~').contains(&c);
-            if some(&run.text).is_none() || !run.text.chars().all(plain) {
-                return refuse(
-                    "a command has plain characters only: what they copy must be what they see",
-                );
-            }
-            if run.text.len() > MAX_RUN || run.text.lines().count() > MAX_RUN_LINES {
-                return refuse(
-                    "too long to read before running it: have a session put it in a script in the \
-                     repository, and give the line that runs that",
-                );
-            }
-            short("the machine it is for (`on`)", &run.on, MAX_LABEL)?;
+            can_be_run(run)?;
         }
+        let areas = match &a.areas {
+            Some(areas) => named_areas(areas)?,
+            None if stage.as_deref().is_some_and(|s| self.has_area(s)) => BTreeMap::new(),
+            None => {
+                return refuse(
+                    "say in `areas` what a yes lets you do, such as {\"merge\": \"some\"}, or {} when it asks \
+                     leave for nothing",
+                )
+            }
+        };
+        if yes.is_none() && !(areas.is_empty() && !a.for_good) {
+            return refuse("say which option is the `yes` to what it asks leave for");
+        }
+        let areas = self.leave_for(areas, stage.as_deref(), a.for_good);
+        let rule = match a.rule.as_deref().and_then(some) {
+            Some(l) => Some(self.live_rule(l)?),
+            None => None,
+        };
         let detail = a.detail.trim();
         if detail.chars().count() > 4 * MAX_NOTE {
             return refuse(format!("`detail` has at most {} characters", 4 * MAX_NOTE));
@@ -801,6 +858,8 @@ impl Whole {
             request,
             stage,
             yes,
+            areas,
+            rule,
             at: now,
             answer: None,
             taken_at: None,
@@ -811,6 +870,11 @@ impl Whole {
         self.last.question += 1;
         self.questions.insert(self.last.question, question);
         Ok(self.last.question)
+    }
+
+    fn has_area(&self, stage: &str) -> bool {
+        let mut all = self.about.stages.iter();
+        all.any(|s| s.name == stage && s.area.is_some())
     }
 
     /// Take a question back that is none any more.
@@ -826,6 +890,38 @@ impl Whole {
                 Ok(n)
             }
         }
+    }
+
+    /// Leave pull request `pull` (`#12`, or its link) of the list's `project` as it is, until somebody does
+    /// something on it. Its name.
+    pub fn leave(&mut self, project: &str, pull: &str, why: &str, now: u64) -> Done<String> {
+        let pull = pull.trim();
+        let n = match item(pull).filter(|_| pull.contains("/pull/")) {
+            Some((of, n)) => {
+                let own = project.split('/').take(2).collect::<Vec<_>>().join("/");
+                if !of.eq_ignore_ascii_case(&own) {
+                    return refuse(format!("{pull:?} is no pull request of this project"));
+                }
+                Some(n)
+            }
+            None => pull.strip_prefix('#').unwrap_or(pull).parse().ok(),
+        };
+        let Some(n) = n.filter(|n| *n > 0) else {
+            return refuse(format!("{pull:?} is no pull request: give its number, #12"));
+        };
+        let why = short("the reason", why, MAX_LINE)?;
+        let more = Map::new();
+        let name = format!("#{n}");
+        let new = !self.about.leaves.contains_key(&name);
+        if new && self.about.leaves.len() >= MAX_LEFT {
+            // The oldest may long be closed; if not, it comes up again.
+            let all = self.about.leaves.iter();
+            let oldest = all.min_by_key(|(_, l)| l.at).map(|(name, _)| name.clone());
+            self.about.leaves.remove(&oldest.unwrap_or_default());
+        }
+        let leaves = Leaves { why, at: now, more };
+        self.about.leaves.insert(name.clone(), leaves);
+        Ok(name)
     }
 
     /// The owner answers question `n`: one of its options, or `own` words. They can change it until the
@@ -911,6 +1007,7 @@ impl Whole {
                 session: None,
                 session_name: None,
                 to: Some(n),
+                change: None,
                 asked: None,
                 picked: false,
                 pictures: 0,
@@ -985,7 +1082,11 @@ impl Whole {
             let mut said = format!("- {}", r.words);
             for (q, x) in self.asked_about(n) {
                 if let Some(a) = self.answered(x) {
-                    said.push_str(&format!("\n- Q{q}: {} → {a}", x.text));
+                    let how = match x.imported() {
+                        true => format!(" ({})", super::NO_YES),
+                        false => String::new(),
+                    };
+                    said.push_str(&format!("\n- Q{q}: {} → {a}{how}", x.text));
                 }
             }
             return refuse(format!(
@@ -998,6 +1099,7 @@ impl Whole {
         r.closed_at = Some(now);
         r.note = Some(done);
         r.different = Some(different);
+        self.off_with(n, now);
         Ok(n)
     }
 
@@ -1037,6 +1139,7 @@ impl Whole {
                     q.settled = Some(format!("R{m} was dropped"));
                 }
             }
+            self.off_with(*m, now);
         }
         Ok(n)
     }
@@ -1083,53 +1186,87 @@ impl Whole {
 
     /// What the assistant has to do about request `n` now; `None`: it goes its way. `alive` says
     /// whether a session is there and has not ended.
-    pub fn due(&self, n: u64, now: u64, alive: impl Fn(&str) -> bool) -> Option<String> {
+    pub fn due(&self, n: u64, now: u64, alive: impl Fn(&str) -> bool) -> Option<Due> {
+        let due = |why, text: String, since| Some(Due { why, text, since });
         let r = self.requests.get(&n).filter(|r| r.closed_at.is_none())?;
         let waits = |(_, q): &(u64, &Question)| q.open();
         let parts = self.parts(n);
+        let announced = |d: &Decision| d.request == Some(n) && d.waits(now);
+        if self.decisions.values().any(announced) {
+            return None;
+        }
         if self.asked_about(n).iter().any(waits) || parts.iter().any(|p| p.closed_at.is_none()) {
             return None;
         }
+        // With a next step it goes its way until then, whoever is on it.
+        if let Some(next) = &r.next {
+            // When that was over; 0 for a request that is there no more.
+            let over = |a: &String| match next.over.get(a) {
+                Some(at) => Some(*at),
+                None => match self.requests.get(&number('R', a).ok()?) {
+                    Some(r) => r.closed_at,
+                    None => Some(0),
+                },
+            };
+            let over: Option<Vec<u64>> = next.after.iter().map(over).collect();
+            if let Some(last) = over.and_then(|all| all.into_iter().max()) {
+                let text = format!("what it waited for is over; next: {}", next.what);
+                return due(Why::Happened, text, last);
+            }
+            let text = || format!("it is time to look; next: {}", next.what);
+            return match next.look <= now {
+                true => due(Why::Time, text(), next.look),
+                false => None,
+            };
+        }
+        let moved = self.got_on(n);
         if self.keeps_open(n).is_none() && !self.about.stages.is_empty() {
-            return Some("everything passed: close it".into());
+            return due(Why::Close, "everything passed: close it".into(), moved);
         }
         if let Some(s) = self.stage(n).filter(|s| s.group == Group::Yours) {
             // After a no it is worked on again, until something passed since.
             let built = r.passed.values().map(|p| p.at).max().unwrap_or(0);
             let again = self.turned_down(n, &s.name).filter(|(_, at)| *at >= built);
             if again.is_none() {
-                return Some("it waits for the owner, and no question asks them".into());
+                let text = "it waits for the owner, and no question asks them";
+                return due(Why::Yours, text.into(), moved);
             }
         }
         if r.who.iter().any(|w| alive(&w.id)) {
-            return None;
+            let since = self.beside(n, now, alive)?;
+            let text =
+                "its session has others too, and nothing was noted on it for a day: say how it \
+                stands (`line`), or what comes next";
+            return due(Why::Beside, text.into(), since);
         }
-        let Some(next) = &r.next else {
-            return Some(match r.who.first() {
-                Some(w) => format!(
-                    "its session has ended ({}), and it has no next step",
-                    w.name
-                ),
-                None => "nobody is on it, and it has no next step".into(),
-            });
+        let text = match r.who.first() {
+            Some(w) => format!(
+                "its session has ended ({}), and it has no next step",
+                w.name
+            ),
+            None => "nobody is on it, and it has no next step".into(),
         };
-        let over = |a: &String| {
-            let other = number('R', a).ok().map(|n| self.requests.get(&n));
-            other.is_some_and(|r| r.is_none_or(|r| r.closed_at.is_some()))
-        };
-        if !next.after.is_empty() && next.after.iter().all(over) {
-            return Some(format!("what it waited for is over; next: {}", next.what));
-        }
-        (next.look <= now).then(|| format!("it is time to look; next: {}", next.what))
+        due(Why::Nobody, text, moved)
     }
 
     /// The assistant is told what came since: the owner can't change those answers any more.
     pub fn tell(&mut self, now: u64) {
+        self.lower_after_answers(now);
         for q in self.questions.values_mut().filter(|q| q.answer.is_some()) {
             q.taken_at.get_or_insert(now);
         }
         for r in self.requests.values_mut().filter(|r| r.by_owner) {
             r.told_at.get_or_insert(now);
+        }
+        for c in self.changes.values_mut().filter(|c| c.verdict.is_some()) {
+            c.taken_at.get_or_insert(now);
+        }
+        for d in self
+            .decisions
+            .values_mut()
+            .filter(|d| d.undone_at.is_some())
+        {
+            d.told_at.get_or_insert(now);
         }
     }
 }
@@ -1383,6 +1520,7 @@ mod tests {
             text: text.into(),
             options: options.iter().map(option).collect(),
             kind: "look".into(),
+            areas: Some(BTreeMap::new()),
             ..Ask::default()
         }
     }
@@ -1490,7 +1628,7 @@ mod tests {
         assert_eq!(l.due(1, 28, |_| true), None);
         refused(l.close(&r, "x", Some("nothing"), 28), "your look");
         l.pass(&r, "building", "y", 29).unwrap();
-        assert!(l.due(1, 30, |_| true).unwrap().contains("no question"));
+        assert_eq!(l.due(1, 30, |_| true).unwrap().why, Why::Yours);
         // Nor does another kind get past them, or past a check.
         let code = request(&mut l, "Fence", "code");
         let wording = Set {
@@ -1746,7 +1884,10 @@ mod tests {
             request(&mut l, "Shed", "code"),
             request(&mut l, "Fence", "screen"),
         );
-        let due = |l: &Whole, n: u64, now: u64| l.due(n, now, |id| id == "s1");
+        let due = |l: &Whole, n: u64, now: u64| {
+            let due = l.due(n, now, |id| id == "s1");
+            due.map(|d| d.text)
+        };
         let has = |d: Option<String>, part: &str| {
             assert!(d.clone().is_some_and(|d| d.contains(part)), "{d:?}")
         };

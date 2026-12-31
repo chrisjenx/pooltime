@@ -366,6 +366,10 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         scheduled: (job.as_ref().and_then(|j| j.in_flight.as_ref()))
             .is_some_and(|f| f.kinds.iter().any(|k| activity::is_wake_kind(k)))
             .then_some(true),
+        compacted: 0,
+        compacted_at: None,
+        runs_at: None,
+        job: None,
         session_id,
         other_ids: Vec::new(),
         pinned: pin_order.is_some(),
@@ -392,6 +396,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         color: job_field(|j| &j.color),
         worktree_branch: job_field(|j| &j.worktree_branch),
         degraded: job.is_none(),
+        read_only: (job.as_ref()).is_some_and(|j| super::read_only::is_on(&j.respawn_flags)),
         activity,
         client_ref: None,
         profile: None,

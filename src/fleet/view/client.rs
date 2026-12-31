@@ -414,6 +414,23 @@ impl Client {
         Ok(true)
     }
 
+    /// `POST /dialogs/begun`: the owner began to answer `dialog` of `session` here. Also `Ok` from a
+    /// server that is older than the route.
+    pub async fn begun(&self, session: &str, dialog: &str) -> anyhow::Result<()> {
+        let resp = self
+            .request(reqwest::Method::POST, "/dialogs/begun")
+            .timeout(Duration::from_secs(10))
+            .header("content-type", "application/json")
+            .body(json!({"session": session, "dialog": dialog}).to_string())
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        if resp.status() != reqwest::StatusCode::NOT_FOUND {
+            Self::check(resp).await?;
+        }
+        Ok(())
+    }
+
     async fn command(&self, path: &str, body: Option<Value>) -> anyhow::Result<Outcome> {
         self.command_within(path, body, COMMAND_TIMEOUT).await
     }
@@ -880,6 +897,24 @@ impl Client {
     pub async fn list(&self, id: &str) -> anyhow::Result<Value> {
         let path = format!("/lists/{}", crate::cli::client::seg(id));
         self.write(reqwest::Method::GET, &path, None).await
+    }
+
+    /// `POST /lists/take-over`: what taking over the files in `body` does, or do it.
+    pub async fn take_over(&self, body: Value) -> anyhow::Result<Value> {
+        self.write(reqwest::Method::POST, "/lists/take-over", Some(body))
+            .await
+    }
+
+    /// `DELETE /lists/{id}`: a list and all that is on it.
+    pub async fn list_delete(&self, id: &str) -> anyhow::Result<()> {
+        let path = format!("/lists/{}", crate::cli::client::seg(id));
+        let req = self.request(reqwest::Method::DELETE, &path);
+        let resp = req.timeout(COMMAND_TIMEOUT).send().await;
+        let resp = resp.context("reach the fleet server")?;
+        match resp.status().is_success() {
+            true => Ok(()),
+            false => Self::decode::<Value>(resp).await.map(drop),
+        }
     }
 
     /// Something the owner does with list `id`: the list's `rev` with it.

@@ -9,13 +9,21 @@
 //! back as they were. A list with a value it doesn't know (a new [`Group`], say) it can't read, and
 //! leaves as it is.
 
+pub mod checks;
+pub mod closing;
+pub mod levels;
 pub mod news;
+pub mod setup;
+pub mod steps;
+pub mod takeover;
 pub mod work;
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use levels::{Area, Change, Check, Decision, Level, Moved, Rule};
 
 /// Whether an assistant works, as its owner set it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +65,10 @@ pub struct Stage {
     /// The kinds of request it is for; empty: all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<String>,
+    /// For one of the owner's: the area whose level can let the assistant pass it. Without one only
+    /// the owner does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<Area>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -72,9 +84,31 @@ pub struct About {
     pub running: Running,
     #[serde(default)]
     pub stages: Vec<Stage>,
+    /// The pull requests that the assistant leaves as they are on purpose, by their number (`#12`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub leaves: BTreeMap<String, Leaves>,
     /// When the owner last left the list's page, in Unix milliseconds: what came after it is new to them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_at: Option<u64>,
+    /// Each change of a level, the oldest first: an area is at the level that its last one says
+    /// ([`Whole::level`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<Moved>,
+    /// The checks that the owner approved, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checks: BTreeMap<String, Check>,
+    /// How it was set up, unless the owner named its assistant themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<setup::Setup>,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// Why a pull request is left as it is, until somebody does something on it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Leaves {
+    pub why: String,
+    pub at: u64,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -127,6 +161,9 @@ pub struct Message {
     /// The question that it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<u64>,
+    /// The change (`C3`) that it is their answer to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<u64>,
     /// What it answers, where that was asked in a session: the questions of a dialog, or what the
     /// owner quoted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,6 +220,12 @@ pub struct Passed {
     pub question: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<u64>,
+    /// For what a check said: what it was about, the links and which check ([`checks::Run::about`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// The assistant decided it for the owner, within what they let it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<u64>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -196,6 +239,12 @@ pub struct Next {
     /// What it waits for: another request (`R12`), a link, or `release`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+    /// When it was said, in Unix milliseconds: a `release` before that is none it waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_at: Option<u64>,
+    /// Which of those on GitHub are over, and when pooltime saw it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub over: BTreeMap<String, u64>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -249,6 +298,9 @@ pub struct Request {
     /// What passed, by the name of the stage.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub passed: BTreeMap<String, Passed>,
+    /// Why a stage that a check passes hasn't yet, by its name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiting: BTreeMap<String, checks::Waits>,
     /// The stages of the owner's that their last answer was no yes to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turned_down: Vec<String>,
@@ -356,6 +408,12 @@ pub struct Question {
     pub stage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yes: Option<usize>,
+    /// What it falls under, each with the level at which the assistant could decide it itself.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub areas: BTreeMap<Area, Level>,
+    /// The rule because of which it is asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<u64>,
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<Answer>,
@@ -371,7 +429,15 @@ pub struct Question {
     pub more: Map<String, Value>,
 }
 
+/// Said beside an answer that came from the files of a list before.
+pub const NO_YES: &str = "from the list before, no yes of theirs";
+
 impl Question {
+    /// Whether its answer is only known from the files of a list kept elsewhere before.
+    pub fn imported(&self) -> bool {
+        (self.answer.as_ref()).is_some_and(|a| a.source == Source::Imported)
+    }
+
     /// Whether it waits for the owner.
     pub fn open(&self) -> bool {
         self.answer.is_none() && self.settled_at.is_none()
@@ -382,7 +448,7 @@ impl Question {
     pub fn asks(&self) -> Value {
         const ASKS: &[&str] = &[
             "text", "options", "pick", "why", "detail", "pictures", "run", "for_good", "request",
-            "stage", "yes",
+            "stage", "yes", "areas", "rule",
         ];
         let mut v = serde_json::to_value(self).unwrap_or_default();
         if let Some(o) = v.as_object_mut() {
@@ -399,6 +465,9 @@ pub struct Last {
     pub message: u64,
     pub request: u64,
     pub question: u64,
+    pub change: u64,
+    pub rule: u64,
+    pub decision: u64,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -412,16 +481,24 @@ pub struct Gone {
     pub requests: Vec<u64>,
     pub messages: Vec<u64>,
     pub questions: Vec<u64>,
+    pub changes: Vec<u64>,
+    pub rules: Vec<u64>,
+    pub decisions: Vec<u64>,
 }
 
 /// A list with all that is on it. `M3`, `R12` and `Q7` are places in `messages`, `requests` and
-/// `questions`; a number is never given twice.
+/// `questions`, `C2`, `L1` and `D4` in `changes`, `rules` and `decisions`; a number is never given twice.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Whole {
     pub about: About,
     pub messages: BTreeMap<u64, Message>,
     pub requests: BTreeMap<u64, Request>,
     pub questions: BTreeMap<u64, Question>,
+    /// What the assistant proposes about how it works, and what became of it.
+    pub changes: BTreeMap<u64, Change>,
+    pub rules: BTreeMap<u64, Rule>,
+    /// What the assistant decided without asking.
+    pub decisions: BTreeMap<u64, Decision>,
     pub last: Last,
 }
 
@@ -475,13 +552,16 @@ impl Whole {
             .map(|(n, _)| *n)
             .collect();
         self.requests.retain(|n, _| !over.contains(n));
+        let (changes, rules, decisions) = self.forget_decided(now, requests);
         let about = |n: &u64, q: &Question| {
             let its = q.request.is_some_and(|r| self.requests.contains_key(&r));
             its || self.requests.values().any(|r| r.answer == Some(*n))
         };
+        let standing = self.standing();
         let ended = |q: &Question| q.settled_at.or(q.answer.as_ref().and(q.taken_at));
         let asked: Vec<u64> = (self.questions.iter())
             .filter(|(n, q)| !about(n, q) && old(ended(q), messages))
+            .filter(|(n, _)| !standing.contains(&format!("Q{n}")))
             .map(|(n, _)| *n)
             .collect();
         self.questions.retain(|n, _| !asked.contains(n));
@@ -490,6 +570,11 @@ impl Whole {
                 self.questions
                     .values()
                     .filter_map(|q| q.answer.as_ref()?.message),
+            )
+            .chain(
+                self.changes
+                    .values()
+                    .filter_map(|c| c.verdict.as_ref()?.message),
             )
             .collect();
         let read: Vec<u64> = (self.messages.iter())
@@ -501,6 +586,9 @@ impl Whole {
             requests: over,
             messages: read,
             questions: asked,
+            changes,
+            rules,
+            decisions,
         }
     }
 }
@@ -518,21 +606,15 @@ fn stages_for<'a>(stages: &'a [Stage], kind: Option<&str>) -> Vec<&'a Stage> {
 ///
 /// What only leads up to a later stage goes with it: a merged change isn't being built any more, and
 /// one that a session was on, or that is a part of, doesn't wait to be begun. The owner's own stage
-/// never goes that way, and one with a check only by what another check says.
+/// never goes that way, nor does one with a check: only its own check tells.
 fn left<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
     let its = stages_for(stages, r.kind.as_deref());
-    let far = |checked: bool| {
-        its.iter().rposition(|s| {
-            let p = r.passed.get(&s.name);
-            p.is_some_and(|p| !checked || p.by == By::Check)
-        })
-    };
-    let (said, checked) = (far(false), far(true));
+    let far = its.iter().rposition(|s| r.passed.contains_key(&s.name));
     let begun = |r: &Request| r.begun_at.is_some() || !r.who.is_empty() || !r.passed.is_empty();
     let begun = begun(r) || parts.iter().any(|p| begun(p) || p.closed_at.is_some());
     let open = |(n, s): &(usize, &Stage)| {
-        let far = if s.check.is_some() { checked } else { said };
-        let behind = far.is_some_and(|far| *n < far) && s.group != Group::Yours;
+        let goes_along = s.group != Group::Yours && s.check.is_none();
+        let behind = goes_along && far.is_some_and(|far| *n < far);
         let waits = s.group == Group::Waiting && begun;
         !(r.passed.contains_key(&s.name) || behind || waits)
     };
@@ -546,10 +628,15 @@ fn left<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Sta
 
 /// What is left of `r` itself. What one of its parts got past, it did for the whole, unless a session
 /// is or was on the whole too: then that has work of its own. Nor does a yes to a part outweigh the
-/// owner's no to the whole.
+/// owner's no to the whole; and where the whole links something that a check is about, that check tells.
 fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
+    let looked_at = |s: &Stage| {
+        let check = s.check.as_deref();
+        check.is_some_and(|c| r.links.iter().any(|l| checks::is_about(c, l)))
+    };
     let past = |s: &Stage| {
-        parts.iter().any(|p| {
+        // One that was dropped got nowhere.
+        parts.iter().filter(|p| !p.dropped).any(|p| {
             let named = |x: &&Stage| x.name == s.name;
             stages_for(stages, p.kind.as_deref()).iter().any(named)
                 && !left(stages, p, &[]).iter().any(named)
@@ -557,7 +644,7 @@ fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a 
     };
     let mut own = left(stages, r, parts);
     let worked = r.begun_at.is_some() || !r.who.is_empty();
-    own.retain(|s| worked || r.turned_down.contains(&s.name) || !past(s));
+    own.retain(|s| worked || r.turned_down.contains(&s.name) || looked_at(s) || !past(s));
     own
 }
 
@@ -597,6 +684,7 @@ mod tests {
             check: None,
             words: false,
             kinds: Vec::new(),
+            area: None,
             more: Map::new(),
         }
     }
@@ -620,6 +708,8 @@ mod tests {
                 at: 1,
                 question: None,
                 message: None,
+                about: None,
+                decision: None,
                 more: Map::new(),
             };
             (s.to_string(), p)
@@ -640,6 +730,7 @@ mod tests {
             line_at: None,
             next: None,
             passed: passed.iter().map(by).collect(),
+            waiting: BTreeMap::new(),
             turned_down: Vec::new(),
             closed_at: None,
             dropped: false,
@@ -703,15 +794,14 @@ mod tests {
         assert_eq!(at(&merged, &[&new]), "building", "a new part");
     }
 
-    /// What a session says of a later stage says nothing about a check before it.
+    /// Whatever passed a later stage says nothing about a check before it, another check neither.
     #[test]
     fn a_word_takes_no_check_along() {
         let mut all = stages();
         all[3].check = Some("pr-merged".into());
         let mut r = request(&["building", "your look", "out"]);
         let at = |r: &Request| stands_at(&all, r, &[]).map(|s| s.name.clone());
-        assert_eq!(at(&r), None, "a check of a later one does");
-        for by in [By::Session, By::Words, By::Owner] {
+        for by in [By::Session, By::Words, By::Check, By::Owner] {
             r.passed.get_mut("out").unwrap().by = by;
             assert_eq!(at(&r).as_deref(), Some("merged"), "{by:?}");
         }
@@ -751,6 +841,7 @@ mod tests {
             session: None,
             session_name: None,
             to: None,
+            change: None,
             asked: None,
             picked: false,
             pictures: 0,

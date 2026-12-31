@@ -72,7 +72,7 @@ async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
         f.req("POST", &list, Some(&v), Some(set)).await.status(),
         200
     );
-    let ask = json!({"text": "Show the old price?", "kind": "look",
+    let ask = json!({"text": "Show the old price?", "kind": "look", "areas": {},
         "options": [{"label": "Yes"}, {"label": "Only in the sale"}]});
     tool(&f, &m, "list_ask", ask).await;
 

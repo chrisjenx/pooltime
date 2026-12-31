@@ -132,6 +132,21 @@ impl ClaudeCli {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<Dispatched> {
+        self.dispatch_as(repo_dir, name, prompt, model, effort, None)
+            .await
+    }
+
+    /// [`Self::dispatch_with_model`], with the flags of one that can only read
+    /// ([`super::read_only::flags`]) when given.
+    pub async fn dispatch_as(
+        &self,
+        repo_dir: &Path,
+        name: &str,
+        prompt: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        read_only: Option<Vec<String>>,
+    ) -> Result<Dispatched> {
         let name = format!("--name={}", dispatch_name(name));
         if prompt.trim().is_empty() {
             bail!("a prompt cannot be empty");
@@ -155,7 +170,11 @@ impl ClaudeCli {
             }
             args.push(e);
         }
-        args.extend([APPROVE_PROJECT_MCP, "--", prompt]);
+        match &read_only {
+            Some(only) => args.extend(only.iter().map(String::as_str)),
+            None => args.push(APPROVE_PROJECT_MCP),
+        }
+        args.extend(["--", prompt]);
         let out = self.run(&args, Some(repo_dir)).await?;
         let Some(job_id) = parse_backgrounded(&out) else {
             bail!("could not find the job id in claude --bg output");

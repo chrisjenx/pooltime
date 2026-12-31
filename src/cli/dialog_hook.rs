@@ -26,8 +26,8 @@ use serde_json::Value;
 
 use crate::fleet::agent::config::AgentConfig;
 use crate::fleet::agent::dialogs::{
-    not_written, only_open, own_socket, same, which_socket, Changes, Hello, Word, FIND, GONE,
-    MAX_LINE, PRINTS, SILENT,
+    not_written, only_open, own_socket, same, which_socket, Changes, Closed, Hello, Word, FIND,
+    GONE, MAX_LINE, PRINTS, SILENT,
 };
 use crate::fleet::agent::{own_worktree, prompts};
 use crate::fleet::claude::{peek, unwritten};
@@ -223,6 +223,8 @@ fn for_agent(hook: &Value, fleet_dir: &Path, project: Option<OsString>) -> bool 
 enum End {
     /// With the owner's answer. `ours`: the agent said which dialog it is for, and it is this one.
     Answer { given: Given, ours: bool },
+    /// To close this dialog, with a message to the session.
+    Close(String),
     /// It said that there is nothing to wait for, or something that makes no sense.
     LetGo,
     /// With neither. `told`: that agent says so when it lets a hook go, so it stopped.
@@ -257,6 +259,7 @@ fn answer(
                 End::Answer { given, ours } if ours || own.dialog.is_none() || own.stands() => {
                     return Some(dialog::output(input, &given)?.to_string());
                 }
+                End::Close(message) => return Some(dialog::closing(&message).to_string()),
                 End::Answer { .. } | End::LetGo => return None,
                 End::Cut { told: false } if silent.is_some() && silent == socket => return None,
                 End::Cut { told } => {
@@ -345,6 +348,7 @@ fn ask_plan(
         again: true,
         dialog: own.clone(),
         kept: None,
+        closes: false,
     };
     if hand_over(&mut conn, &hello).is_none() {
         return PlanEnd::Cut;
@@ -460,6 +464,7 @@ impl Own {
             again: true,
             dialog: self.dialog.clone(),
             kept: None,
+            closes: true,
         };
         let mut told = false;
         if hand_over(&mut conn, &hello).is_none() {
@@ -477,6 +482,10 @@ impl Own {
             };
             if let Ok(given) = serde_json::from_str(line) {
                 return End::Answer { given, ours: told };
+            }
+            if let Ok(Closed { closed }) = serde_json::from_str(line) {
+                // Only from an agent that said which dialog it is for.
+                return if told { End::Close(closed) } else { End::LetGo };
             }
             match serde_json::from_str(line) {
                 // Its call may have been written since.
@@ -606,6 +615,7 @@ fn ask_agent(
         again: true,
         dialog: None,
         kept: kept.clone(),
+        closes: false,
     };
     if hand_over(&mut conn, &hello).is_none() {
         return Heard::Nobody;
@@ -912,6 +922,31 @@ mod tests {
         assert!(own.stands(), "it may be between two waits");
         std::thread::sleep(GONE);
         assert!(!own.stands());
+    }
+
+    /// Only by an agent that said which dialog it is for.
+    #[test]
+    fn a_dialog_is_closed_by_the_agent_that_knows_it() {
+        for (words, closes) in [
+            (
+                "{\"beside\":\"t1\"}\n{\"closed\":\"Nobody answered\"}\n",
+                true,
+            ),
+            ("{\"closed\":\"Nobody answered\"}\n", false),
+            (
+                "{\"beside\":\"t1\"}\n{\"closed\":\"x\",\"answers\":3}\n",
+                false,
+            ),
+        ] {
+            let (s, l) = Session::new();
+            let agent = stays(&l, says(words));
+            let (out, said) = one_after_another(&s, l, vec![agent]);
+            assert_eq!(said[0]["closes"], true);
+            let decision = json!({"behavior": "deny", "message": "Nobody answered"});
+            let out: Option<Value> = out.map(|o| serde_json::from_str(&o).unwrap());
+            let got = out.map(|o| o["hookSpecificOutput"]["decision"].clone());
+            assert_eq!(got, closes.then_some(decision), "{words}");
+        }
     }
 
     /// The question came up while the agent was away.

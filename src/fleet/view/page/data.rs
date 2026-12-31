@@ -11,6 +11,7 @@ use time::{OffsetDateTime, UtcOffset};
 use super::super::app::App;
 use super::super::model::{needs_owner, plain, row_age, summary};
 use super::{Key, Row};
+use crate::fleet::list::closing::Closing;
 use crate::fleet::list::work::number;
 use crate::fleet::list::{About, Group, Request, Source, Whole};
 use crate::fleet::proto::{FleetSession, SessionState};
@@ -35,6 +36,8 @@ pub struct Read {
     pub now: u64,
     pub at: u64,
     pub whole: Whole,
+    /// The sessions' own questions that the assistant closed, the oldest first.
+    pub closed: Vec<Closing>,
 }
 
 /// The answer of `GET /lists`. One that this version can't read hides no other.
@@ -93,12 +96,20 @@ impl Read {
             now: its.now.unwrap_or(at),
             at,
             whole,
+            // An older server says nothing of them.
+            closed: Vec::deserialize(&v["closed"]).unwrap_or_default(),
         })
     }
 
     /// The project's name, as the page calls it.
     pub fn title(&self) -> String {
         plain(&self.whole.about.title)
+    }
+
+    /// The dialog of `session` that the assistant closed since `at`.
+    pub fn closing(&self, session: &str, at: Option<u64>) -> Option<&Closing> {
+        let its = |c: &&Closing| c.session == session && at.is_none_or(|at| c.at >= at);
+        self.closed.iter().rev().find(its)
     }
 
     /// A session's name without the project's before it (`Shop: cart`).
@@ -379,7 +390,7 @@ pub fn became(read: &Read, n: u64) -> Vec<Became> {
 /// How often the assistant's pick was the owner's, of how many answers to a question with one.
 pub fn picks(read: &Read) -> (usize, usize) {
     let answered = read.whole.questions.values().filter_map(|q| {
-        let a = q.answer.as_ref()?;
+        let a = q.answer.as_ref().filter(|_| !q.imported())?;
         Some(a.picked == Some(q.pick?))
     });
     answered.fold((0, 0), |(same, all), s| (same + usize::from(s), all + 1))
