@@ -25,7 +25,8 @@ pub enum KeysCmd {
         /// What uses it (1-64 letters, digits, `-`, `_` or `.`), e.g. ci-app.
         name: String,
     },
-    /// The keys, when each was last used and how much in the last 24 hours and 7 days.
+    /// The keys, when each was last used, how much in the last 24 hours and 7 days, and what part of
+    /// a subscription that was.
     List {
         /// Print the raw JSON.
         #[arg(long)]
@@ -150,14 +151,24 @@ fn ago(v: &Value, now: OffsetDateTime) -> Option<String> {
     })
 }
 
-fn compact(n: i64) -> String {
-    match n {
-        ..1_000 => n.to_string(),
-        1_000..1_000_000 => format!("{}K", n / 1_000),
-        1_000_000..1_000_000_000 => format!("{:.1}M", n as f64 / 1e6),
-        _ => format!("{:.1}B", n as f64 / 1e9),
-    }
+/// A share of one subscription's week, from an estimate in subscriptions: `12%`, `1.4%`, `0.06%`.
+/// The dashboard rounds the same way (`subPct` in `web/app.js`).
+fn sub_pct(est: f64) -> String {
+    let p = est * 100.0;
+    let s = match p {
+        ..0.005 => return "<0.01%".to_string(),
+        ..1.0 => format!("{p:.2}"),
+        ..10.0 => format!("{p:.1}"),
+        _ => format!("{p:.0}"),
+    };
+    let s = match s.contains('.') {
+        true => s.trim_end_matches('0').trim_end_matches('.'),
+        false => &s,
+    };
+    format!("{s}%")
 }
+
+const WEEK: time::Duration = time::Duration::days(7);
 
 fn table(v: &Value, now: OffsetDateTime) -> String {
     let keys = entries(v);
@@ -167,26 +178,51 @@ fn table(v: &Value, now: OffsetDateTime) -> String {
     let name = |k: &Value| k["name"].as_str().unwrap_or("?").to_string();
     let w = keys.iter().map(|k| name(k).len()).max().unwrap_or(0).max(8);
     let mut out = format!(
-        "{:<w$}  {:<14}  {:>7}  {:>4}  {:>6}  {:>7}  {:>4}  {:>6}  CREATED\n",
-        "KEY", "LAST USED", "REQ 24H", "ERR", "TOK", "REQ 7D", "ERR", "TOK"
+        "{:<w$}  {:<14}  {:>7}  {:>4}  {:>7}  {:>4}  {:>5}  {:>7}  CREATED\n",
+        "KEY", "LAST USED", "REQ 24H", "ERR", "REQ 7D", "ERR", "SESS", "SUB 7D"
     );
+    let mut young = false;
     for k in keys {
         let n = |win: &str, f: &str| k[win][f].as_i64().unwrap_or(0);
+        let mut mark = " ";
+        let sub = match k["last_7d"]["est_subs"].as_f64() {
+            _ if n("last_7d", "requests") == 0 => "-".to_string(),
+            None => "unknown".to_string(),
+            Some(est) => {
+                if parse(&k["created_at"]).is_some_and(|t| now - t < WEEK) {
+                    young = true;
+                    mark = "*";
+                }
+                sub_pct(est)
+            }
+        };
         out += &format!(
-            "{:<w$}  {:<14}  {:>7}  {:>4}  {:>6}  {:>7}  {:>4}  {:>6}  {}\n",
+            "{:<w$}  {:<14}  {:>7}  {:>4}  {:>7}  {:>4}  {:>5}  {:>7}{mark} {}\n",
             name(k),
             ago(&k["last_used"], now).unwrap_or_else(|| "never".into()),
             n("last_24h", "requests"),
             n("last_24h", "errors"),
-            compact(n("last_24h", "tokens")),
             n("last_7d", "requests"),
             n("last_7d", "errors"),
-            compact(n("last_7d", "tokens")),
+            n("last_7d", "sessions"),
+            sub,
             k["created_at"]
                 .as_str()
                 .and_then(|s| s.get(..10))
                 .unwrap_or("?"),
         );
+    }
+    // A pool from before the estimate says nothing about itself.
+    let Some(accounts) = v["pool"]["accounts"].as_u64() else {
+        return out;
+    };
+    out += "\nSUB 7D: estimated share of one subscription's weekly allowance, last 7 days\n";
+    if young {
+        out += "* added less than 7 days ago: covers only the time since then\n";
+    }
+    if let Some(used) = v["pool"]["last_7d"]["est_subs"].as_f64() {
+        let s = if accounts == 1 { "" } else { "s" };
+        out += &format!("pool: {used:.2} of {accounts} subscription{s} used in the last 7 days\n");
     }
     out
 }
@@ -195,33 +231,73 @@ fn table(v: &Value, now: OffsetDateTime) -> String {
 mod tests {
     use super::*;
 
+    fn key(name: &str, created: &str, requests: i64, est: Option<f64>) -> Value {
+        json!({"name": name, "created_at": created,
+               "last_used": (requests > 0).then_some("2026-12-30T11:57:00Z"),
+               "last_24h": {"requests": requests, "errors": 3},
+               "last_7d": {"requests": requests, "errors": 11, "sessions": 214, "est_subs": est}})
+    }
+
     #[test]
     fn the_list_lines_up() {
         let now = OffsetDateTime::parse("2026-12-30T12:00:00Z", &Rfc3339).unwrap();
         assert!(table(&json!({"keys": []}), now).starts_with("no client keys"));
+        let old = "2026-12-01T00:00:00Z";
+        let keys = [
+            key("ci-app", old, 2960, Some(0.118)),
+            key("ci-new", "2026-12-28T00:00:00Z", 27, Some(0.0009)),
+            key("batch", old, 57, None),
+            key("nightly", old, 0, Some(0.0)),
+        ];
         let t = table(
-            &json!({"keys": [
-                {"name": "ci-app", "created_at": "2026-12-23T00:00:00Z",
-                 "last_used": "2026-12-30T11:57:00Z",
-                 "last_24h": {"requests": 412, "errors": 3, "tokens": 1_200_000},
-                 "last_7d": {"requests": 2960, "errors": 11, "tokens": 9_800_000}},
-                {"name": "nightly", "created_at": "2026-12-28T00:00:00Z", "last_used": null,
-                 "last_24h": {"requests": 0, "errors": 0, "tokens": 0},
-                 "last_7d": {"requests": 0, "errors": 0, "tokens": 0}},
-            ]}),
+            &json!({"keys": keys, "pool": {"accounts": 4, "last_7d": {"est_subs": 2.3051}}}),
             now,
         );
         let lines: Vec<&str> = t.lines().collect();
-        assert_eq!(lines.len(), 3);
         let created = lines[0].find("CREATED").unwrap();
-        assert_eq!(&lines[1][created..], "2026-12-23");
-        assert_eq!(&lines[2][created..], "2026-12-28");
-        assert!(
-            lines[1].contains("3m ago") && lines[1].contains("9.8M"),
-            "{t}"
+        let sub: Vec<&str> = lines[1..5]
+            .iter()
+            .map(|l| {
+                assert!(l[created..].starts_with("2026-12-"), "{t}");
+                l[..created].split_whitespace().last().unwrap()
+            })
+            .collect();
+        assert_eq!(sub, ["12%", "0.09%*", "unknown", "-"], "{t}");
+        assert!(lines[1].contains("3m ago") && lines[4].contains("never"));
+        assert_eq!(
+            lines[6..],
+            [
+                "SUB 7D: estimated share of one subscription's weekly allowance, last 7 days",
+                "* added less than 7 days ago: covers only the time since then",
+                "pool: 2.31 of 4 subscriptions used in the last 7 days",
+            ]
         );
-        assert!(lines[2].contains("never"), "{t}");
         assert!(lines.iter().all(|l| l.len() <= 88), "{t}");
+        // No young key, nothing sampled, an older pool.
+        let t = table(
+            &json!({"keys": [keys[2]], "pool": {"accounts": 1, "last_7d": {"est_subs": null}}}),
+            now,
+        );
+        assert!(!t.contains('*') && !t.contains("pool:"), "{t}");
+        assert_eq!(table(&json!({"keys": [keys[2]]}), now).lines().count(), 2);
+    }
+
+    #[test]
+    fn shares_round_to_what_they_can_say() {
+        for (est, said) in [
+            (0.0, "<0.01%"),
+            (0.00003, "<0.01%"),
+            (0.0006, "0.06%"),
+            (0.004, "0.4%"),
+            (0.03, "3%"),
+            (0.0144, "1.4%"),
+            (0.118, "12%"),
+            (0.2, "20%"),
+            (1.0, "100%"),
+            (1.31, "131%"),
+        ] {
+            assert_eq!(sub_pct(est), said, "{est}");
+        }
     }
 
     #[test]

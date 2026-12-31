@@ -379,6 +379,8 @@ pub struct ClientTotals {
     pub errors: i64,
     /// Input, output, cache read and cache write tokens.
     pub tokens: i64,
+    /// Claude Code sessions its requests came from.
+    pub sessions: i64,
 }
 
 /// One client's use of the pool, from what the journal still holds.
@@ -407,7 +409,8 @@ pub fn client_usage(
         "SELECT count(*),
                 coalesce(sum(outcome NOT IN {NOT_ERRORS}), 0),
                 coalesce(sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)
-                             + coalesce(cache_read, 0) + coalesce(cache_write, 0)), 0)
+                             + coalesce(cache_read, 0) + coalesce(cache_write, 0)), 0),
+                count(DISTINCT session_hash)
          FROM journal_requests WHERE client = ?1 AND ts >= ?2"
     ))?;
     let windows = windows
@@ -418,6 +421,7 @@ pub fn client_usage(
                     requests: r.get(0)?,
                     errors: r.get(1)?,
                     tokens: r.get(2)?,
+                    sessions: r.get(3)?,
                 })
             })
         })

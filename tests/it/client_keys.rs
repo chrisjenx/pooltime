@@ -9,6 +9,8 @@ use std::time::Duration;
 use pooltime::config::FleetCfg;
 use pooltime::fleet::server::{self, SavedJoin, SavedTrust};
 use pooltime::fleet::tls;
+use pooltime::store::journal::{self, AttemptRow, RequestRow};
+use pooltime::store::usage_history::{insert_sample, Point, WINDOW_7D};
 use serde_json::{json, Value};
 use support::fake_anthropic::{FakeAnthropic, Reply, MESSAGES};
 use support::{Boot, Booted, Pool};
@@ -170,8 +172,13 @@ async fn a_client_key_buys_inference_directly_and_over_the_relay_until_removed()
     assert_eq!(k["name"], "ci");
     assert_eq!(k["client"], "key:ci");
     assert!(k["last_used"].is_string(), "{v}");
-    let day = json!({"requests": 4, "errors": 0, "tokens": 48});
-    assert_eq!((&k["last_24h"], &k["last_7d"]), (&day, &day));
+    // No account's usage was sampled: the estimate is unknown, not zero.
+    let used = json!({"requests": 4, "errors": 0, "tokens": 48, "sessions": 0, "est_subs": null});
+    for window in ["last_24h", "last_7d", "last_30d"] {
+        assert_eq!(k[window], used, "{window}");
+        assert_eq!(v["pool"][window], json!({"est_subs": null}), "{window}");
+    }
+    assert_eq!(v["pool"]["accounts"], 1);
     assert!(!v.to_string().contains("ptc_"), "listed without the key");
 
     let (s, _) = r.api("DELETE", "/api/v1/keys/ci", None).await;
@@ -183,6 +190,63 @@ async fn a_client_key_buys_inference_directly_and_over_the_relay_until_removed()
     }
     assert_eq!(r.fake.requests_to(MESSAGES).len(), 4);
     assert_eq!(r.listed().await["keys"], json!([]));
+}
+
+/// What a key used, in subscriptions: its account's sampled use, split by weighted tokens.
+#[tokio::test]
+async fn a_key_reports_its_part_of_the_subscriptions() {
+    let r = rig(Some("pool-proxy-key")).await;
+    r.add("ci").await;
+    r.add("idle").await;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    r.pool
+        .store
+        .exec(move |c| {
+            // The account went from 10% to 50% of its week in the last minutes.
+            for (ts, util) in [(now - 120, 0.1), (now - 60, 0.5)] {
+                let reset = Some(now + 3 * 86_400);
+                insert_sample(c, "work", WINDOW_7D, &Point { ts, util, reset })?;
+            }
+            // `ci`: two sessions, a quarter of the weight; the rest is somebody else's.
+            for (id, client, session, input) in [
+                ("a", Some("key:ci"), "s1", 100),
+                ("b", Some("key:ci"), "s2", 100),
+                ("c", None, "s3", 600),
+            ] {
+                let row = RequestRow {
+                    id: id.into(),
+                    ts: now + 1,
+                    path: Some(MESSAGES.into()),
+                    outcome: "completed".into(),
+                    client: client.map(str::to_owned),
+                    session_hash: Some(session.into()),
+                    input_tokens: Some(input),
+                    ..RequestRow::default()
+                };
+                let attempt = AttemptRow {
+                    n: 1,
+                    account: "work".into(),
+                    provider: "anthropic".into(),
+                    outcome: "completed".into(),
+                    ..AttemptRow::default()
+                };
+                journal::insert(c, &row, &[attempt])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let v = r.listed().await;
+    for window in ["last_24h", "last_7d", "last_30d"] {
+        let (ci, idle) = (&v["keys"][0][window], &v["keys"][1][window]);
+        assert_eq!(ci["est_subs"], 0.1, "{window}: {v}");
+        assert_eq!(ci["sessions"], 2, "{window}");
+        assert_eq!(
+            idle["est_subs"], 0.0,
+            "{window}: used nothing, which is known"
+        );
+        assert_eq!(v["pool"][window]["est_subs"], 0.4, "{window}");
+    }
 }
 
 /// A pool with no proxy key is open on its own port; the relay never is, and a removed client key
@@ -309,7 +373,7 @@ async fn a_new_key_of_an_old_name_starts_from_nothing() {
         .unwrap();
     assert_eq!(
         r.listed().await["keys"][0]["last_7d"],
-        json!({"requests": 1, "errors": 1, "tokens": 10})
+        json!({"requests": 1, "errors": 1, "tokens": 10, "sessions": 0, "est_subs": null})
     );
     let (_, v) = r
         .api(
