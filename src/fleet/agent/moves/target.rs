@@ -1466,6 +1466,9 @@ pub(super) fn size(bytes: u64) -> String {
     }
 }
 
+/// What the last line of [`resume_note`] has: a handover before it can have lines of its own.
+pub const NOTE_ENDS: &str = "Your whole work tree came with you, less its git-ignored build output";
+
 /// The first message of the moved session, now on `machine`.
 fn resume_note(
     machine: &str,
@@ -1620,6 +1623,7 @@ fn resume_note(
             s.push('.');
         }
     }
+    // The end of the note is found by these words ([`NOTE_ENDS`]).
     s.push_str(&format!(
         " Your whole work tree came with you, less its git-ignored build output, secrets and \
          links. Files outside the work tree did not come: reinstall or rebuild what you need. \

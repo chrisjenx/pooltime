@@ -20,9 +20,10 @@ use sha2::{Digest, Sha256};
 use super::{Head, ListError, ListStore, DAY};
 use crate::fleet::claude::arrived::letters;
 use crate::fleet::claude::peek::redact;
+use crate::fleet::claude::typed::{as_command, cut, shape};
 use crate::fleet::list::{Message, Source, MAX_TEXT};
 use crate::fleet::proto::SessionInfo;
-use crate::fleet::words::{Start, Typed, Wanted};
+use crate::fleet::words::{Start, Typed, Wanted, MAX_RAW};
 
 pub(super) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS list_sessions (
@@ -53,12 +54,18 @@ pub(super) const TABLES: &str = "
 /// How long after a machine last listed a session it may still send its last words.
 const LAST_WORDS: u64 = 7 * DAY;
 /// How long what was passed on is waited for in the conversation.
-const TOLD: u64 = 3 * DAY;
+const TOLD: u64 = DAY;
 /// How often it is written down that a session is still there.
 const STILL: u64 = 60 * 1000;
-/// The longest id of a row, and the most lines of a message looked through for words passed on.
+/// Around when they were passed on, words are looked for among the lines of a message: what waits for a
+/// session is put together. Later only as a message of their own, as they can have waited in a queue;
+/// earlier not at all.
+const BEFORE: u64 = 2 * 60 * 1000;
+const NEAR: u64 = 15 * 60 * 1000;
+/// How far a machine's clock may be off before its times are put right.
+const OFF: u64 = 5 * 1000;
+/// The longest id of a row.
 const MAX_KEY: usize = 128;
-const MAX_LINES: usize = 2000;
 
 /// Whose words went to a session through this server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,40 +129,79 @@ struct Noted {
     mark: String,
     chars: usize,
     dialog: Option<String>,
+    at: u64,
 }
 
 fn mark(letters: &str) -> String {
     hex::encode(&Sha256::digest(letters.as_bytes())[..16])
 }
 
+/// The letters of `text` alone, none where it has only signs, and the fingerprint of what it says.
+fn print(text: &str) -> (String, usize) {
+    let bare = |c: &char| c.is_alphanumeric();
+    let all = letters(text);
+    (mark(&all), all.chars().filter(bare).count())
+}
+
 /// Takes the lines out of `text` that `noted` is the fingerprint of; whether they were there.
 fn cut_out(text: &mut String, noted: &Noted) -> bool {
-    if mark(&letters(text)) == noted.mark {
-        text.clear();
-        return true;
+    let lines: Vec<&str> = text.lines().collect();
+    // All letters in a row, and where those of each line start.
+    let mut all = String::with_capacity(text.len());
+    let mut starts = Vec::with_capacity(lines.len() + 1);
+    let mut counted = 0;
+    for l in &lines {
+        starts.push((all.len(), counted));
+        for c in letters(l).chars().filter(|c| c.is_alphanumeric()) {
+            all.push(c);
+            counted += 1;
+        }
     }
-    // Several that waited for a session to start are one message, each from a new line on.
-    let lines: Vec<&str> = text.lines().take(MAX_LINES).collect();
+    starts.push((all.len(), counted));
+    let mute = |i: usize| starts[i] == starts[i + 1];
+    let is = |from: usize, to: usize| match noted.chars {
+        0 => mark(&letters(&lines[from..to].join("\n"))) == noted.mark,
+        _ => mark(&all[starts[from].0..starts[to].0]) == noted.mark,
+    };
+    let mut found = None;
+    let mut to = 0;
     for from in 0..lines.len() {
-        let mut chars = 0;
-        for to in from..lines.len() {
-            if lines[to].trim().is_empty() {
-                continue;
+        if noted.chars == 0 {
+            // Signs alone: a line, or all such lines together.
+            let run = (from..lines.len()).take_while(|i| mute(*i)).count();
+            let blank = lines[from].trim().is_empty();
+            if run > 0 && !blank && (is(from, from + 1) || is(from, from + run)) {
+                let n = if is(from, from + 1) { 1 } else { run };
+                found = Some((from, from + n));
+                break;
             }
-            chars += letters(lines[to]).chars().count();
-            if chars < noted.chars {
-                continue;
-            }
-            if chars == noted.chars && mark(&letters(&lines[from..=to].join("\n"))) == noted.mark {
-                let left = text.lines().enumerate();
-                let left = left.filter(|(i, _)| !(from..=to).contains(i));
-                *text = left.map(|(_, l)| l).collect::<Vec<_>>().join("\n");
-                return true;
-            }
+            continue;
+        }
+        if mute(from) {
+            continue;
+        }
+        while to < lines.len() && starts[to].1 - starts[from].1 < noted.chars {
+            to += 1;
+        }
+        if starts[to].1 - starts[from].1 == noted.chars && is(from, to) {
+            found = Some((from, to));
             break;
         }
     }
-    false
+    let Some((mut from, mut to)) = found else {
+        return false;
+    };
+    // The lines beside them that have only signs could be theirs too.
+    if noted.chars > 0 {
+        while from > 0 && mute(from - 1) {
+            from -= 1;
+        }
+        while to < lines.len() && mute(to) {
+            to += 1;
+        }
+    }
+    *text = [&lines[..from], &lines[to..]].concat().join("\n");
+    true
 }
 
 fn dialog_key(id: &str) -> String {
@@ -194,6 +240,12 @@ impl ListStore {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
+            if was.as_ref().is_none_or(|(list, ..)| *list != head.id) {
+                // No list wanted those rows, so they are never sent.
+                let before = head.made_at.saturating_sub(BEFORE) as i64;
+                let sql = "DELETE FROM list_told WHERE session = ?1 AND at < ?2";
+                tx.execute(sql, params![id, before])?;
+            }
             let same = was.is_some_and(|(list, name, at)| {
                 list == head.id && name == called && now.saturating_sub(at as u64) < STILL
             });
@@ -235,15 +287,15 @@ impl ListStore {
         if !any || deed.speaker == Speaker::Owner && !deed.session.is_empty() {
             return Ok(None);
         }
-        let all = letters(&redact(deed.text));
+        let (mark, chars) = print(&cut(&redact(deed.text), MAX_RAW));
         conn.execute(
             "INSERT INTO list_told (session, speaker, mark, chars, dialog, at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 deed.session,
                 deed.speaker.name(),
-                mark(&all),
-                all.chars().count() as i64,
+                mark,
+                chars as i64,
                 deed.dialog.filter(|d| !d.is_empty()),
                 now as i64
             ],
@@ -264,14 +316,14 @@ impl ListStore {
         Ok(())
     }
 
-    /// Note what `machine` read in its session `session`; how many of them are new messages. One it
-    /// doesn't list, or that no list wants, is [`ListError::Unknown`].
+    /// Note what `machine` read in its session `session`, sent when its clock said `clock`; how many of
+    /// them are new messages. One it doesn't list, or that no list wants, is [`ListError::Unknown`].
     pub fn heard(
         &self,
         machine: &str,
         session: &str,
         automated: bool,
-        mut typed: Vec<Typed>,
+        (mut typed, clock): (Vec<Typed>, u64),
         now: u64,
     ) -> Result<usize, ListError> {
         let mut conn = self.conn();
@@ -286,6 +338,11 @@ impl ListStore {
             )
             .optional()?
             .ok_or(ListError::Unknown)?;
+        if clock > 0 && clock.abs_diff(now) > OFF {
+            for t in &mut typed {
+                t.at = (t.at.saturating_add(now)).saturating_sub(clock);
+            }
+        }
         typed.sort_by_key(|t| t.at);
         let who = format!("machine {machine}");
         let add = |head: &mut Head, l: &mut crate::fleet::list::Whole| {
@@ -311,9 +368,14 @@ impl ListStore {
                     for k in &keys {
                         hear(&tx, &head.id, k, n)?;
                     }
+                    // What was passed on to a dialog that a view had answered came to nothing.
+                    for id in [Some(&t.id), t.stood_in.as_ref()].into_iter().flatten() {
+                        let sql = "DELETE FROM list_told WHERE session = ?1 AND dialog = ?2";
+                        tx.execute(sql, [session, id])?;
+                    }
                     continue;
                 }
-                let n = whose(&tx, session, &t, automated)?.map(|(text, source)| {
+                let n = whose(&tx, session, &t, automated)?.map(|(text, asked, source)| {
                     new += 1;
                     let said = Message {
                         text,
@@ -323,7 +385,7 @@ impl ListStore {
                         session: Some(session.to_owned()),
                         session_name: Some(name.clone()),
                         to: None,
-                        asked: t.asked.as_deref().map(redact),
+                        asked: asked.as_deref().map(redact),
                         picked: t.picked,
                         pictures: t.pictures,
                         sorted_at: None,
@@ -362,11 +424,15 @@ impl ListStore {
         };
         let key = dialog_key(&p.dialog);
         let add = |head: &mut Head, l: &mut crate::fleet::list::Whole| {
-            if let Some(n) = heard(&tx, &head.id, &key)? {
-                // Its machine was faster, and couldn't know that it was a press.
-                if let Some(m) = n.and_then(|n| l.messages.get_mut(&n)) {
-                    if m.source == Source::Typed {
+            if let Some(n) = heard(&tx, &head.id, &key)?.flatten() {
+                // Its machine was faster, and couldn't know that it was a press. What was pressed is
+                // what this server saw, not what a machine says it was.
+                if let Some(m) = l.messages.get_mut(&n) {
+                    if m.source != Source::Pressed {
                         m.source = Source::Pressed;
+                        m.text = redact(&p.text);
+                        m.asked = Some(redact(&p.asked));
+                        (m.picked, m.pictures) = (p.picked, 0);
                     }
                 }
                 return Ok(());
@@ -388,7 +454,10 @@ impl ListStore {
                 more: Map::new(),
             };
             let n = l.hear(said).0;
-            hear(&tx, &head.id, &key, Some(n))
+            // Also where another session's same answer was there first.
+            let sql = "INSERT OR REPLACE INTO list_heard (list, key, n) VALUES (?1, ?2, ?3)";
+            tx.execute(sql, params![head.id, key, n as i64])?;
+            Ok(())
         };
         let who = format!("view {view}");
         match self.change_in(&tx, &list, (&who, "answered"), now, add) {
@@ -400,20 +469,26 @@ impl ListStore {
     }
 }
 
-/// The words of `t` that are the owner's, and where they come from. What was passed on to the session
-/// is used up by the row that has it.
+/// What the owner said with a message, what it was asked, and where it comes from.
+type Theirs = (String, Option<String>, Source);
+
+/// The words of `t` that are the owner's. What was passed on to the session is looked for in the row as
+/// it is, before anything is taken for a quote, a command or pooltime's, and is used up by it.
 fn whose(
     tx: &Transaction<'_>,
     session: &str,
     t: &Typed,
     automated: bool,
-) -> Result<Option<(String, Source)>, ListError> {
-    let mut text = redact(&t.text);
-    if text.len() > MAX_TEXT {
-        text.truncate(text.floor_char_boundary(MAX_TEXT));
-    }
-    let own = |text: String, source| Some((text, source)).filter(|(t, _)| !t.trim().is_empty());
-    let sql = "SELECT id, speaker, mark, chars, dialog FROM list_told
+) -> Result<Option<Theirs>, ListError> {
+    let mut text = cut(&redact(&t.text), MAX_RAW);
+    let its = |text: &str, source| match t.dialog {
+        true => {
+            let text = cut(text.trim(), MAX_TEXT - 4);
+            Some((text, t.asked.clone(), source)).filter(|(t, ..)| !t.is_empty())
+        }
+        false => shape(text, t.pictures).map(|s| (s.text, s.asked, source)),
+    };
+    let sql = "SELECT id, speaker, mark, chars, dialog, at FROM list_told
                WHERE session = ?1 OR (session = '' AND ?2) ORDER BY session = '', id";
     let mut q = tx.prepare_cached(sql)?;
     let noted = q.query_map(params![session, t.start.is_some()], |r| {
@@ -423,33 +498,47 @@ fn whose(
             mark: r.get(2)?,
             chars: r.get::<_, i64>(3)? as usize,
             dialog: r.get(4)?,
+            at: r.get::<_, i64>(5)? as u64,
         })
     })?;
-    let use_up = |n: &Noted| tx.execute("DELETE FROM list_told WHERE id = ?1", [n.id]);
-    let mut cut = false;
+    let (mut cut, mut relayed) = (false, false);
     for n in noted.collect::<Result<Vec<_>, _>>()? {
         let ids = [Some(&t.id), t.stood_in.as_ref()];
         let of_dialog = t.dialog && n.dialog.is_some() && ids.contains(&n.dialog.as_ref());
-        let whole = text.clone();
-        if !of_dialog && !cut_out(&mut text, &n) {
+        let start = t.start.is_some();
+        if !of_dialog && !start && t.at.saturating_add(BEFORE) < n.at {
             continue;
         }
-        use_up(&n)?;
+        let is = |text: &str| print(text).0 == n.mark;
+        let whole = of_dialog || is(&text) || as_command(&text).is_some_and(|c| is(&c));
+        let before = text.clone();
+        let near = start || t.at < n.at.saturating_add(NEAR);
+        if !whole && !(near && !t.dialog && cut_out(&mut text, &n)) {
+            continue;
+        }
+        tx.execute("DELETE FROM list_told WHERE id = ?1", [n.id])?;
         match Speaker::source(&n.speaker) {
-            Some(source) if of_dialog || text.trim().is_empty() => return Ok(own(whole, source)),
-            // A part of a longer one: theirs as well.
-            Some(_) => text = whole,
-            None if of_dialog => return Ok(None),
+            Some(source) if whole => return Ok(its(&before, source)),
+            None if whole => return Ok(None),
+            // A part of a longer one: it stays, as no more than what a plugin says.
+            Some(source) => {
+                relayed |= source == Source::Relayed;
+                text = before;
+            }
             None => cut = true,
+        }
+        if text.trim().is_empty() {
+            return Ok(None);
         }
     }
     let source = match t.start.filter(|_| !cut) {
+        _ if relayed => Source::Relayed,
         None => Source::Typed,
         Some(Start::Session) => return Ok(None),
         Some(Start::Nobody) if !automated => Source::Typed,
         Some(_) => Source::Start,
     };
-    Ok(own(text, source))
+    Ok(its(&text, source))
 }
 
 /// The number of the message that `key` is on list `list` (none: nothing of the owner's), where it was

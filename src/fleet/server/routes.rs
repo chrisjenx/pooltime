@@ -235,7 +235,12 @@ pub fn router(state: Shared) -> Router {
             "/fleet/v1/lists/{id}/requests/{request}/drop",
             post(lists::drop_request),
         )
-        .route(crate::fleet::words::PATH, post(words::heard))
+        .route(
+            crate::fleet::words::PATH,
+            post(words::heard).layer(axum::extract::DefaultBodyLimit::max(
+                crate::fleet::words::BODY_LIMIT,
+            )),
+        )
         .route("/fleet/v1/assistant", any(old_assistant))
         .route("/fleet/v1/assistant/{*rest}", any(old_assistant))
         .merge(sync::routes())
@@ -1070,24 +1075,34 @@ async fn dispatch(
 
 /// [`start_session`], with a note of whose words the session starts with.
 async fn start_noted(
-    state: &FleetState,
+    state: &Shared,
     req: StartRequest,
     origin: StartOrigin,
     speaker: super::lists::Speaker,
 ) -> Result<CommandOutcome, ApiError> {
-    let told = words::tell(state, speaker, "", &req.prompt, None).await?;
-    let out = start_session(state, req, origin).await;
-    match &out {
-        Ok(o) if o.result.ok => {
-            let id = o.result.session.as_ref().map(|s| s.session_id.clone());
-            let id = id.or_else(|| o.result.session_id.clone());
-            words::started(state, told, id.unwrap_or_default()).await;
+    let state = state.clone();
+    // Its own task: whoever asked can go away before it is known which session has the words.
+    let start = tokio::spawn(async move {
+        let told = words::tell(&state, speaker, "", &req.prompt, None).await?;
+        let out = start_session(&state, req, origin).await;
+        match &out {
+            Ok(o) if o.result.ok => {
+                let id = o.result.session.as_ref().map(|s| s.session_id.clone());
+                let id = id.or_else(|| o.result.session_id.clone());
+                words::started(&state, told, id.unwrap_or_default()).await;
+            }
+            // It may have started all the same.
+            Err(e) if e.0 == StatusCode::GATEWAY_TIMEOUT => {}
+            _ => words::went(&state, told, false).await,
         }
-        // It may have started all the same.
-        Err(e) if e.0 == StatusCode::GATEWAY_TIMEOUT => {}
-        _ => words::went(state, told, false).await,
-    }
-    out
+        out
+    });
+    start.await.unwrap_or_else(|_| {
+        Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the start failed",
+        ))
+    })
 }
 
 /// Start a session: place it (as `origin` allows), queue the dispatch and wait for the agent's
@@ -1664,7 +1679,7 @@ async fn session_action(
             }
             if let Some(shown) = req.shown {
                 // A program pooltime runs is not its owner's press.
-                if who.is_internal() {
+                if words::speaker(&who, &headers) != super::lists::Speaker::Owner {
                     let why = "only the owner's own views can say what the owner was shown";
                     return Err(ApiError::new(StatusCode::FORBIDDEN, why));
                 }
@@ -1764,16 +1779,23 @@ async fn session_action(
         command @ Command::Reply { .. } => {
             let told = state.registry().news_at(&session_id);
             let speaker = words::speaker(&who, &headers);
-            let Command::Reply { text, dialog, .. } = &command else {
-                unreachable!("it is a reply");
-            };
-            let noted = words::tell(&state, speaker, &session_id, text, dialog.as_deref()).await?;
-            let out = view_reply(&state, machine, &session_id, command, &answers, wait).await;
-            let sent = match &out {
-                Ok(o) => o.result.ok || answers::unsure(&o.result),
-                Err(e) => e.0 == StatusCode::GATEWAY_TIMEOUT,
-            };
-            words::went(&state, noted, sent).await;
+            let (st, id) = (state.clone(), session_id.clone());
+            // Its own task: a view that goes away leaves no note of words that were never sent.
+            let reply = tokio::spawn(async move {
+                let Command::Reply { text, dialog, .. } = &command else {
+                    unreachable!("it is a reply");
+                };
+                let noted = words::tell(&st, speaker, &id, text, dialog.as_deref()).await?;
+                let out = view_reply(&st, machine, &id, command, &answers, wait).await;
+                let sent = match &out {
+                    Ok(o) => o.result.ok || answers::unsure(&o.result),
+                    Err(e) => e.0 == StatusCode::GATEWAY_TIMEOUT,
+                };
+                words::went(&st, noted, sent).await;
+                out
+            });
+            let out = (reply.await)
+                .unwrap_or_else(|_| Err(unsure("the server failed while it was sent")));
             if out.as_ref().is_ok_and(|o| o.result.ok) {
                 state.wrote_to(&session_id, told);
             }

@@ -3336,7 +3336,7 @@ that runs as your user on a machine with a view could use that view's token:
 |---|---|
 | `GET /fleet/v1/lists` | the lists there are |
 | `POST /fleet/v1/lists` `{profile, project, title}` | makes one |
-| `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, `rev`, which grows with each change, and `machines`: those with sessions of its project, when each last sent something you typed (`heard_at`), and whether its pooltime is new enough to (`sends_words`) |
+| `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, `rev`, which grows with each change, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), and whether its pooltime is new enough to (`sends_words`) |
 | `POST /fleet/v1/lists/{id}` `{title, running, assistant}` | its title, whether its assistant works (`setting_up`, `on`, `paused`, `off`), and the session that is it |
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id}` | something you say to it; the same `send_id` with the same text again is the same message, so make it random |
 | `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage` and `yes`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
@@ -3376,7 +3376,8 @@ restart or a second try adds nothing. What the agent couldn't send it sends late
 
 Never taken for yours: what another session or an assistant sent (`SendMessage`, `fleet_start`, `fleet_answer`), what
 `pooltime view start` and `pooltime view reply` sent, since a program can run them as well as you, `claude -p`, a subagent's prompt, and
-what Claude Code itself writes. For that the server keeps a hash of what it passed on, for 3 days. Only `pressed` is a yes of
+what Claude Code itself writes. For that the server keeps a hash of what it passed on, until it is seen in the conversation or for a day:
+if it never gets there (it answered a permission prompt, say), one message of yours that says exactly the same is taken for it. Only `pressed` is a yes of
 yours by itself; a program that types into your terminal can't be told from you.
 
 **What is kept.** What you wrote to the assistant and in those sessions, with credentials masked as in [transcripts](#session-transcripts) (as far as

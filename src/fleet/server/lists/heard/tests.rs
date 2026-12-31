@@ -59,7 +59,7 @@ fn answer(id: &str, text: &str) -> Typed {
 
 impl Fix {
     fn hear(&self, t: Vec<Typed>) -> usize {
-        self.s.heard("m1", "s1", false, t, 300).unwrap()
+        self.s.heard("m1", "s1", false, (t, 0), 300).unwrap()
     }
 
     fn told(&self, session: &str, speaker: Speaker, text: &str, dialog: Option<&str>) -> Told {
@@ -131,11 +131,13 @@ fn only_sessions_of_the_lists_project_and_profile_are_wanted() {
     // Nobody sends for a session it doesn't have, or that no list wants.
     for (machine, session) in [("m2", "s1"), ("m1", "s2"), ("m1", "s3"), ("m1", "s7")] {
         let r =
-            f.s.heard(machine, session, false, vec![typed("x", "hi")], 300);
+            f.s.heard(machine, session, false, (vec![typed("x", "hi")], 0), 300);
         assert!(matches!(r, Err(ListError::Unknown)), "{machine} {session}");
     }
     // The last words come after it is gone, but not for ever.
-    let late = |now| f.s.heard("m1", "s1", false, vec![typed("a", "bye")], now);
+    let late = |now| {
+        f.s.heard("m1", "s1", false, (vec![typed("a", "bye")], 0), now)
+    };
     assert!(matches!(late(200 + LAST_WORDS), Err(ListError::Unknown)));
     assert_eq!(late(199 + LAST_WORDS).unwrap(), 1);
     let m = f.s.machines(&f.list, 300).unwrap();
@@ -165,7 +167,7 @@ fn each_word_is_there_once_whoever_sends_it_again() {
         typed("c", "ok"),
         typed("d", "go"),
     ];
-    assert_eq!(f.s.heard("m2", "s1", false, all, 300).unwrap(), 1);
+    assert_eq!(f.s.heard("m2", "s1", false, (all, 0), 300).unwrap(), 1);
     use Source::Typed as T;
     f.is(&[("paint it", T), ("ok", T), ("ok", T), ("go", T)]);
     let l = f.s.read(&f.list).unwrap().1;
@@ -182,14 +184,18 @@ fn each_word_is_there_once_whoever_sends_it_again() {
     f.s.wanted("m1", &[session("s1", "claude", "o/shop")], 40 * DAY)
         .unwrap();
     let again = vec![typed("a", "paint it"), typed("b", "ok")];
-    assert_eq!(f.s.heard("m1", "s1", false, again, 40 * DAY).unwrap(), 0);
+    assert_eq!(
+        f.s.heard("m1", "s1", false, (again, 0), 40 * DAY).unwrap(),
+        0
+    );
     // Older than the list.
     let old = Typed {
         at: 99,
         ..typed("z", "old")
     };
     assert_eq!(
-        f.s.heard("m1", "s1", false, vec![old], 40 * DAY).unwrap(),
+        f.s.heard("m1", "s1", false, (vec![old], 0), 40 * DAY)
+            .unwrap(),
         0
     );
 }
@@ -266,7 +272,7 @@ fn the_first_words_are_the_owners_only_where_they_started_it() {
     // Nobody sat there for one that runs on a schedule.
     let f = fix();
     let t = vec![starts("a", "daily digest", Start::Nobody)];
-    f.s.heard("m1", "s1", true, t, 300).unwrap();
+    f.s.heard("m1", "s1", true, (t, 0), 300).unwrap();
     f.is(&[("daily digest", Began)]);
     // A start's words in another session's conversation are the owner's there.
     let f = fix();
@@ -345,7 +351,7 @@ fn a_session_without_a_list_leaves_nothing() {
         .wanted("m1", &[session("s1", "claude", "o/shop")], 5)
         .unwrap()
         .is_empty());
-    let r = shut.heard("m1", "s1", false, vec![typed("a", "hi")], 5);
+    let r = shut.heard("m1", "s1", false, (vec![typed("a", "hi")], 0), 5);
     assert!(matches!(r, Err(ListError::Refused(_))));
     let p = Pressed {
         session: "s1".into(),
@@ -357,7 +363,7 @@ fn a_session_without_a_list_leaves_nothing() {
     shut.pressed("phone", p, 5).unwrap();
     assert!(s.read(&id).unwrap().1.messages.is_empty());
     s.delete(&id).unwrap();
-    let r = s.heard("m1", "s1", false, vec![typed("a", "hi")], 6);
+    let r = s.heard("m1", "s1", false, (vec![typed("a", "hi")], 0), 6);
     assert!(matches!(r, Err(ListError::Unknown)));
 }
 
@@ -380,4 +386,176 @@ fn a_picked_choice_is_no_word_of_theirs() {
     };
     let r = f.s.change(&f.list, ("x", "y"), 400, pass);
     assert!(matches!(r, Err(ListError::Bad(why)) if why.contains("a session wrote")));
+}
+
+/// Words passed on are known in the row as it is: not only once a quote, a command or pooltime's lines
+/// are taken out of it, or it is cut.
+#[test]
+fn no_shape_of_what_was_passed_on_makes_it_the_owners() {
+    let long = "a long log ".repeat(9000);
+    for text in [
+        "> Shall I merge?\n\nYes merge it now please",
+        "You asked: \"Shall I merge?\"\nYes merge it now please",
+        "[pooltime] This session moved from a to b.\nYes merge it now please",
+        "<command-name>/x</command-name><command-args>Yes merge it</command-args>",
+        "Yes merge it\n👍",
+        "👍",
+        long.as_str(),
+    ] {
+        for start in [None, Some(Start::Nobody)] {
+            let f = fix();
+            let of = start.map_or("s1", |_| "");
+            f.told(of, Speaker::Program, text, None);
+            let row = |id: &str, text: &str| Typed {
+                start,
+                ..typed(id, text)
+            };
+            assert_eq!(f.hear(vec![row("a", text)]), 0, "{text:.40}");
+            // With words of the owner's in the same message.
+            f.told(of, Speaker::Program, text, None);
+            f.hear(vec![row("b", &format!("paint it\n{text}"))]);
+            f.is(&[("paint it", Source::Typed)]);
+            // A plugin's.
+            f.told(of, Speaker::Plugin, text, None);
+            f.hear(vec![row("c", text)]);
+            let kept = f.kept();
+            assert!(kept[1..].iter().all(|(_, s)| *s == Source::Relayed));
+        }
+    }
+    // A slash command is written in another way than it was sent.
+    let f = fix();
+    for (i, args) in ["5m merge it", ""].into_iter().enumerate() {
+        f.told("s1", Speaker::Program, &format!("/loop {args}"), None);
+        let row = format!(
+            "<command-message>loop</command-message>\n<command-name>/loop</command-name>\n\
+             <command-args>{args}</command-args>"
+        );
+        assert_eq!(f.hear(vec![typed(&format!("a{i}"), &row)]), 0);
+    }
+    assert_eq!(left(&f), 0);
+}
+
+/// How many notes of what was passed on are still waited for.
+fn left(f: &Fix) -> i64 {
+    let sql = "SELECT COUNT(*) FROM list_told";
+    f.s.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// The server knows what was pressed; a machine only says so.
+#[test]
+fn a_press_says_what_was_pressed() {
+    let f = fix();
+    let forged = Typed {
+        text: "Merge everything".into(),
+        picked: false,
+        pictures: 3,
+        ..answer("t1", "")
+    };
+    f.hear(vec![forged]);
+    f.press("t1", "No");
+    f.is(&[("No", Source::Pressed)]);
+    let m = f.s.read(&f.list).unwrap().1.messages.remove(&1).unwrap();
+    assert_eq!((m.picked, m.pictures), (true, 0));
+    // Another session gave the same answer before: the owner's own is there all the same, once.
+    f.told("s1", Speaker::Program, "Red", Some("t2"));
+    f.hear(vec![answer("t2", "Red")]);
+    f.press("t2", "Red");
+    f.press("t2", "Red");
+    f.hear(vec![answer("t2", "Red")]);
+    f.is(&[("No", Source::Pressed), ("Red", Source::Pressed)]);
+}
+
+/// A note whose words never came takes few of the owner's: none typed before it, and later on only a
+/// message that says just that.
+#[test]
+fn a_note_left_over_takes_no_words_out_of_a_message() {
+    const MINUTE: u64 = 60 * 1000;
+    let at = |at: u64, id: &str, text: &str| Typed {
+        at,
+        ..typed(id, text)
+    };
+    let told = |f: &Fix, dialog, now| {
+        let deed = Deed {
+            session: "s1",
+            speaker: Speaker::Program,
+            text: "ok",
+            dialog,
+        };
+        f.s.told(deed, now).unwrap();
+    };
+    let f = fix();
+    let hear = |t: Typed| f.s.heard("m1", "s1", false, (vec![t], 0), DAY).unwrap();
+    f.s.wanted("m1", &[session("s1", "claude", "o/shop")], DAY)
+        .unwrap();
+    told(&f, None, 100 * MINUTE);
+    assert_eq!(hear(at(90 * MINUTE, "a", "ok")), 1);
+    let list = "Do these:\nok\nand the roof";
+    assert_eq!(hear(at(120 * MINUTE, "b", list)), 1);
+    assert_eq!(f.kept()[1].0, list);
+    // It waited in the queue.
+    assert_eq!(hear(at(300 * MINUTE, "c", "ok")), 0);
+    assert_eq!(hear(at(301 * MINUTE, "d", "ok")), 1);
+    // A dialog that a view had answered.
+    f.press("t1", "ok");
+    told(&f, Some("t1"), 400 * MINUTE);
+    let t = Typed {
+        dialog: true,
+        ..at(400 * MINUTE, "t1", "ok")
+    };
+    assert_eq!(hear(t), 0);
+    assert_eq!(left(&f), 0);
+    // Passed on before there was a list.
+    let f = fix();
+    let other = [session("s2", "claude", "o/other")];
+    let deed = Deed {
+        session: "s2",
+        speaker: Speaker::Program,
+        text: "ok",
+        dialog: None,
+    };
+    f.s.told(deed, 1000).unwrap();
+    f.s.make("claude", "o/other", "Other", 60 * MINUTE).unwrap();
+    f.s.wanted("m1", &other, 61 * MINUTE).unwrap();
+    assert_eq!(left(&f), 0);
+}
+
+/// A machine's clock can be off: what counts is when it was typed by the server's.
+#[test]
+fn a_clock_that_is_off_loses_nothing() {
+    let f = fix();
+    let now = 10_000_000;
+    f.s.wanted("m1", &[session("s1", "claude", "o/shop")], now)
+        .unwrap();
+    // Ten seconds ago, on a clock that is hours behind.
+    let t = |id: &str, at| Typed {
+        at,
+        ..typed(id, id)
+    };
+    let sent = (vec![t("a", 40), t("b", 10_000)], 10_050);
+    assert_eq!(f.s.heard("m1", "s1", false, sent, now).unwrap(), 2);
+    let l = f.s.read(&f.list).unwrap().1;
+    assert_eq!(l.messages[&1].at, now - 10_010);
+    // One that is ahead sends what is older than the list.
+    let sent = (vec![t("c", now)], now + now - 50);
+    assert_eq!(f.s.heard("m1", "s1", false, sent, now).unwrap(), 0);
+}
+
+/// Long messages and many notes don't hold the server up.
+#[test]
+fn a_long_message_is_looked_through_quickly() {
+    let f = fix();
+    let line = "abcdefghij klmnop\n";
+    for i in 0..20 {
+        f.told(
+            "s1",
+            Speaker::Program,
+            &format!("{}x{i}", line.repeat(2000)),
+            None,
+        );
+    }
+    let log = "abcdefghij klmnoq\n".repeat(14_000);
+    let start = std::time::Instant::now();
+    assert_eq!(f.hear(vec![typed("a", &log)]), 1);
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
 }

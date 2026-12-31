@@ -237,3 +237,41 @@ async fn a_moved_session_says_nothing_twice() {
     r.look().await;
     assert!(r.words.known().places.is_empty());
 }
+
+/// A list that can't be read keeps back no other's words.
+#[tokio::test]
+async fn one_that_is_refused_holds_up_no_other() {
+    use axum::{http::StatusCode, routing::post, Json, Router};
+    let r = Rig::new().await;
+    let got: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = got.clone();
+    let take = move |Json(h): Json<Heard>| async move {
+        if h.session == ID {
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+        log.lock().unwrap().push(h.typed[0].text.clone());
+        StatusCode::NO_CONTENT
+    };
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = Link::plain(&format!("http://{}", l.local_addr().unwrap()), "t");
+    let app = Router::new().route(PATH, post(take));
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let next = "bbbb2222-0000-0000-0000-000000000002";
+    let of = |id: &str| SessionInfo {
+        session_id: id.into(),
+        job_id: id[..8].into(),
+        ..SessionInfo::default()
+    };
+    let want = |id: &str| Wanted {
+        session: id.into(),
+        list: "l".into(),
+        since: 0,
+    };
+    r.types(ID, "a", "lost?");
+    r.types(next, "b", "paint it");
+    let words = &r.words;
+    words.want(vec![want(ID), want(next)], &[of(ID), of(next)], &r.set);
+    assert!(!words.look(&link, &r.state_dir()).await);
+    assert_eq!(*got.lock().unwrap(), ["paint it"]);
+    assert_eq!(words.known().places[ID].to, 0, "it is sent again");
+}

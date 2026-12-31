@@ -3,7 +3,7 @@
 //! the words they gave a slash command, and their answers in question dialogs. Not what Claude Code
 //! marks as another's: a session's message, a task's notice, a script's prompt, a suggestion.
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
@@ -16,11 +16,12 @@ use super::peek::{self, redact, DialogRows};
 use super::shown::owners;
 use super::state::parse_iso_ms;
 use super::transcript::split_reply_images;
-use crate::fleet::ask::is_pooltimes;
+use super::unwritten;
+use crate::fleet::ask::without_pooltimes;
 use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::list::MAX_TEXT;
 use crate::fleet::transcript::Block;
-use crate::fleet::words::{Start, Typed, MAX_BYTES, MAX_ROWS};
+use crate::fleet::words::{Start, Typed, MAX_BYTES, MAX_RAW, MAX_ROWS};
 
 /// The most kept of what was asked (bytes).
 const MAX_ASKED: usize = 4 * 1024;
@@ -36,13 +37,28 @@ pub struct Read {
     /// Up to where, and the [`MARK`] there: what the next read starts from.
     pub to: u64,
     pub mark: String,
+    /// The dialogs that are open there.
+    pub open: Open,
     /// There is more.
     pub more: bool,
 }
 
+/// The question dialogs with no answer yet, by the id of their call, each with the id that it went by
+/// before that was written.
+pub type Open = BTreeMap<String, String>;
+/// The most of them that are kept.
+const MAX_OPEN: usize = 64;
+/// How much older than what is asked for a row may be: the clocks of two machines differ, and the
+/// server knows better.
+const CLOCKS: u64 = 10 * 60 * 1000;
+
 /// What was typed since `since` in the transcript at `path`, from byte `from` on: from its start where
-/// it isn't the file any more that had `mark` before there.
-pub fn read(path: &Path, (from, mark): (u64, &str), since: u64) -> std::io::Result<Read> {
+/// it isn't the file any more that had `mark` before there. `open`: the dialogs that were open there.
+pub fn read(
+    path: &Path,
+    (from, mark, open): (u64, &str, &Open),
+    since: u64,
+) -> std::io::Result<Read> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     let same = from <= len && marked(&mut file, from)? == mark;
@@ -50,7 +66,12 @@ pub fn read(path: &Path, (from, mark): (u64, &str), since: u64) -> std::io::Resu
     file.seek(SeekFrom::Start(to))?;
     let mut lines = BufReader::with_capacity(1 << 16, file);
     let mut out = Read::default();
-    let mut asks = Asks::new(path);
+    let mut asks = Asks {
+        path,
+        open: if same { open.clone() } else { Open::new() },
+        done: Vec::new(),
+        rows: None,
+    };
     let (mut line, mut bytes) = (Vec::new(), 0);
     let mut before = to > 0;
     loop {
@@ -79,12 +100,14 @@ pub fn read(path: &Path, (from, mark): (u64, &str), since: u64) -> std::io::Resu
         }
         let typed = message(&line, &row, before).or_else(|| asks.answer(&row));
         before |= row.pointer("/origin/kind").and_then(Value::as_str) == Some("human");
-        if let Some(t) = typed.filter(|t| t.at >= since && !t.id.is_empty()) {
-            bytes += t.text.len();
+        if let Some(t) = typed.filter(|t| t.at.saturating_add(CLOCKS) >= since && !t.id.is_empty())
+        {
+            bytes += t.text.len() + t.asked.as_deref().map_or(0, str::len);
             out.typed.push(t);
         }
     }
     out.to = to;
+    out.open = asks.open;
     out.mark = marked(lines.get_mut(), to)?;
     Ok(out)
 }
@@ -102,15 +125,16 @@ fn marked(file: &mut std::fs::File, at: u64) -> std::io::Result<String> {
     Ok(hex::encode(&Sha256::digest(&bytes)[..12]))
 }
 
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     match text.len() > max {
         true => format!("{}…", &text[..text.floor_char_boundary(max)]),
         false => text.to_owned(),
     }
 }
 
-/// The message that `row` is, written `line`, where the owner typed it. `before`: there was one before
-/// it in this conversation.
+/// The message that `row` is, written `line`, where the owner typed it, as the row has it: what of
+/// it is theirs is told by [`shape`], once what was passed on is known. `before`: there was one before it
+/// in this conversation.
 fn message(line: &str, row: &Value, before: bool) -> Option<Typed> {
     let of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
     let e = owners(line)?;
@@ -140,17 +164,10 @@ fn message(line: &str, row: &Value, before: bool) -> Option<Typed> {
             redact(&split_reply_images(&all).map_or(all, |(text, _)| text))
         }
     };
-    let text = match command(&text) {
-        Command::None => without_pooltimes(&text).to_owned(),
-        Command::Of(words) => words,
-        Command::Bare => return None,
-    };
-    let (asked, text) = quoted(&text);
-    let text = match text.trim() {
-        "" if pictures > 0 => ONLY_PICTURES,
-        "" => return None,
-        t => t,
-    };
+    // A bare slash command says nothing, but may be what was passed on.
+    if !matches!(command(&text), Command::Bare(Some(_))) {
+        shape(&text, pictures)?;
+    }
     // A message waits in the queue under an id of its own, and has the time it was typed.
     let id = queued.and_then(|a| of(a, "source_uuid"));
     let at = queued.and_then(|a| of(a, "timestamp")).or(e.at);
@@ -160,20 +177,55 @@ fn message(line: &str, row: &Value, before: bool) -> Option<Typed> {
     Some(Typed {
         id: id.unwrap_or(e.uuid),
         at: parse_iso_ms(&at?)?,
-        text: cut(text, MAX_TEXT - 4),
+        text: cut(&text, MAX_RAW),
         pictures,
-        asked: asked.map(|a| cut(&a, MAX_ASKED)),
         start: (queued.is_none() && background && first).then_some(Start::Unknown),
         ..Typed::default()
     })
+}
+
+/// What the owner said with a message.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Said {
+    pub text: String,
+    /// What they quoted before it.
+    pub asked: Option<String>,
+}
+
+/// What of a message, the text of its row, is the owner's word: not what pooltime wrote, nor what they
+/// quote before it. `None`: nothing.
+pub fn shape(row: &str, pictures: u32) -> Option<Said> {
+    let text = match command(row) {
+        Command::None => without_pooltimes(row),
+        Command::Of(words) => words,
+        Command::Bare(_) => return None,
+    };
+    let (asked, text) = quoted(&text);
+    let text = match text.trim() {
+        "" if pictures > 0 => ONLY_PICTURES,
+        "" => return None,
+        t => t,
+    };
+    Some(Said {
+        text: cut(text, MAX_TEXT - 4),
+        asked: asked.map(|a| cut(&a, MAX_ASKED)),
+    })
+}
+
+/// The slash command that was typed where `row` is the text of one's row.
+pub fn as_command(row: &str) -> Option<String> {
+    match command(row) {
+        Command::Of(all) | Command::Bare(Some(all)) => Some(all),
+        _ => None,
+    }
 }
 
 enum Command {
     None,
     /// The slash command and what was typed after it.
     Of(String),
-    /// One with nothing after it, a shell command, or what one said: no words.
-    Bare,
+    /// One with nothing after it, or a shell command and what one said: no words.
+    Bare(Option<String>),
 }
 
 /// The slash command whose row says `text`.
@@ -188,32 +240,14 @@ fn command(text: &str) -> Command {
         let name = tag("command-name").unwrap_or_default();
         return match tag("command-args").filter(|a| !a.is_empty()) {
             Some(args) => Command::Of(format!("{name} {args}")),
-            None => Command::Bare,
+            None => Command::Bare(Some(name.to_owned())),
         };
     }
     let own = ["<bash-", "<local-command-"];
     match own.iter().any(|t| start.starts_with(t)) {
-        true => Command::Bare,
+        true => Command::Bare(None),
         false => Command::None,
     }
-}
-
-/// `text` without what pooltime wrote: all that waited for a session to start is one message, each
-/// from a new line on.
-fn without_pooltimes(text: &str) -> &str {
-    let mut rest = text.trim();
-    while is_pooltimes(rest) {
-        // One of several paragraphs is pooltime's to its end.
-        rest = match rest.split_once('\n') {
-            Some((_, next)) if !next.starts_with(['\n', '\r']) => next.trim(),
-            _ => return "",
-        };
-    }
-    while let Some((before, last)) = rest.rsplit_once('\n').filter(|(_, l)| is_pooltimes(l)) {
-        let _ = last;
-        rest = before.trim_end();
-    }
-    rest
 }
 
 /// What `text` quotes before anything else, which is somebody else's words, and the rest; all of it
@@ -239,21 +273,14 @@ fn quoted(text: &str) -> (Option<String>, String) {
 /// The question dialogs of a transcript.
 struct Asks<'a> {
     path: &'a Path,
-    /// The calls seen on the way.
-    seen: HashSet<String>,
-    /// Those at the transcript's end, looked up once: a call can stand before where this read began.
+    open: Open,
+    /// Those that are over, with their questions: the same may be asked again.
+    done: Vec<(String, Value)>,
+    /// Those at the transcript's end, looked up once: one can be over since before this read began.
     rows: Option<DialogRows>,
 }
 
 impl Asks<'_> {
-    fn new(path: &Path) -> Asks<'_> {
-        Asks {
-            path,
-            seen: HashSet::new(),
-            rows: None,
-        }
-    }
-
     /// Whether `row` is the session's; the dialogs that it opens.
     fn note(&mut self, row: &Value) -> bool {
         if row.get("type").and_then(Value::as_str) != Some("assistant") {
@@ -261,9 +288,27 @@ impl Asks<'_> {
         }
         let content = row.pointer("/message/content").and_then(Value::as_array);
         let calls = content.into_iter().flatten();
-        let calls = calls.filter(|c| c["type"] == "tool_use" && c["name"] == dialog::TOOL);
-        let ids = calls.filter_map(|c| c.get("id")?.as_str().map(str::to_owned));
-        self.seen.extend(ids);
+        for c in calls.filter(|c| c["type"] == "tool_use" && c["name"] == dialog::TOOL) {
+            let Some(id) = c.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let path = self.path;
+            let rows = (self.rows).get_or_insert_with(|| peek::dialogs(path).unwrap_or_default());
+            let stood_in = match rows.stood_in_for(id) {
+                Some(s) => s.to_owned(),
+                None => {
+                    let of = path.file_stem().unwrap_or_default().to_string_lossy();
+                    let questions = c.pointer("/input/questions").cloned().unwrap_or_default();
+                    let same = |(_, q): &&(String, Value)| *q == questions;
+                    let before = self.done.iter().rfind(same).map(|(id, _)| id.as_str());
+                    unwritten::stand_in(&of, &questions, before)
+                }
+            };
+            self.open.insert(id.to_owned(), stood_in);
+            if self.open.len() > MAX_OPEN {
+                self.open.pop_first();
+            }
+        }
         true
     }
 
@@ -278,12 +323,12 @@ impl Asks<'_> {
         let content = row.pointer("/message/content")?.as_array()?;
         let done = content.iter().find(|c| c["type"] == "tool_result")?;
         let id = done.get("tool_use_id")?.as_str()?;
-        if flag(done, "is_error") {
-            return None;
+        // Its call is before it, seen now or on an earlier read.
+        let stood_in = self.open.remove(id)?;
+        if let Some(q) = result.get("questions") {
+            self.done.push((id.to_owned(), q.clone()));
         }
-        let path = self.path;
-        let rows = (self.rows).get_or_insert_with(|| peek::dialogs(path).unwrap_or_default());
-        if !self.seen.contains(id) && !rows.done.iter().any(|d| d.id == id) {
+        if flag(done, "is_error") {
             return None;
         }
         let raw = result.get("questions")?.as_array()?;
@@ -310,7 +355,7 @@ impl Asks<'_> {
             asked: Some(asked),
             picked,
             dialog: true,
-            stood_in: rows.stood_in_for(id).map(str::to_owned),
+            stood_in: Some(stood_in),
             ..Typed::default()
         })
     }
@@ -351,7 +396,7 @@ pub fn answered(answers: &[(&Question, DialogAnswer)]) -> Option<(String, String
 }
 
 /// How far apart the start of a session and its first row may be.
-const STARTED: u64 = 5 * 60 * 1000;
+const STARTED: u64 = 60 * 1000;
 
 /// Who started the background job `job`, whose first message is from `at`, by what Claude Code's
 /// background service has of it while it runs (2.1.358). [`Start::Unknown`] once it was started again.

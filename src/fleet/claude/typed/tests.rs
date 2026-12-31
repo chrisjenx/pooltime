@@ -33,7 +33,7 @@ impl File {
     }
 
     fn all(&self) -> Read {
-        read(&self.path, (0, ""), 0).unwrap()
+        read(&self.path, (0, "", &Open::new()), 0).unwrap()
     }
 }
 
@@ -70,8 +70,20 @@ fn color() -> Value {
     json!([{"question": "Which color?", "options": [{"label": "Red"}, {"label": "Blue"}]}])
 }
 
-fn texts(r: &Read) -> Vec<&str> {
-    r.typed.iter().map(|t| t.text.as_str()).collect()
+/// What the owner said with each, as a list gets it.
+fn said(r: &Read) -> Vec<Said> {
+    let own = |t: &Typed| match t.dialog {
+        true => Some(Said {
+            text: t.text.clone(),
+            asked: t.asked.clone(),
+        }),
+        false => shape(&t.text, t.pictures),
+    };
+    r.typed.iter().filter_map(own).collect()
+}
+
+fn texts(r: &Read) -> Vec<String> {
+    said(r).into_iter().map(|s| s.text).collect()
 }
 
 /// Each way in which the owner says something, once, and as they said it.
@@ -146,7 +158,7 @@ fn what_nobody_typed_is_left_out() {
         peer,
         task,
         t("[pooltime] This session moved from a to b."),
-        t("[pooltime] It restarted.\n\nYou were in the middle of a turn."),
+        t("[pooltime] mini-1 went down at one and was back at two.\n\nYou were in the middle of a turn."),
         t("This session is about to move to another machine. Finish the step."),
         t("<command-name>/usage</command-name>\n<command-args></command-args>"),
         t("<bash-input>rm x</bash-input>"),
@@ -156,7 +168,7 @@ fn what_nobody_typed_is_left_out() {
     ] {
         assert_eq!(
             texts(&File::new(std::slice::from_ref(&row)).all()),
-            [""; 0],
+            [] as [&str; 0],
             "{row}"
         );
     }
@@ -171,6 +183,10 @@ fn pooltimes_own_lines_go_and_the_owners_stay() {
             "paint it\n\nand the roof",
         ),
         ("paint it\n[pooltime] This session moved.", "paint it"),
+        (
+            "[pooltime] This session moved from a to b.\n\nWhy did it move? Move it back.",
+            "Why did it move? Move it back.",
+        ),
     ] {
         assert_eq!(texts(&File::new(&[typed("a", text)]).all()), [want]);
     }
@@ -183,13 +199,16 @@ fn what_is_quoted_is_no_word_of_theirs() {
         "You asked: \"Red or blue?\"\n\nBlue",
     ] {
         let got = File::new(&[typed("a", text)]).all();
-        assert_eq!(got.typed[0].asked.as_deref(), Some("Red or blue?"));
+        assert_eq!(said(&got)[0].asked.as_deref(), Some("Red or blue?"));
         assert_eq!(texts(&got)[0].trim(), "Blue");
     }
     let got = File::new(&[typed("a", "Blue\n> or not")]).all();
     assert_eq!(
-        (texts(&got)[0], &got.typed[0].asked),
-        ("Blue\n> or not", &None)
+        said(&got),
+        [Said {
+            text: "Blue\n> or not".into(),
+            asked: None
+        }]
     );
 }
 
@@ -262,7 +281,10 @@ fn answers_in_a_dialog_are_read_with_what_was_asked() {
         with(row(), "isSidechain", true.into()),
         answers("t2", &color(), json!({"Which color?": "Blue"}), json!({})),
     ] {
-        assert_eq!(texts(&File::new(&[asks("t1", &color()), r]).all()), [""; 0]);
+        assert_eq!(
+            texts(&File::new(&[asks("t1", &color()), r]).all()),
+            [] as [&str; 0]
+        );
     }
 }
 
@@ -282,21 +304,21 @@ fn a_read_goes_on_where_the_last_one_stopped() {
     let half = typed("b", "two").to_string();
     let mut file = std::fs::File::options().append(true).open(&f.path).unwrap();
     write!(file, "{}", &half[..40]).unwrap();
-    let second = read(&f.path, (first.to, &first.mark), 0).unwrap();
+    let second = read(&f.path, (first.to, &first.mark, &first.open), 0).unwrap();
     assert_eq!(texts(&second), ["Blue"]);
     writeln!(file, "{}", &half[40..]).unwrap();
-    let third = read(&f.path, (second.to, &second.mark), 0).unwrap();
+    let third = read(&f.path, (second.to, &second.mark, &second.open), 0).unwrap();
     assert_eq!(texts(&third), ["two"]);
     assert_eq!(
-        texts(&read(&f.path, (third.to, &third.mark), 0).unwrap()),
-        [""; 0]
+        texts(&read(&f.path, (third.to, &third.mark, &third.open), 0).unwrap()),
+        [] as [&str; 0]
     );
     // Written anew, and longer.
     let anew: Vec<_> = (0..9).map(|i| typed(&i.to_string(), "again")).collect();
     std::fs::write(&f.path, "").unwrap();
     f.add(&anew);
     assert_eq!(
-        read(&f.path, (third.to, &third.mark), 0)
+        read(&f.path, (third.to, &third.mark, &third.open), 0)
             .unwrap()
             .typed
             .len(),
@@ -304,7 +326,13 @@ fn a_read_goes_on_where_the_last_one_stopped() {
     );
     // Only what is newer than the list.
     let at = first.typed[0].at;
-    assert_eq!(read(&f.path, (0, ""), at + 1).unwrap().typed.len(), 0);
+    assert_eq!(
+        read(&f.path, (0, "", &Open::new()), at + CLOCKS + 1)
+            .unwrap()
+            .typed
+            .len(),
+        0
+    );
 }
 
 #[test]
@@ -315,7 +343,7 @@ fn a_lot_is_read_in_parts() {
     let f = File::new(&rows);
     let first = f.all();
     assert_eq!((first.typed.len(), first.more), (MAX_ROWS, true));
-    let rest = read(&f.path, (first.to, &first.mark), 0).unwrap();
+    let rest = read(&f.path, (first.to, &first.mark, &first.open), 0).unwrap();
     assert_eq!((rest.typed.len(), rest.more), (5, false));
     assert_eq!(rest.typed[0].id, format!("u{MAX_ROWS}"));
 }
@@ -370,4 +398,22 @@ fn claude_code_knows_who_started_a_session() {
     ] {
         assert_eq!(started_by(d.path(), job, at), want, "{job} {at}");
     }
+}
+
+/// An answer is read however much came after it, also when the reader was away meanwhile.
+#[test]
+fn an_answer_is_read_far_from_the_end() {
+    let f = File::new(&[asks("t1", &color())]);
+    let first = f.all();
+    assert_eq!(first.open.len(), 1);
+    let blue = || answers("t1", &color(), json!({"Which color?": "Blue"}), json!({}));
+    let much = json!({"type": "progress", "text": "x".repeat(3 << 20)});
+    f.add(&[blue(), much]);
+    let later = read(&f.path, (first.to, &first.mark, &first.open), 0).unwrap();
+    assert_eq!(texts(&later), ["Blue"]);
+    assert!(later.open.is_empty());
+    // By the same ids as from the start, and as before it was written.
+    assert_eq!(later.typed, f.all().typed);
+    let near = File::new(&[asks("t1", &color()), blue()]).all();
+    assert_eq!(later.typed[0].stood_in, near.typed[0].stood_in);
 }

@@ -52,7 +52,8 @@ pub(super) async fn heard(
     };
     let (machine, session) = (p.name.clone(), req.session.clone());
     let done = tokio::task::spawn_blocking(move || {
-        lists.heard(&machine, &session, automated, req.typed, now_ms())
+        let typed = (req.typed, req.now);
+        lists.heard(&machine, &session, automated, typed, now_ms())
     });
     let failed = |e: tokio::task::JoinError| ListError::Failed(e.into());
     let new = done.await.map_err(failed)??;

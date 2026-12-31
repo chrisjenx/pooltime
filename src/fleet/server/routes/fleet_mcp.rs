@@ -575,7 +575,7 @@ fn local_refused(machine: &str, instead: &str) -> Value {
     ))
 }
 
-async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Value) -> Value {
+async fn fleet_start(state: &Shared, caller: &str, profile: &str, args: &Value) -> Value {
     if !caller_serves(state, caller, profile) {
         return not_served(profile);
     }

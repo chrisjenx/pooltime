@@ -257,6 +257,8 @@ async fn a_press_is_noted_when_the_session_has_it() {
         assert!(s.kept().await.is_empty(), "{why}");
     }
     *s.says.lock().unwrap() = ok();
+    let (status, _) = s.post(path, &s.phone, blue(), Some("command")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a command presses nothing");
     for _ in 0..2 {
         let (status, _) = s.post(path, &s.phone, blue(), None).await;
         assert_eq!(status, StatusCode::OK);

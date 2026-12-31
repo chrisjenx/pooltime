@@ -11,6 +11,9 @@ pub const PATH: &str = "/fleet/v1/words";
 /// The most rows of one post, and roughly the most text (bytes).
 pub const MAX_ROWS: usize = 200;
 pub const MAX_BYTES: usize = 256 * 1024;
+/// The most text of one row, and the most that a post can be.
+pub const MAX_RAW: usize = 1 << 20;
+pub const BODY_LIMIT: usize = 16 << 20;
 
 /// A session whose words a list wants.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,11 +47,12 @@ pub struct Typed {
     pub id: String,
     /// Unix ms.
     pub at: u64,
+    /// As its row has it, with what others wrote in it: the server takes that out.
     pub text: String,
     /// The pictures with it, which stay where they are.
     #[serde(skip_serializing_if = "is_zero")]
     pub pictures: u32,
-    /// What it answers: the dialog's questions, or what the owner quoted before it.
+    /// The questions of the dialog that it answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked: Option<String>,
     /// Some of it is a choice that the session wrote.
@@ -69,6 +73,8 @@ pub struct Typed {
 #[serde(default)]
 pub struct Heard {
     pub session: String,
+    /// The machine's clock (Unix ms), which may be off.
+    pub now: u64,
     pub typed: Vec<Typed>,
 }
 

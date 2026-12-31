@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::profiles::ProfileSet;
 use super::runner::Link;
 use crate::fleet::claude::transcript::job_transcript;
-use crate::fleet::claude::typed::{self, started_by, Read};
+use crate::fleet::claude::typed::{self, started_by, Open, Read};
 use crate::fleet::proto::SessionInfo;
 use crate::fleet::retry;
 use crate::fleet::words::{Heard, Wanted, PATH};
@@ -26,7 +26,7 @@ const FILE: &str = "words.json";
 const EVERY: Duration = Duration::from_secs(2);
 /// How long after the server didn't answer it is tried again.
 const AGAIN: Duration = Duration::from_secs(10);
-const SEND: Duration = Duration::from_secs(15);
+const SEND: Duration = Duration::from_secs(5);
 /// How long the removal of a session waits for its last words.
 const LAST: Duration = Duration::from_secs(10);
 
@@ -42,6 +42,8 @@ struct Place {
     transcript: PathBuf,
     to: u64,
     mark: String,
+    #[serde(skip_serializing_if = "Open::is_empty")]
+    open: Open,
 }
 
 #[derive(Debug, Default)]
@@ -69,8 +71,10 @@ enum Sent {
     All,
     /// No list wants them.
     Unwanted,
-    /// The server can't be reached: later.
+    /// The server didn't take these: later.
     Later,
+    /// It can't be reached.
+    Away,
 }
 
 impl Words {
@@ -142,7 +146,7 @@ impl Words {
         }
     }
 
-    /// One look at each session; `false` when the server didn't answer.
+    /// One look at each session; `false` when the server didn't take all.
     async fn look(&self, link: &Link, state_dir: &Path) -> bool {
         let _turn = self.turn.lock().await;
         let (ids, wanted) = {
@@ -155,10 +159,12 @@ impl Words {
         let mut answers = true;
         for id in ids {
             match self.send(link, &id).await {
-                Sent::Later => {
+                Sent::Away => {
                     answers = false;
                     break;
                 }
+                // Those of the other sessions may well go.
+                Sent::Later => answers = false,
                 // Gone, and all of it was sent; or the list is.
                 Sent::All if !wanted.contains(&id) => self.forget(&id),
                 Sent::Unwanted => self.forget(&id),
@@ -183,7 +189,7 @@ impl Words {
             let _turn = self.turn.lock().await;
             self.send(link, session).await
         };
-        if let Ok(Sent::Later) | Err(_) = tokio::time::timeout(LAST, send).await {
+        if let Ok(Sent::Later | Sent::Away) | Err(_) = tokio::time::timeout(LAST, send).await {
             tracing::warn!(%session, "the last words typed in it may not have reached its list");
         }
     }
@@ -203,6 +209,7 @@ impl Words {
             if !read.typed.is_empty() {
                 let body = Heard {
                     session: id.to_owned(),
+                    now: crate::util::now_ms(),
                     typed: read.typed,
                 };
                 let sent = link.send(reqwest::Method::POST, PATH, Some(&body), SEND);
@@ -212,12 +219,16 @@ impl Words {
                         return Sent::Unwanted;
                     }
                     tracing::debug!(session = %id, "words not sent: {e:#}");
-                    return Sent::Later;
+                    return match status {
+                        Some(_) => Sent::Later,
+                        None => Sent::Away,
+                    };
                 }
             }
             let mut k = self.known();
             if let Some(p) = k.places.get_mut(id).filter(|p| p.list == place.list) {
-                (p.transcript, p.to, p.mark) = (next.transcript, next.to, next.mark);
+                (p.transcript, p.to) = (next.transcript, next.to);
+                (p.mark, p.open) = (next.mark, next.open);
             }
             if done {
                 return Sent::All;
@@ -234,7 +245,7 @@ fn next(id: &str, place: Place) -> Option<(Place, Read)> {
     let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
     let known = !old.as_os_str().is_empty() && len(&old).is_some();
     let moved = now.as_ref().is_some_and(|n| *n != old);
-    let read = |path: &Path, from: (u64, &str)| {
+    let read = |path: &Path, from: (u64, &str, &Open)| {
         let mut read = typed::read(path, from, place.since).ok()?;
         for t in read.typed.iter_mut().filter(|t| t.start.is_some()) {
             t.start = Some(started_by(&place.dir, &place.job, t.at));
@@ -245,19 +256,20 @@ fn next(id: &str, place: Place) -> Option<(Place, Read)> {
         transcript: path,
         to: r.to,
         mark: r.mark.clone(),
+        open: r.open.clone(),
         ..place.clone()
     };
     if known {
         if len(&old) == Some(place.to) && !moved {
             return Some((place, Read::default()));
         }
-        let r = read(&old, (place.to, &place.mark))?;
+        let r = read(&old, (place.to, &place.mark, &place.open))?;
         if !moved || r.more || !r.typed.is_empty() {
             return Some((at(old, &r), r));
         }
     }
     let new = now?;
-    let r = read(&new, (0, ""))?;
+    let r = read(&new, (0, "", &Open::new()))?;
     Some((at(new, &r), r))
 }
 
