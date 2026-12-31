@@ -170,6 +170,12 @@ impl DialogRows {
         let its = self.stood_in.iter().rfind(|(before, _)| before == id);
         its.map_or(id, |(_, id)| id)
     }
+
+    /// The id that the call `id` went by while it was not written.
+    pub fn stood_in_for(&self, id: &str) -> Option<&str> {
+        let its = self.stood_in.iter().rfind(|(_, its)| its == id);
+        its.map(|(before, _)| before.as_str())
+    }
 }
 
 /// A dialog that is over.

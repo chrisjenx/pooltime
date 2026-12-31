@@ -2,6 +2,10 @@
 //! each thing on it, with a history. Nothing is cached, so two generations of the server never
 //! disagree. The text is the owner's own: it is in no log, and an error never repeats it.
 
+mod heard;
+
+pub use heard::{Deed, Pressed, Speaker, Told};
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -109,6 +113,7 @@ impl ListStore {
              );
              CREATE INDEX IF NOT EXISTS list_history_of ON list_history (list, kind, n);",
         )?;
+        conn.execute_batch(heard::TABLES)?;
         Ok(ListStore {
             conn: Mutex::new(conn),
             cfg,
@@ -197,7 +202,21 @@ impl ListStore {
     ) -> Result<(T, u64), ListError> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (was_head, was) = load(&tx, id)?;
+        let done = self.change_in(&tx, id, (who, what), now, apply)?;
+        tx.commit()?;
+        Ok(done)
+    }
+
+    /// [`ListStore::change`] as a part of `tx`.
+    fn change_in<T>(
+        &self,
+        tx: &Transaction<'_>,
+        id: &str,
+        (who, what): (&str, &str),
+        now: u64,
+        apply: impl FnOnce(&mut Head, &mut Whole) -> Result<T, ListError>,
+    ) -> Result<(T, u64), ListError> {
+        let (was_head, was) = load(tx, id)?;
         self.allowed(&was_head.profile)?;
         let (mut head, mut list) = (was_head.clone(), was.clone());
         let out = apply(&mut head, &mut list)?;
@@ -205,9 +224,9 @@ impl ListStore {
             return Ok((out, head.rev));
         }
         let rev = was_head.rev + 1;
-        write(&tx, id, MESSAGE, &was.messages, &list.messages)?;
-        write(&tx, id, REQUEST, &was.requests, &list.requests)?;
-        write(&tx, id, QUESTION, &was.questions, &list.questions)?;
+        write(tx, id, MESSAGE, &was.messages, &list.messages)?;
+        write(tx, id, REQUEST, &was.requests, &list.requests)?;
+        write(tx, id, QUESTION, &was.questions, &list.questions)?;
         tx.execute(
             "UPDATE lists SET machine = ?2, about = ?3, rev = ?4, last = ?5 WHERE id = ?1",
             params![
@@ -237,7 +256,6 @@ impl ListStore {
         if was.about != list.about || was_head.machine != head.machine {
             note("list", 0)?;
         }
-        tx.commit()?;
         Ok((out, rev))
     }
 
@@ -259,6 +277,7 @@ impl ListStore {
             .prepare("SELECT id, profile, shut_at FROM lists")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
+        heard::sweep(&tx, now)?;
         for (id, profile, shut_at) in rows {
             match (self.refuses(&profile), shut_at) {
                 (true, None) => {
@@ -410,7 +429,7 @@ fn drop_item(tx: &Transaction<'_>, id: &str, kind: &str, n: u64) -> Result<(), L
 
 /// Whether there was one.
 fn erase(tx: &Transaction<'_>, id: &str) -> Result<bool, ListError> {
-    for table in ["list_items", "list_history"] {
+    for table in ["list_items", "list_history", "list_heard", "list_sessions"] {
         tx.execute(&format!("DELETE FROM {table} WHERE list = ?1"), [id])?;
     }
     Ok(tx.execute("DELETE FROM lists WHERE id = ?1", [id])? > 0)

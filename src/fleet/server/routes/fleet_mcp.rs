@@ -28,7 +28,7 @@ use pooltime_plugin::Question;
 use serde_json::{json, Value};
 
 use super::list_tools;
-use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
+use super::{ApiError, Shared, StartOrigin, StartRequest};
 use crate::claude_code::pins::newest_of_family;
 use crate::fleet::claude::tune::words;
 use crate::fleet::dialog::{self, DialogAnswer};
@@ -36,6 +36,7 @@ use crate::fleet::proto::{
     capability, effective_location, model_change, placement_rule, Automated, Command, ModelInfo,
     EFFORTS,
 };
+use crate::fleet::server::lists::Speaker;
 use crate::fleet::server::peers;
 use crate::fleet::server::placement::Work;
 use crate::fleet::server::FleetState;
@@ -685,7 +686,8 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         work,
         ..StartRequest::default()
     };
-    let out = start_session(state, req, StartOrigin::Fleet { automated }).await;
+    let origin = StartOrigin::Fleet { automated };
+    let out = super::start_noted(state, req, origin, Speaker::Program).await;
     let out = match out {
         Ok(o) => o,
         Err(e) => {
@@ -1168,8 +1170,20 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
             left - skipped
         ));
     }
-    let sent = super::answers::answer_dialog(state, &s, &passed.dialog, given);
-    let (outcome, said) = match sent.await {
+    // Passed on by a session: never the owner's own press.
+    let words = dialog::as_text(asked, &given);
+    let noted = super::words::tell(state, Speaker::Program, id, &words, Some(&passed.dialog)).await;
+    let noted = match noted {
+        Ok(n) => n,
+        Err(e) => return refuse(e.message().trim_end_matches(": nothing was sent").into()),
+    };
+    let sent = super::answers::answer_dialog(state, &s, &passed.dialog, given).await;
+    let arrived = match &sent {
+        Ok(()) => true,
+        Err(e) => e.0 == axum::http::StatusCode::GATEWAY_TIMEOUT,
+    };
+    super::words::went(state, noted, arrived).await;
+    let (outcome, said) = match sent {
         Ok(()) => {
             let skipped = match left {
                 0 => String::new(),

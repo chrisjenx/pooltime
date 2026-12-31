@@ -180,11 +180,7 @@ fn issues_typed(row: &str) -> Vec<(Look, String)> {
 /// What the owner typed, where the transcript row `row` is that; not what pooltime wrote for them,
 /// nor a suggested reply they accepted.
 fn typed(row: &str) -> Option<String> {
-    let e = transcript::entry(row, 0, None).filter(TranscriptEntry::is_prompt)?;
-    let source = matches!(e.prompt_source.as_deref(), Some("typed" | "queued"));
-    if e.origin.as_deref() != Some("human") || !(e.queued || source) {
-        return None;
-    }
+    let e = owners(row).filter(|e| e.is_prompt() && !is_command(e))?;
     let mut lines = Vec::new();
     for b in &e.blocks {
         match b {
@@ -198,6 +194,22 @@ fn typed(row: &str) -> Option<String> {
     }
     let text = lines.join("\n");
     (!is_pooltimes(&text)).then_some(text)
+}
+
+/// The message that the transcript row `row` is, where Claude Code marks it as typed by a person in
+/// the session itself: also a slash command, as the row has it, and one of pictures alone.
+pub(super) fn owners(row: &str) -> Option<TranscriptEntry> {
+    let e = transcript::entry(row, 0, None)?;
+    let source = matches!(e.prompt_source.as_deref(), Some("typed" | "queued"));
+    let typed = e.queued || source || e.prompt_source.is_none() && is_command(&e);
+    let human = e.role == "user" && e.origin.as_deref() == Some("human");
+    (human && typed && !e.meta && !e.compact_summary).then_some(e)
+}
+
+/// Whether it is the row of a slash command, which has no source.
+fn is_command(e: &TranscriptEntry) -> bool {
+    let is = |t: &str| t.starts_with("<command-name>") || t.starts_with("<command-message>");
+    matches!(e.blocks.first(), Some(Block::Text { text, .. }) if is(text.trim_start()))
 }
 
 /// The links of a message, and the files it names by a path from the session's folder, each with

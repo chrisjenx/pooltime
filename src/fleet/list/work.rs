@@ -622,6 +622,11 @@ impl Whole {
                 "nobody knows whether the owner wrote M{m} themselves"
             ));
         }
+        if message.picked {
+            return refuse(format!(
+                "M{m} is a choice that a session wrote, not the owner's own words: ask with list_ask"
+            ));
+        }
         if message.at <= asked_at {
             return refuse(format!("M{m} is no answer to R{n}: it is older"));
         }
@@ -894,6 +899,9 @@ impl Whole {
                 session: None,
                 session_name: None,
                 to: Some(n),
+                asked: None,
+                picked: false,
+                pictures: 0,
                 sorted_at: None,
                 read_at: None,
                 left_out: Vec::new(),

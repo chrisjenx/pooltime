@@ -32,6 +32,7 @@ pub mod shown;
 pub mod state;
 pub mod transcript;
 pub mod tune;
+pub mod typed;
 pub mod unwritten;
 
 use std::collections::HashMap;

@@ -123,6 +123,16 @@ pub struct Message {
     /// The question that it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<u64>,
+    /// What it answers, where that was asked in a session: the questions of a dialog, or what the
+    /// owner quoted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    /// Some of it is a choice that a session wrote and the owner picked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub picked: bool,
+    /// The pictures that came with it, which are only in that session.
+    #[serde(default, skip_serializing_if = "no_pictures")]
+    pub pictures: u32,
     /// When the assistant said what became of all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sorted_at: Option<u64>,
@@ -133,6 +143,10 @@ pub struct Message {
     pub left_out: Vec<LeftOut>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
+}
+
+fn no_pictures(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Who says that a stage passed. A later one of these outweighs an earlier.
@@ -721,6 +735,9 @@ mod tests {
             session: None,
             session_name: None,
             to: None,
+            asked: None,
+            picked: false,
+            pictures: 0,
             sorted_at,
             read_at: None,
             left_out: Vec::new(),
