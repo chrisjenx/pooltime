@@ -134,6 +134,12 @@ class Said(unittest.TestCase):
         self.assertNotIn(".env", self.page())
         with open(self.s.path("more.json"), "w") as f:
             json.dump([{"session": "cart", "path": self.file("other.png"), "caption": "Other"}], f)
+        with open(self.s.path("text.json"), "w") as f:
+            json.dump([{"session": "cart", "path": notes, "caption": "Prices"}], f)
+        self.asks("show-with", "Q1", self.s.path("text.json"))
+        self.assertIn("<td>Rye</td>", self.page())
+        self.assertNotIn(".md>", self.page())
+        self.asks("show-with", "Q1", self.s.path("more.json"))
         os.remove(picture), os.remove(notes)  # they were fetched while they were there
         self.asks("show-with", "Q1", self.s.path("more.json"))
         self.assertEqual(self.q()["page"]["pictures"], 2)

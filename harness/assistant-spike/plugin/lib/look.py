@@ -60,7 +60,8 @@ def outdated(q):
 
 def shows(q):
     """The pictures of a question: what the assistant gave, then what its session showed. Given ones stand for those it only guessed at, or named nowhere in its words."""
-    about, given = q.get("about_it") or {}, gave(q)["items"]
+    about = q.get("about_it") or {}
+    given = [x for x in gave(q)["items"] if all(x["path"] != y["path"] for y in about.get("files") or [])]  # a text it named stands there as text already
     theirs = [x for x in about.get("items") or [] if all(x["path"] != y["path"] for y in given)]
     if given:
         theirs = [x for x in theirs if any(x["path"] in m["text"] for m in said_with(q))]
@@ -106,7 +107,8 @@ def page(store, q, new):
         for old in (os.path.join(folder, x["name"]) for x in earlier if (x.get("machine"), x["path"]) == at):
             with contextlib.suppress(OSError), open(old, "rb") as f:
                 files[at] = f.read()
-    for item in [*items[:len(gave(q)["items"])], *reversed(items[len(gave(q)["items"]):])]:  # the newest first where not all fit
+    first = sum(any(x["path"] == y["path"] for y in gave(q)["items"]) for x in items)
+    for item in [*items[:first], *reversed(items[first:])]:  # the newest first where not all fit
         at = item["machine"], item["path"]
         if not isinstance(files[at], str):
             room -= len(files[at])
