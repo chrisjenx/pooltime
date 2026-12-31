@@ -3,6 +3,7 @@ package dev.pooltime.core.update
 import dev.pooltime.core.media.TooLarge
 import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FetchedFile
+import dev.pooltime.core.net.machineOffline
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.transcript.sensitivePath
 import kotlinx.coroutines.CancellationException
@@ -127,6 +128,10 @@ class AppDownload internal constructor(
             return
         }
         _ui.value = AppFileUi.Loading
+        // As if for the first time: another machine may have it by now.
+        _shownPath.value = path
+        _shownMachine.value = machine
+        from = session
         _ui.value = try {
             val head = part(0, 0)
             _shownPath.value = head.at ?: path
@@ -200,6 +205,12 @@ class AppDownload internal constructor(
             // Not this download was cancelled but the connection under it (the fleet was left).
             _ui.value = AppFileUi.Stopped(got, size, "The connection was closed")
         } catch (e: ApiError) {
+            if (e is ApiError.Server && e.status == 404 && !e.machineOffline()) {
+                // The file is gone, so there is nothing to go on with.
+                drop()
+                _ui.value = AppFileUi.Failed(e.message ?: "could not download the file")
+                return
+            }
             _ui.value = AppFileUi.Stopped(got, size, e.message ?: "the download stopped")
         } catch (e: Exception) {
             // Not the connection (a full disk, another file in its place): from the start.

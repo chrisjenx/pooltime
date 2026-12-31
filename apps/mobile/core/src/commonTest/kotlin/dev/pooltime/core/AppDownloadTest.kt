@@ -162,6 +162,23 @@ class AppDownloadTest {
     }
 
     @Test
+    fun aFileThatIsGoneMeanwhileIsLookedUpAfresh() = runTest {
+        var gone = true
+        val d = downloads { req ->
+            if (gone && req.url.parameters["offset"]!!.toLong() > 0) says("no file at /r/app.apk") else part(req)
+        }.open()
+        advanceUntilIdle()
+        d.download()
+        advanceUntilIdle()
+        assertEquals("no file at /r/app.apk", assertIs<AppFileUi.Failed>(d.ui.value).message)
+        assertTrue(packages.files.isEmpty())
+        gone = false
+        d.retry()
+        advanceUntilIdle()
+        assertIs<AppFileUi.Found>(d.ui.value)
+    }
+
+    @Test
     fun aLostConnectionIsTriedAgainByItself() = runTest {
         var lost = 2
         val d = downloads { req ->
