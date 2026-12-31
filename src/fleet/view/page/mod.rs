@@ -12,6 +12,7 @@ mod chat;
 mod data;
 mod draw;
 mod keys;
+mod message;
 mod pictures;
 mod rows;
 #[cfg(test)]

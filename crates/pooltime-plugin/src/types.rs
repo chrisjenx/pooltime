@@ -302,6 +302,10 @@ pub struct Peek {
     pub session_id: String,
     pub machine: String,
     pub question: Option<OpenQuestion>,
+    /// What belongs to each question of `question`, in their order. Empty: nothing does, or an older
+    /// agent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub belongs: Vec<Belongs>,
     /// The session's text since the owner's last message, oldest first (redacted).
     pub said: Vec<String>,
     /// When the last of `said` was written (Unix milliseconds).
@@ -352,6 +356,23 @@ pub struct Peek {
     pub transcript: bool,
     /// What it showed or made lately that its owner could open, oldest first, also from before
     /// the owner's last message; only where that was asked for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<Shown>,
+}
+
+/// What a session said and showed before it asked a question that belongs to the question. Never its
+/// notes on its work.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Belongs {
+    /// The one message, whole (redacted). Empty: none belongs to it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub said: String,
+    /// When that was written (Unix milliseconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// The pictures and files that the question or the message names, or that the session showed where
+    /// the question is about a look.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shown: Vec<Shown>,
 }
@@ -828,6 +849,11 @@ mod tests {
                     }],
                 }],
             }),
+            belongs: vec![Belongs {
+                said: "The prices".into(),
+                at: Some(1),
+                shown: Vec::new(),
+            }],
             said: vec!["hi".into()],
             said_at: Some(2),
             said_ats: vec![Some(2)],

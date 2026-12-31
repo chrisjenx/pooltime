@@ -458,6 +458,33 @@ fn shots() {
         s.take(tag, "One of several questions", &mut p);
     }
 
+    // What belongs to a session's question (#720).
+    for (w, h, tag, says) in [
+        (wide, 40, "15", "With the message that belongs to it"),
+        (wide, 24, "15", "The same in a lower window"),
+        (56, 30, "15-narrow", "In a narrow one"),
+    ] {
+        let (l, _) = less(&[]);
+        let mut f = able();
+        at_dialog(&mut f, "sale", "d1", "May the sale", 8 * MINUTE);
+        let mut p = open(&l, f, (w, h));
+        let (q, its) = super::asked::prices();
+        p.read_with(vec![q], vec![its]);
+        s.take(tag, says, &mut p);
+        if h == 24 {
+            p.key(KeyCode::Enter);
+            s.take(tag, "After enter on “Show all of it”", &mut p);
+        }
+        if h == 40 {
+            let (l, _) = less(&[]);
+            let mut f = able();
+            at_dialog(&mut f, "sale", "d1", "May the sale", 8 * MINUTE);
+            let mut p = open(&l, f, (w, 26));
+            p.read(vec![colour()]);
+            s.take(tag, "Where nothing belongs to it", &mut p);
+        }
+    }
+
     for (w, h, tag) in [(wide, 18, "05"), (44, 18, "05-narrow")] {
         let (l, f) = less(&["Q2", "Q3"]);
         let p = open(&l, f, (w, h));

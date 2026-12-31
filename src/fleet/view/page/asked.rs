@@ -10,14 +10,14 @@
 use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
-use pooltime_plugin::{OpenQuestion, Question};
+use pooltime_plugin::{Belongs, Peek, Question, Shown as File};
 use serde_json::Map;
 
 use super::super::allow;
 use super::super::app::{within, App};
 use super::super::input::Input;
 use super::super::model::{needs_input, plain};
-use super::{data, put_back, Held, HeldState, Key, Lists, Send, Spot, AGAIN, HOLD};
+use super::{data, pictures, put_back, Held, HeldState, Key, Lists, Send, Spot, AGAIN, HOLD};
 use crate::fleet::claude::peek::HIDDEN;
 use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::dialog::{distinct, DialogAnswer, Shown, ShownOption};
@@ -41,6 +41,8 @@ pub struct Asks {
     pub here: bool,
     /// Not all of it can be shown here, or told apart.
     pub only_there: bool,
+    /// What its session said that belongs to each question. `None`: not read yet.
+    belongs: Option<Vec<Belongs>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -134,6 +136,7 @@ impl Asks {
             questions,
             step: 0,
             here,
+            belongs: None,
         }
     }
 
@@ -185,9 +188,24 @@ impl Asks {
         }
     }
 
+    /// What belongs to the open question.
+    pub fn belongs(&self) -> Option<&Belongs> {
+        self.belongs.as_ref()?.get(self.step)
+    }
+
+    /// What belongs to the open question to be opened: its pictures, or its other files.
+    pub fn files(&self, pictures: bool) -> Vec<&File> {
+        let all = self.belongs().into_iter().flat_map(|b| &b.shown);
+        all.filter(|f| pictures::kind(&f.target).is_some() == pictures)
+            .collect()
+    }
+
     /// Whether something of what is open is hidden from every view.
     pub fn hides(&self) -> bool {
         let q = self.open();
+        if self.belongs().is_some_and(|b| b.said.contains(HIDDEN)) {
+            return true;
+        }
         let options = q.options.iter();
         let mut all = options.flat_map(|o| [Some(o.label.as_str()), o.description.as_deref()]);
         q.question.contains(HIDDEN) || all.any(|t| t.is_some_and(|t| t.contains(HIDDEN)))
@@ -611,19 +629,20 @@ impl App {
             Some(Reading::Asked) => true,
             Some(Reading::Failed(_, at)) => within(Some(*at), now, AGAIN),
         };
-        if waits || p.words.asks.contains_key(&id) {
+        let known = p.words.asks.get(&id);
+        if waits || known.is_some_and(|a| a.belongs.is_some()) {
             return None;
         }
         p.reading.insert(id.clone(), Reading::Asked);
         Some((session, id))
     }
 
-    /// What the dialog `id` of `session` asks, or why that couldn't be read.
+    /// What the dialog `id` of `session` asks and what belongs to it, or why that couldn't be read.
     pub(in crate::fleet::view) fn dialog_read(
         &mut self,
         session: &str,
         id: &str,
-        got: Result<Option<OpenQuestion>, String>,
+        got: Result<Peek, String>,
         now: Instant,
     ) {
         let key = Key::Dialog(session.to_owned(), id.to_owned());
@@ -632,24 +651,31 @@ impl App {
             return;
         };
         // One that wasn't written yet has another id once it is; its words are compared anyway.
-        let its = |q: &OpenQuestion| q.tool_use_id == id || is_stand_in(id);
-        let q = match got {
-            Ok(q) => q
-                .filter(its)
-                .ok_or("its session doesn't show it yet".to_owned()),
-            Err(why) => Err(why),
-        };
+        let q = got.and_then(|peek| match peek.question {
+            Some(q) if q.tool_use_id == id || is_stand_in(id) => Ok((q, peek.belongs)),
+            _ => Err("its session doesn't show it yet".to_owned()),
+        });
         match q {
-            Ok(q) if q.questions.is_empty() => {
+            Ok((q, _)) if q.questions.is_empty() => {
                 let why = "it asks nothing that can be read".to_owned();
                 p.reading.insert(id.to_owned(), Reading::Failed(why, now));
             }
-            Ok(q) => {
+            Ok((q, belongs)) => {
                 p.reading.remove(id);
-                if p.words.asks.contains_key(id) {
+                if let Some(a) = p.words.asks.get_mut(id) {
+                    // Its choices were there before: they move down, under the cursor.
+                    let same = q.questions.iter().map(|q| &q.question);
+                    let same = same.eq(a.questions.iter().map(|q| &q.question));
+                    let belongs = if same { belongs } else { Vec::new() };
+                    let moves = !belongs.is_empty();
+                    a.belongs = Some(belongs);
+                    if moves && p.open_question() == Some(&key) {
+                        p.came_up = Some(now);
+                    }
                     return;
                 }
-                let asks = Asks::new(session, q.questions, here);
+                let mut asks = Asks::new(session, q.questions, here);
+                asks.belongs = Some(belongs);
                 p.words.asks.insert(id.to_owned(), asks);
                 // It came up only now.
                 if p.open_question() == Some(&key) {

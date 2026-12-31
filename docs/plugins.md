@@ -201,11 +201,13 @@ A **session** is the fleet's session: `session_id` (its identity), `machine`, `n
 waiting session asks, one line), `detail`, `cwd`, `project` (`owner/repo` for a GitHub checkout),
 `prs`, `created_at`, … New fields may appear.
 
-A **peek** is `{session_id, machine, question, said, said_at, said_ats, asks, last_text, tools, images, last_user_at,
+A **peek** is `{session_id, machine, question, belongs, said, said_at, said_ats, asks, last_text, tools, images, last_user_at,
 answered_at, asked_in_dialog, folder, owner_said,
 asked_at, attached, suggested_reply, transcript, shown}`: `question` is the open question prompt (`questions`, each
 with `question`, `header`, `multi_select` and `options` of `{label, description, preview}`, and `at`, when it was opened; Claude Code marks
-its recommendation with "(Recommended)" in the label), `said` what the session wrote since your
+its recommendation with "(Recommended)" in the label), `belongs` what belongs to each of its questions, in their order
+(`{said, at, shown}`: the one message the session wrote for it, whole, and the pictures and files that it or the question names, as in `shown`;
+absent when nothing does), `said` what the session wrote since your
 last message, `said_at` when it wrote the last of that and `said_ats` when each (Unix ms), `asks` its newest message since then
 that asks you something (`{text, at}`; absent when none does), `tools` its last tool calls (`{name, summary, status: running|ok|error}`), `images`
 local image files it mentioned, `last_user_at` when you last typed into it (Unix ms), `answered_at` when you last answered a dialog there

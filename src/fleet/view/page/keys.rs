@@ -937,6 +937,7 @@ impl App {
             Spot::Nowhere => self.page().step(0),
             Spot::Question(key) => self.enter_question(key, now),
             Spot::Pictures(Key::Asked(n)) => return self.see(n, now),
+            Spot::Pictures(key @ Key::Dialog(..)) => return self.see_theirs(&key, now),
             Spot::All(key) => {
                 let p = self.page();
                 p.all.insert(key.clone());
@@ -1148,6 +1149,43 @@ impl App {
         p.at = Spot::Request(top);
     }
 
+    /// The pictures and files that belong to the dialog `key`, in the browser.
+    fn see_theirs(&mut self, key: &Key, now: Instant) -> Action {
+        let page = self.lists.page.as_ref();
+        let Some(asks) = page.and_then(|p| p.asks(key)) else {
+            return Action::None;
+        };
+        let s = key.session().and_then(|id| data::session(self, id));
+        let Some(s) = s else {
+            self.page().note("the session that has them is gone", now);
+            return Action::None;
+        };
+        let target = self.link_target(s);
+        let link = |f: &&pooltime_plugin::Shown| match f.target.contains("://") {
+            true => Some(f.target.clone()),
+            false => Some(super::super::links::address(&f.target, target.as_ref()?)?.0),
+        };
+        let q = asks.question();
+        let said = asks.belongs().map_or("", |b| &b.said);
+        let show = pictures::Show {
+            title: q.text,
+            text: q.detail,
+            message: super::message::text(said, 100),
+            pictures: (asks.files(true).into_iter())
+                .map(|f| pictures::Picture {
+                    from: Some((s.machine.clone(), s.info.session_id.clone())),
+                    path: f.target.clone(),
+                    caption: f.label.clone(),
+                })
+                .collect(),
+            files: (asks.files(false).iter())
+                .map(|f| (f.label.clone(), link(f)))
+                .collect(),
+        };
+        self.page().note("opening it in your browser…", now);
+        Action::Page(Do::Pictures(show))
+    }
+
     /// The pictures of question `n`, in the browser.
     fn see(&mut self, n: u64, now: Instant) -> Action {
         let key = Key::Asked(n);
@@ -1180,6 +1218,8 @@ impl App {
             title: q.text.clone(),
             text: q.detail.clone(),
             pictures: all,
+            files: Vec::new(),
+            message: String::new(),
         };
         if show.pictures.iter().all(|p| p.from.is_none()) {
             self.page()
