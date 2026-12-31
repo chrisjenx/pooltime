@@ -3,21 +3,25 @@
 
 use std::sync::LazyLock;
 
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use regex::Regex;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::super::ui::{grey, wrap_code};
+use super::super::ui::grey;
 
 type Row = Vec<Span<'static>>;
+/// Characters, and whether each is strong.
+type Text = Vec<(char, bool)>;
 
 /// Between two columns of a table.
 const BETWEEN: usize = 2;
 /// No column gets narrower to make room.
 const COLUMN: usize = 6;
 
-static LINK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"!?\[([^\]\n]+)\]\(<?([^)\n]*?)>?\)").expect("it is tested"));
+static LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^!?\[([^\]\n]{1,500})\]\(<?([^)\n]*?)>?\)").expect("it is tested")
+});
 static ITEM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\s*)([-*•+]|\d{1,3}[.)])\s+(.*)$").expect("it is tested"));
 
@@ -40,7 +44,8 @@ pub fn rows(text: &str, room: usize) -> Vec<Row> {
             }
             continue;
         }
-        if fence.is_some() {
+        // Code in a line may have three marks too.
+        if fence.is_some() && !start.trim_start_matches('`').contains('`') {
             code = fence;
             continue;
         }
@@ -59,10 +64,14 @@ pub fn rows(text: &str, room: usize) -> Vec<Row> {
             table(all, room, &mut out);
             continue;
         }
-        if start.starts_with('#') {
-            let title = start.trim_start_matches('#').trim();
-            let title = inline(title).replace('`', "");
-            out.extend(wrapped(&format!("`{title}`"), room));
+        // `#7` and `#!/bin/sh` are none.
+        let title = start.trim_start_matches('#');
+        let marks = start.len() - title.len();
+        if (1..=6).contains(&marks) && (title.is_empty() || title.starts_with(' ')) {
+            let title = title.trim();
+            let mut title = inline(title);
+            title.iter_mut().for_each(|c| c.1 = true);
+            out.extend(wrapped(&title, room));
             continue;
         }
         if let Some(said) = start.strip_prefix('>') {
@@ -95,34 +104,128 @@ fn is_rule(line: &str) -> bool {
 
 /// A line of code: every character of it.
 fn chopped(line: &str, room: usize) -> Vec<Row> {
-    let chars: Vec<char> = line.trim_end().chars().collect();
-    if chars.is_empty() {
-        return vec![Vec::new()];
-    }
-    let part = |p: &[char]| vec![Span::raw(p.iter().collect::<String>())];
-    chars.chunks(room).map(part).collect()
-}
-
-/// A line without the marks that [`wrap_code`] doesn't know: what is strong is in backticks, and a
-/// link is what it is called, with its address where that is on the web.
-fn inline(line: &str) -> String {
-    let line = LINK.replace_all(line, |c: &regex::Captures| {
-        let (label, to) = (&c[1], &c[2]);
-        match to.starts_with("http") && label.trim_matches('`') != to {
-            true => format!("{label} ({to})"),
-            false => label.to_owned(),
+    let mut out = vec![String::new()];
+    let mut used = 0;
+    for c in line.trim_end().chars() {
+        let wide = c.width().unwrap_or(0);
+        if used + wide > room && used > 0 {
+            out.push(String::new());
+            used = 0;
         }
-    });
-    let line = line.replace("**", "`");
-    match line.matches('`').count() % 2 {
-        0 => line,
-        _ => line.replace('`', ""),
+        out.last_mut().expect("one is there").push(c);
+        used += wide;
+    }
+    let one = |l: String| match l.is_empty() {
+        true => Vec::new(),
+        false => vec![Span::raw(l)],
+    };
+    out.into_iter().map(one).collect()
+}
+
+/// A line without its marks: code and what is between two `**` is strong, and a link is what it is
+/// called, with its address where that is on the web. What only looks like a mark stays.
+fn inline(line: &str) -> Text {
+    let mut out = Text::new();
+    marked(line, false, &mut out);
+    out
+}
+
+fn marked(line: &str, strong: bool, out: &mut Text) {
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        let before = out.last().map(|(c, _)| *c);
+        if c == '`' {
+            let ticks = rest.len() - rest.trim_start_matches('`').len();
+            let (mark, inside) = rest.split_at(ticks);
+            if let Some((code, after)) = inside.split_once(mark) {
+                out.extend(code.chars().map(|c| (c, true)));
+                rest = after;
+                continue;
+            }
+            out.extend(mark.chars().map(|c| (c, strong)));
+            rest = inside;
+            continue;
+        }
+        if let Some((inside, after)) = rest.strip_prefix("**").and_then(|r| bold(before, r)) {
+            marked(inside, true, out);
+            rest = after;
+            continue;
+        }
+        if let Some(l) = LINK.captures(rest).filter(|_| matches!(c, '[' | '!')) {
+            let (label, to) = (&l[1], &l[2]);
+            marked(label, strong, out);
+            if to.starts_with("http") && label.trim_matches('`') != to {
+                out.extend(format!(" ({to})").chars().map(|c| (c, strong)));
+            }
+            rest = &rest[l[0].len()..];
+            continue;
+        }
+        out.push((c, strong));
+        rest = &rest[c.len_utf8()..];
     }
 }
 
-fn wrapped(line: &str, room: usize) -> Vec<Row> {
-    let rows = wrap_code(line, room);
-    rows.into_iter().map(|l| l.spans).collect()
+/// What is strong at the start of `rest`, behind its `**`, and what follows; `before`: the character
+/// before that. None in `2**3` or `src/**/*.rs`.
+fn bold(before: Option<char>, rest: &str) -> Option<(&str, &str)> {
+    let opens = before.is_none_or(|c| c.is_whitespace() || "([{\"'“‘—–:*_".contains(c));
+    // The next `**` that is not in code.
+    let mut at = 0;
+    let end = loop {
+        let left = rest[at..].find(['`', '*']).filter(|_| opens)? + at;
+        let here = &rest[left..];
+        if here.starts_with("**") {
+            break left;
+        }
+        let ticks = here.len() - here.trim_start_matches('`').len();
+        let (mark, code) = here.split_at(ticks);
+        at = match code.find(mark).filter(|_| ticks > 0) {
+            Some(len) => left + ticks + len + ticks,
+            None => left + ticks.max(1),
+        };
+    };
+    let (inside, after) = (&rest[..end], &rest[end + 2..]);
+    let edge = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace() && !matches!(c, '*' | '/'));
+    let whole = edge(inside.chars().next()) && edge(inside.chars().last());
+    whole.then_some((inside, after))
+}
+
+fn width(text: &[(char, bool)]) -> usize {
+    text.iter().map(|(c, _)| c.width().unwrap_or(0)).sum()
+}
+
+fn wrapped(text: &[(char, bool)], room: usize) -> Vec<Row> {
+    let mut lines: Vec<Text> = vec![Text::new()];
+    let words = text.split(|(c, _)| c.is_whitespace());
+    for word in words.filter(|w| !w.is_empty()) {
+        let line = lines.last_mut().expect("one is there");
+        let used = width(line);
+        if used > 0 && used + 1 + width(word) <= room {
+            let strong = line.last().is_some_and(|l| l.1) && word[0].1;
+            line.push((' ', strong));
+        } else if used > 0 {
+            lines.push(Text::new());
+        }
+        for c in word {
+            let line = lines.last_mut().expect("one is there");
+            if !line.is_empty() && width(line) + width(&[*c]) > room {
+                lines.push(Text::new());
+            }
+            lines.last_mut().expect("one is there").push(*c);
+        }
+    }
+    let spans = |l: Text| {
+        let runs = l.chunk_by(|a, b| a.1 == b.1);
+        let one = |r: &[(char, bool)]| {
+            let style = match r[0].1 {
+                true => Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                false => Style::new(),
+            };
+            Span::styled(r.iter().map(|c| c.0).collect::<String>(), style)
+        };
+        runs.map(one).collect::<Row>()
+    };
+    lines.into_iter().map(spans).collect()
 }
 
 fn hanging(first: &str, then: &str, line: &str, room: usize, out: &mut Vec<Row>) {
@@ -134,22 +237,25 @@ fn hanging(first: &str, then: &str, line: &str, room: usize, out: &mut Vec<Row>)
 }
 
 /// The cells of a table's line.
-fn cells(line: &str) -> Vec<String> {
-    let line = line.trim().trim_start_matches('|').replace("\\|", "\u{0}");
-    let line = line.strip_suffix('|').unwrap_or(&line);
-    let one = |c: &str| inline(c.trim()).replace('\u{0}', "|");
+fn cells(line: &str) -> Vec<Text> {
+    let line = line.trim().replace("\\|", "\u{0}");
+    let line = line.strip_prefix('|').unwrap_or(&line);
+    let line = line.strip_suffix('|').unwrap_or(line);
+    let one = |c: &str| inline(&c.trim().replace('\u{0}', "|"));
     line.split('|').map(one).collect()
 }
 
-fn table(mut all: Vec<Vec<String>>, room: usize, out: &mut Vec<Row>) {
-    let under = |r: &Vec<String>| {
+fn table(mut all: Vec<Vec<Text>>, room: usize, out: &mut Vec<Row>) {
+    let under = |r: &Vec<Text>| {
         r.iter()
-            .all(|c| !c.is_empty() && c.chars().all(|c| matches!(c, '-' | ':' | ' ')))
+            .all(|c| !c.is_empty() && c.iter().all(|(c, _)| matches!(c, '-' | ':' | ' ')))
     };
     let headed = all.get(1).is_some_and(under);
-    all.retain(|r| !under(r));
+    if headed {
+        all.remove(1);
+    }
     let columns = all.iter().map(Vec::len).max().unwrap_or(0);
-    let wide = |c: &String| c.replace('`', "").width();
+    let wide = |c: &Text| width(c);
     let widest = |i: usize| all.iter().filter_map(|r| r.get(i)).map(wide).max();
     let mut widths: Vec<usize> = (0..columns).map(|i| widest(i).unwrap_or(0)).collect();
     let between = BETWEEN * columns.saturating_sub(1);
@@ -163,13 +269,14 @@ fn table(mut all: Vec<Vec<String>>, room: usize, out: &mut Vec<Row>) {
     if widths.iter().sum::<usize>() + between > room {
         // Too many columns: a row of it is a line.
         for r in all {
-            out.extend(wrapped(&r.join(" · "), room));
+            let between: Text = " · ".chars().map(|c| (c, false)).collect();
+            out.extend(wrapped(&r.join(&between[..]), room));
         }
         return;
     }
     for (n, r) in all.iter().enumerate() {
         let cells = widths.iter().enumerate();
-        let cells = cells.map(|(i, w)| wrapped(r.get(i).map_or("", |c| c), *w));
+        let cells = cells.map(|(i, w)| wrapped(r.get(i).map_or(&[], |c| c), *w));
         let cells: Vec<Vec<Row>> = cells.collect();
         for line in 0..cells.iter().map(Vec::len).max().unwrap_or(0) {
             let mut row: Row = Vec::new();
@@ -233,6 +340,47 @@ mod tests {
             assert_eq!(letters(&got), letters(said), "{room}\n{got}");
         }
         assert_eq!(text(said, 60).lines().count(), 2);
+    }
+
+    /// What the owner decides on is never changed: only marks go.
+    #[test]
+    fn what_only_looks_like_a_mark_stays() {
+        for (said, want) in [
+            (
+                "Run it on `src/**/*.rs` first",
+                "Run it on src/**/*.rs first",
+            ),
+            (
+                "It costs 2**3 units, or 2**4",
+                "It costs 2**3 units, or 2**4",
+            ),
+            ("in a/**/b and c/**/d", "in a/**/b and c/**/d"),
+            ("`a/**/b` and **`x`**, **so**", "a/**/b and x, so"),
+            ("a ` alone, **open", "a ` alone, **open"),
+            ("``a ` b``", "a ` b"),
+            ("#720 is merged and #7 waits", "#720 is merged and #7 waits"),
+            ("#!/bin/sh", "#!/bin/sh"),
+            (
+                "```npm test``` passes.\nShall I go on?",
+                "npm test passes.\nShall I go on?",
+            ),
+            ("**Use `2**3` here**", "Use 2**3 here"),
+            ("**Pass `**kwargs` on**, please", "Pass **kwargs on, please"),
+            ("**a *b* c** d", "a *b* c d"),
+        ] {
+            assert_eq!(text(said, 80), want);
+        }
+    }
+
+    #[test]
+    fn wide_letters_have_their_room() {
+        let said = "| 名前 | 値段 |\n|---|---|\n| パン屋のパン | 100 |\n\n`名前`とても長い文章です。もっと長い。\n```\n名前とても長い\n```";
+        let got = text(said, 12);
+        assert!(got.lines().all(|l| l.trim_end().width() <= 12), "{got}");
+        assert_eq!(
+            text("| 名前 | x |\n|---|---|\n| ab | y |", 20),
+            "名前  x\nab    y"
+        );
     }
 
     #[test]

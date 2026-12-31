@@ -8,13 +8,15 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use pooltime_plugin::{Belongs, Question, Shown};
+use pooltime_plugin::{Belongs, OpenQuestion, Question, Shown};
 use regex::Regex;
 use serde_json::Value;
 
 use super::peek::{cut, first_text, redact, written_at, MAX_TEXT};
-use super::shown::{links, owners, MAX_ROW};
+use super::shown::{links, owners, INSIDE, MAX_ROW};
 use crate::fleet::ask::{is_ask, without_pooltimes};
+use crate::fleet::dialog::TOOL;
+use crate::fleet::transcript::Block;
 
 /// Characters: what is shorter, in one piece and without a list, a table or a file, is a note.
 const NOTE: usize = 400;
@@ -56,7 +58,7 @@ const STOP: &str = "the a an and or of to in on for is it its this that with as 
     has will what which how when where one two only also than then there these those would like into out \
     up go keep make new still";
 
-/// A message of a session.
+/// A message of a session, as it wrote it: what of it is shown has to be redacted.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Message {
     text: String,
@@ -180,7 +182,10 @@ fn shown(said: &[Message], q: &Question, message: Option<&Message>) -> Vec<Shown
         .chain([(asked.as_str(), cwd, None, "dialog")]);
     let of = |(text, cwd, at, from): (&str, &str, Option<u64>, &str)| {
         let all = links(text, cwd).into_iter();
-        let files = all.filter(|(l, _)| !l.target.contains("://"));
+        let files = all.filter(|(l, _)| {
+            // Of a folder only its name is said.
+            !l.target.contains("://") && !l.target.ends_with(INSIDE)
+        });
         let one = |(l, _): (crate::fleet::looks::Look, String)| Shown {
             label: l.label,
             target: l.target,
@@ -216,17 +221,17 @@ fn shown(said: &[Message], q: &Question, message: Option<&Message>) -> Vec<Shown
     out
 }
 
-/// What belongs to each of `questions`, of all in the transcript at `path` that the session said since
-/// its owner's last word; `keep` as for [`super::peek::parse_live`]. None at all where nothing does.
+/// What belongs to each question of the `dialog`, of all in the transcript at `path` that the session
+/// said between its owner's last word and that dialog; `keep` as for [`super::peek::parse_live`]. None at all where nothing does.
 pub(super) fn read(
     path: &Path,
-    questions: &[Question],
+    dialog: &OpenQuestion,
     mut keep: impl FnMut(&str) -> bool,
 ) -> std::io::Result<Vec<Belongs>> {
     let mut said = Vec::new();
     for far in FAR {
         let whole;
-        (said, whole) = since(path, far, &mut keep)?;
+        (said, whole) = since(path, far, &dialog.tool_use_id, &mut keep)?;
         if whole {
             break;
         }
@@ -234,12 +239,12 @@ pub(super) fn read(
     let one = |q: &Question| {
         let message = chosen(&said, q);
         Belongs {
-            said: message.map(|m| m.text.clone()).unwrap_or_default(),
+            said: message.map_or(String::new(), |m| cut(&redact(&m.text), MAX_TEXT)),
             at: message.and_then(|m| m.at),
             shown: shown(&said, q, message),
         }
     };
-    let all: Vec<Belongs> = questions.iter().map(one).collect();
+    let all: Vec<Belongs> = dialog.questions.iter().map(one).collect();
     match all.iter().all(|b| *b == Belongs::default()) {
         true => Ok(Vec::new()),
         false => Ok(all),
@@ -247,16 +252,19 @@ pub(super) fn read(
 }
 
 /// What the session said since its owner's last word, typed or as the answer to a dialog, in the last
-/// `far` bytes; and whether that word is in them, or they are the whole file.
+/// `far` bytes: up to the call `dialog`, or to the end where that is not written; and whether that word is in them, or they are the whole file.
 fn since(
     path: &Path,
     far: u64,
+    dialog: &str,
     keep: &mut impl FnMut(&str) -> bool,
 ) -> std::io::Result<(Vec<Message>, bool)> {
     let mut file = std::fs::File::open(path)?;
     let len = file.seek(SeekFrom::End(0))?;
     file.seek(SeekFrom::Start(len.saturating_sub(far)))?;
     let (mut said, mut whole) = (Vec::new(), len <= far);
+    // A move can write a row twice.
+    let mut had = HashSet::new();
     for line in BufReader::with_capacity(1 << 16, file).split(b'\n') {
         let line = line?;
         if line.len() > MAX_ROW {
@@ -264,7 +272,8 @@ fn since(
         }
         let line = String::from_utf8_lossy(&line);
         // Most rows are what tools were given and gave back.
-        let speaks = line.contains("\"assistant\"") && line.contains("\"text\"");
+        let speaks =
+            line.contains("\"assistant\"") && (line.contains("\"text\"") || line.contains(TOOL));
         let owners_own = line.contains("\"human\"") || line.contains("\"answers\"");
         if !speaks && !owners_own {
             continue;
@@ -277,6 +286,9 @@ fn since(
         if is("isSidechain") || is("isApiErrorMessage") || uuid.is_some_and(|u| !keep(u)) {
             continue;
         }
+        if uuid.is_some_and(|u| !had.insert(u.to_owned())) {
+            continue;
+        }
         if owners_own && (typed(&line, &row) || answered(&row)) {
             said.clear();
             whole = true;
@@ -287,13 +299,16 @@ fn since(
         let content = row.pointer("/message/content").and_then(Value::as_array);
         let ends = row.pointer("/message/stop_reason").and_then(Value::as_str) == Some("end_turn");
         for c in content.into_iter().flatten() {
+            if !dialog.is_empty() && c.get("id").and_then(Value::as_str) == Some(dialog) {
+                return Ok((said, whole));
+            }
             let text = c.get("text").and_then(Value::as_str).unwrap_or_default();
             let text = text.trim();
             if c.get("type").and_then(Value::as_str) != Some("text") || text.is_empty() {
                 continue;
             }
             said.push(Message {
-                text: cut(&redact(text), MAX_TEXT),
+                text: text.to_owned(),
                 at: written_at(&row),
                 ends,
                 cwd: (row.get("cwd").and_then(Value::as_str))
@@ -307,12 +322,24 @@ fn since(
 
 /// Whether the owner typed `row`, or sent pictures alone; not what pooltime wrote for them.
 fn typed(line: &str, row: &Value) -> bool {
-    let human = row.pointer("/origin/kind").and_then(Value::as_str) == Some("human");
-    if !(human && row.get("type").and_then(Value::as_str) == Some("user") || owners(line).is_some())
-    {
-        return false;
-    }
-    let text = first_text(row).trim();
+    let is = |k: &str| row.get(k).and_then(Value::as_bool) == Some(true);
+    let human = row.pointer("/origin/kind").and_then(Value::as_str) == Some("human")
+        && row.get("type").and_then(Value::as_str) == Some("user")
+        && !is("isMeta")
+        && !is("isCompactSummary");
+    let text = match owners(line) {
+        // Also one that waited for its turn, which is no message by itself.
+        Some(e) => {
+            let text = e.blocks.iter().filter_map(|b| match b {
+                Block::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            });
+            text.collect::<Vec<_>>().join("\n")
+        }
+        None if human => first_text(row).to_owned(),
+        None => return false,
+    };
+    let text = text.trim();
     !text.starts_with("[Request interrupted")
         && (text.is_empty() || !without_pooltimes(text).is_empty())
 }

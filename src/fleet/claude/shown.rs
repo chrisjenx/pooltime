@@ -27,7 +27,7 @@ const MAX_TYPED: usize = 48;
 /// The longest command looked into for files.
 const MAX_COMMAND: usize = 20_000;
 /// Stands for the files of a folder, until [`check`].
-const INSIDE: &str = "*.html";
+pub(super) const INSIDE: &str = "*.html";
 /// The most shown of a folder, and the page that shows the rest, where there is one.
 const MAX_INSIDE: usize = 12;
 const FRONT: &[&str] = &["index.html", "screens.html", "show.html", "README.md"];

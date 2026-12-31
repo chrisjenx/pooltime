@@ -196,8 +196,9 @@ impl Asks {
     /// What belongs to the open question to be opened: its pictures, or its other files.
     pub fn files(&self, pictures: bool) -> Vec<&File> {
         let all = self.belongs().into_iter().flat_map(|b| &b.shown);
-        all.filter(|f| pictures::kind(&f.target).is_some() == pictures)
-            .collect()
+        // One that only GitHub has is a page there.
+        let is = |f: &&File| !f.target.contains("://") && pictures::kind(&f.target).is_some();
+        all.filter(|f| is(f) == pictures).collect()
     }
 
     /// Whether something of what is open is hidden from every view.
