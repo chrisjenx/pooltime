@@ -414,6 +414,23 @@ impl Client {
         Ok(true)
     }
 
+    /// `POST /dialogs/begun`: the owner began to answer `dialog` of `session` here. Also `Ok` from a
+    /// server that is older than the route.
+    pub async fn begun(&self, session: &str, dialog: &str) -> anyhow::Result<()> {
+        let resp = self
+            .request(reqwest::Method::POST, "/dialogs/begun")
+            .timeout(Duration::from_secs(10))
+            .header("content-type", "application/json")
+            .body(json!({"session": session, "dialog": dialog}).to_string())
+            .send()
+            .await
+            .context("reach the fleet server")?;
+        if resp.status() != reqwest::StatusCode::NOT_FOUND {
+            Self::check(resp).await?;
+        }
+        Ok(())
+    }
+
     async fn command(&self, path: &str, body: Option<Value>) -> anyhow::Result<Outcome> {
         self.command_within(path, body, COMMAND_TIMEOUT).await
     }

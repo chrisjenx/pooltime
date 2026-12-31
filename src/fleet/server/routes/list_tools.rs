@@ -32,9 +32,9 @@ const MAX_ASKED: usize = 600;
 
 /// The assistant that calls: its list, and its session.
 pub(super) struct Assistant {
-    list: String,
-    project: String,
-    session: FleetSession,
+    pub list: String,
+    pub project: String,
+    pub session: FleetSession,
 }
 
 /// The assistant whose session the request comes from; `None` where it is no assistant's.
@@ -87,7 +87,7 @@ fn new_schema(words: &str) -> Value {
     })
 }
 
-fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+pub(super) fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({
         "name": name,
         "description": description,
@@ -208,7 +208,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "list_ask",
-            "Ask the user something that only they decide. They answer from what they see here and nothing else, so bring all of it: the decision first, in 140 characters at most; pictures for anything that has a look; what they are to run, whole. It can't be changed once it is asked. Their answer comes with list_show. What a session wants to know in its own dialog stands on the list without you.",
+            "Ask the user something that only they decide. They answer from what they see here and nothing else, so bring all of it: the decision first, in 140 characters at most; pictures for anything that has a look; what they are to run, whole. It can't be changed once it is asked. Their answer comes with list_show. What a session wants to know in its own dialog stands on the list without you; list_close_dialog closes one whose question is over.",
             json!({
                 "text": { "type": "string", "description": "The question" },
                 "options": {
@@ -483,7 +483,7 @@ struct Close {
 }
 
 /// `args` as `T`; what doesn't read is named, never what it says.
-fn read<T: DeserializeOwned>(args: Value) -> Result<T, String> {
+pub(super) fn read<T: DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|e| {
         let why = e.to_string();
         // serde repeats the value it couldn't read.
@@ -496,7 +496,7 @@ fn read<T: DeserializeOwned>(args: Value) -> Result<T, String> {
 }
 
 /// Every text in `v`, with credentials masked as the owner's own are.
-fn mask(v: &mut Value) {
+pub(super) fn mask(v: &mut Value) {
     match v {
         Value::String(s) => *s = redact(s),
         Value::Array(a) => a.iter_mut().for_each(mask),
@@ -1331,7 +1331,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_assistants_session_has_the_tools() {
         let rig = Rig::new().await;
-        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 12);
+        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 13);
         let said = |v: &Value| v["instructions"].as_str().unwrap().contains("list_show");
         assert!(said(
             &rig.rpc(&rig.m1, Some("a1"), "initialize", json!({})).await
@@ -1614,7 +1614,7 @@ mod tests {
                     ..Default::default()
                 },
             )]));
-        assert_eq!(tools_of(&rig, &rig.m2, Some("a1")).await.len(), 12);
+        assert_eq!(tools_of(&rig, &rig.m2, Some("a1")).await.len(), 13);
         rig.as_session(&rig.m2, "a1", "list_show", json!({}))
             .await
             .unwrap();
@@ -1635,10 +1635,10 @@ mod tests {
         report(&rig.state, "m2", &["w2"]);
         report(&rig.state, "m1", &["a1", "w1"]);
         rig.state.registry().set_moves(to("m1", "m3"));
-        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 12);
+        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 13);
         crate::fleet::server::lists::follow(&rig.state, rig.state.lists.as_ref().unwrap()).unwrap();
         rig.state.registry().set_moves(Default::default());
-        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 12);
+        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 13);
     }
 
     /// The assistant's machine is gone for good: its successor on another one has all of the list.

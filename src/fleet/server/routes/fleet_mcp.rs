@@ -27,7 +27,7 @@ use bytes::Bytes;
 use pooltime_plugin::Question;
 use serde_json::{json, Value};
 
-use super::list_tools;
+use super::{close_dialog, list_tools};
 use super::{ApiError, Shared, StartOrigin, StartRequest};
 use crate::claude_code::pins::newest_of_family;
 use crate::fleet::claude::tune::words;
@@ -112,6 +112,7 @@ async fn handle(
             let mut v = tools();
             if let (Some(_), Some(all)) = (&assistant, v["tools"].as_array_mut()) {
                 all.extend(list_tools::tools());
+                all.push(close_dialog::tool());
             }
             v
         }
@@ -129,6 +130,9 @@ async fn handle(
                 Some("fleet_needs_you") => fleet_needs_you(&state, &caller, &profile, &args).await,
                 Some("fleet_answer") => fleet_answer(&state, &caller, &profile, &args).await,
                 Some("fleet_tune") => fleet_tune(&state, &caller, &profile, &args).await,
+                Some(close_dialog::NAME) => {
+                    close_dialog::call(&state, assistant, &profile, args).await
+                }
                 Some(name) if of_list(name) => {
                     list_tools::call(&state, assistant, &caller, &profile, name, args).await
                 }
@@ -1170,6 +1174,7 @@ async fn fleet_answer(state: &Shared, caller: &str, profile: &str, args: &Value)
             left - skipped
         ));
     }
+    super::words::begun(state, id, &passed.dialog).await;
     // Passed on by a session: never the owner's own press.
     let words = dialog::as_text(asked, &given);
     let noted = super::words::tell(state, Speaker::Program, id, &words, Some(&passed.dialog)).await;

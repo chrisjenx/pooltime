@@ -265,6 +265,28 @@ class SessionsRepository(
         }
     }
 
+    /** The dialogs the server was told of, or is being told of ([answerBegun]). */
+    private val begun = mutableSetOf<Pair<String, String>>()
+
+    /** The owner began to answer [dialog] of session [id]: the server hears of it once, tried again for a while. */
+    fun answerBegun(id: String, dialog: String) {
+        scope.launch {
+            if (!lock.withLock { begun.add(id to dialog) }) return@launch
+            for (wait in BEGUN_AGAIN_MS) {
+                try {
+                    if (connection.api()?.answerBegun(id, dialog) != null) return@launch
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Tried again.
+                }
+                delay(wait)
+            }
+            // With the next pick.
+            lock.withLock { begun.remove(id to dialog) }
+        }
+    }
+
     /**
      * The owner saw the news of session [id] up to the one told at [at]: every screen shows it so at
      * once, and the server hears of it, again while it still lists it as not seen.
@@ -371,5 +393,8 @@ class SessionsRepository(
 
         /** Seen news the server still lists as new is sent again after this long. */
         const val SEEN_AGAIN_MS = 5_000L
+
+        /** After each try to say that an answer was begun, how long until the next. */
+        val BEGUN_AGAIN_MS = listOf(1_000L, 5_000L, 30_000L, 60_000L)
     }
 }

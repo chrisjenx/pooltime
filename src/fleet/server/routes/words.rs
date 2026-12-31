@@ -124,6 +124,17 @@ pub(super) async fn tell(
     }
 }
 
+/// The owner begins to answer `dialog` of `session`, or their answer is on its way: it is theirs, and no
+/// assistant closes it any more.
+pub(super) async fn begun(state: &FleetState, session: &str, dialog: &str) {
+    if dialog.trim().is_empty() {
+        return;
+    }
+    let (session, dialog) = (session.to_owned(), dialog.to_owned());
+    let work = move |l: &ListStore| l.begun(&session, &dialog, now_ms());
+    quietly(state, "an answer that was begun", work).await;
+}
+
 /// What became of them: `sent` is false where nothing was, for sure.
 pub(super) async fn went(state: &FleetState, told: Option<Told>, sent: bool) {
     if let Some(told) = told.filter(|_| !sent) {

@@ -9,6 +9,7 @@
 //! back as they were. A list with a value it doesn't know (a new [`Group`], say) it can't read, and
 //! leaves as it is.
 
+pub mod closing;
 pub mod levels;
 pub mod news;
 pub mod steps;

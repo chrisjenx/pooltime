@@ -27,6 +27,7 @@ use crate::fleet::proto::{
 use crate::server::auth::{bearer_of, FleetClient};
 
 mod answers;
+mod close_dialog;
 mod elsewhere;
 mod fleet_mcp;
 pub(crate) mod inference;
@@ -218,6 +219,7 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/push/unregister", post(push_unregister))
         .route("/fleet/v1/push/prefs", post(push_prefs))
         .route("/fleet/v1/presence", post(presence))
+        .route("/fleet/v1/dialogs/begun", post(close_dialog::begun))
         .route("/fleet/v1/notify", post(notify))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
@@ -1781,6 +1783,14 @@ async fn session_action(
             .is_some_and(|s| s.info.pinned != *pinned),
         _ => false,
     };
+    if let Command::Reply {
+        dialog: Some(dialog),
+        ..
+    }
+    | Command::Answer { dialog, .. } = &command
+    {
+        words::begun(&state, &session_id, dialog).await;
+    }
     let out = match command {
         command @ Command::Reply { .. } => {
             let told = state.registry().news_at(&session_id);

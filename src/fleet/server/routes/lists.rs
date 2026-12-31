@@ -225,9 +225,10 @@ pub(super) async fn read(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     owner(&state, &headers)?;
-    let (head, list, machines) = with(&state, move |l| {
+    let (head, list, machines, closed) = with(&state, move |l| {
         let (head, list) = l.read(&id)?;
-        Ok((head, list, l.machines(&id, now_ms())?))
+        let machines = l.machines(&id, now_ms())?;
+        Ok((head, list, machines, l.closings(&id)?))
     })
     .await?;
     let mut v = shown(&head, &list);
@@ -237,6 +238,8 @@ pub(super) async fn read(
         json!({ "name": name, "heard_at": at, "sends_words": sends })
     });
     v["machines"] = machines.collect::<Vec<_>>().into();
+    // The sessions' own questions that the assistant closed.
+    v["closed"] = json!(closed);
     // The times on it are this server's.
     v["now"] = json!(now_ms());
     Ok(Json(v))

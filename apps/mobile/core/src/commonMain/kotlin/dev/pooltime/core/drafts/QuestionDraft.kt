@@ -9,7 +9,11 @@ import kotlinx.serialization.json.Json
  * the question tab shown ([page]). Kept in the [DraftStore] like the composer's draft (D53), so it
  * survives switching sessions, the app going to the background or being killed; one per session.
  */
-data class QuestionDraft(val callId: String, val picks: Picks, val page: Int = 0)
+data class QuestionDraft(val callId: String, val picks: Picks, val page: Int = 0) {
+    /** Nothing is picked or typed. */
+    val empty: Boolean
+        get() = picks.chosen.values.all { it.isEmpty() } && picks.otherOn.isEmpty() && picks.other.values.all { it.isEmpty() }
+}
 
 @Serializable
 private data class StoredQuestion(
@@ -32,7 +36,7 @@ fun DraftStore.questionDraft(sessionId: String): QuestionDraft? {
 /** Keep [draft] for session [sessionId] (debounced, as a composer draft); nothing picked keeps nothing. */
 fun DraftStore.saveQuestionDraft(sessionId: String, draft: QuestionDraft) {
     val p = draft.picks
-    if (p.chosen.values.all { it.isEmpty() } && p.otherOn.isEmpty() && p.other.values.all { it.isEmpty() }) {
+    if (draft.empty) {
         update(DraftKeys.question(sessionId), Draft())
         return
     }

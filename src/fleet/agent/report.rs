@@ -172,6 +172,7 @@ pub fn add_dialogs(report: &mut MachineReport, listening: bool) {
     if listening {
         report.capabilities.push(capability::DIALOG_ANSWERS.into());
         report.capabilities.push(capability::SHOWN_ANSWERS.into());
+        report.capabilities.push(capability::CLOSE_DIALOGS.into());
     }
 }
 

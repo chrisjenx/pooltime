@@ -17,14 +17,17 @@ import dev.pooltime.core.vm.SessionDetailViewModel
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlin.test.AfterTest
@@ -51,9 +54,17 @@ class QuestionDraftTest {
 
     private class Fleet(val repo: SessionsRepository, val conn: ConnectionRepository, val drafts: DraftStore)
 
+    /** What the server heard of answers that were begun. */
+    private val begun = mutableListOf<String>()
+    private var refuses = 0
+
     private fun TestScope.fleet(scope: CoroutineScope = backgroundScope): Fleet {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-        val engine = testEngine(testScheduler) {
+        val engine = testEngine(testScheduler) { req ->
+            if (req.url.encodedPath.endsWith("/dialogs/begun")) {
+                begun += (req.body as TextContent).text
+                if (refuses-- > 0) return@testEngine respond("{}", HttpStatusCode.ServiceUnavailable)
+            }
             respond("""{"machine":"mini-1","result":{"ok":true}}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
         }
         val creds = CredentialStore(MemoryStore()).apply { save(creds) }
@@ -76,6 +87,22 @@ class QuestionDraftTest {
         assertEquals(QuestionDraft("toolu_1", picks, page = 1), again.questionDraft("toolu_1"))
         // A different question in the same session starts empty.
         assertNull(again.questionDraft("toolu_2"))
+    }
+
+    /** So that no assistant closes the question under them: which one it is, and nothing of the picks. */
+    @Test
+    fun theServerHearsOnceThatAnAnswerWasBegun() = runTest {
+        refuses = 1
+        val f = fleet()
+        val vm = SessionDetailViewModel("s1", f.repo, f.conn, f.drafts, compute = StandardTestDispatcher(testScheduler))
+        vm.saveQuestion("toolu_1", Picks(), page = 1)
+        runCurrent()
+        assertEquals(emptyList(), begun, "only looked at")
+        vm.saveQuestion("toolu_1", Picks().toggle(store, 0, "Files"), page = 0)
+        vm.saveQuestion("toolu_1", Picks().toggle(store, 0, "SQLite"), page = 0)
+        advanceTimeBy(10_000)
+        val one = """{"session":"s1","dialog":"toolu_1"}"""
+        assertEquals(listOf(one, one), begun, "again after a try that failed, and then no more")
     }
 
     @Test
