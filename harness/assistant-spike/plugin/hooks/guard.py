@@ -90,7 +90,7 @@ def one(words, store, cwd, piped=False):
     if name == "sessions":
         if args[:1] == ["next"]:
             return "run `sessions next` alone" if piped else None
-        return None if not args or args[0] in ("look", "peek", "pictures", "safe-to-remove", "list", "mender") else ONLY
+        return None if not args or args[0] in ("look", "peek", "pictures", "safe-to-remove", "list", "mender", "leave-pr") else ONLY
     if name in ("pwd", "true", "echo", "date"):
         return None
     if name in ("sort", "uniq"):

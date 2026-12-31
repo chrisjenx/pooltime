@@ -65,6 +65,7 @@ class Collect(unittest.TestCase):
             with open(f"{fake}/pooltime", "w") as f:
                 f.write("#!/bin/sh\necho no route >&2\nexit 255\n")
             os.chmod(f"{fake}/pooltime", 0o755)
+            os.symlink(f"{fake}/pooltime", f"{fake}/gh")  # no network in tests
             told, began = collect.queue.Queue(), time.time()
             with mock.patch.dict(os.environ, {"PATH": f"{fake}:{os.environ['PATH']}"}):
                 collect.slow_part(self.s, told)
@@ -73,7 +74,10 @@ class Collect(unittest.TestCase):
         self.assertIn("no route", told.get()[2])
 
     def test_dead_collector_is_started_again_then_told_once(self):
-        env = {**os.environ, "ASKS_DIR": self.tmp.name}
+        fake = tempfile.TemporaryDirectory()
+        self.addCleanup(fake.cleanup)
+        os.symlink("/usr/bin/false", f"{fake.name}/gh")  # no network in tests
+        env = {**os.environ, "ASKS_DIR": self.tmp.name, "PATH": f"{fake.name}:{os.environ['PATH']}"}
         tool = os.path.join(HERE, "..", "plugin", "bin", "sessions")
         beat = st.now() - 3600
         self.s.write("beat.json", {"at": beat})

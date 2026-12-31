@@ -2,7 +2,7 @@
 import calendar, concurrent.futures, fcntl, json, os, queue, re, signal, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import board, fleet  # noqa: E402
+import board, fleet, prs  # noqa: E402
 from store import FREED, GONE, LONG, Store, now, speaks_of_pictures, their_words  # noqa: E402
 
 EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
@@ -103,7 +103,7 @@ class Collector:
                     self.on_its_job(state, s, before, active, first)
                     self.untagged(state, s, started)
             state["seen"][sid] = {"look": s["look"] or (before or {}).get("look"), "machine": s["machine"], "name": s["name"], "state": s["state"], "active": active,
-                                  "last": last, "prs": s["prs"] or [], "gone": False, "missing": 0, "mine": mine, "still": (before or {}).get("still")}
+                                  "last": last, "prs": s["prs"] or [], "branch": s["branch"] or (before or {}).get("branch"), "gone": False, "missing": 0, "mine": mine, "still": (before or {}).get("still")}
         for sid, seen in state["seen"].items():
             if sid in latest or seen["gone"]:
                 continue
@@ -347,6 +347,12 @@ class Collector:
         if rows:
             self.event(state, "still on their jobs? Peek only at those where the two don't fit, and bring those back. " + " · ".join(rows), key=f"jobs:{now()}")
 
+    def pull_requests(self, state, got):
+        """Those that stand still with nobody on them."""
+        text = prs.news(self.store, state, got)
+        if text:
+            self.event(state, text, key=f"prs:{now()}:{text}")
+
     def at_work_for_us(self, s):
         return s["id"] in self.store.read("started.json", []) or any(s["name"] in r["who"] and not r["done_at"] for r in self.store.list()["requests"])
 
@@ -478,8 +484,8 @@ def make_pages(store, told):
 
 
 def slow_part(store, told):
-    """The checks and the copy, beside the looks: a `gh` that hangs must not stop those."""
-    for name, work in (("checks", store.check), ("copy", lambda: back_up(store))):
+    """The checks, the copy and the open pull requests, beside the looks: a `gh` that hangs must not stop those."""
+    for name, work in (("checks", store.check), ("copy", lambda: back_up(store)), ("prs", lambda: prs.look(store))):
         try:
             told.put((name, work(), None))
         except Exception as why:  # noqa: BLE001
@@ -518,6 +524,9 @@ def main(folder):
                 elif name == "checks":
                     for n in got[0]:
                         c.event(state, n)
+                elif name == "prs":
+                    if got:
+                        c.pull_requests(state, got)
                 else:
                     copied = time.time()
                     state["said"].pop("copy", None)

@@ -5,13 +5,15 @@ sessions pictures NAME [WORD]   what it showed the owner, and what they said to 
 sessions look NAME FILE    a copy of one of those pictures you can open with Read
 sessions peek NAME         what it said last, its branch, what it hasn't pushed
 sessions safe-to-remove NAME
+sessions leave-pr N "why"  an open pull request nobody works on is left so on purpose: no news of it until it moves
 sessions mender            whom a fault of these tools goes to (`mender` in settings.json)"""
 import json, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
 from collect import HOLD, IDLE, one_line, run_on  # noqa: E402
 from look import bring  # noqa: E402
-from store import Store, lives, now, of_session  # noqa: E402
+from prs import leave  # noqa: E402
+from store import Refused, Store, lives, now, of_session  # noqa: E402
 
 
 def watched(store):
@@ -152,6 +154,12 @@ def main():
             print("In its folder, not shown to the owner (made or used by it; look before you attach one with `asks show-with`: `sessions look NAME FILE`):")
             for p, at in there:
                 print(f"   {time.strftime('%d %b %H:%M', time.localtime(at))} {p}")
+    elif args[:1] == ["leave-pr"] and len(args) == 3:
+        try:
+            leave(store, args[1], args[2])
+        except Refused as no:
+            sys.exit(str(no))
+        print("Left. You hear of it again when it has moved and then stands still.")
     elif args == ["mender"]:
         print(store.settings().get("mender") or "Nobody is named for that. Ask the owner, with `asks question`.")
     elif args[:1] == ["look"] and len(args) == 3:

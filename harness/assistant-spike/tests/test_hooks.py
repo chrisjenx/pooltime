@@ -20,6 +20,7 @@ gh pr list -R o/shop --state merged
 gh api repos/o/shop/contents/x --jq .name
 gh pr view https://github.com/o/shop/pull/4
 sessions peek "shop: cart copy"
+sessions leave-pr 7 "waits for the new tax law"
 ls
 cat README.md
 grep -n "a|b" src/a.rs
