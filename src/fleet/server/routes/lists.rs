@@ -37,7 +37,9 @@ impl From<ListError> for ApiError {
             ),
             ListError::NotShown => (
                 StatusCode::CONFLICT,
-                "that isn't just what you were shown: look at it again".into(),
+                "that isn't just what you were shown: look at it again, and update pooltime here if that \
+                 doesn't help"
+                    .into(),
             ),
             ListError::Bad(why) => (StatusCode::BAD_REQUEST, why),
             // Never what it says: it could be the owner's words.

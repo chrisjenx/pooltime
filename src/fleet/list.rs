@@ -516,9 +516,11 @@ impl Whole {
             let its = q.request.is_some_and(|r| self.requests.contains_key(&r));
             its || self.requests.values().any(|r| r.answer == Some(*n))
         };
+        let standing = self.standing();
         let ended = |q: &Question| q.settled_at.or(q.answer.as_ref().and(q.taken_at));
         let asked: Vec<u64> = (self.questions.iter())
             .filter(|(n, q)| !about(n, q) && old(ended(q), messages))
+            .filter(|(n, _)| !standing.contains(&format!("Q{n}")))
             .map(|(n, _)| *n)
             .collect();
         self.questions.retain(|n, _| !asked.contains(n));

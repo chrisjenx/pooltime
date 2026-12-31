@@ -803,6 +803,7 @@ impl Whole {
         if yes.is_none() && !(areas.is_empty() && !a.for_good) {
             return refuse("say which option is the `yes` to what it asks leave for");
         }
+        let areas = self.leave_for(areas, stage.as_deref(), a.for_good);
         let rule = match a.rule.as_deref().and_then(some) {
             Some(l) => Some(self.live_rule(l)?),
             None => None,
@@ -1032,6 +1033,7 @@ impl Whole {
         r.closed_at = Some(now);
         r.note = Some(done);
         r.different = Some(different);
+        self.off_with(n, now);
         Ok(n)
     }
 
@@ -1071,6 +1073,7 @@ impl Whole {
                     q.settled = Some(format!("R{m} was dropped"));
                 }
             }
+            self.off_with(*m, now);
         }
         Ok(n)
     }

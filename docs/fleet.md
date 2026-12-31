@@ -3399,8 +3399,8 @@ deed, not the deed itself**, so every decision is on the list with its areas for
 
 **Your no holds**, whatever the level is. A question says what a yes to it lets the assistant do (`areas`). What you were asked and
 haven't said yes to, also when the question was taken back, and what you took back, it can't decide for that request, its parts and what it is a part of,
-until you press yes to a question that names the same areas. Where a question or decision names no request it counts for all of its
-area, until such a yes or until you raise the level.
+until you press yes to a question about the same that goes as far. A decision that names no request is refused as long as any no in its area holds. A no to a question that
+named no request counts for all of its area, until you say yes to such a question or raise the level; for one request your yes about that is enough.
 
 **Up only by you.** Levels, rules, stages and checks change by a request with the token of a view or admin you joined, and by nothing the
 assistant can call. It can propose a higher level (`list_propose`) when your last three answers about just what that level adds were a plain yes to
@@ -3454,7 +3454,7 @@ only the server sets `pressed`, for what came with a view's token. It lies in `f
 fleet server, and in no log or notification.
 
 **For how long.** What is open stays. A closed request goes after 90 days (`[fleet.lists] keep_days`; 0: never), a
-message that no request came from 30 days after it was sorted. A decision, an answered proposal and a rule that ended go after `keep_days` too, but not before 30 days; what you never want proposed again stays. What is deleted is overwritten in the
+message that no request came from 30 days after it was sorted. A decision, an answered proposal and a rule that ended go after `keep_days` too, but not before 30 days; what you never want proposed again stays, and so does a no as long as it holds. What is deleted is overwritten in the
 file; a backup or snapshot of the server's disk still has it.
 
 **Losing a machine** loses nothing of a list. The fleet server's own disk is the one place it lies, so back
