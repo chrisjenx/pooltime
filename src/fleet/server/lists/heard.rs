@@ -346,7 +346,9 @@ impl ListStore {
         if !any || deed.speaker == Speaker::Owner && !deed.session.is_empty() {
             return Ok(None);
         }
+        drop(conn);
         let print = Print::of(&cut(&masked(deed.text), MAX_RAW));
+        let conn = self.conn();
         conn.execute(
             "INSERT INTO list_told (session, speaker, mark, roll, chars, dialog, at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -386,6 +388,10 @@ impl ListStore {
         (mut typed, clock): (Vec<Typed>, u64),
         now: u64,
     ) -> Result<usize, ListError> {
+        // Before anybody has to wait for it.
+        for t in &mut typed {
+            t.text = cut(&masked(&t.text), MAX_RAW);
+        }
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let since = now.saturating_sub(LAST_WORDS) as i64;
@@ -547,14 +553,14 @@ type Theirs = (String, Option<String>, Source);
 
 /// The words of `t` that are the owner's. What was passed on to the session is looked for in the row as
 /// it is, before anything is taken for a quote, a command or pooltime's, and is used up by it. What was
-/// typed before `known_since` has no such note any more.
+/// typed before `known_since` has no such note any more. Its text is [`masked`].
 fn whose(
     tx: &Transaction<'_>,
     session: &str,
     t: &Typed,
     (automated, known_since): (bool, u64),
 ) -> Result<Option<Theirs>, ListError> {
-    let mut text = cut(&masked(&t.text), MAX_RAW);
+    let mut text = t.text.clone();
     let its = |text: &str, source| match t.dialog {
         true => {
             let text = cut(text.trim(), MAX_TEXT - 4);

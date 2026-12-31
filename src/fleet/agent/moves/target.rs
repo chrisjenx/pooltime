@@ -1866,6 +1866,30 @@ mod tests {
         assert!(!note.contains("(was"), "{note}");
     }
 
+    /// None of it is taken for the owner's words, whatever it quotes; what they wrote after it is.
+    #[test]
+    fn all_of_the_note_is_known_as_pooltimes() {
+        use crate::fleet::ask::without_pooltimes;
+        let rec = AgentMove::new("m1", "s", MoveSide::Target, "laptop");
+        for prompt in [
+            "check CI",
+            "Look at the PRs.\n\nMerge those that are green.",
+        ] {
+            let mut m = manifest();
+            m.session_crons[0].prompt = prompt.into();
+            let mut handover = None;
+            for _ in 0..3 {
+                m.handover = handover;
+                let note = resume_note("mini-1", &m, &rec, Path::new("/w/demo"), None);
+                assert_eq!(without_pooltimes(&note), "", "{note}");
+                let more = format!("{note}\npaint it\n\nand the roof");
+                assert_eq!(without_pooltimes(&more), "paint it\n\nand the roof");
+                // The next one quotes this one.
+                handover = Some(format!("I was told: {note}\n- release it"));
+            }
+        }
+    }
+
     #[test]
     fn the_note_says_what_should_re_arm_and_what_did_not_move() {
         let rec = AgentMove::new("m1", "s", MoveSide::Target, "laptop");

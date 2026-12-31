@@ -59,13 +59,15 @@ fn after_its_own<'a>(line: &str, after: &'a str) -> &'a str {
         Some(after[at..].split_once('\n').map_or("", |(_, rest)| rest))
     };
     if line.starts_with("[pooltime] This session moved from ") {
-        // It quotes the session's own handover, which can have lines, and an older note in them.
-        let quotes = line.contains("Your handover was: ");
-        return match past(NOTE_ENDS).filter(|_| quotes) {
-            Some(rest) => rest,
-            None if quotes && !line.contains(NOTE_ENDS) => "",
-            None => after,
-        };
+        // It quotes schedules and the session's own handover, which can have lines, and an older note
+        // in them. Only one with its end and no handover is whole in its first line.
+        let handover = line.contains("Your handover was: ");
+        let ends = line.contains(NOTE_ENDS);
+        if ends && !handover {
+            return after;
+        }
+        let quotes = handover || line.contains(" schedules ");
+        return past(NOTE_ENDS).unwrap_or(if quotes && !ends { "" } else { after });
     }
     if line.starts_with("[pooltime] The move to ") {
         // It quotes why.
