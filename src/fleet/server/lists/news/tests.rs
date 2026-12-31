@@ -174,7 +174,13 @@ fn state(dir: &Path) -> Arc<FleetState> {
 fn report(st: &FleetState, sessions: &[SessionInfo]) {
     let r = MachineReport {
         machine: "m1".into(),
-        capabilities: vec![capability::PEERS.into(), capability::PEERS_INBOUND.into()],
+        capabilities: [
+            capability::PEERS,
+            capability::PEERS_INBOUND,
+            capability::OWNER_WORDS,
+        ]
+        .map(Into::into)
+        .to_vec(),
         sessions: sessions.to_vec(),
         ..Default::default()
     };
@@ -375,6 +381,7 @@ async fn how_the_sessions_on_requests_are_is_told_once_and_others_are_not_looked
     ] {
         let rig = Rig::new(Running::On);
         rig.report(vec![idle("a1"), s.clone(), finished("other")]);
+        rig.state.tag("w1", Some(Default::default())).unwrap();
         assert!(!rig.hears(NOW).await, "on no request");
         rig.request("w1");
         rig.look(NOW, Takes::Yes).await;
@@ -550,5 +557,247 @@ async fn what_was_told_goes_with_its_list_and_holds_no_words() {
     lists.delete(&rig.id).unwrap();
     for table in ["list_news", "list_news_times", "list_desk"] {
         assert_eq!(rows(&format!("SELECT COUNT(*) FROM {table}")), 0, "{table}");
+    }
+}
+
+#[tokio::test]
+async fn views_show_what_a_session_is_for() {
+    let rig = Rig::new(Running::On);
+    let mut claims = idle("w1");
+    claims.job = Some(Job {
+        title: "made up".into(),
+        ..Default::default()
+    });
+    rig.report(vec![idle("a1"), claims]);
+    let job = || {
+        rig.state
+            .registry()
+            .listed("w1", Instant::now())
+            .unwrap()
+            .info
+            .job
+    };
+    assert_eq!(job(), None, "not what a machine says");
+    rig.request("w1");
+    rig.look(NOW, Takes::Yes).await;
+    let its = job().unwrap();
+    assert_eq!(
+        (its.request.as_str(), its.title.as_str()),
+        ("R1", "Coupon <twice>")
+    );
+    assert_eq!(its.list, rig.id);
+    assert!(!format!("{its:?}").contains("Coupon"), "it could be logged");
+    rig.change(|_, l| l.requests.get_mut(&1).unwrap().title = "Coupon once".into());
+    rig.look(NOW, Takes::Yes).await;
+    assert_eq!(job().unwrap().title, "Coupon once");
+    rig.run(Running::Off);
+    rig.look(NOW, Takes::Yes).await;
+    assert_eq!(job(), None);
+}
+
+#[tokio::test]
+async fn a_session_that_leaves_its_job_is_told_once() {
+    use crate::fleet::proto::{Automated, PrInfo};
+    let works = || SessionInfo {
+        activity: Some(Activity {
+            kind: ActivityKind::Active,
+            ..Default::default()
+        }),
+        ..session("w1", SessionState::Working, Some(SessionStatus::Busy))
+    };
+    let pr = |state: &str| PrInfo {
+        number: 7,
+        url: "https://github.com/acme/shop/pull/7".into(),
+        state: state.into(),
+        ..Default::default()
+    };
+    let with = |prs: Vec<PrInfo>, compacted| SessionInfo {
+        prs,
+        compacted,
+        created_at: Some(NOW),
+        ..works()
+    };
+    let tag = || Some(Automated::default());
+    for (s, tag, closed, line) in [
+        (
+            with(vec![pr("open")], 0),
+            tag(),
+            false,
+            Some("which no request links"),
+        ),
+        (with(vec![pr("merged")], 0), tag(), false, None),
+        (
+            with(vec![], 2),
+            tag(),
+            false,
+            Some("cut down, at least 2 times by now"),
+        ),
+        (with(vec![], 0), None, false, Some("tag it automated")),
+        (works(), tag(), false, None),
+        (works(), tag(), true, Some("is closed, and")),
+        (idle("w1"), tag(), true, None),
+    ] {
+        let rig = Rig::new(Running::On);
+        rig.report(vec![idle("a1"), s]);
+        rig.state.tag("w1", tag).unwrap();
+        rig.request("w1");
+        if closed {
+            rig.change(|_, l| l.requests.get_mut(&1).unwrap().closed_at = Some(NOW - HOUR));
+        }
+        assert!(!rig.hears(NOW).await);
+        let told = rig.look(NOW + 4 * MINUTE, Takes::Yes).await;
+        rig.shown(NOW + 5 * MINUTE);
+        assert!(!rig.hears(NOW + 30 * HOUR).await, "once: {line:?}");
+        match line {
+            Some(line) => assert!(told[0].0.contains(line), "{line}: {told:?}"),
+            None => assert!(told.is_empty(), "{told:?}"),
+        }
+    }
+    // Linked, and the owner took the tag off: all is well.
+    let rig = Rig::new(Running::On);
+    rig.report(vec![idle("a1"), with(vec![pr("open")], 0)]);
+    rig.request("w1");
+    rig.state.tag_by_owner("w1", false).unwrap();
+    rig.change(|_, l| {
+        let link = "https://github.com/Acme/shop/pull/7/".into();
+        l.requests.get_mut(&1).unwrap().links = vec![link];
+    });
+    rig.look(NOW, Takes::Yes).await;
+    assert!(!rig.hears(NOW + 4 * MINUTE).await);
+
+    // Not again when a month has passed, but each time it is compacted: also where its new transcript
+    // counts from one again.
+    let rig = Rig::new(Running::On);
+    let cut = |at| SessionInfo {
+        compacted_at: Some(at),
+        ..with(vec![pr("open")], 1)
+    };
+    rig.report(vec![idle("a1"), cut(NOW)]);
+    rig.state.tag("w1", tag()).unwrap();
+    rig.request("w1");
+    rig.look(NOW, Takes::Yes).await;
+    let told = rig.look(NOW + 4 * MINUTE, Takes::Yes).await;
+    assert!(told[0].0.contains("cut down"), "{told:?}");
+    assert!(told[0].0.contains("pull/7"), "{told:?}");
+    rig.shown(NOW + 5 * MINUTE);
+    let lists = rig.state.lists.clone().unwrap();
+    lists.sweep(NOW + 40 * DAY).unwrap();
+    assert!(!rig.hears(NOW + 40 * DAY).await);
+    rig.report(vec![idle("a1"), cut(NOW + 40 * DAY)]);
+    rig.look(NOW + 40 * DAY, Takes::Yes).await;
+    let told = rig.look(NOW + 40 * DAY + 4 * MINUTE, Takes::Yes).await;
+    assert!(told[0].0.contains("cut down"), "{told:?}");
+    assert!(!told[0].0.contains("pull/7"), "{told:?}");
+}
+
+/// That the owner never wrote in a session is only said where it is known, and what they do there after
+/// its request closed is their own.
+#[tokio::test]
+async fn what_the_owner_does_in_a_session_is_not_taken_for_straying() {
+    let new = || SessionInfo {
+        created_at: Some(NOW),
+        activity: Some(Activity {
+            kind: ActivityKind::Active,
+            ..Default::default()
+        }),
+        ..session("w1", SessionState::Working, Some(SessionStatus::Busy))
+    };
+    let older = SessionInfo {
+        created_at: Some(NOW - 1),
+        ..new()
+    };
+    let unknown = SessionInfo {
+        created_at: None,
+        ..new()
+    };
+    let elsewhere = SessionInfo {
+        project: "acme/other".into(),
+        ..new()
+    };
+    let profile = SessionInfo {
+        profile: Some("work".into()),
+        ..new()
+    };
+    for (s, closed, wrote, line) in [
+        (new(), false, false, Some("tag it automated")),
+        (new(), false, true, None),
+        (older, false, false, None),
+        (unknown, false, false, None),
+        (elsewhere, false, false, None),
+        (profile, false, false, None),
+        (new(), true, false, Some("works on")),
+        (new(), true, true, None),
+    ] {
+        let rig = Rig::new(Running::On);
+        rig.change(|h, _| h.made_at = NOW);
+        rig.report(vec![idle("a1"), s]);
+        rig.request("w1");
+        rig.change(|_, l| {
+            l.requests.get_mut(&1).unwrap().closed_at = closed.then_some(NOW - HOUR);
+            if wrote {
+                let m = json!({"text": "x", "at": NOW, "source": "typed", "session": "w1"});
+                l.hear(serde_json::from_value(m).unwrap());
+            }
+        });
+        rig.look(NOW, Takes::Yes).await;
+        let told = rig.look(NOW + 4 * MINUTE, Takes::Yes).await;
+        let all = format!("{told:?}");
+        match line {
+            Some(line) => assert!(all.contains(line), "{all}"),
+            None => assert!(
+                !all.contains("automated (") && !all.contains("works on"),
+                "{all}"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_said_of_a_machine_that_sends_no_words_nor_of_another_session_by_the_same_id() {
+    let rig = Rig::new(Running::On);
+    rig.change(|h, _| h.made_at = NOW);
+    let new = SessionInfo {
+        created_at: Some(NOW),
+        ..idle("w1")
+    };
+    let other = SessionInfo {
+        other_ids: vec!["w1".into()],
+        compacted: 1,
+        ..idle("w2")
+    };
+    let r = MachineReport {
+        machine: "m1".into(),
+        capabilities: vec![capability::PEERS.into(), capability::PEERS_INBOUND.into()],
+        sessions: vec![idle("a1"), new, other],
+        ..Default::default()
+    };
+    rig.state.registry().report("m1", r, Instant::now());
+    rig.request("w1");
+    for now in [NOW, NOW + 4 * MINUTE] {
+        let told = format!("{:?}", rig.look(now, Takes::Yes).await);
+        assert!(
+            !told.contains("automated (") && !told.contains("cut down"),
+            "{told}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_open_request_on_one_list_goes_before_a_closed_one_on_another() {
+    for (first, second) in [("acme/a", "acme/z"), ("acme/z", "acme/a")] {
+        let rig = Rig::new(Running::On);
+        let lists = rig.state.lists.clone().unwrap();
+        for (project, title, closed) in [(first, "open", None), (second, "closed", Some(NOW))] {
+            let id = lists.make("claude", project, "Shop", NOW).unwrap().id;
+            let r = json!({"title": title, "words": "x", "asked_at": 1, "closed_at": closed,
+                "who": [{"id": "w1", "name": "w1"}]});
+            let put = |_: &mut Head, l: &mut Whole| {
+                l.about.running = Running::On;
+                l.requests.insert(1, serde_json::from_value(r).unwrap());
+                Ok(())
+            };
+            lists.change(&id, ("x", "y"), NOW, put).unwrap();
+        }
+        assert_eq!(lists.jobs().unwrap()["w1"].title, "open");
     }
 }

@@ -46,6 +46,8 @@ pub enum Kind {
     Gone,
     Done,
     Idle,
+    /// A sign that it left the one job it is for.
+    Strays,
 }
 
 impl Kind {
@@ -54,7 +56,7 @@ impl Kind {
         match self {
             Kind::Said | Kind::Idle => 0,
             Kind::Failed | Kind::Done => MINUTE,
-            Kind::Heard | Kind::Waits | Kind::Gone => 3 * MINUTE,
+            Kind::Heard | Kind::Waits | Kind::Gone | Kind::Strays => 3 * MINUTE,
         }
     }
 }
@@ -134,6 +136,8 @@ fn due(item: &Item, desk: &Desk, now: u64) -> bool {
     match desk.told.get(&item.about) {
         // It didn't look at the last piece of news, so it may never have got it.
         Some(t) if t.at == desk.told_at && desk.unread_now() && t.which == item.which => true,
+        // Said once: it may be meant to be so.
+        Some(t) if t.which == item.which && item.kind == Kind::Strays => false,
         Some(t) if t.which == item.which => {
             let seen = if shown { desk.shown_at } else { 0 };
             past(t.at.max(seen)) >= after(&AGAIN, t.times.saturating_sub(1))
@@ -258,6 +262,53 @@ pub fn sessions_on(l: &Whole) -> Vec<(String, String, Vec<u64>)> {
             match out.iter_mut().find(|(id, ..)| *id == w.id) {
                 Some((.., of)) => of.push(*n),
                 None => out.push((w.id.clone(), w.name.clone(), vec![*n])),
+            }
+        }
+    }
+    out
+}
+
+/// Whether one of `links`, as an assistant wrote them, is the pull request at `url`: by its address or
+/// a page of it, `owner/repo#7`, or `#7`.
+pub fn links_to(links: &[String], url: &str) -> bool {
+    let bare = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        let s = s
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
+        s.trim_start_matches("www.").to_owned()
+    };
+    let page = bare(url);
+    let page = page.trim_end_matches('/');
+    let Some((repo, number)) = page.split_once("/pull/") else {
+        return links.iter().any(|l| bare(l).trim_end_matches('/') == page);
+    };
+    let repo = repo.split_once('/').map_or(repo, |(_, r)| r);
+    let short = [format!("{repo}#{number}"), format!("#{number}")];
+    let word = |w: &str| {
+        let w = bare(w.trim_matches(|c: char| !c.is_alphanumeric() && c != '#'));
+        let more = |rest: &str| !rest.starts_with(|c: char| c.is_ascii_digit());
+        w.strip_prefix(page).is_some_and(more) || short.contains(&w)
+    };
+    links
+        .iter()
+        .any(|l| l.split([' ', ',', '(', ')']).any(word))
+}
+
+/// What each session named on the list is for: the request that names it, an open one first, then the
+/// one closed last.
+pub fn jobs(l: &Whole) -> HashMap<String, u64> {
+    let mut out: HashMap<String, u64> = HashMap::new();
+    let rank = |n: &u64| {
+        l.requests[n]
+            .closed_at
+            .map_or((1, u64::MAX - n), |at| (0, at))
+    };
+    for (n, r) in &l.requests {
+        for w in &r.who {
+            let held = out.entry(w.id.clone()).or_insert(*n);
+            if rank(n) > rank(held) {
+                *held = *n;
             }
         }
     }
@@ -479,6 +530,60 @@ mod tests {
             assert!(pick(&said, &desk, Seat::Free, NOW + wait - 1).is_empty());
             assert_eq!(pick(&said, &desk, Seat::Free, NOW + wait), [0]);
         }
+    }
+
+    #[test]
+    fn a_sign_that_a_session_strays_is_told_once() {
+        let strays = |_| vec![item("pr:x", Kind::Strays, NOW - HOUR)];
+        assert_eq!(times(8 * DAY, strays), 1);
+    }
+
+    #[test]
+    fn a_link_names_a_pull_request_in_many_ways() {
+        let url = "https://github.com/acme/shop/pull/7";
+        for (link, is) in [
+            (url, true),
+            ("https://github.com/Acme/Shop/pull/7/", true),
+            ("https://github.com/acme/shop/pull/7/files", true),
+            ("https://github.com/acme/shop/pull/7#issuecomment-1", true),
+            ("github.com/acme/shop/pull/7", true),
+            ("acme/shop#7", true),
+            ("#7", true),
+            ("the fix (#7), merged", true),
+            ("https://github.com/acme/shop/pull/71", false),
+            ("https://github.com/acme/shop/issues/7", false),
+            ("https://github.com/acme/other/pull/7", false),
+            ("acme/other#7", false),
+            ("#71", false),
+            ("7", false),
+            ("", false),
+        ] {
+            assert_eq!(links_to(&[link.to_owned()], url), is, "{link}");
+        }
+        assert!(!links_to(&[], url));
+    }
+
+    #[test]
+    fn a_sessions_job_is_its_open_request_or_the_last_closed() {
+        let r = |who: &str, closed: Option<u64>| {
+            let v = json!({"title": "x", "words": "x", "asked_at": 1, "closed_at": closed,
+                "who": [{"id": who, "name": who}]});
+            serde_json::from_value(v).unwrap()
+        };
+        let mut l = Whole::default();
+        for (n, who, closed) in [
+            (1, "a", Some(9)),
+            (2, "a", None),
+            (3, "a", Some(10)),
+            (4, "b", Some(7)),
+            (5, "b", Some(5)),
+            (6, "c", None),
+            (7, "c", None),
+        ] {
+            l.requests.insert(n, r(who, closed));
+        }
+        let want = [("a", 2), ("b", 4), ("c", 6)].map(|(s, n)| (s.to_owned(), n));
+        assert_eq!(jobs(&l), HashMap::from(want));
     }
 
     fn list(messages: serde_json::Value) -> Whole {

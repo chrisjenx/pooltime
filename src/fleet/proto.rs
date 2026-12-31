@@ -916,6 +916,17 @@ pub struct SessionInfo {
     /// agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<bool>,
+    /// How often its conversation was compacted, as its present transcript has it: one that went on in a
+    /// new file may have been more often. 0 from an older agent.
+    #[serde(skip_serializing_if = "none_yet")]
+    pub compacted: u32,
+    /// When it last was, in Unix milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compacted_at: Option<u64>,
+    /// What it is for: the request on an assistant's list that names it. The server's to say: what an
+    /// agent reports here is ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job: Option<Job>,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -926,6 +937,29 @@ pub struct SessionInfo {
     /// Fields from a newer agent this build doesn't know; kept so a server passes them through.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn none_yet(n: &u32) -> bool {
+    *n == 0
+}
+
+/// What a session is for ([`SessionInfo::job`]).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Job {
+    /// The list, by its id.
+    pub list: String,
+    /// The request on it: `R12`.
+    pub request: String,
+    /// Its title.
+    pub title: String,
+}
+
+/// Without the title: what is on a list is never logged.
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Job({} of {})", self.request, self.list)
+    }
 }
 
 /// The answer to a [`Command::RemoveFinished`] for a session at work again.
@@ -1012,6 +1046,9 @@ impl Default for SessionInfo {
             shell_waits: Vec::new(),
             only_shell: false,
             scheduled: None,
+            compacted: 0,
+            compacted_at: None,
+            job: None,
             pid: None,
             background: Default::default(),
             extra: serde_json::Map::new(),

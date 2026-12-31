@@ -30,7 +30,7 @@ use super::push::watch::info_busy;
 use super::told_news::{Doing, Told};
 use crate::fleet::proto::{
     capability, server_capability, ActivityKind, Automated, Command, CommandResult, FlagSource,
-    FleetSession, MachineInfo, MachineReport, Moving, NeedsYou, PeerEntry, Placement,
+    FleetSession, Job, MachineInfo, MachineReport, Moving, NeedsYou, PeerEntry, Placement,
     QueuedCommand, SessionInfo, ShellWait, Snapshot, StartOn, With,
 };
 
@@ -325,6 +325,8 @@ pub struct Registry {
     needs_you: HashMap<String, NeedsYou>,
     /// What the sessions told their owner, by session id.
     news: HashMap<String, Told>,
+    /// What sessions are for, by their ids ([`SessionInfo::job`]).
+    jobs: HashMap<String, Job>,
     /// Those whose news is another than was last written down ([`Registry::news_changed`]).
     news_changed: HashSet<String>,
     /// The shells whose flags the owner dismissed, by session id.
@@ -464,6 +466,7 @@ impl Registry {
             automated: HashMap::new(),
             needs_you: HashMap::new(),
             news: HashMap::new(),
+            jobs: HashMap::new(),
             news_changed: HashSet::new(),
             dismissed_shells: HashMap::new(),
             told_flags: HashMap::new(),
@@ -643,6 +646,16 @@ impl Registry {
             None => self.needs_you.remove(session_id),
         };
         self.version = self.version.wrapping_add(1);
+    }
+
+    /// What the sessions on assistants' lists are for. Whether that is another thing than before.
+    pub fn set_jobs(&mut self, jobs: HashMap<String, Job>) -> bool {
+        let new = jobs != self.jobs;
+        if new {
+            self.jobs = jobs;
+            self.version = self.version.wrapping_add(1);
+        }
+        new
     }
 
     /// What the sessions had told when the server stopped.
@@ -857,6 +870,7 @@ impl Registry {
             b.covers = Vec::new();
         }
         info.automated = self.automated(&info.session_id).cloned();
+        info.job = self.jobs.get(&info.session_id).cloned();
         let told = self.news.get(&info.session_id);
         info.news = told
             .filter(|_| info.automated.is_none())
@@ -1659,6 +1673,11 @@ impl Registry {
     pub fn listed(&self, id: &str, now: Instant) -> Option<FleetSession> {
         self.session_named(id, now)
             .or_else(|| named(&self.offline_sessions(now), &[], id).cloned())
+    }
+
+    /// The sessions of the machines that are there.
+    pub fn there(&self, now: Instant) -> Vec<FleetSession> {
+        self.sessions(now)
     }
 
     /// An SSH connection `id` is open (shown in snapshots until [`Registry::ssh_closed`]).
