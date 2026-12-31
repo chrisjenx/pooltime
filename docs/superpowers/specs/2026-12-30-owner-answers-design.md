@@ -1,6 +1,6 @@
 # The owner's answer goes straight to the session that asked
 
-Issue #509, part 1 of assistant sessions (#434, #435). Also #653. Status: for security review; the part marked
+Issue #509, part 1 of assistant sessions (#434, #435). Also #653. Status: reviewed for security once and changed by it; the part marked
 **owner's decision** is not built before their yes.
 
 ## Why
@@ -13,32 +13,36 @@ Code rightly doesn't take for the user's approval: the owner is asked twice.
 **Goal:** the press reaches the asking session from pooltime, as the owner's, also while the board's session is busy or down, and
 the asker doesn't ask again. **Not a goal:** a new screen, the list itself, answers given by an assistant.
 
-## Who is who
+## Who may send as the owner
 
-| Holder | Credential | May send as the owner |
+| Holder | Credential | Direct answers (`shown`, below) |
 |---|---|---|
-| `pooltime view`, the phone app | a view or admin token, from a join code the owner made | yes: this is what "the owner pressed" means |
-| a machine's agent, and every session through its MCP tools | a machine token | never |
-| a session's own files (its board) | none | never: a board only says what to show and which dialog it is about |
+| `pooltime view`, the phone app | a view or admin token, from a join code | yes: this is what "the owner pressed" means |
+| pooltime's own plugins (Slack) | a view token the server makes for itself | no, refused; they reply as before |
+| a machine's agent, and every session through its MCP tools | a machine token | no, refused |
+| a session's own files (its board) | none | no: a board only says what to show, and which dialog it is about |
 
 pooltime can't see a finger. "The owner's press" is a request with a view token, sent by a program that only sends on a key or a
-tap. Three limits, said openly:
+tap. The limits, said openly:
 
-1. **The same user on the same computer.** A session on a computer that joined as a view runs as the user who owns
-   `view.toml`. The guard rules and denied reads keep sessions from it; the system doesn't. This is so today for every reply.
-   What changes: `pooltime view reply` refuses to run inside a Claude Code session (`CLAUDECODE` in its environment), which
-   closes the one way that needs no token to be read. A guard against drift, not a wall.
-2. **`fleet_answer` stays**, with a machine token: a session passes on what the owner chose. The server can't check that, and says
-   so. Nothing new is built on it. It goes, or gets a check, once no list needs it (own issue).
-3. **A list drawn inside a session** (the try-out's pane) can't prove a press: its program and the model's shell are the same
-   user. Its answers go on through its session. A press there can count only once `pooltime view` itself takes it (part 6 of #435).
+1. **`fleet_answer` stays**: with a machine token a session passes on what it says the owner chose, and the server can't check that.
+   So "no session may pass its words off as the owner's" holds for the new way, and not yet for pooltime as a whole. It goes, or gets
+   a check, once no list needs it (own issue, with its optional `from`).
+2. **The same user on the same computer.** What runs as the owner's user can use what that user can: `view.toml`, the screen of
+   `pooltime view`, Claude Code's own control socket, on the server's host `pooltime server add-view`. The guard rules and denied reads
+   keep sessions from the first; the system doesn't. New: `pooltime view reply` refuses inside a Claude Code session (`CLAUDECODE`).
+   That guards against drift and is easily got round on purpose.
+3. **A list drawn inside a session** (the try-out's pane) can't prove a press, for the same reason. Its answers go on through its
+   session, until `pooltime view` itself takes the press (part 6 of #435).
+4. **What stands beside the question** (the board's detail, pictures, pick and reason) is its session's word. "Proceed?" can be the
+   asker's exact question and the detail beside it still mislead. The dialog's header isn't on a board, so it isn't shown either.
 
 So this part is for answers given in the app, on any board, and is there for `pooltime view` once that shows boards.
 
 ## A question in a dialog
 
-The app has the board and its `covers`, which name `{session, dialog}`. For a question `from.session = S` where exactly one
-`covers` entry of S names a dialog D, the app sends the answer as a reply **to S**, not to the board's session:
+The app has the board's file with its `covers`, which name `{session, dialog}`. For a question with `from.session = S`, where exactly
+one `covers` entry of S names a dialog D, the app sends the answer as a reply **to S**, not to the board's session:
 
 ```json
 POST /fleet/v1/sessions/S/reply
@@ -47,65 +51,71 @@ POST /fleet/v1/sessions/S/reply
  "shown": [{"question": "Merge #12?", "options": [{"label": "Yes", "description": "…"}, {"label": "No"}]}]}
 ```
 
-`shown` is new: what the owner had before them. With it the server is strict:
+`shown` is new: the words the owner had before them, **kept at the tap** together with S and D (a "send again" takes them anew),
+never masked or shortened. The answer names the label, never the board's `send` or `own_words`.
 
-1. View token, or `403`. Protocol, holder, `send_id` as for any reply.
-2. It looks at S (`Peek`, quietly). The open dialog has to be D. Its questions have to be exactly `shown`: the same number, order,
-   texts, labels and descriptions, both sides masked and shortened alike. An option with a preview counts as different: the board
-   has none to show.
-3. Every question needs an answer: a dialog closes with its first one.
-4. Then the answers go by the hook beside the dialog, as today. With no hook, a dialog of one question takes its one text, for D
-   only. Never as a message, whatever fails.
+**The server** takes `shown` from a joined view or admin only, needs `dialog`, `answers` and `send_id`, and asks S's machine with
+`Command::Answer`, which now carries `shown`. This is a branch of its own that has no way to `Command::Reply`. A machine without the
+capability `shown_answers` isn't asked. It ignores `text`.
+
+**The agent decides**, right before it hands anything over, on **every** try, against the dialog's own unmasked questions:
+
+- D is open, and has exactly the questions shown: number, order, texts, labels and descriptions, one or several to pick. A text is the
+  same when it is the dialog's own, or the dialog's masked copy where `•••` was there to see. An option with a preview, and any
+  character that doesn't show or turns the text around, counts as different.
+- Every question has an answer: a dialog closes with its first one.
+- Then by the hook beside the dialog, or, for a dialog of one question without a hook, as its one text into D or nowhere (the way
+  `fleet_answer` has), which the agent words itself.
+- Only two things skip the comparison: its own note that this `send_id` was delivered, and D closed in the transcript, where it
+  says whether this answer is what closed it. A transcript it can't read is not a closed dialog.
 
 | Refusal (nothing was delivered) | Code | The app |
 |---|---|---|
-| other words, more questions than answered, no hook for several, an answer that doesn't fit | `409 not_as_shown` | sends it through the board's session, as today |
-| D is over / was answered first | `moved_on` / `answered_first` | says so; the board's next version drops the question |
+| other words, a question without an answer, no hook for several, an older machine | `409 not_as_shown` | sends it through the board's session, as today, and says so |
+| D is over / was answered first | `moved_on` / `answered_first` | says so |
 | machine away, moving | `try_again` | keeps it, tries again |
-| unknown whether it arrived | `504` | tries again, same `send_id`: delivered once |
-
-On a repeat (`tried_ms_ago`) D may be closed by the first try. Then step 2 can't be done and the agent decides alone: it knows the
-`send_id` and D, and answers `ok`, `answered_first` or `moved_on`. It can't deliver into another dialog.
+| unknown whether it arrived | `504` | tries again, same `send_id`; no other way until the agent has said that nothing arrived |
 
 **Why the words are compared.** The board's text is written by a session. Without the check it could show "Fix the typo?" for a
-dialog that asks "Delete the branch?", and the owner's yes would land on the second. With it, the direct way works only for the asker's
-own words. What the board's session adds (its pick, its reason, detail, pictures) stands beside the question, as its own.
+dialog that asks "Delete the branch?". Masking both sides before comparing would leave a gap: two texts that differ only in what is
+masked look the same.
 
-**Several questions in one dialog.** The app keeps each answer (it is on the phone's disk, and says so) until all of that dialog's
-questions on the board have one, then sends one reply. When the board says one was answered elsewhere (`kept`), they all go through
-the board's session.
+**Several questions in one dialog.** The app keeps each answer (on the phone's disk, and says so) until all of that dialog's questions
+on the board have one, then sends one reply. When the board says that one was answered elsewhere (`kept`), all go through its session.
 
-**When it goes.** As now 5 s after the tap, while it can be taken back. It needs the app's newest known board to ask it still, but not
-that the board is live or its machine is up: D's id and the words are the check, and the server makes it.
+**When it goes.** As now 5 s after the tap, while it can be taken back. The board needn't be live nor its machine up: the app goes by the
+last board it read, from its cache too, and only a newer one that no longer asks it stops the answer.
 
-**After it.** `ok` means that S's transcript shows the answer taken. The app marks the question answered and never asks again for it,
-though the board lists it until its session comes round. The board's session sees the closed dialog, as when the owner answers in the
-session itself.
+**After it.** `ok` means that S's transcript shows the answer taken. The app marks the question answered, known by S and D and not by
+the board's number for it, and doesn't ask it again though the board lists it until its session comes round.
 
-**Profiles.** The app takes the direct way only when S is in the board's profile, as `covers` do.
+**Profiles.** The app takes the direct way only when S is in the board's profile, as `covers` do. The server can't: a view token is
+for all of the owner's profiles.
 
-**Older servers** ignore `shown` and could fall back to a message. So a new server capability, `reply_as_shown`; without it the app
-does what it does today.
+**Older servers** ignore `shown` and could fall back to a message. So the app needs the server capability `reply_as_shown` and the
+machine's `shown_answers`; without both it does what it does today.
 
 ## A question in a session's text: owner's decision
 
 Where S asked without a dialog, pooltime can only deliver the press as the owner's **own next message** to S. If they say yes:
 
-- Same credential, same `shown` idea: `{"needs": "<S's waiting line>", "quote": "<the question>"}` in place of `dialog`.
-- The server requires: S's turn is over, no dialog or prompt is open, its `needs` is still that line, and `quote` stands word for word
-  in S's last message. Else nothing goes and the answer takes the way of today.
-- The message is made by the server: `You asked: "<quote>"`, a blank line, the answer. The quoted words are S's own, never the
-  board's. An answer that is a slash command is refused.
-- It goes with `dialog: ""`, so a dialog that opens in between never takes it.
+- Same credential. The question is known by the **id of S's message** that asks it, taken when it is shown. The agent checks right
+  before writing that this is still S's last message, that its turn is over and that no dialog or prompt is open. Into the session now
+  or nowhere: never queued for one that is stopped.
+- The owner's own typed words, or a choice whose words stand in S's message. A choice worded by the board's session doesn't go this
+  way.
+- The quote is one whole line of S's message, there once, at most 300 characters, without quotation marks or characters that don't
+  show. The app shows the whole message before it goes.
+- An answer that is a slash command, or has an `@` in front of a word, is refused until it is known what Claude Code does with it.
 
-What can still go wrong: the choices were worded by the board's session, so the owner says yes to that wording; and S treats it as the
-owner's full approval, which is the point. Without the yes, such answers go as today, and S asks again in a dialog.
+Without the yes, such answers go as today, and S asks again in a dialog.
 
 ## #653: a dialog with a masked part
 
-The caller reads the dialog in the transcript, unmasked, and the server compares that with its masked copy. Fix: a name that fits no
-question or label as it is, is masked the same way and compared again. It counts only when exactly one fits; the dialog is known by its
-id. The agent fills in the real words, as before. `shown` is compared like that too. The masking itself stays eager.
+The caller of `fleet_answer` reads the dialog in the transcript, unmasked, and the server compares that with its masked copy. Fix: the
+server masks a name that fits nothing and compares again, to see which one is meant, and passes the caller's own words on. The agent
+takes a question or label by its masked or by its real words. One that differs in the hidden part fits neither, and is refused.
+The masking itself stays eager.
 
 ## Logs
 
@@ -114,13 +124,15 @@ Session, outcome and who (the view's name). Never a question, an answer or a quo
 ## Tests
 
 - Through the real router, with fake agents: the board's session is offline / busy, the answer reaches S's dialog as an `Answer`, and
-  nothing goes to the board's session. The agent's side against a real transcript: the dialog closes with it, and nothing is open after.
-- A machine token, `fleet_answer` with `shown`, another dialog, each way of differing words, a missing question: refused, nothing sent.
-- App: goes to S; falls back on `not_as_shown`; waits for all of a dialog's questions; not asked again though the board still lists it.
+  nothing goes to the board's session. The agent's side with the real hook: the dialog closes with it, and nothing is open after.
+- A machine token, a plugin's token, another dialog, each way of differing words (also only in a masked part), a missing question, the
+  same on a repeat: refused, and nothing sent.
+- App: goes to S, also with the board's session down; the board's session on `not_as_shown`; waits for all of a dialog's questions;
+  words kept at the tap; not asked again though the board still lists it.
 
 ## Approaches looked at
 
 - **The server delivers from the board** (`answer Q29 on board B`): one place for all views, but it has to read B's file, which is gone
   with B's machine, and a reply would have two possible places to land, so "once" needs a new record. Not taken.
 - **The board's session gets a one-time ticket to answer as the owner**: a session would hold the owner's power. No.
-- **The app replies to the asker, the server checks what was shown** (taken): the existing "once", hook and refusals stay as they are.
+- **The app replies to the asker, its machine checks what was shown** (taken): the existing "once", hook and refusals stay as they are.
