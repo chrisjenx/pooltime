@@ -4745,6 +4745,13 @@ async fn handle(
                 let p = routed.unwrap_or(default);
                 peek.shown = checked(cfg, profiles, p, session_id, peek.shown).await;
             }
+            for b in peek.belongs.iter_mut().filter(|b| !b.shown.is_empty()) {
+                let p = routed.unwrap_or(default);
+                let shown = std::mem::take(&mut b.shown);
+                b.shown = checked(cfg, profiles, p, session_id, shown).await;
+                // Only what opens is offered.
+                b.shown.retain(|s| s.wont.is_none());
+            }
             profiles.dialogs().fill(&mut peek.question);
             peek.machine = cfg.machine.clone();
             Ok(CommandResult {
@@ -6513,6 +6520,25 @@ esac
                 ];
                 assert_eq!(got, want);
             }
+            // With a question that asks about their look, only what opens is offered.
+            let ask = row(
+                "2026-12-01T10:02:00Z",
+                serde_json::json!([{"type": "tool_use", "id": "q", "name": "AskUserQuestion",
+                    "input": {"questions": [{"question": "Which picture is right?",
+                        "options": [{"label": "The cart"}, {"label": "Old"}]}]}}]),
+            );
+            std::fs::write(&file, rows.concat() + &ask).unwrap();
+            let cmd = Command::Peek {
+                session_id: SA.into(),
+                tools: None,
+                shown: false,
+            };
+            let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+            let got = r.peek.unwrap().belongs;
+            assert_eq!(got.len(), 1);
+            let targets: Vec<_> = got[0].shown.iter().map(|s| s.target.as_str()).collect();
+            assert_eq!(targets.len(), 1, "{targets:?}");
+            assert!(targets[0].ends_with("/cart.png"));
         }
 
         #[tokio::test]

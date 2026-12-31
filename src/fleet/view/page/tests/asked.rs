@@ -4,7 +4,7 @@
 use super::*;
 use crate::fleet::proto::{Command, PermissionPrompt, PromptField, PromptGap};
 use crate::fleet::view::allow::Outcome;
-use pooltime_plugin::{OpenQuestion, Question, QuestionOption};
+use pooltime_plugin::{Belongs, OpenQuestion, Peek, Question, QuestionOption, Shown as File};
 
 /// Session `name` of `f`.
 pub fn of<'a>(f: &'a mut Snapshot, name: &str) -> &'a mut FleetSession {
@@ -121,6 +121,15 @@ pub fn install(id: &str) -> PermissionPrompt {
     )
 }
 
+/// What a session's machine answers when it is asked for its dialog.
+pub fn peek(q: OpenQuestion, belongs: Vec<Belongs>) -> Peek {
+    Peek {
+        question: Some(q),
+        belongs,
+        ..Peek::default()
+    }
+}
+
 /// The page without questions of the list's own, with `f`.
 pub fn page_of(f: Snapshot, size: (u16, u16)) -> Page_ {
     let mut l = day();
@@ -138,6 +147,11 @@ pub fn page_of(f: Snapshot, size: (u16, u16)) -> Page_ {
 impl Page_ {
     /// The open dialog is asked for, and this is what it asks.
     pub fn read(&mut self, questions: Vec<Question>) {
+        self.read_with(questions, Vec::new());
+    }
+
+    /// [`Self::read`], with what belongs to each question.
+    pub fn read_with(&mut self, questions: Vec<Question>, belongs: Vec<Belongs>) {
         let (session, id) = self.app.dialog_wanted(self.now).expect("it is asked for");
         assert_eq!(self.app.dialog_wanted(self.now), None, "once");
         let q = OpenQuestion {
@@ -145,7 +159,8 @@ impl Page_ {
             questions,
             at: None,
         };
-        self.app.dialog_read(&session, &id, Ok(Some(q)), self.now);
+        self.app
+            .dialog_read(&session, &id, Ok(peek(q, belongs)), self.now);
         self.screen();
     }
 
@@ -1004,7 +1019,7 @@ fn a_dialog_read_late_leaves_the_cursor() {
     assert!(p.page().came_up.unwrap().elapsed() < Duration::from_secs(1));
     p.key(KeyCode::Char('3'));
     p.write("bl");
-    p.app.dialog_read(&s, &id, Ok(Some(q)), p.now);
+    p.app.dialog_read(&s, &id, Ok(peek(q, vec![])), p.now);
     p.write("ue");
     p.has("3 ✎ blue");
     assert!(p.page().words.field.is_empty());
@@ -1393,4 +1408,166 @@ fn an_empty_dialog_and_a_hidden_part_do_no_harm() {
     );
     p.app.set_snapshot(f);
     p.has("3 ✎ later");
+}
+
+/// What a session wrote for its question about the prices, with what it names.
+pub fn prices() -> (Question, Belongs) {
+    let file = |label: &str, target: &str| File {
+        label: label.into(),
+        target: target.into(),
+        ..File::default()
+    };
+    let q = ask(
+        "May the sale prices go live on Monday, as in my list above?",
+        false,
+        &[
+            ("Yes", "The shop changes them on Monday at 6:00."),
+            ("Only the shoes", "The jackets keep their price."),
+        ],
+    );
+    let said = "Here is what changes in the sale:\n\n| Article | Now | Sale | Left in stock |\n|---|---|---|---|\n\
+        | Running shoes | 89.00 | **69.00** | 140 |\n| Rain jacket | 120.00 | **95.00** | 32 |\n\n\
+        - The shoes make room for the spring ones, which come on the 20th.\n\
+        - The jackets sold badly since October. Below 90.00 each would be sold at a loss.\n\n\
+        How it looks: [the sale page](/w/shop/sale.png). All prices: [prices.md](/w/shop/prices.md).\n\n\
+        Shall I set them live?";
+    let shown = vec![
+        file("the sale page", "/w/shop/sale.png"),
+        file("prices.md", "/w/shop/prices.md"),
+    ];
+    let belongs = Belongs {
+        said: said.into(),
+        at: Some(NOW - 9 * MINUTE),
+        shown,
+    };
+    (q, belongs)
+}
+
+fn at_prices(size: (u16, u16), belongs: Vec<Belongs>) -> Page_ {
+    let mut f = able();
+    at_dialog(&mut f, "sale", "d1", "May the sale prices", 8 * MINUTE);
+    let mut p = page_of(f, size);
+    p.read_with(vec![prices().0], belongs);
+    p
+}
+
+/// The row of the screen that has `text`.
+fn row(p: &mut Page_, text: &str) -> usize {
+    let s = p.screen();
+    let at = s.lines().position(|l| l.contains(text));
+    at.unwrap_or_else(|| panic!("{text:?} is not in\n{s}"))
+}
+
+#[test]
+fn a_question_has_the_message_that_belongs_to_it_under_it() {
+    let mut p = at_prices((104, 52), vec![prices().1]);
+    let all = [
+        "? May the sale prices go live on Monday",
+        "│ Here is what changes in the sale:",
+        "│ Running shoes  89.00   69.00  140",
+        "│ - The jackets sold badly",
+        "│ How it looks: the sale page. All prices: prices.md.",
+        "│ Shall I set them live?",
+        "▣ See 1 picture and 1 file: the sale page, prices.md",
+        "1 Yes",
+        "3 ✎ In my own words",
+    ];
+    let at: Vec<usize> = all.iter().map(|t| row(&mut p, t)).collect();
+    assert!(at.is_sorted(), "{at:?}");
+    p.hasnt("Show all of it");
+    p.hasnt("/w/shop");
+    // Nothing belongs to it: nothing is said of that.
+    for none in [vec![], vec![Belongs::default()]] {
+        let mut p = at_prices((104, 52), none);
+        p.has("1 Yes");
+        p.hasnt("│");
+        p.hasnt("▣");
+    }
+}
+
+#[test]
+fn a_long_message_opens_on_a_press_and_leaves_the_choices_in_sight() {
+    for size in [(104, 30), (80, 24), (56, 24), (44, 18)] {
+        let mut long = prices().1;
+        long.said += &"\n\nAnother line about the sale.".repeat(30);
+        long.said += "\n\nThis is its end.";
+        let mut p = at_prices(size, vec![long]);
+        p.has("▸ Show all of it, ");
+        p.has("In my own words");
+        p.hasnt("This is its end.");
+        let more = row(&mut p, "▸ Show all of it, ");
+        let over = p.screen().lines().nth(more - 1).unwrap().to_owned();
+        assert_ne!(over.trim(), "│", "it stops at a blank row");
+        let press = p.page().at.clone();
+        assert!(matches!(press, Spot::All(_)), "{size:?}: {press:?}");
+        p.key(KeyCode::Enter);
+        p.hasnt("Show all of it");
+        let read = p.app.lists.page.as_ref().unwrap();
+        let read = rows::Builder::new(
+            &p.app,
+            read,
+            read.read.as_ref().unwrap(),
+            (100, 40, 44),
+            p.now,
+            NOW,
+        );
+        let all = read.build().0;
+        let mut all = all.iter().map(|r| r.line.to_string());
+        assert!(all.any(|l| l.contains("This is its end.")));
+    }
+}
+
+#[test]
+fn its_pictures_and_files_open_in_the_browser() {
+    let mut p = at_prices((104, 52), vec![prices().1]);
+    let links = crate::fleet::view::links::Links::fixed("http://127.0.0.1:9/t");
+    p.app.links = Some(links);
+    let there = (0..5).any(|_| {
+        let there = matches!(p.page().at, Spot::Pictures(_));
+        if !there {
+            p.key(KeyCode::Down);
+        }
+        there
+    });
+    assert!(there, "{:?}", p.page().at);
+    let Action::Page(Do::Pictures(show)) = p.key(KeyCode::Enter) else {
+        panic!("nothing opens");
+    };
+    let sale = data::session(&p.app, "s-sale").unwrap();
+    let from = (sale.machine.clone(), "s-sale".to_owned());
+    assert_eq!(show.pictures.len(), 1);
+    assert_eq!(show.pictures[0].from, Some(from));
+    assert_eq!(show.pictures[0].path, "/w/shop/sale.png");
+    assert!(show.message.contains("Running shoes  89.00   69.00  140"));
+    let (name, link) = &show.files[0];
+    assert_eq!((name.as_str(), show.files.len()), ("prices.md", 1));
+    assert!(
+        link.as_ref()
+            .is_some_and(|l| l.contains("/w/shop/prices.md")),
+        "{link:?}"
+    );
+}
+
+/// The fleet's list has a question that is not written yet: what belongs to it is asked for too.
+#[test]
+fn what_belongs_comes_after_a_question_that_was_there_first() {
+    let (q, its) = prices();
+    let mut f = able();
+    at_dialog(&mut f, "sale", "d1", "May the sale prices", 8 * MINUTE);
+    let q = OpenQuestion {
+        tool_use_id: "d1".into(),
+        questions: vec![q],
+        at: None,
+    };
+    of(&mut f, "sale").info.question = Some(q.clone());
+    let mut p = page_of(f, (104, 52));
+    p.has("1 Yes");
+    p.key(KeyCode::Char('3'));
+    p.write("bl");
+    let (s, id) = p.app.dialog_wanted(p.now).expect("it is asked for");
+    p.app.dialog_read(&s, &id, Ok(peek(q, vec![its])), p.now);
+    p.write("ue");
+    p.has("│ Here is what changes in the sale:");
+    p.has("3 ✎ blue");
+    assert_eq!(p.app.dialog_wanted(p.now), None, "once");
 }
