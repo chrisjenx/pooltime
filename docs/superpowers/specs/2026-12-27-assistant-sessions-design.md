@@ -805,7 +805,7 @@ Ids are for the server; the words are what people see. A level that isn't descri
 | Can't be undone (`irreversible`) | before each | not offered | *Proposed:* says it first, and waits for a no | ask me |
 
 - **A fix** repairs what is broken and adds or changes nothing else. When in doubt it is none. Where people see the repair, the level
-  of visible changes counts too.
+  of visible changes counts too. Pictures 5 and 13 still have the earlier sentence; this one counts.
 - **A release** isn't by itself something that can't be undone: it has its own area. One that also deletes data, say, is both, and
   the stricter counts.
 - The start follows from what they did (merged without a change, released right after a merge), and the page says what that was. With
@@ -850,7 +850,7 @@ Ids are for the server; the words are what people see. A level that isn't descri
 `ctrl+x` on its row, or the last line of its page, opens one box with the three choices. It never stops anything at the first press.
 
 - **Pause:** it starts, merges, releases and removes nothing. Its sessions finish; what they ask stands under Needs input. An answer to
-  a question from before the pause is kept, and acted on after it. The same box, or its page, has *Go on* in place of *Pause*.
+  a question from before the pause is kept, and acted on after it. The same box, or its page, has *Resume* in place of *Pause*.
   **Proposed**, since today automated sessions stay in their own group while they wait, push nothing, and are removed 30 minutes
   after they finish: while the assistant is paused the server lists its waiting sessions under Needs input, pushes for them and
   doesn't remove its finished ones. They keep the tag, as `fleet_tag` can't give it back once a view took it away.
@@ -913,7 +913,7 @@ The two assistants go on with today's tools until the part that replaces each of
 5. **Set-up** (#658). Role, hooks, limits and the board for the phone ship with the pooltime plugin. The assistant scans the
    project and its past sessions, tries its stages on finished work and shows one page to approve: stages and what came out wrong,
    sessions to watch, open requests found and a level for each area. Until the yes it starts nothing. Pausing it and turning it
-   off are part of it, and so is the group of assistants on top of the session list. The way is approved, with pictures of each step: "Set-up (#658)". Looks worth doing now and then come
+   off are part of it, and so is the group of assistants on top of the session list, on the phone too. The way is approved, with pictures of each step: "Set-up (#658)". Looks worth doing now and then come
    with routines (part 9).
    - *Needs* parts 2, 3 and 4. What an assistant costs has to be known by then.
    - *Done when* a third project runs on it, and somebody who knows nothing of the try-out has set one up without help, on one
@@ -923,8 +923,7 @@ The two assistants go on with today's tools until the part that replaces each of
      first.
    - *Done when* a real reboot and a lost machine have been tried, and there were never two of the same.
 7. **The phone, and all assistants in one place** (#662), each screen drawn and approved before it is built. The list of work on
-   the phone, the questions of all assistants together, assistants in a group of their own on the phone too, and the three
-   points of #453.
+   the phone, the questions of all assistants together, and the three points of #453.
    - *Needs* part 2 for the work and part 5 for anyone to have an assistant.
    - *Done when* an owner with two assistants answers for both, and sees what each has under way, from the phone without opening a
      chat.
