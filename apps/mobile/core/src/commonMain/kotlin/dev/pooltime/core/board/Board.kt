@@ -107,8 +107,12 @@ fun BoardRef.fits(q: BoardQuestion): Boolean =
     // Into a dialog go the label or the words, not the board's reply.
     if (dialog != null) shown == q.shown && q.plain
     // Nor does what the board would be told go to a session that asked in its text.
-    else if (after != null) option == null || q.options.any { it.label == option }
+    else if (after != null) offers(q)
+    // They saw what it says, whatever else the board would have said for it.
+    else if (seen) sameAs(q) && offers(q)
     else sameAs(q) && if (option != null) q.options.any { it.label == option && q.reply(it) == send } else q.reply(words.orEmpty()) == send
+
+private fun BoardRef.offers(q: BoardQuestion): Boolean = option == null || q.options.any { it.label == option }
 
 /** A dialog of [session] that the board stands for, by the id of its call. */
 data class Cover(val session: String, val dialog: String)

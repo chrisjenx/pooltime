@@ -83,6 +83,8 @@ data class BoardItem(
     val reads: String? = null,
     /** What a session stands still at, for [Stand.Prompt] and [Stand.PromptOver]. */
     val prompt: PromptAt? = null,
+    /** What the fleet calls the session that asks, or that [answer] goes to; null when it lists none. */
+    val asker: String? = null,
 ) {
     /** Waits for its owner. */
     val waits: Boolean get() = stand == Stand.Asks || stand == Stand.Prompt
@@ -315,15 +317,17 @@ class BoardViewModel(
         val asks = mutableListOf<BoardItem>()
         val way = mutableListOf<BoardItem>()
         for (q in questions) if (q.open) {
-            val a = given.of(board!!, q)
-            if (a?.underWay == true && !answers.asksAgain(key, a)) way += BoardItem(q.id, q.text, Stand.OnItsWay, q, a, reads = reads) else asks += BoardItem(q.id, q.text, Stand.Asks, q, a)
+            val a = answers.given(key, board!!, q)
+            val name = answers.nameOf(q, a)
+            if (a?.underWay == true && !answers.asksAgain(key, a)) way += BoardItem(q.id, q.text, Stand.OnItsWay, q, a, reads = reads, asker = name) else asks += BoardItem(q.id, q.text, Stand.Asks, q, a, asker = name)
         }
         return standing + asks.sortedBy { !it.question!!.prepared } +
             words +
             // The same words may have been typed for two questions of one id.
             given.unsent.map { BoardItem("unsent:${it.question}:${it.asked}:${it.words}", it.asked, Stand.Unsent, unsent = it) } +
             way +
-            questions.filter { it.kept }.map { BoardItem(it.id, it.text, Stand.Kept, it) }
+            board?.let { answers.adrift(key, it) }.orEmpty().map { BoardItem("adrift:${it.to.answer}", it.to.asked, Stand.OnItsWay, answer = it, asker = answers.nameOf(null, it)) } +
+            questions.filter { it.kept }.map { BoardItem(it.id, it.text, Stand.Kept, it, asker = answers.nameOf(it, null)) }
     }
 
     /** What to show once [id] needs nothing: the next that asks after it in [order], else the first. */
@@ -499,6 +503,12 @@ class BoardViewModel(
     /** Take back the answer to [question], which waits on this phone for the others of its dialog. */
     fun takeBack(question: String) {
         if (answers.takeBack(key, question)) select(question)
+    }
+
+    /** Its owner has seen that item [id] may have arrived, and that nobody can say. */
+    fun forget(id: String) {
+        _ui.value.items.firstOrNull { it.id == id }?.answer?.let { answers.forget(key, it.to.answer) }
+        refresh()
     }
 
     /** Take back the answer that has not gone yet, and show its question. */

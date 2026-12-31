@@ -84,6 +84,10 @@ data class BoardRef(
     val through: Boolean = false,
     /** What session [asker] asked in its text: the answer goes there as its owner's next message, while that is still the last thing it said. */
     val after: After? = null,
+    /** Its owner saw it finished: whichever way it goes, it says the label or the words they saw and no other reply of the board's. */
+    val seen: Boolean = false,
+    /** What the fleet called session [asker] when it was answered. */
+    @SerialName("asker_name") val askerName: String? = null,
 ) {
     /** It goes to the session that asked, not to the board's. */
     val straight: Boolean get() = dialog != null || after != null
@@ -94,7 +98,9 @@ data class BoardRef(
     /** Whether both answer one question: a dialog's by its words there, any other by its id on the board. */
     fun sameQuestion(o: BoardRef): Boolean = when {
         after != null && o.after != null -> asker == o.asker && (after.id == o.after.id || (asked == o.asked && at == o.at && (at != null || question == o.question)))
-        after != null || o.after != null -> asked == o.asked && (question == o.question || (at != null && at == o.at && dialog == null && o.dialog == null))
+        // A dialog is another wait than a message.
+        (after != null && o.dialog != null) || (dialog != null && o.after != null) -> false
+        after != null || o.after != null -> asked == o.asked && (question == o.question || (at != null && at == o.at))
         dialog != null && o.dialog != null -> dialog == o.dialog && asked == o.asked
         dialog == null && o.dialog == null -> question == o.question
         else -> question == o.question && asked == o.asked

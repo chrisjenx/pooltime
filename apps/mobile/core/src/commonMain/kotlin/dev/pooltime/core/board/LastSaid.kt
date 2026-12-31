@@ -27,6 +27,9 @@ class LastSaid(
     class Read(val last: LastMessage?) {
         /** The line of it that asks. */
         val line: String? by lazy { last?.let { askingLine(it.text) } }
+
+        /** It may ask something; so may what isn't known. */
+        val asks: Boolean by lazy { last?.let { asksAnything(it.text) } ?: true }
     }
 
     private class Place {

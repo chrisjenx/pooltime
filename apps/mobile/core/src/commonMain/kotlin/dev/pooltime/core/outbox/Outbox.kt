@@ -437,8 +437,8 @@ class Outbox(
             // Sent now, a restart could send it again.
             return later(m.copy(tries = BACKOFF.size)) { m.copy(why = "this phone's storage is full") }
         }
+        val ago = m.firstTry?.takeIf { m.maybe }?.let { maxOf(0, now - it) }
         try {
-            val ago = m.firstTry?.takeIf { m.maybe }?.let { maxOf(0, now - it) }
             // An older machine knows only questions by their id, and would refuse a plan's as over.
             val out = send(if (m.plan && once(m.session) != true) m.copy(dialog = null) else m, imagesOf(m.id), ago)
             update(m.id) { it.copy(state = OutState.Taken, takenAt = clock(), why = null, note = out.result.error, ended = session(m.session)?.finishedAt, maybe = false) }
@@ -451,7 +451,8 @@ class Outbox(
                 Failure.Maybe -> if (once(m) != false) later(m) { it.copy(state = OutState.Waiting, why = why) } else update(m.id) { it.copy(state = OutState.Unsure, why = why) }
                 Failure.Final -> update(m.id) { it.copy(state = OutState.Refused, why = why, maybe = m.maybe) }
                 Failure.NotAsShown -> update(m.id) { it.copy(state = OutState.Refused, why = NOT_AS_SHOWN, maybe = false) }
-                Failure.Over -> update(m.id) { it.copy(state = OutState.Refused, why = OVER, maybe = m.maybe) }
+                // Its machine looked for a message of its own first, so it isn't there; unless it gave up looking.
+                Failure.Over -> update(m.id) { it.copy(state = OutState.Refused, why = OVER, maybe = m.maybe && (m.follows == null || (ago ?: 0) >= GIVE_UP_MS)) }
             }
         }
     }
@@ -474,6 +475,9 @@ class Outbox(
 
         /** [OutMessage.why] of a message the server didn't take because it doesn't know this device any more. */
         const val LOCKED = "locked"
+
+        /** So long after the first try a refusal may only mean that nobody can find out any more (`proto::GIVE_UP_MS`). */
+        private const val GIVE_UP_MS = 10 * 60_000L
 
         private const val FORGET_MS = 7 * 24 * 3_600_000L
 
