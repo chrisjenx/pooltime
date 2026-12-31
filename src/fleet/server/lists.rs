@@ -6,9 +6,11 @@ mod checks;
 mod heard;
 pub(super) mod news;
 mod pulls;
+mod takeover;
 
 pub use heard::{Deed, Pressed, Speaker, Told};
 pub(super) use news::{assistants, at_work};
+pub use takeover::{TakenOver, Wish};
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -124,6 +126,7 @@ impl ListStore {
         conn.execute_batch(heard::TABLES)?;
         conn.execute_batch(news::TABLES)?;
         conn.execute_batch(pulls::TABLES)?;
+        conn.execute_batch(takeover::TABLES)?;
         Ok(ListStore {
             conn: Mutex::new(conn),
             cfg,
@@ -157,6 +160,22 @@ impl ListStore {
         title: &str,
         now: u64,
     ) -> Result<Head, ListError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let head = self.make_in(&tx, profile, project, title, now)?;
+        tx.commit()?;
+        Ok(head)
+    }
+
+    /// [`ListStore::make`] as a part of `tx`.
+    fn make_in(
+        &self,
+        tx: &Transaction<'_>,
+        profile: &str,
+        project: &str,
+        title: &str,
+        now: u64,
+    ) -> Result<Head, ListError> {
         self.allowed(profile)?;
         let head = Head {
             id: crate::util::random_hex(8),
@@ -170,22 +189,17 @@ impl ListStore {
             title: title.into(),
             ..About::default()
         };
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
         let made = tx.execute(
             "INSERT OR IGNORE INTO lists (id, profile, project, about, rev, last, made_at)
              VALUES (?1, ?2, ?3, ?4, 1, '{}', ?5)",
             params![head.id, profile, project, json(&about)?, now as i64],
         )?;
-        match made {
-            0 => Err(ListError::Taken),
-            _ => {
-                let sql = "INSERT INTO list_noting (list, at) VALUES (?1, ?2)";
-                tx.execute(sql, params![head.id, now as i64])?;
-                tx.commit()?;
-                Ok(head)
-            }
+        if made == 0 {
+            return Err(ListError::Taken);
         }
+        let sql = "INSERT INTO list_noting (list, at) VALUES (?1, ?2)";
+        tx.execute(sql, params![head.id, now as i64])?;
+        Ok(head)
     }
 
     /// Every list that may be read, by profile and project.
@@ -471,6 +485,7 @@ fn erase(tx: &Transaction<'_>, id: &str) -> Result<bool, ListError> {
         "list_news_times",
         "list_desk",
         "list_pulls",
+        "list_taken",
     ] {
         tx.execute(&format!("DELETE FROM {table} WHERE list = ?1"), [id])?;
     }

@@ -3336,6 +3336,7 @@ that runs as your user on a machine with a view could use that view's token:
 |---|---|
 | `GET /fleet/v1/lists` | the lists there are |
 | `POST /fleet/v1/lists` `{profile, project, title}` | makes one |
+| `POST /fleet/v1/lists/take-over` `{files, areas, without, shown}` | what [taking over a try-out's list](#taking-over-a-try-outs-list) would do (`plan`) and its `digest`. Sent again with that as `shown`, it does just that; when the files or the list would give another plan by then it is refused (409) |
 | `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), whether its pooltime is new enough to (`sends_words`), and to run [checks](#checks) (`runs_checks`). `own_checks` are pooltime's four; what a stage's check last said stands in the request's `waiting` |
 | `POST /fleet/v1/lists/{id}` `{title, running, assistant}` | its title, whether its assistant works (`setting_up`, `on`, `paused`, `off`), and the session that is it |
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
@@ -3483,6 +3484,7 @@ restart or a second try adds nothing. What the agent couldn't send it sends late
 | `pressed` | an answer you gave in a view, on a board too, noted once the session has it. One that was refused leaves nothing, and its question stays open |
 | `typed` | what you typed or picked in a session or sent from a view, and the prompt you started a session with |
 | `relayed` | what a plugin, such as Slack's, passed on |
+| `imported` | came from [a try-out's files](#taking-over-a-try-outs-list) |
 | `start` | the first prompt of a session where it can't be told who started it, or of an automated one; also what reaches the server more than 7 days after it was typed |
 
 Never taken for yours: what another session or an assistant sent (`SendMessage`, `fleet_start`, `fleet_answer`), what
@@ -3590,6 +3592,30 @@ runs). It holds the fleet's token hashes too, so keep the copy as private.
 
 **A profile whose text must not be kept** gets no list: `claude-work` never, and those named in
 `[fleet.lists] refuse_profiles`. Naming one that has a list shuts that at once and deletes it after 7 days.
+
+### Taking over a try-out's list
+
+Before pooltime kept lists, a try-out of these assistants kept one in a folder of files (`list.json`, `messages.jsonl`, `questions.json`,
+`rules.json`, `history.jsonl`, `checks/`). `pooltime view take-over FOLDER` brings such a list here, into the one of the same profile and project or a new
+one. Run it in a terminal of your own, on a computer with a joined view: a Claude Code session can only ask what it would do.
+
+| Command | Does |
+|---|---|
+| `pooltime view take-over FOLDER --dry-run` | says what would come over, what is proposed and what is left out with the reason; changes nothing |
+| `pooltime view take-over FOLDER` | says the same, and does just that once you typed `yes` |
+| `… --area L3=merge` | gives a rule its [area](#how-much-an-assistant-decides), where the files don't tell |
+| `… --without NAME` | leaves a script out; its stage is proposed without a check |
+| `pooltime view take-over FOLDER --back` | deletes that list again with all that is on it, also what came since, after a typed `yes` |
+
+- **The files are only read.** So the way back is to let the try-out's assistant go on with them. While it still works on them only `--dry-run` goes.
+- **They are data, and no yes of yours.** Your words come with `source` `imported`, and `before` on each thing says how it was known there, what had
+  passed and by whom, and the notes. A stage that you had passed there passes nothing here, and an answer you gave there allows nothing: the assistant asks again. What a check had said counts as a
+  session's word, until the check here has looked. A request whose words no message has counts as the assistant's own finding.
+- **Scripts and rules are proposed**, for your yes on the list's page, and so are the stages, once you answered every script that they name: run the command again then. A stage whose
+  script you didn't approve is proposed without it. A script gets less here than there, only `request` and `links`: the plan names those that speak of more.
+- **Run it as often as you like.** What was taken once isn't taken again, also when the list has let go of it since, and nothing on the list is changed. What changed in the files since is named.
+- **Left out**, each time with the reason: what is over for longer than a list keeps it, questions still open in a session's dialog, rules you ended, decisions, the history but for the notes,
+  and pictures, of which the list has the paths. The levels start as everywhere, and nothing is switched on.
 
 ## Port tunnels
 

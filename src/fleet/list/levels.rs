@@ -614,7 +614,7 @@ pub struct Decide {
 }
 
 /// `text` as `what`, on one line, with nothing in it that the owner wouldn't see.
-fn seen(what: &str, text: &str, max: usize) -> Done<String> {
+pub(super) fn seen(what: &str, text: &str, max: usize) -> Done<String> {
     let hidden = |c: char| c.is_control() || crate::fleet::proto::hides(c);
     let one = short(what, text, max)?;
     match one.contains(hidden) {
@@ -1008,19 +1008,7 @@ impl Whole {
             (None, None, None, Some(c)) => self.check_change(c)?,
             _ => return refuse("propose one thing: `level`, `rule`, `stages` or `check`"),
         };
-        for (n, c) in &self.changes {
-            let same = same(&c.what, &what);
-            let stages = |w: &What| matches!(w, What::Stages { .. });
-            if c.open() && (same || stages(&c.what) && stages(&what)) {
-                return refuse(format!(
-                    "C{n} waits for them already: take it back with list_settle to propose another"
-                ));
-            }
-            let never = c.verdict.as_ref().is_some_and(|v| v.said == Said::Never);
-            if never && (same && !matches!(what, What::Level { .. }) || higher(&c.what, &what)) {
-                return refuse(format!("they don't want that proposed again (C{n})"));
-            }
-        }
+        self.is_new(&what)?;
         if matches!(what, What::Level { .. } | What::Rule { .. }) {
             let lately = |c: &&Change| {
                 let its = matches!(c.what, What::Level { .. } | What::Rule { .. });
@@ -1046,9 +1034,32 @@ impl Whole {
             settled: None,
             more: Map::new(),
         };
+        Ok(self.put_forward(change))
+    }
+
+    /// Refused while the same waits for the owner already, or when they never want it proposed again.
+    pub(super) fn is_new(&self, what: &What) -> Done {
+        for (n, c) in &self.changes {
+            let same = same(&c.what, what);
+            let stages = |w: &What| matches!(w, What::Stages { .. });
+            if c.open() && (same || stages(&c.what) && stages(what)) {
+                return refuse(format!(
+                    "C{n} waits for them already: take it back with list_settle to propose another"
+                ));
+            }
+            let never = c.verdict.as_ref().is_some_and(|v| v.said == Said::Never);
+            if never && (same && !matches!(what, What::Level { .. }) || higher(&c.what, what)) {
+                return refuse(format!("they don't want that proposed again (C{n})"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Lay `change` before the owner; its number.
+    pub(super) fn put_forward(&mut self, change: Change) -> u64 {
         self.last.change += 1;
         self.changes.insert(self.last.change, change);
-        Ok(self.last.change)
+        self.last.change
     }
 
     fn level_change(&self, l: &NewLevel) -> Done<What> {
@@ -1072,7 +1083,7 @@ impl Whole {
         })
     }
 
-    fn rule_change(&self, r: &NewRule) -> Done<What> {
+    pub(super) fn rule_change(&self, r: &NewRule) -> Done<What> {
         let area = area(&r.area)?;
         never_suggested(area)?;
         let text = seen("a rule", &r.text, MAX_LINE)?;
@@ -1104,7 +1115,7 @@ impl Whole {
         Ok((n, seen("`said`", quote, 2 * MAX_LINE)?))
     }
 
-    fn stages_change(&self, new: &[NewStage]) -> Done<What> {
+    pub(super) fn stages_change(&self, new: &[NewStage]) -> Done<What> {
         if new.is_empty() || new.len() > MAX_STAGES {
             return refuse(format!("there are 1 to {MAX_STAGES} stages"));
         }
@@ -1171,7 +1182,7 @@ impl Whole {
         }
     }
 
-    fn check_change(&self, c: &NewCheck) -> Done<What> {
+    pub(super) fn check_change(&self, c: &NewCheck) -> Done<What> {
         let script = c.script.trim_end();
         let plain = |c: char| matches!(c, '\n' | '\t') || (' '..='~').contains(&c);
         if some(script).is_none() || script.len() > MAX_SCRIPT || !script.chars().all(plain) {

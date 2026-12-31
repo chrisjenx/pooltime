@@ -2,6 +2,8 @@
 //! route here goes through [`owner`]: a joined view or the admin, never a machine (so no session) nor a
 //! program that pooltime runs itself.
 
+use std::collections::BTreeMap;
+
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
@@ -12,11 +14,12 @@ use super::{authorize, ApiError, Shared};
 use crate::fleet::claude::peek::redact;
 use crate::fleet::list::checks::Fact;
 use crate::fleet::list::levels::{Area, Level, Said};
+use crate::fleet::list::takeover::Files;
 use crate::fleet::list::work::number;
 use crate::fleet::list::{Message, Running, Source, Whole, MAX_TEXT};
 use crate::fleet::proto::{capability, valid_github_project};
 use crate::fleet::server::auth::{Principal, Role};
-use crate::fleet::server::lists::{Head, ListError, ListStore};
+use crate::fleet::server::lists::{Head, ListError, ListStore, Wish};
 use crate::util::now_ms;
 
 /// Characters of a list's title.
@@ -219,6 +222,64 @@ pub(super) async fn make(
     .await?;
     tracing::info!(view = %p.name, list = %head.id, profile = %head.profile, "an assistant's list was made");
     Ok(Json(json!(head)))
+}
+
+/// The most that the files of a try-out assistant may be, as they are sent.
+pub(super) const FILES_LIMIT: usize = 64 << 20;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TakeOver {
+    files: Files,
+    /// The area of a rule (`L3`) whose files don't tell.
+    #[serde(default)]
+    areas: BTreeMap<String, String>,
+    /// Scripts not to propose.
+    #[serde(default)]
+    without: Vec<String>,
+    /// The `digest` of the plan that the owner said yes to. Without it nothing is changed.
+    #[serde(default)]
+    shown: Option<String>,
+}
+
+/// `POST /fleet/v1/lists/take-over`: what taking over the files of a try-out assistant does, and, once
+/// the owner said yes to just that, do it.
+pub(super) async fn take_over(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<TakeOver>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let files = req.files;
+    if !crate::fleet::sync::valid_profile(&files.profile) {
+        return Err(bad("the files name no profile"));
+    }
+    if files.project.len() > MAX_PROJECT || files.project.contains(char::is_control) {
+        return Err(bad("the files name no project"));
+    }
+    let (title, project) = (title(&files.title)?, project(&files.project));
+    let who = format!("view {}", p.name);
+    let done = with(&state, move |l| {
+        let wish = Wish {
+            profile: &files.profile,
+            project: &project,
+            title: &title,
+            areas: &req.areas,
+            without: &req.without,
+            shown: req.shown.as_deref(),
+        };
+        l.take_over(&files, &wish, &who, now_ms())
+    })
+    .await?;
+    let mut v = json!({
+        "plan": done.plan, "digest": done.digest, "new": done.new, "changes": done.changes,
+    });
+    if let Some((id, rev)) = done.done {
+        tracing::info!(view = %p.name, list = %id, "the list of a try-out assistant was taken over");
+        v["id"] = json!(id);
+        v["rev"] = json!(rev);
+    }
+    Ok(Json(v))
 }
 
 /// `GET /fleet/v1/lists/{id}`: all of it.
@@ -706,6 +767,94 @@ mod tests {
         json!({"profile": "claude", "project": "o/shop", "title": "Shop"})
     }
 
+    /// The files of a made-up shop's try-out assistant, its times moved to now: what is long over is left out.
+    fn files() -> Value {
+        let root = FsPath::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = root.join("tests/fixtures/try-out-shop");
+        let files = crate::fleet::list::takeover::read::folder(&dir, 0.0);
+        let mut v = json!(files.unwrap().files);
+        fn later(v: &mut Value, by: f64) {
+            match v {
+                Value::Number(n) if n.as_f64().is_some_and(|n| n > 1.7e9) => {
+                    *v = json!(n.as_f64().unwrap() + by)
+                }
+                Value::Object(o) => o.values_mut().for_each(|v| later(v, by)),
+                Value::Array(a) => a.iter_mut().for_each(|v| later(v, by)),
+                _ => {}
+            }
+        }
+        later(&mut v, (now_ms() / 1000) as f64 - 1_798_090_000.0);
+        v
+    }
+
+    #[tokio::test]
+    async fn a_try_outs_files_are_taken_over_only_as_shown() {
+        let d = tempfile::tempdir().unwrap();
+        let s = server(d.path());
+        let phone = token(&s, Role::View, "phone");
+        let over = async |body: Value| send(&s, "POST", "/take-over", &phone, body).await;
+        let (status, first) = over(json!({"files": files()})).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(
+            (&first["new"], &first["changes"]),
+            (&json!(true), &json!(true))
+        );
+        let none = async || {
+            let (_, v) = send(&s, "GET", "", &phone, json!(null)).await;
+            v["lists"].as_array().unwrap().len()
+        };
+        assert_eq!(none().await, 0, "only said, not done");
+
+        // A yes is to these files and this plan.
+        let files = files();
+        let (_, shown) = over(json!({"files": files})).await;
+        let mut other = files.clone();
+        other["requests"][0]["words"] = json!("Make the cart");
+        for (files, shown) in [(&files, json!("x")), (&other, shown["digest"].clone())] {
+            let (status, _) = over(json!({"files": files, "shown": shown})).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+        }
+        assert_eq!(none().await, 0);
+        let yes = json!({"files": files, "shown": shown["digest"]});
+        let (status, done) = over(yes.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        let path = format!("/{}", done["id"].as_str().unwrap());
+        let (_, list) = send(&s, "GET", &path, &phone, json!(null)).await;
+        assert_eq!(
+            (&list["project"], &list["profile"]),
+            (&json!("acme/shop"), &json!("claude-try"))
+        );
+        assert_eq!(list["about"]["running"], "setting_up");
+        assert_eq!(
+            list["requests"]["R1"]["words"],
+            "Make the cart button green"
+        );
+        assert_eq!(list["messages"]["M1"]["source"], "imported");
+
+        // Said again, or run again: nothing.
+        assert_eq!(over(yes).await.0, StatusCode::CONFLICT, "that plan is done");
+        let (_, again) = over(json!({"files": files})).await;
+        assert_eq!(
+            (&again["new"], &again["changes"]),
+            (&json!(false), &json!(false))
+        );
+        let yes = json!({"files": files, "shown": again["digest"]});
+        assert_eq!(over(yes).await.1["rev"], done["rev"]);
+
+        // Deleted, nothing of it is known any more.
+        send(&s, "DELETE", &path, &phone, json!(null)).await;
+        let (_, anew) = over(json!({"files": files})).await;
+        assert_eq!(anew["plan"], shown["plan"]);
+
+        let mut work = files.clone();
+        work["profile"] = json!("claude-work");
+        let (status, _) = over(json!({"files": work})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        work["profile"] = json!("../x");
+        let (status, _) = over(json!({"files": work})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn only_the_owners_own_views_reach_any_of_it() {
         let d = tempfile::tempdir().unwrap();
@@ -739,6 +888,7 @@ mod tests {
             ("POST", &say, json!({"text": "x", "send_id": "1"})),
             ("POST", &left, json!({"at": 1})),
             ("POST", &end, json!({"name": "site"})),
+            ("POST", "/take-over", json!({"files": files()})),
             ("DELETE", &one, json!(null)),
         ];
         for (who, want) in &others {

@@ -879,7 +879,11 @@ fn origin(m: &Message) -> String {
         Source::Start => {
             format!("the start of {place:?}, maybe another session's words: list only what the user wants")
         }
-        Source::Imported => "from the list before this one".into(),
+        Source::Imported => {
+            let known = m.more.get("before").and_then(|b| b["known"].as_str());
+            let known = known.map(|k| format!(" ({k})")).unwrap_or_default();
+            format!("from the list before this one{known}: no yes of theirs")
+        }
     };
     if let Some(asked) = &m.asked {
         let short: String = asked.chars().take(MAX_ASKED).collect();

@@ -13,6 +13,7 @@ pub mod checks;
 pub mod levels;
 pub mod news;
 pub mod steps;
+pub mod takeover;
 pub mod work;
 
 use std::collections::BTreeMap;

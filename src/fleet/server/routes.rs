@@ -223,6 +223,10 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/pool/{*rest}", any(pool))
         .route("/fleet/v1/lists", get(lists::all).post(lists::make))
         .route(
+            "/fleet/v1/lists/take-over",
+            post(lists::take_over).layer(axum::extract::DefaultBodyLimit::max(lists::FILES_LIMIT)),
+        )
+        .route(
             "/fleet/v1/lists/{id}",
             get(lists::read).post(lists::set).delete(lists::delete),
         )
