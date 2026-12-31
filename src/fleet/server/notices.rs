@@ -558,7 +558,11 @@ impl Teller {
     /// Send `text` to `to`, starting it if it sleeps and the notice `wakes`. Whether it arrived, or
     /// may have: it is never sent twice.
     async fn tell(&self, state: &FleetState, to: &FleetSession, text: &str, wakes: bool) -> bool {
-        let still = || may_be_told(state, &to.info);
+        // Lists that can't be read just now take nothing back.
+        let still = || async {
+            let of_lists = super::lists::assistants(state).await;
+            of_lists.is_none_or(|l| !l.rests(&to.info))
+        };
         let sent = send(state, to, text, wakes, self.wait, still).await;
         if let Err(why) = &sent {
             tracing::debug!(session = %to.info.session_id, "a notice didn't arrive: {why}");
@@ -610,6 +614,7 @@ pub(super) async fn send<F: std::future::Future<Output = bool>>(
     let queued = (state.registry()).enqueue(&to.machine, command, Instant::now());
     let (id, mut answer) = queued.map_err(|e| e.to_string())?;
     let until = tokio::time::Instant::now() + wait;
+    let mut fetched = false;
     let answer = loop {
         let step = until.min(tokio::time::Instant::now() + ASK_EVERY);
         if let Ok(a) = tokio::time::timeout_at(step, &mut answer).await {
@@ -618,12 +623,12 @@ pub(super) async fn send<F: std::future::Future<Output = bool>>(
         if step == until {
             break None;
         }
-        if !still().await {
-            // Its machine has it already where it can't be taken back.
-            return match state.registry().cancel(&id) {
-                true => Err("it is not to go any more".into()),
-                false => Ok(()),
-            };
+        if !fetched && !still().await {
+            if state.registry().take_back(&id) {
+                return Err("it is not to go any more".into());
+            }
+            // Its machine has it: what it says of it counts.
+            fetched = true;
         }
     };
     match answer {

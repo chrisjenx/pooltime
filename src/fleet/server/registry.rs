@@ -2083,6 +2083,13 @@ impl Registry {
         e.in_flight.retain(|f| f.command.id != id);
         e.queue.len() < queued
     }
+
+    /// Forget command `id` if its machine hasn't fetched it. Else it goes on, and its answer still comes.
+    pub fn take_back(&mut self, id: &str) -> bool {
+        let waits = |e: &Entry| e.queue.iter().any(|q| q.id == id);
+        let its = self.pending.get(id).map(|p| &p.machine);
+        its.and_then(|m| self.machines.get(m)).is_some_and(waits) && self.cancel(id)
+    }
 }
 
 impl Registry {

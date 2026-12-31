@@ -548,6 +548,8 @@ struct Teller {
     stopped: Mutex<HashMap<String, u64>>,
     /// The assistants that had no process when they couldn't be told, by list; since when each has one.
     down: Mutex<HashMap<String, Option<u64>>>,
+    /// The lists looked at since the server started: what failed before that is in `down` no more.
+    met: Mutex<HashSet<String>>,
     /// The lists whose assistant is being told something.
     busy: Mutex<HashSet<String>>,
     wait: Duration,
@@ -638,6 +640,9 @@ impl Teller {
                 return;
             }
         };
+        if locked(&self.met).insert(id.clone()) && o.desk.failed > 0 {
+            locked(&self.down).insert(id.clone(), None);
+        }
         let up = match locked(&self.down).get_mut(&id) {
             Some(since) if to.info.status.is_some() => Some(*since.get_or_insert(now)),
             Some(since) => {

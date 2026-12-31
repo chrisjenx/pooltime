@@ -267,6 +267,33 @@ async fn a_pause_takes_back_what_no_machine_fetched_yet() {
     assert!(rig.hears(NOW + SECOND).await);
 }
 
+/// So that an old notice is not kept as told when it wasn't.
+#[tokio::test]
+async fn what_a_machine_fetched_before_a_pause_is_as_the_machine_says() {
+    let rig = Rig::new(Running::On);
+    let to = || rig.state.registry().listed("a1", Instant::now()).unwrap();
+    for ok in [true, false] {
+        let answers = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let fetched = rig.state.registry().take_commands("m1");
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let answer = match ok {
+                true => CommandResult {
+                    ok,
+                    ..Default::default()
+                },
+                false => CommandResult::err("it did not start"),
+            };
+            rig.state.complete("m1", &fetched[0].id, answer);
+        };
+        let still = || std::future::ready(false);
+        let s = to();
+        let sent = send(&rig.state, &s, "x", true, Duration::from_secs(10), still);
+        let (sent, ()) = tokio::join!(sent, answers);
+        assert_eq!(sent.is_ok(), ok, "{sent:?}");
+    }
+}
+
 #[tokio::test]
 async fn at_a_dialog_in_a_turn_or_on_its_way_it_isnt_disturbed() {
     let busy = session("a1", SessionState::Working, Some(SessionStatus::Busy));
@@ -454,6 +481,18 @@ async fn one_that_did_not_start_is_told_at_once_when_it_is_back_another_way() {
         rig.look(now + 16 * MINUTE, Takes::Yes).await;
         assert_eq!(rig.flag(), None);
     }
+    // Also where the server was started again meanwhile.
+    let mut rig = Rig::new(Running::On);
+    rig.report(gone());
+    rig.say(now);
+    for m in [1, 5, 9] {
+        rig.look(now + m * MINUTE, fails.clone()).await;
+    }
+    rig.teller = Arc::new(Teller::new(Duration::from_millis(200)));
+    rig.report(vec![idle("a1")]);
+    assert!(!rig.hears(now + 10 * MINUTE).await);
+    assert!(!rig.hears(now + 11 * MINUTE).await);
+    assert!(rig.hears(now + 11 * MINUTE + 5 * SECOND).await);
     // One that crashes again and again is not: it would be started without end.
     let rig = Rig::new(Running::On);
     rig.report(gone());
