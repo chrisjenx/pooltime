@@ -145,10 +145,12 @@ pub fn sessions(on: bool, state_dir: &Path) -> Vec<Check> {
     let Some(last) = Restart::load(state_dir) else {
         return lines;
     };
-    lines.push(Check::ok(format!(
-        "last restart: down at {}",
-        last.summary()
-    )));
+    if !last.only_woke() {
+        lines.push(Check::ok(format!(
+            "last restart: down at {}",
+            last.summary()
+        )));
+    }
     for r in last.sessions.iter().filter(|r| r.failed()) {
         lines.push(Check::warn(format!(
             "{} ({}) did not resume: {}",

@@ -7,12 +7,16 @@
 //! second power cut in the middle goes on from there. Then they go one by one, once the fleet
 //! server answers.
 //!
+//! While the machine is up it also starts a session that Claude Code put to sleep while a command of
+//! its own ran on, once that is over ([`ended`]).
+//!
 //! No session is started twice: a message goes the way of a reply, under the session's lock, and
 //! into the process it has if it has one by then. It is noted before it goes; when the agent ended
 //! in between, the session's conversation says whether it arrived.
 
 pub mod comes_back;
 pub mod due;
+pub mod ended;
 pub mod note;
 pub mod was;
 
@@ -28,6 +32,7 @@ use crate::fleet::claude::transcript::is_task_notification;
 use crate::fleet::claude::{actions::REPLY_QUEUED, board, lock, state};
 use crate::fleet::proto::{NotResumed, RestartResult, SessionInfo, SessionState};
 use crate::util::now_ms;
+use ended::Ended;
 use was::{Running, Was, What};
 
 /// What runs, in the agent's folder.
@@ -153,7 +158,11 @@ fn no(b: &bool) -> bool {
     !*b
 }
 
-/// One session after a restart.
+fn none(n: &usize) -> bool {
+    *n == 0
+}
+
+/// One session after a restart, or after Claude Code put it to sleep while it still waited.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Resume {
     pub session: String,
@@ -186,6 +195,10 @@ pub struct Resume {
     /// It was listed with a process since its last start.
     #[serde(default, skip_serializing_if = "no")]
     pub seen: bool,
+    /// How often in a row it was started because Claude Code had ended it while it waited for something
+    /// that ended with it, with nobody writing to it in between.
+    #[serde(default, skip_serializing_if = "none")]
+    pub rounds: usize,
     /// It ran for long enough after that, or came to its end.
     #[serde(default, skip_serializing_if = "no")]
     pub settled: bool,
@@ -202,6 +215,11 @@ impl Resume {
     /// It was started, and that has yet to prove itself.
     fn fresh(&self) -> bool {
         matches!(self.step, Step::Resumed | Step::Started) && !self.settled
+    }
+
+    /// Only its command had ended, and no process was cut off: nothing to tell of.
+    fn woken(&self) -> bool {
+        self.was.asleep.is_some() && !self.rebooted && !self.failed()
     }
 
     /// It had something to go on with, and didn't.
@@ -277,13 +295,14 @@ impl Restart {
 
     /// What the view and the app show of it (Unix ms `now`). `None`: nothing any more.
     pub fn result(&self, now: u64) -> Option<RestartResult> {
+        let all = || self.sessions.iter().filter(|r| !r.woken());
         // Sessions that were cut off later in this boot are news of their own.
         let news = |r: &&Resume| r.step != Step::Left || r.failed() || r.why == Some(Reason::Off);
-        let cut = self.sessions.iter().filter(news).map(|r| r.up).max();
+        let cut = all().filter(news).map(|r| r.up).max();
         let cut = cut.filter(|up| *up > self.up);
         let at = cut.unwrap_or(self.up);
         let rebooted = self.rebooted && cut.is_none();
-        let its = || self.sessions.iter().filter(|r| r.up >= at);
+        let its = || all().filter(|r| r.up >= at);
         if its().any(|r| r.why == Some(Reason::Off)) {
             // Not all were tried, and the owner knows why.
             return None;
@@ -303,7 +322,7 @@ impl Restart {
             resumed: its()
                 .filter(|r| matches!(r.step, Step::Resumed | Step::Started))
                 .count() as u32,
-            to_come: self.sessions.iter().filter(|r| r.open()).count() as u32,
+            to_come: all().filter(|r| r.open()).count() as u32,
             others: its().filter(rests).count() as u32,
             failed,
         };
@@ -313,10 +332,16 @@ impl Restart {
         (busy || (any && now.saturating_sub(at) < WELL_FOR)).then_some(out)
     }
 
+    /// No restart: all that was done is to wake sessions whose commands had ended.
+    pub fn only_woke(&self) -> bool {
+        !self.rebooted && self.sessions.iter().all(Resume::woken)
+    }
+
     /// `30 Dec 00:06:22, back at 30 Dec 00:13:06: 5 resumed, 1 started for its schedule, 3 left (2 idle,
     /// 1 stopped)`.
     pub fn summary(&self) -> String {
-        let count = |s: &[Step]| self.sessions.iter().filter(|r| s.contains(&r.step)).count();
+        let all = || self.sessions.iter().filter(|r| !r.woken());
+        let count = |s: &[Step]| all().filter(|r| s.contains(&r.step)).count();
         let mut parts = Vec::new();
         for (steps, words) in [
             (&[Step::Resumed][..], "resumed"),
@@ -330,7 +355,7 @@ impl Restart {
             }
         }
         let mut why: std::collections::BTreeMap<Reason, usize> = Default::default();
-        for r in self.sessions.iter().filter(|r| r.step == Step::Left) {
+        for r in all().filter(|r| r.step == Step::Left) {
             *why.entry(r.why.unwrap_or(Reason::Other)).or_default() += 1;
         }
         if !why.is_empty() {
@@ -583,6 +608,7 @@ impl Resumer {
                 running.sessions.insert(id.clone(), was.clone());
             }
         }
+        let mut wake = Vec::new();
         for s in sessions {
             let profile = of(s);
             let Some(p) = profiles
@@ -593,16 +619,41 @@ impl Resumer {
             };
             let job = state::read(&p.dir, &s.job_id);
             let Some(pid) = s.pid else {
-                // Ended just now, and not on purpose.
+                let stopped = job.as_ref().and_then(|j| j.state.as_deref()) == Some("stopped");
                 let had = inner.running.sessions.get(&s.session_id);
-                let cut = had.filter(|w| {
-                    let over = job.as_ref().and_then(|j| j.state.as_deref());
-                    over != Some("stopped") && now.saturating_sub(w.gone.unwrap_or(now)) < GONE_FOR
-                });
-                if let Some(w) = cut {
-                    let gone = w.gone.or(Some(now));
-                    let w = Was { gone, ..w.clone() };
-                    running.sessions.insert(s.session_id.clone(), w);
+                let Some(had) = had.filter(|_| !stopped) else {
+                    continue;
+                };
+                let known = inner.restart.iter().flat_map(|r| &r.sessions);
+                let known = known.into_iter().find(|r| r.session == s.session_id);
+                // One that is about to be started, or was given up, is left to that.
+                let free = known.is_none_or(|r| !r.open() && !r.failed());
+                let ended = match had.asleep {
+                    _ if had.what != What::Work || !free => Ended::Other,
+                    Some(at) if ended::waits(&p.dir, &s.job_id, at) => Ended::Waits(at),
+                    _ => ended::look(&p.dir, &s.job_id),
+                };
+                let gone = had.gone.unwrap_or(now);
+                let was = |gone: u64, asleep: Option<u64>| Was {
+                    gone: Some(gone),
+                    asleep,
+                    ..had.clone()
+                };
+                match ended {
+                    Ended::Waits(at) => {
+                        let id = s.session_id.clone();
+                        running.sessions.insert(id, was(at, Some(at)));
+                    }
+                    Ended::Due(at) => wake.push(wakes(s, was(at, Some(at)), at, known, &p.dir)),
+                    // It has to be told.
+                    Ended::Lost(at) => wake.push(wakes(s, was(at, None), at, known, &p.dir)),
+                    // Ended just now, and not on purpose as far as can be told. One that slept was stopped.
+                    Ended::Other if had.asleep.is_none() && now.saturating_sub(gone) < GONE_FOR => {
+                        running
+                            .sessions
+                            .insert(s.session_id.clone(), was(gone, None));
+                    }
+                    Ended::Other => {}
                 }
                 continue;
             };
@@ -615,9 +666,12 @@ impl Resumer {
                 what: was::now(s, job.as_ref()),
                 needs: s.needs.clone(),
                 gone: None,
+                asleep: None,
             };
             running.sessions.insert(s.session_id.clone(), was);
         }
+        // Before what runs is written without them.
+        self.wake(&mut inner, wake, now);
         let same = running.sessions == inner.running.sessions && running.boot == inner.running.boot;
         let beat = now.saturating_sub(inner.written) >= self.timing.beat.as_millis() as u64;
         inner.running = running;
@@ -625,7 +679,7 @@ impl Resumer {
             inner.written = now;
             write(&self.dir.join(RUNNING), &inner.running);
         }
-        self.check(&mut inner, &failed);
+        self.check(&mut inner, profiles, &failed);
     }
 
     /// Decide what becomes of each session that ran before. `false`: not yet, as a profile with one of them
@@ -692,9 +746,30 @@ impl Resumer {
         true
     }
 
+    /// Start `wake` as sessions are started after a restart.
+    fn wake(&self, inner: &mut Inner, wake: Vec<Resume>, now: u64) {
+        if wake.is_empty() {
+            return;
+        }
+        let restart = inner.restart.get_or_insert_with(|| Restart {
+            boot: self.boot.clone(),
+            at: now,
+            rebooted: false,
+            down: now,
+            up: now,
+            sessions: Vec::new(),
+        });
+        for r in wake {
+            tracing::info!(session = %r.session, told = r.was.asleep.is_none(), rounds = r.rounds, "Claude Code had ended a session that still waited for something");
+            restart.sessions.retain(|o| o.session != r.session);
+            restart.sessions.push(r);
+        }
+        self.save(inner);
+    }
+
     /// Of the sessions resumed: those that ran for long enough worked, and one whose process is gone
     /// again is tried again. One that hadn't gone on and runs by now did after all.
-    fn check(&self, inner: &mut Inner, failed: &[String]) {
+    fn check(&self, inner: &mut Inner, profiles: &ProfileSet, failed: &[String]) {
         let now = now_ms();
         let Inner {
             restart,
@@ -734,8 +809,14 @@ impl Resumer {
                 gone.remove(&r.session);
                 return true;
             }
+            // Until it has gone on, it is as it was before its start: `done`, say.
+            let last = running.sessions.get(&r.session);
+            let went_on = |r: &Resume| took_up(r, last.unwrap_or(&r.was), &self.machine, profiles);
             let over = match row {
-                None | Some((_, SessionState::Stopped | SessionState::Done)) => true,
+                None | Some((_, SessionState::Stopped)) => true,
+                // It sleeps while something of its own runs on.
+                Some((None, _)) if last.is_some_and(|w| w.asleep.is_some()) => true,
+                Some((_, SessionState::Done)) if went_on(r) => true,
                 Some((Some(_), _)) => {
                     gone.remove(&r.session);
                     if !r.seen {
@@ -751,15 +832,22 @@ impl Resumer {
                     }
                     gone.remove(&r.session);
                     changed = true;
-                    if let Some(w) = running.sessions.get(&r.session) {
+                    let (since, on) = (r.tries.last().copied().unwrap_or(r.up), went_on(r));
+                    if let Some(w) = last {
                         r.armed = w.gone.or(Some(now));
-                        r.was = Was {
-                            gone: None,
-                            ..w.clone()
-                        };
+                        // One that ended before it had read its message is still at what it was at.
+                        if on || !w.what.rests() {
+                            r.was = Was {
+                                gone: None,
+                                ..w.clone()
+                            };
+                        }
                     }
                     let rests = r.was.what.rests() || r.was.what.asks();
-                    if r.seen && rests {
+                    let dir = profiles.get(&r.was.profile).map(|p| p.dir.as_path());
+                    if dir.is_some_and(|d| ended::stopped(d, &r.was.job, since)) {
+                        r.end(Step::Left, Reason::Stopped);
+                    } else if on && r.seen && rests {
                         // It had done what it was started for, and ended as sessions do.
                         r.settled = true;
                     } else if r.tries.len() >= TRIES {
@@ -860,6 +948,12 @@ impl Resumer {
             let there = dir.join("jobs").join(&job).is_dir();
             (there, state::read(&dir, &job))
         });
+        // Whoever stopped it since its command ended has the last word.
+        let (dir, at, was) = (p.dir.clone(), r.up, r.was.clone());
+        let stopped = move || was.asleep.is_some() && ended::stopped(&dir, &was.job, at);
+        if tokio::task::spawn_blocking(stopped).await.ok()? {
+            return left(r, Reason::Stopped);
+        }
         match file.await.ok()? {
             (false, _) => return left(r, Reason::Removed),
             (true, None) => return left(r, Reason::Damaged),
@@ -935,8 +1029,10 @@ impl Resumer {
         if !again.is_ok_and(|(_, now)| now == running) {
             return later(r, Reason::Later, None);
         }
-        // Its schedules come back with it; there is nothing to say.
-        let silent = seen.told || (r.was.what == What::Schedule && !seen.missed);
+        // Its schedules come back with it, and Claude Code tells it of a command that ended while it slept;
+        // there is nothing to say.
+        let theirs = r.was.what == What::Schedule || (r.was.asleep.is_some() && !r.rebooted);
+        let silent = seen.told || (theirs && !seen.missed);
         self.claim(&mut r);
         let done = match (silent, running) {
             (true, true) => Ok(()),
@@ -1249,7 +1345,13 @@ fn find(
         match was.gone {
             // Seen to end while the machine was up: sessions do.
             Some(_) if !now.rebooted => continue,
-            Some(at) if before.at.saturating_sub(at) >= GONE_FOR => continue,
+            Some(at) if was.asleep.is_none() && before.at.saturating_sub(at) >= GONE_FOR => {
+                continue
+            }
+            // Put to sleep while the agent was away: [`Resumer::look`] sees to it.
+            None if !now.rebooted && was.what == What::Work && put_to_sleep(was, profiles) => {
+                continue
+            }
             // It only waited to be asked something else.
             _ if !now.rebooted && was.what == What::Asked => continue,
             _ => {}
@@ -1308,6 +1410,46 @@ fn find(
         all.push(f);
     }
     all
+}
+
+/// Whether Claude Code itself ended its process.
+fn put_to_sleep(was: &Was, profiles: &ProfileSet) -> bool {
+    let p = profiles.get(&was.profile);
+    p.is_some_and(|p| ended::by_itself(p.dir.as_path(), &was.job).is_some())
+}
+
+/// The start of a session that Claude Code ended at `at` while it waited, by what is `known` of its last
+/// one. Without `asleep` in `was` it waited for something that ended with it. That can come again an hour
+/// after each start, so it has an end, too.
+fn wakes(s: &SessionInfo, was: Was, at: u64, known: Option<&Resume>, dir: &Path) -> Resume {
+    let lost = was.asleep.is_none();
+    let before = known.filter(|_| lost).and_then(|r| {
+        let last = *r.tries.last()?;
+        let said = transcript_of(dir, &was.job, &s.session_id);
+        let spoken = said.is_some_and(|t| talk(&t, last, last).spoken);
+        (!spoken).then_some(r.rounds)
+    });
+    let mut r = Resume {
+        session: s.session_id.clone(),
+        was: Was { gone: None, ..was },
+        down: at,
+        up: now_ms(),
+        rebooted: false,
+        step: Step::Waiting,
+        why: None,
+        detail: None,
+        tries: Vec::new(),
+        heard: false,
+        armed: None,
+        seen: false,
+        rounds: before.unwrap_or(0) + usize::from(lost),
+        settled: false,
+        later: None,
+    };
+    if r.rounds > TRIES {
+        r.end(Step::GaveUp, Reason::Ended);
+    }
+    r
 }
 
 /// Whether a session has gone on since its last start, by its conversation. Its process is there, and
@@ -1370,6 +1512,7 @@ fn judge(f: Found, listed: bool) -> Resume {
         heard: false,
         armed: None,
         seen: false,
+        rounds: 0,
         settled: false,
         later: None,
     };
