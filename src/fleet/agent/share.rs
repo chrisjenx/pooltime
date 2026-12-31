@@ -64,10 +64,10 @@ machine you run on. Your worktree is the only place to show files from: make or 
 exists, and link each file by its full path: `[Home screen](/full/path/home.png)`. Never copy it
 to their laptop, link a folder or a path on another machine, or use `open` or a local server. Only
 these open in both: pictures (`png`, `jpg`, `gif`, `webp`, `svg`), `pdf`, `md`, text and code,
-`mp4`, `mp3`, `m4a`, and `html` that works without scripts or the web; 25 MB at most. Convert
-anything else. For more than a few pictures, link one `html` page that shows them (its files
-beside it: 40 at most, 5 MB each, 12 MB in all). Links die with the worktree: also save what
-should last (above).
+`mp4`, `mp3`, `m4a`, and `html` that works without scripts or the web; 25 MB at most. The phone app
+also installs an `apk` of pooltime signed like the one it runs (200 MB). Convert anything else. For
+more than a few pictures, link one `html` page that shows them (its files beside it: 40 at most, 5
+MB each, 12 MB in all). Links die with the worktree: also save what should last (above).
 
 **Keys.** Don't expect personal keys here (SSH keys, Keychain, `.env`) and never copy them between
 machines. `pooltime secrets list [<collection>]` shows what exists;
@@ -146,6 +146,8 @@ const FLEET_RULE_MARKER: &str = ".pooltime-fleet-rule";
 /// sha256 of earlier [`FLEET_RULE_TEXT`]s: a copy still holding one is pooltime's to update.
 /// Add the old text's hash here whenever the text changes.
 const FLEET_RULE_PAST: &[&str] = &[
+    // Before it said that the phone app installs its own update from a link.
+    "36a1af52aad0876b2f0a8ead6c297e590fe5176296fbb85561da101cf46dcba0",
     // Before the line on what a move carries from outside the worktree.
     "19ea0c71103905a4dbe0fcdd346faafd41191b539aa9b17b6d8269eefcc0195d",
     // Before the rule was rewritten for lasting work, sessions, headless tools and cleanup.
@@ -1170,7 +1172,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "36a1af52aad0876b2f0a8ead6c297e590fe5176296fbb85561da101cf46dcba0"
+            "2afd0331e65eb56869cacd38357fd92c0e6c2362a95c096cd3994ab5eda3bb9d"
         );
     }
 

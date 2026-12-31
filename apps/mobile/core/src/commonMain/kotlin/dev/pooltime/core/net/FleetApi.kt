@@ -72,9 +72,10 @@ import kotlinx.serialization.json.put
 
 /**
  * A file from a machine, and where it really is when the agent found it elsewhere than asked. When
- * only another machine had it, [machine] and the [session] there that it was read for.
+ * only another machine had it, [machine] and the [session] there that it was read for. [size] is the
+ * whole file's when a part of it was asked for (null: an older agent sent the whole file).
  */
-class FetchedFile(val bytes: ByteArray, val at: String?, val machine: String? = null, val session: String? = null)
+class FetchedFile(val bytes: ByteArray, val at: String?, val machine: String? = null, val session: String? = null, val size: Long? = null)
 
 /** The fleet server's HTTP API as a view uses it (`src/fleet/view/client.rs`). */
 class FleetApi(
@@ -222,11 +223,14 @@ class FleetApi(
     /**
      * [file], and where the file really is when the agent found it elsewhere than [path] (a name in
      * the session's folder that the session wrote in another one, or on another machine); older servers never say.
+     * With [offset] and [len], only that part of it, and [FetchedFile.size]: APKs, videos and pictures
+     * may be larger in parts than whole.
      */
-    suspend fun fileAt(machine: String, path: String, session: String = ""): FetchedFile = call {
+    suspend fun fileAt(machine: String, path: String, session: String = "", offset: Long? = null, len: Long? = null): FetchedFile = call {
         var tries = 0
         var resp: HttpResponse
-        val query = "path=${path.encodeURLParameter()}" + if (session.isEmpty()) "" else "&session=${session.encodeURLParameter()}"
+        val query = "path=${path.encodeURLParameter()}" + (if (session.isEmpty()) "" else "&session=${session.encodeURLParameter()}") +
+            (offset?.let { "&offset=$it&len=${len ?: 0}" } ?: "")
         while (true) {
             resp = http.request {
                 fleet(HttpMethod.Get, "/files/${seg(machine)}?$query")
@@ -239,7 +243,7 @@ class FleetApi(
         }
         val ok = checked(resp)
         fun said(header: String) = ok.headers[header]?.let { runCatching { it.decodeURLPart() }.getOrNull() }?.takeIf { it.isNotBlank() }
-        FetchedFile(ok.readRawBytes(), said(FILE_PATH_HEADER), said(FILE_MACHINE_HEADER), said(FILE_SESSION_HEADER))
+        FetchedFile(ok.readRawBytes(), said(FILE_PATH_HEADER), said(FILE_MACHINE_HEADER), said(FILE_SESSION_HEADER), ok.headers[FILE_SIZE_HEADER]?.toLongOrNull())
     }
 
     suspend fun dispatch(
@@ -695,6 +699,9 @@ class FleetApi(
         /** On a file, the machine it came from when the one asked doesn't have it (percent-encoded). */
         const val FILE_MACHINE_HEADER = "x-pooltime-machine"
         const val FILE_SESSION_HEADER = "x-pooltime-session"
+
+        /** On a part of a file, the whole file's size. */
+        const val FILE_SIZE_HEADER = "x-pooltime-size"
         const val TUNNEL_PING = 20_000L
 
         /** The websocket URL of an `https://` (or `http://`) one. */

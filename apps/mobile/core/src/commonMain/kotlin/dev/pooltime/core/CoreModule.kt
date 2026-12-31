@@ -72,6 +72,9 @@ val coreModule: Module = module {
     single { dev.pooltime.core.upload.Uploads(get(), { get<ConnectionRepository>().api() }, get()) }
     viewModel { (id: String) -> SessionDetailViewModel(id, get(), get(), get(), getOrNull(), get(), uploads = getOrNull(), outbox = get(), news = getOrNull()) }
     viewModel { (machine: String, path: String, session: String) -> FileViewerViewModel(machine, path, get(), session, getOrNull(), getOrNull()) }
+    // An APK's download goes on when its screen is left (Android only: it needs AppPackages).
+    single { dev.pooltime.core.update.AppDownloads(get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
+    viewModel { p -> dev.pooltime.core.vm.AppFileViewModel(p[0], p[1], p[2], p.values.getOrNull(3) as String?, get()) }
     // A session's board: answers outlive the screen (one still held goes when it is left), and are
     // kept with the drafts, on the main thread like them.
     single {

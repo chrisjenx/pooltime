@@ -14,7 +14,7 @@ use crate::fleet::claude::jobfiles::job_path;
 /// The largest file sent back whole.
 pub const MAX_FILE: u64 = 25 << 20;
 /// The largest file sent back in parts ([`Span`]): a video, recording or picture a
-/// browser shows. Only for those types ([`SPAN_EXT`]);
+/// browser shows. Only for those types ([`SPAN_EXT`]); an Android app has [`MAX_APK`], and
 /// any other file read in parts is held to [`MAX_FILE`].
 pub const MAX_SPANNED_FILE: u64 = 8 << 30;
 /// The types a file may be up to [`MAX_SPANNED_FILE`] for, in parts: audio, video and pictures.
@@ -23,6 +23,9 @@ const SPAN_EXT: &[&str] = &[
     "oga", "opus", "weba", "png", "jpg", "jpeg", "gif", "webp", "avif", "heic", "heif", "tif",
     "tiff", "bmp",
 ];
+/// The largest Android app (`apk`) sent back in parts, for the phone app to install: a debug build
+/// is about 50 MiB, and one with every architecture's libraries a few times that.
+pub const MAX_APK: u64 = 200 << 20;
 /// The most bytes one part of a file holds.
 pub const MAX_SPAN: u64 = 8 << 20;
 
@@ -1379,7 +1382,7 @@ fn read_with(
 }
 
 /// [`read_with`], of the whole file (at most [`MAX_FILE`]) or of a `span` of it (a file of at
-/// most [`MAX_SPANNED_FILE`]); also the file's size.
+/// most [`MAX_SPANNED_FILE`], by its type); also the file's size.
 fn read_span_with(
     roots: &[PathBuf],
     path: &str,
@@ -1392,11 +1395,11 @@ fn read_span_with(
 
     const ROOTS: &str = "this machine's repos, temp folders or session job folders";
     let given = expand_tilde(path, home);
-    let media = |p: &Path| SPAN_EXT.contains(&ext_of(p).as_str());
-    let limit = if span.is_some() && media(&given) {
-        MAX_SPANNED_FILE
-    } else {
-        MAX_FILE
+    let limit_of = |p: &Path| match ext_of(p).as_str() {
+        _ if span.is_none() => MAX_FILE,
+        "apk" => MAX_APK,
+        ext if SPAN_EXT.contains(&ext) => MAX_SPANNED_FILE,
+        _ => MAX_FILE,
     };
     let too_big = |len: u64, limit: u64| {
         format!(
@@ -1456,7 +1459,7 @@ fn read_span_with(
         return Err(format!("{path} is not a file"));
     }
     // What the file really is decides too (a `clip.mp4` that links to a large `dump.sql`).
-    let limit = if media(&real) { limit } else { MAX_FILE };
+    let limit = limit_of(&given).min(limit_of(&real));
     if meta.len() > limit {
         return Err(too_big(meta.len(), limit));
     }
@@ -2888,6 +2891,18 @@ mod tests {
             10,
             "a small file of any type in parts"
         );
+        // An Android app has a limit of its own, in parts only.
+        let app = root.join("app.APK");
+        let f = std::fs::File::create(&app).unwrap();
+        f.set_len(MAX_APK).unwrap();
+        assert_eq!(part(&app, MAX_APK - 3, 9).unwrap(), (vec![0; 3], MAX_APK));
+        assert!(read(&roots, &s(&app)).is_err());
+        std::os::unix::fs::symlink(&app, root.join("app.mp4")).unwrap();
+        f.set_len(MAX_APK + 1).unwrap();
+        for name in ["app.APK", "app.mp4"] {
+            let err = part(&root.join(name), 0, 0).unwrap_err();
+            assert!(err.contains("the limit is 200 MiB"), "{name}: {err}");
+        }
         std::fs::write(root.join(".env"), b"SECRET=1").unwrap();
         assert!(part(&root.join(".env"), 0, 4).is_err());
         assert!(part(&d.path().join("elsewhere.mp3"), 0, 4).is_err());

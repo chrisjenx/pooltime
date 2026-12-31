@@ -40,9 +40,9 @@ import platform.darwin.dispatch_async
 import platform.darwin.dispatch_get_main_queue
 
 @OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
-private fun ByteArray.toNSData(): NSData = usePinned { NSData.create(bytes = it.addressOf(0), length = size.toULong()) }
+internal fun ByteArray.toNSData(): NSData = if (isEmpty()) NSData() else usePinned { NSData.create(bytes = it.addressOf(0), length = size.toULong()) }
 
-private fun topController(): UIViewController? {
+internal fun topController(): UIViewController? {
     var vc = UIApplication.sharedApplication.keyWindow?.rootViewController
     while (vc?.presentedViewController != null) vc = vc.presentedViewController
     return vc

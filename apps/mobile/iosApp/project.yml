@@ -9,7 +9,8 @@ options:
     iOS: "17.0"
 settings:
   base:
-    MARKETING_VERSION: "0.1.0"
+    # A stand-in: the "Version" step below writes the release's into the built app.
+    MARKETING_VERSION: "0.0.0"
     CURRENT_PROJECT_VERSION: "1"
 targets:
   iosApp:
@@ -72,6 +73,22 @@ targets:
           fi
           cd "$SRCROOT/.."
           ./gradlew :ui:embedAndSignAppleFrameworkForXcode
+    postBuildScripts:
+      - name: Version
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - $(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)
+        script: |
+          # The release the app is built from (the workspace's Cargo.toml) and the commit, as on Android.
+          cd "$SRCROOT/../../.."
+          V=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml | head -1)
+          [ -n "$V" ] || { echo "error: no version in Cargo.toml"; exit 1; }
+          C=$(git rev-parse --short=7 HEAD 2>/dev/null || true)
+          [ -z "$C" ] || [ -z "$(git status --porcelain --untracked-files=no)" ] || C="$C+"
+          P="$TARGET_BUILD_DIR/$INFOPLIST_PATH"
+          plutil -replace CFBundleShortVersionString -string "$V" "$P"
+          plutil -replace CFBundleVersion -string "$V" "$P"
+          plutil -replace PooltimeCommit -string "$C" "$P"
   iosAppUITests:
     type: bundle.ui-testing
     platform: iOS

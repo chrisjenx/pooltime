@@ -192,13 +192,33 @@ the player goes; copies no player shows are evicted to keep the folder under 80 
 is emptied at start and when the phone leaves the fleet. A file with no extension is recognised by
 its first bytes (PNG, JPEG, GIF, WebP, PDF, MP4/MOV/M4A, WebM, WAV, Ogg, FLAC, MP3). A file over the
 agent's 25 MiB cap says so: "Too large to open on the phone (31 MB, limit 25 MB)". PDF, markdown
-and code show as themselves; design files and other binaries get a card with Open with… and
-Share. A 429 from a proxy's rate limit is retried after the wait it asks for (up to a minute;
+and code show as themselves; design files and other binaries get a card with **Save to Downloads**,
+Open with… and Share. Every file can be saved from the ⋮ menu too: to the phone's Downloads on
+Android (before Android 10 you pick the folder), to a folder you pick in Files on iOS. A 429 from a proxy's rate limit is retried after the wait it asks for (up to a minute;
 seconds or a date).
 
 A session opens on the copy of its conversation kept from last time (its newest 150 entries, up to
 30 sessions), stored unencrypted in the app's private cache like the session list, and removed
 with the copies of files handed to other apps when the phone leaves the fleet.
+
+## Updating the Android app from a chat
+
+Ask a session to build the app and link the APK. Tapping the link shows its size; **Download and
+install** downloads it (up to 200 MiB, in parts; it goes on when you leave the screen, and a cut
+download goes on where it stopped) and opens Android's own installer, which always asks. The first
+time, Android also wants **Allow from this source** switched on for pooltime: the app says so and
+opens that setting. You stay joined. The session's machine needs a pooltime that sends APKs over
+25 MiB. Google Play Protect may offer to scan an app it hasn't seen (**More
+details**, **Install without scanning** goes on without); that is Google's screen.
+
+Before anything is offered for installing, the app checks the downloaded file: it must be pooltime,
+signed with the same key as the app that runs, and not older. Anything else is refused with the
+reason, and Android checks the same again. So build on a machine with the same signing key as the
+installed app: a debug build is signed with that machine's `~/.android/debug.keystore`.
+
+The app's version is the release it is built from and the commit, `1.86.0 (b24ce4b)`, with a `+`
+when it was built with uncommitted changes; Settings shows it at the end. Both come from
+the workspace's `Cargo.toml` and git at build time, on iOS too. iOS can't install apps this way.
 
 ## Large screens and foldables
 
