@@ -1505,6 +1505,7 @@ impl Registry {
                         profiles: e.report.profiles.clone(),
                         role: e.report.role,
                         location: e.report.location,
+                        utc_offset: e.report.utc_offset,
                         ..MachineReport::default()
                     },
                 }
@@ -1532,6 +1533,7 @@ impl Registry {
                 p.id.hash(&mut h);
             }
             e.report.capabilities.hash(&mut h);
+            e.report.utc_offset.hash(&mut h);
         }
         h.finish()
     }
@@ -1755,6 +1757,18 @@ impl Registry {
     /// `machine`'s location, as its agent last reported it.
     pub fn location(&self, machine: &str) -> Option<crate::fleet::proto::MachineLocation> {
         self.machines.get(machine).and_then(|e| e.report.location)
+    }
+
+    /// How far the owner's time is from UTC, in seconds, by the machine they work at (`local`): the one
+    /// heard from last, also while it is away. `None`: none has said.
+    pub fn owner_offset(&self) -> Option<i32> {
+        let local = Some(crate::fleet::proto::MachineLocation::Local);
+        let theirs = self
+            .machines
+            .values()
+            .filter(|e| e.report.location == local);
+        let said = theirs.filter_map(|e| Some((e.seen_ms, e.report.utc_offset?)));
+        said.max_by_key(|(at, _)| *at).map(|(_, o)| o)
     }
 
     /// Whether a view may open an attach stream to `machine`: it is online and its agent opens

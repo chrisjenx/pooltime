@@ -356,6 +356,14 @@ impl CronTracker {
         self.loops || !self.live.is_empty()
     }
 
+    /// When a repeating one is to run next after `last`, the time of the last sign of it. Not one kept in the
+    /// project's file: another session there may run that.
+    pub fn next_run(&self, last: u64) -> Option<u64> {
+        let its = self.live.iter().filter(|c| c.recurring && !c.durable);
+        its.filter_map(|c| super::cron::next_slot(&c.cron, last))
+            .min()
+    }
+
     /// The live crons, oldest first.
     pub fn live_jobs(&self) -> Vec<LiveCron> {
         self.live.clone()

@@ -10,6 +10,7 @@
 //! leaves as it is.
 
 pub mod news;
+pub mod steps;
 pub mod work;
 
 use std::collections::BTreeMap;

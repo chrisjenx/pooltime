@@ -10,10 +10,7 @@ use serde_json::Value;
 use crate::fleet::agent::moves::conversation::Ids;
 use crate::fleet::agent::moves::{crons, source};
 use crate::fleet::claude::activity::LiveCron;
-
-const MINUTE: u64 = 60_000;
-/// How far back a slot is looked for.
-const FAR: u64 = 40 * 24 * 60 * MINUTE;
+use crate::fleet::claude::cron::last_slot;
 
 /// A schedule whose time passed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,67 +21,6 @@ pub struct Missed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cron: Option<String>,
     pub prompt: String,
-}
-
-/// One field of a cron expression: the values it takes, or `None` when it can't be read.
-fn field(text: &str, low: u32, high: u32) -> Option<Vec<u32>> {
-    let mut all = Vec::new();
-    for part in text.split(',') {
-        let (range, step) = match part.split_once('/') {
-            Some((r, s)) => (r, s.parse::<u32>().ok().filter(|s| *s > 0)?),
-            None => (part, 1),
-        };
-        let (from, to) = match range.split_once('-') {
-            _ if range == "*" => (low, high),
-            Some((a, b)) => (a.parse().ok()?, b.parse().ok()?),
-            None => {
-                let one = range.parse().ok()?;
-                // `5/15` runs on from 5.
-                (one, if part.contains('/') { high } else { one })
-            }
-        };
-        if from < low || to > high || from > to {
-            return None;
-        }
-        all.extend((from..=to).step_by(step as usize));
-    }
-    Some(all)
-}
-
-/// The latest slot of the five-field cron `expr`, in local time, after `from` and up to `to`.
-pub fn last_slot(expr: &str, from: u64, to: u64) -> Option<u64> {
-    let f: Vec<&str> = expr.split_whitespace().collect();
-    let [minute, hour, day, month, weekday] = f[..] else {
-        return None;
-    };
-    let any_day = day.starts_with('*');
-    let any_weekday = weekday.starts_with('*');
-    let (minutes, hours) = (field(minute, 0, 59)?, field(hour, 0, 23)?);
-    let (days, months) = (field(day, 1, 31)?, field(month, 1, 12)?);
-    // Both 0 and 7 are Sunday.
-    let weekdays: Vec<u32> = field(weekday, 0, 7)?.iter().map(|d| d % 7).collect();
-    let mut at = to / MINUTE * MINUTE;
-    let first = from.max(to.saturating_sub(FAR));
-    while at > first {
-        let utc = time::OffsetDateTime::from_unix_timestamp((at / 1000) as i64).ok()?;
-        let t = utc.to_offset(crate::analytics::local_offset(utc));
-        let on_day = days.contains(&u32::from(t.day()));
-        let on_weekday = weekdays.contains(&u32::from(t.weekday().number_days_from_sunday()));
-        // As cron does: with both given, either will do.
-        let today = match (any_day, any_weekday) {
-            (false, false) => on_day || on_weekday,
-            _ => on_day && on_weekday,
-        };
-        if today
-            && minutes.contains(&u32::from(t.minute()))
-            && hours.contains(&u32::from(t.hour()))
-            && months.contains(&u32::from(u8::from(t.month())))
-        {
-            return Some(at);
-        }
-        at -= MINUTE;
-    }
-    None
 }
 
 /// When a schedule kept in the session was made, first due and runs out, as Claude Code answered.

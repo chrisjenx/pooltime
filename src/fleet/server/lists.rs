@@ -6,7 +6,7 @@ mod heard;
 pub(super) mod news;
 
 pub use heard::{Deed, Pressed, Speaker, Told};
-pub(super) use news::assistants;
+pub(super) use news::{assistants, at_work};
 
 use std::collections::BTreeMap;
 use std::path::Path;

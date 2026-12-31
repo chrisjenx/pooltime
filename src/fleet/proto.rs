@@ -923,6 +923,10 @@ pub struct SessionInfo {
     /// When it last was, in Unix milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compacted_at: Option<u64>,
+    /// When its repeating schedule is to run next, counted from what it wrote last (Unix ms): one long past
+    /// is a run that didn't happen, whatever kept it. `None`: it has none, or an older agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runs_at: Option<u64>,
     /// What it is for: the request on an assistant's list that names it. The server's to say: what an
     /// agent reports here is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1048,6 +1052,7 @@ impl Default for SessionInfo {
             scheduled: None,
             compacted: 0,
             compacted_at: None,
+            runs_at: None,
             job: None,
             pid: None,
             background: Default::default(),
@@ -1447,6 +1452,9 @@ pub struct MachineReport {
     /// machines that never set it: remote.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<MachineLocation>,
+    /// How far its local time is from UTC, in seconds. `None` from older agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utc_offset: Option<i32>,
     /// Project weight units the machine carries before it counts as full (a heavy project is
     /// 3, a medium one 2, a light one 1). `None` from older agents: `max_sessions` is used.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4348,6 +4356,7 @@ mod tests {
             profiles: vec![],
             role: Some(MachineRole::Light),
             location: Some(MachineLocation::Local),
+            utc_offset: Some(-12_600),
             capacity: Some(5),
             repos: vec![Repo {
                 name: "app".into(),

@@ -6,7 +6,8 @@ use super::*;
 use crate::config::ListsCfg;
 
 use crate::fleet::proto::{
-    capability, Activity, Command, CommandResult, MachineReport, PeerEntry, PEER_ASLEEP,
+    capability, Activity, Command, CommandResult, MachineLocation, MachineReport, PeerEntry,
+    PEER_ASLEEP,
 };
 use crate::fleet::server::auth::FleetAuth;
 use crate::fleet::server::Settings;
@@ -182,6 +183,9 @@ fn report(st: &FleetState, sessions: &[SessionInfo]) {
         .map(Into::into)
         .to_vec(),
         sessions: sessions.to_vec(),
+        // Where the owner works, in UTC: `NOW` is 8 in the morning.
+        location: Some(MachineLocation::Local),
+        utc_offset: Some(0),
         ..Default::default()
     };
     st.registry().report("m1", r, Instant::now());
@@ -799,5 +803,222 @@ async fn an_open_request_on_one_list_goes_before_a_closed_one_on_another() {
             lists.change(&id, ("x", "y"), NOW, put).unwrap();
         }
         assert_eq!(lists.jobs().unwrap()["w1"].title, "open");
+    }
+}
+
+/// An open request that nobody is on, with `next` as its next step.
+fn stands(rig: &Rig, next: serde_json::Value) -> u64 {
+    let r =
+        json!({"title": "Coupon <twice>", "words": "a secret wish", "asked_at": 1, "next": next});
+    let mut n = 0;
+    rig.change(|_, l| {
+        l.last.request += 1;
+        n = l.last.request;
+        l.requests.insert(n, serde_json::from_value(r).unwrap());
+    });
+    n
+}
+
+fn next_step(rig: &Rig, n: u64, next: serde_json::Value) {
+    rig.change(|_, l| {
+        l.requests.get_mut(&n).unwrap().next = serde_json::from_value(next).unwrap();
+    });
+}
+
+/// "Done when" of following up: what is due wakes the assistant, again until it moved, and by day.
+#[tokio::test]
+async fn a_due_request_wakes_the_assistant_until_it_moved_and_not_at_night() {
+    let rig = Rig::new(Running::On);
+    // Its process is gone: it is started for it.
+    rig.report(vec![without_process("a1", SessionState::Done)]);
+    let n = stands(&rig, json!({"what": "count them", "look": NOW + 2 * HOUR}));
+    assert!(!rig.hears(NOW + 2 * HOUR - 1).await, "before its time");
+    let told = rig.look(NOW + 2 * HOUR, Takes::Yes).await;
+    assert_eq!(told.len(), 1);
+    let (text, wakes) = &told[0];
+    assert!(*wakes);
+    assert!(text.contains("it is time to look at it again"), "{text}");
+    assert!(text.contains("One that has none of these comes up again"));
+    assert!(
+        !text.contains("secret") && !text.contains("<twice>"),
+        "{text}"
+    );
+    // It looks, and does nothing: again, however it says it stands.
+    rig.shown(NOW + 2 * HOUR + SECOND);
+    rig.change(|_, l| l.requests.get_mut(&n).unwrap().line = "soon".into());
+    assert!(!rig.hears(NOW + 6 * HOUR - 1).await);
+    assert!(rig.hears(NOW + 6 * HOUR).await, "after four hours");
+    rig.shown(NOW + 6 * HOUR + SECOND);
+    // The third time would be at 22:00, which is night: in the morning.
+    for at in [14 * HOUR, 18 * HOUR, 24 * HOUR - 1] {
+        assert!(!rig.hears(NOW + at).await, "{at}");
+    }
+    assert!(rig.hears(NOW + 24 * HOUR).await);
+    rig.shown(NOW + 24 * HOUR + SECOND);
+    // A new time: quiet until then, also for longer than it would be told again.
+    let look = NOW + 60 * HOUR;
+    next_step(&rig, n, json!({"what": "count them", "look": look}));
+    for at in [28, 32, 48, 59] {
+        assert!(!rig.hears(NOW + at * HOUR).await, "{at}");
+    }
+    assert!(rig.hears(look).await);
+    rig.shown(look + SECOND);
+    // Closed: over.
+    rig.change(|_, l| l.requests.get_mut(&n).unwrap().closed_at = Some(look + MINUTE));
+    for at in [4, 24, 48, 96] {
+        assert!(!rig.hears(look + at * HOUR).await, "{at}");
+    }
+}
+
+/// The night is where the owner is, not where the server is; what they say themselves comes at any time.
+#[tokio::test]
+async fn the_night_goes_by_the_owners_machine() {
+    for (offset, night) in [
+        (0, false),
+        (-3600, true),
+        (13 * 3600, false),
+        (14 * 3600, true),
+    ] {
+        let rig = Rig::new(Running::On);
+        stands(&rig, json!({"what": "count them", "look": NOW}));
+        let laptop = |offset, location| MachineReport {
+            machine: "laptop".into(),
+            location: Some(location),
+            utc_offset: Some(offset),
+            ..Default::default()
+        };
+        let one = |r: MachineReport| {
+            let name = r.machine.clone();
+            rig.state.registry().report(&name, r, Instant::now());
+        };
+        let m1 = rig.state.registry().report_of("m1").unwrap().clone();
+        // The machine of the assistant is no place where they work.
+        one(MachineReport {
+            location: Some(MachineLocation::Remote),
+            utc_offset: Some(5 * 3600),
+            ..m1
+        });
+        one(laptop(offset, MachineLocation::Local));
+        assert_eq!(rig.hears(NOW).await, !night, "{offset}");
+        rig.say(NOW);
+        rig.shown(NOW);
+        rig.say(NOW + SECOND);
+        assert!(rig.hears(NOW + SECOND).await, "{offset}: their own words");
+    }
+}
+
+/// Each open request has somebody on it, a question, or a next step.
+#[tokio::test]
+async fn a_request_with_nobody_nothing_asked_and_no_next_step_comes_up() {
+    let rig = Rig::new(Running::On);
+    let n = stands(&rig, json!(null));
+    assert!(!rig.hears(NOW).await, "it has an hour for it");
+    let told = rig.look(NOW + HOUR, Takes::Yes).await;
+    assert!(told[0].0.contains("no session is on it"), "{told:?}");
+    rig.shown(NOW + HOUR + SECOND);
+    let q = json!({"text": "Which?", "kind": "look", "at": 1, "request": n});
+    rig.change(|_, l| {
+        l.questions.insert(1, serde_json::from_value(q).unwrap());
+    });
+    assert!(!rig.hears(NOW + 10 * HOUR).await, "it is asked");
+    // It waits for another one, which is closed long before the time.
+    let rig = Rig::new(Running::On);
+    let other = stands(&rig, json!({"what": "x", "look": NOW + 90 * HOUR}));
+    let after = format!("R{other}");
+    stands(
+        &rig,
+        json!({"what": "then this", "look": NOW + 90 * HOUR, "after": [after]}),
+    );
+    assert!(!rig.hears(NOW + HOUR).await);
+    rig.change(|_, l| l.requests.get_mut(&other).unwrap().closed_at = Some(NOW + 2 * HOUR));
+    let told = rig.look(NOW + 2 * HOUR, Takes::Yes).await;
+    assert!(told[0].0.contains("what it waited for is over"), "{told:?}");
+}
+
+/// The session that ended is told of once, not as a request with nobody on it besides.
+#[tokio::test]
+async fn a_request_is_not_told_twice_for_one_thing() {
+    let rig = Rig::new(Running::On);
+    let done = SessionInfo {
+        finished_at: Some(NOW),
+        ..idle("w1")
+    };
+    rig.report(vec![idle("a1"), done]);
+    rig.request("w1");
+    assert!(!rig.hears(NOW).await);
+    let told = rig.look(NOW + 2 * MINUTE, Takes::Yes).await;
+    assert!(told[0].0.contains("is done"), "{told:?}");
+    rig.shown(NOW + 3 * MINUTE);
+    assert!(!rig.hears(NOW + 3 * HOUR).await);
+    let told = rig.look(NOW + 5 * HOUR, Takes::Yes).await;
+    assert!(!told[0].0.contains("no session is on it"), "{told:?}");
+}
+
+#[tokio::test]
+async fn one_that_its_session_has_beside_others_comes_up_after_a_day() {
+    let rig = Rig::new(Running::On);
+    rig.report(vec![
+        idle("a1"),
+        session("w1", SessionState::Working, Some(SessionStatus::Busy)),
+    ]);
+    rig.request("w1");
+    rig.request("w1");
+    let noted = |n: u64, at: u64| {
+        rig.change(|_, l| l.requests.get_mut(&n).unwrap().line_at = Some(at));
+    };
+    noted(1, NOW);
+    noted(2, NOW + 5 * HOUR);
+    assert!(!rig.hears(NOW + 24 * HOUR - 1).await);
+    let told = rig.look(NOW + 24 * HOUR, Takes::Yes).await;
+    assert!(told[0].0.contains("R1 "), "{told:?}");
+    assert!(!told[0].0.contains("R2 "), "{told:?}");
+    rig.shown(NOW + 24 * HOUR + SECOND);
+    noted(1, NOW + 25 * HOUR);
+    rig.change(|_, l| l.requests.get_mut(&2).unwrap().closed_at = Some(NOW));
+    assert!(
+        !rig.hears(NOW + 58 * HOUR).await,
+        "it has only that one now"
+    );
+}
+
+/// A routine whose request was closed as "runs every morning" stopped, and nobody noticed.
+#[tokio::test]
+async fn a_schedule_that_did_not_run_is_news_also_of_a_closed_request() {
+    let at = |runs_at, status| SessionInfo {
+        scheduled: Some(true),
+        runs_at,
+        ..session("w1", SessionState::Done, status)
+    };
+    let ran = NOW + 24 * HOUR;
+    for (s, now, line) in [
+        (at(Some(ran), None), ran + HOUR - 1, None),
+        (
+            at(Some(ran), None),
+            ran + HOUR,
+            Some("its process has ended"),
+        ),
+        (
+            at(Some(ran), Some(SessionStatus::Idle)),
+            ran + HOUR,
+            Some("ran out"),
+        ),
+        (at(None, None), ran + HOUR, None),
+    ] {
+        let rig = Rig::new(Running::On);
+        rig.report(vec![idle("a1"), s]);
+        rig.request("w1");
+        rig.change(|_, l| l.requests.get_mut(&1).unwrap().closed_at = Some(NOW));
+        let told = rig.look(now, Takes::Yes).await;
+        match line {
+            None => assert!(told.is_empty(), "{told:?}"),
+            Some(line) => {
+                assert!(told[0].0.contains("was to run on its schedule an hour ago"));
+                assert!(told[0].0.contains(line), "{told:?}");
+                rig.shown(now + SECOND);
+                // It ran again.
+                rig.report(vec![idle("a1"), at(Some(now + 90 * HOUR), None)]);
+                assert!(!rig.hears(now + 10 * HOUR).await);
+            }
+        }
     }
 }

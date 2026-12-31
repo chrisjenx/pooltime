@@ -12,6 +12,7 @@ pub mod at_prompt;
 pub mod board;
 pub mod chain;
 pub mod commands;
+pub mod cron;
 pub mod jobfiles;
 pub mod keep;
 pub mod list;

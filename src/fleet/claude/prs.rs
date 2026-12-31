@@ -178,6 +178,8 @@ struct FileScan {
     /// How often the conversation was compacted, and when it last was.
     compacted: u32,
     compacted_at: Option<u64>,
+    /// When its routine is to run next after the last line.
+    runs_at: Option<u64>,
     /// Who sent the newest prompt: `human` (the owner) or `peer` (another session).
     turn_origin: Option<&'static str>,
 }
@@ -347,6 +349,7 @@ impl PrScanner {
             }
             info.compacted = scan.compacted;
             info.compacted_at = scan.compacted_at;
+            info.runs_at = scan.runs_at;
             info.turn_origin = scan.turn_origin.map(str::to_owned);
             if scan.urls.is_empty() {
                 continue;
@@ -521,7 +524,17 @@ fn repo_of(url: &str) -> Option<String> {
 }
 
 impl FileScan {
+    /// Read what was added to the transcript at `path`.
     fn refresh(&mut self, path: &Path) {
+        let was = self.offset;
+        self.read_on(path);
+        if self.offset != was {
+            let wrote = self.mtime.map(crate::util::unix_ms);
+            self.runs_at = wrote.and_then(|at| self.crons.next_run(at));
+        }
+    }
+
+    fn read_on(&mut self, path: &Path) {
         let Ok(meta) = std::fs::metadata(path) else {
             *self = FileScan::default();
             return;
@@ -1345,6 +1358,45 @@ mod tests {
         let repos = scanner.repos.lock().unwrap();
         assert_eq!(repos.keys().collect::<Vec<_>>(), ["/nowhere/b"]);
         assert_eq!(scanner.projects.lock().unwrap().len(), 1);
+    }
+
+    /// The next run is counted from the last line, so one that didn't happen stays in the past.
+    #[test]
+    fn a_routine_says_when_it_is_to_run_next() {
+        use crate::fleet::claude::activity::tests::lines::{create, delete, result};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let scanner = PrScanner::with_lookup(|_, _, _| None);
+        let runs_at = || {
+            let mut s = sessions(&path);
+            scanner.apply(dir.path(), &mut s);
+            s[0].0.runs_at
+        };
+        let wrote = |at: u64, lines: &[String]| {
+            append(&path, &format!("{}\n", lines.join("\n")));
+            let at = std::time::UNIX_EPOCH + Duration::from_millis(at);
+            let file = File::options().append(true).open(&path).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        let start = 1_800_000_000_000;
+        let said = "Scheduled recurring job aaaa1111 (*/10 * * * *).";
+        wrote(
+            start + 1000,
+            &[
+                create("u1", "*/10 * * * *"),
+                result("u1", said, None, false),
+            ],
+        );
+        assert_eq!(runs_at(), Some(start + 600_000));
+        assert_eq!(runs_at(), Some(start + 600_000), "nothing new");
+        wrote(start + 601_000, &["{}".into()]);
+        assert_eq!(runs_at(), Some(start + 1_200_000), "it ran");
+        let gone = "Cancelled job aaaa1111.";
+        wrote(
+            start + 602_000,
+            &[delete("u2", "aaaa1111"), result("u2", gone, None, false)],
+        );
+        assert_eq!(runs_at(), None);
     }
 
     /// A sleeping session has no process whose activity could tell.
