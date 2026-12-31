@@ -497,7 +497,9 @@ pub fn client_quota(
                         let used = by_client.get(&i).unwrap_or(&none);
                         // Served only by accounts not measured: unknown, not nothing.
                         let weighs = used.values().any(|w| *w > 0.0);
-                        let measured = used.keys().any(|a| consumed.contains_key(a));
+                        let measured = used
+                            .iter()
+                            .any(|(a, w)| *w > 0.0 && consumed.contains_key(a));
                         split.estimate(used).filter(|_| measured || !weighs)
                     })
                     .collect(),
@@ -797,6 +799,8 @@ mod tests {
                 ("c", NOW - 60, Some("key:ci"), 10),
                 ("d", NOW - 50, Some("key:gone"), 30),
                 ("e", NOW - 40, Some("key:other"), 500),
+                // Failed: it reached acct-a and used nothing.
+                ("f", NOW - 30, Some("key:other"), 0),
             ] {
                 let row = RequestRow {
                     id: id.into(),
@@ -834,7 +838,10 @@ mod tests {
         near(q[1].pool, 0.6);
         near(q[1].clients[0], 0.6 * 20.0 / 80.0);
         near(q[1].clients[1], 0.0);
-        assert_eq!(q[1].clients[2], None, "only on acct-b, never measured");
+        assert_eq!(
+            q[1].clients[2], None,
+            "its tokens are all on acct-b, never measured"
+        );
         // Nothing sampled in the window: unknown.
         let q = client_quota(&store, NOW, &clients, &[NOW + 1]).unwrap();
         assert_eq!((q[0].pool, q[0].clients[0]), (None, None));
