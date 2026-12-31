@@ -131,11 +131,11 @@ const load = async ($: EngineInterface): Promise<boolean> => {
     let isShown = true
     // a slower redraw from before the last click must not undo it
     if (nth < drawn) return true
-    drawn = nth
     await update($, shown, was => {
       stops = reach(was.lines).stops
       isShown = JSON.stringify(was.opened) === JSON.stringify(opened)
       if (!isShown) return was
+      drawn = Math.max(drawn, nth) // only now: one that wasn't shown overtakes nothing
       if (stops.join('\n') !== next.join('\n')) changed = Date.now()
       const sent = onTheirWay()
       const same = JSON.stringify(was.lines) === JSON.stringify(lines) && was.marked === marked.answer && (was.sent ?? []).join('\n') === sent.join('\n')
@@ -145,7 +145,7 @@ const load = async ($: EngineInterface): Promise<boolean> => {
     if (now.join('\n') !== stops.join('\n')) await stay($, stops, now)
     return isShown
   } catch (why) {
-    await update($, shown, was => ({ ...was, lines: [{ p: [{ t: `The list can't be shown: ${String(why).slice(0, 160)}`, c: 'error' }] }] }))
+    await update($, shown, was => ({ ...was, lines: [{ p: [{ t: `The list can't be shown: ${String(why).slice(0, 160)}`, c: 'error' }] }] })).catch(() => {})
     return true
   }
 }
