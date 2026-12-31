@@ -42,7 +42,7 @@ const MAX_SCRIPT: usize = 8000;
 const MAX_MOVES: usize = 100;
 
 /// What an assistant's decisions fall under.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Area {
     Merge,
@@ -55,7 +55,7 @@ pub enum Area {
 }
 
 /// How much of an area the assistant decides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
     /// Nothing: it asks.
@@ -207,7 +207,7 @@ impl Area {
     }
 
     /// The highest level below `level` that is offered.
-    fn below(self, level: Level) -> Level {
+    pub fn below(self, level: Level) -> Level {
         let lower = |l: &Level| *l < level && self.does(*l).is_some();
         let all = Level::ALL.into_iter().rev();
         all.clone().find(lower).unwrap_or(Level::Ask)
@@ -478,7 +478,7 @@ impl Change {
     }
 
     /// The area whose level it shows.
-    fn area(&self) -> Option<Area> {
+    pub fn area(&self) -> Option<Area> {
         match self.what {
             What::Level { area, .. } | What::Rule { area, .. } => Some(area),
             _ => None,

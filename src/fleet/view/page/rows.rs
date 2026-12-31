@@ -1,6 +1,8 @@
 //! The page's lines, from the top: the questions, what came since the owner was last here, what they
 //! asked for, and one line each for the rest.
 
+mod decides;
+
 use std::time::Instant;
 
 use ratatui::style::{Color, Modifier, Style};
@@ -17,6 +19,7 @@ use super::data::{self, Became, Place, Read};
 use super::{asked::Reading, Fold, Held, HeldState, Key, Page, Spot};
 use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::list::closing::Closing;
+use crate::fleet::list::levels::{Moved, Mover};
 use crate::fleet::list::{By, Question, Running, Source};
 
 /// Under this many rows the questions beside the open one are one line, and the field has one rule.
@@ -33,6 +36,8 @@ pub enum Part {
     Since,
     Asked,
     Rest,
+    /// "What it decides", in place of the others.
+    Decides,
 }
 
 /// A line of the page.
@@ -157,7 +162,12 @@ impl<'a> Builder<'a> {
             self.found_by(&find.text.trim().to_lowercase());
             return (self.out, None);
         }
+        if self.page.behind.is_some() {
+            self.all_it_decides();
+            return (self.out, None);
+        }
         self.questions();
+        self.changes();
         self.since();
         self.asked();
         self.rest();
@@ -269,7 +279,9 @@ impl<'a> Builder<'a> {
                 "",
             );
         }
-        if self.page.rows.is_empty() {
+        let coming = self.read.whole.decisions.values();
+        let coming = coming.filter(|d| d.waits(self.at)).count();
+        if self.page.rows.is_empty() && self.page.changes.is_empty() && coming == 0 {
             let r = &self.read.whole.requests;
             let empty = !r.values().any(|r| r.closed_at.is_none());
             let text = match empty {
@@ -338,41 +350,10 @@ impl<'a> Builder<'a> {
             return self.ended(&spot, ("–", grey()), &r.title, (how, grey()), right, 0);
         }
         let here = self.on(&spot);
-        let change = if here {
-            "enter to change it"
-        } else {
-            "↑ enter to change it"
-        };
         let right = match held {
-            Some(h) if h.state == HeldState::Holding => {
-                let to = if r.who.is_empty() {
-                    "the assistant"
-                } else {
-                    &r.who
-                };
-                let left = h
-                    .due
-                    .saturating_duration_since(self.now)
-                    .as_millis()
-                    .div_ceil(1000);
-                let goes = match h.for_good {
-                    true => format!("goes in {left}s"),
-                    false => format!("goes to {to}"),
-                };
-                vec![Span::styled(format!("{goes} · {change}"), grey())]
-            }
-            Some(h) if h.state == HeldState::Waiting && h.tried.is_some() => {
-                vec![Span::raw("not confirmed yet, tried again")]
-            }
-            Some(h) if h.state == HeldState::Waiting => vec![
-                Span::raw(format!("waits for {}", self.away(&r.key))),
-                Span::styled(format!(" · {change}"), grey()),
-            ],
-            Some(h) if h.state == HeldState::Sending => {
-                vec![Span::styled("on its way", grey())]
-            }
+            Some(h) => self.on_its_way(h, &r.who, here, &r.key),
             None if q.is_some_and(|q| q.taken_at.is_none()) && here => {
-                vec![Span::styled(change, grey())]
+                vec![Span::styled("enter to change it", grey())]
             }
             _ => Vec::new(),
         };
@@ -386,6 +367,34 @@ impl<'a> Builder<'a> {
         let most = goes.width().max(43);
         let answer = (answer, Style::new());
         self.ended(&spot, ("✓", green()), &r.title, answer, right, most);
+    }
+
+    /// Where an answer to `key` is, for the end of its row.
+    fn on_its_way(&self, h: &Held, who: &str, here: bool, key: &Key) -> Vec<Span<'static>> {
+        let change = if here {
+            "enter to change it"
+        } else {
+            "↑ enter to change it"
+        };
+        let to = if who.is_empty() { "the assistant" } else { who };
+        match h.state {
+            HeldState::Holding => {
+                let goes = match h.for_good {
+                    true => format!("goes in {}s", h.left(self.now)),
+                    false => format!("goes to {to}"),
+                };
+                vec![Span::styled(format!("{goes} · {change}"), grey())]
+            }
+            HeldState::Waiting if h.tried.is_some() => {
+                vec![Span::raw("not confirmed yet, tried again")]
+            }
+            HeldState::Waiting => vec![
+                Span::raw(format!("waits for {}", self.away(key))),
+                Span::styled(format!(" · {change}"), grey()),
+            ],
+            HeldState::Sending => vec![Span::styled("on its way", grey())],
+            HeldState::Sent(_) => Vec::new(),
+        }
     }
 
     /// What keeps an answer to question `key` from getting there.
@@ -620,6 +629,7 @@ impl<'a> Builder<'a> {
                 self.gap();
             }
         }
+        self.leave(q, &head);
         self.seen_first(key, q);
         if q.run.is_some() && blank {
             self.gap();
@@ -667,6 +677,15 @@ impl<'a> Builder<'a> {
             self.gap();
         }
         self.out.extend(after);
+    }
+
+    /// What the yes to `q` lets the assistant do, beside what it asks.
+    fn leave(&mut self, q: &Question, head: &Spot) {
+        let areas: Vec<_> = q.areas.keys().map(|a| a.name()).collect();
+        if let Some(n) = q.yes.filter(|_| !areas.is_empty()) {
+            let text = format!("{n} counts as your yes for: {}", areas.join(", "));
+            self.text(&text, 3, grey(), Some(head.clone()));
+        }
     }
 
     /// The pictures, and what is to be copied.
@@ -852,7 +871,15 @@ impl<'a> Builder<'a> {
         };
         let closed = self.read.closed.iter().filter(|c| c.at > since);
         let closed: Vec<Closing> = closed.filter(|c| !stands(c)).cloned().collect();
-        if !old.is_empty() || !went.is_empty() || !closed.is_empty() {
+        let decided = data::decided(self.read, since, None);
+        // What they did on this page they know.
+        let theirs = |m: &Moved| matches!(m.by, Mover::Owner | Mover::Yes | Mover::Undone);
+        let moves = self.read.whole.about.moves.iter();
+        let moves: Vec<_> = moves
+            .filter(|m| m.at > since && !(m.at >= opened && theirs(m)))
+            .collect();
+        let some = !decided.is_empty() || !moves.is_empty();
+        if !old.is_empty() || !went.is_empty() || !closed.is_empty() || some {
             self.gap();
             let when = data::when(since, self.at, None);
             self.heading(Line::styled(format!("Since {when}"), bold()));
@@ -874,7 +901,10 @@ impl<'a> Builder<'a> {
             for c in &closed {
                 self.closing(c);
             }
-            // What was decided without them (#659, part 4) has its place here.
+            self.decided(&decided);
+            for m in moves {
+                self.moved(m);
+            }
         }
         if !new.is_empty() || !self.page.words.said.is_empty() {
             self.gap();
@@ -1500,8 +1530,12 @@ impl<'a> Builder<'a> {
     }
 
     fn deed(&mut self, spot: Spot, label: String, more: &str) {
+        self.deed_at(spot, label, more, 5);
+    }
+
+    fn deed_at(&mut self, spot: Spot, label: String, more: &str, indent: usize) {
         let mut line = vec![
-            self.lead(&spot, 3, 5),
+            self.lead(&spot, indent - 2, indent),
             Span::styled(label, self.style(&spot, Style::new())),
         ];
         if !more.is_empty() {
@@ -1525,16 +1559,18 @@ impl<'a> Builder<'a> {
                 self.requests(&found);
             }
         }
-        // Levels, rules and decisions come with #659, part 4: until then this is all there is to say.
         let picks = match data::picks(self.read) {
             (_, 0) => String::new(),
             (same, all) => format!(" · its pick was yours {same} of {all} times"),
         };
-        let line = format!("   What it decides   nothing by itself yet{picks}");
-        self.push(
-            Line::from(fit(vec![Span::styled(line, grey())], self.width)),
-            None,
-        );
+        if self.read.offered.is_empty() {
+            // The server is from before there were levels.
+            let line = format!("   What it decides   nothing by itself yet{picks}");
+            let line = Line::from(fit(vec![Span::styled(line, grey())], self.width));
+            self.push(line, None);
+        } else {
+            self.leads_there(&picks);
+        }
         let sessions = data::sessions(self.app, self.read);
         if sessions.is_empty() {
             return;
@@ -1674,6 +1710,10 @@ pub fn head(app: &App, page: &Page, width: usize, at: u64) -> Line<'static> {
             Span::styled(" assistant", grey()),
         ],
     };
+    if page.behind.is_some() {
+        let what = "decided without you in 30 days";
+        return ends(name, vec![Span::styled(what, grey())], width);
+    }
     let waits = page.rows.iter().filter(|r| app.waits(&r.key)).count();
     let requests = read
         .whole
@@ -1687,6 +1727,24 @@ pub fn head(app: &App, page: &Page, width: usize, at: u64) -> Line<'static> {
     if waits > 0 {
         let amber = Style::new().fg(AMBER);
         right.push(Span::styled(format!("{waits} to answer"), amber));
+    }
+    let changes = page.changes.iter().filter(|n| app.waits(&Key::Change(**n)));
+    match changes.count() {
+        0 => {}
+        n => {
+            let dot = if right.is_empty() { "" } else { " · " };
+            let of = if n == 1 { "" } else { "s" };
+            let amber = Style::new().fg(AMBER);
+            right.push(Span::styled(format!("{dot}{n} change{of}"), amber));
+        }
+    }
+    // Wherever the page is scrolled to: it is done unless they say no.
+    let coming = read.whole.decisions.values().filter(|d| d.waits(at));
+    let coming = coming.count();
+    if coming > 0 {
+        let dot = if right.is_empty() { "" } else { " · " };
+        let text = format!("{dot}{coming} can't be undone");
+        right.push(Span::styled(text, Style::new().fg(AMBER)));
     }
     if work > 0 && width >= NARROW {
         let dot = if right.is_empty() { "" } else { " · " };

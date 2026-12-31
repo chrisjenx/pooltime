@@ -884,6 +884,19 @@ fn ui_turns(
                     let _ = tx.send(Msg::ListTold(why));
                 }));
             }
+            Action::Page(page::Do::Set {
+                list,
+                what,
+                body,
+                not,
+            }) => {
+                let (c, tx) = (client.clone(), tx.clone());
+                answers.push(rt.spawn(async move {
+                    let got = c.list_change(&list, &what, body).await;
+                    let why = got.err().map(|e| format!("{not}: {}.", refusal(&e)));
+                    let _ = tx.send(Msg::ListTold(why));
+                }));
+            }
             Action::Page(page::Do::Pictures(show)) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 rt.spawn(async move {
@@ -1088,6 +1101,10 @@ fn send_answer(
                 None => {
                     let got = c.list_answer(&s).await;
                     let again = got.as_ref().is_err_and(|e| page::not_taken(e).is_none());
+                    let maybe = got.as_ref().err().and_then(page::tried_again);
+                    if maybe == Some(true) && matches!(s.key, page::Key::Change(_)) {
+                        s.tried.get_or_insert(asked);
+                    }
                     (got, again)
                 }
                 Some(reply) => {
