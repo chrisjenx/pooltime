@@ -348,6 +348,7 @@ async fn how_the_sessions_on_requests_are_is_told_once_and_others_are_not_looked
     ] {
         let rig = Rig::new(Running::On);
         rig.report(vec![idle("a1"), s.clone(), finished("other")]);
+        rig.state.tag("w1", Some(Default::default())).unwrap();
         assert!(!rig.hears(NOW).await, "on no request");
         rig.request("w1");
         rig.look(NOW, Takes::Yes).await;
@@ -459,4 +460,109 @@ async fn what_was_told_goes_with_its_list_and_holds_no_words() {
     for table in ["list_news", "list_news_times", "list_desk"] {
         assert_eq!(rows(&format!("SELECT COUNT(*) FROM {table}")), 0, "{table}");
     }
+}
+
+#[tokio::test]
+async fn views_show_what_a_session_is_for() {
+    let rig = Rig::new(Running::On);
+    let mut claims = idle("w1");
+    claims.job = Some(Job {
+        title: "made up".into(),
+        ..Default::default()
+    });
+    rig.report(vec![idle("a1"), claims]);
+    let job = || {
+        rig.state
+            .registry()
+            .listed("w1", Instant::now())
+            .unwrap()
+            .info
+            .job
+    };
+    assert_eq!(job(), None, "not what a machine says");
+    rig.request("w1");
+    rig.look(NOW, Takes::Yes).await;
+    let its = job().unwrap();
+    assert_eq!(
+        (its.request.as_str(), its.title.as_str()),
+        ("R1", "Coupon <twice>")
+    );
+    assert_eq!(its.list, rig.id);
+    assert!(!format!("{its:?}").contains("Coupon"), "it could be logged");
+    rig.change(|_, l| l.requests.get_mut(&1).unwrap().title = "Coupon once".into());
+    rig.look(NOW, Takes::Yes).await;
+    assert_eq!(job().unwrap().title, "Coupon once");
+    rig.run(Running::Off);
+    rig.look(NOW, Takes::Yes).await;
+    assert_eq!(job(), None);
+}
+
+#[tokio::test]
+async fn a_session_that_leaves_its_job_is_told_once() {
+    use crate::fleet::proto::{Automated, PrInfo};
+    let works = || SessionInfo {
+        activity: Some(Activity {
+            kind: ActivityKind::Active,
+            ..Default::default()
+        }),
+        ..session("w1", SessionState::Working, Some(SessionStatus::Busy))
+    };
+    let pr = |state: &str| PrInfo {
+        number: 7,
+        url: "https://github.com/acme/shop/pull/7".into(),
+        state: state.into(),
+        ..Default::default()
+    };
+    let with = |prs: Vec<PrInfo>, compacted| SessionInfo {
+        prs,
+        compacted,
+        ..works()
+    };
+    let tag = || Some(Automated::default());
+    for (s, tag, closed, line) in [
+        (
+            with(vec![pr("open")], 0),
+            tag(),
+            false,
+            Some("which no request links"),
+        ),
+        (with(vec![pr("merged")], 0), tag(), false, None),
+        (
+            with(vec![], 2),
+            tag(),
+            false,
+            Some("cut down, 2 times so far"),
+        ),
+        (works(), None, false, Some("Tag it automated")),
+        (works(), tag(), false, None),
+        (works(), tag(), true, Some("is closed, and")),
+        (idle("w1"), tag(), true, None),
+    ] {
+        let rig = Rig::new(Running::On);
+        rig.report(vec![idle("a1"), s]);
+        rig.state.tag("w1", tag).unwrap();
+        rig.request("w1");
+        if closed {
+            rig.change(|_, l| l.requests.get_mut(&1).unwrap().closed_at = Some(NOW - HOUR));
+        }
+        assert!(!rig.hears(NOW).await);
+        let told = rig.look(NOW + 4 * MINUTE, Takes::Yes).await;
+        rig.shown(NOW + 5 * MINUTE);
+        assert!(!rig.hears(NOW + 30 * HOUR).await, "once: {line:?}");
+        match line {
+            Some(line) => assert!(told[0].0.contains(line), "{line}: {told:?}"),
+            None => assert!(told.is_empty(), "{told:?}"),
+        }
+    }
+    // Linked, or the owner took the tag off, or wrote there: all is well.
+    let rig = Rig::new(Running::On);
+    rig.report(vec![idle("a1"), with(vec![pr("open")], 0)]);
+    rig.request("w1");
+    rig.state.tag_by_owner("w1", false).unwrap();
+    rig.change(|_, l| {
+        let link = "https://github.com/Acme/shop/pull/7/".into();
+        l.requests.get_mut(&1).unwrap().links = vec![link];
+    });
+    rig.look(NOW, Takes::Yes).await;
+    assert!(!rig.hears(NOW + 4 * MINUTE).await);
 }

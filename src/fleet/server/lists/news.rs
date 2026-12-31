@@ -11,11 +11,12 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::{load, Head, ListError, ListStore, DAY};
 use crate::fleet::list::news::{
-    of_the_owner, pick, sessions_on, told, waits, Desk, Item, Kind, Seat, Since, Told, IDLE, UNREAD,
+    jobs, of_the_owner, pick, sessions_on, told, waits, Desk, Item, Kind, Seat, Since, Told, IDLE,
+    UNREAD,
 };
 use crate::fleet::list::{Running, Whole};
 use crate::fleet::proto::{
-    ActivityKind, FleetSession, SessionInfo, SessionState, SessionStatus, Snapshot,
+    ActivityKind, FleetSession, Job, SessionInfo, SessionState, SessionStatus, Snapshot,
 };
 use crate::fleet::server::notices::{plain, send, NO_MESSAGES, WAIT};
 use crate::fleet::server::registry::Whereabouts;
@@ -53,6 +54,9 @@ const KEEP: u64 = 30 * DAY;
 const OVER: &str = "over";
 /// How long news waits for an assistant that was stopped before its owner hears of it.
 const STOPPED: u64 = 10 * 60 * 1000;
+
+/// How long a session may go on after its request was closed: it cleans up.
+const AFTER: u64 = 15 * 60 * 1000;
 
 /// What the owner is told on the assistant's row. Nothing of what is on the list.
 const START_IT: &str =
@@ -271,6 +275,28 @@ impl ListStore {
             params![id, flag],
         )?;
         Ok(())
+    }
+
+    /// What the sessions on all lists are for, by their ids.
+    fn jobs(&self) -> Result<HashMap<String, Job>, ListError> {
+        let all = self.all()?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut out = HashMap::new();
+        for (head, _) in all.iter().filter(|(_, a)| a.running != Running::Off) {
+            let Ok((_, l)) = load(&tx, &head.id) else {
+                continue;
+            };
+            for (session, n) in jobs(&l) {
+                let job = Job {
+                    list: head.id.clone(),
+                    request: format!("R{n}"),
+                    title: l.requests[&n].title.clone(),
+                };
+                out.insert(session, job);
+            }
+        }
+        Ok(out)
     }
 
     /// The machine that last had `session`.
@@ -500,8 +526,90 @@ fn gather(
             line: format!("{}: its session \"{}\" {line}", of.join(", "), plain(&name)),
         });
     }
+    for (key, item) in strays(state, &o.list, mine, now) {
+        let since = since.of(&key, now);
+        keys.insert(key);
+        out.push(Item { since, ..item });
+    }
     since.only(&keys);
     (out, over)
+}
+
+/// The signs that sessions left the one job they are for, each with a key of its own.
+fn strays(
+    state: &FleetState,
+    l: &Whole,
+    mine: impl Fn(&str) -> bool,
+    now: u64,
+) -> Vec<(String, Item)> {
+    let mut out = Vec::new();
+    for (id, n) in jobs(l).into_iter().filter(|(id, _)| !mine(id)) {
+        let Some(s) = state.registry().listed(&id, Instant::now()) else {
+            continue;
+        };
+        let (i, r) = (&s.info, &l.requests[&n]);
+        if s.offline_since.is_some() || i.moving.is_some() {
+            continue;
+        }
+        let (job, name) = (format!("R{n} \"{}\"", plain(&r.title)), plain(&i.name));
+        let mut sign = |about: String, which: String, line: String| {
+            let item = Item {
+                about: about.clone(),
+                which: which.clone(),
+                kind: Kind::Strays,
+                since: now,
+                line,
+            };
+            out.push((format!("{about}:{which}"), item));
+        };
+        if let Some(at) = r.closed_at {
+            let active = i.activity.as_ref().map(|a| a.kind) == Some(ActivityKind::Active);
+            if active && now.saturating_sub(at) >= AFTER {
+                let line = format!(
+                    "{job} is closed, and \"{name}\" works on. Only what that job broke is still its own: \
+                     else have it push, note the rest in an issue and stop"
+                );
+                sign(format!("beyond:{id}"), at.to_string(), line);
+            }
+            continue;
+        }
+        if i.compacted > 0 {
+            let line = format!(
+                "{job}: the conversation of \"{name}\" got too long and was cut down, {} so far. Close to \
+                 its end, let it finish: else have it push and note what is left, and give that to a new session",
+                match i.compacted {
+                    1 => "once".into(),
+                    n => format!("{n} times"),
+                }
+            );
+            sign(format!("long:{id}"), i.compacted.to_string(), line);
+        }
+        let linked = |url: &str| {
+            let same = |l: &String| l.trim_end_matches('/').eq_ignore_ascii_case(url);
+            l.requests.values().any(|r| r.links.iter().any(same))
+        };
+        let open = |state: &str| matches!(state, "open" | "draft");
+        for pr in i.prs.iter().filter(|p| open(&p.state) && !linked(&p.url)) {
+            let line = format!(
+                "{job}: \"{name}\" opened {}, which no request links. A part of that job: link it. If not, \
+                 the session is off its job",
+                plain(&pr.url)
+            );
+            sign(format!("pr:{}", pr.url), String::new(), line);
+        }
+        let theirs = l
+            .messages
+            .values()
+            .any(|m| m.session.as_deref() == Some(id.as_str()));
+        if i.automated.is_none() && !theirs && !state.is_owned(&id) {
+            let line = format!(
+                "{job}: \"{name}\" stands among your user's own sessions, and they never wrote in it. Do they \
+                 only want its result? Tag it automated (fleet_tag). Else leave it"
+            );
+            sign(format!("tag:{id}"), String::new(), line);
+        }
+    }
+    out
 }
 
 /// The words to an assistant.
@@ -527,6 +635,8 @@ struct Teller {
     since: Mutex<HashMap<String, Since>>,
     /// Since when each stopped assistant is, as seen.
     stopped: Mutex<HashMap<String, u64>>,
+    /// The lists and their changes when the sessions' jobs were last read.
+    revs: Mutex<Vec<(String, u64, Running)>>,
     /// The lists whose assistant is being told something.
     busy: Mutex<HashSet<String>>,
     wait: Duration,
@@ -547,6 +657,7 @@ impl Teller {
     /// Look at each list, and tell its assistant what is due: each beside the others, as one that has to
     /// be started takes a while.
     async fn look(self: &Arc<Self>, state: &Arc<FleetState>, now: u64) -> tokio::task::JoinSet<()> {
+        self.see_jobs(state).await;
         let mut at_it = tokio::task::JoinSet::new();
         let Some((offices, last_on)) = on_lists(state, move |l| {
             let offices = l.offices(now)?;
@@ -575,6 +686,26 @@ impl Teller {
             });
         }
         at_it
+    }
+
+    /// Have views show what the sessions on lists are for.
+    async fn see_jobs(&self, state: &FleetState) {
+        let was = locked(&self.revs).clone();
+        let read = on_lists(state, move |l| {
+            let one = |(h, a): (Head, crate::fleet::list::About)| (h.id, h.rev, a.running);
+            let now: Vec<_> = l.all()?.into_iter().map(one).collect();
+            match now == was {
+                true => Ok(None),
+                false => Ok(Some((now, l.jobs()?))),
+            }
+        });
+        if let Some(Some((revs, jobs))) = read.await {
+            *locked(&self.revs) = revs;
+            let new = state.registry().set_jobs(jobs);
+            if new {
+                state.bump();
+            }
+        }
     }
 
     async fn one(

@@ -175,6 +175,8 @@ struct FileScan {
     crons: super::activity::CronTracker,
     /// Model API errors since the last output.
     stall: super::api_stall::ApiStall,
+    /// How often the conversation was compacted.
+    compacted: u32,
     /// Who sent the newest prompt: `human` (the owner) or `peer` (another session).
     turn_origin: Option<&'static str>,
 }
@@ -342,6 +344,7 @@ impl PrScanner {
             if let Some(since) = stalled(info, &scan.stall) {
                 info.activity = Some(scan.stall.activity(since));
             }
+            info.compacted = scan.compacted;
             info.turn_origin = scan.turn_origin.map(str::to_owned);
             if scan.urls.is_empty() {
                 continue;
@@ -554,6 +557,7 @@ impl FileScan {
                     } else {
                         self.crons.feed(&line);
                         self.stall.feed(&line, now);
+                        self.compacted += u32::from(super::transcript::is_compaction(&line));
                         if let Some(origin) = prompt_origin(&line) {
                             self.turn_origin = Some(origin);
                         }
@@ -747,6 +751,22 @@ mod tests {
 
     fn urls_of(s: &[(SessionInfo, Option<PathBuf>)]) -> Vec<String> {
         s[0].0.prs.iter().map(|p| p.url.clone()).collect()
+    }
+
+    #[test]
+    fn compactions_of_the_sessions_own_conversation_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let row = r#"{"type":"system","subtype":"compact_boundary","isSidechain":false}"#;
+        let agents = row.replace("false", "true");
+        let text = r#"{"type":"user","message":{"content":"say \"compact_boundary\""}}"#;
+        let scanner = PrScanner::default();
+        let mut s = sessions(&path);
+        for (add, want) in [(text, 0), (row, 1), (&agents, 1), (row, 2)] {
+            append(&path, &format!("{add}\n"));
+            scanner.apply(dir.path(), &mut s);
+            assert_eq!(s[0].0.compacted, want);
+        }
     }
 
     #[test]

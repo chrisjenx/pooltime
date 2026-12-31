@@ -3419,10 +3419,19 @@ yours, and starts it for that when it sleeps or its process ended: with its conv
 | a session on an open request ended before it was done | after a minute |
 | it asks something in its text, or is gone | after 3 minutes |
 | it is done, or did nothing for 20 minutes | after a minute; at once |
+| it leaves its job (below) | after 3 minutes, once |
 
 Question dialogs and permission prompts are not news: they stand on the page by themselves. Nor is a session that waits for a
 schedule, or for something it named (`waiting_on`). A notice says which request and session it is about, by title and name, and to call `list_show`;
 what you wrote is not in it.
+
+**One session, one job.** What a session is for is the open request that names it, or else the one closed last. The fleet server says so
+to views and the app with each session (`job`). The assistant is told, once each, when such a session
+
+- has an open pull request that no request of the list links;
+- had its conversation cut down because it got too long (compacted), at each time;
+- works on 15 minutes after its request was closed;
+- stands among your own sessions, not tagged automated, though you never wrote in it. One whose tag you took off is left alone.
 
 - **Only while the list is `on`.** One that you paused or turned off is not told and not started, by this or by any other notice of
   pooltime's; what came up meanwhile it hears once it goes on. What its machine had fetched when you paused it may
