@@ -59,7 +59,7 @@ turned on fleet mode, which one machine is enough for.
 
 | | Part | Needs | What a new user gets | Size |
 |---|---|---|---|---|
-| 1 | Answers straight from pooltime (#509) | nothing | an answer given on the phone to a question on a board counts as theirs, also where the session asked in its text | medium |
+| 1 | Answers straight from pooltime (#509) | nothing | nothing to see yet, unless a session of theirs keeps a list of questions (a board): an answer to it on the phone then counts as theirs, also where the session asked in its text | medium |
 | 2 | The list in pooltime | 1 | nothing to see yet: this is where an assistant's list lives, so that it outlives a session and a machine | large |
 | 3 | News from pooltime | 2 | what each session is for, and its pull requests, in the session list | medium |
 | 4 | Set-up (#658) | 2, 3 | **their first assistant** | medium |
@@ -71,8 +71,8 @@ turned on fleet mode, which one machine is enough for.
 1 to 4 go one after the other. 5 to 8 need nothing from each other, so their order can change.
 
 **What changed in the order:** set-up was behind "starts again". Now it comes first, since before it nobody new has an assistant at
-all. What "starts again" did for one machine is no longer missing then: sessions go on by themselves after a reboot since 1.84.0
-(#613), and part 3 wakes an assistant that is asleep or was stopped when there is news for it.
+all. What "starts again" was to do on one machine comes from elsewhere: sessions go on by themselves after a reboot since 1.84.0
+(a real reboot is still to be tried, #613), and part 3 wakes an assistant that is asleep or whose process ended when there is news.
 
 ### Still to be decided, by you
 
@@ -83,7 +83,7 @@ all. What "starts again" did for one machine is no longer missing then: sessions
    pooltime's releases, stays as it is. (part 2)
 3. Where does the list stand? The version you approved had a page of its own in `pooltime view`; the try-out has it beside the
    chat. Proposed: it stays there, but `pooltime view` draws it and takes your press. In the try-out the session draws it, and there
-   pooltime can't tell a press of yours from something the model did. (part 6)
+   pooltime can't tell a press of yours from something the model did. In the view it mostly can. (part 6)
 4. May an assistant whose machine is down start on another one without asking you? Proposed: yes, and you hear only of a failure.
    (part 5)
 
@@ -141,7 +141,8 @@ The rest is for whoever builds it. These words say what a line is worth:
 **30 December**
 
 - Assistants are built, as a part of pooltime, for anyone who uses it (#434).
-- After a reboot, a power cut or a crash, sessions go on by themselves with what they were doing (#613, out).
+- After a reboot, a power cut or a crash, sessions go on by themselves with what they were doing (#613, out since 1.84.0; a real
+  reboot is still to be tried).
 
 **Also decided**, with no day noted in the issue: the old, server-side Assistant and its ctrl+n screen go (#482). And on 26
 December: a question can offer to have a session do a job that was meant for the owner (#428, not built).
@@ -179,7 +180,8 @@ another Duet, at duet.so, an agent for small teams; that address now leads to a 
 - **[Claude Duet](https://claude.com/product/claude-duet)** runs at Anthropic, comes with a paid Claude plan and is
   [out of its preview](https://claude.com/changelog/claude-duet-out-of-research-preview) since 10 December. It
   [looks through your mail, calendar and other services](https://support.claude.com/en/articles/17631495-get-started-with-claude-duet)
-  every few hours, sends a brief each morning, drafts replies, prepares meetings, and asks before it sends or pays. It keeps a list of
+  every few hours, sends a brief each morning, drafts replies, prepares meetings, and is made to ask before it sends or
+  pays, though not always in a task you scheduled. It keeps a list of
   tasks, and it can [start Claude Code sessions and write to them](https://claude.com/resources/articles/claude-duet-waitlist-lifted).
   It isn't offered in the EEA, the UK and Switzerland yet.
 
@@ -193,21 +195,22 @@ another Duet, at duet.so, an agent for small teams; that address now leads to a 
 | Mail, calendar, briefs, purchases (Duet most, Hermes with set-up) | nothing. A session can use the services connected to Claude Code, and the fleet can share their sign-ins. Question 1 above |
 | Talking to it from Telegram, WhatsApp, Slack and so on (Hermes) | the phone app; for Slack a plugin that brings a waiting session's question and takes the answer. Later: the assistant's questions through it |
 | Any model, also one of your own (Hermes) | Claude, and ChatGPT accounts through the pool |
-| A memory of you that grows, and skills it writes (Hermes) | Claude Code's own memory and skills, the same on every machine; suggestions from past answers; rules you said yes to |
+| A memory of you that grows (both), and skills it writes (Hermes) | Claude Code's own memory and skills, the same on every machine; suggestions from past answers; rules you said yes to |
 | Voice, a browser of its own, documents (both) | what Claude Code can do |
 
 **What pooltime has that they don't**
 
-- **It works on the plan you pay for, and on several at once.** Hermes can sign in with a Claude Max plan, but
-  [uses only extra credits bought on top](https://hermesagent.com/docs/integrations/providers), never what the plan includes, though
-  it does [change between several accounts](https://hermesagent.com/docs/user-guide/features/credential-pools). Duet uses up the one
-  plan it belongs to.
-- **The work is done in plain Claude Code sessions on your own machines**, with your tools, keys and simulators. You can open each
-  one, write in it, or move it to another machine with its work.
-- **Every question of every session in one list**, with pictures, and the answer goes into the dialog of the session that asked.
+- **It works on what your Claude plans include, and on several plans at once.** Duet uses up the one plan it belongs to. Hermes'
+  own sign-in to Claude [uses only extra credits bought on top](https://hermesagent.com/docs/integrations/providers) of a Max plan.
+  It can sign in with ChatGPT plans too, [change between accounts](https://hermesagent.com/docs/user-guide/features/credential-pools),
+  and hand work to Claude Code.
+- **A session can move to another machine with its work**, and you can open each one and write in it. The other two can start Claude
+  Code sessions as well; that they can move one isn't in the pages read.
+- **The answer goes into the dialog of the session that asked**, and the questions of all of a project's sessions stand in one list,
+  with their pictures. Duet's list of tasks marks what waits for you too.
 - **Done means checked** by code, along stages each project defines. Hermes' board does this for the required checks of a pull
   request; pooltime's stages go on to the release or whatever the project calls done.
-- **What it may decide is yours to give**: by a rule you said yes to, and you see and can take back each decision.
+- **Each decision made by a rule is listed with that rule**, and you can take it back. Standing rules as such Duet has too.
 
 **What stays out, and does the new direction speak against it?**
 
@@ -244,6 +247,14 @@ merged.
   went idle for 20.
 - **Its limits** are a hook that allows a short list of commands and tools. That guards against drift. It is not a wall: a check
   script can do whatever a shell can.
+
+**Added on 30 December** (#434):
+
+- An open pull request of the project that hasn't moved for a day and that no session is on is told to the assistant once, and again
+  after four days, unless it was left on purpose.
+- So is a session that the assistant started without tagging it automated, unless the owner took the tag off or wrote there.
+- Machines are read from the fleet before each look, so one that is renamed, joins or leaves needs nothing done.
+- A question the owner closed without an answer stays closed until they open it.
 
 ### What the owner asks for
 
@@ -307,7 +318,9 @@ are only asked of the assistant.
 **Proposed** (#509): when the owner presses an answer in the view, the app or the list, pooltime delivers it, not the assistant:
 into the dialog where there is one, else as the owner's own next message to that session, with the question it answers. Only a
 real press or typed words may do that, never a model's tool call. It needs a security review first: who may send as the owner, a
-question whose text the assistant wrote, a session that has gone on meanwhile, and profiles kept apart. Also wanted: a way to
+question whose text the assistant wrote, a session that has gone on meanwhile, and profiles kept apart. And for a press in the view:
+a session runs as the same user, so a program could use the view's token or `pooltime view reply` (#349); a reply from the command
+line has to be told apart from a press. Also wanted: a way to
 close a dialog as "no longer needed", clearly not as the owner's answer (#462).
 
 The first version let the assistant hold a question back for up to 2 minutes. That was never built: a question shows at once, and
@@ -466,8 +479,8 @@ question.
   down (both are on the same one), nobody notices.
 - A changed role or a new hook gets there by itself at a quiet moment: no turn, no dialog, nothing typed, the owner away for 10
   minutes. Changed scripts count at once.
-- A real reboot wasn't tried with them. For all other sessions pooltime has done this since 1.84.0 (#613): they go on by themselves
-  after a reboot, and it leaves these two to their own helper.
+- A real reboot wasn't tried. Other sessions go on by themselves after one since 1.84.0, also still to be tried for real (#613);
+  pooltime leaves these two to their own helper.
 - A long conversation isn't replaced by itself either. There is a command for it, with a note of at most 300 words; it is
   still to be tried.
 
@@ -494,7 +507,7 @@ reads at most half of what they read before, and would rather keep it than go ba
 made. **Proposed, when each is still done**, with only the numbers in #434:
 
 - **A fresh assistant that carries on from the list alone: before part 5 is designed**, which stands on it.
-- **Requests and stages counted by hand: before part 4 is out**, and again a week after. What is found wrong goes into part 2.
+- **Requests and stages counted by hand: before part 2 is designed**, which takes the rules for them over, and again a week after part 4.
 - **What it costs: before part 4 is out**, from the pool's figures for each project. Somebody with one subscription has to know what
   share of it an assistant uses before they turn it on.
 
@@ -540,17 +553,24 @@ The two assistants go on with today's tools until the part that replaces each of
    each profile and project; the tools of the try-out become tools of the fleet, for assistants only. Checks run on a machine that
    has the project, and only as approved, so the screen for the yes comes with this part: what is proposed, from which session, in
    its exact words (#349), drawn and approved before it is built. Both lists of the try-out are taken over.
-   - *Needs* part 1: an answer goes to its session by itself, and the list only notes it.
+   - *Needs* part 1: an answer from the phone goes to its session by itself, and the list notes it. One pressed in the terminal still
+     goes through the assistant until part 6, so the try-out's way of delivery (kept answers, dead dialogs, tries) stays until then.
    - *Text:* the list holds what the owner wrote, and until now pooltime says that it stores no prompts. So the README and the
-     retention page say what is kept, where and for how long. A profile that keeps no text can't have an assistant yet.
+     retention page say what is kept, where and for how long. A profile whose text must not be kept can't have an assistant yet, and
+     there is no setting for that any more: this part adds one.
    - *Done when* the machine of an assistant can be lost and nothing of its list is.
 3. **News from pooltime.** The server knows most of it already: states, dialogs, prompts, boards. It adds each session's job, pull
-   requests and compactions, and wakes the assistant, also one that is asleep or was stopped. With it a way to close a dialog as no
+   requests and compactions, and wakes the assistant, also one that is asleep or
+   whose process ended, but never one that the owner turned off. The rest of what the collector does moves too: pull requests that
+   stand still, sessions without their tag. Following the machines needs nothing, the server knows them. With it a way to close a dialog as no
    longer needed, clearly not as the owner's answer (#462).
    - *Needs* part 2: news belongs to a request, and the owner's words from other sessions have to go somewhere.
    - *Done when* the collector is gone, and an assistant whose process was killed is back at the next news.
-4. **Set-up** (#658). Role, hooks and limits ship with the pooltime plugin. It reads the project, tries its stages on finished work
-   and shows one page to approve. Until the yes it starts nothing. How it goes, step by step: the section "Set-up (#658)".
+4. **Set-up** (#658). Role, hooks, limits, the list beside the chat as in the try-out and the board for the phone ship with the
+   pooltime plugin. The assistant reads the project, tries its stages on finished work and shows one page to approve: stages and what
+   came out wrong, sessions to take on, open requests found, looks worth doing now and then, at most three questions, and "It removes
+   finished sessions, also ones you started" (yes / only its own). Until the yes it starts nothing. Turning it off is part of it. Its
+   design, with pictures of each step in the terminal, the view and the app, comes first and is made in #658.
    - *Needs* parts 2 and 3. What an assistant costs has to be known by then.
    - *Done when* a third project runs on it, and somebody who knows nothing of the try-out has set one up without help, on one
      machine.
