@@ -1311,13 +1311,20 @@
   },
   "keys": {
     "base_url": "https://fleet.example.com/fleet/v1/inference",
+    "pool": {"accounts": 7, "last_24h": {"est_subs": 0.9412}, "last_7d": {"est_subs": 4.79}, "last_30d": {"est_subs": 17.2}},
     "keys": [
-      {"name": "ci-app", "client": "key:ci-app", "created_at": "2026-10-31T09:00:00Z", "last_used": "2026-11-07T11:57:00Z",
-       "last_24h": {"requests": 412, "errors": 3, "tokens": 1240000}, "last_7d": {"requests": 2960, "errors": 11, "tokens": 9800000}},
+      {"name": "ci-app", "client": "key:ci-app", "created_at": "2026-09-26T09:00:00Z", "last_used": "2026-11-07T11:57:00Z",
+       "last_24h": {"requests": 412, "errors": 3, "tokens": 1240000, "sessions": 31, "est_subs": 0.0172},
+       "last_7d": {"requests": 2960, "errors": 11, "tokens": 9800000, "sessions": 214, "est_subs": 0.118},
+       "last_30d": {"requests": 10904, "errors": 31, "tokens": 36200000, "sessions": 790, "est_subs": 0.4029}},
       {"name": "ci-site", "client": "key:ci-site", "created_at": "2026-11-05T15:00:00Z", "last_used": "2026-11-07T10:02:00Z",
-       "last_24h": {"requests": 38, "errors": 0, "tokens": 210000}, "last_7d": {"requests": 96, "errors": 0, "tokens": 540000}},
+       "last_24h": {"requests": 38, "errors": 0, "tokens": 210000, "sessions": 3, "est_subs": 0.0016},
+       "last_7d": {"requests": 96, "errors": 0, "tokens": 540000, "sessions": 8, "est_subs": 0.0041},
+       "last_30d": {"requests": 96, "errors": 0, "tokens": 540000, "sessions": 8, "est_subs": 0.0041}},
       {"name": "nightly", "client": "key:nightly", "created_at": "2026-11-05T16:30:00Z", "last_used": null,
-       "last_24h": {"requests": 0, "errors": 0, "tokens": 0}, "last_7d": {"requests": 0, "errors": 0, "tokens": 0}}
+       "last_24h": {"requests": 0, "errors": 0, "tokens": 0, "sessions": 0, "est_subs": 0.0},
+       "last_7d": {"requests": 0, "errors": 0, "tokens": 0, "sessions": 0, "est_subs": 0.0},
+       "last_30d": {"requests": 0, "errors": 0, "tokens": 0, "sessions": 0, "est_subs": 0.0}}
     ]
   }
 }

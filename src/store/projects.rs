@@ -55,6 +55,8 @@ pub fn projects(conn: &Connection) -> anyhow::Result<HashMap<String, (String, Op
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageRow {
     pub ts: i64,
+    /// The client named by its credential or user agent, e.g. `key:ci-app` for a client key.
+    pub client: Option<String>,
     pub session_hash: Option<String>,
     /// The working directory the request named (hash), if any.
     pub cwd_hash: Option<String>,
@@ -71,12 +73,23 @@ pub struct UsageRow {
 
 /// Every `/v1/messages` request since `since` (unix seconds), oldest first.
 pub fn usage_rows(conn: &Connection, since: i64) -> anyhow::Result<Vec<UsageRow>> {
+    let mut rows = Vec::new();
+    for_each_usage_row(conn, since, |r| rows.push(r))?;
+    Ok(rows)
+}
+
+/// [`usage_rows`], one at a time: a month of them need not be held at once.
+pub fn for_each_usage_row(
+    conn: &Connection,
+    since: i64,
+    mut f: impl FnMut(UsageRow),
+) -> anyhow::Result<()> {
     let mut st = conn.prepare(
         "SELECT r.ts, r.session_hash, r.cwd_hash,
             (SELECT a.account FROM journal_attempts a WHERE a.request_id = r.id
              ORDER BY a.n DESC LIMIT 1),
             coalesce(r.input_tokens, 0), coalesce(r.output_tokens, 0),
-            coalesce(r.cache_read, 0), coalesce(r.cache_write, 0)
+            coalesce(r.cache_read, 0), coalesce(r.cache_write, 0), r.client
          FROM journal_requests r
          WHERE r.ts >= ?1 AND (r.path IS NULL OR r.path = '/v1/messages')
          ORDER BY r.ts, r.rowid",
@@ -91,10 +104,14 @@ pub fn usage_rows(conn: &Connection, since: i64) -> anyhow::Result<Vec<UsageRow>
             output_tokens: r.get(5)?,
             cache_read: r.get(6)?,
             cache_write: r.get(7)?,
+            client: r.get(8)?,
             ..UsageRow::default()
         })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    for r in rows {
+        f(r?);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 
 use super::attribution::UNKNOWN;
 use super::burn::consumed_between;
-use crate::store::projects::{projects as cwd_projects, usage_rows, UsageRow};
+use crate::store::projects::{for_each_usage_row, projects as cwd_projects, usage_rows, UsageRow};
 use crate::store::usage_history::{self, WINDOW_7D};
 use crate::store::Store;
 
@@ -257,6 +257,17 @@ struct QuotaSplit {
 }
 
 impl QuotaSplit {
+    /// From each account's consumption and all its weighted tokens in the same range.
+    fn new(consumed: &BTreeMap<String, f64>, weights: &BTreeMap<String, f64>) -> QuotaSplit {
+        QuotaSplit {
+            by_account: consumed
+                .iter()
+                .map(|(a, c)| (a.clone(), (*c, weights.get(a).copied().unwrap_or(0.0))))
+                .collect(),
+            known: !consumed.is_empty(),
+        }
+    }
+
     fn estimate(&self, weighted: &HashMap<String, f64>) -> Option<f64> {
         if !self.known {
             return None;
@@ -321,18 +332,7 @@ pub fn compute(
         .filter(|(a, _)| account_weight.get(*a).copied().unwrap_or(0.0) <= 0.0)
         .map(|(_, c)| c)
         .sum();
-    let quota_split = QuotaSplit {
-        by_account: consumed
-            .iter()
-            .map(|(a, c)| {
-                (
-                    a.clone(),
-                    (*c, account_weight.get(a).copied().unwrap_or(0.0)),
-                )
-            })
-            .collect(),
-        known: !consumed.is_empty(),
-    };
+    let quota_split = QuotaSplit::new(consumed, &account_weight);
     let quota = quota_split.known.then(|| Quota {
         consumed: consumed.values().sum(),
         unattributed,
@@ -432,6 +432,80 @@ pub fn report(store: &Store, now: OffsetDateTime, range: Range) -> anyhow::Resul
     let history = store.read(|c| usage_history::rows_since(c, WINDOW_7D, since))?;
     let consumed = consumed_between(&history, since, now);
     Ok(compute(&rows, &consumed, range, now))
+}
+
+/// What clients used in one window, in subscriptions (see the module docs).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClientQuota {
+    /// Everything the pool's accounts used; `None` when none was sampled rising in the window.
+    pub pool: Option<f64>,
+    /// Each client's part, in the order asked for; `None` when `pool` is, or when none of the
+    /// accounts that served it was sampled rising.
+    pub clients: Vec<Option<f64>>,
+}
+
+/// How much of the pool each of `clients` (its journal name, and the time its requests count
+/// from) used in each of the windows starting at `since` and ending at `now` (unix seconds). A
+/// blocking read: call off the async threads.
+pub fn client_quota(
+    store: &Store,
+    now: i64,
+    clients: &[(String, i64)],
+    since: &[i64],
+) -> anyhow::Result<Vec<ClientQuota>> {
+    let Some(oldest) = since.iter().copied().min() else {
+        return Ok(Vec::new());
+    };
+    // Per window: every account's weighted tokens, and each client's by account.
+    type Weights = (BTreeMap<String, f64>, HashMap<usize, HashMap<String, f64>>);
+    let mut windows: Vec<Weights> = vec![Weights::default(); since.len()];
+    let index: HashMap<&str, usize> = clients
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| (name.as_str(), i))
+        .collect();
+    store.read(|c| {
+        for_each_usage_row(c, oldest, |r| {
+            let Some(account) = &r.account else { return };
+            let w = weighted(&r);
+            let client = r.client.as_deref().and_then(|c| index.get(c).copied());
+            let client = client.filter(|&i| r.ts >= clients[i].1);
+            for (from, (all, by_client)) in since.iter().zip(&mut windows) {
+                if r.ts < *from {
+                    continue;
+                }
+                *all.entry(account.clone()).or_default() += w;
+                if let Some(i) = client {
+                    let by_account = by_client.entry(i).or_default();
+                    *by_account.entry(account.clone()).or_default() += w;
+                }
+            }
+        })
+    })?;
+    let history = store.read(|c| usage_history::rows_since(c, WINDOW_7D, oldest))?;
+    let none = HashMap::new();
+    Ok(since
+        .iter()
+        .zip(&windows)
+        .map(|(from, (all, by_client))| {
+            let consumed = consumed_between(&history, *from, now);
+            let split = QuotaSplit::new(&consumed, all);
+            ClientQuota {
+                pool: split.known.then(|| consumed.values().sum()),
+                clients: (0..clients.len())
+                    .map(|i| {
+                        let used = by_client.get(&i).unwrap_or(&none);
+                        // Served only by accounts not measured: unknown, not nothing.
+                        let weighs = used.values().any(|w| *w > 0.0);
+                        let measured = used
+                            .iter()
+                            .any(|(a, w)| *w > 0.0 && consumed.contains_key(a));
+                        split.estimate(used).filter(|_| measured || !weighs)
+                    })
+                    .collect(),
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -695,5 +769,81 @@ mod tests {
         assert_eq!(Range::parse("7d"), Some(Range::Week));
         assert_eq!(Range::parse("30d"), Some(Range::Month));
         assert_eq!(Range::parse("1y"), None);
+    }
+
+    /// Each window splits its own consumption, and a key counts only from when it was made.
+    #[test]
+    fn clients_get_their_part_of_each_window() {
+        use crate::store::journal::{self, AttemptRow, RequestRow};
+        use crate::store::usage_history::{insert_sample, Point};
+        const DAY: i64 = 86_400;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("pooltime.db")).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(store.exec(|c| {
+            let reset = Some(NOW + DAY);
+            for (ts, util) in [
+                (NOW - 5 * DAY, 0.0),
+                (NOW - 3 * DAY, 0.2),
+                (NOW - DAY, 0.2),
+                (NOW, 0.6),
+            ] {
+                insert_sample(c, "acct-a", WINDOW_7D, &Point { ts, util, reset })?;
+            }
+            for (id, ts, client, output) in [
+                ("old", NOW - 4 * DAY, Some("key:ci"), 10),
+                ("a", NOW - 3 * DAY, Some("key:ci"), 10),
+                ("b", NOW - 3 * DAY, None, 20),
+                ("c", NOW - 60, Some("key:ci"), 10),
+                ("d", NOW - 50, Some("key:gone"), 30),
+                ("e", NOW - 40, Some("key:other"), 500),
+                // Failed: it reached acct-a and used nothing.
+                ("f", NOW - 30, Some("key:other"), 0),
+            ] {
+                let row = RequestRow {
+                    id: id.into(),
+                    ts,
+                    path: Some("/v1/messages".into()),
+                    outcome: "completed".into(),
+                    client: client.map(str::to_string),
+                    output_tokens: Some(output),
+                    ..RequestRow::default()
+                };
+                let attempt = AttemptRow {
+                    n: 1,
+                    account: if id == "e" { "acct-b" } else { "acct-a" }.into(),
+                    provider: "anthropic".into(),
+                    outcome: "completed".into(),
+                    ..AttemptRow::default()
+                };
+                journal::insert(c, &row, &[attempt])?;
+            }
+            Ok(())
+        }))
+        .unwrap();
+        // `ci` was made after "old": that was an earlier key of its name.
+        let clients = [
+            ("key:ci".to_string(), NOW - 3 * DAY),
+            ("key:new".to_string(), NOW),
+            ("key:other".to_string(), 0),
+        ];
+        let q = client_quota(&store, NOW, &clients, &[NOW - DAY, NOW - 7 * DAY]).unwrap();
+        let near = |got: Option<f64>, want: f64| {
+            assert!((got.unwrap() - want).abs() < 1e-9, "{got:?} is not {want}");
+        };
+        near(q[0].pool, 0.4);
+        near(q[0].clients[0], 0.4 * 10.0 / 40.0);
+        near(q[1].pool, 0.6);
+        near(q[1].clients[0], 0.6 * 20.0 / 80.0);
+        near(q[1].clients[1], 0.0);
+        assert_eq!(
+            q[1].clients[2], None,
+            "its tokens are all on acct-b, never measured"
+        );
+        // Nothing sampled in the window: unknown.
+        let q = client_quota(&store, NOW, &clients, &[NOW + 1]).unwrap();
+        assert_eq!((q[0].pool, q[0].clients[0]), (None, None));
     }
 }

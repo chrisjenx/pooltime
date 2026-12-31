@@ -379,6 +379,8 @@ pub struct ClientTotals {
     pub errors: i64,
     /// Input, output, cache read and cache write tokens.
     pub tokens: i64,
+    /// Claude Code sessions its requests came from.
+    pub sessions: i64,
 }
 
 /// One client's use of the pool, from what the journal still holds.
@@ -398,30 +400,38 @@ pub fn client_usage(
     from: i64,
     windows: &[i64],
 ) -> anyhow::Result<ClientUsage> {
-    let last_seen = conn.query_row(
-        "SELECT max(ts) FROM journal_requests WHERE client = ?1 AND ts >= ?2",
-        rusqlite::params![client, from],
-        |r| r.get(0),
-    )?;
-    let mut st = conn.prepare(&format!(
-        "SELECT count(*),
-                coalesce(sum(outcome NOT IN {NOT_ERRORS}), 0),
-                coalesce(sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)
-                             + coalesce(cache_read, 0) + coalesce(cache_write, 0)), 0)
-         FROM journal_requests WHERE client = ?1 AND ts >= ?2"
-    ))?;
-    let windows = windows
-        .iter()
-        .map(|since| {
-            st.query_row(rusqlite::params![client, from.max(*since)], |r| {
+    // One pass for all the windows: a client's rows are found by scanning.
+    let columns: String = (0..windows.len())
+        .map(|i| {
+            let since = format!("ts >= ?{}", i + 3);
+            format!(
+                ", count(*) FILTER (WHERE {since}),
+                 coalesce(sum(outcome NOT IN {NOT_ERRORS}) FILTER (WHERE {since}), 0),
+                 coalesce(sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)
+                              + coalesce(cache_read, 0) + coalesce(cache_write, 0))
+                          FILTER (WHERE {since}), 0),
+                 count(DISTINCT session_hash) FILTER (WHERE {since})"
+            )
+        })
+        .collect();
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&client, &from];
+    args.extend(windows.iter().map(|w| w as &dyn rusqlite::ToSql));
+    let sql =
+        format!("SELECT max(ts){columns} FROM journal_requests WHERE client = ?1 AND ts >= ?2");
+    let (last_seen, windows) = conn.query_row(&sql, args.as_slice(), |r| {
+        let totals = (0..windows.len())
+            .map(|i| {
+                let at = 1 + 4 * i;
                 Ok(ClientTotals {
-                    requests: r.get(0)?,
-                    errors: r.get(1)?,
-                    tokens: r.get(2)?,
+                    requests: r.get(at)?,
+                    errors: r.get(at + 1)?,
+                    tokens: r.get(at + 2)?,
+                    sessions: r.get(at + 3)?,
                 })
             })
-        })
-        .collect::<Result<_, _>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((r.get(0)?, totals))
+    })?;
     Ok(ClientUsage { last_seen, windows })
 }
 

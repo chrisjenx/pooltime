@@ -577,7 +577,7 @@ ends the moment it is removed.
 
 ```sh
 pooltime keys add ci-app | gh secret set POOLTIME_KEY --repo me/app   # the key goes only to the pipe
-pooltime keys list                                                    # last use, requests, errors, tokens
+pooltime keys list                                                    # last use, requests, errors, share of a subscription
 pooltime keys remove ci-app                                           # stops working at once
 ```
 
@@ -616,6 +616,20 @@ In GitHub Actions, with `anthropics/claude-code-action`:
   standalone `pooltime server run` takes the keys of the pool that shares its pooltime home only.
 - A client that gets `401` with "unknown or was removed" has a wrong or removed key. A rejected key
   belongs to no name, so it doesn't show in `keys list`.
+
+### What a key uses
+
+The **Keys** view and `pooltime keys list` say how much of one subscription's weekly allowance each
+key used in the last 7 days (100% is all one account may use in a week), and how many Claude Code
+sessions that was. The view adds the average per session and the weekly average over 30 days.
+
+- It is an estimate. Anthropic reports only what an account used in all; pooltime splits that
+  between the requests the account served by their weighted tokens, as
+  [the Projects view does](dashboard.md). It is good for comparing keys, not a bill.
+- A key younger than 7 days counts from when it was added; its numbers are not scaled up.
+- *Unknown* means no account that served the key was measured using more in that time.
+- Tokens, 24 hours and 30 days are in `pooltime keys list --json`: `est_subs` is in subscriptions
+  (0.12 = 12% of one account's week).
 
 ## Manage a pool on another machine
 

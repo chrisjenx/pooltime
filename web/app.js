@@ -758,7 +758,9 @@
     const k = ui.keys;
     const seq = k.seq = (k.seq || 0) + (force ? 1 : 0);
     if (!manage || (ui.view !== "keys" && ui.view !== "requests")) return;
-    if (!force && k.doc && Date.now() - k.at < KEYS_MS) return;
+    // There it only needs their names, and the usage costs the pool a pass over its journal.
+    const every = ui.view === "keys" ? KEYS_MS : 300000;
+    if (!force && k.doc && Date.now() - k.at < every) return;
     try {
       const doc = await api("GET", "/api/v1/keys");
       if (seq !== k.seq) return; // asked before a key was added or removed
@@ -1237,11 +1239,12 @@
             autocomplete: "off", spellcheck: "false", maxlength: 64, oninput: (ev) => { ui.drafts[draft] = ev.target.value; } }),
           h("button", { type: "submit", class: "small" }, "Add key"),
           msgEl(draft)),
-        k.error ? h("p", { class: "msg err", text: k.error }) : null);
+        k.error ? h("p", { class: "msg err", text: k.error }) : null,
+        keysUse(k.doc));
       const errs = (x) => (x.last_24h || {}).errors || 0;
       const used = (x) => x.last_used ? Date.parse(x.last_used) : 0;
       const list = ((k.doc && k.doc.keys) || []).slice()
-        .sort((a, b) => (errs(b) > 0) - (errs(a) > 0) || used(b) - used(a) || a.name.localeCompare(b.name));
+        .sort((a, b) => (errs(b) > 0) - (errs(a) > 0) || weekUse(b) - weekUse(a) || used(b) - used(a) || a.name.localeCompare(b.name));
       const body = list.length ? h("div", { class: "cards" }, list.map(keyCard))
         : k.doc ? h("div", { class: "panel" }, h("p", { class: "empty", text: "No client keys. Add one for each place that uses the pool (one per repository), " +
           "so each can be watched and removed by itself." }))
@@ -1295,11 +1298,74 @@
       clients.map((c) => h("option", { value: c, selected: j.client === c, text: c })));
   }
 
+  // A share of one subscription's week, from an estimate in subscriptions. `pooltime keys list`
+  // rounds the same way (`sub_pct` in src/cli/keys.rs).
+  function subPct(est) {
+    const p = est * 100;
+    if (p < 0.005) return "<0.01%";
+    const scale = p >= 10 ? 1 : p >= 1 ? 10 : 100;
+    return Math.round(p * scale) / scale + "%";
+  }
+
+  const estOf = (w) => w && w.requests && typeof w.est_subs === "number" ? w.est_subs : null;
+  // For sorting: unknown after every number, nothing used last.
+  const weekUse = (k) => estOf(k.last_7d) ?? ((k.last_7d || {}).requests ? -1 : -2);
+  const DAY_MS = 24 * 3600 * 1000;
+  const keyAge = (k) => now() - Date.parse(k.created_at);
+
+  // What all keys used of the pool this week, and what the estimate is. Nothing from a pool that
+  // does not estimate it yet.
+  function keysUse(doc) {
+    const pool = doc && doc.pool;
+    const active = ((doc && doc.keys) || []).filter((k) => (k.last_7d || {}).requests);
+    if (!pool || !active.length) return null;
+    const ests = active.map((k) => estOf(k.last_7d)).filter((e) => e !== null);
+    const unknown = active.length - ests.length;
+    const whole = (pool.last_7d || {}).est_subs;
+    const parts = [];
+    if (ests.length && active.length > 1) {
+      parts.push("all keys together used about " + subPct(ests.reduce((t, e) => t + e, 0)) + " of one subscription's week" +
+        (unknown ? " (without " + unknown + " whose use is unknown)" : "") + ".");
+    }
+    if (typeof whole === "number") {
+      parts.push((parts.length ? "The" : "the") + " whole pool used " + whole.toFixed(2) + " of its " + pool.accounts +
+        (pool.accounts === 1 ? " subscription." : " subscriptions."));
+    }
+    if (!parts.length) return null;
+    return [h("p", { class: "keysum", text: "Last 7 days: " + parts.join(" ") }),
+      h("p", { class: "section-note last", text: "Subscription use is an estimate: what each account used of its weekly allowance, " +
+        "split between the requests it served by their tokens. 100% is all one subscription may use in a week." })];
+  }
+
+  // The time a key's 7 days cover: a younger key's numbers are never scaled up.
+  function keySpan(k) {
+    const age = keyAge(k);
+    if (!(age < 7 * DAY_MS)) return "last 7 days";
+    const [n, unit] = age >= 2 * DAY_MS ? [Math.floor(age / DAY_MS), "day"] : [Math.max(1, Math.floor(age / 3600000)), "hour"];
+    return "its first " + (n === 1 ? unit : n + " " + unit + "s");
+  }
+
+  function keyUse(k) {
+    const w = k.last_7d || {};
+    if (!w.requests || w.est_subs === undefined) return null;
+    if (w.est_subs === null) {
+      return h("div", { class: "keyuse" }, h("p", { class: "dim",
+        text: "Subscription use unknown: the accounts' usage was not measured in this time." }));
+    }
+    const n = w.sessions || 0;
+    return h("div", { class: "keyuse" },
+      h("div", null, h("span", { class: "big", text: subPct(w.est_subs) }), " of one subscription's week"),
+      h("div", { class: "dim small", text: keySpan(k) + (n ? " · " + num(n) + (n === 1 ? " session"
+        : " sessions, about " + subPct(w.est_subs / n) + " each") : "") }));
+  }
+
   function keyCard(k) {
     const kv = (t, v) => [h("dt", { text: t }), h("dd", null, v)];
     const day = k.last_24h || {};
     const week = k.last_7d || {};
-    const recent = k.last_used && now() - Date.parse(k.last_used) < 24 * 3600 * 1000;
+    const month = estOf(k.last_30d);
+    const weeks = Math.min(keyAge(k), 30 * DAY_MS) / (7 * DAY_MS);
+    const recent = k.last_used && now() - Date.parse(k.last_used) < DAY_MS;
     const state = day.errors ? ["erroring", day.errors + (day.errors === 1 ? " error" : " errors")]
       : recent ? ["ready", "in use"]
       : ["badge", k.last_used ? "idle" : "never used"];
@@ -1311,10 +1377,12 @@
     const ask = (name) => { ui.keys.confirm = name; delete ui.msgs["keys:" + k.name]; paintView(); };
     return h("div", { class: "card" + (day.errors ? " sev-erroring" : recent ? " sev-ready" : "") },
       h("div", { class: "card-head" }, h("h3", { text: k.name }), h("span", { class: "pill " + state[0], text: state[1] })),
+      keyUse(k),
       h("dl", { class: "kv" },
         kv("Last used", k.last_used ? rel(k.last_used) + " (" + clock(k.last_used) + ")" : "never"),
         kv("24 hours", totals(day, true)),
         kv("7 days", totals(week, false)),
+        month !== null && weeks >= 2 ? kv("30 days", subPct(month / weeks) + " a week on average") : null,
         kv("Created", rel(k.created_at) + " (" + clock(k.created_at) + ")")),
       // Not on a key just made: nothing had time to use it.
       k.last_used || now() - Date.parse(k.created_at) < 600000 ? null : h("p", { class: "dim small", text: "If the client already ran, check its base URL and that its secret holds the whole key." }),

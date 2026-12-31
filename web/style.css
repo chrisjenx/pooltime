@@ -288,7 +288,7 @@ table.accounts tr.sev-needs_login td:first-child, table.accounts tr.sev-billing 
 .card.sev-erroring { border-left: 4px dashed var(--bad); }
 .card.sev-ready { border-left: 4px solid var(--ok); }
 .card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.card-head h3 { font-size: 15px; }
+.card-head h3 { font-size: 15px; min-width: 0; overflow-wrap: anywhere; }
 .card-head .pill:first-of-type { margin-left: auto; }
 .card .email { color: var(--muted); margin-top: -6px; }
 .kv { display: grid; grid-template-columns: 92px 1fr; gap: 3px 10px; font-size: 13px; }
@@ -383,3 +383,10 @@ svg.burn .used.cur { opacity: 1; }
 svg.burn .proj { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 3 2; }
 svg.burn .hit { fill: transparent; }
 svg.burn g:hover .used { opacity: 1; }
+
+/* Keys: what each used of a subscription. */
+.keyuse { border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+.keyuse p { margin: 0; font-size: 13px; }
+.keyuse .big { font-size: 22px; font-weight: 700; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.keysum { margin: 14px 0 4px; }
+.section-note.last { margin-bottom: 0; }
