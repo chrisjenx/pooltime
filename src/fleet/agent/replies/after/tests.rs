@@ -253,6 +253,19 @@ async fn two_views_at_once_give_one_answer() {
     assert_eq!(a.given().len(), 1);
 }
 
+/// Whatever its id, while another one to that message is on its way.
+#[tokio::test]
+async fn an_answer_waits_for_its_turn_by_the_message() {
+    let a = Asked::new().await;
+    let turn = Replies::new(a.fleet.path()).turn(&a.key()).await;
+    let (first, again) = tokio::join!(a.yes("a", None), a.yes("b", Some(5)));
+    assert!(is(&first, NOT_NOW), "{first:?}");
+    assert!(is(&again, ANSWER_UNSURE), "{again:?}");
+    a.nothing("not its turn");
+    drop(turn);
+    assert!(a.yes("a", Some(5)).await.ok);
+}
+
 /// What only [`after::fits`] says is tested there: here that it is asked, also on a repeat.
 #[tokio::test]
 async fn an_answer_that_does_not_fit_the_message_goes_nowhere() {
@@ -457,6 +470,19 @@ async fn nobody_is_told_that_nothing_arrived_before_that_is_known() {
     let r = a.yes("a", Some(900)).await;
     assert!(is(&r, MOVED_ON), "{r:?}");
     assert_eq!(a.given().len(), 1);
+}
+
+/// What the service took may show in the session a little later.
+#[tokio::test]
+async fn an_answer_is_not_given_up_right_after_its_try() {
+    let a = Asked::new().await;
+    a.does(Does::HangsUp);
+    assert!(is(&a.yes("a", None).await, ANSWER_UNSURE));
+    let ended = Replies::new(a.fleet.path()).get(&a.key()).unwrap().ended;
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    a.rig.row(queued("No"));
+    assert!(is(&a.yes("a", Some(9)).await, MOVED_ON));
+    assert!(now_ms() >= ended.unwrap() + SETTLE_MS);
 }
 
 #[tokio::test]

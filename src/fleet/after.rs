@@ -345,5 +345,8 @@ mod tests {
         );
         assert!(fits(said, &after("abcd"), &words("abcd", "Yes")).is_err());
         assert!(fits(said, &after("Go?"), &words("Go?", "Yes")).is_ok());
+        // There twice, though the owner saw it once.
+        let twice = said.replace("abcd", "Go?");
+        assert!(fits(&twice, &after("Go?"), &words("Go?", "Yes")).is_err());
     }
 }
