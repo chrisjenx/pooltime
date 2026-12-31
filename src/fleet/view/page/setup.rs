@@ -22,7 +22,7 @@ use super::data::{Offered, Read};
 use super::draw::{failed, scroll, Layout};
 use super::keys::only_a_number;
 use super::rows::{ends, Builder, Row};
-use super::{Do, Page, Spot, SAID_FOR, TOO_SOON};
+use super::{not_taken, Do, Page, Spot, SAID_FOR, TOO_SOON};
 use crate::fleet::list::levels::{Area, Level};
 use crate::fleet::list::setup::{is_a_kind, is_a_name, Found, Seen};
 use crate::fleet::list::{Message, Running, Stage, MAX_TEXT};
@@ -575,7 +575,9 @@ impl App {
             }
             Err(e) => e,
         };
-        let refused = retry::refused(&e);
+        // Of a gateway's error nobody knows whether it arrived. Only a start says with one why it failed.
+        let sure = matches!(ask, Ask::Again(_)) || not_taken(&e).is_some();
+        let refused = retry::refused(&e).filter(|_| sure);
         // Its answer was lost, not what they said.
         let page = self.lists.page.as_ref().filter(|_| open);
         if refused.is_none() && page.is_some_and(|p| p.has_done(ask)) {

@@ -503,7 +503,7 @@ fn what_is_checked_is_said_as_it_is() {
     );
     says(
         json!([bare("yours"), check("done", "in-release")]),
-        "checked on GitHub: released; else yours",
+        "checked on GitHub: released; else your word",
     );
     says(
         json!([bare("moving")]),
@@ -565,7 +565,9 @@ fn a_lost_answer_is_not_said_to_have_failed() {
     let lost = || Err(anyhow::anyhow!("no route"));
     let mut own = shop(&["Q2"]);
     (own["setup"], own["rev"]) = (json!({"state": "approved"}), json!(6));
-    for list_first in [true, false] {
+    let gateway = || Err(refused(504, "gateway timeout"));
+    for (list_first, by_gateway) in [(true, false), (false, false), (true, true), (false, true)] {
+        let lost = || if by_gateway { gateway() } else { lost() };
         let mut p = open((80, 24));
         p.key(KeyCode::Tab);
         let ask = asked(p.key(KeyCode::Enter));

@@ -98,7 +98,7 @@ fn checked(all: &[Stage]) -> String {
     let rest = match (word, yours) {
         (true, true) => "a session's word, or yours",
         (true, false) => "a session's word",
-        (false, true) => "yours",
+        (false, true) => "your word",
         (false, false) => "",
     };
     match (checks.is_empty(), rest.is_empty()) {
