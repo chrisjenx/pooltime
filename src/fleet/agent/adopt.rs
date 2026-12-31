@@ -2075,7 +2075,8 @@ async fn hand_over(http: &Http, p: &Pass<'_>, c: &Candidate) -> Handed {
         Sent::Refused(e) => Handed::Refused(e),
         Sent::NotAllowed(e) => Handed::NotAllowed(e),
         Sent::Unreachable(e) => Handed::Unreached(format!(
-            "couldn't reach the fleet server ({e}); nothing changed here"
+            "couldn't reach the fleet server ({}); nothing changed here",
+            e.without_url()
         )),
         // Sent, but no answer: the server may have taken it (it finishes an adopt whatever the
         // machine does). The same hand-over again is answered from the token's hash:

@@ -207,8 +207,8 @@ this path; tokens do.
   asks for itself (`view-server.direct.json`). Joining again starts over.
 - **Which certificate.** On this path only the server's own certificate counts, by its fingerprint, on
   every connection; a machine that joined with a pinned code takes no other than its pin. Nothing is
-  sent before that, so a wrong address, or a stranger who has it in another network, costs at most a
-  second.
+  sent before that, so a wrong address, or a stranger who has it in another network, costs a second
+  or two.
 - **Changing over.** New requests take the direct path as soon as it works, and the name as soon as it
   doesn't; a laptop that changes networks is noticed by its own address. What is under way stays where
   it is. A request on a connection that breaks fails as it always did, and Claude Code tries it again.
@@ -220,6 +220,8 @@ this path; tokens do.
 
 With `direct` off too, the doctor and the view's machines screen say when the server answers in a
 machine's network while its name gives only public addresses: have the DNS there give the internal one.
+To know that, a machine opens a connection to the server's address now and then, checks the certificate
+and sends nothing.
 
 Then make a join code for each machine and each view. These commands work on the server's files
 directly, so the server need not be running:

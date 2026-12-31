@@ -115,7 +115,7 @@ pub async fn join(fleet_dir: &Path, code: &str) -> anyhow::Result<ViewConfig> {
     }
     tls::create_private_dir(fleet_dir)?;
     let cert = fleet_dir.join(CERT_FILE);
-    route::forget(&cert)?;
+    route::forget(&cert);
     crate::fleet::agent::save_cert(&cert, joined.pem.as_deref())?;
     let cfg = ViewConfig {
         server: joined.server,

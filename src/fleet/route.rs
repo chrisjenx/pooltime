@@ -71,14 +71,15 @@ pub fn file_for(cert: &Path) -> PathBuf {
     cert.with_extension("direct.json")
 }
 
-/// Forget what was heard for `cert`'s machine or view: it joins (again).
-pub fn forget(cert: &Path) -> anyhow::Result<()> {
+/// Forget what was heard for `cert`'s machine or view: it joins (again). Never in the way of the
+/// join, whose code is spent by now: what is left is tied to the old token.
+pub fn forget(cert: &Path) {
     let file = file_for(cert);
     match std::fs::remove_file(&file) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("remove {}", file.display()))
+            tracing::warn!("could not remove {}: {e}", file.display());
         }
-        _ => Ok(()),
+        _ => {}
     }
 }
 
@@ -199,7 +200,7 @@ impl Via {
 
     /// The server there refused this machine's token: not the one that answers by the name, or
     /// not any more. Forgotten until that one names it again.
-    fn refused(&self) {
+    pub fn refused(&self) {
         tracing::warn!(addr = %self.at, "fleet server: the direct one refused this machine's token, using its name");
         self.route.learn(None);
     }
@@ -229,7 +230,11 @@ impl Via {
                 n => doubled(BROKEN, n - 2, BROKEN_MAX),
             }
         };
-        st.now = Now::Public(Instant::now() + wait);
+        st.now = match wait {
+            // The next request waits for the check: by the name it may not get anywhere.
+            Duration::ZERO => Now::Unknown,
+            wait => Now::Public(Instant::now() + wait),
+        };
         st.epoch += 1;
     }
 }
@@ -489,6 +494,9 @@ impl Route {
             Now::Public(until) => {
                 if !st.checking && Instant::now() >= until {
                     st.checking = true;
+                    // Not under the lock: a runtime that is ending drops the task, and with it
+                    // `Checking`, right here.
+                    drop(st);
                     let checking = Checking(self.clone());
                     tokio::spawn(async move {
                         let _turn = checking.0.checks.lock().await;
@@ -574,9 +582,10 @@ impl Route {
 
     /// The server's address in this machine's own network, when its name leads outside all the
     /// same: every connection by the name then goes out and depends on the internet line.
-    pub async fn outside(self: &Arc<Self>) -> Option<SocketAddr> {
+    /// Fails when the name can't be resolved, which says nothing about where it leads.
+    pub async fn outside(self: &Arc<Self>) -> anyhow::Result<Option<SocketAddr>> {
         if self.host.parse::<IpAddr>().is_ok() {
-            return None;
+            return Ok(None);
         }
         let near: Vec<SocketAddr> = {
             let mut st = lock(&self.state);
@@ -585,13 +594,12 @@ impl Route {
             let near = |a: &SocketAddr| is_lan(a.ip()) && own_address(*a).is_some_and(is_lan);
             addrs.unwrap_or_default().into_iter().filter(near).collect()
         };
-        let at = self.first_to_answer(near).await?;
-        let gives = tokio::time::timeout(RESOLVE, self.resolve())
-            .await
-            .ok()?
-            .ok()?;
+        let Some(at) = self.first_to_answer(near).await else {
+            return Ok(None);
+        };
+        let gives = tokio::time::timeout(RESOLVE, self.resolve()).await??;
         let gives: Vec<IpAddr> = gives.iter().map(SocketAddr::ip).collect();
-        leads_out(&gives).then_some(at)
+        Ok(leads_out(&gives).then_some(at))
     }
 
     /// Whether the name led outside when [`Http::follow`] last looked.
@@ -805,10 +813,11 @@ impl Http {
         };
         loop {
             let asked = self.ask(server, token).await;
-            let outside = route.outside().await.is_some();
-            let was = route
+            let was = route.leads_outside();
+            let outside = route.outside().await.map_or(was, |at| at.is_some());
+            route
                 .leads_outside
-                .swap(outside, std::sync::atomic::Ordering::Relaxed);
+                .store(outside, std::sync::atomic::Ordering::Relaxed);
             if outside && !was {
                 tracing::warn!(
                     "the fleet server is in this network, but its name leads outside: {}",
@@ -882,6 +891,16 @@ impl Req {
     }
 }
 
+/// Whether the fleet server itself refused the token. The pool behind it answers 401 too, to a key
+/// or for an account of its own: that request arrived.
+fn token_refused(r: &reqwest::Response) -> bool {
+    let pools = r
+        .headers()
+        .contains_key(crate::server::inference::REQUEST_ID_HEADER)
+        || r.url().path().starts_with("/fleet/v1/pool");
+    r.status() == reqwest::StatusCode::UNAUTHORIZED && !pools
+}
+
 /// Send `req` on the direct path, if that is the one to take. `None`: it goes by the name, and
 /// the server has not taken it (nothing was sent, or its token was refused).
 async fn directly(
@@ -895,7 +914,7 @@ async fn directly(
     req.url_mut().set_ip_host(via.at.ip()).ok()?;
     req.url_mut().set_port(Some(via.at.port())).ok()?;
     match client.execute(req).await {
-        Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
+        Ok(r) if token_refused(&r) => {
             via.refused();
             None
         }

@@ -875,8 +875,8 @@ fn one_machine(
     }
     if m.server_outside {
         let text =
-            "the fleet server is in its network, but the server's name leads outside there · \
-                    pooltime agent doctor on it says more";
+            "the fleet server is in the same network, but its name leads over the internet · \
+                    see pooltime agent doctor there";
         wrapped(text, INDENT, amber, width, out);
     }
     restart_lines(m, now_ms, width, out);

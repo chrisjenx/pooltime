@@ -86,37 +86,31 @@ impl Dialer {
     /// Open the websocket at `path` (`/fleet/v1/tunnels/<id>/agent`).
     pub async fn dial(&self, path: &str) -> anyhow::Result<Ws> {
         // Nothing has been sent when the direct path fails: the name is tried at once.
-        let mut direct = None;
         if let Some(via) = self.route.choose().await {
             match self.route.connect(via.at).await {
-                Ok(s) => direct = Some(s),
+                Ok(stream) => match self.upgrade(stream, path).await {
+                    // Not taken, and no server of this machine's: the one by the name is.
+                    Err(Refusal(Some(401), _)) => via.refused(),
+                    r => return r.map_err(|r| r.1),
+                },
                 Err(e) => {
                     tracing::debug!("fleet server, directly: {e:#}");
                     via.lost();
                 }
             }
         }
-        let stream = match direct {
-            Some(s) => s,
-            None => self.by_name().await?,
-        };
-        let mut req = format!("wss://{}:{}{path}", self.host, self.port)
-            .into_client_request()
-            .context("websocket request")?;
-        let h = req.headers_mut();
-        h.insert(
-            "authorization",
-            format!("Bearer {}", self.token)
-                .parse()
-                .context("token is not a valid header")?,
-        );
-        h.insert(VERSION_HEADER, PROTOCOL_VERSION.into());
+        let stream = self.by_name().await?;
+        self.upgrade(stream, path).await.map_err(|r| r.1)
+    }
+
+    async fn upgrade(&self, stream: TlsStream<TcpStream>, path: &str) -> Result<Ws, Refusal> {
+        let req = self.upgrade_request(path)?;
         let config = WebSocketConfig::default()
             .max_message_size(Some(FRAME_LIMIT))
             .max_frame_size(Some(FRAME_LIMIT));
         let handshake = tokio_tungstenite::client_async_with_config(req, stream, Some(config));
         match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
-            Err(_) => bail!("websocket handshake timed out"),
+            Err(_) => Err(anyhow!("websocket handshake timed out").into()),
             Ok(Ok((ws, _))) => Ok(ws),
             Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
                 let body = resp
@@ -128,9 +122,37 @@ impl Dialer {
                     .ok()
                     .and_then(|v| v["error"].as_str().map(str::to_owned))
                     .unwrap_or_else(|| body.into_owned());
-                bail!("server answered {}: {msg}", resp.status())
+                let status = resp.status();
+                Err(Refusal(
+                    Some(status.as_u16()),
+                    anyhow!("server answered {status}: {msg}"),
+                ))
             }
-            Ok(Err(e)) => Err(e).context("websocket handshake"),
+            Ok(Err(e)) => Err(anyhow::Error::from(e).context("websocket handshake").into()),
         }
+    }
+
+    fn upgrade_request(&self, path: &str) -> anyhow::Result<http::Request<()>> {
+        let mut req = format!("wss://{}:{}{path}", self.host, self.port)
+            .into_client_request()
+            .context("websocket request")?;
+        let h = req.headers_mut();
+        h.insert(
+            "authorization",
+            format!("Bearer {}", self.token)
+                .parse()
+                .context("token is not a valid header")?,
+        );
+        h.insert(VERSION_HEADER, PROTOCOL_VERSION.into());
+        Ok(req)
+    }
+}
+
+/// Why a websocket didn't open, with the server's status when it answered.
+struct Refusal(Option<u16>, anyhow::Error);
+
+impl From<anyhow::Error> for Refusal {
+    fn from(e: anyhow::Error) -> Refusal {
+        Refusal(None, e)
     }
 }

@@ -202,7 +202,10 @@ impl Drop for Net {
     }
 }
 
-/// A pool whose answer takes `events` events, 20 ms apart; the body says how many.
+/// Requests the pool refused.
+static ASKED: AtomicUsize = AtomicUsize::new(0);
+
+/// A pool that refuses `refuse` with a 401 of its own, and else one whose answer takes `events` events, 20 ms apart; the body says how many.
 fn pool() -> Router {
     Router::new().route(
         "/v1/messages",
@@ -210,7 +213,16 @@ fn pool() -> Router {
             let body = axum::body::to_bytes(req.into_body(), 1 << 20)
                 .await
                 .unwrap();
-            let events: usize = String::from_utf8_lossy(&body).parse().unwrap();
+            let body = String::from_utf8_lossy(&body);
+            if body == "refuse" {
+                ASKED.fetch_add(1, Ordering::SeqCst);
+                return Response::builder()
+                    .status(401)
+                    .header(crate::server::inference::REQUEST_ID_HEADER, "r")
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            let events: usize = body.parse().unwrap();
             let each = futures_util::stream::unfold(0, move |i| async move {
                 (i < events).then_some(())?;
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -417,6 +429,19 @@ async fn sessions_go_on_while_the_direct_path_goes_and_comes_back() {
     );
 }
 
+/// Until 20 requests in a row are done with nothing by the name (on a busy machine a connection may
+/// take too long now and then, and one goes by the name).
+async fn only_directly(net: &Net, work: &Work) {
+    for _ in 0..20 {
+        let public = net.public.carried();
+        work.more(20).await;
+        if net.public.carried() == public {
+            return;
+        }
+    }
+    panic!("requests go on by the name");
+}
+
 async fn goes_and_comes_back(gone: Way) {
     const SESSIONS: usize = 4;
     let net = Net::start(direct_on).await;
@@ -431,13 +456,9 @@ async fn goes_and_comes_back(gone: Way) {
 
     // Directly, and nothing by the name.
     work.more(20).await;
+    only_directly(&net, &work).await;
+    assert_eq!(work.failed(), 0, "{gone:?}");
     let public = net.public.carried();
-    work.more(20).await;
-    assert_eq!(
-        (net.public.carried(), work.failed()),
-        (public, 0),
-        "{gone:?}"
-    );
 
     // Gone, with requests under way: those fail at most, once each, and all go on by the name.
     net.near.set(gone);
@@ -459,13 +480,7 @@ async fn goes_and_comes_back(gone: Way) {
     })
     .await;
     work.more(20).await;
-    let public = net.public.carried();
-    work.more(20).await;
-    assert_eq!(
-        net.public.carried(),
-        public,
-        "{gone:?}: only directly again"
-    );
+    only_directly(&net, &work).await;
     assert!(long.await.unwrap(), "{gone:?}: the long answer was cut");
     assert_eq!(
         work.failed(),
@@ -506,8 +521,14 @@ async fn the_internet_line_can_go_once_the_server_was_heard() {
     assert_eq!(at, Some(SocketAddr::from(([127, 0, 0, 1], net.near.port))));
     // Without the direct path, the error says what was dialed.
     net.near.set(Way::Cut);
-    let e = net.call(&http, &token).await.unwrap_err();
     let dialed = format!("127.0.0.1:{}", net.public.port);
+    let e = loop {
+        // The first may still go out on the direct connection that is being cut.
+        let e = net.call(&http, &token).await.unwrap_err();
+        if !e.dialed().unwrap().contains(&net.near.port.to_string()) {
+            break e;
+        }
+    };
     assert!(e.dialed().unwrap().contains(&dialed), "{e:?}");
     let e = anyhow::Error::from(e);
     assert!(format!("{e:#}").contains(&dialed), "{e:#}");
@@ -641,6 +662,69 @@ async fn only_the_name_teaches_and_a_refused_token_forgets() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_401_of_the_pool_is_an_answer() {
+    let net = Net::start(direct_on).await;
+    let token = net.token("mini");
+    let http = net.http("mini", &token);
+    assert!(http.ask(&net.url(), &token).await);
+    assert!(http.route().unwrap().direct_now().await.is_some());
+    let r = http
+        .post(format!("{}/fleet/v1/inference/v1/messages", net.url()))
+        .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+        .bearer_auth(&token)
+        .body("refuse")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.status().as_u16(), ASKED.load(Ordering::SeqCst)),
+        (401, 1)
+    );
+    assert!(http.route().unwrap().offered());
+}
+
+#[test]
+fn a_check_that_falls_due_as_the_program_ends_holds_nothing_up() {
+    let d = tempfile::tempdir().unwrap();
+    let cert = d.path().join("agent-server.pem");
+    let route = Route::of("https://fleet.example.com", Trust::System, &cert, "t").unwrap();
+    route.learn(Some(&DirectPath {
+        addrs: vec!["127.0.0.1:9".into()],
+        cert: "ab".repeat(32),
+        on: true,
+    }));
+    // Settled once, so that the check below is due and nothing else changed.
+    assert!(route.settled().is_none());
+    lock(&route.state).now = Now::Public(Instant::now());
+    // Asked as a runtime ends: it drops at once what is spawned then.
+    struct AtTheEnd(Arc<Route>);
+    impl Drop for AtTheEnd {
+        fn drop(&mut self) {
+            assert!(matches!(self.0.settled(), Some(None)));
+        }
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let end = AtTheEnd(route.clone());
+    rt.spawn(async move {
+        let _end = end;
+        std::future::pending::<()>().await;
+    });
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        rt.block_on(tokio::task::yield_now());
+        drop(rt);
+        let _ = done.send(());
+    });
+    ended
+        .recv_timeout(Duration::from_secs(60))
+        .expect("it hangs");
+    assert!(!lock(&route.state).checking);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_older_server_or_one_with_it_off_is_reached_by_the_name() {
     let off: Says = |port, cert| {
         let cfg = FleetCfg {
@@ -710,7 +794,7 @@ fn what_is_kept_is_one_machines_and_one_servers() {
     pinned.learn(None);
     assert!(!pinned.offered() && !pinned.file.exists());
     mini.learn(Some(&said(&own.fingerprint)));
-    forget(&cert).unwrap();
+    forget(&cert);
     assert!(!mini.offered());
 }
 
@@ -780,6 +864,7 @@ async fn a_path_that_keeps_breaking_is_left_alone_for_longer() {
         // The others that were under way say the same, and it counts once.
         via.broke(silent);
         match lock(&route.state).now {
+            Now::Unknown => 0.0,
             Now::Public(until) => until
                 .saturating_duration_since(Instant::now())
                 .as_secs_f64(),

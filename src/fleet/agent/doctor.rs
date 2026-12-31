@@ -317,7 +317,7 @@ async fn check_path(cfg: &AgentConfig) -> Vec<Check> {
             },
         });
     }
-    if let Some(at) = route.outside().await {
+    if let Ok(Some(at)) = route.outside().await {
         out.push(Check::warn(format!(
             "the fleet server is in this network, at {at}, but its name leads outside ({}): \
              connections by the name go out and come back, and stop when the internet line does. \
