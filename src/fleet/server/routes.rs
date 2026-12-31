@@ -1305,6 +1305,10 @@ struct ReplyRequest {
     /// they can't go in one by one.
     #[serde(default)]
     answers: Vec<crate::fleet::dialog::DialogAnswer>,
+    /// What the owner had before them when they gave `answers`: those go into the dialog that asks
+    /// just that, or nowhere, and `text` isn't used. Only from the owner's own views.
+    #[serde(default)]
+    shown: Option<Vec<crate::fleet::dialog::Shown>>,
 }
 
 /// `id` as a reply's own id, or a 400.
@@ -1516,7 +1520,7 @@ async fn session_action(
     Path((session_id, action)): Path<(String, String)>,
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Json<CommandOutcome>, ApiError> {
-    authorize(&state, &headers, Role::View)?;
+    let who = authorize(&state, &headers, Role::View)?;
     let body = body.map_err(|e| {
         let large = action == "reply" && e.status() == StatusCode::PAYLOAD_TOO_LARGE;
         let e = ApiError::new(e.status(), e.body_text());
@@ -1615,14 +1619,40 @@ async fn session_action(
                     "answers need the dialog they are for",
                 ));
             }
-            answers = req.answers;
-            Command::Reply {
-                session_id: session_id.clone(),
-                text: req.text,
-                images: req.images,
-                dialog: req.dialog,
-                send_id: send_id(req.send_id)?,
-                tried_ms_ago: req.tried_ms_ago,
+            if let Some(shown) = req.shown {
+                // A program pooltime runs is not its owner's press.
+                if who.is_internal() {
+                    let why = "only the owner's own views can say what the owner was shown";
+                    return Err(ApiError::new(StatusCode::FORBIDDEN, why));
+                }
+                let whole = !req.answers.is_empty() && req.images.is_empty();
+                let (Some(id), true) = (send_id(req.send_id)?, whole) else {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "answers to what was shown need `answers` and a `send_id`, and take no images",
+                    ));
+                };
+                Command::Answer {
+                    session_id: session_id.clone(),
+                    dialog: req.dialog.unwrap_or_default(),
+                    answers: req.answers,
+                    images: Vec::new(),
+                    send_id: Some(id),
+                    tried_ms_ago: req.tried_ms_ago,
+                    text: None,
+                    one_text: false,
+                    shown: Some(shown),
+                }
+            } else {
+                answers = req.answers;
+                Command::Reply {
+                    session_id: session_id.clone(),
+                    text: req.text,
+                    images: req.images,
+                    dialog: req.dialog,
+                    send_id: send_id(req.send_id)?,
+                    tried_ms_ago: req.tried_ms_ago,
+                }
             }
         }
         "rewind" => {
@@ -1655,6 +1685,9 @@ async fn session_action(
             let again = matches!(
                 command,
                 Command::Reply {
+                    tried_ms_ago: Some(_),
+                    ..
+                } | Command::Answer {
                     tried_ms_ago: Some(_),
                     ..
                 }
@@ -1692,6 +1725,23 @@ async fn session_action(
                 state.wrote_to(&session_id, told);
             }
             out
+        }
+        command @ Command::Answer { .. } => {
+            let told = state.registry().news_at(&session_id);
+            let sent = answers::answer_as_shown(&state, &machine, command, wait).await;
+            let outcome = match &sent {
+                Ok(_) => "taken",
+                Err(e) => e.code().unwrap_or("unsure"),
+            };
+            tracing::info!(session = %session_id, by = %who.name, outcome, "the owner's answer to a dialog");
+            sent.map(|result| {
+                state.wrote_to(&session_id, told);
+                Json(CommandOutcome {
+                    machine,
+                    result,
+                    placement: None,
+                })
+            })
         }
         command => run_command_for(&state, machine, command, wait).await,
     };

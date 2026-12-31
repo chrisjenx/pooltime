@@ -130,6 +130,9 @@ pub mod capability {
     /// Code's hook waits beside it ([`super::SessionInfo::dialog_hook`]); listed while the agent
     /// listens for the hooks.
     pub const DIALOG_ANSWERS: &str = "dialog_answers";
+    /// Compares what the owner was shown with the dialog's own words before it answers that
+    /// ([`super::Command::Answer`]'s `shown`); listed with [`DIALOG_ANSWERS`].
+    pub const SHOWN_ANSWERS: &str = "shown_answers";
     /// Takes Allow or Deny for a permission prompt ([`super::Command::AnswerPrompt`]) where Claude
     /// Code's hook waits beside it ([`super::SessionInfo::prompt_hooks`]), and says what it asks
     /// ([`super::Command::Prompts`]); listed while the agent listens for the hooks. (1.77's
@@ -1822,6 +1825,9 @@ pub mod server_capability {
     /// `answers` for an open question. With a machine that lists [`super::capability::REPLY_ONCE`],
     /// sending the same one again is always safe.
     pub const REPLY_ONCE: &str = "reply_once";
+    /// Takes `shown` with a reply's `answers`: they go into the dialog that has those very words, or
+    /// nowhere, on machines with [`super::capability::SHOWN_ANSWERS`].
+    pub const REPLY_AS_SHOWN: &str = "reply_as_shown";
     /// Pairs port tunnels (`/fleet/v1/tunnels`).
     pub const TUNNEL: &str = "tunnel";
     /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).
@@ -3017,6 +3023,9 @@ pub const STOPPED_FOR_MOVE: &str = "the session takes no answer while it moves";
 pub const ANSWERED_FIRST: &str = "that dialog was answered already";
 /// How the error begins for answers that don't fit the dialog; what is wrong follows.
 pub const BAD_ANSWER: &str = "the answer does not fit the dialog";
+/// How the error begins when the dialog doesn't ask what the owner was shown, or they left a question
+/// of it unanswered; what is wrong follows.
+pub const NOT_AS_SHOWN: &str = "the dialog is not as it was shown";
 /// The hook took it, and the session did not go on in time: it may have the answer.
 pub const ANSWER_UNSURE: &str = "the session did not confirm the answer";
 
@@ -3133,6 +3142,12 @@ pub enum Command {
         /// their place. An older agent knows nothing of it, and answers [`NO_HOOK`].
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         one_text: bool,
+        /// What the owner had before them when they answered. The dialog has to ask just that, with
+        /// each of its questions answered, or it is refused with [`NOT_AS_SHOWN`]; and they go only
+        /// through the hook, never as a text. With a `send_id`, and only to agents listing
+        /// [`capability::SHOWN_ANSWERS`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown: Option<Vec<super::dialog::Shown>>,
     },
     /// What the session's permission prompts ask that a hook waits beside ([`PermissionPrompt`]).
     /// Only sent for a view, to agents listing [`capability::PROMPT_ANSWERS`].
@@ -3476,6 +3491,7 @@ impl Command {
             Command::Rename { .. } => Some(capability::RENAME),
             Command::SetOrder { .. } => Some(capability::ORDER),
             Command::Reply { .. } => Some(capability::REPLY),
+            Command::Answer { shown: Some(_), .. } => Some(capability::SHOWN_ANSWERS),
             Command::Answer { .. } => Some(capability::DIALOG_ANSWERS),
             Command::Prompts { .. } | Command::AnswerPrompt { .. } => {
                 Some(capability::PROMPT_ANSWERS)

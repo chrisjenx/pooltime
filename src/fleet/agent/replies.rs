@@ -26,9 +26,11 @@ use crate::fleet::claude::peek;
 use crate::fleet::claude::reply::{Service, Target, REPLY_UNSURE};
 use crate::fleet::claude::unwritten;
 use crate::fleet::claude::ClaudeCli;
-use crate::fleet::dialog::{self, DialogAnswer};
+use crate::fleet::dialog::{self, DialogAnswer, Said, Shown};
 use crate::fleet::plan;
-use crate::fleet::proto::{CommandResult, PastedImage, ANSWERED_FIRST, ANSWER_UNSURE, NO_HOOK};
+use crate::fleet::proto::{
+    CommandResult, PastedImage, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER, NO_HOOK,
+};
 use crate::fleet::proto::{AT_PROMPT, ONLY_THERE};
 use crate::fsutil::{atomic_write, FileLock};
 use crate::util::{now_ms, random_hex};
@@ -360,7 +362,7 @@ impl Outgoing<'_> {
                 self.session,
                 &transcript,
                 &id,
-                &answers,
+                &answers[..],
                 self.images,
                 (&self.image_dir, Some(by)),
             )
@@ -592,7 +594,12 @@ pub struct Answers<'a> {
     pub image_dir: PathBuf,
     /// As the command's.
     pub one_text: bool,
+    /// As the command's.
+    pub shown: Option<&'a [Shown]>,
 }
+
+/// How long after a try whose end nobody knows an open dialog may still take that one's answer.
+const MAY_STILL_TAKE_MS: u64 = 60_000;
 
 /// How long the background service may take over the text of an answer: with what the hook and the
 /// session are waited for, less than the server waits for all of it.
@@ -660,6 +667,79 @@ impl Answers<'_> {
         r
     }
 
+    /// The owner's answers to just what they were [`shown`](Answers::shown): to the hook that waits
+    /// beside the dialog, or nowhere. Compared on every try; only this dialog's own note that they are
+    /// in spares it.
+    async fn as_shown(&self, book: &Replies, key: &str, tried_ago: Option<u64>) -> CommandResult {
+        let now = now_ms();
+        let known = book.get(key);
+        if let Some(t) = &known {
+            if t.session != self.session || t.named.as_deref() != Some(self.dialog) {
+                return CommandResult::err(format!("{BAD_ANSWER}: its id is another reply's"));
+            }
+            if t.sent.is_some() {
+                return CommandResult {
+                    ok: true,
+                    ..CommandResult::default()
+                };
+            }
+        }
+        let given = known.as_ref().is_some_and(|t| t.given);
+        let lately = given
+            && (known.as_ref())
+                .is_some_and(|t| now < t.ended.unwrap_or(t.last) + MAY_STILL_TAKE_MS);
+        let may_have = given || tried_ago.is_some();
+        let nobody_there = || match may_have {
+            true => CommandResult::err(ANSWER_UNSURE),
+            false => CommandResult::err(NO_HOOK),
+        };
+        let Ok(transcript) = self.cli.transcript_file(self.session, None).await else {
+            return nobody_there();
+        };
+        let ended = known.as_ref().and_then(|t| t.ended.or(Some(t.last)));
+        let mut tried = known.unwrap_or_else(|| Tried::new(key, self.session, "", now));
+        (tried.last, tried.ended, tried.given) = (now, None, true);
+        tried.named = Some(self.dialog.to_owned());
+        if let Err(e) = book.put(key, tried.clone()) {
+            tracing::warn!("{e:#}");
+            return CommandResult::err(match may_have {
+                true => ANSWER_UNSURE.to_owned(),
+                false => format!("{e:#}"),
+            });
+        }
+        let said = Said {
+            answers: self.answers,
+            shown: self.shown,
+        };
+        let to = (self.image_dir.as_path(), Some(key));
+        let answer = self
+            .dialogs
+            .answer(self.session, &transcript, self.dialog, said, &[], to);
+        let mut r = answer.await;
+        // Of this try, if its end isn't known: a later one that finds no hook doesn't put it off.
+        let mut over = Some(now_ms());
+        if r.error.as_deref() == Some(NO_HOOK) && may_have {
+            // It surely isn't in only where the dialog is seen to wait still.
+            let rows = dialogs::read(&transcript).await;
+            let waits = match rows {
+                Some(rows) => dialogs::is_open(&transcript, &rows, rows.real(self.dialog)).await,
+                None => None,
+            };
+            if lately || waits != Some(true) {
+                r = nobody_there();
+            }
+            over = ended.or(over);
+        }
+        if r.ok {
+            (tried.sent, tried.dialog) = (Some(now_ms()), Some(self.dialog.to_owned()));
+        } else {
+            tried.ended = over;
+            tried.given = given || r.error.as_deref() == Some(ANSWER_UNSURE);
+        }
+        book.note(key, tried);
+        r
+    }
+
     /// What there is to say when the dialog's text went already, or may have.
     async fn after(&self, before: &Tried, transcript: &Path) -> CommandResult {
         let rows = dialogs::read(transcript).await.unwrap_or_default();
@@ -667,7 +747,8 @@ impl Answers<'_> {
             return CommandResult::err(ANSWER_UNSURE);
         };
         let shown = peek::questions(&serde_json::json!({"questions": done.raw}));
-        match done.took(&dialog::as_text(&shown, self.answers)) {
+        let answers = Said::from(self.answers).of(&done.raw, &shown);
+        match done.took(&dialog::as_text(&shown, &answers.unwrap_or_default())) {
             true => CommandResult {
                 ok: true,
                 ..CommandResult::default()
@@ -684,12 +765,13 @@ impl Answers<'_> {
         let rows = dialogs::read(transcript).await?;
         let raw = dialogs::raw_of(transcript, rows, self.dialog).await?;
         let shown = peek::questions(&serde_json::json!({"questions": raw}));
-        dialog::given(&raw, &shown, self.answers).ok()?;
-        let text = dialog::as_text(&shown, self.answers);
+        let answers = Said::from(self.answers).of(&raw, &shown).ok()?;
+        dialog::given(&raw, &shown, &answers).ok()?;
+        let text = dialog::as_text(&shown, &answers);
         let whole = shown.len() == 1
             && raw.as_array().is_some_and(|q| q.len() == 1)
             && self.images.is_empty()
-            && !dialog::picks_hidden(self.answers);
+            && !dialog::picks_hidden(&answers);
         (whole && !slash_command(&text)).then_some(text)
     }
 
@@ -707,6 +789,12 @@ impl Answers<'_> {
         let Ok(_turn) = tokio::time::timeout(REPLY_DEADLINE, book.turn(key)).await else {
             return CommandResult::err(ANSWER_UNSURE);
         };
+        if self.shown.is_some() {
+            return match id {
+                Some(id) => self.as_shown(&book, id, tried_ago).await,
+                None => CommandResult::err(format!("{BAD_ANSWER}: it has no id")),
+            };
+        }
         if self.one_text && id.is_none() {
             return self.hook_or_text(&book, key).await;
         }
@@ -1007,6 +1095,7 @@ mod tests {
                 images: &[],
                 image_dir: self.fleet.path().join("img"),
                 one_text: false,
+                shown: None,
             };
             all.deliver(self.fleet.path(), id, before.map(|(ago, _)| ago))
                 .await
@@ -1512,6 +1601,7 @@ mod tests {
                 images,
                 image_dir: self.fleet.path().join("img"),
                 one_text: true,
+                shown: None,
             };
             all.deliver(self.fleet.path(), None, None).await
         }
@@ -1640,6 +1730,7 @@ mod tests {
                 images: &[],
                 image_dir: s.fleet.path().join("img"),
                 one_text: true,
+                shown: None,
             };
             all.deliver(s.fleet.path(), None, None).await
         };
@@ -2192,5 +2283,127 @@ mod tests {
         std::fs::remove_file(&s.rig.transcript).unwrap();
         let r = s.answers(Some("a"), &[("Which color?", "Red")]).await;
         assert_eq!(r.error.as_deref(), Some(NO_HOOK));
+    }
+
+    impl Session {
+        /// The owner's answer `label` to `question`, which they were shown as this machine has it.
+        async fn as_seen(
+            &self,
+            (id, dialog): (&str, &str),
+            question: &Value,
+            label: &str,
+            tried_ago: Option<u64>,
+        ) -> CommandResult {
+            let shown: Vec<Shown> = vec![serde_json::from_value(question.clone()).unwrap()];
+            let answers = [DialogAnswer {
+                question: shown[0].question.clone(),
+                picked: vec![label.into()],
+                ..DialogAnswer::default()
+            }];
+            let all = Answers {
+                cli: &self.cli,
+                text: None,
+                dialogs: self.rig.profiles.dialogs(),
+                session: &self.rig.sid,
+                dialog,
+                answers: &answers,
+                images: &[],
+                image_dir: self.fleet.path().join("img"),
+                one_text: false,
+                shown: Some(&shown),
+            };
+            all.deliver(self.fleet.path(), Some(id), tried_ago).await
+        }
+    }
+
+    fn is(r: &CommandResult, why: &str) -> bool {
+        r.error.as_deref().is_some_and(|e| e.starts_with(why))
+    }
+
+    #[tokio::test]
+    async fn what_was_shown_goes_into_the_dialog_that_asks_it_and_once() {
+        let s = Session::new().await;
+        s.needs(AT_IT);
+        let c = s.asks(json!([color()])).await;
+        let session = async {
+            let got: Value = serde_json::from_str(&heard(c).await).unwrap();
+            s.answered(got["answers"].clone());
+        };
+        let at = ("a", "t1");
+        let q = color();
+        let (r, ()) = tokio::join!(s.as_seen(at, &q, "Blue", None), session);
+        assert!(r.ok, "{r:?}");
+        // Again, and without a note of it.
+        assert!(s.as_seen(at, &q, "Blue", Some(9)).await.ok);
+        assert!(s.as_seen(("b", "t1"), &q, "Blue", Some(9)).await.ok);
+        // Another answer, and its id for another dialog: that note says nothing of it.
+        assert!(is(
+            &s.as_seen(("c", "t1"), &q, "Red", None).await,
+            ANSWERED_FIRST
+        ));
+        s.rig.asks("t2", json!([color()]));
+        assert!(is(
+            &s.as_seen(("a", "t2"), &q, "Blue", None).await,
+            BAD_ANSWER
+        ));
+        assert!(s.sent().is_empty());
+    }
+
+    /// Whatever the sender says of an earlier try, and with a hook that would take it.
+    #[tokio::test]
+    async fn other_words_than_were_shown_are_refused_on_every_try() {
+        use crate::fleet::proto::NOT_AS_SHOWN;
+        let s = Session::new().await;
+        s.needs(AT_IT);
+        let c = s.asks(json!([color()])).await;
+        let mut other = color();
+        other["options"][0]["description"] = json!("Something it doesn't say");
+        for ago in [None, Some(5), Some(500_000)] {
+            let r = s.as_seen(("a", "t1"), &other, "Blue", ago).await;
+            assert!(is(&r, NOT_AS_SHOWN), "{ago:?}: {r:?}");
+        }
+        // The hook still waits, for the right one.
+        let session = async {
+            let got: Value = serde_json::from_str(&heard(c).await).unwrap();
+            s.answered(got["answers"].clone());
+        };
+        let q = color();
+        let (r, ()) = tokio::join!(s.as_seen(("b", "t1"), &q, "Blue", None), session);
+        assert!(r.ok && s.sent().is_empty(), "{r:?}");
+    }
+
+    /// Never as a text, though the dialog has one question; and unsure where it may be in.
+    #[tokio::test]
+    async fn without_a_hook_what_was_shown_goes_nowhere() {
+        let s = Session::new().await;
+        s.needs(AT_IT);
+        s.rig.asks("t1", json!([color()]));
+        let q = color();
+        assert!(is(&s.as_seen(("a", "t1"), &q, "Blue", None).await, NO_HOOK));
+        // It waits still, so nothing of an earlier try is in.
+        assert!(is(
+            &s.as_seen(("a", "t1"), &q, "Blue", Some(9)).await,
+            NO_HOOK
+        ));
+        // But for one that a hook took just now.
+        let book = Replies::new(s.fleet.path());
+        let noted = |ago: u64| {
+            let mut t = Tried::new("b", &s.rig.sid, "", now_ms() - ago);
+            (t.given, t.named, t.ended) = (true, Some("t1".into()), Some(now_ms() - ago));
+            book.put("b", t).unwrap();
+        };
+        noted(5_000);
+        for _ in 0..2 {
+            let r = s.as_seen(("b", "t1"), &q, "Blue", Some(9)).await;
+            assert!(is(&r, ANSWER_UNSURE), "{r:?}");
+        }
+        let ended = book.get("b").unwrap().ended.unwrap();
+        assert!(now_ms() - ended >= 5_000, "asking doesn't put it off");
+        noted(MAY_STILL_TAKE_MS + 1);
+        assert!(is(
+            &s.as_seen(("b", "t1"), &q, "Blue", Some(9)).await,
+            NO_HOOK
+        ));
+        assert!(s.sent().is_empty());
     }
 }
