@@ -5,7 +5,9 @@ use std::path::Path;
 
 use ratatui::style::{Color, Modifier};
 
+use super::asked::{able, ask, at_dialog, at_prompts, colour, install, note, of};
 use super::*;
+use crate::fleet::proto::AskedBefore;
 
 /// The day with only the questions `keep` of its list, and without what a session waits for.
 fn less(keep: &[&str]) -> (Value, Snapshot) {
@@ -86,6 +88,64 @@ impl Shots {
     fn take(&mut self, picture: &str, says: &str, p: &mut Page_) {
         self.0.push((picture.into(), says.into(), html(p)));
     }
+}
+
+/// What a terminal of `cols` x `rows` shows of `bytes`.
+fn terminal(bytes: &[u8], (cols, rows): (u16, u16)) -> String {
+    let mut p = vt100::Parser::new(rows.try_into().unwrap(), cols.try_into().unwrap(), 0);
+    p.process(bytes);
+    let s = p.screen();
+    let colour = |c: vt100::Color, other: &str| match c {
+        vt100::Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+        _ => other.to_owned(),
+    };
+    let mut out = String::new();
+    for y in 0..rows {
+        for x in 0..cols {
+            let c = s.cell(y, x).unwrap();
+            let (fg, bg) = match s.cursor_position() == (y, x) {
+                true => ("#141414".into(), "#d8d8d8".into()),
+                false => (
+                    colour(c.fgcolor(), "#d8d8d8"),
+                    colour(c.bgcolor(), "transparent"),
+                ),
+            };
+            let bold = if c.bold() { "bold" } else { "normal" };
+            let text = if c.has_contents() { c.contents() } else { " " };
+            let text = text.replace('&', "&amp;").replace('<', "&lt;");
+            out +=
+                &format!("<b style=\"color:{fg};background:{bg};font-weight:{bold}\">{text}</b>");
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The chat of the approved picture, as a session draws it on its screen of `cols` x `rows`.
+fn a_chat(cols: u16, rows: u16) -> Vec<u8> {
+    let (grey, rule) = ("\x1b[38;2;153;153;153m", "─".repeat(cols.into()));
+    let said = [
+        "",
+        "\x1b[38;2;153;153;153m❯ is the address step out yet?",
+        "",
+        "● Not yet: in review, one remark is left.",
+        "",
+        "\x1b[38;2;153;153;153m❯ what did you tell the coupon session?",
+        "",
+        "● That a refund gives back what was paid,",
+        "  not the coupon.",
+    ];
+    let mut out = "\x1b[2J\x1b[H".to_owned();
+    for (i, l) in said.iter().enumerate() {
+        out += &format!("\x1b[{};1H\x1b[0m{l}", i + 1);
+    }
+    let low = rows - 3;
+    out += &format!("\x1b[{low};1H{grey}{rule}\r\n❯\r\n{rule}\r\n");
+    out += &format!(
+        "  auto mode on · 31% of its context used\x1b[0m\x1b[{};3H",
+        low + 1
+    );
+    out.into_bytes()
 }
 
 fn said(text: &str, ago: u64) -> Value {
@@ -271,11 +331,59 @@ fn shots() {
         &mut p,
     );
 
-    let mut p = Page_::open(&day(), (wide, 30));
-    p.quick(KeyCode::Esc);
-    p.app.lists.page.as_mut().unwrap().at = Spot::Question(Key::Session("s-images".into()));
-    p.key(KeyCode::Enter);
-    s.take("09", "One that can't be answered from here", &mut p);
+    for (w, h, tag) in [(wide, 30, "09"), (56, 24, "09-narrow")] {
+        let (l, _) = less(&[]);
+        let mut f = able();
+        at_prompts(&mut f, "images", &["p1"]);
+        let mut p = open(&l, f.clone(), (w, h));
+        let mut wants = install("p1");
+        wants.asked_before = Some(AskedBefore {
+            times: 1,
+            allowed_at: Some(NOW - 4 * MINUTE),
+        });
+        p.read_prompt(wants.clone());
+        s.take(tag, "A session wants to run something", &mut p);
+        p.key(KeyCode::Down);
+        s.take(tag, "↓ picks", &mut p);
+        p.key(KeyCode::Down);
+        p.write("use the one we have");
+        s.take(tag, "Deny, with words", &mut p);
+        p.key(KeyCode::Enter);
+        s.take(tag, "Just after enter", &mut p);
+
+        let mut f = able();
+        at_dialog(
+            &mut f,
+            "sale",
+            "d1",
+            "Pick a colour for the sale banner",
+            15 * MINUTE,
+        );
+        of(&mut f, "sale").info.dialog_hook = None;
+        let mut p = open(&l, f, (w, h));
+        s.take(tag, "One that can't be answered from here", &mut p);
+
+        let mut f = able();
+        at_dialog(
+            &mut f,
+            "sale",
+            "d1",
+            "Which colour for the sale banner?",
+            15 * MINUTE,
+        );
+        let mut p = open(&l, f.clone(), (w, h));
+        p.read(vec![colour()]);
+        p.key(KeyCode::Char('2'));
+        p.key(KeyCode::Enter);
+        s.take(tag, "A session's question, just answered", &mut p);
+        of(&mut f, "sale").offline_since = Some(NOW);
+        p.app.set_snapshot(f);
+        let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+        p.app
+            .answer_sent(&sent, Err(anyhow::anyhow!("no route")), p.now);
+        p.app.lists.held[0].tried = None;
+        s.take(tag, "Its machine is away", &mut p);
+    }
 
     let (l, f) = less(&["Q2", "Q3"]);
     let mut p = open(&l, f, (wide, 20));
@@ -326,6 +434,41 @@ fn shots() {
         "Something only you can run",
         &mut open(&l, f, (56, 24)),
     );
+
+    for (w, h, tag) in [(wide, 30, "10"), (56, 30, "10-narrow")] {
+        let (l, _) = less(&[]);
+        let mut f = able();
+        at_dialog(&mut f, "sale", "d1", "Which of these?", 8 * MINUTE);
+        let mut p = open(&l, f.clone(), (w, h));
+        p.read(vec![note()]);
+        s.take(tag, "Several choices", &mut p);
+        p.key(KeyCode::Char('1'));
+        p.key(KeyCode::Char('2'));
+        s.take(tag, "1 and 2 are ticked", &mut p);
+        let mut p = open(&l, f, (w, h));
+        let weeks = ask(
+            "How long does it stay up?",
+            false,
+            &[("A week", ""), ("A month", "")],
+        );
+        p.read(vec![colour(), note(), weeks]);
+        p.key(KeyCode::Char('2'));
+        p.key(KeyCode::Enter);
+        p.key(KeyCode::Char('1'));
+        s.take(tag, "One of several questions", &mut p);
+    }
+
+    for (w, h, tag) in [(wide, 18, "05"), (44, 18, "05-narrow")] {
+        let (l, f) = less(&["Q2", "Q3"]);
+        let p = open(&l, f, (w, h));
+        let chat = p.app.chat(&p.app.snap.sessions[0]).unwrap();
+        let row = chat.row(w);
+        let line = |_: u16| row.clone();
+        let mut top = crate::fleet::view::top_row::TopRow::new(&line, h - 1, w);
+        let mut out = top.begin();
+        out.extend(top.down(&a_chat(w, h - 1)));
+        s.0.push((tag.into(), "The chat".into(), terminal(&out, (w, h))));
+    }
 
     for (i, (picture, says, body)) in s.0.iter().enumerate() {
         let file = Path::new(&folder).join(format!("{picture}_{i:02}.html"));

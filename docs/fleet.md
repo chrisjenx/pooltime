@@ -3414,7 +3414,22 @@ An answer goes out after 5 seconds, 10 for what can't be undone; until then `Ent
 doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. An answer still held then goes at once. While the fleet server can't be reached it is tried again
 every few seconds as long as the view runs. Pictures of a question open in your browser as one page from a private temporary folder; nothing in it runs or loads from the web.
 
-A permission prompt or a dialog of a session on the list's project stands among the questions, but is answered in that session: `→` opens it.
+**What other sessions wait for** stands among the questions: each dialog and each permission prompt of a session on the list's
+project. You answer it there, and the answer goes straight to that session, not to the assistant.
+
+- A dialog's questions come one after the other, `question 2 of 3` behind the open one, and go as one reply after the last. `Enter` on one
+  you answered goes back to it. In a question that takes several, a number ticks and `Enter` sends what is ticked; `Space`
+  or a click ticks too. Your own words go along with the ticks.
+- A permission prompt has the rules of [Allow and Deny from a view](#allow-and-deny-from-a-view): `↓` leads to *Allow once* only after all of the call was in view,
+  no number answers it, and what you type on *Deny* goes with it. It goes at once: there is no way back.
+- An answer goes only to the very dialog or prompt you read, once, and into a dialog only if its machine finds the same words there. If the session was
+  answered elsewhere first, the row says so and yours is not used.
+- What the page can't show whole, such as an option with a preview, or what the session's machine takes no answer for, says that you
+  can't pick it there: `→` opens the session. What is hidden because it looks like a password or key says so (`•••`).
+
+**The chat** has a row of pooltime's on top: the project, how many questions wait for you, and the way back, which a click on the row
+is too, if the session takes the mouse. The session gets a window that is one row lower.
+
 How much an assistant decides by itself is not on the page yet.
 
 ### How much an assistant decides

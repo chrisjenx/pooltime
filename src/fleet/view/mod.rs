@@ -31,6 +31,7 @@ mod relink_terms;
 mod replies;
 #[cfg(test)]
 mod testterm;
+pub mod top_row;
 pub mod ui;
 pub mod upgrade;
 mod wrapped;
@@ -129,7 +130,13 @@ enum Msg {
     /// The list with this id, as it is now.
     List(String, Box<Result<page::Read, page::NotRead>>),
     /// What came of an answer to a question on a list: the list's `rev` with it.
-    ListAnswered(page::Send, anyhow::Result<u64>),
+    ListAnswered(Box<page::Send>, anyhow::Result<u64>),
+    /// What a session's dialog asks, by the ids of both, or why that couldn't be read.
+    DialogRead {
+        session: String,
+        dialog: String,
+        got: Result<Option<pooltime_plugin::OpenQuestion>, String>,
+    },
     /// What came of words for an assistant.
     ListSaid {
         list: String,
@@ -660,6 +667,19 @@ fn ui_turns(
             });
         }
 
+        if let Some((session, dialog)) = app.dialog_wanted(now) {
+            let (c, tx) = (client.clone(), tx.clone());
+            rt.spawn(async move {
+                let got = c.peek(&session, Some(0)).await;
+                let got = got.map(|(_, p)| p.question).map_err(|e| refusal(&e));
+                let _ = tx.send(Msg::DialogRead {
+                    session,
+                    dialog,
+                    got,
+                });
+            });
+        }
+
         if let Some(want) = app.lists_wanted(now) {
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
@@ -917,7 +937,15 @@ fn ui_turns(
         }
         answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
-            away(app, |app| attach_session(&mut term, app, &s))?;
+            let chat = app.chat(&s);
+            let reads = chat.as_ref().map(|c| rt.spawn(c.follow(client.clone())));
+            let end = away(app, |app| {
+                attach_session(&mut term, app, &s, chat.map(|c| (c, &rx.1)))
+            });
+            if let Some(r) = reads {
+                r.abort();
+            }
+            end?;
             spent = true;
             last_input = Instant::now();
         }
@@ -1038,7 +1066,7 @@ fn send_answer(
     rt: &Tasks,
     client: &Client,
     tx: &Sender<Msg>,
-    s: page::Send,
+    mut s: page::Send,
 ) -> tokio::task::JoinHandle<()> {
     let (c, tx) = (client.clone(), tx.clone());
     rt.spawn(async move {
@@ -1055,8 +1083,22 @@ fn send_answer(
             return;
         }
         let got = loop {
-            let got = c.list_answer(&s).await;
-            let again = got.as_ref().is_err_and(|e| page::not_taken(e).is_none());
+            let asked = Instant::now();
+            let (got, again) = match &s.reply {
+                None => {
+                    let got = c.list_answer(&s).await;
+                    let again = got.as_ref().is_err_and(|e| page::not_taken(e).is_none());
+                    (got, again)
+                }
+                Some(reply) => {
+                    let got = c.answer_dialog(reply, s.tried.map(|t| t.elapsed())).await;
+                    let maybe = got.as_ref().err().and_then(page::tried_again);
+                    if maybe == Some(true) {
+                        s.tried.get_or_insert(asked);
+                    }
+                    (got.map(|()| 0), maybe.is_some())
+                }
+            };
             if !again || *go.borrow_and_update() != page::Go::Alone {
                 break got;
             }
@@ -1065,7 +1107,7 @@ fn send_answer(
                 break got;
             }
         };
-        let _ = tx.send(Msg::ListAnswered(s, got));
+        let _ = tx.send(Msg::ListAnswered(Box::new(s), got));
     })
 }
 
@@ -1397,6 +1439,11 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
             Msg::Lists(got) => app.lists_came(got, now),
             Msg::List(id, got) => app.list_came(&id, *got, now),
             Msg::ListAnswered(s, got) => app.answer_sent(&s, got, now),
+            Msg::DialogRead {
+                session,
+                dialog,
+                got,
+            } => app.dialog_read(&session, &dialog, got, now),
             Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got, now),
             Msg::ListTold(why) => app.page_told(why, now),
             Msg::Started {
@@ -1577,8 +1624,17 @@ fn attach_claude<'a>(s: &'a FleetSession, m: &'a MachineInfo) -> &'a str {
         .unwrap_or("claude")
 }
 
-/// Hand the terminal to `claude attach` and take it back when that ends.
-fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::Result<()> {
+/// How often the row over an assistant's chat goes by what came in.
+const CHAT_LOOKS: Duration = Duration::from_secs(1);
+
+/// Hand the terminal to `claude attach` and take it back when that ends. With `chat`, its row stands
+/// over the session, kept by what comes in meanwhile.
+fn attach_session(
+    term: &mut Term,
+    app: &mut App,
+    s: &FleetSession,
+    chat: Option<(page::Chat, &newest::Newest)>,
+) -> anyhow::Result<()> {
     let now = Instant::now();
     // Taken here, so an open that fails below leaves nothing to go back to.
     let trail = std::mem::take(&mut app.trail);
@@ -1709,6 +1765,18 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
             done,
         })
     };
+    let top = chat.map(|(c, newest)| (std::sync::Mutex::new((c, Instant::now())), newest));
+    let row = top.as_ref().map(|(chat, newest)| {
+        move |cols: u16| {
+            let mut held = chat.lock().unwrap_or_else(|e| e.into_inner());
+            let (chat, looked) = &mut *held;
+            if looked.elapsed() >= CHAT_LOOKS {
+                *looked = Instant::now();
+                chat.look(newest);
+            }
+            chat.row(cols)
+        }
+    });
     let res = relay::attach(
         launch,
         &session,
@@ -1716,6 +1784,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         &own,
         (!local).then_some(&paste as relay::PasteImage),
         Some(line),
+        row.as_ref().map(|r| r as top_row::Line),
         Some(&mut opening),
     );
     // Seen there, and nothing of the list was on screen.
