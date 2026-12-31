@@ -959,12 +959,13 @@ async fn still(transcript: &Path, raw: &Value, id: &str) -> Option<String> {
 async fn over(transcript: &Path, id: &str) -> Option<String> {
     let (mut watch, mut state_watch) = (Changes::default(), Changes::default());
     let (mut state, mut gone) = (None, None::<Instant>);
-    if unwritten::is_stand_in(id) {
-        let path = transcript.to_owned();
-        let file = tokio::task::spawn_blocking(move || unwritten::state_file(&path));
-        state = file.await.ok().flatten();
-    }
     loop {
+        // It is found by what is in it, so not while it is being written: that says nothing either.
+        if state.is_none() && unwritten::is_stand_in(id) {
+            let path = transcript.to_owned();
+            let file = tokio::task::spawn_blocking(move || unwritten::state_file(&path));
+            state = file.await.ok().flatten();
+        }
         // One that couldn't be read is being written, and changes once more.
         let in_state = (state.as_ref()).is_some_and(|state| state_watch.changed(state));
         if watch.changed(transcript) || in_state || gone.is_some() {
@@ -987,6 +988,7 @@ async fn over(transcript: &Path, id: &str) -> Option<String> {
                             return None;
                         }
                     }
+                    None if real == id && unwritten::is_stand_in(id) => {}
                     _ => return None,
                 }
             }
@@ -1455,6 +1457,22 @@ pub(super) mod tests {
         rig.waits_unwritten(&questions());
         let r = rig.answer(&id, &color("Red")).await;
         assert_eq!(r.error.as_deref(), Some(NO_HOOK));
+    }
+
+    /// #588: the hook was let go where the file was being written as its wait began.
+    #[tokio::test]
+    async fn a_job_file_that_is_being_written_as_the_wait_begins_says_nothing() {
+        let rig = Rig::new(true).await;
+        rig.waits_unwritten(&questions());
+        let rows = read(&rig.transcript).await.unwrap();
+        let id = not_written(&rig.state_file(), &rows, &questions()).unwrap();
+        std::fs::write(rig.state_file(), "{").unwrap();
+        let mut wait = std::pin::pin!(over(&rig.transcript, &id));
+        let early = tokio::time::timeout(GONE * 3, &mut wait).await;
+        assert!(early.is_err(), "{early:?}");
+        // It is looked at once it can be read.
+        rig.goes_on();
+        assert_eq!(wait.await, None);
     }
 
     #[tokio::test]
