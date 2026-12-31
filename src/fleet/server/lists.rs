@@ -347,7 +347,7 @@ impl ListStore {
 }
 
 /// What went wrong, without what the list says.
-fn kind_of(e: &ListError) -> &'static str {
+pub(super) fn kind_of(e: &ListError) -> &'static str {
     match e {
         ListError::Failed(e) if e.is::<serde_json::Error>() => "not as this version writes it",
         ListError::Failed(_) => "the database",

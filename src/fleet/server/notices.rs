@@ -391,7 +391,6 @@ impl Teller {
     /// Tell the assistants of the worktrees they haven't heard of. A project without exactly one
     /// assistant is left alone, and so is an assistant at work: the next look tries again.
     async fn look(&self, state: &FleetState, now_ms: u64) -> anyhow::Result<()> {
-        let of_lists = super::lists::assistants(state).await;
         // One notice each: whoever got one is at work now, though its machine hasn't said so yet.
         let mut had_one = HashSet::new();
         for (repo, left) in abandoned(&state.snapshot()) {
@@ -419,10 +418,12 @@ impl Teller {
                 continue;
             }
             // As it is now: telling the one before may have taken a while.
-            let Some(to) = free_assistant(state, &repo).filter(|to| !of_lists.rests(&to.info))
-            else {
+            let Some(to) = free_assistant(state, &repo) else {
                 continue;
             };
+            if !may_be_told(state, &to.info).await {
+                continue;
+            }
             if !had_one.insert(to.info.session_id.clone()) {
                 continue;
             }
@@ -449,7 +450,9 @@ impl Teller {
         let day = DAY.as_millis() as u64;
         let snap = state.snapshot();
         let mut skip = self.at_it(&snap, now_ms);
-        let of_lists = super::lists::assistants(state).await;
+        let Some(of_lists) = super::lists::assistants(state).await else {
+            return Ok(());
+        };
         let mut quiet: Vec<(u64, FleetSession)> = (snap.sessions.into_iter())
             .filter(|s| !of_lists.has(&s.info))
             .filter_map(|s| Some((did_nothing_since(&s, now_ms)?, s)))
@@ -479,6 +482,10 @@ impl Teller {
             let snap = state.snapshot();
             let mut now = snap.sessions.iter().filter(|s| s.info.session_id == *id);
             if !now.any(|n| n.machine == s.machine && did_nothing_since(n, now_ms) == Some(since)) {
+                continue;
+            }
+            let of_lists = super::lists::assistants(state).await;
+            if of_lists.is_none_or(|l| l.has(&s.info)) {
                 continue;
             }
             skip.insert(s.machine.clone());
@@ -517,7 +524,6 @@ impl Teller {
             let mut last = self.ended.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::replace(&mut *last, now.clone())
         };
-        let of_lists = super::lists::assistants(state).await;
         for (id, dialog) in now {
             if before.get(&id) != Some(&dialog) {
                 continue;
@@ -534,7 +540,7 @@ impl Teller {
             let Some(s) = its.find(|s| ended_dialog(s) == Some(&dialog)) else {
                 continue;
             };
-            if of_lists.rests(&s.info) {
+            if !may_be_told(state, &s.info).await {
                 continue;
             }
             // Kept before it goes, as in [`Teller::look`].
@@ -552,7 +558,7 @@ impl Teller {
     /// Send `text` to `to`, starting it if it sleeps and the notice `wakes`. Whether it arrived, or
     /// may have: it is never sent twice.
     async fn tell(&self, state: &FleetState, to: &FleetSession, text: &str, wakes: bool) -> bool {
-        let still = || std::future::ready(true);
+        let still = || may_be_told(state, &to.info);
         let sent = send(state, to, text, wakes, self.wait, still).await;
         if let Err(why) = &sent {
             tracing::debug!(session = %to.info.session_id, "a notice didn't arrive: {why}");
@@ -561,8 +567,16 @@ impl Teller {
     }
 }
 
+/// Whether pooltime may tell `s` something: not an assistant that its owner paused or turned off.
+async fn may_be_told(state: &FleetState, s: &SessionInfo) -> bool {
+    let of_lists = super::lists::assistants(state).await;
+    of_lists.is_some_and(|l| !l.rests(s))
+}
+
 /// Why nothing can be sent to a session: its machine takes no messages from others.
 pub(super) const NO_MESSAGES: &str = "its machine takes no messages for it";
+/// Why something did not arrive: its machine never took it.
+pub(super) const NOT_FETCHED: &str = "its machine did not fetch it";
 /// How often it is asked whether a notice that no machine fetched yet is still to go.
 const ASK_EVERY: Duration = Duration::from_secs(1);
 
@@ -578,10 +592,10 @@ pub(super) async fn send<F: std::future::Future<Output = bool>>(
 ) -> Result<(), String> {
     let takes = (state.registry()).has_capability(&to.machine, capability::PEERS_INBOUND);
     let to_session = state.registry().runs_as(&to.machine, &to.info);
-    let (Some(profile), Some(to_session), true) = (to.info.profile.clone(), to_session, takes)
-    else {
+    let (Some(profile), true) = (to.info.profile.clone(), takes) else {
         return Err(NO_MESSAGES.into());
     };
+    let to_session = to_session.ok_or("another session goes by its id there")?;
     let command = Command::PeerDeliver {
         profile,
         to_session,
@@ -623,7 +637,7 @@ pub(super) async fn send<F: std::future::Future<Output = bool>>(
         }
         // Its machine never fetched it, or has it and may still pass it on.
         None => match state.registry().cancel(&id) {
-            true => Err("its machine did not fetch it".into()),
+            true => Err(NOT_FETCHED.into()),
             false => Ok(()),
         },
     }
