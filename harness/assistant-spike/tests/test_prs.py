@@ -4,7 +4,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "plugin", "lib"), os.path.join(HERE, "..", "plugin", "hooks")]
-import collect, guard, prs  # noqa: E402
+import collect, guard, look, prs  # noqa: E402
 from store import Refused, Store  # noqa: E402
 from test_collect import session  # noqa: E402
 
@@ -36,7 +36,7 @@ class Prs(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.s = Store(os.path.join(self.tmp.name, "list"))
-        self.s.write("settings.json", {"assistant": "shop assistant", "project": "o/shop", "machines": ["."], "on": True})
+        self.s.write("settings.json", {"assistant": "shop assistant", "project": "o/shop", "machines": ["."], "on": True, "repo": self.tmp.name})
         self.fake = os.path.join(self.tmp.name, "bin")
         os.makedirs(self.fake)
         with open(f"{self.fake}/gh", "w") as f:
@@ -182,6 +182,11 @@ class Prs(unittest.TestCase):
         self.request(who=["cart"])
         self.assertEqual(self.news(pull()), "")
 
+    def test_the_latest_of_a_job_that_links_only_the_one_before(self):
+        self.sessions(session("cart", tempo="idle", prs=[URL + "6", URL + "7"]))
+        self.request(who=["cart"], links=[URL + "6"])
+        self.assertEqual(self.news(pull()), "")
+
     def test_a_link_to_another_number_is_not_this_one(self):
         self.sessions(session("cart", tempo="idle"))
         self.request(who=["cart"], links=[URL + "70"])
@@ -190,7 +195,7 @@ class Prs(unittest.TestCase):
     def test_one_that_waits_for_the_owner(self):
         self.sessions(session("cart", tempo="idle", prs=[URL + "7"]))
         rid = self.request(links=[URL + "7"])
-        for how in ({"text": "Merge the totals?", "about": rid}, {"text": "Merge #7?"}, {"text": "Merge it?", "more": {"page": {"links": [URL + "7"]}}}, {"text": "Ship?", "who": "cart", "key": "id-cart:d:0"}):
+        for how in ({"text": "Merge the totals?", "about": rid}, {"text": "Merge #7?"}, {"text": "Which may go in?\n#7 the totals"}, {"text": "Is #6/#7 fine?"}, {"text": "Ship?", "who": "cart", "key": "id-cart:d:0"}):
             qid, _ = self.s.ask(options=["Yes", "No"], **how)
             self.assertEqual(self.news(pull()), "", how)
             asked = self.s.read("questions.json", [])
@@ -198,6 +203,21 @@ class Prs(unittest.TestCase):
             self.s.write("questions.json", asked)
         self.s.ask("Merge #70 or o/other#7, or https://github.com/o/other/pull/7?")
         self.assertIn("#7 ", self.news(pull()))
+
+    def test_one_linked_in_a_question(self):
+        qid, _ = self.s.ask("Merge the totals?", ["Yes", "No"], more={"about_it": None})
+        look.attach(self.s, qid, [], links=[URL + "7"])
+        self.assertEqual(self.news(pull()), "")
+
+    def test_an_older_one_of_a_sleeping_session_with_a_job_or_a_question(self):
+        self.sessions(session("cart", tempo="idle", prs=[URL + "7", URL + "8"]))
+        rid = self.request(who=["cart"])
+        self.assertEqual(self.news(pull(7), pull(8)), "")
+        self.s.change("set", lambda d: self.s.find(d, rid).update(links=[URL + "8"]) or [])  # its job is the other one
+        self.assertIn("#7 ", self.news(pull(7), pull(8)))
+        self.s.write("prs.json", {})
+        self.s.ask("Merge both?", ["Yes", "No"], who="cart", key="id-cart:d:0")
+        self.assertEqual(self.news(pull(7), pull(8)), "")
 
     def test_one_at_a_stage_that_is_the_owners(self):
         self.s.change("stages", lambda d: d.update(stages=[{"name": "your yes", "group": "yours"}, {"name": "end", "group": "done"}]) or [])
@@ -294,13 +314,27 @@ class Prs(unittest.TestCase):
         self.assertIsNone(prs.look(self.s))
         self.assertEqual(self.calls(), [])
 
+    def test_a_gap_in_the_answer(self):
+        self.assertIn("#7", self.news(pull(comments=[None, said(2, "Hm")], reviews=[None], commits=[None], events=[None]), None))
+
+    def test_a_machine_never_reached_gets_an_hour(self):
+        self.s.set(machines=[".", "m2"])
+        self.github(pull())
+        got, c = prs.look(self.s), collect.Collector(self.s)
+        state = c.took({".": {"sessions": []}, "m2": None})
+        c.pull_requests(state, got)
+        self.assertEqual(self.s.lines("events.jsonl"), [])
+        state["missed"]["m2"] = 60
+        c.pull_requests(state, got)
+        self.assertEqual(len(self.s.lines("events.jsonl")), 1)
+
     def test_the_collector_says_it_through_next(self):
         self.github(pull())
         told = collect.queue.Queue()
         collect.slow_part(self.s, told)
         got = {name: (what, why) for name, what, why in told.queue}
         self.assertEqual([p["number"] for p in got["prs"][0]["open"]], [7])
-        c, state = collect.Collector(self.s), {"seen": {}, "said": {}}
+        c, state = collect.Collector(self.s), {"seen": {}, "said": {}, "missed": {}, "met": ["."]}
         for _ in range(2):
             c.pull_requests(state, got["prs"][0])
         lines = self.s.lines("events.jsonl")

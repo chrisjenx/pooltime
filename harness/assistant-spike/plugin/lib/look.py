@@ -99,7 +99,7 @@ def page(store, q, items, wrote="", links=()):
         f.write(f"<!doctype html><meta charset=utf8><meta name=viewport content='width=device-width'><title>{e(q['id'])}</title><style>{CSS}</style><main>{''.join(out)}</main>")
     shutil.rmtree(folder, ignore_errors=True)
     os.replace(new, folder)
-    return {"path": os.path.join(folder, "index.html"), "pictures": len(shown_as), "shown": shown_as, "items": items, "at": now()}, missing
+    return {"path": os.path.join(folder, "index.html"), "pictures": len(shown_as), "shown": shown_as, "items": items, "links": [u for u in links if u], "at": now()}, missing
 
 
 def plain(option):

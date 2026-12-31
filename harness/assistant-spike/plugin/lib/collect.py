@@ -349,6 +349,8 @@ class Collector:
 
     def pull_requests(self, state, got):
         """Those that stand still with nobody on them."""
+        if any(m not in state.get("met", []) and state["missed"].get(m, 0) < 60 for m in self.s["machines"]):
+            return  # never reached yet, for an hour at most: a session there may be on one of them
         text = prs.news(self.store, state, got)
         if text:
             self.event(state, text, key=f"prs:{now()}:{text}")

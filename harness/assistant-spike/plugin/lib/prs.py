@@ -1,5 +1,5 @@
 """Open pull requests that nobody works on any more. GitHub is asked once an hour, with one call for all of them, and only for the assistant's own project."""
-import calendar, json, re, time, unicodedata
+import calendar, re, time, unicodedata
 
 from store import Refused, about, gh, now
 
@@ -36,12 +36,12 @@ def digest(p):
     did = [at(p["createdAt"])]
     if p["lastEditedAt"] and not bot(p["editor"]):
         did.append(at(p["lastEditedAt"]))
-    for c in (n["commit"] for n in p["commits"]["nodes"]):
+    for c in (n["commit"] for n in p["commits"]["nodes"] if n):
         by = c["author"] or {}
         if c["parents"]["totalCount"] < 2 and not bot(by.get("user")) and not (by.get("name") or "").endswith("[bot]"):
             did.append(at(c["committedDate"]))
     did += [at(e["createdAt"]) for e in p["timelineItems"]["nodes"] if e and not bot(e["actor"])]
-    said = sorted((c for c in p["comments"]["nodes"] + p["reviews"]["nodes"] if not bot(c["author"])), key=lambda c: c["createdAt"])
+    said = sorted((c for c in p["comments"]["nodes"] + p["reviews"]["nodes"] if c and not bot(c["author"])), key=lambda c: c["createdAt"])
     did += [at(c["createdAt"]) for c in said]
     last = next((c for c in reversed(said) if (c["body"] or "").strip()), None)
     own = not p["isCrossRepository"]
@@ -61,7 +61,7 @@ def look(store):
         store.write("prs.json", {**kept, "asked": now()})
     owner, name = project.split("/")
     got = gh(["api", "graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"query={QUERY}"], 60)["data"]["repository"]["pullRequests"]
-    return {"open": [digest(p) for p in got["nodes"]], "all": not got["pageInfo"]["hasNextPage"]}
+    return {"open": [digest(p) for p in got["nodes"] if p], "all": not got["pageInfo"]["hasNextPage"]}
 
 
 def numbers(links, project):
@@ -87,6 +87,9 @@ class Hands:
         """The one a session is at: the latest of its pull requests that is still open."""
         return next((n for n in reversed(numbers(s["prs"], self.project)) if n in self.open), None)
 
+    def has(self, s, p):
+        return p["number"] in numbers(s.get("prs"), self.project) or bool(p["branch"]) and s.get("branch") == p["branch"]
+
     def linked(self, p):
         return [r for r in self.requests if p["number"] in numbers(r["links"], self.project)]
 
@@ -98,29 +101,28 @@ class Hands:
         for s in self.sessions:
             if any(s["name"] in r["who"] for r in linked):
                 return True
-            if (self.at(s) == p["number"] or p["branch"] and s["branch"] == p["branch"]) and (
-                    s["active"] or s["dialogs"] or s.get("prompt") or any(s["name"] in r["who"] for r in self.requests)
-                    or any((q.get("key") or "").startswith(f"{s['id']}:") for q in self.questions)):
+            jobs = [r for r in self.requests if s["name"] in r["who"]]
+            if (self.at(s) == p["number"] or p["branch"] and s["branch"] == p["branch"]) and (s["active"] or jobs):
+                return True
+            if self.has(s, p) and (s["dialogs"] or s.get("prompt") or any(not numbers(r["links"], self.project) for r in jobs)  # a job that names no other
+                                   or any((q.get("key") or "").startswith(f"{s['id']}:") for q in self.questions)):
                 return True
         return any(self.asks_about(q, p, linked) for q in self.questions)
 
     def asks_about(self, q, p, linked):
         if {r["id"] for r in linked} & set(about(q)):
             return True
-        text = json.dumps({k: v for k, v in q.items() if k != "about_it"}, ensure_ascii=False)  # that is what its session wrote before it asked
-        return bool(re.search(rf"(?<![\w/])#{p['number']}(?!\d)|github\.com/{re.escape(self.project)}/pull/{p['number']}(?!\d)", text, re.I))
+        text = "\n".join([q["text"], q.get("detail") or "", q.get("why") or "", *q["options"], (q.get("command") or {}).get("text", ""), *(q.get("page") or {}).get("links", [])])
+        return bool(re.search(rf"(?<!\w)#{p['number']}(?!\d)|github\.com/{re.escape(self.project)}/pull/{p['number']}(?!\d)", text, re.I))
 
     def whose(self, p):
         """The sessions it was of, as far as known, and how they are."""
-        def has(s):
-            return p["number"] in numbers(s.get("prs"), self.project) or bool(p["branch"]) and s.get("branch") == p["branch"]
-
         out = {}
         for r in self.linked(p):
             out.update({name: "gone" for name in r["who"]})
-        out.update({s["name"]: "gone" for s in self.seen.values() if has(s) and not s.get("mine")})
+        out.update({s["name"]: "gone" for s in self.seen.values() if self.has(s, p) and not s.get("mine")})
         for s in self.sessions:
-            if s["name"] in out or has(s):
+            if s["name"] in out or self.has(s, p):
                 other = self.at(s)
                 out[s["name"]] = "asleep" if not s["active"] else f"now at #{other}" if other and other != p["number"] else "at something else"
         return ", ".join(f"{name} ({how})" for name, how in out.items()) or "no session known"
