@@ -458,6 +458,8 @@ impl ListStore {
                             session: Some(session.to_owned()),
                             session_name: Some(name.clone()),
                             to: None,
+                            about: None,
+                            seen_at: None,
                             asked: asked.as_deref().map(redact),
                             picked: t.picked,
                             pictures: t.pictures,
@@ -508,6 +510,7 @@ impl ListStore {
                         if m.text != text {
                             // Whoever sorted it read something else.
                             m.sorted_at = None;
+                            m.seen_at = None;
                         }
                         m.text = text;
                         m.asked = Some(redact(&p.asked));
@@ -524,6 +527,8 @@ impl ListStore {
                 session: Some(p.session),
                 session_name: Some(name),
                 to: None,
+                about: None,
+                seen_at: None,
                 asked: Some(redact(&p.asked)),
                 picked: p.picked,
                 pictures: 0,

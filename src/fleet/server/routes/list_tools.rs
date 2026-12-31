@@ -694,6 +694,7 @@ fn overview(l: &Whole, all: bool, look: &Look) -> String {
     for (n, m) in l.messages.iter().filter(|(_, m)| m.sorted_at.is_none()) {
         let to =
             m.to.map(|q| format!(", the answer to Q{q}"))
+                .or_else(|| m.about.map(|r| format!(", about R{r}")))
                 .unwrap_or_default();
         let text: String = m.text.chars().take(SHOWN).collect();
         let cut = match text.len() < m.text.len() {
@@ -1236,12 +1237,14 @@ mod tests {
         let ask = json!({"text": "Which green?", "kind": "look", "request": "R1"});
         rig.tool("list_ask", ask).await.unwrap();
         rig.say("And the fence").await;
-        let before = rig.view("GET", "/ID", json!(null)).await.1;
+        let mut before = rig.view("GET", "/ID", json!(null)).await.1;
 
         // Neither machine nor session is ever heard of again, and the server starts anew.
         rig.state = server(rig._dir.path());
         report(&rig.state, "m2", &["a2", "w2"]);
         let after = rig.view("GET", "/ID", json!(null)).await.1;
+        // Only the clock went on.
+        before["now"] = after["now"].clone();
         assert_eq!(after, before);
         let heir = json!({"assistant": "a2"});
         assert_eq!(rig.view("POST", "/ID", heir).await.0, 200);

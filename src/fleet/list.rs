@@ -71,6 +71,9 @@ pub struct About {
     pub running: Running,
     #[serde(default)]
     pub stages: Vec<Stage>,
+    /// When the owner last left the list's page, in Unix milliseconds: what came after it is new to them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_at: Option<u64>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -133,6 +136,12 @@ pub struct Message {
     /// The pictures that came with it, which are only in that session.
     #[serde(default, skip_serializing_if = "no_pictures")]
     pub pictures: u32,
+    /// The request that they said it about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<u64>,
+    /// When the owner left the page with what became of it in view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_at: Option<u64>,
     /// When the assistant said what became of all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sorted_at: Option<u64>,
@@ -432,6 +441,12 @@ impl Whole {
     pub fn parts(&self, n: u64) -> Vec<&Request> {
         let its = |r: &&Request| r.parent == Some(n);
         self.requests.values().filter(its).collect()
+    }
+
+    /// The stages that request `n` goes through, in their order.
+    pub fn stages_of(&self, n: u64) -> Vec<&Stage> {
+        let kind = self.requests.get(&n).and_then(|r| r.kind.as_deref());
+        stages_for(&self.about.stages, kind)
     }
 
     /// The stage that request `n` stands at ([`stands_at`]).
@@ -738,6 +753,8 @@ mod tests {
             asked: None,
             picked: false,
             pictures: 0,
+            about: None,
+            seen_at: None,
             sorted_at,
             read_at: None,
             left_out: Vec::new(),
