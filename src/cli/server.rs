@@ -1616,6 +1616,7 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             start_on: file.start_on,
             machines: file.machines,
             mcp_adopt_refuse: file.mcp_adopt_refuse,
+            lists: file.lists,
         },
     )?
     .with_config(paths);

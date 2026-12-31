@@ -509,9 +509,39 @@ pub struct FleetCfg {
     /// profiles), besides `claude-work`, which is always refused.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mcp_adopt_refuse: Vec<String>,
+    /// `[fleet.lists]`: what assistants' lists keep.
+    #[serde(skip_serializing_if = "ListsCfg::is_default")]
+    pub lists: ListsCfg,
     /// `[fleet.machines."NAME"]`: what the server sets for one machine.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub machines: BTreeMap<String, MachineCfg>,
+}
+
+/// `[fleet.lists]`: the assistants' lists on the fleet server, which hold what their owner wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListsCfg {
+    /// Profile ids whose text must not be kept, besides `claude-work`: they get no list, and one
+    /// that is there is shut and deleted after 7 days.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refuse_profiles: Vec<String>,
+    /// How long a request is kept after it closed.
+    pub keep_days: u32,
+}
+
+impl Default for ListsCfg {
+    fn default() -> ListsCfg {
+        ListsCfg {
+            refuse_profiles: Vec::new(),
+            keep_days: 90,
+        }
+    }
+}
+
+impl ListsCfg {
+    fn is_default(&self) -> bool {
+        *self == ListsCfg::default()
+    }
 }
 
 /// One of `[fleet] direct_addresses`: an IP address, with a port or with the server's own.
@@ -657,6 +687,7 @@ impl Default for FleetCfg {
             weights: BTreeMap::new(),
             start_on: StartOn::default(),
             mcp_adopt_refuse: Vec::new(),
+            lists: ListsCfg::default(),
             machines: BTreeMap::new(),
         }
     }
