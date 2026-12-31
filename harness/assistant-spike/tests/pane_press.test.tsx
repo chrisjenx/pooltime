@@ -7,11 +7,11 @@ const PANE = {
   props: { title: 'List', isFocused: true, bodyColumns: 78, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
 } as const
 const LINES = [
-  { p: [{ t: '' }, { t: 'Open it' }, { t: '  ✦ my pick' }], press: { answer: 'Q1: 1', key: '1' } },
-  { p: [{ t: '' }, { t: 'Keep it closed' }], press: { answer: 'Q1: 2', key: '2' } },
+  { p: [{ t: 'Open it' }, { t: '  ✦ my pick' }], press: { answer: 'Q1: 1', key: '1' } },
+  { p: [{ t: 'Keep it closed' }], press: { answer: 'Q1: 2', key: '2' } },
 ]
 
-const NEXT = [{ p: [{ t: '' }, { t: 'Yes' }], press: { answer: 'Q2: 1', key: '1' } }]
+const NEXT = [{ p: [{ t: 'Yes' }], press: { answer: 'Q2: 1', key: '1' } }]
 
 const start = async ($: any, on: any, next = false, run?: any) => {
   const sent: string[] = []
@@ -76,20 +76,21 @@ test('a question that has just come up is not answered by a press meant for the 
 // `asks` on a machine that is busy with other things: what a press runs takes a while, and until then its row stands there as before.
 const slow = async ($: any, on: any) => {
   on('clock.after', () => ({ value: {} }))
-  const two = [...LINES, ...NEXT.map(l => ({ ...l, press: { answer: 'Q2: 1' } }))]
-  let lines: any[] = two
+  const draw = { holds: false, go: () => {} }
+  const two: any[] = [{ p: [{ t: '▸ Sessions' }], press: { open: 'sessions' } }, ...LINES, ...NEXT.map(l => ({ ...l, press: { answer: 'Q2: 1' } }))]
+  let lines = two
   const ran: string[] = [], waits: (() => void)[] = []
   const { sent, ui } = await start($, on, false, async (e: any) => {
     if (e.argv.includes('press')) {
       ran.push(e.argv[e.argv.length - 1])
       await new Promise<void>(r => waits.push(r))
-      lines = lines.filter(l => !l.press.answer.startsWith(ran[ran.length - 1]!.split(':')[0]!))
-    }
+      lines = lines.filter(l => !l.press.answer?.startsWith(ran[ran.length - 1]!.split(':')[0]!))
+    } else if (draw.holds) await new Promise<void>(r => { const before = draw.go; draw.go = () => (before(), r()) })
     return { value: { exitCode: 0, stdout: JSON.stringify(lines), stderr: '' } }
   })
   await ui.press({ key: 'Q1: 1' }) // in use from here on
   await wait(1600)
-  return { sent, ui, ran, done: () => waits.splice(0).forEach(r => r()) }
+  return { sent, ui, ran, draw, done: () => waits.splice(0).forEach(r => r()) }
 }
 
 test('an answer that is on its way says so and takes no second press, however long that is', async ($, on) => {
@@ -107,6 +108,35 @@ test('an answer that is on its way says so and takes no second press, however lo
   expect(says).toContain('Open it  ✓ answered')
   expect(sent).toEqual(['Q1: 1'])
   expect(await ui.find({ type: 'Text', text: /answered/ })).toBe(undefined)
+})
+
+test('a row folded while the list is drawn anew brings no answered question back', async ($, on) => {
+  const { sent, ui, ran, done, draw } = await slow($, on)
+  const first = ui.press({ key: 'Q1: 1' })
+  await wait(100)
+  draw.holds = true // what the press has drawn anew takes a while
+  done()
+  await wait(100)
+  const fold = ui.press({ key: 'sessions' })
+  await wait(100)
+  draw.holds = false
+  draw.go()
+  await wait(400)
+  await Promise.all([first, fold])
+  await ui.press({ key: 'Q1: 2' }).catch(() => {}) // its row is gone
+  expect(ran).toEqual(['Q1: 1'])
+  expect(sent).toEqual(['Q1: 1'])
+})
+
+test('an answer goes out also when the list could not note the press', async ($, on) => {
+  const { sent, ui } = await start($, on, false, (e: any) => {
+    if (e.argv.includes('press')) throw new Error('timed out')
+    return { value: { exitCode: 0, stdout: JSON.stringify(LINES), stderr: '' } }
+  })
+  await ui.press({ key: 'Q1: 1' })
+  await wait(400)
+  await ui.press({ key: 'Q1: 1' })
+  expect(sent).toEqual(['Q1: 1'])
 })
 
 test('another question can be answered while the answer to the first is on its way', async ($, on) => {

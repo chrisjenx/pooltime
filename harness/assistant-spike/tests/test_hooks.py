@@ -507,8 +507,8 @@ class Hooks(unittest.TestCase):
         short = run("show", "--short")
         self.assertIn("**1 question for you.**", short)
         self.assertNotIn("- Q1 ", short)
-        self.assertIn("1 answered, waiting for the rest of what that session asks", " ".join(short.split()))
-        self.assertIn("Q1 answered by the owner, kept until", run("show"))
+        self.assertIn("1 answered, not handed to the session that asked yet: Q1", " ".join(short.split()))
+        self.assertIn("Q1 answered by the owner, not handed", run("show"))
         for again in ("Q1: 1", "Q1: 1", "Q1: Same height (Recommended)"):  # presses that were on their way already
             told = hear.hear(again, self.s)
             self.assertIn("Do nothing for it", told)

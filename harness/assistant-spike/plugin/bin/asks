@@ -113,7 +113,7 @@ def show(store, plain, named):
     if named.get("unsorted"):
         return
     asked = [q for q in store.read("questions.json", []) if q["open"]]
-    out = [f"{q['id']} {'answered by the owner, kept until the rest of its dialog is answered too' if q.get('held') else 'for the owner'}, from {q['who']}: {q['text'][:200]}" for q in asked]
+    out = [f"{q['id']} {'answered by the owner, not handed to its session yet' if q.get('held') else 'for the owner'}, from {q['who']}: {q['text'][:200]}" for q in asked]
     quiet = {r["id"] for r, _ in store.quiet()}
     rows = [r for r in data["requests"] if named.get("all") or not r["done_at"]]
     rows.sort(key=lambda r: (r["own"], r["id"] not in quiet, -r["asked_at"]))
@@ -138,7 +138,7 @@ def brief(store, data, asked, rows):
     kept, asked = [q for q in asked if q.get("held")], [q for q in asked if not q.get("held")]
     out = [f"**{len(asked)} question{'s' * (len(asked) != 1)} for you.** Say `ask me` to answer them one by one."] if asked else ["**Nothing waits for your answer.**"]
     out += [f"- {q['id']} {q['text'][:160]}" for q in asked]
-    out += [f"\n{len(kept)} answered, waiting for the rest of what that session asks: {', '.join(q['id'] for q in kept)}"] if kept else []
+    out += [f"\n{len(kept)} answered, not handed to the session that asked yet: {', '.join(q['id'] for q in kept)}"] if kept else []
     stuck = [s for s in store.read("sessions.json", {"sessions": []})["sessions"] if s.get("prompt")]
     if stuck:
         out += ["", "**Stand still until you allow something there**", *(f"- {s['name']}: {s['prompt']['what']}" for s in stuck)]

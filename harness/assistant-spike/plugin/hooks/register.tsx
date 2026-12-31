@@ -118,7 +118,8 @@ const means = (answer: string): 'nothing' | 'mark' | 'answer' => {
   return 'mark'
 }
 
-const load = async ($: EngineInterface) => {
+// Whether what is shown now is at least as new as this call: false where they folded or opened something meanwhile, and the lines stayed as they were.
+const load = async ($: EngineInterface): Promise<boolean> => {
   const nth = ++asked
   try {
     const { columns, rows, opened } = await read($, shown)
@@ -127,12 +128,14 @@ const load = async ($: EngineInterface) => {
     if (Date.now() - marked.at > MARKED) marked = { answer: '', at: 0 } // what is said to need one more press needs just one
     const next = reach(lines).stops
     let stops: string[] = []
+    let isShown = true
     // a slower redraw from before the last click must not undo it
-    if (nth < drawn) return
+    if (nth < drawn) return true
     drawn = nth
     await update($, shown, was => {
       stops = reach(was.lines).stops
-      if (JSON.stringify(was.opened) !== JSON.stringify(opened)) return was
+      isShown = JSON.stringify(was.opened) === JSON.stringify(opened)
+      if (!isShown) return was
       if (stops.join('\n') !== next.join('\n')) changed = Date.now()
       const sent = onTheirWay()
       const same = JSON.stringify(was.lines) === JSON.stringify(lines) && was.marked === marked.answer && (was.sent ?? []).join('\n') === sent.join('\n')
@@ -140,8 +143,10 @@ const load = async ($: EngineInterface) => {
     })
     const now = reach((await read($, shown)).lines).stops
     if (now.join('\n') !== stops.join('\n')) await stay($, stops, now)
+    return isShown
   } catch (why) {
     await update($, shown, was => ({ ...was, lines: [{ p: [{ t: `The list can't be shown: ${String(why).slice(0, 160)}`, c: 'error' }] }] }))
+    return true
   }
 }
 
@@ -188,8 +193,8 @@ const told = /^(SendMessage|AskUserQuestion|.*__fleet_(start|stop|remove|answer|
 
 // The question folds at once, also when the assistant is busy and takes the answer later.
 const answered = async ($: EngineInterface, text: string) => {
-  await $.process.run([`${$.plugin.root}/bin/asks`, 'press', text])
-  await load($)
+  await $.process.run([`${$.plugin.root}/bin/asks`, 'press', text]).catch(() => {}) // the answer itself goes with the message
+  for (let n = 0; n < 5 && !(await load($)); n++); // until its row is gone
 }
 
 const hidden = ($: EngineInterface, e: any) => {
@@ -354,14 +359,14 @@ export const register: Register = on => {
         if (meant === 'nothing') return
         const mine = { answer: what.answer ?? '', at: Date.now() }
         if (over && meant === 'answer') going.set(over, mine)
-        await update($, shown, was => ({ ...was, marked: marked.answer, sent: onTheirWay() }))
+        await update($, shown, was => ({ ...was, marked: marked.answer, sent: onTheirWay() })).catch(() => {}) // only how it looks: the answer goes on
         if (meant === 'mark') return
         if (what.answer) {
           try {
             await answered($, what.answer)
           } finally {
             if (over && going.get(over) === mine) going.delete(over)
-            await update($, shown, was => ({ ...was, sent: onTheirWay() }))
+            await update($, shown, was => ({ ...was, sent: onTheirWay() })).catch(() => {})
           }
         }
         if (what.answer && focused) void toStart($)
@@ -379,8 +384,9 @@ export const register: Register = on => {
               {n ? x.t : x.t.slice(lead.length)}
             </Text>
           ))
-          if (now.marked && now.marked === (what?.answer ?? what?.submit)) pieces.splice(2, pieces.length, <Text color="warning">{'  ◂ press again'}</Text>)
-          else if (what?.answer && now.sent?.includes(what.answer)) pieces.splice(2, pieces.length, <Text color="success">{'  ✓ answered'}</Text>)
+          const end = what?.key ? 1 : 2 // after its words: a mark takes the place of "my pick"
+          if (now.marked && now.marked === (what?.answer ?? what?.submit)) pieces.splice(end, pieces.length, <Text color="warning">{'  ◂ press again'}</Text>)
+          else if (what?.answer && now.sent?.includes(what.answer)) pieces.splice(end, pieces.length, <Text color="success">{'  ✓ answered'}</Text>)
           if (!line.p.length) return <Text> </Text>
           if (what?.link)
             return (
