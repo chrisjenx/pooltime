@@ -105,9 +105,11 @@ Where S asked without a dialog, pooltime can only deliver the press as the owner
 30 December, within these limits: only words they typed or a choice that S itself wrote; only while that question is still the last
 thing S said; and they see the whole message before it goes.
 
-**What they see.** The app looks at S (`peek`), which now also tells S's last message with its id. From it the app, not the board, takes
-the line that asks: the last line with a `?`. It stands under the board's question: `Shop: cards wrote: “Shall I merge #12?”`. The
-message is always that line and the answer:
+**What they see.** The app looks at S (`peek`), which now also tells S's last message with its id (the `uuid` of its row, on the live
+branch of the transcript). From it the app, not the board, takes the line that asks. Quotes, code and addresses are skipped, and with
+more than one asking line, or none, the answer goes through the board's session as today. A tap on a choice, or Send on typed words,
+sends nothing yet: it shows S's whole last message and under it the finished one, with **Send** and **Back**. Two taps, and nobody
+answers a question of S's that they haven't seen, whatever the board made of it.
 
 ```
 You asked: “Shall I merge #12?”
@@ -116,22 +118,32 @@ Yes
 ```
 
 **Which answers go.** Words they typed. A choice that is a whole line or list item of S's message. And a choice that says just `Yes` or
-`No`: that is no wording of the board's, and S's own question stands beside it. Every other choice goes through the board's session as
-today, and the app says so under it.
+`No` and has no description: that is no wording of the board's. Every other choice goes through the board's session as today, and the
+app says so. Only when exactly one open question of the board points at S's text, and S is known to be in the board's profile.
 
-**What is sent.** The reply to S has `after: {id, line}` in place of `dialog`, and `text`, the answer alone. The same tokens may send it
-as `shown`, on a branch of its own. Capabilities: `reply_after` on the server and on the machine.
+**What is sent.** The reply to S has `after: {id, line}` in place of `dialog`, and `answers` with one entry, `picked` or `words`. The same
+tokens may send it as `shown` (no plugin's, no machine's), on a branch of its own. Capabilities: `reply_after` on the server and on the
+machine.
 
-**The agent checks**, on every try, right before it writes, and else sends nothing (`moved_on`):
+**The agent checks**, on every try and before each write to Claude Code's service:
 
-- S's last message is still the one with this id, the owner wrote nothing after it, its turn is over, it runs, and no dialog or
-  permission prompt is open. Never queued for a stopped session.
-- `line` is a whole line of that message, there once, at most 300 characters, without quotation marks, a masked part, or characters
-  that don't show or turn the text around.
-- The answer is no slash command and has no word that starts with `@`.
+- S runs and is idle; what can't be told counts as no. No dialog or permission prompt is open. Never queued, and a stopped session is
+  not started for it.
+- S's last message is the one with this id, and nothing came in after it, from whomever: no message of the owner or of another
+  session, no schedule, nothing queued.
+- `line` is a whole line of that message, there once, at most 300 characters. Refused in it: quotation marks of any kind, a masked part,
+  control and line-separating characters and those that don't show or turn the text around, a word that starts with `@` (also behind a
+  bracket or quote), a tag, `[Image`.
+- The answer is no slash command and has none of the last three either. A `picked` one is a whole line or list item of the message, or
+  `Yes` or `No`.
 
-Then it puts the message together itself and sends it once per `send_id`, as any reply. Between the last look and the write S could still
-start a turn of its own; the message names its question, so S can tell what it is for.
+Then it puts the message together itself. It takes one answer for each message of S: the lock and the note are by S and that id, not by
+`send_id` alone, so of two views the second hears `answered_first`. On a repeat it first looks whether the message has arrived, and
+only then checks again: `moved_on` is said only when nothing arrived.
+
+**What is left.** Between the last look and the write lies one request to Claude Code's service. S could start a turn in it, and the
+message names its question; or a permission prompt could open, which the words might reach, as with any reply today. A session whose
+process ended, as Claude Code does after an hour, takes no such message: that answer goes through the board's session.
 
 ## #653: a dialog with a masked part
 
