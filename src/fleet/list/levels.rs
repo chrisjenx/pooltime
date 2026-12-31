@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::checks::{reads_with, Fact};
 use super::work::{
     note, number, refuse, short, some, uncovered, words, Done, MAX_LABEL, MAX_LINE, MAX_TITLE,
 };
@@ -578,6 +579,9 @@ pub struct NewStage {
     pub kinds: Vec<String>,
     #[serde(default)]
     pub area: Option<String>,
+    /// One of pooltime's own checks ([`Fact`]), or a script that the owner approved.
+    #[serde(default)]
+    pub check: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1126,12 +1130,20 @@ impl Whole {
                      cleanup: all else takes their press",
                 );
             }
+            let check = s.check.as_deref().and_then(some).map(str::to_owned);
+            if let Some(c) = &check {
+                if !matches!(s.group, Group::Moving | Group::Done) {
+                    return refuse(format!(
+                        "a check passes only a stage that is `moving` or `done`, and {name:?} is neither"
+                    ));
+                }
+                self.is_a_check(c)?;
+            }
             let kinds = s.kinds.iter().map(|k| seen("a kind", k, MAX_TITLE));
             stages.push(Stage {
                 name,
                 group: s.group,
-                // None can be run yet, and a request would never get past it.
-                check: None,
+                check,
                 words: s.words,
                 kinds: kinds.collect::<Done<_>>()?,
                 area,
@@ -1147,6 +1159,18 @@ impl Whole {
         })
     }
 
+    /// A stage can name only a check that there is: else its requests could never be closed.
+    fn is_a_check(&self, name: &str) -> Done {
+        match Fact::of(name).is_some() || self.about.checks.contains_key(name) {
+            true => Ok(()),
+            false => refuse(format!(
+                "there is no check {name:?}: it is one of {}, or a script they approved. Propose the \
+                 script first",
+                Fact::ALL.map(Fact::id).join(", ")
+            )),
+        }
+    }
+
     fn check_change(&self, c: &NewCheck) -> Done<What> {
         let script = c.script.trim_end();
         let plain = |c: char| matches!(c, '\n' | '\t') || (' '..='~').contains(&c);
@@ -1155,11 +1179,23 @@ impl Whole {
                 "a script has 1 to {MAX_SCRIPT} plain characters: they approve what they see"
             ));
         }
+        if reads_with(script).is_none() {
+            return refuse(
+                "a script is for sh, bash or python3, and its first line says which: #!/bin/sh, \
+                 #!/bin/bash or #!/usr/bin/env python3",
+            );
+        }
+        let name = seen("a check's name", &c.name, MAX_TITLE)?;
+        if Fact::of(&name).is_some() {
+            return refuse(format!(
+                "{name} is a check of pooltime's own: take another name"
+            ));
+        }
         Ok(What::Check {
-            name: seen("a check's name", &c.name, MAX_TITLE)?,
             does: seen("`does`", &c.does, MAX_LINE)?,
             script: script.to_owned(),
-            before: (self.about.checks.get(c.name.trim())).map(|c| c.script.clone()),
+            before: (self.about.checks.get(&name)).map(|c| c.script.clone()),
+            name,
         })
     }
 
@@ -1266,16 +1302,28 @@ impl Whole {
                 if self.about.stages != before {
                     return old();
                 }
-                // What is the owner's from now on, no session's word has passed.
+                let named = stages.iter().filter_map(|s| s.check.as_deref());
+                if named.into_iter().any(|c| self.is_a_check(c).is_err()) {
+                    return old();
+                }
+                // What is the owner's from now on, no session's word has passed. Nor what a check tells,
+                // and another check than before says it anew.
                 let theirs = |all: &[Stage], name: &str| {
                     all.iter()
                         .any(|s| s.name == name && s.group == Group::Yours)
                 };
+                let check = |all: &[Stage], name: &str| {
+                    let its = all.iter().find(|s| s.name == name);
+                    its.and_then(|s| s.check.clone())
+                };
                 for r in self.requests.values_mut().filter(|r| r.closed_at.is_none()) {
                     r.passed.retain(|name, p| {
                         let new = theirs(&stages, name) && !theirs(&before, name);
-                        !new || p.by >= By::Check
+                        let now = check(&stages, name);
+                        let told = now.is_some() && now != check(&before, name);
+                        (!new || p.by >= By::Check) && (!told || p.by == By::Owner)
                     });
+                    r.waiting.clear();
                 }
                 self.about.stages = stages;
             }
@@ -2463,8 +2511,13 @@ mod tests {
         ] {
             refused(l.propose(stages(bad), 10), why);
         }
-        let checked = json!({"why": "x", "stages": [{"name": "a", "group": "done", "check": "c"}]});
-        assert!(serde_json::from_value::<Propose>(checked).is_err());
+        let checked = |group: &str, check: &str| {
+            stages(json!([{"name": "a", "group": group, "check": check}]))
+        };
+        refused(l.propose(checked("done", "out"), 10), "no check \"out\"");
+        for group in ["yours", "waiting"] {
+            refused(l.propose(checked(group, "pr-merged"), 10), "neither");
+        }
         let new = json!([{"name": "your word", "group": "yours", "area": "release"}]);
         l.propose(stages(new.clone()), 10).unwrap();
         assert_eq!(l.about.stages, was);
@@ -2487,14 +2540,33 @@ mod tests {
             )
         };
         refused(l.propose(check("echo \u{200b}"), 30), "plain characters");
-        l.propose(check("exit 0\n"), 30).unwrap();
+        refused(l.propose(check("exit 0"), 30), "first line");
+        let own =
+            json!({"why": "x", "check": {"name": "pr-merged", "does": "x", "script": "#!/bin/sh"}});
+        refused(l.propose(propose(own), 30), "pooltime's own");
+        l.propose(check("#!/bin/sh\nexit 0\n"), 30).unwrap();
         assert!(l.about.checks.is_empty());
         l.answer_change(2, Said::Yes, None, "desk", 40).unwrap();
         let c = &l.about.checks["out"];
         assert_eq!(c.digest, crate::release::sha256_hex(c.script.as_bytes()));
         // Another script of that name shows the one it replaces.
-        l.propose(check("exit 1"), 50).unwrap();
-        assert_eq!(l.changes[&3].asks()["what"]["before"], "exit 0");
+        l.propose(check("#!/bin/sh\nexit 1"), 50).unwrap();
+        assert_eq!(l.changes[&3].asks()["what"]["before"], "#!/bin/sh\nexit 0");
+        // Only now can a stage go by it. What a session said of that stage counts no more; the owner's does.
+        let by = |by: &str| json!({"a": {"by": by, "proof": "x", "at": 1}});
+        for (n, said) in [(1, "session"), (2, "owner")] {
+            l.requests.get_mut(&n).unwrap().passed = serde_json::from_value(by(said)).unwrap();
+        }
+        l.propose(checked("done", "out"), 60).unwrap();
+        let mut gone = l.clone();
+        gone.end_check("out").unwrap();
+        refused(
+            gone.answer_change(4, Said::Yes, None, "desk", 70),
+            "out of date",
+        );
+        l.answer_change(4, Said::Yes, None, "desk", 70).unwrap();
+        assert!(l.requests[&1].passed.is_empty());
+        assert_eq!(l.requests[&2].passed["a"].by, By::Owner);
     }
 
     /// Merging is at `all`, and R1 was asked about, with `more` in the question.

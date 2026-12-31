@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 
 use super::{authorize, ApiError, Shared};
 use crate::fleet::claude::peek::redact;
+use crate::fleet::list::checks::Fact;
 use crate::fleet::list::levels::{Area, Level, Said};
 use crate::fleet::list::work::number;
 use crate::fleet::list::{Message, Running, Source, Whole, MAX_TEXT};
@@ -119,6 +120,8 @@ fn shown(head: &Head, list: &Whole) -> Value {
     v["rules"] = numbered('L', rules.collect()).into();
     let decisions = list.decisions.iter().map(|(n, d)| (*n, json!(d)));
     v["decisions"] = numbered('D', decisions.collect()).into();
+    let own = |f: &Fact| json!({ "check": f.id(), "does": f.does() });
+    v["own_checks"] = Fact::ALL.iter().map(own).collect();
     v["areas"] = Area::ALL.iter().map(|a| area(list, *a)).collect();
     v
 }
@@ -234,7 +237,8 @@ pub(super) async fn read(
     let reg = state.registry();
     let machines = machines.into_iter().map(|(name, at)| {
         let sends = reg.has_capability(&name, capability::OWNER_WORDS);
-        json!({ "name": name, "heard_at": at, "sends_words": sends })
+        let runs = reg.has_capability(&name, capability::LIST_CHECKS);
+        json!({ "name": name, "heard_at": at, "sends_words": sends, "runs_checks": runs })
     });
     v["machines"] = machines.collect::<Vec<_>>().into();
     // The times on it are this server's.
@@ -578,6 +582,25 @@ pub(super) async fn end_rule(
     let n = number('L', &rule).map_err(bad)?;
     let work = move |list: &mut Whole, _: &str, now| list.end_rule(n, now).map_err(ListError::Bad);
     pressed(&state, p, id, "removed a rule", work).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EndCheck {
+    name: String,
+}
+
+/// `POST /fleet/v1/lists/{id}/checks/end`: an approved script runs no more.
+pub(super) async fn end_check(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<EndCheck>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let work =
+        move |list: &mut Whole, _: &str, _| list.end_check(&req.name).map_err(ListError::Bad);
+    pressed(&state, p, id, "removed a check", work).await
 }
 
 /// `POST /fleet/v1/lists/{id}/decisions/{decision}/undo`: the owner takes back what the assistant

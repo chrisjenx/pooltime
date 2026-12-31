@@ -1,6 +1,7 @@
 //! The open pull requests of a list's project that nobody goes on with, and what its requests wait for on
 //! GitHub. A machine that has the project asks there, once an hour with one call, also across restarts of the
-//! server; a call that fails counts as one.
+//! server; a call that fails counts as one. While a stage waits for one of pooltime's own checks
+//! ([`crate::fleet::list::checks`]) it is asked every ten minutes, in the same call.
 
 use std::time::{Duration, Instant};
 
@@ -8,10 +9,12 @@ use rusqlite::{params, OptionalExtension, Transaction};
 
 use super::news::on_lists;
 use super::{json, Head, ListError, ListStore, DAY};
+use crate::fleet::claude::pulls::MOST_LINKS;
 use crate::fleet::list::news::{links_to, Item, Kind};
-use crate::fleet::list::{Question, Whole};
+use crate::fleet::list::{Question, Running, Whole};
 use crate::fleet::proto::{
-    capability, valid_github_project, Command, FleetSession, OpenPull, Pulls, SessionInfo, Snapshot,
+    capability, valid_github_project, Command, FleetSession, MachineLocation, MachineReport,
+    OpenPull, Pulls, SessionInfo, Snapshot,
 };
 use crate::fleet::server::notices::plain;
 use crate::fleet::server::FleetState;
@@ -25,8 +28,10 @@ pub(super) const TABLES: &str = "
     );";
 
 const EVERY: u64 = 3600 * 1000;
+/// While a check waits for it, as long as the last call was answered.
+const SOON: u64 = 10 * 60 * 1000;
 /// How long what GitHub said is good for: past that a pull request may long have moved.
-const GOOD: u64 = 3 * EVERY;
+pub(super) const GOOD: u64 = 3 * EVERY;
 /// From when a pull request stands still.
 const STILL: u64 = DAY;
 const WAIT: Duration = Duration::from_secs(60);
@@ -34,9 +39,11 @@ const WAIT: Duration = Duration::from_secs(60);
 const RELEASES: [&str; 2] = ["release-please--", "changeset-release/"];
 
 /// What is known from GitHub for a list.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Known {
     asked_at: u64,
+    /// The last call was answered.
+    answered: bool,
     pub said: Option<Pulls>,
 }
 
@@ -52,12 +59,13 @@ pub(super) fn known(tx: &Transaction<'_>, id: &str, now: u64) -> Result<Known, L
     let said = said.filter(|_| now.saturating_sub(said_at) < GOOD);
     Ok(Known {
         asked_at,
+        answered: said_at >= asked_at,
         said: said.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
 /// `owner/repo` of a list's project, where it is one on GitHub.
-fn repo(project: &str) -> Option<String> {
+pub(super) fn repo(project: &str) -> Option<String> {
     let mut parts = project.split('/');
     let repo = format!("{}/{}", parts.next()?, parts.next()?);
     valid_github_project(&repo).then_some(repo)
@@ -82,6 +90,30 @@ pub(super) fn waited_for(l: &Whole) -> Vec<String> {
     all
 }
 
+/// The links that GitHub is asked about: what requests wait for, and what their checks are about; and
+/// those of them for which a release matters. Where they are too many, others come first each time.
+fn links(l: &Whole, now: u64) -> (Vec<String>, Vec<String>) {
+    let (mut all, mut released) = (waited_for(l), Vec::new());
+    all.truncate(MOST_LINKS / 2);
+    let (mut waiting, passed): (Vec<_>, Vec<_>) = l.to_ask().into_iter().partition(|r| r.0);
+    if !waiting.is_empty() {
+        let first = (now / SOON) as usize % waiting.len();
+        waiting.rotate_left(first);
+    }
+    for (_, its, release) in waiting.into_iter().chain(passed) {
+        // All links of a request, or none: some say nothing of the whole.
+        let new: Vec<_> = its.iter().filter(|l| !all.contains(l)).cloned().collect();
+        if all.len() + new.len() > MOST_LINKS {
+            continue;
+        }
+        all.extend(new);
+        if release {
+            released.extend(its);
+        }
+    }
+    (all, released)
+}
+
 /// Those of them that a session's own pull requests say are over: known at once, without asking.
 pub(super) fn seen_over(snap: &Snapshot, l: &Whole) -> Vec<String> {
     let all = snap.sessions.iter().chain(&snap.offline_sessions);
@@ -99,11 +131,11 @@ pub(super) fn seen_over(snap: &Snapshot, l: &Whole) -> Vec<String> {
 
 impl ListStore {
     /// Note that GitHub is asked for list `id` now. False where somebody else just did.
-    fn asks(&self, id: &str, now: u64) -> Result<bool, ListError> {
+    fn asks(&self, id: &str, every: u64, now: u64) -> Result<bool, ListError> {
         let n = self.conn().execute(
             "INSERT INTO list_pulls (list, asked_at) VALUES (?1, ?2)
              ON CONFLICT (list) DO UPDATE SET asked_at = ?2 WHERE asked_at <= ?3",
-            params![id, now as i64, now.saturating_sub(EVERY) as i64],
+            params![id, now as i64, now.saturating_sub(every) as i64],
         )?;
         Ok(n > 0)
     }
@@ -124,7 +156,11 @@ impl ListStore {
         now: u64,
     ) -> Result<(), ListError> {
         let released = said.and_then(|s| s.released_at);
-        let note = |_: &mut Head, l: &mut Whole| {
+        let note = |h: &mut Head, l: &mut Whole| {
+            let links = said.and_then(|s| s.links.as_ref());
+            if let Some(links) = links.filter(|_| l.about.running == Running::On) {
+                l.see_facts(links, &repo(&h.project).unwrap_or_default(), now);
+            }
             let open = l.requests.values_mut().filter(|r| r.closed_at.is_none());
             for n in open.filter_map(|r| r.next.as_mut()) {
                 for a in &n.after {
@@ -148,49 +184,133 @@ impl ListStore {
     }
 }
 
-/// Have a machine ask GitHub for the list, where it is time.
-pub(super) async fn ask(state: &FleetState, head: &Head, links: Vec<String>, now: u64) {
-    let Some(repo) = repo(&head.project) else {
-        return;
+/// The machines that are up, have `repo` and can do `what`, or why there is none. `sessions`: one that has
+/// a session in it will do.
+pub(super) fn who_has(
+    state: &FleetState,
+    repo: &str,
+    what: &str,
+    sessions: bool,
+) -> Result<Vec<String>, String> {
+    let reg = state.registry();
+    let has = |r: &&MachineReport| {
+        let there = r.repos.iter().filter_map(|p| p.project.as_deref());
+        let at_it = r.sessions.iter().map(|s| s.project.as_str());
+        let mut there = there.chain(at_it.filter(|_| sessions));
+        there.any(|p| in_repo(&p.to_lowercase(), &repo.to_lowercase()))
     };
-    // Another one each time: one whose sign-in can't see the project doesn't stop it for good.
-    let machine = {
-        let reg = state.registry();
-        let reports = reg.online_reports(Instant::now()).into_iter();
-        let has = reports.filter(|r| {
-            let asks = r.capabilities.iter().any(|c| c == capability::PULLS);
-            let there = r.repos.iter().filter_map(|p| p.project.as_deref());
-            let mut there = there.chain(r.sessions.iter().map(|s| s.project.as_str()));
-            asks && there.any(|p| in_repo(p, &repo))
-        });
-        let mut has: Vec<String> = has.map(|r| r.machine.clone()).collect();
-        has.sort();
-        match has.len() {
-            0 => return,
-            n => has.swap_remove((now / EVERY) as usize % n),
+    let all: Vec<_> = (reg.online_reports(Instant::now()).into_iter())
+        .filter(has)
+        .collect();
+    let able = |r: &&&MachineReport| r.capabilities.iter().any(|c| c == what);
+    let mut names: Vec<_> = (all.iter().filter(able))
+        // One that nobody works at comes first.
+        .map(|r| {
+            (
+                r.location == Some(MachineLocation::Local),
+                r.machine.clone(),
+            )
+        })
+        .collect();
+    names.sort();
+    let mut old: Vec<&str> = all.iter().map(|r| r.machine.as_str()).collect();
+    old.sort();
+    match (names.is_empty(), old.is_empty()) {
+        (false, _) => Ok(names.into_iter().map(|(_, m)| m).collect()),
+        (true, true) => Err(format!("no machine that is up has {repo}")),
+        (true, false) => Err(too_old(&old.join(", "))),
+    }
+}
+
+fn too_old(machines: &str) -> String {
+    format!("the pooltime on {machines} is too old to run checks: update it")
+}
+
+/// Change list `head` with `note`, where that changes anything of it as it `was`.
+pub(super) async fn note(
+    state: &FleetState,
+    head: &Head,
+    was: &Whole,
+    note: impl Fn(&mut Whole) + Send + 'static,
+) {
+    let mut now = was.clone();
+    note(&mut now);
+    if now == *was {
+        return;
+    }
+    let (id, at) = (head.id.clone(), crate::util::now_ms());
+    let apply = move |_: &mut Head, l: &mut Whole| {
+        if l.about.running == Running::On {
+            note(l);
+        }
+        Ok(())
+    };
+    on_lists(state, move |l| {
+        l.change(&id, ("server", "looked at a check"), at, apply)
+    })
+    .await;
+}
+
+/// Have a machine ask GitHub for the list, where it is time. What its checks wait for says so when none can.
+pub(super) async fn ask(state: &FleetState, head: &Head, l: &Whole, known: &Known, now: u64) {
+    let silent = |why: String| async move {
+        // What was said a while ago is worth more than that nobody can be asked just now.
+        if known.said.is_none() && l.waits_for_a_fact() {
+            note(state, head, l, move |l| l.no_facts(&why, now)).await;
         }
     };
-    let id = head.id.clone();
-    if on_lists(state, move |l| l.asks(&id, now)).await != Some(true) {
+    let Some(repo) = repo(&head.project) else {
+        return silent("the project of this list is not on GitHub".into()).await;
+    };
+    let (links, released) = links(l, now);
+    let able = match links.is_empty() {
+        true => Err(String::new()),
+        false => who_has(state, &repo, capability::LIST_CHECKS, true),
+    };
+    let able = able.or_else(|_| who_has(state, &repo, capability::PULLS, true));
+    // Another one each time: one whose sign-in can't see the project doesn't stop it for good.
+    let machine = match able {
+        Ok(mut has) => {
+            has.sort();
+            let n = (now / EVERY) as usize % has.len();
+            has.swap_remove(n)
+        }
+        Err(why) => return silent(why).await,
+    };
+    let (id, every) = (head.id.clone(), every(known, l));
+    if on_lists(state, move |l| l.asks(&id, every, now)).await != Some(true) {
         return;
     }
     let command = Command::Pulls {
         project: repo,
         links,
+        released,
         profile: head.profile.clone(),
     };
     let answer = state.call(&machine, command, WAIT).await;
     let Some(said) = answer.ok().filter(|r| r.ok).and_then(|r| r.pulls) else {
         tracing::info!(list = %head.id, %machine, "no word from GitHub for an assistant's list");
-        return;
+        return silent(format!("GitHub could not be asked on {machine}")).await;
     };
-    let id = head.id.clone();
+    let (id, checks) = (head.id.clone(), said.links.is_some());
     on_lists(state, move |l| l.said(&id, &said, now)).await;
+    if !checks {
+        silent(too_old(&machine)).await;
+    }
+}
+
+fn every(known: &Known, l: &Whole) -> u64 {
+    let soon = known.answered && l.to_ask().iter().any(|r| r.0);
+    if soon {
+        SOON
+    } else {
+        EVERY
+    }
 }
 
 /// Whether it is time to ask again.
-pub(super) fn is_time(known: &Known, now: u64) -> bool {
-    now.saturating_sub(known.asked_at) >= EVERY
+pub(super) fn is_time(known: &Known, l: &Whole, now: u64) -> bool {
+    now.saturating_sub(known.asked_at) >= every(known, l)
 }
 
 /// The open pull requests that stand still, with nobody on them and nothing on the list about them.

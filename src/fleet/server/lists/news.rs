@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
-use super::{load, pulls, Head, ListError, ListStore, DAY};
+use super::{checks, load, pulls, Head, ListError, ListStore, DAY};
 use crate::fleet::list::news::{
     jobs, links_to, of_the_owner, pick, sessions_on, told, waits, Desk, Item, Kind, Seat, Since,
     Told, IDLE, UNREAD,
@@ -900,6 +900,7 @@ struct Teller {
     met: Mutex<HashSet<String>>,
     /// The lists whose assistant is being told something.
     busy: Mutex<HashSet<String>>,
+    checks: checks::Checks,
     wait: Duration,
 }
 
@@ -936,10 +937,17 @@ impl Teller {
         };
         let last_on = Arc::new(last_on);
         for o in offices {
-            if o.list.about.running == Running::On && pulls::is_time(&o.github, now) {
-                let (state, head) = (state.clone(), o.head.clone());
-                let links = pulls::waited_for(&o.list);
-                at_it.spawn(async move { pulls::ask(&state, &head, links, now).await });
+            if o.list.about.running == Running::On {
+                if pulls::is_time(&o.github, &o.list, now) {
+                    let (state, head) = (state.clone(), o.head.clone());
+                    let (list, known) = (o.list.clone(), o.github.clone());
+                    at_it.spawn(async move { pulls::ask(&state, &head, &list, &known, now).await });
+                }
+                if !o.list.runs().is_empty() {
+                    let (me, state) = (self.clone(), state.clone());
+                    let (head, list) = (o.head.clone(), o.list.clone());
+                    at_it.spawn(async move { me.checks.look(&state, &head, &list, now).await });
+                }
             }
             if !locked(&self.busy).insert(o.head.id.clone()) {
                 continue;

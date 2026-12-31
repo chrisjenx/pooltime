@@ -1,0 +1,669 @@
+//! The checks that pass a stage: four that pooltime knows ([`Fact`]), and scripts that the owner approved
+//! ([`Check`]). Here is which of them a list waits for, and what becomes of an answer. Asking GitHub and
+//! running a script is a machine's to do, and the server has it done
+//! ([`crate::fleet::server::lists`]).
+//!
+//! Nothing but an answer passes such a stage, and one that can't be had passes nothing.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::levels::{Check, Said, What};
+use super::{left, stages_for, By, Group, Request, Stage, Whole};
+use crate::fleet::claude::pulls::item;
+use crate::fleet::proto::{hides, Linked};
+
+/// Characters of what a check says.
+pub const MAX_SAYS: usize = 160;
+/// The most arguments a script gets, and the characters of each.
+const MAX_ARGS: usize = 20;
+const MAX_ARG: usize = 300;
+
+/// A check that pooltime knows by itself, about what a request links on GitHub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fact {
+    Merged,
+    Green,
+    Closed,
+    Released,
+}
+
+impl Fact {
+    pub const ALL: [Fact; 4] = [Fact::Merged, Fact::Green, Fact::Closed, Fact::Released];
+
+    /// What a stage names it by.
+    pub fn id(self) -> &'static str {
+        match self {
+            Fact::Merged => "pr-merged",
+            Fact::Green => "pr-checks",
+            Fact::Closed => "issue-closed",
+            Fact::Released => "in-release",
+        }
+    }
+
+    pub fn of(id: &str) -> Option<Fact> {
+        Fact::ALL.into_iter().find(|f| f.id() == id)
+    }
+
+    /// What it tells, for the owner.
+    pub fn does(self) -> &'static str {
+        match self {
+            Fact::Merged => "its pull requests are merged",
+            Fact::Green => "all checks of its pull requests are green",
+            Fact::Closed => "its issues are closed",
+            Fact::Released => "its pull requests are in the newest release",
+        }
+    }
+}
+
+/// What a check says, with why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Says {
+    Passed(String),
+    NotYet(String),
+    /// It could not be told: that passes nothing, and takes nothing back.
+    Unknown(String),
+}
+
+/// Why a stage that a check passes hasn't yet, as the check last said.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Waits {
+    pub why: String,
+    /// Since when it says so, in Unix milliseconds.
+    pub at: u64,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// One run of an approved script: for which stage of which request, and with what.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Run {
+    pub request: u64,
+    pub stage: String,
+    /// The script's name.
+    pub check: String,
+    pub script: String,
+    pub digest: String,
+    /// What the request links.
+    pub links: Vec<String>,
+}
+
+/// `text` on one line of at most [`MAX_SAYS`] characters, without any that don't show and with
+/// credentials masked: it may come from a script.
+pub fn says(text: &str) -> String {
+    let shown = |c: &char| !c.is_control() && !hides(*c);
+    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one: String = one.chars().filter(shown).collect();
+    let one = crate::fleet::claude::peek::redact(&one);
+    one.chars().take(MAX_SAYS).collect()
+}
+
+/// The links of `r` that are pull requests or issues on GitHub.
+fn on_github(r: &Request) -> Vec<&String> {
+    r.links.iter().filter(|l| item(l).is_some()).collect()
+}
+
+/// The answer of `fact` about `links`, by what GitHub `said` of each. `None`: it was not asked about all
+/// of them. `repo` is the list's own project, which needs no naming.
+pub fn tells(
+    fact: Fact,
+    links: &[&String],
+    said: &BTreeMap<String, Linked>,
+    repo: &str,
+) -> Option<Says> {
+    let mut all = Vec::new();
+    for l in links {
+        let (project, n) = item(l)?;
+        let name = match project.eq_ignore_ascii_case(repo) {
+            true => format!("#{n}"),
+            false => format!("{project}#{n}"),
+        };
+        all.push((name, said.get(*l)?));
+    }
+    let names = |which: &dyn Fn(&Linked) -> bool| {
+        let its = all.iter().filter(|(_, l)| which(l));
+        let its: Vec<&str> = its.map(|(n, _)| n.as_str()).collect();
+        (!its.is_empty()).then(|| its.join(", "))
+    };
+    if let Some(n) = names(&|l| l.state.is_empty()) {
+        return Some(Says::Unknown(format!("{n} can't be seen on GitHub")));
+    }
+    let not = |why: String| Some(Says::NotYet(why));
+    if fact == Fact::Closed {
+        return match (
+            names(&|l| !l.pull && l.state != "closed"),
+            names(&|l| !l.pull),
+        ) {
+            (_, None) => not("no issue is linked".into()),
+            (Some(open), _) => not(format!("{open} open")),
+            (None, Some(all)) => Some(Says::Passed(format!("{all} closed"))),
+        };
+    }
+    if names(&|l| l.pull).is_none() {
+        return not("no pull request is linked".into());
+    }
+    let open = names(&|l| l.pull && l.state == "open");
+    if fact == Fact::Green {
+        // One closed without a merge is no part of it any more.
+        let its = |l: &Linked| l.pull && l.state != "closed";
+        let is = |what: &'static str| names(&move |l| its(l) && l.checks == what);
+        return match names(&its) {
+            None => not("closed without a merge".into()),
+            Some(_) if is("red").is_some() => not(format!("checks failed on {}", is("red")?)),
+            Some(all) => match names(&|l| its(l) && l.checks != "green") {
+                None => Some(Says::Passed(format!("checks green on {all}"))),
+                Some(n) if is("none").as_ref() == Some(&n) => {
+                    not(format!("no checks have run on {n}"))
+                }
+                Some(n) => not(format!("checks run on {n}")),
+            },
+        };
+    }
+    if let Some(open) = open {
+        return not(format!("{open} open"));
+    }
+    let merged = |l: &Linked| l.pull && l.state == "merged";
+    let Some(all_merged) = names(&merged) else {
+        return not("closed without a merge".into());
+    };
+    if fact == Fact::Merged {
+        return Some(Says::Passed(format!("{all_merged} merged")));
+    }
+    if let Some(n) = names(&|l| merged(l) && l.release.as_deref() == Some("")) {
+        return Some(Says::Unknown(format!(
+            "can't tell whether {n} is in a release"
+        )));
+    }
+    if let Some(n) = names(&|l| merged(l) && l.release.is_none()) {
+        return not(format!("{n} not in a release yet"));
+    }
+    let mut tags: Vec<&str> = (all.iter().filter(|(_, l)| merged(l)))
+        .filter_map(|(_, l)| l.release.as_deref())
+        .collect();
+    tags.dedup();
+    Some(Says::Passed(format!("{all_merged} in {}", tags.join(", "))))
+}
+
+impl Whole {
+    fn open_requests(&self) -> impl Iterator<Item = (u64, &Request)> {
+        let open = self.requests.iter().filter(|(_, r)| r.closed_at.is_none());
+        open.map(|(n, r)| (*n, r))
+    }
+
+    /// The stages of open requests that one of pooltime's own checks passes, also those it has passed:
+    /// what it said may be so no more.
+    fn facts(&self) -> impl Iterator<Item = (u64, &Request, &Stage, Fact)> {
+        self.open_requests().flat_map(|(n, r)| {
+            let its = stages_for(&self.about.stages, r.kind.as_deref());
+            let fact = |s: &&'_ Stage| s.check.as_deref().and_then(Fact::of);
+            (its.into_iter().filter(|s| s.group != Group::Yours))
+                .filter_map(move |s| Some((n, r, s, fact(&s)?)))
+                .collect::<Vec<_>>()
+        })
+    }
+
+    /// What GitHub has to be asked about for the checks: by request, whether it waits for that, its
+    /// links, and whether it matters what is in a release.
+    pub fn to_ask(&self) -> Vec<(bool, Vec<String>, bool)> {
+        let mut all: BTreeMap<u64, (bool, Vec<String>, bool)> = BTreeMap::new();
+        for (n, r, s, fact) in self.facts() {
+            let links = on_github(r);
+            if links.is_empty() {
+                continue;
+            }
+            let new = || (false, links.into_iter().cloned().collect(), false);
+            let one = all.entry(n).or_insert_with(new);
+            one.0 |= !r.passed.contains_key(&s.name);
+            one.2 |= fact == Fact::Released;
+        }
+        all.into_values().collect()
+    }
+
+    /// Whether a stage waits for one of pooltime's own checks.
+    pub fn waits_for_a_fact(&self) -> bool {
+        self.facts()
+            .any(|(_, r, s, _)| !r.passed.contains_key(&s.name))
+    }
+
+    /// Note what GitHub `said` of the links that were asked about.
+    pub fn see_facts(&mut self, said: &BTreeMap<String, Linked>, repo: &str, now: u64) {
+        let all = self.facts();
+        let told: Vec<_> = all
+            .filter_map(|(n, r, s, fact)| {
+                let says = tells(fact, &on_github(r), said, repo)?;
+                Some((n, s.name.clone(), says))
+            })
+            .collect();
+        for (n, stage, says) in told {
+            self.checked(n, &stage, says, now);
+        }
+    }
+
+    /// Note why GitHub can't be asked, on each stage that waits for that.
+    pub fn no_facts(&mut self, why: &str, now: u64) {
+        let waiting = self.facts();
+        let waiting: Vec<_> = waiting
+            .filter(|(_, r, s, _)| !r.passed.contains_key(&s.name))
+            .map(|(n, _, s, _)| (n, s.name.clone()))
+            .collect();
+        for (n, stage) in waiting {
+            self.checked(n, &stage, Says::Unknown(why.into()), now);
+        }
+    }
+
+    /// The approved script `name`; else why none of that name may run.
+    fn approved(&self, name: &str) -> Result<&Check, String> {
+        let Some(c) = self.about.checks.get(name) else {
+            return Err(format!("no script {name:?} is approved"));
+        };
+        // What stands here is what they said yes to, as long as that is still known.
+        let yes = self.changes.get(&c.change).is_none_or(|change| {
+            let said = change.verdict.as_ref().is_some_and(|v| v.said == Said::Yes);
+            said && matches!(&change.what, What::Check { name: n, script, .. }
+                if n == name && *script == c.script)
+        });
+        match yes && crate::release::sha256_hex(c.script.as_bytes()) == c.digest {
+            true => Ok(c),
+            false => Err(format!(
+                "the script {name:?} is not as it was approved: it doesn't run"
+            )),
+        }
+    }
+
+    /// The approved scripts that stages wait for, and for a stage whose script may not run, why. One is
+    /// run once nothing before it waits for the owner or for another check, and somebody began the
+    /// request.
+    pub fn runs(&self) -> Vec<(u64, String, Result<Run, String>)> {
+        let mut out = Vec::new();
+        for (n, r) in self.open_requests() {
+            let all = left(&self.about.stages, r, &self.parts(n));
+            let next = all
+                .into_iter()
+                .find(|s| s.check.is_some() || matches!(s.group, Group::Yours | Group::Waiting));
+            let Some(s) = next.filter(|s| matches!(s.group, Group::Moving | Group::Done)) else {
+                continue;
+            };
+            let name = s.check.as_deref().unwrap_or_default();
+            if Fact::of(name).is_some() {
+                continue;
+            }
+            let run = self.approved(name).map(|c| Run {
+                request: n,
+                stage: s.name.clone(),
+                check: name.to_owned(),
+                script: c.script.clone(),
+                digest: c.digest.clone(),
+                links: arguments(&r.links),
+            });
+            out.push((n, s.name.clone(), run));
+        }
+        out
+    }
+
+    /// Note what the script of `run` said: only while the list waits for just that run.
+    pub fn ran(&mut self, run: &Run, says: Says, now: u64) {
+        let same = |(_, _, r): &(u64, String, Result<Run, String>)| r.as_ref() == Ok(run);
+        if self.runs().iter().any(same) {
+            let named = |why: String| format!("{}: {why}", run.check);
+            let says = match says {
+                Says::Passed(why) => Says::Passed(named(why)),
+                Says::NotYet(why) => Says::NotYet(named(why)),
+                Says::Unknown(why) => Says::Unknown(named(why)),
+            };
+            self.checked(run.request, &run.stage, says, now);
+        }
+    }
+
+    /// Note what the check of `stage` of request `n` says.
+    pub fn checked(&mut self, n: u64, stage: &str, said: Says, now: u64) {
+        let Some(r) = self.requests.get_mut(&n).filter(|r| r.closed_at.is_none()) else {
+            return;
+        };
+        let by = r.passed.get(stage).map(|p| p.by);
+        let why = match said {
+            Says::Passed(proof) => {
+                r.waiting.remove(stage);
+                // Once is enough, and what the owner said stays theirs.
+                if by.is_none_or(|by| by < By::Check) {
+                    self.mark(n, stage, By::Check, says(&proof), None, now);
+                }
+                return;
+            }
+            Says::NotYet(why) => {
+                if by == Some(By::Check) {
+                    r.passed.remove(stage);
+                }
+                why
+            }
+            Says::Unknown(why) => why,
+        };
+        let why = says(&why);
+        if r.passed.contains_key(stage) || r.waiting.get(stage).is_some_and(|w| w.why == why) {
+            return;
+        }
+        let more = Map::new();
+        r.waiting.insert(stage.into(), Waits { why, at: now, more });
+    }
+
+    /// The owner takes a script back: it runs no more. A stage that names it waits until the stages
+    /// change or they approve one of that name.
+    pub fn end_check(&mut self, name: &str) -> Result<(), String> {
+        let gone = self.about.checks.remove(name);
+        gone.map(|_| ())
+            .ok_or_else(|| format!("no script {name:?} is approved"))
+    }
+}
+
+/// What reads `script`, by its first line: the program and what comes before the script itself, which it
+/// takes as an argument. So nothing has to be written to a file that somebody could change on the way.
+pub fn reads_with(script: &str) -> Option<&'static [&'static str]> {
+    Some(match script.lines().next()?.trim_end() {
+        "#!/bin/sh" => &["/bin/sh", "-c"],
+        "#!/bin/bash" | "#!/usr/bin/env bash" => &["bash", "-c"],
+        // Isolated: nothing in the project's folder is loaded in place of a module.
+        "#!/usr/bin/env python3" => &["python3", "-I", "-c"],
+        _ => return None,
+    })
+}
+
+/// The links a script gets. None that begins with a dash: a program would take it for an option.
+fn arguments(links: &[String]) -> Vec<String> {
+    let fine = |l: &&String| {
+        let plain = l.chars().all(|c| c.is_ascii_graphic());
+        l.starts_with("https://") && l.len() <= MAX_ARG && plain
+    };
+    links.iter().filter(fine).take(MAX_ARGS).cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    fn link(sort: &str, n: u64) -> String {
+        format!("https://github.com/acme/shop/{sort}/{n}")
+    }
+
+    /// Each of the four, passing and waiting.
+    #[test]
+    fn a_fact_follows_from_what_is_linked() {
+        let pull = |state: &str, checks: &str, release: Option<&str>| json!({"pull": true, "state": state, "checks": checks, "release": release});
+        let issue = |state: &str| json!({"state": state});
+        let passed = |s: &str| Says::Passed(s.into());
+        let not = |s: &str| Says::NotYet(s.into());
+        let unknown = |s: &str| Says::Unknown(s.into());
+        let (open, shut) = (pull("open", "running", None), pull("closed", "red", None));
+        let merged = pull("merged", "green", None);
+        let out = pull("merged", "green", Some("v2"));
+        use Fact::*;
+        for (fact, linked, want) in [
+            (Merged, vec![merged.clone()], passed("#1 merged")),
+            (
+                Merged,
+                vec![merged.clone(), shut.clone()],
+                passed("#1 merged"),
+            ),
+            (
+                Merged,
+                vec![merged.clone(), issue("open")],
+                passed("#1 merged"),
+            ),
+            (Merged, vec![merged.clone(), open.clone()], not("#2 open")),
+            (Merged, vec![shut.clone()], not("closed without a merge")),
+            (
+                Merged,
+                vec![issue("closed")],
+                not("no pull request is linked"),
+            ),
+            (Merged, vec![], not("no pull request is linked")),
+            (
+                Merged,
+                vec![merged.clone(), json!({})],
+                unknown("#2 can't be seen on GitHub"),
+            ),
+            (
+                Green,
+                vec![pull("open", "green", None)],
+                passed("checks green on #1"),
+            ),
+            (
+                Green,
+                vec![merged.clone(), shut.clone()],
+                passed("checks green on #1"),
+            ),
+            (
+                Green,
+                vec![merged.clone(), open.clone()],
+                not("checks run on #2"),
+            ),
+            (
+                Green,
+                vec![open.clone(), pull("open", "red", None)],
+                not("checks failed on #2"),
+            ),
+            (
+                Green,
+                vec![pull("open", "none", None)],
+                not("no checks have run on #1"),
+            ),
+            (
+                Green,
+                vec![pull("open", "new", None)],
+                not("checks run on #1"),
+            ),
+            (Green, vec![shut.clone()], not("closed without a merge")),
+            (Green, vec![], not("no pull request is linked")),
+            (
+                Closed,
+                vec![issue("closed"), open.clone()],
+                passed("#1 closed"),
+            ),
+            (Closed, vec![issue("closed"), issue("open")], not("#2 open")),
+            (Closed, vec![merged.clone()], not("no issue is linked")),
+            (
+                Released,
+                vec![out.clone(), shut.clone()],
+                passed("#1 in v2"),
+            ),
+            (
+                Released,
+                vec![out.clone(), merged.clone()],
+                not("#2 not in a release yet"),
+            ),
+            (Released, vec![out.clone(), open], not("#2 open")),
+            (
+                Released,
+                vec![pull("merged", "", Some(""))],
+                unknown("can't tell whether #1 is in a release"),
+            ),
+            (Released, vec![shut], not("closed without a merge")),
+        ] {
+            let links: Vec<_> = (1..=linked.len() as u64).map(|n| link("pull", n)).collect();
+            let links: Vec<&String> = links.iter().collect();
+            let said = links.iter().zip(&linked);
+            let said =
+                said.map(|(l, v)| (l.to_string(), serde_json::from_value(v.clone()).unwrap()));
+            let said: BTreeMap<String, Linked> = said.collect();
+            let got = tells(fact, &links, &said, "Acme/shop");
+            assert_eq!(got.as_ref(), Some(&want), "{fact:?} {linked:?}");
+        }
+        let one = link("pull", 1);
+        assert_eq!(
+            tells(Merged, &[&one], &BTreeMap::new(), ""),
+            None,
+            "not asked"
+        );
+        let said = [(one.clone(), serde_json::from_value(merged).unwrap())].into();
+        let named = tells(Merged, &[&one], &said, "acme/other");
+        assert_eq!(named, Some(passed("acme/shop#1 merged")));
+    }
+
+    const SCRIPT: &str = "#!/bin/sh\necho passed";
+
+    /// A list whose stages are building, merged, `your word` and live, which goes by the script `site`
+    /// that the owner said yes to.
+    fn list() -> Whole {
+        let mut l = Whole::default();
+        l.about.running = super::super::Running::On;
+        let p =
+            json!({"why": "x", "check": {"name": "site", "does": "Is it live?", "script": SCRIPT}});
+        l.propose(serde_json::from_value(p).unwrap(), 1).unwrap();
+        assert!(l.approved("site").is_err(), "only proposed");
+        l.answer_change(1, Said::Yes, None, "desk", 2).unwrap();
+        let stages = json!([
+            {"name": "building", "group": "moving"},
+            {"name": "merged", "group": "moving", "check": "pr-merged"},
+            {"name": "your word", "group": "yours"},
+            {"name": "live", "group": "done", "check": "site"},
+        ]);
+        l.about.stages = serde_json::from_value(stages).unwrap();
+        let r = json!({"title": "Paint", "words": "paint it", "asked_at": 1, "begun_at": 1,
+            "links": [link("pull", 7), "--help", "https://x.example/a b"]});
+        l.requests.insert(1, serde_json::from_value(r).unwrap());
+        l
+    }
+
+    fn pass(l: &mut Whole, stage: &str, by: By) {
+        l.mark(1, stage, by, "x".into(), None, NOW);
+    }
+
+    fn at(l: &Whole) -> Option<&str> {
+        l.stage(1).map(|s| s.name.as_str())
+    }
+
+    #[test]
+    fn a_script_runs_when_its_turn_has_come() {
+        let mut l = list();
+        assert!(l.runs().is_empty(), "it isn't merged");
+        pass(&mut l, "merged", By::Check);
+        assert!(l.runs().is_empty(), "it waits for the owner");
+        pass(&mut l, "your word", By::Owner);
+        let runs = l.runs();
+        assert_eq!(runs.len(), 1);
+        let run = runs[0].2.clone().unwrap();
+        assert_eq!(run.script, SCRIPT);
+        assert_eq!(run.links, [link("pull", 7)], "nothing like an option");
+        l.ran(&run, Says::NotYet("v1 is\nlive".into()), NOW);
+        assert_eq!(l.requests[&1].waiting["live"].why, "site: v1 is live");
+        assert_eq!(at(&l), Some("live"));
+        l.ran(&run, Says::Unknown("took over 60 seconds".into()), NOW + 1);
+        assert_eq!(at(&l), Some("live"));
+        l.ran(&run, Says::Passed("v2 is live".into()), NOW + 2);
+        assert_eq!(at(&l), None);
+        let p = &l.requests[&1].passed["live"];
+        assert_eq!((p.by, p.proof.as_str()), (By::Check, "site: v2 is live"));
+        assert!(l.requests[&1].waiting.is_empty() && l.runs().is_empty());
+        // One that nobody began has nothing to look at.
+        let mut l = list();
+        l.about.stages = serde_json::from_value(json!([
+            {"name": "asked", "group": "waiting"},
+            {"name": "live", "group": "done", "check": "site"},
+        ]))
+        .unwrap();
+        assert_eq!(l.runs().len(), 1);
+        l.requests.get_mut(&1).unwrap().begun_at = None;
+        assert!(l.runs().is_empty());
+    }
+
+    /// "Done when" of part 5: a script that nobody approved, or that changed since, never runs.
+    #[test]
+    fn only_the_script_that_was_approved_runs() {
+        let mut l = list();
+        l.about.stages.retain(|s| s.name == "live");
+        let runs = |l: &Whole| l.runs().remove(0).2;
+        let was = runs(&l).unwrap();
+        let mut other = l.clone();
+        other.about.checks.get_mut("site").unwrap().script += "\n";
+        assert!(runs(&other).unwrap_err().contains("not as it was approved"));
+        // Changed together with its digest: it is still not what they said yes to.
+        let c = other.about.checks.get_mut("site").unwrap();
+        c.digest = crate::release::sha256_hex(c.script.as_bytes());
+        assert!(runs(&other).unwrap_err().contains("not as it was approved"));
+        // Another one of that name only waits for them. After their yes the old one's answer is none.
+        let new = "#!/bin/sh\necho 'passed: yes'";
+        let p = json!({"why": "x", "check": {"name": "site", "does": "x", "script": new}});
+        l.propose(serde_json::from_value(p).unwrap(), 3).unwrap();
+        assert_eq!(runs(&l), Ok(was.clone()));
+        l.answer_change(2, Said::Yes, None, "desk", 4).unwrap();
+        assert_eq!(runs(&l).unwrap().script, new);
+        l.ran(&was, Says::Passed("x".into()), NOW);
+        assert_eq!(at(&l), Some("live"));
+        l.end_check("site").unwrap();
+        assert!(runs(&l).unwrap_err().contains("is approved"));
+        assert!(l.end_check("site").is_err());
+    }
+
+    /// An answer is for what was asked: not once the request changed, closed, or the stages did.
+    #[test]
+    fn a_late_answer_passes_nothing() {
+        let mut l = list();
+        l.about.stages.retain(|s| s.name == "live");
+        let run = l.runs().remove(0).2.unwrap();
+        let mut linked = l.clone();
+        linked.requests.get_mut(&1).unwrap().links = vec![link("pull", 8)];
+        let mut closed = l.clone();
+        closed.requests.get_mut(&1).unwrap().closed_at = Some(1);
+        let mut staged = l.clone();
+        staged.about.stages[0].check = Some("pr-merged".into());
+        for mut l in [linked, closed, staged] {
+            let was = l.clone();
+            l.ran(&run, Says::Passed("x".into()), NOW);
+            assert_eq!(l, was);
+        }
+    }
+
+    #[test]
+    fn a_fact_that_is_so_no_more_takes_its_pass_back() {
+        let said = |state: &str| -> BTreeMap<String, Linked> {
+            let v = json!({link("pull", 7): {"pull": true, "state": state}});
+            serde_json::from_value(v).unwrap()
+        };
+        let mut l = list();
+        l.see_facts(&said("merged"), "acme/shop", NOW);
+        assert_eq!(at(&l), Some("your word"));
+        assert!(!l.waits_for_a_fact());
+        // Not being able to look says nothing.
+        l.see_facts(&said(""), "acme/shop", NOW);
+        l.no_facts("nobody can look", NOW);
+        assert_eq!(at(&l), Some("your word"));
+        assert!(l.requests[&1].waiting.is_empty());
+        let r = l.requests.get_mut(&1).unwrap();
+        r.links.push(link("pull", 8));
+        l.see_facts(&said("merged"), "acme/shop", NOW);
+        assert_eq!(at(&l), Some("your word"), "8 was not asked about");
+        l.see_facts(
+            &said("merged")
+                .into_iter()
+                .chain([(
+                    link("pull", 8),
+                    Linked {
+                        pull: true,
+                        state: "open".into(),
+                        ..Default::default()
+                    },
+                )])
+                .collect(),
+            "acme/shop",
+            NOW,
+        );
+        assert_eq!(at(&l), Some("building"));
+        assert_eq!(l.requests[&1].waiting["merged"].why, "#8 open");
+        // What the owner said stays.
+        pass(&mut l, "merged", By::Owner);
+        l.see_facts(&said("open"), "acme/shop", NOW);
+        l.requests.get_mut(&1).unwrap().links.pop();
+        l.see_facts(&said("open"), "acme/shop", NOW);
+        assert_eq!(l.requests[&1].passed["merged"].by, By::Owner);
+    }
+
+    #[test]
+    fn what_a_check_says_is_one_clean_line() {
+        assert_eq!(says("a\n\tb\u{202e}c \u{7}d"), "a bc d");
+        assert_eq!(says(&"x".repeat(999)).len(), MAX_SAYS);
+    }
+}

@@ -9,6 +9,7 @@
 //! back as they were. A list with a value it doesn't know (a new [`Group`], say) it can't read, and
 //! leaves as it is.
 
+pub mod checks;
 pub mod levels;
 pub mod news;
 pub mod steps;
@@ -288,6 +289,9 @@ pub struct Request {
     /// What passed, by the name of the stage.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub passed: BTreeMap<String, Passed>,
+    /// Why a stage that a check passes hasn't yet, by its name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiting: BTreeMap<String, checks::Waits>,
     /// The stages of the owner's that their last answer was no yes to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turned_down: Vec<String>,
@@ -709,6 +713,7 @@ mod tests {
             line_at: None,
             next: None,
             passed: passed.iter().map(by).collect(),
+            waiting: BTreeMap::new(),
             turned_down: Vec::new(),
             closed_at: None,
             dropped: false,

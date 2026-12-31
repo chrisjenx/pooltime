@@ -2,6 +2,7 @@
 //! each thing on it, with a history. Nothing is cached, so two generations of the server never
 //! disagree. The text is the owner's own: it is in no log, and an error never repeats it.
 
+mod checks;
 mod heard;
 pub(super) mod news;
 mod pulls;

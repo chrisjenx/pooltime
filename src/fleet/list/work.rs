@@ -276,6 +276,7 @@ impl Whole {
             line_at: None,
             next: None,
             passed: Default::default(),
+            waiting: BTreeMap::new(),
             turned_down: Vec::new(),
             closed_at: None,
             dropped: false,
