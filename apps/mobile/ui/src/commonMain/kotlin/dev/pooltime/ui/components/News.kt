@@ -1,5 +1,6 @@
 package dev.pooltime.ui.components
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
@@ -68,6 +69,13 @@ const val NEWS_TEXT = "news-text"
 const val NEWS_STRIP = "news-strip"
 
 private val FADE = 32.dp
+
+/** What [scroll] scrolls fades out into [ground], the colour behind it, where there is more to scroll to. Before the scrolling. */
+fun Modifier.fadesOut(scroll: ScrollState, ground: Color): Modifier = drawWithContent {
+    drawContent()
+    val from = size.height - minOf(FADE.toPx(), size.height / 2)
+    if (scroll.canScrollForward) drawRect(Brush.verticalGradient(listOf(Color.Transparent, ground), startY = from, endY = size.height), Offset(0f, from))
+}
 
 /** Who is told what news is on screen; null where nobody reads (previews). */
 val LocalNewsReader = staticCompositionLocalOf<NewsReader?> { null }
@@ -147,14 +155,7 @@ fun NewsStrip(session: String, news: SessionNews, modifier: Modifier = Modifier,
         uncut = it.boundsInWindow().height >= it.size.height - 1
     }) {
         Row(Modifier.padding(horizontal = Spacing.edge, vertical = if (overPrompt) Spacing.s else Spacing.m)) {
-            // It fades out where there is more to scroll to.
-            val fade = MaterialTheme.colorScheme.background
-            val fades = Modifier.drawWithContent {
-                drawContent()
-                val from = size.height - minOf(FADE.toPx(), size.height / 2)
-                if (scroll.canScrollForward) drawRect(Brush.verticalGradient(listOf(Color.Transparent, fade), startY = from, endY = size.height), Offset(0f, from))
-            }
-            Box(Modifier.weight(1f).alignByBaseline().then(fades).heightIn(max = most).verticalScroll(scroll)) {
+            Box(Modifier.weight(1f).alignByBaseline().fadesOut(scroll, MaterialTheme.colorScheme.background).heightIn(max = most).verticalScroll(scroll)) {
                 Text(news.text, style = style, color = MaterialTheme.colorScheme.onSurface)
             }
             Text(

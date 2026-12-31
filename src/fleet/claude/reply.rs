@@ -311,6 +311,18 @@ async fn state_at(sock: &Path, config_dir: &Path, job_id: &str) -> Service {
     }
 }
 
+/// What became of one request to give a session words ([`super::say`]).
+pub(super) enum Once {
+    Sent,
+    /// The session doesn't take any yet. Nothing was delivered, as with the next two.
+    NotYet,
+    /// The service has no process of it, or starts one now.
+    NotRunning,
+    Refused(String),
+    /// It may have arrived.
+    Unsure,
+}
+
 /// Whether the service at `sock` runs job `job_id`.
 async fn runs_at(sock: &Path, config_dir: &Path, job_id: &str) -> Runs {
     match present_at(sock, config_dir, job_id).await {
@@ -346,6 +358,47 @@ impl super::ClaudeCli {
             }
         };
         guard.clear(runs).await
+    }
+
+    /// Whether the background service says that it runs the session: what can't be told counts as no.
+    pub(super) async fn runs(&self, guard: &Guard) -> Result<(), super::say::No> {
+        use super::say::No;
+        let (dir, job) = (&guard.config_dir, &guard.job_id);
+        let sock = self.service_socket(dir).map_err(|_| No::Stopped)?;
+        match present_at(&sock, dir, job).await {
+            Some(true) => Ok(()),
+            Some(false) => Err(No::Stopped),
+            None => match state_at(&sock, dir, job).await {
+                Service::Stuck => Err(No::Busy),
+                _ => Err(No::Stopped),
+            },
+        }
+    }
+
+    /// Ask the background service once to give `text` to job `job_id` as its user's next message.
+    pub(super) async fn once(&self, config_dir: &Path, job_id: &str, text: &str) -> Once {
+        let Ok(sock) = self.service_socket(config_dir) else {
+            return Once::NotRunning;
+        };
+        let key = control_key(config_dir);
+        let body = json!({
+            "proto": PROTO, "op": "reply", "short": job_id, "text": text, "auth": key
+        });
+        let v = match request(&sock, &body, REQUEST_TIMEOUT).await {
+            Answer::Value(v) => v,
+            Answer::NoAnswer { connected, .. } if connected => return Once::Unsure,
+            Answer::NoAnswer { .. } => return Once::NotRunning,
+        };
+        if v.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Once::Sent;
+        }
+        match v.get("code").and_then(Value::as_str) {
+            Some("ENOJOB" | "ERESPAWNING") => Once::NotRunning,
+            Some("ESTARTING" | "ENOREPLY") => Once::NotYet,
+            // It may have changed since it was read: the next time has the new one.
+            Some("EAUTH") if control_key(config_dir) != key => Once::NotYet,
+            code => Once::Refused(code.unwrap_or("no reason").to_owned()),
+        }
     }
 
     /// [`state_at`] for this CLI's service, before a reply that it may have goes again.

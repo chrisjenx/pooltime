@@ -3652,6 +3652,7 @@ async fn execute(
         Command::Dispatch { .. }
             | Command::Reply { .. }
             | Command::Answer { .. }
+            | Command::ReplyAfter { .. }
             | Command::CloseDialog { .. }
             | Command::AnswerPrompt { .. }
             | Command::SetModel { .. }
@@ -4571,6 +4572,34 @@ async fn handle(
                 ..r
             })
         }
+        Command::ReplyAfter {
+            session_id,
+            after,
+            answer,
+            send_id,
+            tried_ms_ago,
+        } => {
+            let following = super::replies::Following {
+                cli,
+                dialogs: profiles.dialogs(),
+                prompts: profiles.prompts(),
+                session: session_id,
+                after,
+                answer,
+            };
+            let r = following
+                .deliver(&state_dir(cfg), send_id, *tried_ms_ago)
+                .await;
+            tracing::info!(
+                session = %session_id,
+                outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },
+                "answer to a message"
+            );
+            Ok(CommandResult {
+                session_id: Some(session_id.clone()),
+                ..r
+            })
+        }
         Command::CloseDialog {
             session_id,
             dialog,
@@ -4927,6 +4956,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::ReplyAfter { session_id, .. }
         | Command::CloseDialog { session_id, .. }
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }
@@ -4981,6 +5011,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::ReplyAfter { session_id, .. }
         | Command::CloseDialog { session_id, .. }
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }
@@ -5066,6 +5097,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::SetOrder { .. } => "set_order",
         Command::Reply { .. } => "reply",
         Command::Answer { .. } => "answer",
+        Command::ReplyAfter { .. } => "reply_after",
         Command::CloseDialog { .. } => "close_dialog",
         Command::Prompts { .. } => "prompts",
         Command::AnswerPrompt { .. } => "answer_prompt",
@@ -5146,6 +5178,7 @@ fn target_of(command: &Command) -> &str {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::ReplyAfter { session_id, .. }
         | Command::CloseDialog { session_id, .. }
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }

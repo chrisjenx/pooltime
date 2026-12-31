@@ -85,6 +85,11 @@ impl Plans {
         }
     }
 
+    /// Whether a hook waits beside a plan of `session`.
+    pub(super) fn any(&self, session: &str) -> bool {
+        self.held().values().any(|h| h.session == session)
+    }
+
     /// Whether a hook waits beside the plan `id`: its session runs then.
     pub fn waits(&self, id: &str) -> bool {
         self.held().contains_key(id)
