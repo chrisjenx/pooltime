@@ -1,6 +1,6 @@
 # The owner's answer goes straight to the session that asked
 
-Issue #509, part 1 of assistant sessions (#434, #435). Also #653. Status: reviewed for security once and changed by it; the part marked
+Issue #509, part 1 of assistant sessions (#434, #435). Also #653. Status: reviewed for security twice and changed by it; the part marked
 **owner's decision** is not built before their yes.
 
 ## Why
@@ -58,23 +58,27 @@ never masked or shortened. The answer names the label, never the board's `send` 
 `Command::Answer`, which now carries `shown`. This is a branch of its own that has no way to `Command::Reply`. A machine without the
 capability `shown_answers` isn't asked. It ignores `text`.
 
-**The agent decides**, right before it hands anything over, on **every** try, against the dialog's own unmasked questions:
+**The agent decides**, on **every** try, against the unmasked questions of the hook that gets the answer, under the lock that takes it:
 
 - D is open, and has exactly the questions shown: number, order, texts, labels and descriptions, one or several to pick. A text is the
-  same when it is the dialog's own, or the dialog's masked copy where `•••` was there to see. An option with a preview, and any
-  character that doesn't show or turns the text around, counts as different.
+  same when it is the dialog's own, or the dialog's masked copy where `•••` was there to see (the app says that a part is hidden; two
+  options that look alike so are refused). An option with a preview, and any character that doesn't show or turns the text around,
+  counts as different. `multi_select` left out means one to pick, as on a board.
 - Every question has an answer: a dialog closes with its first one.
-- Then by the hook beside the dialog, or, for a dialog of one question without a hook, as its one text into D or nowhere (the way
-  `fleet_answer` has), which the agent words itself.
-- Only two things skip the comparison: its own note that this `send_id` was delivered, and D closed in the transcript, where it
-  says whether this answer is what closed it. A transcript it can't read is not a closed dialog.
+- Then by the hook beside the dialog, and by nothing else. The one text that a dialog of one question takes without a hook can end up
+  as a message when something else answers first, so without a hook nothing goes.
+- Only two things skip the comparison: its own note that this `send_id` was delivered, to this S and D, and D closed in the transcript,
+  where it says whether this answer is what closed it. A transcript it can't read is not a closed dialog. After a try that may have
+  arrived, "no hook" is only an answer once D is seen open; until then nobody knows (`504`).
 
 | Refusal (nothing was delivered) | Code | The app |
 |---|---|---|
-| other words, a question without an answer, no hook for several, an older machine | `409 not_as_shown` | sends it through the board's session, as today, and says so |
+| other words, a question without an answer, no hook, an older machine | `409 not_as_shown` | sends it through the board's session, as today, and says so |
 | D is over / was answered first | `moved_on` / `answered_first` | says so |
 | machine away, moving | `try_again` | keeps it, tries again |
 | unknown whether it arrived | `504` | tries again, same `send_id`; no other way until the agent has said that nothing arrived |
+
+Sent another way, the answer is another message with a `send_id` of its own.
 
 **Why the words are compared.** The board's text is written by a session. Without the check it could show "Fix the typo?" for a
 dialog that asks "Delete the branch?". Masking both sides before comparing would leave a gap: two texts that differ only in what is
@@ -89,7 +93,7 @@ last board it read, from its cache too, and only a newer one that no longer asks
 **After it.** `ok` means that S's transcript shows the answer taken. The app marks the question answered, known by S and D and not by
 the board's number for it, and doesn't ask it again though the board lists it until its session comes round.
 
-**Profiles.** The app takes the direct way only when S is in the board's profile, as `covers` do. The server can't: a view token is
+**Profiles.** The app takes the direct way only when S is known to be in the board's profile, as `covers` do. The server can't: a view token is
 for all of the owner's profiles.
 
 **Older servers** ignore `shown` and could fall back to a message. So the app needs the server capability `reply_as_shown` and the
@@ -102,7 +106,7 @@ Where S asked without a dialog, pooltime can only deliver the press as the owner
 - Same credential. The question is known by the **id of S's message** that asks it, taken when it is shown. The agent checks right
   before writing that this is still S's last message, that its turn is over and that no dialog or prompt is open. Into the session now
   or nowhere: never queued for one that is stopped.
-- The owner's own typed words, or a choice whose words stand in S's message. A choice worded by the board's session doesn't go this
+- The owner's own typed words, or a choice that is a whole line or list item of S's message. A choice worded by the board's session doesn't go this
   way.
 - The quote is one whole line of S's message, there once, at most 300 characters, without quotation marks or characters that don't
   show. The app shows the whole message before it goes.
@@ -114,7 +118,7 @@ Without the yes, such answers go as today, and S asks again in a dialog.
 
 The caller of `fleet_answer` reads the dialog in the transcript, unmasked, and the server compares that with its masked copy. Fix: the
 server masks a name that fits nothing and compares again, to see which one is meant, and passes the caller's own words on. The agent
-takes a question or label by its masked or by its real words. One that differs in the hidden part fits neither, and is refused.
+takes a question or label by its real words first, else by its masked ones with a `•••` in them, and only where one fits. One that differs in the hidden part fits neither, and is refused.
 The masking itself stays eager.
 
 ## Logs
