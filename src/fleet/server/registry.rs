@@ -2084,11 +2084,18 @@ impl Registry {
         e.queue.len() < queued
     }
 
-    /// Forget command `id` if its machine hasn't fetched it. Else it goes on, and its answer still comes.
+    /// Forget command `id` if its machine hasn't fetched it. Else it isn't handed out again, should
+    /// that have been lost on its way, and the answer of a machine that has it still comes.
     pub fn take_back(&mut self, id: &str) -> bool {
-        let waits = |e: &Entry| e.queue.iter().any(|q| q.id == id);
         let its = self.pending.get(id).map(|p| &p.machine);
-        its.and_then(|m| self.machines.get(m)).is_some_and(waits) && self.cancel(id)
+        let Some(e) = its.and_then(|m| self.machines.get_mut(m)) else {
+            return false;
+        };
+        if e.queue.iter().any(|q| q.id == id) {
+            return self.cancel(id);
+        }
+        e.in_flight.retain(|f| f.command.id != id);
+        false
     }
 }
 
@@ -2735,6 +2742,21 @@ mod tests {
             assert_eq!(got.len(), 1);
             assert!(!r.cancel(&id), "its machine has it");
         }
+    }
+
+    #[test]
+    fn a_command_taken_back_goes_out_no_more_and_whoever_has_it_may_answer() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&[]), t0);
+        let (id, _rx) = r.enqueue("a", stop("s"), t0).unwrap();
+        assert!(r.take_back(&id));
+        assert!(r.deliver("a").is_empty());
+        let (id, _rx) = r.enqueue("a", stop("s"), t0).unwrap();
+        assert_eq!(r.deliver("a").len(), 1);
+        assert!(!r.take_back(&id), "its machine may have it");
+        assert!(r.deliver("a").is_empty(), "not again");
+        assert!(r.complete("a", &id, CommandResult::default(), t0));
     }
 
     #[test]
