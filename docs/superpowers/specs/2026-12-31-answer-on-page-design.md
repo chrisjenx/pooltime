@@ -1,6 +1,6 @@
 # Answer a question on its page in the browser
 
-Issue #714. Status: changed by two rounds of security review.
+Issue #714. Status: changed by three rounds of security review, and cleared by it.
 
 ## What it does
 
@@ -49,15 +49,18 @@ board's `send` or `own_words`, which could say something else. Which way an answ
 
 1. The owner's key press or click in the view writes the page as a file only their user can read, in pooltime's own folder, under a name that sessions are denied to read
    (`~/.pooltime/fleet/.page.tmp-….html`), and opens it. The process list and the browser's history show that name.
-2. The key in it is good for that one question. The first page that uses it is the only one: opened a second time, reloaded too, it says to open it again from `pooltime view`.
-3. The file is deleted once the page is up. The key is never in an address, a cookie or the browser's storage.
+2. The key in it is good for that one question and one page. When a second page comes with it, two had the file: the key ends, what is still held is taken back, and page and view say so.
+3. The file is deleted once the page is up. Where none comes up within a minute, the key ends and the file goes too; a view that starts deletes those that one left behind.
+   The key is never in an address, a cookie or the browser's storage. After a reload the question is opened again from the view; the page warns before it is left with something written.
+4. The page asks for nothing and shows nothing when it is in a frame or was opened by another page. At the port, a browser's question before the call (`OPTIONS`), which can't carry the key,
+   is told only that a file may send this one header.
 
 | Who might try | What stops it |
 |---|---|
 | a web page that guesses or knows the port, a form from elsewhere | it has no key, which goes in a header that no form can set. `Origin` has to be `null`, as a file's is; any website has its own name there |
 | DNS rebinding | `Host` has to be `127.0.0.1:<port>`; and it has no key |
 | a session's page on another port of `127.0.0.1` | the same; the key is no cookie, as those go to every port |
-| a page that steals a click (in a frame, or in a window under the pointer) | no website can frame or open a file. And no press counts within 1.5 seconds after the page came up, came to the front, or changed |
+| a page that steals a click (in a frame, or in a window under the pointer) | no website can frame or open a file, and a session's own file that does finds an empty page (4). And no press counts within 1.5 seconds after the page came up, came to the front, or changed |
 | a session or program that reads the page, its address, the history or the process list | a name of a file that is gone |
 | a program that had the port before | nothing: no page comes from the port, so nothing it left in the browser is used |
 | script in what a session wrote | it is drawn as text, by code that makes no HTML of it. The policy allows one script and one style by their hash, pictures only as the page made them, nothing else. An SVG is only ever shown as an image, where it runs nothing |
@@ -98,6 +101,6 @@ and one press, with an answer to each. One with previews is answered in its sess
 
 ## Tests
 
-Refused, with nothing sent on: another `Origin` or `Host`, a form, no key, another question's key, a second page with the same key, a question that is over, another version than the open one,
+Refused, with nothing sent on: another `Origin` or `Host`, a form, no key, another question's key, a second page with the same key, a page in a frame, a key nobody used for a minute, a question that is over, another version than the open one,
 one that can't be undone. A board whose `send` or number says something else. A session's `<script>`, SVG and link stay harmless. A picture that is none by its bytes. And the whole way in a real browser against a
 real fleet server: a pasted picture and words reach the session that asked.
