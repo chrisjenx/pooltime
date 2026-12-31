@@ -672,9 +672,19 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('p') if ctrl => {
+                let of = p.open_question().cloned().and_then(|k| p.in_browser(&k));
+                match of {
+                    Some(of) => {
+                        p.note("opening it in your browser…", now);
+                        return Action::Answer(of);
+                    }
+                    None => p.note("open a question first: then it opens in your browser", now),
+                }
+            }
             KeyCode::Char('v') if ctrl => {
                 p.note(
-                    "only words go from here: a picture goes in the chat (tab)",
+                    "for a picture, answer in your browser (ctrl+p), or use the chat (tab)",
                     now,
                 );
             }
@@ -1140,6 +1150,15 @@ impl App {
 
     /// The pictures of question `n`, in the browser.
     fn see(&mut self, n: u64, now: Instant) -> Action {
+        let key = Key::Asked(n);
+        // One that waits is answered there too.
+        if self.waits(&key) {
+            self.page().note("opening it in your browser…", now);
+            return self
+                .page()
+                .in_browser(&key)
+                .map_or(Action::None, Action::Answer);
+        }
         let Some((q, read)) = self.question(n).zip(self.page_read()) else {
             return Action::None;
         };

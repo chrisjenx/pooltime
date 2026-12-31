@@ -81,8 +81,8 @@ pub enum Reading {
 }
 
 /// What came of handing a dialog's answer over.
-#[derive(Debug, PartialEq)]
-enum Came {
+#[derive(Clone, Debug, PartialEq)]
+pub enum Came {
     Taken,
     /// The dialog is over, and this is not what ended it.
     Over(String),
@@ -105,7 +105,7 @@ pub fn numbers(picked: impl Iterator<Item = usize>, words: bool) -> String {
 }
 
 /// What a dialog's question asks in a line, and what it says besides.
-fn title_of(text: &str) -> (String, String) {
+pub fn title_of(text: &str) -> (String, String) {
     let lines: Vec<&str> = text.trim().lines().collect();
     let last = lines.len().saturating_sub(1);
     let at = match lines.get(last) {
@@ -119,7 +119,7 @@ fn title_of(text: &str) -> (String, String) {
 }
 
 impl Asks {
-    fn new(session: &str, questions: Vec<Question>, here: bool) -> Asks {
+    pub fn new(session: &str, questions: Vec<Question>, here: bool) -> Asks {
         let apart = |q: &Question| {
             let mut seen = BTreeSet::new();
             let one = |l: &str| !l.trim().is_empty() && seen.insert(l.to_owned());
@@ -335,7 +335,7 @@ impl Asks {
 }
 
 /// What it means that an answer to a dialog ended as `e`.
-fn came(e: &anyhow::Error) -> Came {
+pub fn came(e: &anyhow::Error) -> Came {
     let Some(r) = retry::refused(e) else {
         let never = route::transport(e).any(|e| e.is_connect() || e.is_builder());
         return Came::Later { maybe: !never };

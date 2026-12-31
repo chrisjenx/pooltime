@@ -1,0 +1,824 @@
+//! The question that a page shows: where it is read, and how its answer goes there. A page never says what
+//! its owner was shown: that is what was read here.
+
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use pooltime_plugin::Question;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::Digest;
+
+use super::super::client::Client;
+use super::super::links::Links;
+use super::super::page::{self, Came};
+use crate::fleet::claude::unwritten::is_stand_in;
+use crate::fleet::dialog::{odd, DialogAnswer, Shown, ShownOption};
+use crate::fleet::proto::{
+    capability, server_capability, FleetSession, PastedImage, SessionInfo, Snapshot,
+};
+use crate::fleet::retry;
+
+/// Which question a page is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Of {
+    /// Question `n` of an assistant's list.
+    List { list: String, n: u64 },
+    /// The dialog that a session has open. `of`: the board and the question that led to it.
+    Dialog {
+        session: String,
+        dialog: String,
+        of: Option<(String, String)>,
+    },
+    /// A question on the board of `session`; the first that is open where no id is given.
+    Board { session: String, id: Option<String> },
+}
+
+/// What the page shows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Ask {
+    /// Another one whenever anything of it is.
+    pub version: String,
+    /// Who asks, as the fleet knows them.
+    pub who: String,
+    pub project: String,
+    pub machine: String,
+    /// What was said before the question (Markdown).
+    pub wrote: String,
+    pub pictures: Vec<Look>,
+    pub questions: Vec<One>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Look {
+    pub caption: String,
+    /// Where the browser opens it, when it is no picture.
+    pub link: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct One {
+    pub text: String,
+    /// What it says besides.
+    pub more: String,
+    pub several: bool,
+    /// From 1.
+    pub pick: Option<usize>,
+    pub why: String,
+    pub options: Vec<Choice>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Choice {
+    pub label: String,
+    pub text: String,
+}
+
+/// Where a picture lies: machine, session and path.
+pub type From = (String, String, String);
+
+/// A question as it was read, and where its answer goes.
+#[derive(Clone, Debug)]
+pub struct Loaded {
+    pub ask: Ask,
+    pub from: Vec<Option<From>>,
+    pub to: To,
+    /// The machine that gets the answer.
+    machine: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum To {
+    List {
+        list: String,
+        n: u64,
+        shown: Value,
+        labels: Vec<String>,
+        /// The session that gets the pictures.
+        assistant: Option<String>,
+    },
+    Dialog {
+        session: String,
+        dialog: String,
+        questions: Vec<Question>,
+    },
+    /// A message to the session whose board it is.
+    Message {
+        session: String,
+        id: String,
+        text: String,
+        labels: Vec<String>,
+    },
+}
+
+pub enum Read {
+    Open(Box<Loaded>),
+    /// It can be read here, and not answered; why.
+    OnlyThere(Box<Loaded>, String),
+    /// It waits for nobody any more; why.
+    Over(String),
+}
+
+/// One question's answer, as the page gives it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Given {
+    /// From 1.
+    pub picked: Vec<usize>,
+    pub words: String,
+    /// The ids of its pictures.
+    pub pictures: Vec<String>,
+}
+
+/// A picture to go with an answer.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    pub ext: &'static str,
+    pub bytes: bytes::Bytes,
+}
+
+const FOR_GOOD: &str = "This can't be undone.";
+const NO_HOOK: &str = "Its session takes no answer from here right now.";
+
+/// `text` with a mark for each character that doesn't show or turns the text around.
+pub fn visible(text: &str) -> String {
+    let one = |c| match c {
+        // It joins emoji, and hides nothing.
+        '\u{200d}' => c,
+        c if odd(c) => '\u{fffd}',
+        c => c,
+    };
+    text.chars().map(one).collect()
+}
+
+fn session<'a>(snap: &'a Snapshot, id: &str) -> Option<&'a FleetSession> {
+    let here = snap.sessions.iter().find(|s| s.info.is(id));
+    here.or_else(|| snap.offline_sessions.iter().find(|s| s.info.is(id)))
+}
+
+fn of_session(s: &FleetSession) -> Ask {
+    Ask {
+        who: visible(&s.info.name),
+        project: visible(&s.info.project),
+        machine: visible(&s.machine),
+        ..Ask::default()
+    }
+}
+
+impl Loaded {
+    fn new(mut ask: Ask, pictures: Vec<(String, Option<From>)>, to: To, links: &Links) -> Loaded {
+        let mut from = Vec::new();
+        for (caption, its) in pictures.into_iter().take(12) {
+            let name = |p: &str| p.rsplit('/').next().unwrap_or_default().to_owned();
+            let caption = match (caption.trim().is_empty(), &its) {
+                (true, Some((_, _, path))) => name(path),
+                _ => caption,
+            };
+            let link = its
+                .as_ref()
+                .filter(|(_, _, p)| page::picture_kind(p).is_none());
+            let link = link.and_then(|(m, s, p)| links.target(m, s, "")?.url(p.as_bytes(), None));
+            ask.pictures.push(Look {
+                caption: visible(&caption),
+                link,
+            });
+            from.push(its);
+        }
+        let mut hash = sha2::Sha256::new();
+        // The port of a link may change, and is nothing that is asked.
+        let looks: Vec<_> = ask.pictures.iter().map(|p| &p.caption).collect();
+        let all = json!([ask.who, ask.wrote, looks, ask.questions]);
+        hash.update(all.to_string());
+        hash.update(format!("{to:?}"));
+        ask.version = hex::encode(hash.finalize());
+        Loaded {
+            machine: ask.machine.clone(),
+            ask,
+            from,
+            to,
+        }
+    }
+}
+
+/// Read what `of` asks now. An error is one that may pass.
+pub async fn read(client: &Client, links: &Links, of: &mut Of) -> anyhow::Result<Read> {
+    let snap = client.snapshot().await?;
+    match of.clone() {
+        Of::List { list, n } => list_question(client, links, &snap, list, n).await,
+        Of::Dialog {
+            session,
+            dialog,
+            of: board,
+        } => {
+            let its = match &board {
+                Some((s, id)) => board_question(client, &snap, s, Some(id)).await.ok(),
+                None => None,
+            };
+            let on_board = its.and_then(|(b, q)| Some((b, q?)));
+            let (read, id) =
+                dialog_question(client, links, &snap, &session, &dialog, on_board).await?;
+            *of = Of::Dialog {
+                session,
+                dialog: id,
+                of: board,
+            };
+            Ok(read)
+        }
+        Of::Board { session: s, id } => {
+            let (board, q) = board_question(client, &snap, &s, id.as_deref()).await?;
+            let Some(q) = q else {
+                return Ok(Read::Over("It is not on the list any more.".into()));
+            };
+            // From here on it is this one, whatever comes up before it.
+            let id = q.id.clone().unwrap_or_default();
+            *of = Of::Board {
+                session: s.clone(),
+                id: Some(id.clone()),
+            };
+            if q.state.as_deref().is_some_and(|s| s != "open") {
+                let said = q.answer.as_deref().map(visible);
+                return Ok(Read::Over(match said {
+                    Some(a) => format!("It was answered: “{a}”."),
+                    None => "It was answered already.".into(),
+                }));
+            }
+            if let Some((asker, dialog)) = board.dialog_of(&q, &snap, &s) {
+                let on_board = Some((board, q));
+                let (read, dialog) =
+                    dialog_question(client, links, &snap, &asker, &dialog, on_board).await?;
+                *of = Of::Dialog {
+                    session: asker,
+                    dialog,
+                    of: Some((s, id)),
+                };
+                return Ok(read);
+            }
+            Ok(on_board(links, &snap, board, q))
+        }
+    }
+}
+
+async fn list_question(
+    client: &Client,
+    links: &Links,
+    snap: &Snapshot,
+    list: String,
+    n: u64,
+) -> anyhow::Result<Read> {
+    let got = client.list(&list).await?;
+    let read = page::Read::of(&got, 0).map_err(|e| anyhow::anyhow!(e.why))?;
+    let Some(q) = read.whole.questions.get(&n) else {
+        return Ok(Read::Over("It is not on the list any more.".into()));
+    };
+    if let Some(a) = &q.answer {
+        let label = a.picked.and_then(|p| q.options.get(p.checked_sub(1)?));
+        let words = a.message.and_then(|m| read.whole.messages.get(&m));
+        let said = label.map(|o| &o.label).or(words.map(|m| &m.text));
+        return Ok(Read::Over(match said {
+            Some(t) => format!("You answered it: “{}”.", visible(t)),
+            None => "You answered it already.".into(),
+        }));
+    }
+    if !q.open() {
+        let why = q.settled.as_deref().map(visible);
+        return Ok(Read::Over(match why {
+            Some(w) => format!("Your assistant took it back: {w}"),
+            None => "Your assistant took it back.".into(),
+        }));
+    }
+    let assistant = read.whole.about.assistant.as_deref();
+    let own = assistant.and_then(|id| session(snap, id));
+    let mut ask = own.map(of_session).unwrap_or_default();
+    if ask.who.is_empty() {
+        ask.who = visible(&read.title());
+    }
+    ask.project = visible(&read.project);
+    ask.wrote = visible(&q.detail);
+    if let Some(run) = &q.run {
+        ask.wrote += &format!(
+            "\n\nIn Terminal, on {}:\n\n```\n{}\n```",
+            visible(&run.on),
+            visible(&run.text)
+        );
+    }
+    let option = |o: &crate::fleet::list::Choice| Choice {
+        label: visible(&o.label),
+        text: visible(&o.text),
+    };
+    ask.questions = vec![One {
+        text: visible(&q.text),
+        pick: q.pick,
+        why: visible(&q.why),
+        options: q.options.iter().map(option).collect(),
+        ..One::default()
+    }];
+    let pictures = q.pictures.iter().map(|p| {
+        let s = p.session.as_deref().or(assistant);
+        let s = s.and_then(|id| session(snap, id));
+        let from = s.map(|s| (s.machine.clone(), s.info.session_id.clone(), p.path.clone()));
+        (p.caption.clone(), from)
+    });
+    let to = To::List {
+        list,
+        n,
+        shown: q.asks(),
+        labels: q.options.iter().map(|o| o.label.clone()).collect(),
+        assistant: own.map(|s| s.info.session_id.clone()),
+    };
+    let it = Box::new(Loaded::new(ask, pictures.collect(), to, links));
+    Ok(match q.for_good {
+        true => Read::OnlyThere(it, FOR_GOOD.into()),
+        false => Read::Open(it),
+    })
+}
+
+/// The dialog `id` of the session `asker`, and the id it goes by now.
+async fn dialog_question(
+    client: &Client,
+    links: &Links,
+    snap: &Snapshot,
+    asker: &str,
+    id: &str,
+    on_board: Option<(Board, BoardQuestion)>,
+) -> anyhow::Result<(Read, String)> {
+    let over = |why: &str| Ok((Read::Over(why.to_owned()), id.to_owned()));
+    let Some(s) = session(snap, asker) else {
+        return over("Its session is gone.");
+    };
+    let mut id = id.to_owned();
+    let open = |i: &SessionInfo, id: &str| {
+        [&i.dialog, &i.dialog_hook]
+            .iter()
+            .any(|d| d.as_deref() == Some(id))
+    };
+    if !open(&s.info, &id) {
+        // Its call was written meanwhile; the words are compared wherever it goes.
+        match s
+            .info
+            .dialog
+            .as_ref()
+            .filter(|d| is_stand_in(&id) && !is_stand_in(d))
+        {
+            Some(new) => id.clone_from(new),
+            None => return over("It was answered in its session, or isn't needed any more."),
+        }
+    }
+    let known = s.info.question.clone().filter(|q| q.tool_use_id == id);
+    let (questions, context) = match known {
+        Some(q) => (q.questions, None),
+        None => {
+            let (_, peek) = client.peek(&s.info.session_id, None).await?;
+            let q = peek.question.filter(|q| q.tool_use_id == id);
+            (
+                q.context("its session doesn't show it yet")?.questions,
+                None::<String>,
+            )
+        }
+    };
+    let mut ask = of_session(s);
+    ask.wrote = context.unwrap_or_default();
+    let mut pictures = Vec::new();
+    if let Some((b, q)) = &on_board {
+        ask.wrote = visible(q.detail.as_deref().unwrap_or_default());
+        pictures = b.pictures(q);
+    }
+    ask.questions = (questions.iter())
+        .map(|q| {
+            let (text, more) = page::title_of(&q.question);
+            // What the board's session would take, where it stands for just this question.
+            let its = on_board.as_ref().map(|(b, _)| b);
+            let its = its.and_then(|b| {
+                let mut same = b.questions.iter().filter(|x| {
+                    let from = x.from.as_ref().and_then(|f| f.session.as_deref());
+                    x.text.as_deref() == Some(&q.question) && from.is_some_and(|f| s.info.is(f))
+                });
+                same.next().filter(|_| same.next().is_none())
+            });
+            let pick = its.and_then(|x| {
+                let label = &x.options.iter().find(|o| o.pick)?.label;
+                let at = q.options.iter().position(|o| o.label == *label)?;
+                Some(at + 1)
+            });
+            let option = |o: &pooltime_plugin::QuestionOption| Choice {
+                label: visible(&o.label),
+                text: visible(o.description.as_deref().unwrap_or_default()),
+            };
+            One {
+                text: visible(&text),
+                more: visible(&more),
+                several: q.multi_select,
+                pick,
+                why: visible(its.and_then(|x| x.why.as_deref()).unwrap_or_default()),
+                options: q.options.iter().map(option).collect(),
+            }
+        })
+        .collect();
+    let asks = page::Asks::new(asker, questions.clone(), true);
+    let machine = snap.machines.iter().find(|m| m.name == s.machine);
+    let can = |all: &[String], c: &str| all.iter().any(|x| x == c);
+    let able = can(&snap.server_capabilities, server_capability::REPLY_AS_SHOWN)
+        && machine.is_some_and(|m| can(&m.capabilities, capability::SHOWN_ANSWERS));
+    let hook = s.info.dialog_hook.as_deref() == Some(&id);
+    let to = To::Dialog {
+        session: s.info.session_id.clone(),
+        dialog: id.clone(),
+        questions,
+    };
+    let it = Box::new(Loaded::new(ask, pictures, to, links));
+    // One whose machine is away waits for that.
+    let away = s.offline_since.is_some() || s.info.moving.is_some();
+    let read = match asks.takes() && (away || able && hook) {
+        true => Read::Open(it),
+        false => Read::OnlyThere(it, NO_HOOK.into()),
+    };
+    Ok((read, id))
+}
+
+/// `board.json`, as far as a page needs it (docs/fleet.md, "A session's board"). All of it is its session's word.
+#[derive(Clone, Debug, Default)]
+pub struct Board {
+    questions: Vec<BoardQuestion>,
+    covers: Vec<(String, String)>,
+    /// Its session's machine and id.
+    at: (String, String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct BoardQuestion {
+    id: Option<String>,
+    text: Option<String>,
+    detail: Option<String>,
+    why: Option<String>,
+    from: Option<Asker>,
+    state: Option<String>,
+    options: Vec<BoardOption>,
+    pictures: Vec<BoardPicture>,
+    page: Option<String>,
+    answer: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+struct Asker {
+    session: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+struct BoardOption {
+    label: String,
+    pick: bool,
+    description: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+struct BoardPicture {
+    path: String,
+    caption: Option<String>,
+}
+
+impl Board {
+    pub fn of(bytes: &[u8], at: (String, String)) -> anyhow::Result<Board> {
+        let v: Value = serde_json::from_slice(bytes).context("its list can't be read")?;
+        anyhow::ensure!(v["v"] == 1, "its list is made for a newer pooltime");
+        let all = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+        let questions = all("questions").into_iter();
+        let questions = questions.filter_map(|q| serde_json::from_value::<BoardQuestion>(q).ok());
+        let cover = |c: Value| {
+            let of = |k: &str| c[k].as_str().map(str::to_owned);
+            of("session").zip(of("dialog"))
+        };
+        Ok(Board {
+            questions: questions.filter(|q| q.text.is_some()).collect(),
+            covers: all("covers").into_iter().filter_map(cover).collect(),
+            at,
+        })
+    }
+
+    /// The question that names `path` as its page, if just one does.
+    pub fn with_page(&self, path: &str) -> Option<String> {
+        let mut its = self
+            .questions
+            .iter()
+            .filter(|q| q.page.as_deref() == Some(path));
+        its.next().filter(|_| its.next().is_none())?.id.clone()
+    }
+
+    fn pictures(&self, q: &BoardQuestion) -> Vec<(String, Option<From>)> {
+        let one = |p: &BoardPicture| {
+            let from = (self.at.0.clone(), self.at.1.clone(), p.path.clone());
+            (p.caption.clone().unwrap_or_default(), Some(from))
+        };
+        q.pictures.iter().map(one).collect()
+    }
+
+    /// The dialog that `q` stands for: of a session in the profile of `own`, whose board this is.
+    fn dialog_of(&self, q: &BoardQuestion, snap: &Snapshot, own: &str) -> Option<(String, String)> {
+        let asker = session(snap, q.from.as_ref()?.session.as_deref()?)?;
+        if asker.info.profile != session(snap, own)?.info.profile {
+            return None;
+        }
+        let its = self.covers.iter().filter(|(s, _)| asker.info.is(s));
+        let mut its: Vec<&String> = its.map(|(_, d)| d).collect();
+        its.dedup();
+        match its[..] {
+            [d] => Some((asker.info.session_id.clone(), d.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// The board of session `s`, and question `id` on it, else its first open one.
+async fn board_question(
+    client: &Client,
+    snap: &Snapshot,
+    s: &str,
+    id: Option<&str>,
+) -> anyhow::Result<(Board, Option<BoardQuestion>)> {
+    let s = session(snap, s).context("its session is gone")?;
+    let board = s
+        .info
+        .board
+        .as_ref()
+        .context("its session has no list now")?;
+    let (bytes, _) = client
+        .file(&s.machine, &board.path, Some(&s.info.session_id))
+        .await?;
+    let board = Board::of(&bytes, (s.machine.clone(), s.info.session_id.clone()))?;
+    let q = board.questions.iter().find(|q| match id {
+        Some(id) => q.id.as_deref() == Some(id),
+        None => q.state.as_deref().is_none_or(|s| s == "open"),
+    });
+    let q = q.cloned();
+    Ok((board, q))
+}
+
+/// A question whose answer goes as a message to the session whose board it is on.
+fn on_board(links: &Links, snap: &Snapshot, board: Board, q: BoardQuestion) -> Read {
+    let Some(s) = session(snap, &board.at.1) else {
+        return Read::Over("Its session is gone.".into());
+    };
+    let text = q.text.clone().unwrap_or_default();
+    let mut ask = of_session(s);
+    ask.wrote = visible(q.detail.as_deref().unwrap_or_default());
+    let option = |o: &BoardOption| Choice {
+        label: visible(&o.label),
+        text: visible(o.description.as_deref().unwrap_or_default()),
+    };
+    ask.questions = vec![One {
+        text: visible(&text),
+        pick: q.options.iter().position(|o| o.pick).map(|i| i + 1),
+        why: visible(q.why.as_deref().unwrap_or_default()),
+        options: q.options.iter().map(option).collect(),
+        ..One::default()
+    }];
+    // It stands at the start of a message of the owner's.
+    let id = q.id.clone().unwrap_or_default();
+    let plain = (1..=16).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric());
+    let to = To::Message {
+        session: s.info.session_id.clone(),
+        id,
+        text: ask.questions[0].text.clone(),
+        labels: ask.questions[0]
+            .options
+            .iter()
+            .map(|o| o.label.clone())
+            .collect(),
+    };
+    let can = |all: &[String], c: &str| all.iter().any(|x| x == c);
+    let machine = snap.machines.iter().find(|m| m.name == s.machine);
+    let once = can(&snap.server_capabilities, server_capability::REPLY_ONCE)
+        && machine.is_none_or(|m| can(&m.capabilities, capability::REPLY_ONCE));
+    let it = Box::new(Loaded::new(ask, board.pictures(&q), to, links));
+    match plain && once {
+        true => Read::Open(it),
+        false => Read::OnlyThere(it, "It can't be answered from here.".into()),
+    }
+}
+
+/// An answer on its way: what is the same however often it is tried.
+#[derive(Debug)]
+pub struct Way {
+    send_id: String,
+    /// Since when it may have arrived.
+    pub tried: Option<Instant>,
+    /// Where each picture landed, and on which machine.
+    landed: Vec<Option<(String, String)>>,
+}
+
+impl Way {
+    pub fn new(pictures: usize) -> Way {
+        Way {
+            send_id: crate::util::random_hex(16),
+            tried: None,
+            landed: vec![None; pictures],
+        }
+    }
+}
+
+/// `given` as one text, the option first: with words or pictures added it never counts as the option alone.
+fn as_words(labels: &[String], given: &Given, tags: &[String]) -> String {
+    let picked = given
+        .picked
+        .iter()
+        .filter_map(|n| labels.get(n.checked_sub(1)?));
+    let picked: Vec<&str> = picked.map(String::as_str).collect();
+    let mut out = picked.join(", ");
+    let words = given.words.trim();
+    if !words.is_empty() {
+        out += if out.is_empty() { "" } else { " — " };
+        out += words;
+    }
+    for t in tags {
+        out += if out.is_empty() { "" } else { "\n" };
+        out += t;
+    }
+    out
+}
+
+impl Loaded {
+    /// Why `given` is no answer to this.
+    pub fn refuses(&self, given: &[Given]) -> Option<&'static str> {
+        let all = &self.ask.questions;
+        if given.len() != all.len() {
+            return Some("Every question needs an answer.");
+        }
+        for (g, q) in given.iter().zip(all) {
+            let known = |n: &usize| (1..=q.options.len()).contains(n);
+            let mut seen = std::collections::HashSet::new();
+            if !g.picked.iter().all(|n| known(n) && seen.insert(n))
+                || (g.picked.len() > 1 && !q.several)
+            {
+                return Some("That is none of its choices.");
+            }
+            if g.picked.is_empty() && g.words.trim().is_empty() && g.pictures.is_empty() {
+                return Some("Every question needs an answer.");
+            }
+        }
+        let long = given.iter().map(|g| g.words.len()).sum::<usize>() > 48 << 10;
+        long.then_some("That is too long: at most 48 KB.")
+    }
+
+    /// The session that gets the pictures as files.
+    fn takes_files(&self) -> Option<&str> {
+        match &self.to {
+            To::List { assistant, .. } => assistant.as_deref(),
+            To::Dialog { session, .. } => Some(session),
+            To::Message { .. } => None,
+        }
+    }
+
+    /// Bring the pictures to the machine of the session that gets the answer.
+    pub async fn bring(
+        &self,
+        client: &Client,
+        pictures: &[Picture],
+        way: &mut Way,
+    ) -> Result<(), Came> {
+        if pictures.is_empty() || matches!(self.to, To::Message { .. }) {
+            return Ok(());
+        }
+        let Some(session) = self.takes_files() else {
+            return Err(Came::Refused(
+                "its assistant isn't there to take pictures".into(),
+            ));
+        };
+        for (n, p) in pictures.iter().enumerate() {
+            if way.landed[n]
+                .as_ref()
+                .is_some_and(|(m, _)| *m == self.machine)
+            {
+                continue;
+            }
+            // The browser's name for it goes nowhere.
+            let name = format!("answer-{}.{}", n + 1, p.ext);
+            let path = client.upload(session, &name, &p.bytes).await;
+            let path = path.map_err(|e| match retry::refused(&e) {
+                Some(r) if matches!(r.status.as_u16(), 400 | 403 | 409 | 413 | 422) => {
+                    Came::Refused(format!("the pictures can't go there: {}", r.message))
+                }
+                _ => Came::Later { maybe: false },
+            })?;
+            way.landed[n] = Some((self.machine.clone(), path));
+        }
+        Ok(())
+    }
+
+    /// Hand the answer over, once. Every picture is there by now ([`Loaded::bring`]).
+    pub async fn send(
+        &self,
+        client: &Client,
+        given: &[Given],
+        pictures: &[Picture],
+        way: &Way,
+    ) -> Result<(), Came> {
+        let mut n = 0;
+        let tags: Vec<Vec<String>> = (given.iter())
+            .map(|g| {
+                let one = |_: &String| {
+                    n += 1;
+                    match &way.landed[n - 1] {
+                        Some((_, path)) => format!("[Image #{n}: {path}]"),
+                        None => format!("[Image #{n}]"),
+                    }
+                };
+                g.pictures.iter().map(one).collect()
+            })
+            .collect();
+        let tried: Option<Duration> = way.tried.map(|t| t.elapsed());
+        let plain = |g: &Given| g.words.trim().is_empty() && g.pictures.is_empty();
+        match &self.to {
+            To::List {
+                list,
+                n,
+                shown,
+                labels,
+                ..
+            } => {
+                let g = &given[0];
+                let body = match plain(g) {
+                    true => json!({"shown": shown, "picked": g.picked.first()}),
+                    false => json!({"shown": shown, "words": as_words(labels, g, &tags[0])}),
+                };
+                let got = client.list_answered(list, *n, body).await;
+                got.map(drop).map_err(|e| match page::not_taken(&e) {
+                    Some(why) => Came::Refused(why),
+                    None => Came::Later { maybe: true },
+                })
+            }
+            To::Dialog {
+                session,
+                dialog,
+                questions,
+            } => {
+                let answer = |((g, q), tags): ((&Given, &Question), &Vec<String>)| {
+                    let labels: Vec<String> = q.options.iter().map(|o| o.label.clone()).collect();
+                    let picked = g.picked.iter().map(|n| labels[n - 1].clone()).collect();
+                    let (picked, words) = match (plain(g), q.multi_select) {
+                        (true, _) => (picked, None),
+                        // Several can be picked, and words stand beside them there.
+                        (false, true) => {
+                            let own = Given {
+                                picked: Vec::new(),
+                                ..g.clone()
+                            };
+                            (picked, Some(as_words(&labels, &own, tags)))
+                        }
+                        (false, false) => (Vec::new(), Some(as_words(&labels, g, tags))),
+                    };
+                    DialogAnswer {
+                        question: q.question.clone(),
+                        picked,
+                        words,
+                        note: None,
+                    }
+                };
+                let answers: Vec<_> = given.iter().zip(questions).zip(&tags).map(answer).collect();
+                let option = |o: &pooltime_plugin::QuestionOption| ShownOption {
+                    label: o.label.clone(),
+                    description: o.description.clone(),
+                };
+                let shown = |q: &Question| Shown {
+                    question: q.question.clone(),
+                    multi_select: q.multi_select,
+                    options: q.options.iter().map(option).collect(),
+                };
+                let reply = page::Reply {
+                    session: session.clone(),
+                    dialog: dialog.clone(),
+                    send_id: way.send_id.clone(),
+                    answers,
+                    shown: questions.iter().map(shown).collect(),
+                    text: "Answered on its page.".into(),
+                };
+                let got = client.answer_dialog(&reply, tried).await;
+                got.map_err(|e| page::came(&e))
+            }
+            To::Message {
+                session,
+                id,
+                text,
+                labels,
+            } => {
+                let said = as_words(labels, &given[0], &tags[0]);
+                // The number alone could come to mean something else.
+                let text = format!("{id}: {said}\n\n(To the question: “{text}”)");
+                use base64::Engine;
+                let image = |(i, p): (usize, &Picture)| PastedImage {
+                    id: i as u32 + 1,
+                    ext: p.ext.into(),
+                    data: base64::engine::general_purpose::STANDARD.encode(&p.bytes),
+                };
+                let images: Vec<_> = pictures.iter().enumerate().map(image).collect();
+                let got = client.reply_once(session, &text, &images, &way.send_id, tried);
+                match got.await {
+                    Ok(None) => Ok(()),
+                    Ok(Some(why)) => Err(Came::Refused(why)),
+                    Err(e) => Err(page::came(&e)),
+                }
+            }
+        }
+    }
+}

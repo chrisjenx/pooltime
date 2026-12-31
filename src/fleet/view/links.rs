@@ -1171,7 +1171,7 @@ fn has_scheme(uri: &[u8]) -> bool {
     }
 }
 
-fn decode(s: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn decode(s: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {

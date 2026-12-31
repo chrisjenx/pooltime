@@ -11,6 +11,7 @@ const TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
 let ask = null; // the question as the view drew it
 let given = []; // for each of its questions what is chosen, written and added
 let drawn = ''; // which state is on screen
+let whyDrawn;
 let since = performance.now();
 let typed = 0;
 let gone = false;
@@ -101,6 +102,7 @@ function enlarge(img) {
 function picture(p, n) {
   const img = el('img', { alt: p.caption || `Picture ${n + 1}` });
   img.addEventListener('click', () => enlarge(img));
+  if (p.link) return el('figure', {}, el('figcaption', {}, p.caption), el('a', { href: p.link, target: '_blank', rel: 'noopener noreferrer', referrerPolicy: 'no-referrer' }, 'Open the file'));
   const it = el('figure', {}, el('figcaption', {}, p.caption), img);
   call('shown', { n }).then(r => r.blob()).then(b => (img.src = URL.createObjectURL(b)))
     .catch(e => img.replaceWith(el('span', { className: 'dim' }, `Not here: ${e.message}`)));
@@ -121,7 +123,7 @@ function wrote() {
 
 function one(q, i) {
   const g = given[i];
-  const box = el('section', { className: 'ask' }, el('h1', {}, inline(q.text)));
+  const box = el('section', { className: 'ask' }, el('h1', {}, inline(q.text)), q.more ? markdown(q.more) : null);
   const inputs = q.options.map((o, n) => {
     const input = el('input', { type: q.several ? 'checkbox' : 'radio', name: `q${i}`, checked: g.picked.has(n + 1) });
     let was = false; // a choice is taken back by another press on it
@@ -183,7 +185,9 @@ addEventListener('drop', e => {
   if (e.isTrusted && drawn === 'open' && e.dataTransfer.files.length) target(e).add(e.dataTransfer.files);
 });
 addEventListener('paste', e => {
-  if (!e.isTrusted || drawn !== 'open' || !e.clipboardData.files.length || e.clipboardData.types.includes('text/plain')) return; // words copied from a document bring a picture of themselves
+  if (!e.isTrusted || drawn !== 'open' || !e.clipboardData.files.length) return;
+  // Words copied from a document bring a picture of themselves; a copied file only its name.
+  if (e.clipboardData.types.includes('text/html') && e.clipboardData.getData('text/plain').trim()) return;
   e.preventDefault();
   target(e).add(e.clipboardData.files);
 });
@@ -215,7 +219,8 @@ const kept = () => {
 
 function draw(now) {
   const state = gone ? 'gone' : now.state;
-  if (state === drawn && state !== 'held') return;
+  if (state === drawn && state !== 'held' && now.why === whyDrawn) return;
+  whyDrawn = now.why;
   if (state === 'held' && drawn === 'held') return void (main.querySelector('.left').textContent = `${now.left}`);
   if (state !== drawn) since = performance.now();
   drawn = state;
@@ -227,10 +232,10 @@ function draw(now) {
       const keys = el('span', { className: 'dim keys' }, /Mac/.test(navigator.platform) ? '⌘ Enter' : 'Ctrl Enter');
       return [...ask.questions.map(one), el('div', { className: 'go' }, button, keys, said)];
     },
-    terminal: () => [...asked(), card('over', "This can't be undone", el('p', {}, 'Answer it in pooltime view.'))],
+    terminal: () => [...asked(), card('over', 'Answer it in pooltime view', el('p', {}, now.why ?? ''), ...kept())],
     held: () => [...asked(), card('way', head(el('span', {}, 'Sending in ', el('span', { className: 'left' }, `${now.left}`), ' s'), takeBack()), ...answers())],
     sending: () => [...asked(), card('way', 'Sending …', ...answers())],
-    waiting: () => [...asked(), card('way', head('Not there yet, trying again', takeBack()), el('p', {}, now.why ?? ''), ...answers())],
+    waiting: () => [...asked(), card('way', head('Not there yet, trying again', now.back ? takeBack() : ''), el('p', {}, now.why ?? ''), ...answers())],
     sent: () => [...asked(), card('sent', `✓ ${ask.who} has your answer`, ...answers(), el('p', { className: 'dim' }, 'You can close this page.'))],
     over: () => [...asked(), card(given.some(full) ? 'over' : '', 'This question is over', el('p', {}, now.why ?? ''), ...kept())],
     gone: () => [...asked(), card('over', 'This page can no longer send', el('p', {}, 'Open the question again from pooltime view.'), ...kept())],
@@ -259,7 +264,7 @@ async function send(e) {
     }
     take(await (await call('answer', { version: ask.version, answers: all })).json());
   } catch (err) {
-    if (err.status === undefined) return lost();
+    if (err.status === undefined || err.status === 403) return lost();
     button.disabled = false;
     said.textContent = err.message;
   }
@@ -278,24 +283,35 @@ function lost() {
 }
 function take(now) {
   if (now.ask && now.ask.version !== ask?.version) {
-    const same = ask && now.ask.questions.length === given.length;
-    given = now.ask.questions.map((_, i) => ({ picked: new Set(), words: same ? given[i].words : '', pictures: same ? given[i].pictures : [] }));
-    const before = ask;
+    // What was written stays, and what was picked where it still says the same.
+    const same = (q, i) => ask?.questions[i]?.text === q.text;
+    const picks = (q, i) => JSON.stringify(ask.questions[i].options) === JSON.stringify(q.options);
+    given = now.ask.questions.map((q, i) => (same(q, i) ? { ...given[i], picked: picks(q, i) ? given[i].picked : new Set() } : { picked: new Set(), words: '', pictures: [] }));
+    const at = document.activeElement, field = [...main.querySelectorAll('textarea')].indexOf(at);
+    const where = field >= 0 && [at.selectionStart, at.selectionEnd];
+    const before = ask, was = typed;
     ask = now.ask;
     drawn = '';
     draw(now);
+    typed = was;
+    if (where) {
+      const now = main.querySelectorAll('textarea')[field];
+      now?.focus({ preventScroll: true });
+      now?.setSelectionRange(...where);
+    }
     if (before && drawn === 'open') said.textContent = 'The question changed: look at it again.';
   } else draw(now);
+  if (now.note && drawn === 'open') said.textContent = now.note;
 }
 async function look() {
   if (gone) return;
   try {
     take(await (await call('now', { typed: typed > Date.now() - 600_000, version: ask?.version })).json());
   } catch (e) {
-    if (e.status === undefined || !ask || e.status === 403) return lost();
+    if (e.status !== 503) return lost();
+    if (!ask) main.replaceChildren(card('', 'It can’t be shown yet', el('p', {}, e.message)));
   }
   if (!gone && !['sent', 'over'].includes(drawn)) setTimeout(look, drawn === 'held' || drawn === 'sending' ? 500 : 2000);
 }
-// What another page frames or opened is nobody's own.
-if (self === top && !opener) look();
+look();
 addEventListener('beforeunload', e => { if (drawn === 'open' && given.some(full)) e.preventDefault(); });

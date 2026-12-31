@@ -2,6 +2,7 @@
 
 pub mod allow;
 pub mod app;
+mod ask_page;
 pub mod attach_pty;
 mod begun;
 mod clicks;
@@ -306,6 +307,22 @@ pub async fn run(
     app.news = news.clone();
     links::raise_open_files();
     app.links = links::serve(client.clone()).ok();
+    app.pages = app.links.clone().map(|links| {
+        let tx = std::sync::Mutex::new(tx.clone());
+        ask_page::Pages::new(
+            client.clone(),
+            links,
+            fleet_dir.to_path_buf(),
+            move |text| {
+                let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = tx.send(Msg::Done {
+                    text,
+                    error: true,
+                    open: None,
+                });
+            },
+        )
+    });
     // Copies of media earlier versions downloaded to open in the Mac's apps.
     std::thread::spawn(|| {
         let _ = std::fs::remove_dir_all(crate::config::Paths::resolve().home.join("opened"));
@@ -495,6 +512,9 @@ fn ui_loop(
     for s in app.held_due(now, true) {
         sends.push(send_dismissal(&rt, &client, &tx, s));
     }
+    if let Some(pages) = app.pages.clone().filter(ask_page::Pages::going) {
+        sends.push(rt.spawn(async move { pages.end().await }));
+    }
     if !sends.is_empty() {
         let _ = rt.block_on(async {
             tokio::time::timeout(
@@ -512,6 +532,7 @@ fn ui_loop(
             app.flags_unsent(),
             app.replies_unsent(),
             app.answers_unsent(),
+            app.pages_unsent(),
         ]
         .concat(),
     };
@@ -890,6 +911,10 @@ fn ui_turns(
                     let _ = tx.send(Msg::ListTold(page::open_pictures(&c, show).await.err()));
                 });
             }
+            Action::Answer(of) => match &app.pages {
+                Some(pages) => pages.open(of),
+                None => app.set_status("The question's page can't be opened here.", true, now),
+            },
             Action::Page(page::Do::Copy(n, text)) => match clipboard::copy(&text) {
                 Some(sure) => app.page_copied(n, sure, now_ms()),
                 None => app.page_told(Some("It could not be copied here.".into()), now),
@@ -1777,6 +1802,14 @@ fn attach_session(
             chat.row(cols)
         }
     });
+    // A question on this session's board opens as the page it is answered on.
+    let board = s.info.board.as_ref().map(|b| b.path.clone());
+    let pages = app.pages.clone().zip(board);
+    let (its_machine, its_id) = (s.machine.clone(), s.info.session_id.clone());
+    let clicked = move |url: &str| {
+        let its = pages.as_ref();
+        its.is_some_and(|(p, board)| p.clicked(&its_machine, &its_id, board, url))
+    };
     let res = relay::attach(
         launch,
         &session,
@@ -1784,6 +1817,7 @@ fn attach_session(
         &own,
         (!local).then_some(&paste as relay::PasteImage),
         Some(line),
+        &clicked,
         row.as_ref().map(|r| r as top_row::Line),
         Some(&mut opening),
     );

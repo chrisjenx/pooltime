@@ -966,8 +966,66 @@ impl Client {
         let super::page::Key::Asked(n) = a.key else {
             bail!("that is no question of a list");
         };
-        let what = format!("questions/Q{n}/answer");
-        self.list_change(&a.list, &what, body).await
+        self.list_answered(&a.list, n, body).await
+    }
+
+    /// Answer question `n` of list `id` with `body`.
+    pub async fn list_answered(&self, id: &str, n: u64, body: Value) -> anyhow::Result<u64> {
+        self.list_change(id, &format!("questions/Q{n}/answer"), body)
+            .await
+    }
+
+    /// Put a file into the folder of a session; its path there.
+    pub async fn upload(
+        &self,
+        session: &str,
+        name: &str,
+        file: &bytes::Bytes,
+    ) -> anyhow::Result<String> {
+        use crate::fleet::proto::{UploadRequest, UploadState, UploadStatus};
+        let req = UploadRequest {
+            name: name.to_owned(),
+            size: file.len() as u64,
+            sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(file)),
+            mime: String::new(),
+        };
+        let at = format!("/sessions/{}/uploads", crate::cli::client::seg(session));
+        let body = serde_json::to_value(&req)?;
+        let up: UploadStatus = self.write(reqwest::Method::POST, &at, Some(body)).await?;
+        let at = format!("/uploads/{}", crate::cli::client::seg(&up.upload_id));
+        for (i, chunk) in file.chunks(up.chunk_size.max(1) as usize).enumerate() {
+            let chunk = file.slice_ref(chunk);
+            retry_rate_limited(|| async {
+                let req = self.request(reqwest::Method::PUT, &format!("{at}/chunks/{i}"));
+                let req = req.timeout(COMMAND_TIMEOUT).body(chunk.clone());
+                let resp = req.send().await.context("reach the fleet server")?;
+                Self::check(resp).await.map(drop)
+            })
+            .await?;
+        }
+        let end = format!("{at}/finish");
+        let done: UploadStatus = self.write(reqwest::Method::POST, &end, None).await?;
+        let path = done.path.filter(|_| done.state == UploadState::Done);
+        path.context("the session's machine has not taken the picture yet")
+    }
+
+    /// Send `text` to a session as the user's next message, once however often it is sent under
+    /// `send_id`; `tried`: how long ago it was first. Why it was not taken, if it wasn't.
+    pub async fn reply_once(
+        &self,
+        session: &str,
+        text: &str,
+        images: &[PastedImage],
+        send_id: &str,
+        tried: Option<Duration>,
+    ) -> anyhow::Result<Option<String>> {
+        let mut body = json!({ "text": text, "images": images, "send_id": send_id });
+        if let Some(t) = tried {
+            body["tried_ms_ago"] = json!(t.as_millis() as u64);
+        }
+        let path = format!("/sessions/{}/reply", crate::cli::client::seg(session));
+        let r = self.command(&path, Some(body)).await?.result;
+        Ok((!r.ok).then(|| r.error.unwrap_or_else(|| "it was not taken".into())))
     }
 
     /// Drop request `n` of list `id`.
