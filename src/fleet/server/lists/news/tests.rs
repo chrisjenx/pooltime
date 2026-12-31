@@ -4,6 +4,7 @@ use serde_json::json;
 
 use super::*;
 use crate::config::ListsCfg;
+use crate::fleet::list::By;
 
 use crate::fleet::proto::{
     capability, Activity, Command, CommandResult, MachineLocation, MachineReport, OpenPull,
@@ -213,6 +214,10 @@ fn report(st: &FleetState, sessions: &[SessionInfo], asks_github: bool) {
     };
     if asks_github {
         r.capabilities.push(capability::PULLS.into());
+        // A session `old` stands for an older pooltime there.
+        if !sessions.iter().any(|s| s.session_id == "old") {
+            r.capabilities.push(capability::LIST_CHECKS.into());
+        }
     }
     st.registry().report("m1", r, Instant::now());
 }
@@ -1123,7 +1128,15 @@ async fn a_pull_request_that_stands_still_is_told_and_github_asked_seldom() {
     assert_eq!(asked(), 1);
     // Another server on the same database knows when that was.
     let known = pulls_known(&rig, NOW + 59 * MINUTE);
-    assert!(!pulls::is_time(&known, NOW + 59 * MINUTE));
+    let lists = rig.state.lists.clone().unwrap();
+    let (head, l) = lists.read(&rig.id).unwrap();
+    assert!(!pulls::is_time(
+        &rig.state,
+        &head,
+        &known,
+        &l,
+        NOW + 59 * MINUTE
+    ));
     // 8 is a day old by now.
     rig.hears(NOW + HOUR).await;
     assert_eq!(asked(), 2);
@@ -1318,6 +1331,89 @@ async fn what_a_request_waits_for_on_github_brings_it_up() {
     rig.report(vec![idle("a1"), done]);
     rig.hears(NOW).await;
     assert!(rig.hears(NOW + MINUTE).await);
+}
+
+/// A stage passes by what GitHub says, which is asked sooner while one waits for it.
+#[tokio::test]
+async fn a_stage_passes_by_what_github_says() {
+    let url = "https://github.com/acme/shop/pull/7";
+    let says = |state: &str| Pulls {
+        links: Some(serde_json::from_value(json!({url: {"pull": true, "state": state}})).unwrap()),
+        all: true,
+        ..Default::default()
+    };
+    let rig = Rig::new(Running::On);
+    rig.request("w1");
+    rig.change(|_, l| {
+        let stage = json!([{"name": "merged", "group": "done", "check": "pr-merged"}]);
+        l.about.stages = serde_json::from_value(stage).unwrap();
+        l.requests.get_mut(&1).unwrap().links = vec![url.into()];
+    });
+    let request = || {
+        let lists = rig.state.lists.clone().unwrap();
+        lists.read(&rig.id).unwrap().1.requests[&1].clone()
+    };
+    let why = || request().waiting.get("merged").map(|w| w.why.clone());
+    // Nobody can be asked: it says so. `m1` has a session of the project.
+    rig.hears(NOW).await;
+    let old = "the pooltime on m1 is too old to run checks: update it";
+    assert_eq!(why().as_deref(), Some(old));
+    rig.github_says(says("open"));
+    rig.hears(NOW).await;
+    assert_eq!(why().as_deref(), Some("#7 open"));
+    rig.github_says(says("merged"));
+    rig.hears(NOW + 9 * MINUTE).await;
+    assert!(request().passed.is_empty(), "not asked again yet");
+    rig.run(Running::Paused);
+    rig.hears(NOW + 10 * MINUTE).await;
+    assert_eq!(rig.github.lock().unwrap().1.len(), 1, "paused");
+    rig.run(Running::On);
+    rig.hears(NOW + 10 * MINUTE).await;
+    let passed = request().passed["merged"].clone();
+    assert_eq!((passed.by, passed.proof.as_str()), (By::Check, "#7 merged"));
+    assert!(request().waiting.is_empty());
+    // An answer that comes once the list is paused changes nothing.
+    rig.run(Running::Paused);
+    let lists = rig.state.lists.clone().unwrap();
+    let now = NOW + 11 * MINUTE;
+    lists
+        .see_over(&rig.id, &[], Some(&says("open")), now)
+        .unwrap();
+    assert!(request().passed.contains_key("merged"));
+    rig.run(Running::On);
+    // Nothing waits any more: once an hour does.
+    rig.hears(NOW + 30 * MINUTE).await;
+    let asked = rig.github.lock().unwrap().1.clone();
+    assert_eq!(asked, vec![vec![url.to_owned()]; 2]);
+}
+
+/// One whose machines were asked before by an older pooltime says so too, and isn't asked in vain.
+#[tokio::test]
+async fn an_older_pooltime_that_answers_is_named_and_asked_hourly() {
+    let rig = Rig::new(Running::On);
+    rig.report(vec![idle("a1"), idle("old")]);
+    rig.github_says(Pulls {
+        all: true,
+        ..Default::default()
+    });
+    rig.hears(NOW).await;
+    rig.request("w1");
+    rig.change(|_, l| {
+        let stage = json!([{"name": "merged", "group": "done", "check": "pr-merged"}]);
+        l.about.stages = serde_json::from_value(stage).unwrap();
+        l.requests.get_mut(&1).unwrap().links = vec!["https://github.com/acme/shop/pull/7".into()];
+    });
+    for minute in [10, 30, 60, 61, 90] {
+        rig.hears(NOW + minute * MINUTE).await;
+    }
+    assert_eq!(rig.github.lock().unwrap().1.len(), 2);
+    let lists = rig.state.lists.clone().unwrap();
+    let r = lists.read(&rig.id).unwrap().1.requests[&1].clone();
+    assert!(r.waiting["merged"].why.contains("too old"));
+    // Once it is updated it is asked soon.
+    rig.report(vec![idle("a1")]);
+    rig.hears(NOW + 91 * MINUTE).await;
+    assert_eq!(rig.github.lock().unwrap().1.len(), 3);
 }
 
 /// A server that restarts all the time tells as often as one that never does.

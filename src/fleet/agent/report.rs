@@ -114,6 +114,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::REMOVE_FINISHED,
         capability::OWNER_WORDS,
         capability::PULLS,
+        capability::LIST_CHECKS,
     ]
     .map(String::from)
     .to_vec();
@@ -478,6 +479,7 @@ mod tests {
             "remove_finished",
             "owner_words",
             "pulls",
+            "list_checks",
             "tunnel",
             "uploads",
             "attach",
