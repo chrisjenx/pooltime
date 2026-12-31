@@ -237,6 +237,20 @@ pub fn router(state: Shared) -> Router {
             post(lists::drop_request),
         )
         .route(
+            "/fleet/v1/lists/{id}/changes/{change}/answer",
+            post(lists::answer_change),
+        )
+        .route("/fleet/v1/lists/{id}/levels", post(lists::set_level))
+        .route("/fleet/v1/lists/{id}/rules", post(lists::add_rule))
+        .route(
+            "/fleet/v1/lists/{id}/rules/{rule}/end",
+            post(lists::end_rule),
+        )
+        .route(
+            "/fleet/v1/lists/{id}/decisions/{decision}/undo",
+            post(lists::undo),
+        )
+        .route(
             crate::fleet::words::PATH,
             post(words::heard).layer(axum::extract::DefaultBodyLimit::max(
                 crate::fleet::words::BODY_LIMIT,
