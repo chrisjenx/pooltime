@@ -113,7 +113,7 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
     OutState.Refused -> if (m.why == Outbox.GONE && m.maybe) Delivery.Unsure(gone = true) else Delivery.Refused(
         when (m.why) {
             Outbox.GONE -> Why.Gone
-            Outbox.OVER -> if (m.board != null) Why.NotAsked else Why.QuestionOver
+            Outbox.OVER, Outbox.ANSWERED -> if (m.board != null) Why.NotAsked else Why.QuestionOver
             else -> Why.Said(m.why ?: "the server refused it")
         },
     )

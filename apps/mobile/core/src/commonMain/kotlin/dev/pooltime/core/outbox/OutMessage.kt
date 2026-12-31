@@ -198,6 +198,9 @@ enum class Failure {
     /** The question it answers is over. */
     Over,
 
+    /** And that because it had another answer. */
+    Answered,
+
     /** It surely went nowhere: the dialog doesn't ask what its owner saw, or can't be answered from afar. */
     NotAsShown,
 }
@@ -209,7 +212,8 @@ fun failureOf(e: Throwable): Failure = when {
     e is ApiError.Unauthorized || e is ApiError.CertificateMismatch || e is ApiError.VersionMismatch -> Failure.NotSent
     e is ApiError.Forbidden -> Failure.Final
     e is ApiError.Server -> when {
-        e.code == MOVED_ON || e.code == ANSWERED_FIRST -> Failure.Over
+        e.code == MOVED_ON -> Failure.Over
+        e.code == ANSWERED_FIRST -> Failure.Answered
         e.code == NOT_AS_SHOWN -> Failure.NotAsShown
         // Its session moves or restarts, or its machine is away: nothing was taken.
         e.code == TRY_AGAIN -> Failure.NotSent

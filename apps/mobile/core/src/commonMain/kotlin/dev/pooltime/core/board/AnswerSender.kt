@@ -107,6 +107,9 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
     /** The asking session surely has nothing of answer [id], and doesn't take it from here. */
     fun turnedAway(id: String): Boolean = find(id)?.let { it.state == OutState.Refused && it.why == Outbox.NOT_AS_SHOWN } == true
 
+    /** The session went on before answer [id] came. */
+    fun wentOn(id: String): Boolean = find(id)?.let { it.state == OutState.Refused && it.why == Outbox.OVER } == true
+
     /** Send answer [ref] again; false when no message of it is kept. Throws when it can't be kept. */
     fun again(ref: BoardRef, known: Set<String>): Boolean {
         // One for the session that asked stays one for it ([Outbox.again]).
@@ -161,9 +164,9 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
                 // Only what answers a question of its own waits for its conversation.
                 WaitsOn.Conversation, is WaitsOn.Another -> "with the next try"
             })
-            is Delivery.Refused -> when (val why = d.why) {
+            is Delivery.Refused -> if (m.why == Outbox.ANSWERED) Where(AnswerStep.AnsweredFirst, maybe = m.maybe) else when (val why = d.why) {
                 Why.Gone -> "the session is gone"
-                Why.QuestionOver, Why.NotAsked -> if (m.follows != null) goneOn(m.name) else "it moved on"
+                Why.QuestionOver, Why.NotAsked -> if (m.follows != null) goneOn(m.name.ifBlank { shortId(m.session) }) else "it moved on"
                 is Why.Said -> why.text
             }.let { Where(AnswerStep.Failed, it, maybe = m.maybe) }
             is Delivery.Unsure -> Where(AnswerStep.Unsure, maybe = true)
@@ -175,6 +178,9 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
             }
         }
     }
+
+    /** What the session list shows for session [id] without a name. */
+    fun shortId(id: String): String = id.take(8)
 
     /** Why an answer to what session [name] said last didn't go: that isn't the last any more. */
     fun goneOn(name: String): String = "${name.ifBlank { "the session" }} has gone on since"

@@ -42,6 +42,7 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
             AnswerStep.Waiting -> if (a.maybe) "Not confirmed yet: ${quoted(a.label)} may have arrived, and goes to $to again ${a.why}" else if (a.to.through) "${turnedAway(item, name)} ${a.why}" else "${quoted(a.label)} is kept on this phone and goes to $to ${a.why}"
             AnswerStep.Sending -> if (a.maybe) "Not confirmed yet: ${quoted(a.label)} may have arrived, and is on its way to $to again" else if (a.to.through) turnedAway(item, name) else "${quoted(a.label)} is on its way to $to"
             AnswerStep.Unsure -> "The connection dropped while ${quoted(a.label)} was sent to $to. It may have arrived."
+            AnswerStep.AnsweredFirst -> if (a.maybe) "$to had an answer to this already, perhaps ${quoted(a.label)}" else "$to had an answer to this already, so ${quoted(a.label)} was not sent"
             else -> "${quoted(a?.label.orEmpty())} is on its way to $to"
         }
         Stand.Kept -> {
@@ -81,7 +82,7 @@ fun standWord(item: BoardItem): String? = when (item.stand) {
         AnswerStep.Unsure -> "Not confirmed"
         else -> "Sent"
     }
-    Stand.OnItsWay -> if (item.answer?.rest == true) "Not sent yet" else if (item.answer?.maybe == true) "Not confirmed" else if (item.answer?.step == AnswerStep.Sent) "Sent" else "On its way"
+    Stand.OnItsWay -> if (item.answer?.rest == true) "Not sent yet" else if (item.answer?.step == AnswerStep.AnsweredFirst) "Answered" else if (item.answer?.maybe == true) "Not confirmed" else if (item.answer?.step == AnswerStep.Sent) "Sent" else "On its way"
     Stand.Kept -> "Kept"
     Stand.Unsent -> "Not sent"
     Stand.Prompt -> null

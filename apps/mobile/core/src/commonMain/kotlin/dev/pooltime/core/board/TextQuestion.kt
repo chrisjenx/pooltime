@@ -36,13 +36,7 @@ private const val MAX_LINE = 300
 private const val HIDDEN = "•••"
 
 /** The line of [said] that asks, as it is quoted; null where none or several do, or where it can't be quoted. */
-fun askingLine(said: String): String? = askingLines(said)?.singleOrNull()?.takeIf { quotable(it, said.split('\n')) }
-
-/** Whether [said] may ask something. */
-fun asksAnything(said: String): Boolean = askingLines(said)?.isNotEmpty() != false
-
-/** The lines of [said] that ask; null where that can't be told. */
-private fun askingLines(said: String): List<String>? {
+fun askingLine(said: String): String? {
     val lines = said.split('\n')
     var fence: String? = null
     var quote = false
@@ -69,7 +63,7 @@ private fun askingLines(said: String): List<String>? {
         if (quote) return null
         asking += line.trim()
     }
-    return asking
+    return asking.singleOrNull()?.takeIf { quotable(it, lines) }
 }
 
 private val FENCE = Regex("""^\s*(`{3,}|~{3,})(.*)$""")

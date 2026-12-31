@@ -452,7 +452,7 @@ class Outbox(
                 Failure.Final -> update(m.id) { it.copy(state = OutState.Refused, why = why, maybe = m.maybe) }
                 Failure.NotAsShown -> update(m.id) { it.copy(state = OutState.Refused, why = NOT_AS_SHOWN, maybe = false) }
                 // Its machine looked for a message of its own first, so it isn't there; unless it gave up looking.
-                Failure.Over -> update(m.id) { it.copy(state = OutState.Refused, why = OVER, maybe = m.maybe && (m.follows == null || (ago ?: 0) >= GIVE_UP_MS)) }
+                Failure.Over, Failure.Answered -> update(m.id) { it.copy(state = OutState.Refused, why = if (failureOf(e) == Failure.Answered && m.follows != null) ANSWERED else OVER, maybe = m.maybe && (m.follows == null || (ago ?: 0) >= GIVE_UP_MS)) }
             }
         }
     }
@@ -486,6 +486,9 @@ class Outbox(
 
         /** [OutMessage.why] of an answer to a question that is over. */
         const val OVER = "over"
+
+        /** [OutMessage.why] of an answer to what a session said last ([OutMessage.follows]), which had another one: nothing answers that any more. */
+        const val ANSWERED = "answered_first"
 
         /** [OutMessage.why] of an answer the asking session didn't take from here: it surely isn't there. */
         const val NOT_AS_SHOWN = "not_as_shown"
