@@ -382,7 +382,7 @@ def said_since(path, start, keys):
                 if not isinstance(b, dict):
                     continue
                 if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
-                    said.append({"at": row.get("timestamp"), "text": b["text"].strip().encode("utf-8", "replace").decode()})
+                    said.append({"at": row.get("timestamp"), "text": b["text"].strip().encode("utf-8", "replace").decode(), **({"ends": True} if message.get("stop_reason") == "end_turn" else {})})
                 elif b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion" and b.get("id"):
                     asked = (b.get("input") or {}).get("questions")
                     every[b["id"]] = [q for q in asked if isinstance(q, dict)] if isinstance(asked, list) else []

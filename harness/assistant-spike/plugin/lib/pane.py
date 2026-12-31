@@ -2,12 +2,17 @@
 import os, re, time
 from urllib.parse import quote
 
-from store import DONE_FOR, UNSORTED_AMBER, about, now, said_with
+from store import DONE_FOR, UNSORTED_AMBER, about, now
 from steps import short, whole as next_step
 from words import asking, rows as laid, tidy, width
 
 AMBER, GREEN, RED = "warning", "success", "error"
 MARK = {"check": "●", "owner": "●", "session": "◐"}
+
+
+def waits_for_page(q):
+    from look import something  # only here: it brings the collector along
+    return something(q)
 
 
 def cut(text, most):
@@ -310,7 +315,7 @@ class Pane:
             n, said, links = q["page"]["pictures"], q["page"].get("said"), len(q["page"].get("links") or [])
             words = f"See {n} picture{'s' * (n > 1)}{', and what was said' * bool(said)}" if n else "Read what was said" if said else f"Open its link{'s' * (links > 1)}" if links else "Open its page"
             out.append(line(p("    ▣ " + words), link="file://" + quote(q["page"]["path"])))
-        elif said_with(q) or (q.get("about_it") or {}).get("items"):
+        elif q.get("about_it") and waits_for_page(q):
             out.append(line(p("    ▣ " + ("Getting what was said…" if q.get("tries", 0) < 3 else "What was said can't be shown"), dim=True)))
         if who and not q.get("there"):
             out.append(self.door(who, "    ", "asked by "))

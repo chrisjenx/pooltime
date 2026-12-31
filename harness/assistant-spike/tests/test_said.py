@@ -1,14 +1,22 @@
-"""What a session said before it asked: it stands on the page of its question, whole, whatever happens to that page later."""
+"""What of all a session said before it asked stands on the page of its question: the message written for it, whole, and not its notes on its work."""
 import json, os, re, subprocess, sys, tempfile, unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "plugin", "lib")]
-import board, collect, fleet, look  # noqa: E402
+import belongs, board, collect, fleet, look  # noqa: E402
 from pane import screen  # noqa: E402
 from store import Store, now  # noqa: E402
 
 ANSWERS = "Ten answers to customers, word for word:\n\n" + "\n\n".join(f"**{n}. Order {n}.** \"Where is my bread?\"\n> Sorry, order {n} is late. {'It is on its way to you. ' * 12}" for n in range(1, 11)).strip()
+
+
+NOTES = [f"The oven test {n} fails on the old code, as it should. I fix the {thing} and run it again." for n, thing in enumerate(("timer", "door", "lamp", "fan", "tray") * 3)]
+PRICES = ("Here is what changes on the price list:\n\n| Bread | Now | New |\n|---|---|---|\n| Rye loaf | 4.00 | 4.50 |\n| Wheat loaf | 3.00 | 3.20 |\n\n"
+          "Flour went up by a tenth in autumn, and the rye loaf has made a loss since. Two other bakeries in the street ask 4.80 for theirs.")
+ASK_PRICES = "May the rye loaf cost 4.50 and the wheat loaf 3.20 from Monday on, as flour went up?"
+REPORT = ("The new oven software is in review and nothing is live yet.\n\n- **Timer:** fixed and tested.\n- **Door sensor:** two tests still fail, and I look at them next.\n"
+          "- **Lamp:** waits for a part.\n\nWhen the review is through I merge it, watch one night of baking and clean up my branches. " + "There is nothing for you to do. " * 6)
 
 
 def text(lines):
@@ -52,10 +60,10 @@ class Said(unittest.TestCase):
         with open(f"{self.home}/jobs/j1/state.json", "w") as f:
             json.dump({"sessionId": "s1", "name": "cart", "cwd": self.repo, "state": "blocked", "tempo": "blocked", **more}, f)
 
-    def file(self, name, data=b"PNG"):
+    def file(self, name, data=None):
         path = f"{self.repo}/{name}"
         with open(path, "wb") as f:
-            f.write(data)
+            f.write(data or name.encode())
         return path
 
     def look(self, *rows):
@@ -90,29 +98,148 @@ class Said(unittest.TestCase):
             page = self.page()
             for words in ("Order 1.", "Order 10.", "issues/7"):
                 self.assertIn(words, page)
-        self.assertLess(page.index("Order 10."), page.index("Is the tone right?"))
+        self.assertLess(page.index("Is the tone right?"), page.index("Order 1."))
 
-    def test_all_since_the_owners_last_word_and_not_only_the_last_line(self):
+    def test_the_message_it_asks_about_is_whole_and_the_notes_are_folded_at_the_end(self):
         page = self.page(self.look(owner("hello"), says("An old story."), owner("show me ten"), says("I look at the orders."), *works(), says(ANSWERS), *works(),
                                    {"type": "user", "uuid": "p", "origin": {"kind": "peer"}, "message": {"content": "how far are you?"}}, says("Aside."),
                                    says("No response requested.", isApiErrorMessage=True), says("In a subagent.", isSidechain=True), says("I ask now."), asks()))
-        at = [page.index(x) for x in ("I look at the orders.", "Order 1.", "Order 10.", "Aside.", "I ask now.", "Is the tone right?")]
+        at = [page.index(x) for x in ("Is the tone right?", "Order 1.", "Order 10.", "<details", "I look at the orders.", "Aside.", "I ask now.")]
         self.assertEqual(at, sorted(at))
+        self.assertEqual((page.count("Order 10."), page.count("<details")), (1, 1))
         for words in ("An old story.", "No response requested.", "In a subagent."):
             self.assertNotIn(words, page)
 
+    def test_notes_and_reports_on_the_work_make_no_page(self):
+        for before in (NOTES, [REPORT, *NOTES[:3]], [*NOTES, REPORT], [REPORT, "No response requested."]):
+            self.s.write("questions.json", [])
+            q = self.look(owner("raise the prices"), *(x for m in before for x in (says(m), *works())), asks(ASK_PRICES))
+            self.assertFalse(q.get("page"), before[-1])
+            self.assertNotIn("what was said", text(screen(self.s, 70)).lower())
+            self.assertEqual(board.question(q, None)["detail"], "")
+
+    def test_of_an_hour_of_work_only_what_belongs_is_on_it(self):
+        after = [x for m in NOTES[:4] for x in (says(m), *works())]
+        for closing in ([], after, [says("No response requested.")]):
+            self.s.write("questions.json", [])
+            asked = PRICES + "\n\nShall I print the new list?"
+            q = self.look(owner("raise the prices"), says(REPORT), *(x for m in NOTES for x in (says(m), *works())), says(asked), *closing, asks(ASK_PRICES))
+            page = self.page()
+            top, fold = page.split("<details", 1)
+            self.assertLess(top.index("from Monday on"), top.index("<td>4.50</td>"))
+            for note in ("oven test", "new oven software", "No response requested"):
+                self.assertNotIn(note, top)
+            self.assertIn("oven test 3", fold)
+            self.assertNotIn("No response requested", fold)
+            self.assertEqual(board.question(q, None)["detail"], asked)
+
+    def test_one_that_puts_the_same_to_the_owner_goes_before_a_later_report(self):
+        say = lambda *texts: [{"at": None, "text": t} for t in texts]  # noqa: E731
+        question = {"text": ASK_PRICES, "options": ["Yes", "Only rye"], "told": [{"label": "Yes", "description": "I print the new price list for both loaves."}]}
+        self.assertEqual([m["text"] for m in belongs.chosen(say(PRICES + " Is that right?", NOTES[0], REPORT), question)], [PRICES + " Is that right?"])
+        self.assertEqual([m["text"] for m in belongs.chosen(say(PRICES + " Is that right?", *NOTES, PRICES), question)], [PRICES])
+        self.assertEqual(belongs.chosen(say(REPORT + " Any wishes?", *NOTES), question), [])
+        self.assertEqual(belongs.chosen([], question), [])
+
+    def test_the_assistant_says_which_message_belongs_or_tells_it_itself(self):
+        self.look(owner("raise the prices"), says(REPORT), *works(), says(NOTES[0]), asks("The way you wanted it, as in my message above: " + ASK_PRICES))
+        events = [e["text"] for e in self.s.lines("events.jsonl")]
+        self.assertTrue(any("POINTS AT A MESSAGE" in e for e in events), events)
+        self.assertIn("The new oven software", self.asks("said", "Q1"))
+        refused = subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "asks"), "show-with", "Q1", "--says", "words nobody ever wrote"], env={**os.environ, "ASKS_DIR": self.tmp.name}, capture_output=True, text=True)
+        self.assertIn("wrote nothing with these words", refused.stderr)
+        self.asks("show-with", "Q1", "--says", "software is in review")
+        self.assertIn("ON THE PAGE", self.asks("said", "Q1"))
+        self.assertIn("Door sensor", self.page().split("<details")[0])
+        self.asks("show-with", "Q1", "--says", "none", "--context", "Flour costs **more** since autumn. The rye loaf makes a loss.")
+        top = self.page().split("<details")[0]
+        self.assertNotIn("Door sensor", top)
+        self.assertIn("Flour costs <b>more</b>", top)
+        self.assertIn("from your assistant", top)
+        self.assertEqual(board.question(self.q(), None)["detail"], "Flour costs **more** since autumn. The rye loaf makes a loss.")
+        self.asks("show-with", "Q1", "--links", "https://github.com/o/shop/issues/7")  # what isn't given stays
+        self.assertIn("Flour costs", self.page())
+        self.assertNotIn("Door sensor", self.page().split("<details")[0])
+
+    def test_pictures_of_the_work_are_not_with_a_question_about_something_else(self):
+        oven, shelf = self.file("oven.png"), self.file("shelf.png")
+        shown = [owner("go"), says(f"The [oven]({oven}) and the [shelf]({shelf}) as they are."), *works()]
+        self.assertFalse(self.look(*shown, asks(ASK_PRICES)).get("page"))
+        for question, there in (("Which look should the shop get?", [oven, shelf]), (f"Is the order in shelf.png right? {ASK_PRICES}", [shelf])):
+            self.s.write("questions.json", [])
+            self.assertEqual([x["path"] for x in self.look(*shown, asks(question))["page"]["items"]], there)
+
+    def test_a_report_that_ended_its_turn_is_not_for_the_question_unless_it_asks(self):
+        def ended(words):
+            row = says(words)
+            row["message"]["stop_reason"] = "end_turn"
+            return row
+        about = PRICES + " The rye loaf at 4.50 and the wheat loaf at 3.20 stand on the list from Monday on."
+        for row, there in ((ended(about), False), (ended(about + " Shall I print it?"), True), (says(about), True)):
+            self.s.write("questions.json", [])
+            self.assertEqual(bool(self.look(owner("go"), row, asks(ASK_PRICES)).get("page")), there)
+
+    def test_a_picture_is_there_once_and_a_wide_one_has_the_room(self):
+        png = b"\x89PNG\r\n\x1a\n" + bytes(8) + (1400).to_bytes(4) + (700).to_bytes(4)
+        one, same, tall = self.file("one.png", png), self.file("same.png", png), self.file("tall.png", b"PNG")
+        q = self.look(owner("go"), says(f"[One]({one}), [the same]({same}) and [tall]({tall})."), asks("Which look, as in my message above? one.png, same.png or tall.png"))
+        self.assertEqual((q["page"]["pictures"], self.page().count("<figure class=wide>"), self.page().count("<figure")), (2, 1, 2))
+        self.assertIn("stands below", self.page())
+
+    def test_a_question_for_a_session_has_the_message_the_assistant_quoted_and_no_older_question(self):
+        self.state(needs="which bread to bake")
+        old, asked = says(PRICES + " Shall I print the new list?"), says("All is ready. Tell me which of the two you want on the sign over the door, the gold one or the plain one?")
+        rows = [owner("go"), old, *(x for m in NOTES for x in (says(m), *works())), asked]
+        self.look(*rows)
+        with open(self.s.path("show.json"), "w") as f:
+            json.dump([{"session": "cart", "path": self.file("sign.png"), "caption": "Both signs"}], f)
+        self.asks("question", "New sign and rye loaf price as pictured?", "--from", "cart", "--says", "which of the two you want on the sign", "--show", self.s.path("show.json"), "--options", "Gold|Plain", "--kind", "look")
+        self.look(*rows)
+        top = self.page().split("<details")[0]
+        self.assertIn("the gold one or the plain one?", top)
+        self.assertEqual(top.count("<div class=msg>"), 1)
+        self.assertNotIn("Flour went up", top)
+        self.assertEqual(self.q()["page"]["pictures"], 1)
+
+    def test_what_isnt_on_the_page_can_still_get_there_when_its_file_is_gone(self):
+        oven, notes = self.file("oven.png"), self.file("prices.md", b"| Rye | 4 |")
+        self.look(owner("go"), says(f"The [oven]({oven}) as it is now, before the repair, and the [prices]({notes})."), *works(), says(PRICES), asks(ASK_PRICES))
+        self.assertEqual(self.q()["page"]["pictures"], 0)
+        with open(self.s.path("text.json"), "w") as f:
+            json.dump([{"session": "cart", "path": notes, "caption": "Prices"}], f)
+        self.asks("show-with", "Q1", self.s.path("text.json"))
+        self.assertIn("prices (prices.md)", self.page().split("class=rest")[0])
+        os.remove(oven)
+        self.asks("show-with", "Q1", "--says", "as it is now, before the repair")
+        self.assertEqual(self.q()["page"]["pictures"], 1)
+        self.assertNotIn("ot here", self.page())
+
+    def test_the_assistant_hears_that_pictures_were_left_out(self):
+        self.look(owner("go"), says(f"The [oven]({self.file('oven.png')})."), asks("As in my message above: " + ASK_PRICES), )
+        self.assertTrue(any("POINTS AT A MESSAGE" in e["text"] for e in self.s.lines("events.jsonl")))
+        self.look(owner("go"), says(f"The [oven]({self.file('oven.png')})."), asks(ASK_PRICES, "t2"))
+        self.assertTrue(any("none is with it" in e["text"] for e in self.s.lines("events.jsonl")))
+        self.assertEqual(look.no_paths("Keep /a/old/home.png or take /a/new/home.png?"), "Keep old/home.png or take new/home.png?")
+
+    def test_a_question_names_its_files_without_their_folders(self):
+        shelf = self.file("shelf.png")
+        self.look(owner("go"), says(f"[Shelf]({shelf})"), asks(f"Build it as in {shelf}, or as in [the drawing]({shelf})? See https://example.com/a/b.png."))
+        self.assertIn("Build it as in shelf.png, or as in the drawing?", re.sub("<[^>]+>", "", self.page()))
+        self.assertIn('href="https://example.com/a/b.png"', self.page())
+        self.assertNotIn(self.repo, self.page().split("<ol")[0])
+
     def test_an_answer_in_a_dialog_is_the_owners_word_too_and_a_closed_dialog_is_not(self):
         shut = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t0", "is_error": True, "content": "closed"}]}}
-        page = self.page(self.look(owner("go"), says("Before the first."), asks("First?", "t1"), answers("First?", "t1"), says("After the first."), asks("Second?", "t0"), shut, says("Once more."), asks("Third?", "t2")))
+        page = self.page(self.look(owner("go"), says("Before the first."), asks("First?", "t1"), answers("First?", "t1"), says("After the first."), asks("Second?", "t0"), shut, says(PRICES), asks("Third?", "t2")))
         self.assertNotIn("Before the first.", page)
-        self.assertLess(page.index("After the first."), page.index("Once more."))
+        self.assertLess(page.index("Rye loaf"), page.index("After the first."))
 
     def test_it_is_found_behind_a_long_stretch_of_work_and_a_conversation_cut_down(self):
         noise = {"type": "x", "pad": "." * 50_000}
         page = self.page(self.look(owner("show me ten"), says(ANSWERS), *[noise] * 30, {"type": "user", "isCompactSummary": True, "message": {"content": "This session is being continued"}}, says("I ask now."), asks()))
         self.assertIn("Order 1.", page)
 
-    def test_a_long_story_is_folded_and_a_very_long_one_begins_later(self):
+    def test_a_long_story_is_folded_and_of_a_very_long_one_the_oldest_is_only_counted(self):
         page = self.page(self.look(owner("go"), *(says(f"Step {n}. {'word ' * 100}") for n in range(60)), says(ANSWERS), asks()))
         fold = re.search(r"<details.*?</details>", page, re.S).group()
         self.assertIn("Step 0.", fold)
@@ -123,7 +250,7 @@ class Said(unittest.TestCase):
         page = self.page(self.q(-1))
         self.assertNotIn("Step 0.", page)
         self.assertIn("Order 1.", page)
-        self.assertRegex(page, r"\d+ earlier messages")
+        self.assertRegex(page, r"\d+ earlier ones are only in its session")
 
     def test_pictures_and_files_it_named_come_along(self):
         picture, notes = self.file("bread.png"), self.file("prices.md", b"| Bread | Price |\n|---|---|\n| Rye | 4 |\n")
@@ -202,7 +329,7 @@ class Said(unittest.TestCase):
         self.asks("show-with", "Q1", "--links", "https://github.com/o/shop/issues/7")
         self.assertNotIn("what was said", words())
         self.assertIn("Open its link", words())
-        self.look(owner("ask me"), says("Here is why."), asks())
+        self.look(owner("ask me"), says(ANSWERS), asks())
         self.assertIn("Read what was said", words())
         self.assertIn("issues/7", self.page())
 
@@ -223,7 +350,7 @@ class Said(unittest.TestCase):
         odd = [{"type": "assistant", "message": {"content": content}} for content in ([{"type": "text", "text": None}, "x", None], [{"type": "tool_use", "name": "AskUserQuestion", "id": "o", "input": {"questions": None}}], "text")]
         odd += [{"type": "assistant", "message": "text"}, ["assistant", "text"], {"type": "user", "toolUseResult": {"answers": {"a": "b"}}, "message": {"content": [{"type": "tool_result", "tool_use_id": "o"}]}}]
         twice = says("Twice.", uuid="u")
-        page = self.page(self.look(*odd, *[{"type": "x", "pad": "." * 50_000}] * 12, owner("go"), twice, twice, says("Here \ud800 it is."), asks()))
+        page = self.page(self.look(*odd, *[{"type": "x", "pad": "." * 50_000}] * 12, owner("go"), twice, twice, says("Here \ud800 it is. " + ANSWERS), asks()))
         self.assertEqual(page.count("Twice."), 1)
         self.assertIn("it is.", page)
 
@@ -244,7 +371,7 @@ class Said(unittest.TestCase):
     def test_the_phone_gets_it_too_and_loses_the_oldest_first(self):
         self.look(owner("go"), says("The first."), *works(), says(ANSWERS), asks())
         detail = board.question(self.q(), None)["detail"]
-        self.assertTrue(detail.startswith("The first.") and detail.endswith(ANSWERS), detail[:80])
+        self.assertEqual(detail, ANSWERS)
         made = {"questions": [{"from": {"name": "cart"}, "detail": f"{'old ' * 20_000}newest {n}"} for n in range(5)] + [{"from": None, "detail": "In Terminal" + "x" * 90_000}]}
         cut = json.loads(board.fit(made))["questions"]
         self.assertTrue(all(q["detail"].startswith("…") and q["detail"].endswith(f"newest {n}") for n, q in enumerate(cut[:5])))

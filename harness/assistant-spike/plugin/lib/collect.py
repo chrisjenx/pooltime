@@ -3,7 +3,8 @@ import calendar, concurrent.futures, fcntl, json, os, queue, re, signal, subproc
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import board, fleet, prs, steps  # noqa: E402
-from store import FREED, GONE, LONG, Store, now, speaks_of_pictures, their_words  # noqa: E402
+from belongs import points_back  # noqa: E402
+from store import FREED, GONE, LONG, Store, belonging, now, speaks_of_pictures, their_words  # noqa: E402
 
 EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
 STEERED = 3600  # how long one started for the owner to steer may wait for their first word
@@ -238,6 +239,13 @@ class Collector:
             return f". It showed no pictures, so the owner gets those of {seen['from']}. Not the right ones? `asks show-with {qid} FILE`"
         if q and "items" in seen and not seen["items"] and speaks_of_pictures(q):
             return f". IT SPEAKS OF PICTURES AND NONE CAME WITH IT: the owner can't see them. Find them now (`sessions pictures \"{q['who']}\"`) and give them: `asks show-with {qid} FILE`"
+        from look import shows
+        there = shows(q) if q else []
+        if q and "said" in seen and points_back(q) and not there and not belonging(q):
+            return (f". IT POINTS AT A MESSAGE BEFORE IT, AND NONE WAS FOUND: `asks said {qid}` has what it wrote. Give the owner the right one, `asks show-with {qid} --says \"words of it\"`, "
+                    f"or say in two sentences what they need to know: `asks show-with {qid} --context \"…\"`")
+        if q and not there and any(not x.get("looked") for x in seen.get("items") or []):
+            return f". Its session showed {len(seen['items'])} pictures, but not for this by its words, so none is with it. Should one be? `asks show-with {qid} FILE`"
         return ""
 
     def said_before(self, s, qid):

@@ -27,7 +27,10 @@ asks question TEXT --show FILE or --links URL,.. [--options "A|B|C"] [--pick 1] 
                         FILE: [{"session","path","caption","said"?}], from `sessions pictures NAME`: what they need to see to answer.
                         Nothing to see at all: --nothing-to-see WHY. A session only wants to know: --from NAME; needs it their own yes, it asks itself
                         A choice of look it only asked in its chat: --from NAME --says "where it wrote that, word for word"
-asks show-with Q [FILE] [--links URL,..]      gives a question more links, or pictures in place of those you gave; what its session said stays
+asks show-with Q [FILE] [--links URL,..]      gives a question more links, or pictures in place of those you gave
+                        Its page has the question, its pictures and the one message its session wrote for it, chosen by a rule. The wrong one, or none?
+                        --says "words of the right one" (or none), or --context "two sentences of yours that let the owner understand it"
+asks said Q                 what its session wrote before it, and which of it is on the page
    for both: --kind WORD   what sort of decision it is (look, wording, merge, where-to-run …), the same word each time: your picks are counted by it
    Something to run themselves: --command FILE (or the Q that had it) [--on "your laptop"]: shown whole, with a button that copies it.
    An option that ends in … ("It gave an error…") waits for their words after it. No --pick on "did it work?".
@@ -247,7 +250,13 @@ def main():
         os.chmod(store.path(f"checks/{plain[0]}"), 0o700)
     elif command == "show-with":
         from look import attach
-        print("\n".join(attach(store, plain[0], file() if len(plain) > 1 else [], links=named.get("links", "").split(","))) or "The owner sees it with the question.")
+        print("\n".join(attach(store, plain[0], file() if len(plain) > 1 else [], links=named.get("links", "").split(","), says=named.get("says"), context=named.get("context"))) or "The owner sees it with the question.")
+    elif command == "said":
+        from look import one
+        from store import belonging, said_with
+        q = one(store, plain[0])[1]
+        its = belonging(q)
+        print("\n".join(f"{'ON THE PAGE ' if m in its else ''}{len(m['text'])} characters: {' '.join(m['text'].split())[:160]}" for m in said_with(q)) or f"{q['who']} wrote nothing before it.")
     elif command == "question":
         items = []
         if len(plain[0]) > 140:
@@ -282,7 +291,8 @@ def main():
             raise Refused("Say what sort of decision it is: --kind look, wording, merge, where-to-run … The same word for the same sort, so that your picks can be counted. "
                           f"Used so far: {', '.join(sorted(k for k in store.learned())) or 'none'}.")
         qid, new = store.ask(plain[0], [o.strip() for o in named.get("options", "").split("|") if o.strip()], pick,
-                             named.get("why", ""), named.get("for", "").upper() or None, who=who, key=key, more={"kind": named["kind"].lower(), "about_it": None, **({"command": command} if command else {})})
+                             named.get("why", ""), named.get("for", "").upper() or None, who=who, key=key, more={"kind": named["kind"].lower(), "about_it": None, **({"command": command} if command else {}),
+                                                                                                                                                              **({"gave": {"items": [], "links": [], "says": squash(named["says"])}} if who != "assistant" and named.get("says") else {})})
         print(qid, "" if new else "is asked already")
         if new and (items or named.get("links")):
             from look import attach

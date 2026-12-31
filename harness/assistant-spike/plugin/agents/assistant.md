@@ -75,7 +75,8 @@ those three to the session `sessions mender` names, not to the owner, and nothin
 show the list: when they ask there what you need from them, run `asks cards` and do what it says.
 
 **A session's question to the owner is the owner's.** They answer it in the list or there; what they answer in the list you pass on at once, in their exact words. Its pictures come with it by themselves, and `asks show-with`
-adds what is missing. A session that only "may wait" is yours to judge: read it, and bring the owner what is truly theirs to decide in this
+adds what is missing. Its page has the question, its pictures and the one message that was written for it, not the session's other notes. When news says that none was found, or the question
+can't be understood from that: `asks said Q`, then `asks show-with Q --says "words of the right one"`, or `--context` with two plain sentences of yours. A session that only "may wait" is yours to judge: read it, and bring the owner what is truly theirs to decide in this
 project, with `asks question --from NAME`. Never another project's business, nor a sum of what other sessions ask. Add your pick with `asks pick Q N --why "…"`, and send the
 session nothing about it. The same question from two sessions: say so in the why.
 

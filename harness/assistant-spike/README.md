@@ -25,6 +25,10 @@ Throwaway. See `docs/superpowers/plans/2026-12-27-assistant-sessions-experiment.
   machine's clock (`night` in `settings.json`, `[22, 8]`; `[]` is none), but for a time of the clock the assistant gave.
 - Open pull requests that stand still for a day with no session on them come up in `sessions next`, and again after four days (`lib/prs.py`). GitHub is asked once an hour,
   with one call per project. `prs.json` has when, what was told, and what the assistant left on purpose (`sessions leave-pr N "why"`, until it moves).
-- The page of a question (`lib/look.py`) begins with what its session said since the owner's last word (typed, or an answer in a dialog), from its conversation
-  (`before_asking` in `lib/remote_read.py`), kept in `about_it.said`. What the assistant adds with `asks show-with` is apart in `gave`: its links add up, its pictures replace those given before, the text stays.
-  A page is made again whenever one of the two changes. More than 40,000 characters: the oldest messages are only counted.
+- The page of a question (`lib/look.py`) has the question first, with its pictures, then only what belongs to it: at most one message of its session, whole. All it said since the owner's last word
+  (typed, or an answer in a dialog) comes from its conversation (`before_asking` in `lib/remote_read.py`) and is kept in `about_it.said`; more than 40,000 characters: the oldest messages are only counted.
+  `lib/belongs.py` chooses: long or laid out, and about the same things as the question by its words; the last one, or one that itself asks the owner; one that ended its turn without a question is a report
+  and doesn't count. None is an answer too. The other notes are behind one
+  folded line at the end of a page that is there anyway. The pane, the phone's list and `board.json` go by the same choice (`belonging` in `lib/store.py`).
+- What the assistant adds with `asks show-with` is apart in `gave`: links add up, pictures replace those given before, `--says` names the message that belongs (or `none`), `--context` is its own two sentences.
+  A page is made again whenever one of these changes. After a change to the choice or the layout, raise `MADE` in `lib/look.py`: the questions that wait get new pages.

@@ -17,8 +17,10 @@ def tidy(text):
 
 def asking(text):
     """Where the sentence that asks stands, (start, end): the last one with a `?`, before one within a point. None that asks: a short text of one line is it."""
+    # A question in quotes or brackets is only told of. A quote opens before a word: 13'5" has none.
+    plain = re.sub(r"\([^()\n]*\)|(?<![^\s(\[])[\"“][^\"”\n]+[\"”](?!\w)", lambda x: re.sub("[.!?]", "_", x[0]), text)
     found, at = [], 0
-    for one in text.split("\n"):
+    for one in (plain if "?" in plain else text).split("\n"):
         point = POINT.match(one)
         start = point.end() if point else 0
         for end in re.finditer(r"[.!?][\"')\]]*(?=\s|$)", one):

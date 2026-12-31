@@ -1,6 +1,8 @@
 """The list of what the owner asked for: plain files in one folder, one per project."""
 import concurrent.futures, contextlib, fcntl, hashlib, json, os, re, subprocess, tempfile, time
 
+from belongs import chosen
+
 DONE_FOR = 24 * 3600
 QUIET = 4 * 3600
 UNSORTED_AMBER = 600
@@ -91,8 +93,11 @@ def speaks_of_pictures(q):
     return bool(re.search(r"\b(pictures?|screenshots?|mock-?ups?|mocks?|drawings?|drawn|images?|shown above|as shown)\b", q["text"], re.I))
 
 
+NONE = "none"
+
+
 def gave(q):
-    """What the assistant added to a question: {"items", "links"}. A page from before that was kept apart has it: its pictures, where they aren't just those of the session."""
+    """What the assistant added to a question: {"items", "links", "says"?: words of the message that belongs to it, "context"?: its own sentences}. A page from before that was kept apart has it: its pictures, where they aren't just those of the session."""
     if q.get("gave"):
         return q["gave"]
     seen = lambda items: sorted((x["path"], x.get("caption") or "", x.get("said") or "") for x in items or [])  # noqa: E731
@@ -106,7 +111,7 @@ def hears(q, seen, later=False):
     said, before = (seen or {}).get("said"), had.get("said")
     if said == before or not said and not ((seen or {}).get("read") and had.get("wrote")):
         return False
-    if later and before and before[-1] not in said:
+    if later and before and before[-1]["text"] not in [m["text"] for m in said]:
         return False  # it speaks of something else by now: no dialog tells what stood before this question
     q["gave"] = gave(q)  # told by what it had before
     q["about_it"] = {**seen, **({} if seen["items"] else {k: had[k] for k in ("items", "from") if k in had})}
@@ -115,9 +120,22 @@ def hears(q, seen, later=False):
 
 
 def said_with(q):
-    """What its session said before the question: [{at, text}]."""
+    """All its session said before the question: [{at, text}]. Most of it are notes on its work."""
     about = q.get("about_it") or {}
     return about.get("said") or ([{"at": None, "text": about["wrote"]}] if about.get("wrote") else [])
+
+
+def belonging(q):
+    """What of it belongs to the question: what the assistant said it is, else what the rule finds. Nothing is an answer too."""
+    says = gave(q).get("says")
+    if says == NONE:
+        return []
+    return [m for m in said_with(q) if says and says in squash(m["text"])][-1:] or chosen(said_with(q), q)
+
+
+def to_read(q):
+    """What the owner reads with a question: the assistant's own sentences on it, and what its session wrote for it."""
+    return bool(gave(q).get("context") or belonging(q))
 
 
 class Store:

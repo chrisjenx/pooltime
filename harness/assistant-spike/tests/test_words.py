@@ -6,6 +6,12 @@ from words import Page, asking, question, rows, tidy, width  # noqa: E402
 
 
 class Words(unittest.TestCase):
+    def test_a_question_that_is_only_quoted_is_not_the_one_that_asks(self):
+        text = 'Is the tone right? (Two of them: "Sorry. Which shop was it?") The first begins: "Hello."'
+        self.assertEqual(text[slice(*asking(text))], "Is the tone right?")
+        text = 'May a 13\'5" rig pass (4 m, is it?), as "it fits"?'
+        self.assertEqual(text[slice(*asking(text))], text)
+
     def test_what_it_asks(self):
         for said, asks in (("Merge it? It is small.", "Merge it?"), ("Two ways.\n1. Fast\n2. Slow\n\nWhich one?", "Which one?"), ("Send it, with 4 problems in 1.2?\n\n1. Frozen. Why?\n2. Slow",
                            "Send it, with 4 problems in 1.2?"), ("See https://a.b/c?d=1 first. All right?", "All right?"), ("Say yes.", "Say yes."), ("One\nTwo", ""), ("", "")):

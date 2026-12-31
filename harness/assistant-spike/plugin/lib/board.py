@@ -2,7 +2,7 @@
 say a second time that a session needs the owner when its question is on this list."""
 import json, os, re, tempfile, time
 
-from store import dialog_id, said_with  # noqa: E402
+from store import belonging, dialog_id, gave  # noqa: E402
 
 MOST = 200 << 10  # the reader takes 256 KiB
 NEEDS = 300  # characters of a session's `needs` that its key keeps
@@ -22,8 +22,7 @@ def question(q, answer):
     page = q.get("page") or {}
     pictures = [{k: v for k, v in p.items() if k in ("path", "caption", "said") and v} for p in page.get("shown") or []]
     sid = (q.get("key") or "").split(":")[0]
-    more = (q.get("about_it") or {}).get("more")
-    wrote = (f"*{more} earlier messages are only in its session.*\n\n" if more else "") + "\n\n".join(m["text"] for m in said_with(q))
+    wrote = "\n\n".join([x for x in [gave(q).get("context")] if x] + [m["text"] for m in belonging(q)])  # not its notes on its work
     return {"id": q["id"], "text": q["text"], "detail": to_run(q) + (q.get("detail") or wrote), "why": q.get("why") or "", "at": q["at"],
             "from": {"name": q["who"], "session": sid} if q["who"] != "assistant" else None,
             "prepared": q["who"] == "assistant" or bool(q.get("pick")), "state": "kept" if answer else "open", "answer": answer,
