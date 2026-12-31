@@ -43,10 +43,29 @@ pub struct Ask {
     pub who: String,
     pub project: String,
     pub machine: String,
+    /// Who wrote what stands before the question and suggests an answer, if that is another session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<By>,
     /// What was said before the question (Markdown).
     pub wrote: String,
+    /// What the owner is to run in Terminal, as it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<Run>,
     pub pictures: Vec<Look>,
     pub questions: Vec<One>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct By {
+    pub who: String,
+    pub project: String,
+    pub machine: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Run {
+    pub on: String,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -139,6 +158,7 @@ pub struct Picture {
 
 const FOR_GOOD: &str = "This can't be undone.";
 const NO_HOOK: &str = "Its session takes no answer from here right now.";
+const ONLY_THERE: &str = "It has more to it than this page can show: answer it in its session.";
 
 /// `text` with a mark for each character that doesn't show or turns the text around.
 pub fn visible(text: &str) -> String {
@@ -154,6 +174,10 @@ pub fn visible(text: &str) -> String {
 fn session<'a>(snap: &'a Snapshot, id: &str) -> Option<&'a FleetSession> {
     let here = snap.sessions.iter().find(|s| s.info.is(id));
     here.or_else(|| snap.offline_sessions.iter().find(|s| s.info.is(id)))
+}
+
+fn has_board(snap: &Snapshot, id: &str) -> bool {
+    session(snap, id).is_some_and(|s| s.info.board.is_some())
 }
 
 fn of_session(s: &FleetSession) -> Ask {
@@ -193,11 +217,22 @@ impl Loaded {
             from.push(its);
         }
         let mut hash = sha2::Sha256::new();
-        // The port of a link may change, and is nothing that is asked.
-        let looks: Vec<_> = ask.pictures.iter().map(|p| &p.caption).collect();
-        let all = json!([ask.who, ask.wrote, looks, ask.questions]);
+        // The port of a link may change, and so may the machine of a session that moves: neither is
+        // anything that is asked.
+        let looks = ask.pictures.iter().zip(&from);
+        let looks: Vec<_> = looks
+            .map(|(p, f)| (&p.caption, f.as_ref().map(|(_, s, path)| (s, path))))
+            .collect();
+        let by = ask.by.as_ref().map(|b| &b.who);
+        let all = json!([ask.who, by, ask.wrote, ask.run, looks, ask.questions]);
         hash.update(all.to_string());
-        hash.update(format!("{to:?}"));
+        hash.update(match &to {
+            // A dialog may get its real id meanwhile. Another one with the same words is over by its id.
+            To::Dialog {
+                session, questions, ..
+            } => format!("{session:?} {questions:?}"),
+            to => format!("{to:?}"),
+        });
         ask.version = hex::encode(hash.finalize());
         Loaded {
             machine: ask.machine.clone(),
@@ -244,8 +279,9 @@ pub async fn read(client: &Client, links: &Links, of: &mut Of) -> anyhow::Result
             dialog,
             of: board,
         } => {
-            let its = match &board {
-                Some((s, id)) => board_question(client, &snap, s, Some(id)).await.ok(),
+            // One that can't be read just now is no board that is gone.
+            let its = match board.as_ref().filter(|(s, _)| has_board(&snap, s)) {
+                Some((s, id)) => Some(board_question(client, &snap, s, Some(id)).await?),
                 None => None,
             };
             let on_board = its.and_then(|(b, q)| Some((b, q?)));
@@ -264,7 +300,9 @@ pub async fn read(client: &Client, links: &Links, of: &mut Of) -> anyhow::Result
                 return Ok(Read::Over("It is not on the list any more.".into()));
             };
             // From here on it is this one, whatever comes up before it.
-            let id = q.id.clone().unwrap_or_default();
+            let Some(id) = q.id.clone() else {
+                return Ok(on_board(links, &snap, board, q));
+            };
             *of = Of::Board {
                 session: s.clone(),
                 id: Some(id.clone()),
@@ -329,11 +367,10 @@ async fn list_question(
     ask.project = visible(&read.project);
     ask.wrote = visible(&q.detail);
     if let Some(run) = &q.run {
-        ask.wrote += &format!(
-            "\n\nIn Terminal, on {}:\n\n```\n{}\n```",
-            visible(&run.on),
-            visible(&run.text)
-        );
+        ask.run = Some(Run {
+            on: visible(&run.on),
+            text: visible(&run.text),
+        });
     }
     let option = |o: &crate::fleet::list::Choice| Choice {
         label: visible(&o.label),
@@ -398,6 +435,15 @@ async fn dialog_question(
         }
     }
     let mut ask = of_session(s);
+    let boards = on_board.as_ref().and_then(|(b, _)| session(snap, &b.at.1));
+    ask.by = boards.map(|b| {
+        let b = of_session(b);
+        By {
+            who: b.who,
+            project: b.project,
+            machine: b.machine,
+        }
+    });
     // A board has what belongs to its question; else the session's machine says it.
     let known = s.info.question.clone().filter(|q| q.tool_use_id == id);
     let (questions, pictures) = match (&on_board, known) {
@@ -456,8 +502,8 @@ async fn dialog_question(
     let asks = page::Asks::new(asker, questions.clone(), true);
     let machine = snap.machines.iter().find(|m| m.name == s.machine);
     let can = |all: &[String], c: &str| all.iter().any(|x| x == c);
-    let able = can(&snap.server_capabilities, server_capability::REPLY_AS_SHOWN)
-        && machine.is_some_and(|m| can(&m.capabilities, capability::SHOWN_ANSWERS));
+    let compares = can(&snap.server_capabilities, server_capability::REPLY_AS_SHOWN);
+    let able = machine.is_some_and(|m| can(&m.capabilities, capability::SHOWN_ANSWERS));
     let hook = s.info.dialog_hook.as_deref() == Some(&id);
     let to = To::Dialog {
         session: s.info.session_id.clone(),
@@ -467,9 +513,10 @@ async fn dialog_question(
     let it = Box::new(Loaded::new(ask, pictures, to, links));
     // One whose machine is away waits for that.
     let away = s.offline_since.is_some() || s.info.moving.is_some();
-    let read = match asks.takes() && (away || able && hook) {
-        true => Read::Open(it),
-        false => Read::OnlyThere(it, NO_HOOK.into()),
+    let read = match (asks.takes(), compares && (away || able && hook)) {
+        (false, _) => Read::OnlyThere(it, ONLY_THERE.into()),
+        (true, false) => Read::OnlyThere(it, NO_HOOK.into()),
+        (true, true) => Read::Open(it),
     };
     Ok((read, id))
 }

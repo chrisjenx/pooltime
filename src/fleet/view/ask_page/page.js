@@ -36,9 +36,10 @@ async function call(what, body, type) {
 
 // ---- what a session wrote: a little Markdown, as elements ----
 
-const INLINE = /(`+)([\s\S]+?)\1|\*\*(\S[\s\S]*?)\*\*|\[([^\]\n]+)\]\(<?([^\s)>]+)>?\)|(https?:\/\/[^\s<>"')\]]+)/;
+// Its parts are bounded, so no text takes long. What isn't drawn as what it says is left as it stands.
+const INLINE = /(`{1,3})([^`]+)\1|\*\*(\S[\s\S]*?)\*\*|\[([^\]\n]{1,300})\]\(<?([^\s)>]{1,2000})>?\)|(https?:\/\/[^\s<>"')\]]+)/;
 function link(to, text) {
-  if (!/^https?:\/\//i.test(to)) return el('span', {}, text);
+  if (!/^https?:\/\//i.test(to)) return el('span', {}, `${text} (${to})`);
   const a = el('a', { href: to, target: '_blank', rel: 'noopener noreferrer', referrerPolicy: 'no-referrer' }, text);
   return text === to ? a : el('span', {}, a, el('span', { className: 'dim' }, ` (${to})`)); // where it leads is always seen
 }
@@ -59,8 +60,9 @@ function markdown(text) {
   for (let i = 0; i < lines.length; ) {
     const l = lines[i];
     let m;
-    if ((m = /^\s*(```+|~~~+)/.exec(l))) {
-      const end = lines.findIndex((x, n) => n > i && x.trim().startsWith(m[1]));
+    if ((m = /^\s*(```+|~~~+)\s*([\w+#.-]*)\s*$/.exec(l))) {
+      const end = lines.findIndex((x, n) => n > i && x.trim() === m[1]);
+      if (m[2]) out.push(el('p', { className: 'dim' }, m[2]));
       out.push(el('pre', {}, lines.slice(i + 1, end < 0 ? undefined : end).join('\n')));
       i = end < 0 ? lines.length : end + 1;
     } else if ((m = /^#{1,6}\s+(.*)/.exec(l))) {
@@ -73,11 +75,12 @@ function markdown(text) {
       out.push(el('div', { className: 'table' }, el('table', {}, rows)));
     } else if ((m = /^\s*(?:[-*+]|(\d{1,4})[.)])\s+/.exec(l))) {
       const list = m[1] ? el('ol', { start: +m[1] }) : el('ul');
-      const same = m[1] ? /^\s*\d{1,4}[.)]\s+/ : /^\s*[-*+]\s+/;
+      const same = m[1] ? /^\s*(\d{1,4})[.)]\s+/ : /^\s*[-*+]\s+/;
       while (i < lines.length && same.test(lines[i])) {
+        const n = +same.exec(lines[i])[1];
         let item = lines[i++].replace(same, '');
         while (i < lines.length && /^\s+\S/.test(lines[i]) && !same.test(lines[i])) item += ' ' + lines[i++].trim();
-        list.append(el('li', {}, inline(item)));
+        list.append(el('li', n ? { value: n } : {}, inline(item)));
       }
       out.push(list);
     } else if (!l.trim()) {
@@ -102,6 +105,7 @@ function enlarge(img) {
 function picture(p, n) {
   const img = el('img', { alt: p.caption || `Picture ${n + 1}` });
   img.addEventListener('click', () => enlarge(img));
+  if (p.link?.startsWith('https://')) return el('figure', {}, el('figcaption', {}, p.caption), link(p.link, p.link));
   if (p.link) return el('figure', {}, el('figcaption', {}, p.caption), el('a', { href: p.link, target: '_blank', rel: 'noopener noreferrer', referrerPolicy: 'no-referrer' }, 'Open the file'));
   const it = el('figure', {}, el('figcaption', {}, p.caption), img);
   call('shown', { n }).then(r => r.blob()).then(b => (img.src = URL.createObjectURL(b)))
@@ -109,6 +113,7 @@ function picture(p, n) {
   return it;
 }
 
+const where = x => [x.project, x.machine].filter(Boolean).map(x => el('span', {}, ` · ${x}`));
 function wrote() {
   // The end of a long text is what stands nearest to the question: the rest is a press away.
   const text = el('div', { className: 'text' }, el('div', {}, markdown(ask.wrote ?? '')));
@@ -116,8 +121,9 @@ function wrote() {
   requestAnimationFrame(() => {
     if (text.scrollHeight > 520) { text.classList.add('long'); all.hidden = false; }
   });
-  const where = [ask.project, ask.machine].filter(Boolean).map(x => el('span', {}, ` · ${x}`));
-  return el('section', { className: 'wrote' }, el('p', { className: 'dim from' }, 'From ', el('b', {}, ask.who), where), all, text,
+  const by = ask.by ?? ask;
+  return el('section', { className: 'wrote' }, el('p', { className: 'dim from' }, 'From ', el('b', {}, by.who), where(by)), all, text,
+    ask.run ? [el('p', {}, `In Terminal, on ${ask.run.on}:`), el('pre', {}, ask.run.text)] : null,
     ask.pictures.length ? el('div', { className: 'pics' }, ask.pictures.map(picture)) : null);
 }
 
@@ -136,7 +142,7 @@ function one(q, i) {
     });
     box.append(el('label', { className: 'option', on: { pointerdown: () => (was = input.checked) } }, input,
       el('span', {}, el('b', {}, o.label), o.text ? el('span', { className: 'dim' }, o.text) : null,
-        q.pick === n + 1 ? el('span', { className: 'pick' }, q.why ? `Suggested: ${q.why}` : 'Suggested') : null)));
+        q.pick === n + 1 ? el('span', { className: 'pick' }, (ask.by ? `Suggested by ${ask.by.who}` : 'Suggested') + (q.why ? `: ${q.why}` : '')) : null)));
     return input;
   });
   const words = el('textarea', { value: g.words, ariaLabel: 'Your own words' });
@@ -153,7 +159,7 @@ function one(q, i) {
   const thumbs = () => {
     added.hidden = !g.pictures.length;
     added.replaceChildren(...g.pictures.map(p => el('span', {}, el('img', { src: p.url, alt: p.file.name, on: { click: e => enlarge(e.target) } }),
-      el('button', { type: 'button', ariaLabel: 'Remove this picture', on: { click: () => { g.pictures = g.pictures.filter(x => x !== p); thumbs(); changed(); } } }, '×'))));
+      el('button', { type: 'button', ariaLabel: 'Remove this picture', on: { click: () => { g.pictures = g.pictures.filter(x => x !== p); drop([p]); thumbs(); changed(); } } }, '×'))));
   };
   function add(files) {
     let why = '';
@@ -177,6 +183,8 @@ function one(q, i) {
   g.own = own;
   return box;
 }
+// The view has those that were on their way once: they no longer count there.
+const drop = all => all.filter(p => p.id).forEach(p => call('drop', { id: p.id }).catch(() => {}));
 // Pictures count wherever they are pasted or dropped, and a file never opens in the page's place.
 const target = e => given.find(g => g.own?.contains(e.target)) ?? given[0];
 addEventListener('dragover', e => e.preventDefault());
@@ -224,7 +232,8 @@ function draw(now) {
   if (state === 'held' && drawn === 'held') return void (main.querySelector('.left').textContent = `${now.left}`);
   if (state !== drawn) since = performance.now();
   drawn = state;
-  const asked = () => ask.questions.map(q => el('h1', {}, inline(q.text)));
+  // One that was over before it was shown is known by nothing but that.
+  const asked = () => (ask?.questions ?? []).map(q => el('h1', {}, inline(q.text)));
   const below = {
     open: () => {
       button = el('button', { type: 'button', className: 'send', on: { click: send } }, 'Send');
@@ -240,9 +249,11 @@ function draw(now) {
     over: () => [...asked(), card(given.some(full) ? 'over' : '', 'This question is over', el('p', {}, now.why ?? ''), ...kept())],
     gone: () => [...asked(), card('over', 'This page can no longer send', el('p', {}, 'Open the question again from pooltime view.'), ...kept())],
   }[state]();
-  main.replaceChildren(...(ask.wrote || ask.pictures.length ? [wrote()] : [el('p', { className: 'dim' }, `${ask.who} asks`)]), ...below);
+  const framed = ask && (ask.wrote || ask.run || ask.pictures.length);
+  const asks = ask && (!framed || ask.by) && el('p', { className: 'dim' }, `${ask.who} asks`, framed ? where(ask) : null);
+  main.replaceChildren(...[framed && wrote(), asks].filter(Boolean), ...below);
   if (state === 'open') changed(), (typed = 0);
-  document.title = ({ sent: '✓ ', over: '– ', gone: '– ' }[state] ?? '') + ask.questions[0].text;
+  document.title = ({ sent: '✓ ', over: '– ', gone: '– ' }[state] ?? '') + (ask?.questions[0].text ?? 'A question');
 }
 
 // ---- sending: only on a real press, and not on one that was meant for something else ----
@@ -256,15 +267,19 @@ async function send(e) {
   if (!e.isTrusted || drawn !== 'open' || button.disabled) return;
   if (soon()) return void (said.textContent = 'Not sent yet. Press Send again.');
   button.disabled = true;
+  // The question can change while its pictures are on their way: the press was for this one.
+  const { version } = ask, pressed = given;
   try {
     const all = [];
-    for (const g of given) {
+    for (const g of pressed) {
       for (const p of g.pictures) p.id ??= (await (await call('picture', p.file, p.file.type)).json()).id;
       all.push({ picked: [...g.picked], words: g.words, pictures: g.pictures.map(p => p.id) });
     }
-    take(await (await call('answer', { version: ask.version, answers: all })).json());
+    if (ask.version !== version || drawn !== 'open') return;
+    take(await (await call('answer', { version, answers: all })).json());
   } catch (err) {
     if (err.status === undefined || err.status === 403) return lost();
+    if (ask.version !== version || drawn !== 'open') return;
     button.disabled = false;
     said.textContent = err.message;
   }
@@ -286,10 +301,12 @@ function take(now) {
     // What was written stays, and what was picked where it still says the same.
     const same = (q, i) => ask?.questions[i]?.text === q.text;
     const picks = (q, i) => JSON.stringify(ask.questions[i].options) === JSON.stringify(q.options);
+    const before = given.flatMap(g => g.pictures);
     given = now.ask.questions.map((q, i) => (same(q, i) ? { ...given[i], picked: picks(q, i) ? given[i].picked : new Set() } : { picked: new Set(), words: '', pictures: [] }));
+    drop(before.filter(p => !given.some(g => g.pictures.includes(p))));
     const at = document.activeElement, field = [...main.querySelectorAll('textarea')].indexOf(at);
     const where = field >= 0 && [at.selectionStart, at.selectionEnd];
-    const before = ask, was = typed;
+    const first = !ask, was = typed;
     ask = now.ask;
     drawn = '';
     draw(now);
@@ -299,7 +316,7 @@ function take(now) {
       now?.focus({ preventScroll: true });
       now?.setSelectionRange(...where);
     }
-    if (before && drawn === 'open') said.textContent = 'The question changed: look at it again.';
+    if (!first && drawn === 'open') said.textContent = 'The question changed: look at it again.';
   } else draw(now);
   if (now.note && drawn === 'open') said.textContent = now.note;
 }

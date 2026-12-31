@@ -37,11 +37,11 @@ click is Claude Code's and opens the file as today; the key works there too.
    say where each landed: `[Image #1: .pooltime-uploads/answer-1.png]`. If one doesn't arrive, no answer goes, and all is tried again.
 4. The page says "sent" once the fleet server or the session took it.
 
-An option with words or pictures added goes everywhere as words that begin with the option: "Yes, but …" never counts as a plain yes.
+An option with words or pictures added goes everywhere as words that begin with the option: "Yes, but …" never counts as a plain yes. Where a dialog's question takes several, the picks stay picks and the words stand beside them.
 
 **A message to the board's session is made by the view** from what the owner saw: `Q29: `, the option or their words, and `(To the question: “…”)`. Its pictures go in the message itself. The number has to be
 letters and digits, at most 16; a question with another can't be answered here. Never the
-board's `send` or `own_words`, which could say something else. Which way an answer goes is settled when the page opens, and one that a dialog refuses never becomes a message.
+board's `send` or `own_words`, which could say something else. An answer goes the way that the question had when Send was pressed: where that changes the question is shown anew, and one that a dialog refuses never becomes a message.
 
 ## Why only the owner's own press sends
 
@@ -50,14 +50,14 @@ board's `send` or `own_words`, which could say something else. Which way an answ
 1. The owner's key press or click in the view writes the page as a file only their user can read, in pooltime's own folder, under a name that sessions are denied to read
    (`~/.pooltime/fleet/.page.tmp-….html`), and opens it. The process list and the browser's history show that name.
 2. The key in it is good for that one question and one page. When a second page comes with it, two had the file: the key ends, what is still held is taken back, and page and view say so.
-3. The file is deleted once the page is up. Where none comes up within a minute, the key ends and the file goes too; a view that starts deletes those that one left behind.
+3. The file is deleted once the page is up. Where none comes up within a minute, the key ends and the file goes too; a view that ends deletes those that didn't come up, and one that starts those that another left behind more than 5 minutes ago.
    The key is never in an address, a cookie or the browser's storage. After a reload the question is opened again from the view; the page warns before it is left with something written.
 4. The page asks for nothing and shows nothing when it is in a frame or was opened by another page. At the port, a browser's question before the call (`OPTIONS`), which can't carry the key,
    is told only that a file may send this one header.
 
 | Who might try | What stops it |
 |---|---|
-| a web page that guesses or knows the port, a form from elsewhere | it has no key, which goes in a header that no form can set. `Origin` has to be `null`, as a file's is; any website has its own name there |
+| a web page that guesses or knows the port, a form from elsewhere | it has no key, which goes in a header that no form can set. `Origin` has to be `null`, as a file's is; a website has its own name there, except in a sandboxed frame, which can tell that a view has the port and no more. The key is asked for before anything of a call is read |
 | DNS rebinding | `Host` has to be `127.0.0.1:<port>`; and it has no key |
 | a session's page on another port of `127.0.0.1` | the same; the key is no cookie, as those go to every port |
 | a page that steals a click (in a frame, or in a window under the pointer) | no website can frame or open a file, and a session's own file that does finds an empty page (4). And no press counts within 1.5 seconds after the page came up, came to the front, or changed |
@@ -67,9 +67,9 @@ board's `send` or `own_words`, which could say something else. Which way an answ
 | our own script | sends only on a real click or key (`isTrusted`) |
 
 **What a session wrote is set apart** in a frame of its own with the session's name, machine and project as the fleet knows them, not as a board says. Characters
-that don't show or turn text around are made visible. Links are `http(s)` only, shown whole, and don't tell where they were clicked.
+that don't show or turn text around are made visible. Links are `http(s)` only, shown whole, and don't tell where they were clicked. What can't be drawn as what it says is left as it stands, so nothing is dropped. Where a board stands for another session's dialog, the text and the suggestion have the name of the board's session.
 
-**What stays possible, said openly.** A program that runs as the owner's user can do what that user can: read `view.toml` or the page's file, or work their
+**What stays possible, said openly.** A picture is what it was when the page drew it: a session can write another one into the same file after that. A program that runs as the owner's user can do what that user can: read `view.toml` or the page's file, or work their
 browser by remote control. That is the limit [the owner's answers](2026-12-30-owner-answers-design.md) already have. Only a list's question can say that it can't be undone, and stays in the
 terminal for it. A dialog and a board have no such mark, so a merge or a delete that a session asks about is answered on the page like anything else.
 
@@ -88,7 +88,7 @@ a picture is on its way, or something was written in the last 10 minutes. While 
 ## Limits
 
 8 pictures of 10 MB each and 40 MB together, PNG, JPEG, GIF or WebP by their first bytes. They lie in the session's folder, as those from the phone do. A dialog with several questions is one page
-and one press, with an answer to each. One with previews is answered in its session. Logs have what became of an answer, never words, pictures, ticket or key.
+and one press, with an answer to each. One with previews is answered in its session. Nothing of an answer is logged.
 
 ## Ways not taken
 

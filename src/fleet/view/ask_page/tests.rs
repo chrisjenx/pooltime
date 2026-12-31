@@ -346,7 +346,10 @@ async fn nobody_without_the_key_or_from_elsewhere_sends_or_reads_anything() {
     let rebound = format!("shop.example:{}", t.port);
     let localhost = format!("localhost:{}", t.port);
     let tries = [
-        ("no key", with(KEY, None)),
+        (
+            "no key, as a sandboxed frame of any website",
+            with(KEY, None),
+        ),
         ("another key", with(KEY, Some(&"0".repeat(64)))),
         ("no page", with(WHO, None)),
         (
@@ -626,6 +629,8 @@ async fn a_boards_question_of_a_dialog_goes_straight_to_the_session_that_asked()
     let t = Tab::board(&f).await;
     let ask = &t.now().await["ask"];
     assert_eq!(ask["who"], "Shop: cards", "the fleet's name for it");
+    let by = json!({"who": "Shop", "project": "acme/shop", "machine": "mini-2"});
+    assert_eq!(ask["by"], by, "whose words stand before it");
     assert_eq!(
         (&ask["wrote"], &ask["questions"][0]["pick"]),
         (&json!("It is **built**."), &json!(1))
@@ -797,4 +802,112 @@ async fn a_dialogs_question_has_the_one_message_that_belongs_to_it() {
         link(1)
     );
     assert_eq!(link(2), Some("https://example.com/12"));
+}
+
+/// The script itself, in Node where there is one (as on every runner of the checks).
+#[test]
+fn the_script_sends_only_what_was_pressed() {
+    let file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/fleet/view/ask_page/page.test.mjs"
+    );
+    let Ok(out) = std::process::Command::new("node").arg(file).output() else {
+        assert!(std::env::var_os("CI").is_none(), "no node here");
+        return;
+    };
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+}
+
+/// Several questions are one answer, each with what was given to it.
+#[tokio::test]
+async fn a_dialog_of_several_questions_goes_as_one() {
+    let f = Fake::new();
+    let mut parts = one("Which parts?");
+    parts["multi_select"] = json!(true);
+    *f.dialog.lock().unwrap() = json!([one("Merge it?"), parts]);
+    let t = Tab::dialog(&f).await;
+    let version = t.version().await;
+    let half = json!({"version": version, "answers": [{"picked": [1]}]});
+    assert_eq!(t.call("answer", half).await.0, 400);
+    let (_, id) = t.send("picture", t.headers(), PNG).await;
+    let all = json!({"version": version, "answers": [{"picked": [1]},
+        {"picked": [1, 2], "words": "and the footer", "pictures": [id["id"]]}]});
+    assert_eq!(t.call("answer", all).await.0, 200);
+    t.comes_to("sent").await;
+    let (_, reply) = f.sent().pop().unwrap();
+    assert_eq!(reply["answers"][0]["picked"], json!(["Yes"]));
+    assert_eq!(reply["answers"][1]["picked"], json!(["Yes", "No"]));
+    let words = "and the footer\n[Image #1: .pooltime-uploads/answer-1.png]";
+    assert_eq!(reply["answers"][1]["words"], words);
+}
+
+#[tokio::test]
+async fn another_picture_under_the_same_name_is_another_question() {
+    let f = Fake::new();
+    *f.board.lock().unwrap() = board(q29());
+    let t = Tab::board(&f).await;
+    let version = t.version().await;
+    let mut other = q29();
+    other["pictures"][0]["path"] = json!("/w/other.png");
+    *f.board.lock().unwrap() = board(other);
+    t.later();
+    assert_ne!(t.version().await, version);
+}
+
+/// A board that can't be read for a moment is no other question.
+#[tokio::test]
+async fn a_board_that_fails_once_changes_nothing() {
+    let f = Fake::new();
+    let mut b = board(q29());
+    b["questions"][0]["from"] = json!({"session": "s-cards"});
+    b["covers"] = json!([{"session": "s-cards", "dialog": "toolu_1"}]);
+    *f.board.lock().unwrap() = b;
+    let t = Tab::board(&f).await;
+    let version = t.version().await;
+    *f.board.lock().unwrap() = json!("half a fi");
+    t.later();
+    let now = t.now().await;
+    assert_eq!(
+        (&now["state"], &now["ask"]["version"]),
+        (&json!("open"), &json!(version))
+    );
+}
+
+#[tokio::test]
+async fn a_board_question_without_a_number_can_be_read_and_stays() {
+    let f = Fake::new();
+    let mut q = q29();
+    q.as_object_mut().unwrap().remove("id");
+    *f.board.lock().unwrap() = board(q);
+    let (session, id) = ("s-lead".to_owned(), None);
+    let t = Tab::of(&f, Of::Board { session, id }).await;
+    for _ in 0..2 {
+        assert_eq!(t.now().await["state"], "terminal");
+        t.later();
+    }
+}
+
+/// A picture that was taken out makes room for another.
+#[tokio::test]
+async fn a_picture_that_was_taken_out_counts_no_more() {
+    let f = Fake::new();
+    let t = Tab::dialog(&f).await;
+    let mut last = Value::Null;
+    for _ in 0..2 * PICTURES {
+        last = t.send("picture", t.headers(), PNG).await.1;
+    }
+    assert_eq!(t.send("picture", t.headers(), PNG).await.0, 413);
+    assert_eq!(t.call("drop", json!({"id": last["id"]})).await.0, 204);
+    assert_eq!(t.send("picture", t.headers(), PNG).await.0, 200);
+}
+
+/// While its machine is away a dialog waits for it, but only where the server compares the words then.
+#[tokio::test]
+async fn a_dialog_whose_machine_is_away_needs_a_server_that_compares() {
+    let f = Fake::new();
+    f.session(0, "offline_since", json!(1));
+    assert_eq!(Tab::dialog(&f).await.now().await["state"], "open");
+    f.snapshot.lock().unwrap()["server_capabilities"] = json!(["uploads"]);
+    assert_eq!(Tab::dialog(&f).await.now().await["state"], "terminal");
 }

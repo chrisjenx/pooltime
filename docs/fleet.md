@@ -3471,8 +3471,8 @@ Linux) anywhere on the page or drop one, and press **Send** (`Cmd+Enter`). The s
 - It needs `pooltime view` open on the computer with the browser: the page can't send once the view ended.
 
 **Only your own press sends.** The page is a file that only your user can read, under `~/.pooltime/fleet` with a name that sessions are denied to read. It holds a
-key for this one question, and is deleted once it is shown. The view listens on a port of `127.0.0.1` that serves nothing and takes nothing without that key, or from any website.
-A second page with the same key ends it. After a reload, open the question again from the view. What a session wrote is only ever drawn as text. A program that runs as your
+key for this one question, and is deleted once it is shown. The view listens on a port of `127.0.0.1` that serves nothing and takes nothing without that key.
+A second page with the same key ends it. After a reload, open the question again from the view. What a session wrote is only ever drawn as text, under the name of the session that wrote it. A program that runs as your
 user can do what you can, here as in the terminal.
 
 Tried in Chrome, and in the engine of Safari. The reasons behind it are in [the design](superpowers/specs/2026-12-31-answer-on-page-design.md).

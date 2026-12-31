@@ -39,6 +39,18 @@ impl App {
     }
 }
 
+/// Tell the server that the owner began to answer `dialog`; whether it heard.
+pub(super) async fn tell(client: &Client, session: &str, dialog: &str) -> bool {
+    for n in 0..TRIES {
+        // An older server has no such route: it has nobody who closes a dialog either.
+        if client.begun(session, dialog).await.is_ok() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_secs(1 << n)).await;
+    }
+    false
+}
+
 impl Told {
     /// Those of `begun` that are new.
     fn new_of(&self, begun: Vec<Begun>) -> Vec<Begun> {
@@ -52,12 +64,8 @@ impl Told {
         for (session, dialog) in self.new_of(begun) {
             let (client, told) = (client.clone(), self.clone());
             rt.spawn(async move {
-                for n in 0..TRIES {
-                    // An older server has no such route: it has nobody who closes a dialog either.
-                    if client.begun(&session, &dialog).await.is_ok() {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_secs(1 << n)).await;
+                if tell(&client, &session, &dialog).await {
+                    return;
                 }
                 // Again with the next key.
                 let mut told = told.0.lock().unwrap_or_else(PoisonError::into_inner);

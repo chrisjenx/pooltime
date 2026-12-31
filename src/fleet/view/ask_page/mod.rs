@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::body::Body;
+use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
@@ -52,6 +52,8 @@ const EVERY: Duration = Duration::from_secs(2);
 /// A page in which something was written this lately is in use.
 const IN_USE: Duration = Duration::from_secs(600);
 /// The most pictures of one answer, the largest, and all together.
+/// How long what the page sends may take to arrive.
+const BODY: Duration = Duration::from_secs(30);
 const PICTURES: usize = 8;
 const LARGEST: usize = 10 << 20;
 const TOGETHER: usize = 40 << 20;
@@ -286,8 +288,12 @@ impl Pages {
         self.0.rt.spawn(async move {
             tokio::time::sleep(COMES_UP).await;
             if let Some(pages) = pages.upgrade().filter(|_| one.now().by.is_none()) {
-                Pages(pages).all().remove(&its);
+                let pages = Pages(pages);
+                pages.all().remove(&its);
                 let _ = std::fs::remove_file(&one.file);
+                (pages.0.say)(
+                    "The question's page never came up in your browser: open it again.".into(),
+                );
             }
         });
         Ok((key, file))
@@ -306,7 +312,6 @@ impl Pages {
     fn router(&self, port: u16) -> Router {
         Router::new()
             .fallback(call)
-            .layer(DefaultBodyLimit::max(LARGEST + 1024))
             .with_state((self.clone(), port))
     }
 
@@ -356,6 +361,10 @@ impl Pages {
             .ending
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.0.ends.notify_waiters();
+        // A page that didn't come up yet has nobody to call any more.
+        for p in self.all().values().filter(|p| p.now().by.is_none()) {
+            let _ = std::fs::remove_file(&p.file);
+        }
         let going = || self.all().values().any(|p| p.now().on_its_way());
         while going() {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -392,7 +401,7 @@ impl Pages {
     }
 
     /// Tell the server that the owner began to answer a dialog: no assistant closes it under them.
-    fn begun(&self, page: &Page) {
+    fn begun(&self, page: &Arc<Page>) {
         let mut n = page.now();
         let its = n.it.as_ref().and_then(|i| match &i.to {
             question::To::Dialog {
@@ -401,10 +410,12 @@ impl Pages {
             _ => None,
         });
         if let Some((session, dialog)) = its.filter(|_| !std::mem::replace(&mut n.begun, true)) {
-            let client = self.0.client.clone();
-            self.0
-                .rt
-                .spawn(async move { client.begun(&session, &dialog).await });
+            let (client, page) = (self.0.client.clone(), page.clone());
+            self.0.rt.spawn(async move {
+                if !super::begun::tell(&client, &session, &dialog).await {
+                    page.now().begun = false;
+                }
+            });
         }
     }
 
@@ -473,9 +484,13 @@ impl Pages {
             if !is(Is::Sending) {
                 return;
             }
-            let came = self.go(&page, &mut it, &given, &pictures, &mut way).await;
+            let wanted = || page.now().turn == turn;
+            let came = self
+                .go(&page, &mut it, &given, &pictures, &mut way, &wanted)
+                .await;
             let next = match came {
                 Ok(()) => Is::Sent,
+                Err(Stop::Unwanted) => return,
                 Err(Stop::Now(read)) => {
                     let mut n = page.now();
                     if n.turn == turn {
@@ -524,6 +539,7 @@ impl Pages {
         given: &[Given],
         pictures: &[Picture],
         way: &mut Way,
+        wanted: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), Stop> {
         // Sent again it is known by its id, and the question may be over because of it.
         if way.tried.is_none() {
@@ -533,6 +549,9 @@ impl Pages {
                 self.same(page, it).await?;
                 // It may be on another machine by now.
                 it.bring(&self.0.client, pictures, way).await?;
+            }
+            if !wanted() {
+                return Err(Stop::Unwanted);
             }
             let started = Instant::now();
             let got = it.send(&self.0.client, given, pictures, way).await;
@@ -561,6 +580,8 @@ impl Pages {
 enum Stop {
     /// The question is another one now, or over.
     Now(Box<Read>),
+    /// It was stopped meanwhile.
+    Unwanted,
     Came(Came),
 }
 
@@ -593,7 +614,7 @@ async fn call(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+    body: Body,
 ) -> Response {
     let is = |name: header::HeaderName, v: &str| {
         let mut all = headers.get_all(name).iter();
@@ -632,7 +653,7 @@ async fn answered(
     pages: &Pages,
     path: &str,
     headers: &HeaderMap,
-    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+    body: Body,
 ) -> Result<Response, Refusal> {
     let of = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let none = || (StatusCode::FORBIDDEN, String::new());
@@ -652,12 +673,12 @@ async fn answered(
             // Two had the file: nothing that came with this key counts any more.
             Some(_) => {
                 n.turn += 1;
-                let sent = matches!(n.is, Is::Sent | Is::Sending);
+                let sent = matches!(n.is, Is::Sent | Is::Sending | Is::Waiting(_, false));
                 n.is = Is::Over(String::new());
                 drop(n);
                 pages.all().remove(&key);
                 (pages.0.say)(match sent {
-                    true => "A question's page was opened twice, and its answer is out: look whether it is yours.".into(),
+                    true => "A question's page was opened twice, and an answer may be out: look at the question.".into(),
                     false => "A question's page was opened twice, so it takes no answer: open it again.".into(),
                 });
                 return Err(none());
@@ -668,12 +689,16 @@ async fn answered(
         let file = page.file.clone();
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(file)).await;
     }
-    let body = body.map_err(|_| {
-        (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "That is too large.".to_owned(),
-        )
-    })?;
+    // Read only now: nobody without the key makes the view hold anything.
+    let most = match path {
+        "/picture" => LARGEST + 1,
+        _ => 256 << 10,
+    };
+    let body = tokio::time::timeout(BODY, axum::body::to_bytes(body, most)).await;
+    let body = body.ok().and_then(Result::ok).ok_or((
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "That is too large.".to_owned(),
+    ))?;
     let bad = || (StatusCode::BAD_REQUEST, "That can't be read.".to_owned());
     match path {
         "/now" => {
@@ -730,7 +755,7 @@ async fn answered(
                     "Not sent: it takes no picture now.".into(),
                 ));
             }
-            // Those that were taken out again on the page count too, and go first.
+            // One that was taken out again on the page may still be here.
             if n.pictures.len() >= 2 * PICTURES || all + body.len() > TOGETHER {
                 return Err((
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -740,6 +765,15 @@ async fn answered(
             let id = crate::util::random_hex(8);
             n.pictures.push((id.clone(), Picture { ext, bytes: body }));
             Ok(axum::Json(json!({"id": id})).into_response())
+        }
+        "/drop" => {
+            #[derive(Deserialize)]
+            struct Which {
+                id: String,
+            }
+            let w: Which = serde_json::from_slice(&body).map_err(|_| bad())?;
+            page.now().pictures.retain(|(id, _)| *id != w.id);
+            Ok(StatusCode::NO_CONTENT.into_response())
         }
         "/answer" => {
             let a: Answer = serde_json::from_slice(&body).map_err(|_| bad())?;
