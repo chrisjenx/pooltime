@@ -71,6 +71,8 @@ pub struct ProfileSet {
     dialogs: Arc<super::dialogs::Dialogs>,
     /// The hooks that wait beside their sessions' permission prompts.
     prompts: Arc<super::prompts::Prompts>,
+    /// The sessions whose owner's words an assistant's list wants.
+    words: Arc<super::words::Words>,
 }
 
 /// Where [`ProfileSet::list`] gets the pids it leaves out.
@@ -164,7 +166,12 @@ impl ProfileSet {
             hidden: HiddenPids::default(),
             dialogs: Arc::default(),
             prompts: Arc::default(),
+            words: Arc::default(),
         })
+    }
+
+    pub fn words(&self) -> &Arc<super::words::Words> {
+        &self.words
     }
 
     pub fn prompts(&self) -> &Arc<super::prompts::Prompts> {

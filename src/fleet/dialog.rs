@@ -54,6 +54,26 @@ pub struct Shown {
     pub options: Vec<ShownOption>,
 }
 
+impl Shown {
+    /// As a view has the question.
+    pub fn question(&self) -> Question {
+        let options = self
+            .options
+            .iter()
+            .map(|o| pooltime_plugin::QuestionOption {
+                label: o.label.clone(),
+                description: o.description.clone(),
+                ..Default::default()
+            });
+        Question {
+            question: self.question.clone(),
+            header: None,
+            multi_select: self.multi_select,
+            options: options.collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShownOption {

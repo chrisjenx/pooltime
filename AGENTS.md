@@ -135,7 +135,7 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
 - Never log or persist prompt/response bodies, tokens, or upstream error messages: only error type,
   classified reason and upstream `request-id`. The exception is time-boxed debug mode, which logs
   redacted headers only, never bodies; and an assistant's list (`src/fleet/server/lists.rs`), which keeps
-  in `fleet.db` what its owner wrote, and never in a log or an error. No credential ever reaches a log, the journal, a
+  in `fleet.db` what its owner wrote to it and in its project's sessions (`src/fleet/agent/words.rs`), and never in a log or an error. No credential ever reaches a log, the journal, a
   notification or CLI output.
 - Anthropic SSE bytes are forwarded **unchanged** after commit; request bytes are forwarded
   unchanged unless Codex-thinking stripping removed something.

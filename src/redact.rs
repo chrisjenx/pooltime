@@ -66,7 +66,7 @@ fn token_char(c: char) -> bool {
 }
 
 /// Byte length of the leading run of `s` whose chars satisfy `f`.
-fn run(s: &str, f: impl Fn(char) -> bool) -> usize {
+fn run(s: &str, mut f: impl FnMut(char) -> bool) -> usize {
     s.chars().take_while(|c| f(*c)).map(char::len_utf8).sum()
 }
 
@@ -155,10 +155,20 @@ fn prose(s: &str, n: usize) -> bool {
         && (after.is_empty() || after.starts_with(char::is_whitespace))
 }
 
+/// The longest name with dots in it that is looked at as one.
+const MAX_DOTTED: usize = 256;
+
 /// A credential-like key with its value at the start of `s`: `key=value`, `key: value`,
 /// `"key": "value"`, `Bearer value`; (bytes to keep, bytes to skip).
 fn keyed_at(s: &str) -> Option<(usize, usize)> {
-    let id_len = run(s, |c| word_char(c) || c == '.');
+    // A name after a dot is looked at by itself later, so a long row of them needs no end here: that
+    // would take time by the square of its length.
+    let (mut at, mut dotted) = (0, false);
+    let id_len = run(s, |c| {
+        at += 1;
+        dotted |= c == '.';
+        (word_char(c) || c == '.') && (at <= MAX_DOTTED || !dotted)
+    });
     if id_len == 0 {
         return None;
     }
@@ -234,6 +244,25 @@ mod tests {
             "task-runner and disk-usage"
         );
         assert_eq!(r("sk-ab"), "sk-ab", "too short to be a key");
+    }
+
+    #[test]
+    fn a_long_name_with_dots_is_quick_and_still_masked() {
+        let start = std::time::Instant::now();
+        let long = "a.".repeat(200_000);
+        assert_eq!(r(&long), long);
+        assert_eq!(
+            r(&format!("{long}token=FAKE123")),
+            format!("{long}token=•••")
+        );
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        let word = "a".repeat(1000);
+        assert_eq!(
+            r(&format!("{word}_token=FAKE1")),
+            format!("{word}_token=•••")
+        );
+        assert_eq!(r("my.app_token=FAKE1"), "my.app_token=•••");
     }
 
     #[test]

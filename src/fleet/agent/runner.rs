@@ -646,6 +646,7 @@ pub async fn run_launched(
         () = resumer.drive(&profiles) => {}
         _ = relay_task => {}
         () = count_prompts(&link, counted) => {}
+        () = profiles.words().run(&link, &state) => {}
         // By the server's name: where it can be reached directly.
         () = link.http.follow(&cfg.server, &cfg.token) => {}
         _ = old_pins_loop(&profiles, &home, &pooltime_home) => {}
@@ -1330,7 +1331,10 @@ async fn report_loop(
                     let answer = post_report(link, &report).await;
                     updates.reported(answer.as_ref().map(|_| ()));
                     match answer {
-                        Ok((update, relays, automated, times, name)) => {
+                        Ok((update, relays, automated, times, name, words)) => {
+                            if let Some(words) = words {
+                                profiles.words().want(words, &report.sessions, profiles);
+                            }
                             if let Some(times) = times {
                                 take_times(tracker, &state_dir(cfg), times);
                             }
@@ -3368,6 +3372,7 @@ async fn post_report(
     Option<Vec<String>>,
     Option<crate::fleet::proto::CleanupTimes>,
     Option<String>,
+    Option<Vec<crate::fleet::words::Wanted>>,
 )> {
     let resp = link
         .send(
@@ -3386,21 +3391,32 @@ async fn post_report(
             Some(Vec::new()),
             None,
             None,
+            None,
         ));
     }
     // The report itself went through: a body that cannot be read says
     // nothing about the fleet's version (the last target stays) or the relay (the route stays).
     match resp.bytes().await {
-        Ok(body) => Ok((
-            super::update::answer_target(&body),
-            super::inference::answer_relays(status, &body),
-            super::shell_waits::answer_automated(&body),
-            super::cleanup::times::answer_times(&body),
-            serde_json::from_slice::<crate::fleet::proto::ReportAnswer>(&body)
-                .ok()
-                .and_then(|a| a.machine),
+        Ok(body) => {
+            let answer = serde_json::from_slice::<crate::fleet::proto::ReportAnswer>(&body).ok();
+            let (name, words) = answer.map(|a| (a.machine, a.words)).unzip();
+            Ok((
+                super::update::answer_target(&body),
+                super::inference::answer_relays(status, &body),
+                super::shell_waits::answer_automated(&body),
+                super::cleanup::times::answer_times(&body),
+                name.flatten(),
+                words,
+            ))
+        }
+        Err(_) => Ok((
+            super::update::Heard::Unreadable,
+            None,
+            None,
+            None,
+            None,
+            None,
         )),
-        Err(_) => Ok((super::update::Heard::Unreadable, None, None, None, None)),
     }
 }
 
@@ -3750,6 +3766,10 @@ async fn run_command(
     ) = (command, session_of(command))
     {
         profiles.prompts().let_go(session, false);
+    }
+    // Removing it can take its transcript.
+    if let Command::Remove { session_id } | Command::RemoveFinished { session_id, .. } = command {
+        profiles.words().last(link, session_id).await;
     }
     let result = match command {
         Command::OpenTunnel { id, port, any_port } => {

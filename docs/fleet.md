@@ -3336,7 +3336,7 @@ that runs as your user on a machine with a view could use that view's token:
 |---|---|
 | `GET /fleet/v1/lists` | the lists there are |
 | `POST /fleet/v1/lists` `{profile, project, title}` | makes one |
-| `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, `rev`, which grows with each change, and `now`, the server's clock |
+| `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), and whether its pooltime is new enough to (`sends_words`) |
 | `POST /fleet/v1/lists/{id}` `{title, running, assistant}` | its title, whether its assistant works (`setting_up`, `on`, `paused`, `off`), and the session that is it |
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
 | `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage` and `yes`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
@@ -3382,9 +3382,34 @@ that are newer than the request, and the list shows which it was. Your last answ
 what became of each part. A list goes along when its session [moves](#moving-a-session). A session that is made an assistant
 while it runs is shown the tools once it connects again (`pooltime fleet respawn`).
 
-**What is kept.** What you wrote, with credentials masked as in [transcripts](#session-transcripts) (as far as
-they are recognised), the requests it became, questions with your answers, and who changed what when. Each message says where it came from:
-`pressed` is one that came with a view's token; only the server sets that. It lies in `fleet.db` (mode 0600) on the
+**What you type in the project's sessions** gets to the list too, by itself. The server tells each machine, in the
+answer to its report, which of its sessions belong to a list: those of the list's profile and project, and the
+assistant. The machine's agent then reads what you typed there out of Claude Code's transcripts, every 2 seconds, from the moment
+the list was made: chat messages, short ones too, slash commands, messages you queued during a turn, and your answers in question
+dialogs, with what was asked. Of a picture only that there was one. It looks once more before a session is removed. It sends to
+`POST /fleet/v1/words`, which takes only the token of the machine that has the session. Sessions of other projects
+or profiles, or without a list, are not read. What you say while you refuse a permission or a plan isn't read yet.
+
+Each message is there once: the server keeps the id of every row it was sent, as long as the list, so a move, a fork, a
+restart or a second try adds nothing. What the agent couldn't send it sends later; where it stopped is in
+`words.json` in its folder (ids and positions, no text). A machine that is lost takes along what it had not sent yet.
+
+| `source` | Is |
+|---|---|
+| `pressed` | an answer you gave in a view, on a board too, noted once the session has it. One that was refused leaves nothing, and its question stays open |
+| `typed` | what you typed or picked in a session or sent from a view, and the prompt you started a session with |
+| `relayed` | what a plugin, such as Slack's, passed on |
+| `start` | the first prompt of a session where it can't be told who started it, or of an automated one; also what reaches the server more than 7 days after it was typed |
+
+Never taken for yours: what another session or an assistant sent (`SendMessage`, `fleet_start`, `fleet_answer`), what
+`pooltime view start` and `pooltime view reply` sent, since a program can run them as well as you, `claude -p`, a subagent's prompt, and
+what Claude Code itself writes. For that the server keeps a hash of what it passed on, until it is seen in the conversation or for 8 days:
+if it never gets there (it answered a permission prompt, say), one message of yours that says exactly the same within a day is taken for it. Only `pressed` is a yes of
+yours by itself; a program that types into your terminal can't be told from you.
+
+**What is kept.** What you wrote to the assistant and in those sessions, with credentials masked as in [transcripts](#session-transcripts) (as far as
+they are recognised), the requests it became, questions with your answers, and who changed what when. Each message says where it came from;
+only the server sets `pressed`, for what came with a view's token. It lies in `fleet.db` (mode 0600) on the
 fleet server, and in no log or notification.
 
 **For how long.** What is open stays. A closed request goes after 90 days (`[fleet.lists] keep_days`; 0: never), a

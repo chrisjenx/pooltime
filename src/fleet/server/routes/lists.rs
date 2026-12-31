@@ -12,7 +12,7 @@ use super::{authorize, ApiError, Shared};
 use crate::fleet::claude::peek::redact;
 use crate::fleet::list::work::number;
 use crate::fleet::list::{Message, Running, Source, Whole, MAX_TEXT};
-use crate::fleet::proto::valid_github_project;
+use crate::fleet::proto::{capability, valid_github_project};
 use crate::fleet::server::auth::{Principal, Role};
 use crate::fleet::server::lists::{Head, ListError, ListStore};
 use crate::util::now_ms;
@@ -193,8 +193,18 @@ pub(super) async fn read(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     owner(&state, &headers)?;
-    let (head, list) = with(&state, move |l| l.read(&id)).await?;
+    let (head, list, machines) = with(&state, move |l| {
+        let (head, list) = l.read(&id)?;
+        Ok((head, list, l.machines(&id, now_ms())?))
+    })
+    .await?;
     let mut v = shown(&head, &list);
+    let reg = state.registry();
+    let machines = machines.into_iter().map(|(name, at)| {
+        let sends = reg.has_capability(&name, capability::OWNER_WORDS);
+        json!({ "name": name, "heard_at": at, "sends_words": sends })
+    });
+    v["machines"] = machines.collect::<Vec<_>>().into();
     // The times on it are this server's.
     v["now"] = json!(now_ms());
     Ok(Json(v))
@@ -305,6 +315,9 @@ pub(super) async fn say(
         session: None,
         session_name: None,
         to: None,
+        asked: None,
+        picked: false,
+        pictures: 0,
         about,
         seen_at: None,
         sorted_at: None,

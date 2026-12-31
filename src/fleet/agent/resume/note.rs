@@ -62,6 +62,34 @@ pub fn first_line(machine: &str, down: u64, up: u64, rebooted: bool) -> String {
     }
 }
 
+/// Whether `line` is the first of a message of [`text`].
+pub fn starts(line: &str) -> bool {
+    let of =
+        |a: &str, b: &str| line.starts_with("[pooltime] ") && line.contains(a) && line.contains(b);
+    of(" went down at ", " and was back at ") || of("] Your process on ", " ended after ")
+}
+
+/// Whether `line` is a later one of it.
+pub fn has(line: &str) -> bool {
+    [
+        "When your process ended you were ",
+        "You were in the middle of a turn.",
+        "Your turn was over, but something you had started",
+        "A question to your user was open",
+        "Your plan was waiting for your user's approval.",
+        "A permission prompt was open",
+        "You had asked your user something and were waiting",
+        "Every process you had then is gone:",
+        "This was due while ",
+        "- schedule `",
+        "- the wake-up you had set yourself",
+        "Ask your user first, as said above",
+    ]
+    .iter()
+    .any(|l| line.starts_with(l))
+        || line.starts_with("- and ") && line.ends_with(" more: see CronList")
+}
+
 /// Holds for every kind: what had just been let through may have run, too.
 const CHECK: &str = " Look first at how things stand now. A command that was cut off may have taken \
      effect, wholly or in part: check before you repeat one, above all a push, a merge, a release, a \
@@ -187,6 +215,33 @@ mod tests {
             needs: Some("answer: Which `one`?\n(A / B)"),
             lost: &[],
             missed: &[],
+        }
+    }
+
+    /// None of it is taken for the owner's words ([`crate::fleet::ask::without_pooltimes`]).
+    #[test]
+    fn all_of_it_is_known_as_pooltimes() {
+        use What::*;
+        let missed: Vec<_> = (0..MAX_NAMED + 2)
+            .map(|i| Missed {
+                cron: (i % 2 == 0).then(|| "0 9 * * *".to_owned()),
+                at: 1_798_614_382_000,
+                prompt: "Merge it\nnow".into(),
+            })
+            .collect();
+        for what in [
+            Turn, Work, Question, Plan, Prompt, Asked, Schedule, Idle, Finished,
+        ] {
+            for (spoken, rebooted) in [(false, true), (true, false)] {
+                let a = About {
+                    spoken,
+                    rebooted,
+                    missed: &missed,
+                    ..about(what)
+                };
+                let left = crate::fleet::ask::without_pooltimes(&text(&a));
+                assert_eq!(left, "");
+            }
         }
     }
 

@@ -26,6 +26,9 @@ use crate::util::now_ms;
 /// conversation is compacted.
 const LATELY: u64 = 3 * 24 * 3600 * 1000;
 
+/// Characters shown of what a message answers.
+const MAX_ASKED: usize = 600;
+
 /// The assistant that calls: its list, and its session.
 pub(super) struct Assistant {
     list: String,
@@ -616,7 +619,10 @@ fn line(l: &Whole, n: u64, look: &Look) -> String {
 /// Where the message `m` comes from, for the assistant to judge by.
 fn origin(m: &Message) -> String {
     let place = m.session_name.as_deref().unwrap_or("a session");
-    match m.source {
+    let mut out = match m.source {
+        Source::Pressed if m.session.is_some() => {
+            format!("the user's answer to {place:?}, which has it already")
+        }
         Source::Pressed => "from the user".into(),
         Source::Typed => format!("typed in {place:?}, which has it already"),
         Source::Relayed => format!("passed on by {place:?} as the user's: no yes of theirs"),
@@ -624,7 +630,22 @@ fn origin(m: &Message) -> String {
             format!("the start of {place:?}, maybe another session's words: list only what the user wants")
         }
         Source::Imported => "from the list before this one".into(),
+    };
+    if let Some(asked) = &m.asked {
+        let short: String = asked.chars().take(MAX_ASKED).collect();
+        let _ = write!(out, ", in answer to {short:?}");
     }
+    if m.picked {
+        out.push_str(" (picked from what the session offered)");
+    }
+    if m.pictures > 0 {
+        let _ = write!(
+            out,
+            ", with {} picture(s) that only that session has",
+            m.pictures
+        );
+    }
+    out
 }
 
 /// The stages in their order, with what passes each.

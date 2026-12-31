@@ -133,6 +133,9 @@ pub mod capability {
     /// Compares what the owner was shown with the dialog's own words before it answers that
     /// ([`super::Command::Answer`]'s `shown`); listed with [`DIALOG_ANSWERS`].
     pub const SHOWN_ANSWERS: &str = "shown_answers";
+    /// Sends what the owner types in the sessions that the server names
+    /// ([`super::ReportAnswer::words`]).
+    pub const OWNER_WORDS: &str = "owner_words";
     /// Takes Allow or Deny for a permission prompt ([`super::Command::AnswerPrompt`]) where Claude
     /// Code's hook waits beside it ([`super::SessionInfo::prompt_hooks`]), and says what it asks
     /// ([`super::Command::Prompts`]); listed while the agent listens for the hooks. (1.77's
@@ -1808,6 +1811,11 @@ pub fn update_cause(version: &str, why: &str) -> String {
 /// it. Left out where it found none, and by older agents.
 pub const SESSION_HEADER: &str = "x-pooltime-session";
 
+/// Who passes on the words that a view's token sends, where it isn't the owner at a view: `command`
+/// (`pooltime view reply` and `start`, which scripts and tests run) or `plugin`. An assistant's list
+/// takes none of the first for the owner's.
+pub const PASSED_ON_HEADER: &str = "x-pooltime-passed-on";
+
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
 pub mod server_capability {
     /// Keeps the automated tag of sessions ([`SessionInfo::automated`],
@@ -2344,6 +2352,10 @@ pub struct ReportAnswer {
     /// servers and by one that can't read its config: the machine then keeps what it last heard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup: Option<CleanupTimes>,
+    /// The machine's sessions whose owner's words an assistant's list wants
+    /// ([`crate::fleet::words`]). Left out by older servers, and while there is no list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<crate::fleet::words::Wanted>,
 }
 
 /// Where a machine in the server's own network reaches it without its name (and the proxy

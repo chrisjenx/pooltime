@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 
 use crate::fleet::join::redeem;
 use crate::fleet::proto::{
-    AttachRequest, CommandResult, PastedImage, Snapshot, TunnelGrant, PROTOCOL_VERSION,
-    VERSION_HEADER,
+    AttachRequest, CommandResult, PastedImage, Snapshot, TunnelGrant, PASSED_ON_HEADER,
+    PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::route::{self, Http};
 use crate::fleet::server::moves::MoveRecord;
@@ -245,6 +245,8 @@ pub struct Client {
     token: String,
     /// See [`Client::unreadable`]; one for all clones.
     unreadable: Arc<AtomicBool>,
+    /// What it sends is not typed at a view ([`PASSED_ON_HEADER`]).
+    passes_on: Option<&'static str>,
 }
 
 /// A file, or part of one, from a machine ([`Client::file_part`]).
@@ -265,14 +267,26 @@ impl Client {
             server: cfg.server.trim_end_matches('/').to_owned(),
             token: cfg.token.clone(),
             unreadable: Default::default(),
+            passes_on: None,
         })
     }
 
+    /// This client passes words on, as `who`: `command` or `plugin`.
+    pub fn passing_on(mut self, who: &'static str) -> Client {
+        self.passes_on = Some(who);
+        self
+    }
+
     fn request(&self, method: reqwest::Method, path: &str) -> route::Req {
-        self.http
+        let req = self
+            .http
             .request(method, format!("{}/fleet/v1{path}", self.server))
             .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
-            .bearer_auth(&self.token)
+            .bearer_auth(&self.token);
+        match self.passes_on {
+            Some(who) => req.header(PASSED_ON_HEADER, who),
+            None => req,
+        }
     }
 
     async fn check(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
@@ -1236,6 +1250,7 @@ pub(super) mod tests {
             server: format!("http://127.0.0.1:{port}"),
             token: "t".into(),
             unreadable: Default::default(),
+            passes_on: None,
         };
         (client, seen)
     }
@@ -1372,6 +1387,7 @@ pub(super) mod tests {
             server,
             token,
             unreadable: Default::default(),
+            passes_on: None,
         }
     }
 
@@ -1405,6 +1421,7 @@ pub(super) mod tests {
             server: format!("http://127.0.0.1:{port}"),
             token: "t".into(),
             unreadable: Default::default(),
+            passes_on: None,
         };
         (client, seen)
     }

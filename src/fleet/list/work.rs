@@ -478,12 +478,15 @@ impl Whole {
     }
 
     /// The owner's last answer about `stage` of request `n`, when it was no yes: its question's
-    /// number, and when.
+    /// number, and when. A yes that was not pressed passes nothing, so it doesn't end a no either.
     fn turned_down(&self, n: u64, stage: &str) -> Option<(u64, u64)> {
         let its = |q: &Question| q.request == Some(n) && q.stage.as_deref() == Some(stage);
         let about = self.questions.iter().filter(|(_, q)| its(q));
         let last = about
             .filter_map(|(m, q)| Some((*m, q, q.answer.as_ref()?)))
+            .filter(|(_, q, a)| {
+                a.source == Source::Pressed || a.picked.is_none() || a.picked != q.yes
+            })
             .max_by_key(|(m, _, a)| (a.at, *m))?;
         let (m, q, a) = last;
         (a.picked.is_none() || a.picked != q.yes).then_some((m, a.at))
@@ -617,6 +620,11 @@ impl Whole {
         if !matches!(message.source, Source::Pressed | Source::Typed) {
             return refuse(format!(
                 "nobody knows whether the owner wrote M{m} themselves"
+            ));
+        }
+        if message.picked {
+            return refuse(format!(
+                "M{m} is a choice that a session wrote, not the owner's own words: ask with list_ask"
             ));
         }
         if message.at <= asked_at {
@@ -861,6 +869,10 @@ impl Whole {
             return refuse("an answer is one of the options, or words");
         }
         let (request, stage, yes) = (q.request, q.stage.clone(), q.yes);
+        let pressed = |a: &Answer| a.source == Source::Pressed;
+        if source != Source::Pressed && picked == yes && q.answer.as_ref().is_some_and(pressed) {
+            return refuse(format!("the owner answered Q{n} in a view already"));
+        }
         let label = picked.map(|p| q.options[p - 1].label.clone());
         let before = q.answer.as_ref().and_then(|a| a.message);
         // The answer before this one goes, with all it did.
@@ -899,6 +911,9 @@ impl Whole {
                 session: None,
                 session_name: None,
                 to: Some(n),
+                asked: None,
+                picked: false,
+                pictures: 0,
                 about: None,
                 seen_at: None,
                 sorted_at: None,
@@ -1521,6 +1536,47 @@ mod tests {
         l.answer(1, Some(2), None, Source::Pressed, 18).unwrap();
         l.tell(19);
         refused(l.close(&r, "built", Some("nothing"), 20), "your look");
+    }
+
+    /// Only a press takes a no back: a yes that a machine read passes nothing, so what the no holds
+    /// stays held.
+    #[test]
+    fn a_typed_yes_takes_no_no_back() {
+        let mut l = list();
+        let r = request(&mut l, "Shop", "screen");
+        let part = New {
+            part_of: Some(r.clone()),
+            kind: Some("screen".into()),
+            ..new("Cart", "the cart")
+        };
+        l.add(part, None, Some("a part"), 12).unwrap();
+        l.mark(2, "your look", By::Owner, "Q".into(), None, 13);
+        l.pass("R2", "building", "x", 13).unwrap();
+        l.close("R2", "built", Some("nothing"), 14).unwrap();
+        for text in ["All like this?", "And now?"] {
+            let q = Ask {
+                request: Some(r.clone()),
+                stage: Some("your look".into()),
+                yes: Some(1),
+                ..ask(text, &["Yes", "No"])
+            };
+            l.ask(q, 15).unwrap();
+        }
+        let at = |l: &Whole| l.stage(1).map(|s| s.name.clone());
+        l.answer(1, Some(2), None, Source::Pressed, 16).unwrap();
+        for source in [Source::Typed, Source::Relayed, Source::Start] {
+            l.answer(2, Some(1), None, source, 17).unwrap();
+            assert_eq!(at(&l).as_deref(), Some("your look"), "{source:?}");
+            assert_eq!(l.requests[&1].turned_down, ["your look"], "{source:?}");
+            assert_eq!(l.turned_down(1, "your look"), Some((1, 16)), "{source:?}");
+            // Nor in the place of the no itself.
+            refused(l.answer(1, Some(1), None, source, 17), "in a view");
+        }
+        // A no that was typed holds it as well.
+        l.answer(2, Some(2), None, Source::Typed, 18).unwrap();
+        assert_eq!(at(&l).as_deref(), Some("your look"));
+        l.answer(2, Some(1), None, Source::Pressed, 19).unwrap();
+        assert_eq!(at(&l), None);
     }
 
     /// Their own words as the answer count where they agreed to that, and older ones don't.

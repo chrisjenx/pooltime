@@ -218,7 +218,14 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
             | ViewCmd::Peek { .. }
             | ViewCmd::Stop { .. }
             | ViewCmd::Remove { .. }),
-        ) => return run_session(&Client::new(&cfg)?, args.profile.as_deref(), cmd).await,
+        ) => {
+            return run_session(
+                &Client::new(&cfg)?.passing_on("command"),
+                args.profile.as_deref(),
+                cmd,
+            )
+            .await
+        }
         cmd => cmd,
     };
     debug_assert!(cmd.is_none());
