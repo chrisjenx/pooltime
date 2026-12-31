@@ -196,7 +196,6 @@ impl Notifier for RecordingNotifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn note() -> Notification {
         Notification {
@@ -213,8 +212,7 @@ mod tests {
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
             out.join(format!("{name}.args")).display()
         );
-        std::fs::write(&p, script).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_scripts::script(&p, script);
     }
 
     /// A program still open for writing (another thread's fork holding the fd) is busy; the
@@ -222,6 +220,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn spawn_retries_a_busy_executable() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("prog");
         let mut f = std::fs::File::create(&p).unwrap();
@@ -323,12 +322,11 @@ mod tests {
     fn failing_or_hanging_notifier_is_an_error() {
         let bin = tempfile::tempdir().unwrap();
         let p = bin.path().join("notify-send");
-        std::fs::write(&p, "#!/bin/sh\nexit 3\n").unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_scripts::script(&p, "#!/bin/sh\nexit 3\n");
         assert!(SystemNotifier::new(bin.path(), false)
             .notify(&note())
             .is_err());
-        std::fs::write(&p, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        crate::test_scripts::script(&p, "#!/bin/sh\nexec /bin/sleep 30\n");
         let mut n = SystemNotifier::new(bin.path(), false);
         n.timeout = Duration::from_millis(200);
         let started = std::time::Instant::now();

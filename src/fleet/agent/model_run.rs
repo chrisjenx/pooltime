@@ -448,7 +448,6 @@ fn canon(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     async fn run(cli: &ClaudeCli, work: &Path) -> Result<Value> {
         let args = run_args("{}", "haiku", "PRIVATE prompt text");
@@ -629,8 +628,7 @@ mod tests {
     /// A script at `dir`/`name` that anyone may run.
     fn script(dir: &Path, name: &str, text: &str) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_scripts::script(&path, format!("#!/bin/sh\n{text}\n"));
         path
     }
 
@@ -650,7 +648,10 @@ mod tests {
         ] {
             let ours = Fake::new(YES);
             let bin = ours.dir.path();
-            std::fs::rename(bin.join("claude.sh"), bin.join("claude")).unwrap();
+            for end in ["", ".body"] {
+                let from = bin.join(format!("claude.sh{end}"));
+                std::fs::rename(from, bin.join(format!("claude{end}"))).unwrap();
+            }
             script(bin, "my-wrapper", "exec claude \"$@\"");
             let other = tempfile::tempdir().unwrap();
             script(other.path(), "claude", "exit 9");
@@ -870,23 +871,14 @@ mod tests {
         fn new(answer: &str) -> Fake {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("answer.json"), answer).unwrap();
-            std::fs::write(
-                dir.path().join("claude.sh"),
-                "#!/bin/sh\n\
+            crate::test_scripts::script(&dir.path().join("claude.sh"), "#!/bin/sh\n\
                  [ \"$1\" = agents ] && { [ -n \"$CLAUDE_CONFIG_DIR\" ] && : > \"$CLAUDE_CONFIG_DIR/.claude.json\"; exit; }\n\
                  pwd -P > \"$FAKE_DIR/cwd\"\n\
                  for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$FAKE_DIR/args\"\n\
                  echo \"$ANTHROPIC_BASE_URL $ANTHROPIC_AUTH_TOKEN\" > \"$FAKE_DIR/env\"\n\
                  echo \"$PATH\" > \"$FAKE_DIR/path\"\n\
                  [ -f \"$FAKE_DIR/fail\" ] && { echo \"$*\" >&2; exit 3; }\n\
-                 cat \"$FAKE_DIR/answer.json\"\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(
-                dir.path().join("claude.sh"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
+                 cat \"$FAKE_DIR/answer.json\"\n");
             Fake { dir }
         }
 

@@ -33,6 +33,9 @@ pub mod supervisor;
 #[path = "../tests/support/ports.rs"]
 pub(crate) mod test_ports;
 #[cfg(test)]
+#[path = "../tests/support/scripts.rs"]
+pub(crate) mod test_scripts;
+#[cfg(test)]
 pub(crate) mod test_support;
 pub mod upstream;
 pub mod util;

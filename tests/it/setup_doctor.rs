@@ -106,6 +106,7 @@ impl Machine {
         let mut c = Command::new(env!("CARGO_BIN_EXE_pooltime"));
         c.args(args)
             .env_clear()
+            .envs(crate::support::procs::light())
             // The shims first; the system dirs only for the shims' own `touch` / `rm`.
             .env("PATH", format!("{}:/usr/bin:/bin", self.shims().display()))
             .env("TMPDIR", std::env::temp_dir())
