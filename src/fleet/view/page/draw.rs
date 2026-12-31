@@ -16,7 +16,7 @@ use super::super::input::Input;
 use super::super::ui::{grey, AMBER, LAVENDER, RED};
 use super::keys::Typing;
 use super::rows::{self, Builder, Part, Row, NARROW, SMALL};
-use super::{data, Key, Page, Spot, SAID_FOR};
+use super::{data, levels, Key, Page, Spot, SAID_FOR};
 
 /// The most rows of the field.
 const FIELD: usize = 6;
@@ -125,6 +125,7 @@ pub fn paint(frame: &mut Frame, app: &App, l: Layout) {
             page.view.index.set(i);
         }
         page.view.spots.replace(spots);
+        levels::was_read(page, &l.rows, l.shown);
         // It was read only where all of it was in sight, with what it is for.
         let its = |r: &Row| r.spot.as_ref().and_then(open_of) == page.open && page.open.is_some();
         let whole = l
@@ -213,14 +214,20 @@ fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
 
 /// The open thing that a place in it belongs to.
 pub(super) fn open_of(spot: &Spot) -> Option<super::Open> {
-    use super::Open::{Question, Request};
+    use super::Open::{Decision, Levels, Question, Request, Rule};
     match spot {
         Spot::Question(k) | Spot::Pictures(k) | Spot::All(k) | Spot::Copy(k) => {
             Some(Question(k.clone()))
         }
-        Spot::Choice(k, _) | Spot::Step(k, _) => Some(Question(k.clone())),
+        Spot::Choice(k, _) | Spot::Step(k, _) | Spot::Read(k, _) => Some(Question(k.clone())),
         Spot::Request(n) | Spot::Tell(n) | Spot::On(n, _) | Spot::Link(n, _) => Some(Request(*n)),
         Spot::Drop(n) | Spot::DropYes(n) | Spot::DropNo(n) => Some(Request(*n)),
+        Spot::Decision(n) | Spot::Undo(n) | Spot::UndoYes(n) | Spot::UndoNo(n) => {
+            Some(Decision(*n))
+        }
+        Spot::Again(n, _) => Some(Decision(*n)),
+        Spot::Level(a, _) => Some(Levels(*a)),
+        Spot::Rule(n) | Spot::EndRule(n) => Some(Rule(*n)),
         _ => None,
     }
 }
@@ -234,14 +241,21 @@ fn below(app: &App, page: &Page, rows: &[Row], (top, end): (usize, usize)) -> St
     let mut out = Vec::new();
     let open = |r: &Row| page.open.is_some() && r.spot.as_ref().and_then(open_of) == page.open;
     if page.open_question().is_some() && rest.iter().any(open) {
-        out.push("more of this question".to_owned());
+        let what = match page.open_question() {
+            Some(Key::Change(_)) => "more of this change",
+            _ => "more of this question",
+        };
+        out.push(what.to_owned());
     }
     let above = |spot: &Spot| rows[..end].iter().any(|r| r.spot.as_ref() == Some(spot));
-    let mut asked: Vec<&Key> = Vec::new();
+    let (mut asked, mut changes): (Vec<&Key>, usize) = (Vec::new(), 0);
     for r in rest {
         if let Some(Spot::Question(k)) = &r.spot {
             if app.waits(k) && !asked.contains(&k) && !above(&Spot::Question(k.clone())) {
-                asked.push(k);
+                match k {
+                    Key::Change(_) => changes += 1,
+                    _ => asked.push(k),
+                }
             }
         }
     }
@@ -249,6 +263,11 @@ fn below(app: &App, page: &Page, rows: &[Row], (top, end): (usize, usize)) -> St
         0 => {}
         1 => out.push("1 question".to_owned()),
         n => out.push(format!("{n} questions")),
+    }
+    match changes {
+        0 => {}
+        1 => out.push("1 change".to_owned()),
+        n => out.push(format!("{n} changes")),
     }
     if rest.iter().any(|r| r.part == Part::Asked) {
         let seen = rows[top..end]
@@ -268,15 +287,11 @@ fn below(app: &App, page: &Page, rows: &[Row], (top, end): (usize, usize)) -> St
     if has(Fold::Found) {
         out.push("found".into());
     }
-    let decides = rest
-        .iter()
-        .any(|r| r.part == Part::Rest && r.spot.is_none());
-    if decides
-        && rest
-            .iter()
-            .any(|r| r.part == Part::Rest && r.line.width() > 0)
-    {
+    if rest.iter().any(|r| r.spot == Some(Spot::Decides)) {
         out.push("what it decides".into());
+    }
+    if rest.iter().any(|r| r.part == Part::Decides) {
+        out.push("more of what it decides".into());
     }
     if has(Fold::Sessions)
         || rest
@@ -318,6 +333,8 @@ fn field(page: &Page, width: usize, height: usize) -> (Vec<Line<'static>>, Optio
     let elsewhere = match &typing {
         Typing::Own(_) => Some("you are typing in the question above".to_owned()),
         Typing::Tell(_) => Some("you are typing about the request above".to_owned()),
+        Typing::Rule(_) => Some("you are typing how to decide above".to_owned()),
+        Typing::Limit => Some("you are typing the limit above".to_owned()),
         Typing::Field | Typing::Find => None,
     };
     let begun = page.typed().is_some();
@@ -415,6 +432,7 @@ impl Page {
             | Spot::All(k)
             | Spot::Copy(k)
             | Spot::Step(k, _)
+            | Spot::Read(k, _)
             | Spot::Choice(k, _) => match k {
                 Key::Asked(n) => on(read.whole.questions.get(n)?.request?),
                 k => named(k.session()?),

@@ -89,6 +89,76 @@ impl Machine {
         self.list();
     }
 
+    /// List `job` alone among those that changed: its process, and what Claude Code calls it.
+    fn rows_as(&self, job: &str, pid: Option<u32>, status: &str, state: &str) {
+        let file = self.f.dir(0).join("agents.json");
+        let mut rows: Vec<Value> = read(&file).unwrap();
+        let row = rows.iter_mut().find(|r| r["id"] == job).unwrap();
+        row["state"] = json!(state);
+        let v = row.as_object_mut().unwrap();
+        v.remove("pid");
+        v.remove("status");
+        if let Some(pid) = pid {
+            v.insert("pid".into(), json!(pid));
+            v.insert("status".into(), json!(status));
+        }
+        std::fs::write(file, json!(rows).to_string()).unwrap();
+        let file = self.job_dir(job).join("state.json");
+        let mut v: Value = read(&file).unwrap();
+        (v["state"], v["tempo"]) = (json!(state), json!("idle"));
+        std::fs::write(file, v.to_string()).unwrap();
+    }
+
+    /// `job` is done, and something of `kind` still runs in the background.
+    fn at_work(&self, job: &str, kind: &str, pid: Option<u32>) {
+        let talk = Some(self.talk_of(job)).filter(|t| t.exists());
+        self.job(
+            job,
+            json!({"linkScanPath": talk, "inFlight": {"tasks": 1, "queued": 0, "kinds": [kind]}}),
+        );
+        self.rows_as(job, pid, "busy", "done");
+    }
+
+    fn none_run(&self) {
+        let file = self.f.dir(0).join("agents.json");
+        let mut rows: Vec<Value> = read(&file).unwrap();
+        for r in &mut rows {
+            r.as_object_mut().unwrap().remove("pid");
+        }
+        std::fs::write(file, json!(rows).to_string()).unwrap();
+    }
+
+    /// A line in the log of Claude Code's service.
+    fn logged(&self, what: &str) {
+        use std::io::Write;
+        let file = self.f.dir(0).join("daemon.log");
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+            .unwrap();
+        let at = time::OffsetDateTime::from_unix_timestamp_nanos(now_ms() as i128 * 1_000_000);
+        let form = &time::format_description::well_known::Rfc3339;
+        writeln!(f, "[{}] [bg] bg {what}", at.unwrap().format(form).unwrap()).unwrap();
+    }
+
+    /// Claude Code's service starts it, and takes over what it had left.
+    fn took(&self, job: &str) {
+        self.logged(&format!("claimed-spare {job} (fleet)"));
+        let _ = std::fs::remove_file(self.job_dir(job).join("adopt.json"));
+    }
+
+    /// Claude Code's service ends its process after an idle hour.
+    fn retired(&self, job: &str) {
+        self.logged(&format!("retire {job}: settled, idle 60m"));
+        self.logged(&format!("settled {job} (done)"));
+    }
+
+    fn talk_of(&self, job: &str) -> PathBuf {
+        let dir = self.f.dir(0).join("projects/p");
+        dir.join(format!("{}.jsonl", sid(job)))
+    }
+
     fn agent(&self) -> Agent {
         self.agent_that_is(true)
     }
@@ -454,11 +524,393 @@ async fn one_that_did_what_it_was_started_for_is_not_started_again() {
     .unwrap();
     m.look(&r).await;
     m.all_run(None);
-    m.job("aa000012", json!({"state": "working", "tempo": "idle"}));
+    m.talked("aa000012", &[(now_ms() + 1, answered("done"))]);
+    m.job(
+        "aa000012",
+        json!({"state": "working", "tempo": "idle", "linkScanPath": m.talk_of("aa000012")}),
+    );
     m.look(&r).await;
     m.wait().await;
     assert_eq!(m.starts("aa000012"), 1);
     assert!(m.of("aa000012").unwrap().settled);
+}
+
+/// It looks idle before it has read its message, or `done`, as it was before.
+#[tokio::test]
+async fn one_whose_process_ends_before_it_has_read_its_message_is_tried_again() {
+    for state in ["working", "done"] {
+        let mut m = Machine::new(&["aa00002b"]);
+        m.look(&m.agent()).await;
+        m.reboot();
+        let r = m.agent();
+        m.look(&r).await;
+        m.until(&r, "aa00002b", Step::Resumed).await;
+        m.started("aa00002b", 1).await;
+        m.rows_as("aa00002b", Some(8), "idle", state);
+        m.look(&r).await;
+        let now = m.of("aa00002b").unwrap();
+        assert!(now.seen && !now.settled, "{state}");
+        m.rows_as("aa00002b", None, "idle", state);
+        m.look(&r).await;
+        assert_eq!(m.of("aa00002b").unwrap().was.what, What::Turn);
+        m.until(&r, "aa00002b", Step::Resumed).await;
+        m.started("aa00002b", 2).await;
+    }
+}
+
+/// A session that is done and still has a command in the background, which is the process returned.
+async fn waits_for_a_command(m: &Machine, a: &Agent, job: &str) -> std::process::Child {
+    m.at_work(job, "local_bash", Some(8));
+    m.look(a).await;
+    let command = std::process::Command::new("sleep").arg("600").spawn();
+    command.unwrap()
+}
+
+/// Claude Code ends the process of `job`, whose `commands` run on.
+fn put_to_sleep(m: &Machine, job: &str, commands: &[&std::process::Child]) {
+    let of = |c: &&std::process::Child| {
+        let began = crate::fleet::peers::entry::proc_start(c.id()).unwrap();
+        json!({"pid": c.id(), "procStart": began})
+    };
+    let shells: Vec<Value> = commands.iter().map(of).collect();
+    let v = json!({"writtenAtMs": now_ms(), "origin": "exit", "shells": shells});
+    std::fs::write(m.job_dir(job).join("adopt.json"), v.to_string()).unwrap();
+    m.retired(job);
+    m.at_work(job, "local_bash", None);
+}
+
+fn end(mut c: std::process::Child) {
+    c.kill().unwrap();
+    c.wait().unwrap();
+}
+
+#[tokio::test]
+async fn one_put_to_sleep_goes_on_once_when_its_command_ends() {
+    let job = "aa00002c";
+    let mut m = Machine::new(&[job]);
+    let mut a = m.agent();
+    a.r.reached();
+    let command = waits_for_a_command(&m, &a, job).await;
+    put_to_sleep(&m, job, &[&command]);
+    m.look(&a).await;
+    m.wait().await;
+    m.look(&a).await;
+    assert_eq!((m.starts(job), m.step(job)), (0, None), "it runs on");
+    // Also when the agent starts again meanwhile.
+    drop(a);
+    a = m.agent();
+    m.look(&a).await;
+    a.r.reached();
+    m.wait().await;
+    assert_eq!((m.starts(job), m.step(job)), (0, None));
+
+    end(command);
+    m.look(&a).await;
+    m.until(&a, job, Step::Started).await;
+    m.started(job, 1).await;
+    // Claude Code tells it itself.
+    assert_eq!(m.queued(job), "");
+    // No restart of the machine, and no news.
+    let restart = Restart::load(&m.dir()).unwrap();
+    assert!(restart.only_woke());
+    assert_eq!(restart.result(now_ms()), None);
+
+    // It goes on, is done, and sleeps for good.
+    m.took(job);
+    m.talked(job, &[(now_ms() + 1, answered("done"))]);
+    m.job(
+        job,
+        json!({"state": "done", "tempo": "idle", "linkScanPath": m.talk_of(job)}),
+    );
+    m.rows_as(job, Some(9), "idle", "done");
+    m.look(&a).await;
+    assert!(m.of(job).unwrap().settled);
+    m.retired(job);
+    m.all_run(None);
+    for _ in 0..3 {
+        m.look(&a).await;
+        m.wait().await;
+    }
+    assert_eq!(m.starts(job), 1);
+}
+
+#[tokio::test]
+async fn one_put_to_sleep_while_the_agent_is_away_waits_as_well() {
+    let job = "aa00002d";
+    let m = Machine::new(&[job]);
+    let a = m.agent();
+    let command = waits_for_a_command(&m, &a, job).await;
+    drop(a);
+    // It was still in the turn that started the command at the last look.
+    let file = m.dir().join(RUNNING);
+    let mut v: Value = read(&file).unwrap();
+    v["sessions"][sid(job)]["what"] = json!("turn");
+    std::fs::write(&file, v.to_string()).unwrap();
+    put_to_sleep(&m, job, &[&command]);
+    let a = m.agent();
+    m.look(&a).await;
+    a.r.reached();
+    m.wait().await;
+    assert_eq!((m.starts(job), m.step(job)), (0, None));
+    end(command);
+    m.look(&a).await;
+    m.until(&a, job, Step::Started).await;
+    m.started(job, 1).await;
+}
+
+#[tokio::test]
+async fn what_was_stopped_or_had_finished_stays_asleep() {
+    let jobs = ["aa00002e", "aa00002f", "aa000030"];
+    let [stopped, later, finished] = jobs;
+    let m = Machine::new(&jobs);
+    let a = m.agent();
+    a.r.reached();
+    let one = waits_for_a_command(&m, &a, stopped).await;
+    let two = waits_for_a_command(&m, &a, later).await;
+    m.job(finished, json!({"state": "done", "tempo": "idle"}));
+    m.look(&a).await;
+    put_to_sleep(&m, later, &[&two]);
+    put_to_sleep(&m, stopped, &[&one]);
+    m.took(stopped);
+    m.logged(&format!("settled {stopped} (killed)"));
+    m.retired(finished);
+    m.none_run();
+    m.look(&a).await;
+    // Stopped while it slept.
+    crate::fleet::claude::jobfiles::set_stopped(&m.f.dir(0), later);
+    end(one);
+    end(two);
+    for _ in 0..3 {
+        m.look(&a).await;
+        m.wait().await;
+    }
+    for job in jobs {
+        assert_eq!((m.starts(job), m.step(job)), (0, None), "{job}");
+    }
+}
+
+/// The machine goes down hours after Claude Code had ended its process: the command is gone with that.
+#[tokio::test]
+async fn one_that_slept_through_its_wait_goes_on_after_a_power_cut() {
+    let job = "aa000031";
+    let mut m = Machine::new(&[job]);
+    let a = m.agent();
+    let command = waits_for_a_command(&m, &a, job).await;
+    put_to_sleep(&m, job, &[&command]);
+    m.look(&a).await;
+    drop(a);
+    let file = m.dir().join(RUNNING);
+    let mut v: Value = read(&file).unwrap();
+    let long_ago = json!(now_ms() - 3 * 3_600_000);
+    v["sessions"][sid(job)]["gone"] = long_ago;
+    std::fs::write(&file, v.to_string()).unwrap();
+    // As for a command that an earlier start had taken over.
+    m.job(
+        job,
+        json!({"state": "done", "tempo": "idle", "inFlight": {"tasks": 0, "kinds": []}}),
+    );
+    end(command);
+    m.reboot();
+    let a = m.agent();
+    m.look(&a).await;
+    m.until(&a, job, Step::Resumed).await;
+    m.started(job, 1).await;
+    assert!(m.queued(job).contains("mini-1 went down at"));
+}
+
+/// While the agent was away it did all it had to do, and Claude Code ended it after that.
+#[tokio::test]
+async fn one_that_finished_while_the_agent_was_away_stays_asleep() {
+    let jobs = ["aa000038", "aa000039"];
+    let [slept, awake] = jobs;
+    let m = Machine::new(&jobs);
+    let a = m.agent();
+    let one = waits_for_a_command(&m, &a, slept).await;
+    let two = waits_for_a_command(&m, &a, awake).await;
+    put_to_sleep(&m, slept, &[&one]);
+    m.look(&a).await;
+    drop(a);
+    end(one);
+    end(two);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    m.took(slept);
+    for job in jobs {
+        m.job(
+            job,
+            json!({"inFlight": {"tasks": 0, "queued": 0, "kinds": []}}),
+        );
+        m.rows_as(job, None, "idle", "done");
+        m.retired(job);
+    }
+    let a = m.agent();
+    a.r.reached();
+    for _ in 0..3 {
+        m.look(&a).await;
+        m.wait().await;
+    }
+    for job in jobs {
+        assert_eq!((m.starts(job), m.step(job)), (0, None), "{job}");
+    }
+}
+
+/// Claude Code's file of it says nothing of a command that a start took over.
+#[tokio::test]
+async fn one_woken_for_one_command_waits_for_the_other() {
+    let job = "aa00003a";
+    let m = Machine::new(&[job]);
+    let a = m.agent();
+    a.r.reached();
+    let one = waits_for_a_command(&m, &a, job).await;
+    let two = waits_for_a_command(&m, &a, job).await;
+    put_to_sleep(&m, job, &[&one, &two]);
+    m.look(&a).await;
+    end(one);
+    m.look(&a).await;
+    m.until(&a, job, Step::Started).await;
+    m.started(job, 1).await;
+    m.took(job);
+    m.talked(job, &[(now_ms() + 1, answered("one is done"))]);
+    m.job(job, json!({"linkScanPath": m.talk_of(job)}));
+    m.rows_as(job, Some(9), "idle", "done");
+    m.look(&a).await;
+    assert!(m.of(job).unwrap().settled);
+    put_to_sleep(&m, job, &[&two]);
+    m.job(job, json!({"linkScanPath": m.talk_of(job)}));
+    m.rows_as(job, None, "idle", "done");
+    m.look(&a).await;
+    m.wait().await;
+    assert_eq!(m.of(job).unwrap().tries.len(), 1);
+    end(two);
+    m.look(&a).await;
+    m.started(job, 2).await;
+}
+
+/// Neither before the machine went down nor by its start does Claude Code note the stop.
+#[tokio::test]
+async fn one_stopped_while_it_slept_stays_so_after_a_power_cut() {
+    let (job, due) = ("aa000033", "aa000034");
+    let mut m = Machine::new(&[job, due]);
+    let a = m.agent();
+    let one = waits_for_a_command(&m, &a, job).await;
+    let two = waits_for_a_command(&m, &a, due).await;
+    put_to_sleep(&m, job, &[&one]);
+    put_to_sleep(&m, due, &[&two]);
+    m.look(&a).await;
+    // The start of this one still waits for the server.
+    end(two);
+    m.look(&a).await;
+    assert_eq!(m.step(due), Some((Step::Waiting, None)));
+    for j in [job, due] {
+        crate::fleet::claude::jobfiles::set_stopped(&m.f.dir(0), j);
+    }
+    drop(a);
+    end(one);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    m.reboot();
+    let a = m.agent();
+    m.look(&a).await;
+    a.r.reached();
+    m.wait().await;
+    for j in [job, due] {
+        assert_eq!(m.starts(j), 0, "{j}");
+        assert_eq!(m.step(j), Some((Step::Left, Some(Reason::Stopped))), "{j}");
+    }
+}
+
+/// In a logout Claude Code's service ends as well, and its sessions look stopped in its log.
+#[tokio::test]
+async fn one_that_ended_in_a_logout_was_not_stopped() {
+    let mut m = Machine::new(&["aa000036", "aa000037"]);
+    let [cut, stopped] = ["aa000036", "aa000037"];
+    m.look(&m.agent()).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    for j in [cut, stopped] {
+        m.logged(&format!("settled {j} (killed)"));
+    }
+    crate::fleet::claude::jobfiles::set_stopped(&m.f.dir(0), stopped);
+    m.all_run(None);
+    let a = m.agent();
+    m.look(&a).await;
+    m.until(&a, cut, Step::Resumed).await;
+    m.started(cut, 1).await;
+    m.wait().await;
+    assert_eq!((m.starts(stopped), m.step(stopped)), (0, None));
+}
+
+/// Its process ends before Claude Code's word of the command got to it, and that comes only once.
+#[tokio::test]
+async fn one_woken_that_ends_at_once_is_told_by_pooltime() {
+    let job = "aa000035";
+    let m = Machine::new(&[job]);
+    let a = m.agent();
+    a.r.reached();
+    let command = waits_for_a_command(&m, &a, job).await;
+    put_to_sleep(&m, job, &[&command]);
+    m.look(&a).await;
+    end(command);
+    m.look(&a).await;
+    m.until(&a, job, Step::Started).await;
+    m.started(job, 1).await;
+    m.took(job);
+    m.at_work(job, "local_bash", Some(9));
+    m.look(&a).await;
+    assert!(!m.of(job).unwrap().settled);
+    m.logged(&format!("settled {job} (done)"));
+    m.at_work(job, "local_bash", None);
+    m.look(&a).await;
+    m.until(&a, job, Step::Resumed).await;
+    m.started(job, 2).await;
+    let said = m.queued(job);
+    assert!(
+        said.contains("ran on") && !said.contains("Every process"),
+        "{said}"
+    );
+}
+
+/// What it waited for ended with it: it is told so, and not every hour without end.
+#[tokio::test]
+async fn one_that_loses_what_it_waits_for_each_time_is_given_up() {
+    let job = "aa000032";
+    let m = Machine::new(&[job]);
+    let a = m.agent();
+    a.r.reached();
+    for n in 1..=TRIES + 1 {
+        m.took(job);
+        if let Some(r) = m.of(job) {
+            // It had read the message, and set up its watch again.
+            m.talked(job, &[(r.tries[0] + 1, answered("I watch it again"))]);
+        }
+        m.at_work(job, "monitor", Some(8));
+        m.look(&a).await;
+        // Once it had run for long enough.
+        if n > 1 {
+            let mut inner = a.r.inner();
+            let r = &mut inner.restart.as_mut().unwrap().sessions[0];
+            r.settled = true;
+        }
+        m.retired(job);
+        m.at_work(job, "monitor", None);
+        m.look(&a).await;
+        if n <= TRIES {
+            m.until(&a, job, Step::Resumed).await;
+            m.started(job, n).await;
+            assert!(m.queued(job).contains("still running"));
+            assert_eq!(m.of(job).unwrap().rounds, n);
+        }
+    }
+    assert_eq!(m.step(job), Some((Step::GaveUp, Some(Reason::Ended))));
+    m.wait().await;
+    assert_eq!(m.starts(job), TRIES);
+    // Its user writes to it, and it begins anew.
+    m.took(job);
+    m.talked(job, &[(now_ms() + 1, asked("go on"))]);
+    m.at_work(job, "monitor", Some(9));
+    m.look(&a).await;
+    m.retired(job);
+    m.at_work(job, "monitor", None);
+    m.look(&a).await;
+    m.until(&a, job, Step::Resumed).await;
+    assert_eq!(m.of(job).unwrap().rounds, 1);
 }
 
 #[tokio::test]

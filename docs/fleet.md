@@ -844,13 +844,26 @@ every 20 seconds (`running.json` in its folder), so nothing depends on a clean s
 and finds the processes gone, it reads each session's job file and the end of its conversation, decides,
 and keeps that in `resumes.json`: a second power cut in the middle goes on from there. A session that was
 started counts as going on once its conversation shows it: until it has read its message it looks idle, and
-if the power goes in that moment, it is resumed again for what it was at before. What was decided stays
+if the power goes or its process ends in that moment, it is resumed again for what it was at before. What was decided stays
 decided when only the agent starts again.
 
 **Only the processes ended**, and the machine stayed up (a logout, a crash of Claude Code's service): a
 session that was cut off at work while the agent was away too goes on the same way, and is told so. One
-that ended by itself, as idle sessions do, stays asleep, and so does one at a question that can still be
-answered. After an update of the agent the processes are all there, and nothing happens.
+that ended by itself, as idle sessions do, stays asleep, unless it still waits for something (next), and so
+does one at a question that can still be answered. After an update of the agent the processes are all there,
+and nothing happens.
+
+**Asleep with a command still running.** Claude Code ends the process of a session that says it is done
+after about an idle hour, also while a command that it had started in the background runs on (not one that
+says it still works, or that has a schedule; [spikes.md](spikes.md) has what was tried). The command
+is not stopped, but nothing would wake the session once it ends. The agent looks after those commands, also
+after a restart of its own, and starts the session as soon as one of them is over. Claude Code then tells it
+which, with its output, as if it had been awake; pooltime sends no message, and starts it once for that. A
+command that runs on for good (a dev server) wakes nobody. If the machine goes down first, the session goes
+on as in the table. One that waited for something that ends with its process (a watch, say) is
+started right away with the message, 3 times in a row at most unless somebody writes to it. A session that was
+stopped, before or while it slept, stays asleep; only a `claude stop` typed in a shell for one that sleeps
+already can't be seen.
 
 **One after the other.** They start once the fleet server answers, 5 seconds apart: turns first, then
 questions, then schedules.
@@ -3364,7 +3377,7 @@ that runs as your user on a machine with a view could use that view's token:
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
 | `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/drop` `{why}` | you don't want it any more |
-| `POST /fleet/v1/lists/{id}/changes/{C2}/answer` `{shown, said, words}` | your answer to a change of how it works: `yes`, `no`, `never` (nor propose it again) or `words`. `shown` is the change as the list has it: `what`, `why`, `examples`, `counted`, `said` and `said_in`, those it has. Anything else is refused (409). A SHA-256 of it is kept with your answer |
+| `POST /fleet/v1/lists/{id}/changes/{C2}/answer` `{shown, said, words}` | your answer to a change of how it works: `yes`, `no`, `never` (nor propose it again) or `words`. `shown` is the change as the list has it: `what`, `why`, `examples`, `counted`, `said`, `said_in` and, for a script, `reading`, those it has. Anything else is refused (409), but another `reading` only for a yes. A SHA-256 of the change as it is then is kept with your answer |
 | `POST /fleet/v1/lists/{id}/levels` `{area, level, from, does, limit}` | how much it decides in an [area](#how-much-an-assistant-decides). To raise one, `from` (the level it is at) and `does` (what the new one lets it do) have to be what the list's `areas` says |
 | `POST /fleet/v1/lists/{id}/rules` `{area, text}` | a rule in your own words |
 | `POST /fleet/v1/lists/{id}/rules/{L1}/end` | a rule holds no longer |
@@ -3450,7 +3463,16 @@ project. You answer it there, and the answer goes straight to that session, not 
 **The chat** has a row of pooltime's on top: the project, how many questions wait for you, and the way back, which a click on the row
 is too, if the session takes the mouse. The session gets a window that is one row lower.
 
-How much an assistant decides by itself is not on the page yet.
+**When the assistant proposes to decide more by itself**, or a new rule, that stands apart under the questions with `⇄`, and is counted by itself (`1 change`). It never opens
+by itself. Opened, it is in a frame: what it does today, what from now on, and why, with answers of yours and what would have happened instead (that last is the assistant's word, as is all after *It says*). A number and `Enter` answer it;
+in a small window a yes counts only once all of it was in view. A yes goes out after 10 seconds. The frame then says what holds and since when, and *Take it back*
+undoes it, until you leave the page. Proposed stages and checks are not on the page yet.
+
+**What it decided without you** since you were last there is one line under "Since …", and so is each level that changed, with who changed it. `Enter` on a decision offers to undo
+it, and says first what that takes, or to be asked again. What can't be undone stands openly under the questions for the 24 hours before it is done, with a way to say no.
+
+**What it decides**, at the end of the page, is the one place for all of it: each area with its level and how much was decided there in 30 days. `Enter` on an area leads to the three levels
+with what each means, your rules (type one, or remove one) and the decisions. For spending money, *don't ask* takes a limit for 30 days, such as `50 €`. What you set there counts at once.
 
 ### How much an assistant decides
 
@@ -3527,6 +3549,29 @@ then on just that text runs, and only for a stage that names it:
 A program that has a machine's token can answer for a run that this machine was given, as with all that machines report. It is **no sandbox**: a script can do what your user can on that machine, so read it before your yes. It gets the profile's GitHub sign-in (`GH_TOKEN`), but not the rest of the agent's
 environment. A file of the checkout that it starts is not a part of what you approved, and sessions can change that. `POST …/checks/end` takes a script back;
 a stage that names it then waits until you approve one of that name or other stages.
+
+**A proposed script is checked by itself**: by rules at once, by a model seconds to minutes later. That lets nothing happen: you are asked as before, and what was found stands on
+the change (`reading`), beside the script.
+
+- **Plain rules** on the fleet server look for words that delete, send, download and run, read keys, change something elsewhere, and so on. They are a tripwire: they know
+  only what is plain.
+- **A model** (Claude Opus) reads the script, by a `claude -p` without tools on a machine that has the list's profile: neither yours nor the assistant's own as long as another is up.
+  It sees the script with numbered lines and nothing else, so nothing that is said of it, and no other text of the list. Neither can take back what the other found.
+- **Its answer counts in one form only:** a word and, for a doubt, kinds from a fixed set with the numbers of the lines. The sentences you read are pooltime's. The script can't change what is asked.
+
+| `reading` | Is |
+|---|---|
+| `result` | `clear`: nothing dangerous was found, which doesn't say that it is safe. `doubt`: something was. `none`: it wasn't checked, or that brought nothing |
+| `says`, `lines` | the worst that was found and where, or why there is no result |
+| `found` | all of it: `kind`, `says` and `lines` |
+| `digest`, `at` | the SHA-256 of the script that was read, and when |
+
+Without `reading`, the rules found nothing and no model has looked yet. It is for exactly that text: another one is another change, without a result, and the same text proposed again keeps the one it had. It is a part of
+what you say yes to, so a yes to a screen that had another result is refused. When the model can't be reached it is asked twice more, after ten minutes and six
+hours, on another machine if there is one; an answer that doesn't count isn't asked for again, nor are more than 20 scripts of a list read in a day. The assistant isn't told the result.
+
+It **can be wrong**, and is no evidence against somebody who means harm: a text can be changed until nothing is found. It reads what the script says, not what happens
+when it runs. A program that runs as you on the machine that asks could make up the model's part. A pool whose `models.toml` maps Opus to another model has that one read.
 
 Why a stage still waits stands on the request, also when nothing can look: no machine that is up has the project, or its pooltime is too old. Checks run only while the list is `on`.
 

@@ -1205,6 +1205,7 @@ impl FleetState {
                 | Command::Prompts { .. }
                 | Command::Pulls { .. }
                 | Command::RunCheck { .. }
+                | Command::ReadScript { .. }
                 | Command::Rewind { dry_run: true, .. }
                 | Command::Peers { .. }
                 | Command::PeerDeliver { .. }

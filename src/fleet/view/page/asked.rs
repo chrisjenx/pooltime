@@ -443,7 +443,7 @@ impl App {
             return false;
         };
         match key {
-            Key::Asked(_) => false,
+            Key::Asked(_) | Key::Change(_) => false,
             Key::Prompt(_, id) => self.ask_waits(s, id),
             Key::Dialog(_, id) => {
                 let given = self.lists.given.contains(id) || self.held(key).is_some();

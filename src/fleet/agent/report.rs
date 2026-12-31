@@ -115,6 +115,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::OWNER_WORDS,
         capability::PULLS,
         capability::LIST_CHECKS,
+        capability::SCRIPT_READS,
         capability::ASSISTANTS,
     ]
     .map(String::from)
@@ -482,6 +483,7 @@ mod tests {
             "owner_words",
             "pulls",
             "list_checks",
+            "script_reads",
             "assistants",
             "tunnel",
             "uploads",

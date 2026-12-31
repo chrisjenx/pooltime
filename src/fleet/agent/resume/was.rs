@@ -80,6 +80,9 @@ pub struct Was {
     /// before the agent does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gone: Option<u64>,
+    /// Since when it sleeps while a command of its own runs on ([`super::ended`], Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asleep: Option<u64>,
 }
 
 /// `running.json`.

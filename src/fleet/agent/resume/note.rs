@@ -18,6 +18,8 @@ pub struct About<'a> {
     pub again: bool,
     /// Somebody has written to it since.
     pub spoken: bool,
+    /// Claude Code ended its process, and commands of its own ran on.
+    pub ran_on: bool,
     pub what: What,
     /// What the session needed from its user, in Claude Code's words.
     pub needs: Option<&'a str>,
@@ -80,6 +82,7 @@ pub fn has(line: &str) -> bool {
         "A permission prompt was open",
         "You had asked your user something and were waiting",
         "Every process you had then is gone:",
+        "What ended with your process is gone:",
         "This was due while ",
         "- schedule `",
         "- the wake-up you had set yourself",
@@ -143,10 +146,16 @@ pub fn text(a: &About) -> String {
         )),
         What::Schedule | What::Idle | What::Finished => {}
     }
-    s.push_str(
-        "\n\nEvery process you had then is gone: commands in the background, watchers, dev servers, \
-         emulators, subagents.",
-    );
+    s.push_str(match a.ran_on {
+        true => {
+            "\n\nWhat ended with your process is gone: watchers and subagents. Commands you had started in \
+             the background ran on: see which still run, and what they came to, before you start one again."
+        }
+        false => {
+            "\n\nEvery process you had then is gone: commands in the background, watchers, dev servers, \
+             emulators, subagents."
+        }
+    });
     if !a.lost.is_empty() {
         let named: Vec<String> = a
             .lost
@@ -211,6 +220,7 @@ mod tests {
             rebooted: true,
             again: false,
             spoken: false,
+            ran_on: false,
             what,
             needs: Some("answer: Which `one`?\n(A / B)"),
             lost: &[],
@@ -236,6 +246,7 @@ mod tests {
                 let a = About {
                     spoken,
                     rebooted,
+                    ran_on: !rebooted,
                     missed: &missed,
                     ..about(what)
                 };

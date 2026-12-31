@@ -366,6 +366,9 @@ impl ClaudeCli {
         super::lock::refuse_if_moving(&[session_id, &canonical])?;
         let _turn = super::lock::wait(&canonical).await?;
         let job_id = self.job_id_for_session(session_id).await?;
+        // First, so that nothing starts it again behind the stop.
+        let (dir, job) = (self.resolved_config_dir(), job_id.clone());
+        tokio::task::spawn_blocking(move || super::jobfiles::set_stopped(&dir, &job)).await?;
         self.stop(&job_id).await
     }
 
