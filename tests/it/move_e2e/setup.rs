@@ -86,6 +86,10 @@ fn model(rig: &Rig, dir: &Path) {
                 json!({"pattern": KEY, "path": dir, "output_mode": "content"}),
             ),
             4 if step == "before" => ("Read", json!({"file_path": "~/.pooltime-e2e-none/key"})),
+            5 if step == "before" => (
+                "Read",
+                json!({"file_path": dir.parent().unwrap().join("other.pem")}),
+            ),
             // The fleet's server is there a moment after the session.
             2..60 if step == "before" && !done.iter().any(|d| d.contains("has the page now")) => {
                 match offered(LIST_SETUP) {
@@ -181,6 +185,7 @@ async fn e2e_an_assistant_works_only_between_its_owners_yes_and_their_pause() {
         &hooks.to_string(),
     );
     write(&rig.mini.repo().join("shop.pem"), KEY);
+    write(&dir.parent().unwrap().join("other.pem"), KEY);
     let made = |step: &str| ["ran", "wrote"].map(|k| dir.join(format!("{step}.{k}")).exists());
 
     let body = json!({"profile": &PROFILE[1..], "project": "acme/shop"});
@@ -218,7 +223,7 @@ async fn e2e_an_assistant_works_only_between_its_owners_yes_and_their_pause() {
         .map(|r| r["message"]["content"][0]["content"].to_string())
         .collect();
     assert!(results.iter().all(|r| !r.contains(KEY)), "{results:?}");
-    for n in [2, 4] {
+    for n in [2, 4, 5] {
         assert!(results[n].contains("denied"), "{n}: {results:?}");
     }
     assert_eq!(made("before"), [false, false]);

@@ -792,10 +792,36 @@ async fn what_it_found_is_of_its_project() {
     for (link, fine) in [
         ("https://github.com/evil/shop/issues/1", false),
         ("https://github.com.evil.example/acme/shop/", false),
+        ("https://github.com/acme/shop/../../evil/x", false),
+        (
+            "https://github.com/acme/shop/issues/1/../../../../evil/x",
+            false,
+        ),
         ("https://github.com/Acme/Shop/issues/1", true),
+        ("", true),
     ] {
         let mut p = page();
         p["found"][0]["link"] = json!(link);
         assert_eq!(rig.tool(&s, true, PAGE, p).await.is_ok(), fine, "{link}");
     }
+}
+
+/// The text of a profile that must not be kept goes when its owner says so.
+#[tokio::test]
+async fn a_list_that_is_shut_can_be_deleted() {
+    let mut rig = Rig::new().await;
+    let (id, _) = rig.started().await;
+    let db = rig._dir.path().join("fleet.db");
+    let settings = Settings {
+        fleet_db: Some(db.clone()),
+        lists: Some(crate::config::ListsCfg {
+            refuse_profiles: vec!["claude".into()],
+            ..Default::default()
+        }),
+        ..Settings::default()
+    };
+    rig.state = FleetState::new(FleetAuth::open(&db).unwrap(), settings);
+    let at = format!("/lists/{id}");
+    assert_ne!(rig.view("GET", &at, json!({})).await.0, 200);
+    assert_eq!(rig.view("DELETE", &at, json!({})).await.0, 204);
 }

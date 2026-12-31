@@ -28,13 +28,13 @@ const NOT_READ: [&str; 10] = [
     "~/.*",
     "~/.*/**",
     "~/Library/**",
-    "**/.env*",
-    "**/*.env",
-    "**/*.pem",
-    "**/*.key",
-    "**/*.p12",
-    "**/id_rsa*",
-    "**/id_ed25519*",
+    "//**/.env*",
+    "//**/*.env",
+    "//**/*.pem",
+    "//**/*.key",
+    "//**/*.p12",
+    "//**/id_rsa*",
+    "//**/id_ed25519*",
 ];
 
 const STRICT: &str = "--strict-mcp-config";

@@ -349,7 +349,8 @@ pub(super) async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let p = owner(&state, &headers)?;
     let its = id.clone();
-    let gone = setup::session_is_gone(&state, &id).await?;
+    // A list that can't be read, or is shut, is deleted all the same.
+    let gone = setup::session_is_gone(&state, &id).await.unwrap_or(false);
     with(&state, move |l| {
         // Else its session would stay, able to do all, with no list that holds it.
         if let Ok((_, list)) = l.read(&its) {

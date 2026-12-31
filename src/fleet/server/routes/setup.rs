@@ -265,10 +265,17 @@ pub(super) async fn call(
                 };
                 let named = named.into_iter().map(one).collect::<Result<_, _>>()?;
                 let its = split_project(&a.project)?.0.to_lowercase();
-                let its = format!("https://github.com/{its}/");
                 let links = page.found.iter().filter_map(|f| f.link.as_deref());
-                let other = |l: &str| !l.trim().to_lowercase().starts_with(&its);
-                if let Some(l) = links.into_iter().find(|l| other(l)) {
+                // Just that and nothing after it: `/../` leads elsewhere.
+                let other = |l: &&str| {
+                    let l = l.trim().to_lowercase();
+                    let is = |(project, n): (String, u64)| {
+                        let at = |sort: &str| format!("https://github.com/{project}/{sort}/{n}");
+                        project == its && (l == at("issues") || l == at("pull"))
+                    };
+                    !l.is_empty() && !crate::fleet::claude::pulls::item(&l).is_some_and(is)
+                };
+                if let Some(l) = links.into_iter().find(other) {
                     return Err(format!("{l:?} is no issue or pull request of this project"));
                 }
                 Ok((page, seen_sessions(named)?))
