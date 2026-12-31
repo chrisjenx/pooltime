@@ -27,7 +27,7 @@ asks question TEXT --show FILE or --links URL,.. [--options "A|B|C"] [--pick 1] 
                         FILE: [{"session","path","caption","said"?}], from `sessions pictures NAME`: what they need to see to answer.
                         Nothing to see at all: --nothing-to-see WHY. A session only wants to know: --from NAME; needs it their own yes, it asks itself
                         A choice of look it only asked in its chat: --from NAME --says "where it wrote that, word for word"
-asks show-with Q FILE [--links URL,..]        gives a question its pictures afterwards
+asks show-with Q [FILE] [--links URL,..]      gives a question pictures or links afterwards; what its session said and showed before it stays
    for both: --kind WORD   what sort of decision it is (look, wording, merge, where-to-run …), the same word each time: your picks are counted by it
    Something to run themselves: --command FILE (or the Q that had it) [--on "your laptop"]: shown whole, with a button that copies it.
    An option that ends in … ("It gave an error…") waits for their words after it. No --pick on "did it work?".
@@ -247,7 +247,7 @@ def main():
         os.chmod(store.path(f"checks/{plain[0]}"), 0o700)
     elif command == "show-with":
         from look import attach
-        print("\n".join(attach(store, plain[0], file(), links=named.get("links", "").split(","))) or "The owner sees it with the question.")
+        print("\n".join(attach(store, plain[0], file() if len(plain) > 1 else [], links=named.get("links", "").split(","))) or "The owner sees it with the question.")
     elif command == "question":
         items = []
         if len(plain[0]) > 140:

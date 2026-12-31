@@ -2,7 +2,7 @@
 import os, re, time
 from urllib.parse import quote
 
-from store import DONE_FOR, UNSORTED_AMBER, about, now
+from store import DONE_FOR, UNSORTED_AMBER, about, now, said_with
 from steps import short, whole as next_step
 from words import asking, rows as laid, tidy, width
 
@@ -307,9 +307,10 @@ class Pane:
         if q.get("why"):
             out += [line(p("    " + r, dim=True)) for r in wrap(("✦ " if q.get("pick") or not q["options"] else "") + q["why"], c - 5, 3)]
         if q.get("page"):
-            n = q["page"]["pictures"]
-            out.append(line(p("    ▣ " + (f"See {n} picture{'s' * (n > 1)}, and what was said" if n else "Read what was said")), link="file://" + quote(q["page"]["path"])))
-        elif q.get("about_it"):
+            n, said, links = q["page"]["pictures"], q["page"].get("said"), len(q["page"].get("links") or [])
+            words = f"See {n} picture{'s' * (n > 1)}{', and what was said' * bool(said)}" if n else "Read what was said" if said else f"Open its link{'s' * (links > 1)}"
+            out.append(line(p("    ▣ " + words), link="file://" + quote(q["page"]["path"])))
+        elif said_with(q) or (q.get("about_it") or {}).get("items"):
             out.append(line(p("    ▣ " + ("Getting what was said…" if q.get("tries", 0) < 3 else "What was said can't be shown"), dim=True)))
         if who and not q.get("there"):
             out.append(self.door(who, "    ", "asked by "))

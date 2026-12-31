@@ -66,8 +66,11 @@ def project_of(cwd):
 LINK = re.compile(r"\[([^\]\n]+)\]\(<?((?:/|~/|file:///)[^)>\n]+?\.(?:png|jpe?g|gif|webp|svg|pdf|html|mp4))>?\)", re.I)
 
 
-def links_in(text, at):
-    return [{"caption": c.strip("*` "), "path": re.sub("^file://", "", p), "at": at} for c, p in LINK.findall(text)]
+FILE = re.compile(LINK.pattern.replace("png|jpe?g|gif|webp|svg|pdf|html|mp4", "md|txt|csv|log|diff|patch"), re.I)
+
+
+def links_in(text, at, kind=LINK):
+    return [{"caption": c.strip("*` "), "path": re.sub("^file://", "", p), "at": at} for c, p in kind.findall(text)]
 
 
 def pictures(path):
@@ -123,6 +126,7 @@ def named_in(question, files):
 
 KINDS = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp", "svg": "image/svg+xml",
          "pdf": "application/pdf", "html": "text/html", "mp4": "video/mp4"}
+TEXTS = dict.fromkeys(("md", "txt", "csv", "log", "diff", "patch"), "text/plain")  # what a page shows as text, when a session named it
 LOADS = re.compile(r"<(img|video|audio|source|image|input|link|a)\b[^>]*>", re.I)
 ATTRIBUTE = re.compile(r"""(\s)(src|poster|srcset|(?:xlink:)?href)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)""", re.I)
 STYLED = re.compile(r"""url\(\s*(&quot;|["']?)([^"')]+?)\1\s*\)""", re.I)
@@ -192,9 +196,9 @@ def whole(path, data, project):
 
 def fetch(ask):
     """Files for the owner to look at."""
-    out = {}
+    out, texts = {}, ask.get("texts") or []
     for path in ask["fetch"][:20]:
-        got, lacking = take(path, ask["project"]), []
+        got, lacking = take(path, ask["project"], TEXTS if path in texts else KINDS), []
         if isinstance(got, bytes) and path.lower().endswith(".html"):
             got, lacking = whole(path, got, ask["project"])
         out[path] = {"why": got} if isinstance(got, str) else {"data": base64.b64encode(got).decode(), **({"lacking": lacking} if lacking else {})}
@@ -281,6 +285,47 @@ def tail_of(path):
                 if isinstance(b, dict) and b.get("type") == "tool_result":
                     asked.pop(b.get("tool_use_id"), None)
     return said, [{"key": key, "questions": q} for key, q in asked.items()], shown[-12:] or (looked[-8:] if asked else []), answered[-8:], flag
+
+
+WHOLE = 40_000  # characters kept of what it said before it asked; the messages before that are only counted
+
+
+def before_asking(path, keys):
+    """{dialog: what it said to the owner before it, since their last word}, and under "" what it said up to now. Their word is what they typed or an answer
+    in a dialog. It is all there, also behind other messages, much work and a conversation that was cut down: the file keeps it."""
+    every, said, out = {}, [], {}
+    with open(path, "rb") as f:
+        for raw in f:
+            if not (b'"human"' in raw or b'"answers"' in raw or b'"assistant"' in raw and (b'"text"' in raw or b"AskUserQuestion" in raw)):
+                continue
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                continue
+            if row.get("isSidechain") or row.get("isApiErrorMessage"):
+                continue
+            typed, content = from_owner(row), (row.get("message") or {}).get("content")
+            if typed and not typed[1].startswith("[Request interrupted") or answers_in(row, every):
+                said = []
+            if row.get("type") != "assistant" or not isinstance(content, list):
+                continue
+            for b in content:
+                if b.get("type") == "text" and b.get("text", "").strip():
+                    said.append({"at": row.get("timestamp"), "text": b["text"].strip()})
+                elif b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
+                    every[b["id"]] = (b.get("input") or {}).get("questions", [])
+                    if b["id"] in keys:
+                        out[b["id"]] = kept(said)
+    return {**out, "": kept(said)}
+
+
+def kept(said):
+    """The last messages that fit, the last one always, and how many came before them."""
+    n, room = len(said), WHOLE
+    while n and (n == len(said) or len(said[n - 1]["text"]) <= room):
+        n -= 1
+        room -= len(said[n]["text"])
+    return {"said": said[n:], "more": n, "files": [x for m in said[n:] for x in links_in(m["text"], m["at"], FILE)]}
 
 
 def unwritten(job, answered, sid=""):
@@ -451,7 +496,7 @@ def read(ask):
                  "state": job.get("state"), "tempo": job.get("tempo"), "needs": job.get("needs"), "detail": job.get("detail"),
                  "updated": job.get("updatedAt"), "cwd": cwd, "branch": job.get("worktreeBranch"), "running": kinds,
                  "prs": [c["href"] for c in job.get("children") or [] if c.get("kind") == "pr" and c.get("href")][-8:],
-                 "said": "", "dialogs": [], "shown": [], "answered": [], "flag": None, "owner": [], "look": None, "there": False, "tag_calls": []}
+                 "said": "", "dialogs": [], "shown": [], "answered": [], "flag": None, "before": {}, "owner": [], "look": None, "there": False, "tag_calls": []}
         paths = glob.glob(os.path.join(home, "projects", "*", glob.escape(sid) + ".jsonl"))
         if paths:
             path = max(paths, key=os.path.getmtime)
@@ -461,6 +506,12 @@ def read(ask):
             hidden = not found["dialogs"]
             if hidden:
                 found["dialogs"] = unwritten(job, found["answered"], sid)
+            if found["dialogs"] or found["needs"]:
+                found["before"] = before_asking(path, {d["key"] for d in found["dialogs"]})
+                named = [x for b in found["before"].values() for m in b["said"] for x in links_in(m["text"], m["at"])]
+                if named:
+                    shown = [x for x in found["shown"] if not x.get("looked")] + named
+                    found["shown"] = [x for n, x in enumerate(shown) if all(x["path"] != y["path"] for y in shown[n + 1:])][-40:]
             if found["dialogs"]:
                 if all(x.get("looked") for x in found["shown"]):  # it linked none
                     files = lying(cwd)

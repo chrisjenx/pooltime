@@ -1,9 +1,9 @@
 """What the owner needs to see to answer a question: one page with the pictures, what was written about them and what they said before.
 It lies in the assistant's own worktree, the only place `pooltime view` opens files of a session from."""
-import base64, html, os, re, shutil, time
+import base64, hashlib, html, json, os, re, shutil, tempfile, time
 
 from collect import run_on
-from store import Refused, now
+from store import Refused, now, said_with
 from words import Page, question
 
 CSS = """body{margin:0;background:#16171d;color:#ddd;font:17px/1.5 -apple-system,system-ui,sans-serif;overflow-wrap:anywhere}main{max-width:680px;margin:auto;padding:24px 16px 48px}
@@ -12,8 +12,10 @@ b{color:#fff}hr{border:0;border-top:1px solid #333}.dim{color:#999;font-size:15p
 code{padding:1px 4px}pre{white-space:pre-wrap;padding:10px 12px}blockquote{border-left:3px solid #fd7;margin:8px 0;padding:0 14px}a{color:#7bf}.table{overflow-x:auto}table{border-collapse:collapse}
 th,td{text-align:left;vertical-align:top;padding:6px 12px 6px 0;border-bottom:1px solid #333;overflow-wrap:normal}th{color:#999;font-weight:600}
 .pics{display:flex;flex-wrap:wrap;gap:16px}figure{margin:0;flex:0 1 auto;max-width:100%}.pics figure:not(:only-child){max-width:calc(50% - 8px)}img,video{display:block;max-width:100%;max-height:70vh;border-radius:6px;background:#fff}
+.msg+.msg{margin-top:24px}details{margin:12px 0}summary{color:#7bf;cursor:pointer}.pics details{flex:1 1 100%;min-width:0;margin:0;border-left:3px solid #333;padding-left:12px}
 @media(max-width:560px){body{font-size:16px}.pics figure:not(:only-child){max-width:100%}}"""
-MOST = 12
+MOST, FILES, TOGETHER = 30, 6, 11_500_000  # what `pooltime view` takes beside a page: 40 files, 12 MB
+OPEN = 8000  # characters of what it said that stand open; the messages before those are folded
 
 
 def day(stamp):
@@ -23,7 +25,7 @@ def day(stamp):
         return ""
 
 
-def bring(store, items):
+def bring(store, items, texts=()):
     """The files of the items, from the machines their sessions run on: {(machine, path): bytes or why not}, and what a page among them can't show."""
     settings, found = store.settings(), {}
     sessions = {s["name"]: s for s in store.read("sessions.json", {"sessions": []})["sessions"]}
@@ -35,24 +37,96 @@ def bring(store, items):
         found.setdefault(machine, []).append(item["path"])
     out, lacking = {}, {}
     for machine, paths in found.items():
-        got = run_on(machine, {"profile": settings["profile"], "project": settings["project"], "fetch": paths}, 60)
+        got = {}
+        for n in range(0, len(paths), 10):
+            got.update(run_on(machine, {"profile": settings["profile"], "project": settings["project"], "fetch": paths[n:n + 10], "texts": list(texts)}, 60) or {})
         for path in paths:
-            data = (got or {}).get(path) or {"why": f"{machine} doesn't answer"}
+            data = got.get(path) or {"why": f"{machine} doesn't answer"}
             out[machine, path] = base64.b64decode(data["data"]) if "data" in data else data["why"]
             lacking[machine, path] = data.get("lacking") or []
     return out, lacking
 
 
-def page(store, q, items, wrote="", links=()):
-    """Makes the page of a question and returns its path. A picture that can't be had is said on it."""
-    items = [dict(i) for i in items][:MOST]
-    files, lacking = bring(store, items)
+def mark(q):
+    """Stands for what a page is made of besides the question."""
+    return hashlib.sha256(json.dumps([q.get("about_it"), q.get("gave")], sort_keys=True).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def outdated(q):
+    """Whether there is something its page doesn't show yet."""
+    about = q.get("about_it") or {}
+    return bool(said_with(q) or about.get("items")) and (q.get("page") or {}).get("of") != mark(q)
+
+
+def gave(q):
+    """What the assistant added to a question: {"items", "links"}. A page from before that was kept apart has it in it."""
+    if q.get("gave"):
+        return q["gave"]
+    had, about = q.get("page") or {}, q.get("about_it") or {}
+    return {"items": [x for x in had.get("items") or [] if all(x["path"] != y["path"] for y in about.get("items") or [])], "links": had.get("links") or []}
+
+
+def shows(q):
+    """The pictures of a question: what the assistant gave, then what its session showed. Given ones stand for those it only guessed at, or named nowhere in its words."""
+    about, given = q.get("about_it") or {}, gave(q)["items"]
+    theirs = [x for x in about.get("items") or [] if all(x["path"] != y["path"] for y in given)]
+    if given:
+        theirs = [x for x in theirs if any(x["path"] in m["text"] for m in said_with(q))]
+    return [dict(x) for x in [*given, *theirs[-max(0, MOST - len(given)):]][:MOST]]
+
+
+def as_text(name, markdown, got):
+    """A text file it named, folded, where it named it."""
+    if isinstance(got, str):
+        return f"<div class=dim>{html.escape(name)}: not here: {html.escape(got)}</div>"
+    text = got.decode("utf-8", "replace")
+    text, cut = text[:100_000], "<p class=dim>It goes on in its session.</p>" * (len(text) > 100_000)
+    return f"<details><summary>{html.escape(name)}</summary>{Page(lambda _: None).draw(text) if markdown else f'<pre>{html.escape(text)}</pre>'}{cut}</details>"
+
+
+def story(q, text):
+    """What its session said before it asked, as it said it; the older part of a long story is folded, nothing is left out."""
+    said, more = said_with(q), (q.get("about_it") or {}).get("more")
+    n, room = len(said), OPEN
+    while n and (n == len(said) or len(said[n - 1]["text"]) <= room):
+        n -= 1
+        room -= len(said[n]["text"])
+    drawn = [f"<div class=msg>{text.draw(m['text'])}</div>" for m in said[n:]]  # first: a picture stands where it is named first, and not in the folded part
+    out = f"<p class=dim>{more} earlier message{'s are' if more > 1 else ' is'} only in its session.</p>" if more else ""
+    if n:
+        out += f"<details><summary>Before that: {n} message{'s' * (n > 1)}{f', from {day(said[0]['at'])} on' if said[0]['at'] else ''}</summary>{''.join(f'<div class=msg>{text.draw(m["text"])}</div>' for m in said[:n])}</details>"
+    return out + "".join(drawn)
+
+
+def page(store, q):
+    """Makes the page of a question: what was said before it, the question, what belongs to it. (The page, what is missing on it); no page where there is nothing but the question."""
+    items, said, links = shows(q), said_with(q), [u for u in gave(q)["links"] if u]
+    if not (items or said or links):
+        return None, ["There is nothing to show with it."]
+    named = {x["path"]: x for x in (q.get("about_it") or {}).get("files") or []}
+    texts = list(named.values())[-FILES:]
+    files, lacking = bring(store, [*items, *texts], [x["path"] for x in texts])
     folder = os.path.join(os.path.expanduser(store.settings()["repo"]), ".scratch", "show", q["id"])
-    new = folder + ".new"
-    shutil.rmtree(new, ignore_errors=True)
-    os.makedirs(new)
+    os.makedirs(os.path.dirname(folder), exist_ok=True)
+    earlier, room = (q.get("page") or {}).get("items") or [], TOGETHER
+    for n, item in enumerate(items):
+        at = item["machine"], item["path"]
+        if isinstance(files[at], str):  # gone since, or its machine is away: it was fetched before
+            for old in (f"{folder}/{k}{os.path.splitext(x['path'])[1].lower()}" for k, x in enumerate(earlier, 1) if (x.get("machine"), x["path"]) == at):
+                if os.path.exists(old):
+                    with open(old, "rb") as f:
+                        files[at] = f.read()
+    for item in [*items[:len(gave(q)["items"])], *reversed(items[len(gave(q)["items"]):])]:  # the newest first where not all fit
+        at = item["machine"], item["path"]
+        if not isinstance(files[at], str):
+            room -= len(files[at])
+            if room < 0:
+                room, files[at] = room + len(files[at]), "too large beside the others"
+    new = tempfile.mkdtemp(prefix=f"{q['id']}.new-", dir=os.path.dirname(folder))
+    os.chmod(new, 0o755)
     e, out, missing, shown_as = html.escape, [], [], []
     out.append(f"<p class=dim>{e(q['who'])} asked · {day(q['at'])}</p>" if q["who"] != "assistant" else f"<p class=dim>{day(q['at'])}</p>")
+    asked = len(out)
     out.append(question(q["text"]))
     if q["options"]:
         more = {o["label"]: o for o in q.get("told") or []}
@@ -86,31 +160,42 @@ def page(store, q, items, wrote="", links=()):
             figure.append(f"<blockquote>You: {e(item['said'])}</blockquote>")
         had = figures.get(item["path"], ("", ""))  # the same path on two machines is two pictures
         figures[item["path"]] = (had[0] or name, f"{had[1]}<figure>{''.join(figure)}</figure>")
+    for x in texts:
+        figures.setdefault(x["path"], ("", as_text(f"{x['caption']} ({os.path.basename(x['path'])})" if x["caption"] != os.path.basename(x["path"]) else x["caption"], x["path"].lower().endswith(".md"), files[x["machine"], x["path"]])))
     text = Page(figures.get)
-    written = text.draw(wrote if len(wrote) < 3000 else f"…{wrote}") if wrote else ""
+    written = story(q, text) if said else ""
     apart = [f for path, (_, f) in figures.items() if path not in text.used]
     if apart:
         out.append(f"<div class=pics>{''.join(apart)}</div>")
-    if wrote:
-        out.append(f"<h2>What {e(q['who'])} wrote</h2>{written}")
+    if said:
+        out[asked:asked] = [f"<h2>What {e(q['who'])} said before it asked</h2>{written}<h2>The question</h2>"]
     if links:
         out.append("<h2>More</h2><ul>" + "".join(f"<li><a href=\"{e(u, quote=True)}\">{e(u)}</a></li>" for u in links if re.match(r"https?://", u)) + "</ul>")
     with open(os.path.join(new, "index.html"), "w", encoding="utf-8", errors="replace") as f:
         f.write(f"<!doctype html><meta charset=utf8><meta name=viewport content='width=device-width'><title>{e(q['id'])}</title><style>{CSS}</style><main>{''.join(out)}</main>")
     shutil.rmtree(folder, ignore_errors=True)
     os.replace(new, folder)
-    return {"path": os.path.join(folder, "index.html"), "pictures": len(shown_as), "shown": shown_as, "items": items, "links": [u for u in links if u], "at": now()}, missing
+    return {"path": os.path.join(folder, "index.html"), "pictures": len(shown_as), "shown": shown_as, "items": items, "links": links, "said": bool(said), "of": mark(q), "at": now()}, missing
 
 
 def plain(option):
     return re.sub(r"\s*\(recommended\)", "", option, flags=re.I)
 
 
-def attach(store, qid, items, wrote="", links=()):
-    q = next((q for q in store.read("questions.json", []) if q["id"] == qid.upper()), None)
-    if not q:
-        raise Refused(f"There is no {qid}.")
-    made, missing = page(store, q, items, wrote, links)
+def attach(store, qid, items=(), links=()):
+    """Makes the page of a question anew, with what the assistant gives it. What its session said and showed, and what was given before, stays."""
+    items, links = [dict(i) for i in items], [u.strip() for u in links if u.strip()]
+    if items:
+        bring(store, items)  # refuses a session nobody knows before anything is kept
+    with store.lock():
+        asked = store.read("questions.json", [])
+        q = next((q for q in asked if q["id"] == qid.upper()), None)
+        if not q:
+            raise Refused(f"There is no {qid}.")
+        had = gave(q)
+        q["gave"] = {"items": items or had["items"], "links": links or had["links"]}  # kept apart: a page made beside this one can't lose it
+        store.write("questions.json", asked)
+    made, missing = page(store, q)
     with store.lock():
         asked = store.read("questions.json", [])
         for x in asked:

@@ -195,9 +195,10 @@ class Collector:
                    key=f"untagged:{s['id']}")
 
     @staticmethod
-    def seen(s, question=None):
-        """What the session showed and wrote before it asked: the page of its question is made of it."""
-        return {"about_it": {"wrote": s["said"], "items": [{**x, "session": s["name"], "machine": s.get("machine")} for x in (question or {}).get("named") or s.get("shown") or []]},
+    def seen(s, question=None, dialog=""):
+        """What the session showed and said before it asked: the page of its question is made of it."""
+        before = {"said": [], "more": 0, "files": [], **((s.get("before") or {}).get(dialog) or (s.get("before") or {}).get("") or {})}
+        return {"about_it": {**before, "files": [{**x, "session": s["name"], "machine": s.get("machine")} for x in before["files"]], "items": [{**x, "session": s["name"], "machine": s.get("machine")} for x in (question or {}).get("named") or s.get("shown") or []]},
                 "told": [{"label": o.get("label", ""), "description": o.get("description", "")} for o in (question or {}).get("options", [])]}
 
     def asks(self, state, s):
@@ -207,11 +208,13 @@ class Collector:
             for n, q in enumerate(d["questions"]):
                 key = f"{s['id']}:{d['key']}:{n}"
                 keys.add(key)
-                qid, new = self.store.ask(q.get("question", ""), [o.get("label", "") for o in q.get("options", [])], who=s["name"], key=key, more={**self.seen(s, q), "stuck": s.get("takes") is False, "there": bool(s.get("there"))})
+                qid, new = self.store.ask(q.get("question", ""), [o.get("label", "") for o in q.get("options", [])], who=s["name"], key=key, more={**self.seen(s, q, d["key"]), "stuck": s.get("takes") is False, "there": bool(s.get("there"))})
                 if new:
                     self.event(state, f"{s['name']} asks the owner ({qid}): {one_line(q.get('question'))}{self.no_pictures(qid)}{self.said_before(s, qid)}", urgent=True, key=f"asks:{key}")
         if self.stands(state, s):  # its other questions stay as they are: it can't ask them while the prompt is open
             return keys | {q["key"] for q in self.store.read("questions.json", []) if q["open"] and (q.get("key") or "").startswith(f"{s['id']}:")}
+        if not s["dialogs"]:
+            self.store.said_before(f"{s['id']}:needs:", self.seen(s)["about_it"])
         needs = s["needs"] or (s["detail"] if s["state"] == "blocked" and s["tempo"] != "active" else None)
         if needs and not s["dialogs"]:
             key = f"{s['id']}:needs:{one_line(needs, 300)}"
@@ -483,11 +486,11 @@ def send_copy(store, machine):
 
 def make_pages(store, told):
     """The page of each question a session asks. Beside the looks: pictures come from other machines."""
-    from look import attach
+    from look import attach, outdated
     for q in store.read("questions.json", []):
-        if q["open"] and q.get("about_it") and not q.get("page") and q.get("tries", 0) < 3:
+        if q["open"] and outdated(q) and q.get("tries", 0) < 3:
             try:
-                attach(store, q["id"], q["about_it"]["items"], q["about_it"]["wrote"])
+                attach(store, q["id"])
             except Exception as why:  # noqa: BLE001
                 told.put(("page", None, f"{q['id']}: {type(why).__name__}: {why}"))
                 with store.lock():

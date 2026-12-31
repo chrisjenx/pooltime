@@ -2,7 +2,7 @@
 say a second time that a session needs the owner when its question is on this list."""
 import json, os, re, tempfile, time
 
-from store import dialog_id  # noqa: E402
+from store import dialog_id, said_with  # noqa: E402
 
 MOST = 200 << 10  # the reader takes 256 KiB
 NEEDS = 300  # characters of a session's `needs` that its key keeps
@@ -22,7 +22,8 @@ def question(q, answer):
     page = q.get("page") or {}
     pictures = [{k: v for k, v in p.items() if k in ("path", "caption", "said") and v} for p in page.get("shown") or []]
     sid = (q.get("key") or "").split(":")[0]
-    wrote = (q.get("about_it") or {}).get("wrote") or ""
+    more = (q.get("about_it") or {}).get("more")
+    wrote = (f"*{more} earlier messages are only in its session.*\n\n" if more else "") + "\n\n".join(m["text"] for m in said_with(q))
     return {"id": q["id"], "text": q["text"], "detail": to_run(q) + (q.get("detail") or wrote), "why": q.get("why") or "", "at": q["at"],
             "from": {"name": q["who"], "session": sid} if q["who"] != "assistant" else None,
             "prepared": q["who"] == "assistant" or bool(q.get("pick")), "state": "kept" if answer else "open", "answer": answer,
@@ -58,11 +59,13 @@ def board(store):
 
 
 def fit(made):
-    """Under the size the reader takes: long texts go first, the questions never do."""
-    for most in (None, 4000, 1000, 200, 0):
-        for q in made["questions"]:
-            if most is not None and len(q["detail"]) > most:
-                q["detail"] = q["detail"][:most].rstrip() + ("…" if most else "")
+    """Under the size the reader takes: long texts go first, the questions never do. Of what a session said the oldest goes, as it asks about the last."""
+    whole = [q["detail"] for q in made["questions"]]
+    for most in (None, 20000, 8000, 4000, 1000, 200, 0):
+        for q, detail in zip(made["questions"], whole):
+            if most is not None and len(detail) > most:
+                last = q.get("from") and not detail.startswith("In Terminal, on ")
+                q["detail"] = "" if not most else "…" + detail[-most:].lstrip() if last else detail[:most].rstrip() + "…"
         text = json.dumps(made, ensure_ascii=False)
         if len(text.encode()) <= MOST:
             break

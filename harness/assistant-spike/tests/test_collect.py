@@ -3,7 +3,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "plugin", "lib"), os.path.join(HERE, "..", "plugin", "hooks")]
-import board, collect, guard, remote_read, store as st  # noqa: E402
+import board, collect, guard, look, remote_read, store as st  # noqa: E402
 from store import Store  # noqa: E402
 
 
@@ -711,7 +711,7 @@ class Collect(unittest.TestCase):
         self.assertTrue(self.s.asked()[0]["page"])
         self.took(session(tempo="blocked", dialogs=dialog, shown=[{"caption": "List", "path": "/r/list.png", "at": None}]))
         q = self.s.asked()[0]
-        self.assertEqual((q["page"], [x["path"] for x in q["about_it"]["items"]]), (None, ["/r/list.png"]))
+        self.assertEqual((look.outdated(q), [x["path"] for x in q["about_it"]["items"]]), (True, ["/r/list.png"]))
 
     def test_a_question_without_pictures_gets_those_of_the_one_before(self):
         ask = lambda key, text, *options, **more: self.took(session(tempo="blocked", dialogs=[{"key": key, "questions": [{"question": text, "options": [{"label": o} for o in options]}]}], **more))  # noqa: E731

@@ -91,6 +91,22 @@ def speaks_of_pictures(q):
     return bool(re.search(r"\b(pictures?|screenshots?|mock-?ups?|mocks?|drawings?|drawn|images?|shown above|as shown)\b", q["text"], re.I))
 
 
+def hears(q, seen):
+    """Gives a question what its session said before it, where that isn't what it has: from before that was kept whole, or written after the question was noted."""
+    had = q.get("about_it") or {}
+    if not (seen or {}).get("said") or seen["said"] == had.get("said"):
+        return False
+    q["about_it"] = {**seen, **({} if seen["items"] else {k: had[k] for k in ("items", "from") if k in had})}
+    q["tries"] = 0
+    return True
+
+
+def said_with(q):
+    """What its session said before the question: [{at, text}]."""
+    about = q.get("about_it") or {}
+    return about.get("said") or ([{"at": None, "text": about["wrote"]}] if about.get("wrote") else [])
+
+
 class Store:
     def __init__(self, folder):
         self.dir = os.path.abspath(os.path.expanduser(folder))
@@ -541,12 +557,14 @@ class Store:
                     self.write("questions.json", asked)
                     return q["id"], False
                 if q["open"] and (key and q.get("key") == key or squash(q["text"]) == squash(text)):
+                    if key and (q.get("key") or "").split(":")[0] == key.split(":")[0] and hears(q, (more or {}).get("about_it")):
+                        self.write("questions.json", asked)
                     if key and q.get("key") and (q.get("there") or ":unwritten-" in q["key"]) and q["key"] != key and q["key"].split(":")[0] == key.split(":")[0] and in_dialog({"who": who, "key": key}):
                         q.update(key=key, there=bool((more or {}).get("there")), stuck=bool((more or {}).get("stuck")))  # its conversation has it now
                         self.write("questions.json", asked)
                         return q["id"], False
                     if key and q.get("key") == key and (more or {}).get("about_it", {}) and more["about_it"]["items"] and q.get("about_it") and (q["about_it"].get("from") or not q["about_it"]["items"]):
-                        q.update(about_it=more["about_it"], page=None, tries=0)  # its pictures turned up after all
+                        q.update(about_it=more["about_it"], tries=0)  # its pictures turned up after all
                         self.write("questions.json", asked)
                     elif more and "about_it" not in q:
                         q.update(more)
@@ -570,6 +588,13 @@ class Store:
                           "who": who, "key": key, "detail": detail, "open": True, "at": now(), "answer": None, **(more or {})})
             self.write("questions.json", asked)
             return qid, not lost
+
+    def said_before(self, start, seen):
+        """What a session said goes with the questions the assistant asks for it, too: those whose key starts so."""
+        with self.lock():
+            asked = self.read("questions.json", [])
+            if any([hears(q, seen) for q in asked if q["open"] and (q.get("key") or "").startswith(start)]):
+                self.write("questions.json", asked)
 
     @staticmethod
     def pictures_before(asked, key, text, options):
