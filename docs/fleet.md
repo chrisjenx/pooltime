@@ -4454,7 +4454,8 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   - A folder that is missing or can't be read whole (a memory folder moved away, a permissions
     problem) never counts as deleted, and neither does a file that can't be read.
   - A pass spreads at most 5 deletions, and no more than a quarter of one folder's files (two or
-    more, so emptying a folder of 2 or more files counts): past that, the deletions wait and the
+    more, so emptying a folder of 2 or more files counts): past that, the deletions wait (those
+    in the folder over the limit; the profile's own folders wait together) and the
     machines screen says how many files deleted there are still on the other machines, with the
     command that deletes them there too (`pooltime agent share --confirm-deletes`, run on that
     machine). If they are meant, run it; the next pass spreads
@@ -4462,6 +4463,8 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
     back. A folder of the profile itself (`skills`, `rules`) comes back by itself within a
     minute of being moved away, so don't move the old one back over it. Deleting a single file, such as the
     only `CLAUDE.md` or the only skill, spreads as usual.
+  - A note moved within its memory folder (into `archive/`, say) with its content unchanged isn't a
+    deletion: the other machines get it in its new place, then drop the old one, however many moved.
   - A folder that was missing at the previous pass and is back (a wiped and recreated config dir,
     a memory folder moved back) gets the server's copies of the files it lacks, unless the deletion
     is confirmed.

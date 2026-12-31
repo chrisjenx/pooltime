@@ -580,6 +580,44 @@ fn strong_value(v: &str) -> bool {
         || (v.len() >= 16 && upper && lower && digit)
 }
 
+/// Whether `v` is the name of a variable or CI secret (`APP_PROD_SERVICE_ACCOUNT_B64`), not a
+/// value: three or more parts in capitals, one of them a word such names are made of, and fewer
+/// than half of them ending in a digit or two (`B64`, `V2`). Strict, since what it takes for a
+/// name isn't looked at as a credential: a random value has digits all over, and a passphrase
+/// none of the words.
+fn names_a_secret(v: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PAT",
+        "ACCOUNT",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "CERT",
+        "CERTIFICATE",
+        "KEYSTORE",
+        "WEBHOOK",
+        "ID",
+        "URL",
+        "DSN",
+    ];
+    let parts: Vec<&str> = v.split('_').collect();
+    let plain = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_uppercase());
+    let numbered = |p: &str| {
+        let word = p.trim_end_matches(|c: char| c.is_ascii_digit());
+        plain(word) && word.len() <= 5 && p.len() - word.len() <= 2
+    };
+    let words = parts.iter().filter(|p| plain(p)).count();
+    parts.len() >= 3
+        && words * 2 > parts.len()
+        && parts
+            .iter()
+            .all(|p| p.len() <= 14 && (plain(p) || numbered(p)))
+        && parts.iter().any(|p| WORDS.contains(p))
+}
+
 /// A value in an assignment (`NAME=value`, a JSON string, a query parameter, a long flag's
 /// argument): 8+ characters with letters and digits and no word breaks, or [`strong_value`].
 pub fn assigned_value(v: &str) -> bool {
@@ -654,7 +692,8 @@ pub fn json_pairs(text: &str) -> impl Iterator<Item = (&str, &str)> {
 /// credential next to a credential-sounding name (`"apiKey": "…"`, `GH_PAT=…`, `Password=…;`,
 /// `password: …`, `X-API-Key: …`), flag (`--token …`, `-p …`, `-u user:pass`) or auth scheme
 /// (`Bearer …`, `Basic …`). In prose and command lines the value must look random on its own, so
-/// ordinary docs (`cargo test -p crate`, `secret: stored-in-keychain`) and git SHAs pass.
+/// ordinary docs (`cargo test -p crate`, `secret: stored-in-keychain`,
+/// `CI secrets: APP_SIGNING_KEY_B64`) and git SHAs pass.
 pub fn text_has_secret(text: &str) -> Option<&'static str> {
     if let Some(kind) = each_secret(text, &mut |_| true) {
         return Some(kind);
@@ -750,7 +789,19 @@ pub fn each_secret(
             .strip_suffix(':')
             .or_else(|| matches!(at(i + 1), ":" | "=").then_some(w));
         if let Some(n) = named.filter(|n| !n.is_empty()) {
-            let v = value_after(i + 1);
+            let mut v = value_after(i + 1);
+            // Names of secrets listed after a colon (`CI secrets: APP_SIGNING_KEY_B64, …`) are no
+            // values: what counts is what follows them.
+            if w.ends_with(':') || at(i + 1) == ":" {
+                let mut next = i + 1;
+                while names_a_secret(v.trim_end_matches('.')) {
+                    while !std::ptr::eq(at(next), v) {
+                        next += 1;
+                    }
+                    next += 1;
+                    v = value_after(next);
+                }
+            }
             if secret_key_name(n) && strong_value(v) && found(n, v) {
                 return Some("a credential value");
             }
@@ -1038,6 +1089,36 @@ mod tests {
             "postgresql://u:p@h/db and https://user:pass@host/x",
         ] {
             assert_eq!(text_has_secret(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_keys_name_in_prose_is_no_credential_but_a_real_one_there_is() {
+        for text in [
+            "Put its prod keys in the CI secrets: `APP_FIREBASE_PROD_SERVICE_ACCOUNT_B64`, `APP_PROD_PROJECT_ID`",
+            "secret: MY_APP_SIGNING_KEY_V2",
+            "CI secrets: `APP_PROD_SERVICE_ACCOUNT_B64` `APP_TEST_SERVICE_ACCOUNT_B64` and that is all",
+        ] {
+            assert_eq!(text_has_secret(text), None, "{text}");
+        }
+        for text in [
+            "Put its prod keys in the CI secrets: `Zq8Rt2Lm9Xw3Vb7Nk1Ps`, `APP_PROD_PROJECT_ID`",
+            // Behind the name.
+            "CI secrets: `APP_PROD_SERVICE_ACCOUNT_B64` Zq8Rt2Lm9Xw3Vb7Nk1Ps",
+            "CI secrets: APP_PROD_SERVICE_ACCOUNT_B64: Zq8Rt2Lm9Xw3Vb7Nk1Ps",
+            "CI secrets: `APP_PROD_SERVICE_ACCOUNT_B64` = `Zq8Rt2Lm9Xw3Vb7Nk1Ps`",
+            "CI secrets: `APP_PROD_SERVICE_ACCOUNT_B64`, `APP_PROD_API_KEY_V2`: Zq8Rt2Lm9Xw3Vb7Nk1Ps",
+            "CI secrets: APP_PROD_SERVICE_ACCOUNT_B64=Zq8Rt2Lm9Xw3Vb7Nk1Ps",
+            // Capitals, digits and underscores, but no name.
+            "secret: Q7ZK2_M9XW3_VB7NK_1PS4T",
+            "token: K7QX2M9FJ4T8W3ZB",
+            "secret: KEY_9F3K2_X7Q1Z_88B2C",
+            "password: BRIGHT_SUMMER_HOUSE_2024",
+            "password: PURPLE_WINTER_HOUSE7",
+            // Assigned, it is the value.
+            "API_TOKEN=APP_PROD_SERVICE_ACCOUNT_B64",
+        ] {
+            assert!(text_has_secret(text).is_some(), "{text}");
         }
     }
 

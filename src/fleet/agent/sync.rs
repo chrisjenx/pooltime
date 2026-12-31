@@ -61,8 +61,9 @@ fn diff_store(rel: &str) -> bool {
 
 /// How long a repo's identity (its origin URL) is trusted before git is asked again.
 const KEY_TTL: Duration = Duration::from_secs(600);
-/// Deletions one pass spreads without `pooltime agent share --confirm-deletes`: more than this
-/// many, or more than a quarter of one folder's files (two or more), are held back.
+/// Deletions one pass spreads without `pooltime agent share --confirm-deletes`: a folder that lost
+/// more than this many, or more than a quarter of its files (two or more), waits, and so do the
+/// deletions in the other folders when they are more than this many together.
 pub const MAX_DELETES: usize = 5;
 /// Tries at applying one server change before it is skipped until it changes again.
 const MAX_APPLY_TRIES: u32 = 3;
@@ -1673,7 +1674,8 @@ impl Engine {
 
     /// Deletions to spread: files this machine agreed on that are gone here. None under a
     /// folder that is missing or couldn't be read, and only with a confirmation when there are
-    /// many, a big part of one folder, or all of it.
+    /// many, a big part of one folder, or all of it. A note moved within its memory folder is no
+    /// deletion ([`Engine::moved`]).
     fn deletions(&mut self, local: &Bundle, handled: &HashSet<String>) -> Vec<SyncChange> {
         let mut dels: Vec<(String, u64, String)> = Vec::new();
         let mut gone: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
@@ -1721,25 +1723,38 @@ impl Engine {
             // Asked for again in full next pass, where they apply as at first contact.
             self.rescan = true;
         }
-        if dels.is_empty() {
-            return Vec::new();
+        let mut out = Vec::new();
+        if !self.confirmed {
+            (out, dels) = self.moved(local, dels);
         }
         let mut per_root: BTreeMap<&str, usize> = BTreeMap::new();
         for (_, _, r) in &dels {
             *per_root.entry(r.as_str()).or_default() += 1;
         }
-        let big_part = per_root.iter().any(|(r, n)| {
-            let had = self
-                .state
-                .files
-                .iter()
-                .filter(|(p, a)| !a.deleted && root_of(p) == *r)
-                .count();
-            *n > 1 && n * 4 > had
-        });
-        if (dels.len() > MAX_DELETES || big_part) && !self.confirmed {
-            let folders: Vec<String> = per_root.keys().map(|r| shown_path(r)).collect();
-            let files = match dels.len() {
+        let over: HashSet<String> = per_root
+            .iter()
+            .filter(|(r, n)| {
+                let had = self
+                    .state
+                    .files
+                    .iter()
+                    .filter(|(p, a)| !a.deleted && root_of(p) == **r)
+                    .count()
+                    - out.iter().filter(|(_, _, m)| m == *r).count();
+                **n > MAX_DELETES || (**n > 1 && *n * 4 > had)
+            })
+            .map(|(r, _)| guard_of(r).to_owned())
+            .collect();
+        let (mut held, mut spread): (Vec<_>, Vec<_>) = dels
+            .into_iter()
+            .partition(|(_, _, r)| !self.confirmed && over.contains(guard_of(r)));
+        if spread.len() > MAX_DELETES && !self.confirmed {
+            held.append(&mut spread);
+        }
+        if !held.is_empty() {
+            let folders: BTreeSet<&str> = held.iter().map(|(_, _, r)| r.as_str()).collect();
+            let folders: Vec<String> = folders.into_iter().map(shown_path).collect();
+            let files = match held.len() {
                 1 => "1 file".to_owned(),
                 n => format!("{n} files"),
             };
@@ -1749,9 +1764,9 @@ impl Engine {
                 folders.join(", "),
                 self.confirm_command()
             ));
-            return Vec::new();
         }
-        dels.into_iter()
+        out.append(&mut spread);
+        out.into_iter()
             .map(|(path, base, _)| SyncChange {
                 path,
                 base_seq: base,
@@ -1760,6 +1775,48 @@ impl Engine {
                 ..Default::default()
             })
             .collect()
+    }
+
+    /// The deletions among `dels` that are one half of a move within a memory folder (a note put
+    /// into `archive/`), and the other deletions. A note moved when the folder has a file with
+    /// just its content for each one gone: none is lost. Only once the server has those copies;
+    /// until then such a note is in neither list and waits for the next pass. Memory only, where
+    /// every file stands alone: a skill's `LICENSE` is in many skills, and going by it would take
+    /// half of a deleted skill off the other machines.
+    #[allow(clippy::type_complexity)]
+    fn moved(
+        &self,
+        local: &Bundle,
+        dels: Vec<(String, u64, String)>,
+    ) -> (Vec<(String, u64, String)>, Vec<(String, u64, String)>) {
+        if !dels.iter().any(|(_, _, r)| r.starts_with("memory/")) {
+            return (Vec::new(), dels);
+        }
+        // By folder and content: how many are gone, how many are here, how many of those the
+        // server has.
+        let mut count: HashMap<(String, &str), (usize, usize, usize)> = HashMap::new();
+        for (p, _, r) in &dels {
+            let sha = self.state.files[p].sha256.as_str();
+            count.entry((r.clone(), sha)).or_default().0 += 1;
+        }
+        for (p, l) in local {
+            if let Some(c) = count.get_mut(&(root_of(p), l.sha256.as_str())) {
+                let agreed = self.state.files.get(p);
+                c.1 += usize::from(!agreed.is_some_and(|a| a.deleted));
+                c.2 += usize::from(agreed.is_some_and(|a| !a.deleted && a.sha256 == l.sha256));
+            }
+        }
+        let (mut moved, mut rest) = (Vec::new(), Vec::new());
+        for d in dels {
+            let sha = self.state.files[&d.0].sha256.as_str();
+            let (gone, here, shared) = count[&(d.2.clone(), sha)];
+            if !d.2.starts_with("memory/") || gone > here {
+                rest.push(d);
+            } else if gone <= shared {
+                moved.push(d);
+            }
+        }
+        (moved, rest)
     }
 
     /// What lets the next pass spread what it held back, from any machine.
@@ -2630,6 +2687,15 @@ fn root_of(path: &str) -> String {
         ["config", _] => "config".to_owned(),
         [top, second, _] => format!("{top}/{second}"),
         _ => path.to_owned(),
+    }
+}
+
+/// The folders whose deletions wait together, by one's [`root_of`]: the profile's own ones, since
+/// a config dir wiped and made anew empties them all at once; any other folder on its own.
+fn guard_of(root: &str) -> &str {
+    match root.split_once('/') {
+        Some(("config", _)) => "config",
+        _ => root,
     }
 }
 
