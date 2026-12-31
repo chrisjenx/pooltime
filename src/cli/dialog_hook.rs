@@ -1119,25 +1119,35 @@ mod tests {
 
     const ON: &str = "[prompts]\nanswers = true";
 
-    /// The agent has no more to say, and hears the hook out.
+    /// The agent has said its verdict, and hears the hook out. Where the hook waits for more, end the
+    /// connection instead, as an agent does: to shut it only for writing doesn't always wake the
+    /// hook's read on macOS (#636).
     fn hear(mut c: UnixStream) {
-        // An error where the hook is gone already.
-        let _ = c.shutdown(std::net::Shutdown::Write);
         let _ = c.read_to_end(&mut Vec::new());
     }
 
-    /// What the hook prints for `input`, whose agent does `then` once it has the input.
-    fn beside(input: &str, then: impl FnOnce(&mut UnixStream) + Send + 'static) -> Option<String> {
+    /// What the hook prints for `input`, whose agent says `reply` once it has the input. It hears the
+    /// hook out after a `verdict`, and is gone after anything else.
+    fn beside(input: &str, reply: String, verdict: bool) -> Option<String> {
         let (d, l) = fleet(ON);
         let agent = std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
             let mut line = String::new();
             let mut from = BufReader::new(c.try_clone().unwrap());
             from.read_line(&mut line).unwrap();
-            then(&mut c);
-            hear(c);
+            let _ = c.write_all(reply.as_bytes());
+            drop(from);
+            if verdict {
+                hear(c);
+            }
         });
-        let out = ends(input, d.path()).expect("it ends");
+        let (input, at) = (input.to_owned(), d.path().to_owned());
+        // One that is taken shows, also where the agent is gone and isn't told.
+        let ask = move |l: &Limit| {
+            let out = allowed(input.as_bytes(), &at, l)?;
+            Some(out.told().unwrap_or_else(|| "taken, not told".into()))
+        };
+        let out = Clock::new().watching(ask, LONG).expect("it ends");
         agent.join().unwrap();
         out
     }
@@ -1149,14 +1159,10 @@ mod tests {
     #[test]
     fn a_verdict_is_printed_for_the_very_call_it_is_for() {
         let own = prompt::digest(&bash()).unwrap();
-        let printed = |reply: String| {
-            beside(&bash().to_string(), move |c| {
-                let _ = c.write_all(reply.as_bytes());
-            })
-        };
+        let printed = |reply, verdict| beside(&bash().to_string(), reply, verdict);
         for (allow, behavior) in [(true, "allow"), (false, "deny")] {
             for beats in ["", "\n", "\n\n\n"] {
-                let out = printed(format!("{beats}{}", verdict(allow, &own))).unwrap();
+                let out = printed(format!("{beats}{}", verdict(allow, &own)), true).unwrap();
                 let out: Value = serde_json::from_str(&out).unwrap();
                 let decision = &out["hookSpecificOutput"]["decision"];
                 assert_eq!(decision["behavior"], behavior);
@@ -1174,7 +1180,7 @@ mod tests {
             format!("\n{}", verdict(true, &own).trim_end()),
             format!("no\n{}", verdict(true, &own)),
         ] {
-            assert_eq!(printed(reply.clone()), None, "{reply:.60}");
+            assert_eq!(printed(reply.clone(), false), None, "{reply:.60}");
         }
     }
 
@@ -1215,9 +1221,7 @@ mod tests {
         }
         let one = calls(r#"{"a": 1}"#);
         let digest = prompt::digest(&serde_json::from_str(&one).unwrap()).unwrap();
-        let out = beside(&one, move |c| {
-            let _ = c.write_all(verdict(true, &digest).as_bytes());
-        });
+        let out = beside(&one, verdict(true, &digest), true);
         assert!(out.is_some(), "any other does");
         // Without the flag, as an older plugin has it, it is for dialogs and worktrees alone.
         for input in ["", "{", "[]", "{}", &bash().to_string()] {
