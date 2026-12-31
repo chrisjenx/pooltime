@@ -1265,6 +1265,7 @@ async fn report_loop(
                 // The load never makes a report due on its own, so it is only sampled to send.
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
+                    report.load.starts = usage.starts();
                     let mut used = usage.latest();
                     let everyone: Vec<Listed> =
                         profiles.all().iter().flat_map(|p| p.cli.listed()).collect();

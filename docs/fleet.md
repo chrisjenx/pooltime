@@ -762,7 +762,8 @@ all profiles, then each profile the fleet knows, then all again.
   [What a session is doing](#what-a-session-is-doing)), then Automated.
 - **Folder**: sessions grouped by project across machines, oldest first, as `claude agents` groups
   by folder.
-- **Machines**: each machine's load, available memory (cached files count as free), "memory pressure"
+- **Machines**: each machine's cores in use, whether it is
+  [slow to respond](#slow-to-respond), available memory (cached files count as free), "memory pressure"
   in amber while the machine is short of memory, free disk, Claude Code and pooltime versions, session
   counts, worktrees (how many are safe to remove, how many hold unsaved work), recent cleanups and
   the state of its shared Claude files. With less than half of the disk free it also says what takes
@@ -774,6 +775,22 @@ answer, since it comes from elsewhere. The folded header says what is inside (`A
 5 working · 2 completed`), the counts at the top leave them out (`9 automated`), and a search shows
 matches inside it. `Alt+A` tags the selected session, or makes a tagged one yours again. Pinned ones
 stay under Pinned, and those on an offline machine under Offline. The header offers no "remove all".
+
+### Slow to respond
+
+A line in amber under a machine's name says that whoever uses it waits for it, and the likeliest cause:
+`slow to respond: webshop starts 620 programs a second; they queue in macOS, not for cores`, `memory low`,
+`cpu busy` or `no cause found`. The agent measures it: every 15 seconds it starts a program that does
+nothing (`true`) five times. The machine is slow once three of the last four times took 6 ms or more on
+average (a calm Mac takes 1 to 2 ms, one with all cores computing 3 to 4), or four times its best
+since the agent started where that is more (10 ms at most), until at most one did.
+
+macOS passes each new process through services that take them one after the other, so hundreds of short
+ones a second (a test run that starts `git`, say) hold up everything else that starts while cores stay
+free. On a Mac the agent counts them, and names the project that started more than half of those it saw, with its
+part of them; with fewer than 300 a second in all they aren't named as the cause. The load average shows only on a slow
+machine, as it is often high on one that responds well. Nothing is limited or refused because of any of this.
+Agents that don't measure it yet say nothing.
 
 ### What a session is doing
 
@@ -3414,7 +3431,22 @@ An answer goes out after 5 seconds, 10 for what can't be undone; until then `Ent
 doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. An answer still held then goes at once. While the fleet server can't be reached it is tried again
 every few seconds as long as the view runs. Pictures of a question open in your browser as one page from a private temporary folder; nothing in it runs or loads from the web.
 
-A permission prompt or a dialog of a session on the list's project stands among the questions, but is answered in that session: `→` opens it.
+**What other sessions wait for** stands among the questions: each dialog and each permission prompt of a session on the list's
+project. You answer it there, and the answer goes straight to that session, not to the assistant.
+
+- A dialog's questions come one after the other, `question 2 of 3` behind the open one, and go as one reply after the last. `Enter` on one
+  you answered goes back to it. In a question that takes several, a number ticks and `Enter` sends what is ticked; `Space`
+  or a click ticks too. Your own words go along with the ticks.
+- A permission prompt has the rules of [Allow and Deny from a view](#allow-and-deny-from-a-view): `↓` leads to *Allow once* only after all of the call was in view,
+  no number answers it, and what you type on *Deny* goes with it. It goes at once: there is no way back.
+- An answer goes only to the very dialog or prompt you read, once, and into a dialog only if its machine finds the same words there. If the session was
+  answered elsewhere first, the row says so and yours is not used.
+- What the page can't show whole, such as an option with a preview, or what the session's machine takes no answer for, says that you
+  can't pick it there: `→` opens the session. What is hidden because it looks like a password or key says so (`•••`).
+
+**The chat** has a row of pooltime's on top: the project, how many questions wait for you, and the way back, which a click on the row
+is too, if the session takes the mouse. The session gets a window that is one row lower.
+
 How much an assistant decides by itself is not on the page yet.
 
 ### How much an assistant decides
@@ -6582,7 +6614,8 @@ An agent sends the server, and the server passes to every view:
   command that runs Claude Code (with its config dir);
 - its repos (names, paths, GitHub projects) and the names and descriptions of the slash commands
   and skills a new session could use;
-- its role and capacity; load, memory, swap, memory pressure and disk numbers; what uses it (program,
+- its role and capacity; load, memory, swap, memory pressure and disk numbers; whether it is slow to respond, how many programs it starts a second and
+  the project that starts most; what uses it (program,
   emulator and simulator names, project, worktree, session id, processor and memory use, never a
   command line); its worktrees (path, branch, size, state) and what cleanup
   removed; the state of shared Claude files;

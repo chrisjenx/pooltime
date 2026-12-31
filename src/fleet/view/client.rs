@@ -829,6 +829,27 @@ impl Client {
         Ok((o.machine, o.result))
     }
 
+    /// Hand `r` to the session's dialog that asks just what the owner was shown, or to nothing. `tried`:
+    /// it may have arrived already, first sent this long ago; it is delivered once.
+    pub async fn answer_dialog(
+        &self,
+        r: &super::page::Reply,
+        tried: Option<Duration>,
+    ) -> anyhow::Result<()> {
+        let mut body = json!({
+            "text": r.text,
+            "send_id": r.send_id,
+            "dialog": r.dialog,
+            "answers": r.answers,
+            "shown": r.shown,
+        });
+        if let Some(t) = tried {
+            body["tried_ms_ago"] = json!(t.as_millis() as u64);
+        }
+        let path = format!("/sessions/{}/reply", crate::cli::client::seg(&r.session));
+        self.command(&path, Some(body)).await.map(drop)
+    }
+
     /// What the session's permission prompts ask that can be answered from here.
     pub async fn prompts(
         &self,
@@ -942,7 +963,10 @@ impl Client {
     /// Answer a question on a list, as it was shown.
     pub async fn list_answer(&self, a: &super::page::Send) -> anyhow::Result<u64> {
         let body = json!({ "shown": a.shown, "picked": a.picked, "words": a.words });
-        let what = format!("questions/Q{}/answer", a.question);
+        let super::page::Key::Asked(n) = a.key else {
+            bail!("that is no question of a list");
+        };
+        let what = format!("questions/Q{n}/answer");
         self.list_change(&a.list, &what, body).await
     }
 
