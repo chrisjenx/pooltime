@@ -97,13 +97,11 @@ impl Checks {
             }
             Err(why) => {
                 // What it said a while ago is worth more, also before this server started.
-                let said = l.requests[&run.request].waiting.contains_key(&run.stage);
-                let at = last(&run).or(said.then_some(began));
+                let waits = l.requests[&run.request].waiting.get(&run.stage);
+                let said = waits.is_some_and(|w| w.about.is_some());
+                let at = last(&run).filter(|_| said).or(said.then_some(began));
                 if at.is_none_or(|at| now.saturating_sub(at) >= GOOD) {
-                    note(state, head, l, move |l| {
-                        l.ran(&run, Says::Unknown(why.clone()), "", now)
-                    })
-                    .await;
+                    note(state, head, l, move |l| l.nobody_runs(&run, &why, now)).await;
                 }
                 return;
             }
@@ -379,21 +377,20 @@ mod tests {
         let nobody = || says("passed", "");
         assert!(rig.look(NOW, nobody()).await.is_empty());
         assert_eq!(rig.why(), "site: no machine that is up has acme/shop");
-        let gone = |l: &mut Whole| l.requests.get_mut(&1).unwrap().waiting.clear();
-        rig.change(gone);
         rig.machine("m1", "acme/other", &[capability::LIST_CHECKS]);
         assert!(rig.look(NOW, nobody()).await.is_empty());
         assert_eq!(rig.why(), "site: no machine that is up has acme/shop");
-        rig.change(gone);
         rig.machine("m1", "Acme/Shop", &[capability::PULLS]);
         assert!(rig.look(NOW, nobody()).await.is_empty());
         let old = "site: the pooltime on m1 is too old to run checks: update it";
         assert_eq!(rig.why(), old);
         // What was said last stays for a while, and then that nobody can say it now.
-        rig.change(gone);
-        rig.change(|l| l.checked(1, "live", Says::NotYet("v1 is live".into()), NOW));
+        rig.change(|l| {
+            let run = l.runs().remove(0).2.unwrap();
+            l.ran(&run, Says::NotYet("v1 is live".into()), "acme/shop", NOW);
+        });
         rig.look(NOW + MINUTE, nobody()).await;
-        assert_eq!(rig.why(), "v1 is live");
+        assert_eq!(rig.why(), "site: v1 is live");
         rig.look(NOW + GOOD, nobody()).await;
         assert_eq!(rig.why(), old);
     }

@@ -214,7 +214,10 @@ fn report(st: &FleetState, sessions: &[SessionInfo], asks_github: bool) {
     };
     if asks_github {
         r.capabilities.push(capability::PULLS.into());
-        r.capabilities.push(capability::LIST_CHECKS.into());
+        // A session `old` stands for an older pooltime there.
+        if !sessions.iter().any(|s| s.session_id == "old") {
+            r.capabilities.push(capability::LIST_CHECKS.into());
+        }
     }
     st.registry().report("m1", r, Instant::now());
 }
@@ -1125,9 +1128,13 @@ async fn a_pull_request_that_stands_still_is_told_and_github_asked_seldom() {
     assert_eq!(asked(), 1);
     // Another server on the same database knows when that was.
     let known = pulls_known(&rig, NOW + 59 * MINUTE);
+    let lists = rig.state.lists.clone().unwrap();
+    let (head, l) = lists.read(&rig.id).unwrap();
     assert!(!pulls::is_time(
+        &rig.state,
+        &head,
         &known,
-        &Whole::default(),
+        &l,
         NOW + 59 * MINUTE
     ));
     // 8 is a day old by now.
@@ -1384,6 +1391,7 @@ async fn a_stage_passes_by_what_github_says() {
 #[tokio::test]
 async fn an_older_pooltime_that_answers_is_named_and_asked_hourly() {
     let rig = Rig::new(Running::On);
+    rig.report(vec![idle("a1"), idle("old")]);
     rig.github_says(Pulls {
         all: true,
         ..Default::default()
@@ -1402,6 +1410,10 @@ async fn an_older_pooltime_that_answers_is_named_and_asked_hourly() {
     let lists = rig.state.lists.clone().unwrap();
     let r = lists.read(&rig.id).unwrap().1.requests[&1].clone();
     assert!(r.waiting["merged"].why.contains("too old"));
+    // Once it is updated it is asked soon.
+    rig.report(vec![idle("a1")]);
+    rig.hears(NOW + 91 * MINUTE).await;
+    assert_eq!(rig.github.lock().unwrap().1.len(), 3);
 }
 
 /// A server that restarts all the time tells as often as one that never does.

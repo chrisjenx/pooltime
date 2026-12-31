@@ -264,9 +264,9 @@ pub(super) async fn ask(state: &FleetState, head: &Head, l: &Whole, known: &Know
         return silent("the project of this list is not on GitHub".into()).await;
     };
     let (links, released) = links(l, now);
-    let able = match links.is_empty() {
-        true => Err(String::new()),
-        false => who_has(state, &repo, capability::LIST_CHECKS, true),
+    let able = match l.waits_for_a_fact() {
+        false => Err(String::new()),
+        true => who_has(state, &repo, capability::LIST_CHECKS, true),
     };
     let able = able.or_else(|_| who_has(state, &repo, capability::PULLS, true));
     // Another one each time: one whose sign-in can't see the project doesn't stop it for good.
@@ -278,7 +278,7 @@ pub(super) async fn ask(state: &FleetState, head: &Head, l: &Whole, known: &Know
         }
         Err(why) => return silent(why).await,
     };
-    let (id, every) = (head.id.clone(), every(known, l));
+    let (id, every) = (head.id.clone(), every(state, head, known, l));
     if on_lists(state, move |l| l.asks(&id, every, now)).await != Some(true) {
         return;
     }
@@ -311,8 +311,14 @@ fn tells_links(known: &Known) -> bool {
     known.said.as_ref().is_some_and(|s| s.links.is_some())
 }
 
-fn every(known: &Known, l: &Whole) -> u64 {
-    let soon = known.answered && tells_links(known) && l.to_ask().iter().any(|r| r.0);
+fn every(state: &FleetState, head: &Head, known: &Known, l: &Whole) -> u64 {
+    // One that was updated since the last answer can say it now.
+    let able = || {
+        let repo = repo(&head.project);
+        repo.is_some_and(|r| who_has(state, &r, capability::LIST_CHECKS, true).is_ok())
+    };
+    let waits = known.answered && l.to_ask().iter().any(|r| r.0);
+    let soon = waits && (tells_links(known) || able());
     if soon {
         SOON
     } else {
@@ -321,8 +327,8 @@ fn every(known: &Known, l: &Whole) -> u64 {
 }
 
 /// Whether it is time to ask again.
-pub(super) fn is_time(known: &Known, l: &Whole, now: u64) -> bool {
-    now.saturating_sub(known.asked_at) >= every(known, l)
+pub(super) fn is_time(state: &FleetState, head: &Head, known: &Known, l: &Whole, now: u64) -> bool {
+    now.saturating_sub(known.asked_at) >= every(state, head, known, l)
 }
 
 /// The open pull requests that stand still, with nobody on them and nothing on the list about them.

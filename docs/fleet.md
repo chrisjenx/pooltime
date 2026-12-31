@@ -3432,6 +3432,9 @@ A pull request that was closed without a merge is left out as long as there is a
 What passed this way is taken back when GitHub says otherwise while the request is open: a check that turns red, an issue that is
 opened again, a second pull request. GitHub is asked in the same call as for [what stands still](#news-and-how-an-assistant-is-woken), every ten minutes while a stage waits for one of these, and an hour after a call that failed.
 
+A request with parts goes past such a stage with one of its parts, unless it links something itself that the check is about: then that is looked at. A part that
+was dropped counts for nothing.
+
 **Scripts** tell the rest, such as whether a site is live. The assistant proposes one with all of its text, and nothing of it runs before your yes. From
 then on just that text runs, and only for a stage that names it:
 
@@ -3442,7 +3445,7 @@ then on just that text runs, and only for a stage that names it:
 - It prints one line: `passed`, `not yet` or `unknown`, and after a colon or a tab why. Anything else, an error or no answer passes nothing.
 - An answer counts for that one run, and only if the list still waits for just that: not once the stages, the links or the script changed, nor while the list is paused. A pass ends too when the request's links or the script change: then it runs anew.
 - It gets every link of the request or doesn't run: each has to be a whole one (`https://…`).
-- It runs once no stage before it waits for you or for another check, every ten minutes, and every hour after it said the same for a day. One at a time for each list.
+- It runs once no stage before it, nor one of an open part, waits for you or for another check, every ten minutes, and every hour after it said the same for a day. One at a time for each list.
 
 A program that has a machine's token can answer for a run that this machine was given, as with all that machines report. It is **no sandbox**: a script can do what your user can on that machine, so read it before your yes. It gets the profile's GitHub sign-in (`GH_TOKEN`), but not the rest of the agent's
 environment. A file of the checkout that it starts is not a part of what you approved, and sessions can change that. `POST …/checks/end` takes a script back;

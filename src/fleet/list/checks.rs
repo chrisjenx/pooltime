@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::levels::{Check, Said, What};
-use super::{its_own, stages_for, By, Group, Request, Stage, Whole};
+use super::{its_own, left, stages_for, By, Group, Request, Stage, Whole};
 use crate::fleet::claude::pulls::item;
 use crate::fleet::proto::{hides, Linked};
 
@@ -75,8 +75,20 @@ pub struct Waits {
     pub why: String,
     /// Since when it says so, in Unix milliseconds.
     pub at: u64,
+    /// For what a script said: what it was about ([`Run::about`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
+}
+
+/// Whether the check that a stage names `check` is about `link`, going by its address.
+pub(super) fn is_about(check: &str, link: &str) -> bool {
+    match Fact::of(check) {
+        Some(Fact::Closed) => item(link).is_some() && link.contains("/issues/"),
+        Some(_) => item(link).is_some() && link.contains("/pull/"),
+        None => true,
+    }
 }
 
 /// One run of an approved script: for which stage of which request, and with what.
@@ -312,10 +324,16 @@ impl Whole {
     pub fn runs(&self) -> Vec<(u64, String, Result<Run, String>)> {
         let mut out = Vec::new();
         for (n, r) in self.open_requests() {
-            let all = its_own(&self.about.stages, r, &self.parts(n));
-            let next = all
-                .into_iter()
-                .find(|s| s.check.is_some() || matches!(s.group, Group::Yours | Group::Waiting));
+            let (stages, parts) = (&self.about.stages, self.parts(n));
+            let holds =
+                |s: &&Stage| s.check.is_some() || matches!(s.group, Group::Yours | Group::Waiting);
+            let next = its_own(stages, r, &parts).into_iter().find(holds);
+            // An open part that is further back holds the whole.
+            let place = |s: &Stage| stages.iter().position(|x| x.name == s.name);
+            let open = parts.iter().filter(|p| p.closed_at.is_none());
+            let back = open.filter_map(|p| left(stages, p, &[]).into_iter().find(holds));
+            let back = back.map(place).min();
+            let next = next.filter(|s| back.is_none_or(|b| b >= place(s)));
             let Some(s) = next.filter(|s| matches!(s.group, Group::Moving | Group::Done)) else {
                 continue;
             };
@@ -350,14 +368,23 @@ impl Whole {
                 let is = |c: &Check| p.about.as_ref() == Some(&about(&c.digest, links));
                 p.by != By::Check || script.is_none_or(is)
             });
+            r.waiting.retain(|name, w| {
+                let stage = stages.iter().find(|s| s.name == *name);
+                let script = stage.and_then(|s| checks.get(s.check.as_ref()?));
+                let is = |c: &Check| {
+                    w.about
+                        .as_ref()
+                        .is_none_or(|a| *a == about(&c.digest, links))
+                };
+                script.is_none_or(is)
+            });
         }
     }
 
     /// Note what the script of `run` said: only while the list waits for just that run. `repo` is the
     /// list's own project.
     pub fn ran(&mut self, run: &Run, says: Says, repo: &str, now: u64) {
-        let same = |(_, _, r): &(u64, String, Result<Run, String>)| r.as_ref() == Ok(run);
-        if self.runs().iter().any(same) {
+        if self.waits_for(run) {
             let by = |why: String| format!("{}: {why}", run.check);
             let links: Vec<_> = run.links.iter().map(|l| name(l, repo)).collect();
             let says = match says {
@@ -375,6 +402,22 @@ impl Whole {
             if let Some(p) = passed.filter(|p| p.by == By::Check) {
                 p.about = Some(run.about());
             }
+            let r = self.requests.get_mut(&run.request);
+            if let Some(w) = r.and_then(|r| r.waiting.get_mut(&run.stage)) {
+                w.about = Some(run.about());
+            }
+        }
+    }
+
+    fn waits_for(&self, run: &Run) -> bool {
+        self.runs().iter().any(|(_, _, r)| r.as_ref() == Ok(run))
+    }
+
+    /// Note why nobody can do `run`.
+    pub fn nobody_runs(&mut self, run: &Run, why: &str, now: u64) {
+        if self.waits_for(run) {
+            let says = Says::Unknown(format!("{}: {why}", run.check));
+            self.checked(run.request, &run.stage, says, now);
         }
     }
 
@@ -405,8 +448,13 @@ impl Whole {
         if r.passed.contains_key(stage) || r.waiting.get(stage).is_some_and(|w| w.why == why) {
             return;
         }
-        let more = Map::new();
-        r.waiting.insert(stage.into(), Waits { why, at: now, more });
+        let waits = Waits {
+            why,
+            at: now,
+            about: None,
+            more: Map::new(),
+        };
+        r.waiting.insert(stage.into(), waits);
     }
 
     /// The owner takes a script back: it runs no more. A stage that names it waits until the stages
@@ -721,6 +769,16 @@ mod tests {
         l.set("R1", set(json!({"line": "on its way"})), None, NOW)
             .unwrap();
         assert_eq!(at(&l), None, "nothing of that changed");
+        let mut waits = l.clone();
+        waits.requests.get_mut(&1).unwrap().passed.clear();
+        waits.ran(&run, Says::NotYet("v1".into()), "acme/shop", NOW);
+        assert!(waits.requests[&1].waiting.contains_key("live"));
+        let new = json!({"links": [link("pull", 8)]});
+        waits.set("R1", set(new), None, NOW).unwrap();
+        assert!(
+            waits.requests[&1].waiting.is_empty(),
+            "that was of the other"
+        );
         let mut other = l.clone();
         let links = json!({"links": [link("pull", 8)]});
         other.set("R1", set(links), None, NOW).unwrap();
@@ -746,8 +804,43 @@ mod tests {
         let whole = l.requests.get_mut(&1).unwrap();
         whole.passed.clear();
         whole.begun_at = None;
+        assert_eq!(at(&l), Some("merged"), "what it links itself is looked at");
+        l.requests.get_mut(&1).unwrap().links.clear();
         assert_eq!(at(&l), Some("live"));
         assert_eq!(l.runs().len(), 1);
+        // Another part is behind: nothing of the whole can be live yet.
+        let mut behind = l.requests[&2].clone();
+        behind.closed_at = None;
+        behind.passed.clear();
+        l.requests.insert(3, behind);
+        assert_eq!(at(&l), Some("building"));
+        assert!(l.runs().iter().all(|(n, ..)| *n != 1));
+        l.requests.remove(&3);
+        // One that was dropped got nowhere.
+        l.requests.get_mut(&2).unwrap().dropped = true;
+        assert_eq!(at(&l), Some("building"));
+        assert!(l.runs().is_empty());
+    }
+
+    /// Another kind is no way round a check for other links.
+    #[test]
+    fn a_kind_takes_no_new_links_past_a_check() {
+        let mut l = list();
+        let stages = json!([
+            {"name": "merged", "group": "moving", "check": "pr-merged", "kinds": ["code"]},
+            {"name": "said", "group": "done", "kinds": ["code", "note"]},
+        ]);
+        l.about.stages = serde_json::from_value(stages).unwrap();
+        l.requests.get_mut(&1).unwrap().kind = Some("code".into());
+        pass(&mut l, "merged", By::Check);
+        let mut set = |v: Value| l.set("R1", serde_json::from_value(v).unwrap(), None, NOW);
+        let new = [link("pull", 8)];
+        let why = set(json!({"kind": "note", "links": new})).unwrap_err();
+        assert!(why.contains("a check tells"), "{why}");
+        set(json!({"kind": "note"})).unwrap();
+        let why = set(json!({"links": new})).unwrap_err();
+        assert!(why.contains("keeps its links"), "{why}");
+        set(json!({"links": [link("pull", 7)]})).unwrap();
     }
 
     #[test]

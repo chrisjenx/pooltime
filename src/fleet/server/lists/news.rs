@@ -960,7 +960,7 @@ impl Teller {
         let last_on = Arc::new(last_on);
         for o in offices {
             if o.list.about.running == Running::On {
-                if pulls::is_time(&o.github, &o.list, now) {
+                if pulls::is_time(state, &o.head, &o.github, &o.list, now) {
                     let (state, head) = (state.clone(), o.head.clone());
                     let (list, known) = (o.list.clone(), o.github.clone());
                     at_it.spawn(async move { pulls::ask(&state, &head, &list, &known, now).await });

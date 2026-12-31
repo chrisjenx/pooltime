@@ -614,10 +614,15 @@ fn left<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Sta
 
 /// What is left of `r` itself. What one of its parts got past, it did for the whole, unless a session
 /// is or was on the whole too: then that has work of its own. Nor does a yes to a part outweigh the
-/// owner's no to the whole.
+/// owner's no to the whole; and where the whole links something that a check is about, that check tells.
 fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
+    let looked_at = |s: &Stage| {
+        let check = s.check.as_deref();
+        check.is_some_and(|c| r.links.iter().any(|l| checks::is_about(c, l)))
+    };
     let past = |s: &Stage| {
-        parts.iter().any(|p| {
+        // One that was dropped got nowhere.
+        parts.iter().filter(|p| !p.dropped).any(|p| {
             let named = |x: &&Stage| x.name == s.name;
             stages_for(stages, p.kind.as_deref()).iter().any(named)
                 && !left(stages, p, &[]).iter().any(named)
@@ -625,7 +630,7 @@ fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a 
     };
     let mut own = left(stages, r, parts);
     let worked = r.begun_at.is_some() || !r.who.is_empty();
-    own.retain(|s| worked || r.turned_down.contains(&s.name) || !past(s));
+    own.retain(|s| worked || r.turned_down.contains(&s.name) || looked_at(s) || !past(s));
     own
 }
 
