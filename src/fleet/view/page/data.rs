@@ -42,6 +42,8 @@ pub struct Read {
     /// The levels that the server offers for each area, with what the assistant does at each, in a
     /// sentence and in a few words. None from a server that knows no levels.
     pub offered: BTreeMap<Area, Vec<Offered>>,
+    /// The machines that would run its scripts now.
+    pub runs_on: Vec<String>,
 }
 
 /// A level as the server offers it.
@@ -116,6 +118,7 @@ impl Read {
             // An older server says nothing of them.
             closed: Vec::deserialize(&v["closed"]).unwrap_or_default(),
             offered: offered(&v["areas"]).ok_or_else(newer)?,
+            runs_on: Vec::deserialize(&v["runs_on"]).unwrap_or_default(),
         })
     }
 

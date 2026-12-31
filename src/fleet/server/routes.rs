@@ -253,6 +253,10 @@ pub fn router(state: Shared) -> Router {
         )
         .route("/fleet/v1/lists/{id}/levels", post(lists::set_level))
         .route("/fleet/v1/lists/{id}/rules", post(lists::add_rule))
+        .route(
+            "/fleet/v1/lists/{id}/changes/{change}/back",
+            post(lists::take_back),
+        )
         .route("/fleet/v1/lists/{id}/checks/end", post(lists::end_check))
         .route(
             "/fleet/v1/lists/{id}/rules/{rule}/end",

@@ -83,17 +83,11 @@ impl Checks {
             return;
         };
         let own = repo(&head.project);
-        let machine = match &own {
-            None => Err("the project of this list is not on GitHub".into()),
-            Some(repo) => who_has(state, repo, capability::LIST_CHECKS, false),
-        };
-        let machine = match machine {
-            // Another one each hour, and one that the owner works at only where there is no other.
+        let machine = match able(state, &head.project) {
+            // Another one each hour.
             Ok(mut all) => {
-                let first = all[0].0;
-                all.retain(|(local, _)| *local == first);
                 let n = (now / HOUR) as usize % all.len();
-                all.swap_remove(n).1
+                all.swap_remove(n)
             }
             Err(why) => {
                 // What it said a while ago is worth more, also before this server started.
@@ -135,6 +129,23 @@ impl Checks {
         })
         .await;
     }
+}
+
+/// The machines that are up and may run the scripts of a list of `project`, at least one, or why there is
+/// none. One that the owner works at only where there is no other.
+fn able(state: &FleetState, project: &str) -> Result<Vec<String>, String> {
+    let Some(repo) = repo(project) else {
+        return Err("the project of this list is not on GitHub".into());
+    };
+    let mut all = who_has(state, &repo, capability::LIST_CHECKS, false)?;
+    let first = all[0].0;
+    all.retain(|(local, _)| *local == first);
+    Ok(all.into_iter().map(|(_, name)| name).collect())
+}
+
+/// The machines that would run a script of a list of `project` now, for its owner to see.
+pub(in crate::fleet::server) fn runs_on(state: &FleetState, project: &str) -> Vec<String> {
+    able(state, project).unwrap_or_default()
 }
 
 /// What `machine` said of run `id`. Whatever isn't a clear answer to just that passes nothing.
@@ -181,7 +192,7 @@ mod tests {
     }
 
     impl Rig {
-        /// A list that waits for the script `site`, approved or only proposed.
+        /// A list that whose stage `live` has a script, approved or only proposed.
         fn new(approved: bool) -> Rig {
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("fleet.db");
@@ -202,14 +213,14 @@ mod tests {
             };
             rig.change(|l| {
                 l.about.running = Running::On;
+                let stage = json!([{"name": "live", "group": "done"}]);
+                l.about.stages = serde_json::from_value(stage).unwrap();
                 let p = json!({"why": "x",
-                    "check": {"name": "site", "does": "Is it live?", "script": SCRIPT}});
+                    "check": {"step": "live", "does": "Is it live?", "script": SCRIPT}});
                 l.propose(serde_json::from_value(p).unwrap(), 1).unwrap();
                 if approved {
                     l.answer_change(1, Said::Yes, None, "desk", 2).unwrap();
                 }
-                let stage = json!([{"name": "live", "group": "done", "check": "site"}]);
-                l.about.stages = serde_json::from_value(stage).unwrap();
                 let r = json!({"title": "Paint", "words": "x", "asked_at": 1, "begun_at": 1,
                     "links": ["https://github.com/acme/shop/pull/7"]});
                 l.requests.insert(1, serde_json::from_value(r).unwrap());
@@ -298,11 +309,14 @@ mod tests {
         let rig = Rig::new(false);
         rig.machine("m1", "acme/shop", &[capability::LIST_CHECKS]);
         assert!(rig.look(NOW, says("passed", "")).await.is_empty());
-        assert_eq!(rig.why(), "no script \"site\" is approved");
+        assert!(
+            rig.request().waiting.is_empty(),
+            "a session's word is enough"
+        );
 
         let rig = Rig::new(true);
         rig.machine("m1", "acme/shop", &[capability::LIST_CHECKS]);
-        rig.change(|l| l.about.checks.get_mut("site").unwrap().script += "\ntrue");
+        rig.change(|l| l.about.checks.get_mut("live").unwrap().script += "\ntrue");
         assert!(rig.look(NOW, says("passed", "")).await.is_empty());
         assert!(rig.why().contains("not as it was approved"));
 
@@ -322,7 +336,7 @@ mod tests {
         assert_eq!(script, SCRIPT);
         assert_eq!(*digest, crate::release::sha256_hex(SCRIPT.as_bytes()));
         assert_eq!((links.len(), request.as_str()), (1, "R1"));
-        assert_eq!(rig.why(), "site: v1 is live");
+        assert_eq!(rig.why(), "live: v1 is live");
         // Every ten minutes, and every hour once it has said the same for a day.
         let soon = rig.look(NOW + 9 * MINUTE, says("passed", "")).await;
         assert!(soon.is_empty());
@@ -333,7 +347,7 @@ mod tests {
             .await
             .is_empty());
         rig.look(day + HOUR, says("passed", "v2 is live")).await;
-        assert_eq!(rig.request().passed["live"].proof, "site on #7: v2 is live");
+        assert_eq!(rig.request().passed["live"].proof, "live on #7: v2 is live");
     }
 
     #[tokio::test]
@@ -358,7 +372,7 @@ mod tests {
             };
             assert_eq!(rig.look(NOW, wrong).await.len(), 1);
             assert!(rig.request().passed.is_empty());
-            assert_eq!(rig.why(), format!("site: not run on m1: {why}"));
+            assert_eq!(rig.why(), format!("live: not run on m1: {why}"));
         }
         // Paused while it ran: that says nothing any more.
         let rig = Rig::new(true);
@@ -376,13 +390,13 @@ mod tests {
         let rig = Rig::new(true);
         let nobody = || says("passed", "");
         assert!(rig.look(NOW, nobody()).await.is_empty());
-        assert_eq!(rig.why(), "site: no machine that is up has acme/shop");
+        assert_eq!(rig.why(), "live: no machine that is up has acme/shop");
         rig.machine("m1", "acme/other", &[capability::LIST_CHECKS]);
         assert!(rig.look(NOW, nobody()).await.is_empty());
-        assert_eq!(rig.why(), "site: no machine that is up has acme/shop");
+        assert_eq!(rig.why(), "live: no machine that is up has acme/shop");
         rig.machine("m1", "Acme/Shop", &[capability::PULLS]);
         assert!(rig.look(NOW, nobody()).await.is_empty());
-        let old = "site: the pooltime on m1 is too old to run checks: update it";
+        let old = "live: the pooltime on m1 is too old to run checks: update it";
         assert_eq!(rig.why(), old);
         // What was said last stays for a while, and then that nobody can say it now.
         rig.change(|l| {
@@ -390,7 +404,7 @@ mod tests {
             l.ran(&run, Says::NotYet("v1 is live".into()), "acme/shop", NOW);
         });
         rig.look(NOW + MINUTE, nobody()).await;
-        assert_eq!(rig.why(), "site: v1 is live");
+        assert_eq!(rig.why(), "live: v1 is live");
         rig.look(NOW + GOOD, nobody()).await;
         assert_eq!(rig.why(), old);
     }

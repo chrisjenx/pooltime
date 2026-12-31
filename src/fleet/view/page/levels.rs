@@ -11,6 +11,7 @@ use super::super::app::{within, Action, App};
 use super::super::input::Input;
 use super::data::Read;
 use super::rows::Row;
+use super::script;
 use super::{Behind, Do, Held, HeldState, Key, Open, Page, Send, Spot, TOO_SOON};
 use crate::fleet::list::levels::{Area, Change, Decision, Level, Said, What};
 
@@ -23,10 +24,11 @@ pub(super) const SAYS: [&str; 3] = [
 
 /// Whether the page can show all that a yes to `c` is to. What it can't it leaves out.
 pub(super) fn here(c: &Change) -> bool {
-    match c.what {
+    match &c.what {
         What::Level { .. } | What::Rule { .. } => true,
-        // They get a screen of their own (#349).
-        What::Stages { .. } | What::Check { .. } => false,
+        // One from before a change named its step: a yes wouldn't do what the frame says.
+        What::Check { name, step, .. } => step.as_ref() == Some(name),
+        What::Stages { before, stages } => before.iter().chain(stages).all(|s| s.more.is_empty()),
     }
 }
 
@@ -44,13 +46,7 @@ pub(super) fn went(read: &Read, n: u64, c: &Change) -> Went {
     if c.verdict.as_ref().is_none_or(|v| v.said != Said::Yes) {
         return Went::No;
     }
-    let l = &read.whole;
-    let holds = match c.what {
-        What::Level { area, .. } => l.moved(area).is_some_and(|m| m.change == Some(n)),
-        What::Rule { .. } => rule_of(read, n).is_some(),
-        What::Stages { .. } | What::Check { .. } => false,
-    };
-    if holds {
+    if read.whole.holds(n) {
         Went::Holds
     } else {
         Went::Back
@@ -100,6 +96,17 @@ pub(super) fn was_read(page: &Page, rows: &[Row], shown: (usize, usize)) {
     let Some(key @ Key::Change(_)) = page.open_question() else {
         return;
     };
+    let Key::Change(n) = key else { return };
+    let asks = page.read.as_ref().and_then(|r| r.whole.changes.get(n));
+    let Some(asks) = asks.map(Change::asks) else {
+        return;
+    };
+    // What says something else now has to be read again.
+    let drawn = Some((*n, asks));
+    if *page.view.drawn.borrow() != drawn {
+        page.view.drawn.replace(drawn);
+        page.view.read.replace(Default::default());
+    }
     let its = |r: &Row| match &r.spot {
         Some(Spot::Question(k) | Spot::Read(k, _)) => k == key,
         _ => false,
@@ -115,7 +122,11 @@ pub(super) fn was_read(page: &Page, rows: &[Row], shown: (usize, usize)) {
     let seen = seen.filter(|(_, row)| (shown.0..shown.1).contains(*row));
     read.1.extend(seen.map(|(i, _)| i));
     let whole = !page.view.cut.get();
-    page.view.read_all.set(whole && read.1.len() == all.len());
+    let whole = whole && read.1.len() == all.len();
+    page.view.read_all.set(whole);
+    if whole {
+        page.scripts.frame_was_read();
+    }
 }
 
 impl super::Words {
@@ -155,7 +166,13 @@ impl Page {
         d.is_some_and(|d| d.not_before.is_some() && d.gone_at.is_none())
     }
 
-    fn set(&mut self, what: String, body: Value, not: &'static str, now: Instant) -> Action {
+    pub(super) fn set(
+        &mut self,
+        what: String,
+        body: Value,
+        not: &'static str,
+        now: Instant,
+    ) -> Action {
         self.words.failed = None;
         self.note("on its way…", now);
         Action::Page(Do::Set {
@@ -179,6 +196,7 @@ impl Page {
             Spot::UndoYes(n) if self.undoing == Some(*n) => Spot::UndoNo(*n),
             Spot::UndoYes(n) | Spot::Again(n, _) => Spot::Decision(*n),
             Spot::EndRule(n) => Spot::Rule(*n),
+            Spot::EndWay(step) => Spot::Way(step.clone()),
             _ => return,
         };
     }
@@ -196,7 +214,7 @@ impl Page {
         if let Some(b) = self.behind.take() {
             self.open = b.open;
             self.undoing = None;
-            self.at = Spot::Decides;
+            self.at = if b.ways { Spot::Ways } else { Spot::Decides };
             self.view.top.set(b.top);
             self.view.anchor.replace(None);
         }
@@ -210,10 +228,16 @@ impl App {
 
     /// Changes that are new get a row, below the others.
     pub(super) fn changes_sync(&mut self) {
+        self.scripts_sync();
+        let Some(p) = &self.lists.page else { return };
+        let Some(read) = &p.read else { return };
+        // One that comes in the place of another gets its row once that lets go of it.
+        let next = p.changes.iter().filter_map(|n| script::successor(read, *n));
+        let next: Vec<u64> = next.collect();
         let p = self.lists.page.as_mut().expect("it is open");
         let Some(read) = &p.read else { return };
         for (n, c) in &read.whole.changes {
-            if c.open() && here(c) && !p.changes.contains(n) {
+            if c.open() && here(c) && !p.changes.contains(n) && !next.contains(n) {
                 p.changes.push(*n);
             }
         }
@@ -242,15 +266,26 @@ impl App {
             return;
         }
         let yes = picked == Some(1);
+        if let Some(why) = p.scripts.no_yes.get().filter(|_| yes) {
+            return p.note(why.note(), now);
+        }
         if yes && !p.view.read_all.get() {
             return p.note(
                 "not sent: go through all of it first (↑ ↓, or a larger window)",
                 now,
             );
         }
+        // To what they had before them, and nothing that came since.
+        let drawn = p.view.drawn.borrow().clone();
+        let n = if yes { n } else { self.answers_to(n) };
+        let key = Key::Change(n);
         let Some(shown) = self.change(n).filter(|c| here(c)).map(Change::asks) else {
             return;
         };
+        if yes && drawn != Some((n, shown.clone())) {
+            let p = self.page();
+            return p.note("not sent: it changed just now, look again", now);
+        }
         self.hold(key.clone(), shown, picked, words, yes, now);
         self.close_answered(&key, false, now);
     }
@@ -278,7 +313,9 @@ impl App {
             What::Level { area, from, .. } => {
                 ("levels".into(), json!({ "area": area, "level": from }))
             }
-            _ => match rule_of(read, n) {
+            What::Check { ref name, .. } => ("checks/end".into(), json!({ "name": name })),
+            What::Stages { .. } => (format!("changes/C{n}/back"), Value::Null),
+            What::Rule { .. } => match rule_of(read, n) {
                 Some(l) => (format!("rules/L{l}/end"), Value::Null),
                 None => return Action::None,
             },
@@ -348,7 +385,9 @@ impl App {
             Spot::Back(n) => return self.take_back(n, now),
             Spot::Decides => {
                 p.behind = Some(Behind {
+                    ways: false,
                     area: None,
+                    step: None,
                     open: p.open.take(),
                     top: p.view.top.replace(0),
                 });

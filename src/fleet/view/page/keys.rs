@@ -225,7 +225,7 @@ impl Page {
             },
             Spot::Choice(k, n) => {
                 let label = match k {
-                    Key::Change(_) => SAYS.get(n - 1).map(|s| (*s).to_owned()),
+                    Key::Change(c) => app.says(*c, *n),
                     Key::Asked(q) => {
                         let q = app.question(*q);
                         q.and_then(|q| Some(plain(&q.options.get(n - 1)?.label)))
@@ -251,6 +251,23 @@ impl Page {
                     None => vec![chat],
                 },
             },
+            Spot::Script(n) | Spot::New(n) => {
+                let to_read = matches!(self.at, Spot::Script(_));
+                let first = if to_read {
+                    "enter to read it"
+                } else {
+                    "enter to see what is new"
+                };
+                let from = match self.scripts.no_yes.get() {
+                    Some(_) => "2–4 to choose".to_owned(),
+                    None => choose(&Key::Change(*n)),
+                };
+                with(vec![first.into(), from])
+            }
+            Spot::Wrote(n) => with(vec!["enter to see who".into(), choose(&Key::Change(*n))]),
+            Spot::Way(_) => vec!["enter to see what you can do".into(), chat],
+            Spot::ReadWay(_) => vec!["enter to read it".into(), chat],
+            Spot::EndWay(_) => vec!["enter to take it back".into(), chat],
             Spot::Question(k) if app.said_yes(k) => vec!["↓ enter to take it back".into(), chat],
             Spot::Question(k @ Key::Change(_))
                 if app.waits(k) && self.open_question() != Some(k) =>
@@ -312,6 +329,7 @@ impl Page {
             | Spot::Tell(_)
             | Spot::Decision(_)
             | Spot::Decides
+            | Spot::Ways
             | Spot::Area(_)
             | Spot::Rule(_)
             | Spot::HowTo(_) => {
@@ -344,6 +362,9 @@ impl Page {
             None if typed => ("esc twice to clear", "esc twice: clear"),
             None => match self.behind.as_ref().map(|b| b.area) {
                 Some(Some(_)) => ("esc closes the area", "esc closes"),
+                Some(None) if self.behind.as_ref().is_some_and(|b| b.step.is_some()) => {
+                    ("esc closes the step", "esc closes")
+                }
                 Some(None) => ("esc back to the list", "esc: back"),
                 None => ("esc back to your sessions", "esc: back"),
             },
@@ -530,7 +551,7 @@ impl Page {
         };
     }
 
-    fn toggle(&mut self, f: Fold) {
+    pub(super) fn toggle(&mut self, f: Fold) {
         if !self.unfolded.remove(&f) {
             self.unfolded.insert(f);
         }
@@ -557,6 +578,9 @@ impl App {
     }
 
     pub(in crate::fleet::view) fn page_paste(&mut self, text: &str, now: Instant) {
+        if self.reads_script() {
+            return;
+        }
         self.prompt_before();
         self.typed_beside(now);
         let p = self.page();
@@ -595,6 +619,10 @@ impl App {
         at: Option<Spot>,
         now: Instant,
     ) -> Action {
+        if self.reads_script() {
+            self.reader_mouse(kind);
+            return Action::None;
+        }
         self.prompt_before();
         let action = self.page_mouse_at(kind, at, now);
         self.ask_sync();
@@ -656,6 +684,9 @@ impl App {
     }
 
     pub(in crate::fleet::view) fn page_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        if self.reads_script() {
+            return self.reader_key(key, now);
+        }
         self.prompt_before();
         let wrote = !self.page().words.field.is_empty();
         let action = self.page_key_in(key, now);
@@ -940,6 +971,10 @@ impl App {
             },
             None => match p.behind.as_mut().map(|b| b.area.take()) {
                 Some(Some(a)) => p.at = Spot::Area(a),
+                Some(None) if p.behind.as_ref().is_some_and(|b| b.step.is_some()) => {
+                    let step = p.behind.as_mut().and_then(|b| b.step.take());
+                    p.at = step.map_or(Spot::Nowhere, Spot::Way);
+                }
                 Some(None) => {
                     p.leave_behind();
                     self.page_sync();
@@ -1126,6 +1161,13 @@ impl App {
                 self.answer_change(n, Some(picked), None, now);
             }
             Spot::Pictures(_) | Spot::Copy(_) | Spot::Choice(..) | Spot::Read(..) => {}
+            Spot::Script(_)
+            | Spot::Wrote(_)
+            | Spot::New(_)
+            | Spot::Ways
+            | Spot::Way(_)
+            | Spot::ReadWay(_)
+            | Spot::EndWay(_) => return self.do_script(at, now),
             Spot::Back(_)
             | Spot::Decision(_)
             | Spot::Undo(_)

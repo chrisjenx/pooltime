@@ -19,7 +19,7 @@ use crate::fleet::list::work::number;
 use crate::fleet::list::{About, Message, Running, Source, Whole, MAX_TEXT};
 use crate::fleet::proto::{capability, valid_github_project, FleetSession};
 use crate::fleet::server::auth::{Principal, Role};
-use crate::fleet::server::lists::{Head, ListError, ListStore, Wish};
+use crate::fleet::server::lists::{runs_on, Head, ListError, ListStore, Wish};
 use crate::util::now_ms;
 
 /// Characters of a list's title.
@@ -324,6 +324,7 @@ pub(super) async fn read(
     if let Some(s) = setup::shown(&state, &head, &list, now_ms()) {
         v["setup"] = s;
     }
+    v["runs_on"] = runs_on(&state, v["project"].as_str().unwrap_or_default()).into();
     let reg = state.registry();
     let machines = machines.into_iter().map(|(name, at)| {
         let sends = reg.has_capability(&name, capability::OWNER_WORDS);
@@ -646,6 +647,10 @@ pub(super) async fn answer_change(
         if (list.changes.get(&n)).is_some_and(|c| !c.was_shown(&req.shown, req.said)) {
             return Err(ListError::NotShown);
         }
+        if req.said == Said::Yes && (list.changes.get(&n)).is_some_and(|c| c.is_being_read(now)) {
+            let why = "an automatic check still reads it: wait for what that says";
+            return Err(ListError::Bad(why.into()));
+        }
         let done = list.answer_change(n, req.said, words.as_deref(), view, now);
         done.map_err(ListError::Bad)
     };
@@ -745,6 +750,19 @@ pub(super) struct EndCheck {
     name: String,
 }
 
+/// `POST /fleet/v1/lists/{id}/changes/{change}/back`: the owner takes back their yes to other stages.
+pub(super) async fn take_back(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((id, change)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let n = number('C', &change).map_err(bad)?;
+    let work =
+        move |list: &mut Whole, _: &str, now| list.undo_stages(n, now).map_err(ListError::Bad);
+    pressed(&state, p, id, "took the stages back", work).await
+}
+
 /// `POST /fleet/v1/lists/{id}/checks/end`: an approved script runs no more.
 pub(super) async fn end_check(
     State(state): State<Shared>,
@@ -753,8 +771,9 @@ pub(super) async fn end_check(
     Json(req): Json<EndCheck>,
 ) -> Result<Json<Value>, ApiError> {
     let p = owner(&state, &headers)?;
-    let work =
-        move |list: &mut Whole, _: &str, _| list.end_check(&req.name).map_err(ListError::Bad);
+    let work = move |list: &mut Whole, _: &str, now| {
+        list.end_check(&req.name, now).map_err(ListError::Bad)
+    };
     pressed(&state, p, id, "removed a check", work).await
 }
 
@@ -985,6 +1004,7 @@ mod tests {
         let say = format!("/{id}/messages");
         let left = format!("/{id}/left");
         let end = format!("/{id}/checks/end");
+        let back = format!("/{id}/changes/C1/back");
         let calls = [
             ("GET", "", json!(null)),
             ("POST", "", shop()),
@@ -992,7 +1012,8 @@ mod tests {
             ("POST", &one, json!({"title": "Mine"})),
             ("POST", &say, json!({"text": "x", "send_id": "1"})),
             ("POST", &left, json!({"at": 1})),
-            ("POST", &end, json!({"name": "site"})),
+            ("POST", &end, json!({"name": "live"})),
+            ("POST", &back, json!(null)),
             ("POST", "/take-over", json!({"files": files()})),
             // Refused before it is read.
             ("POST", "/take-over", json!("nonsense")),

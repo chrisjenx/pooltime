@@ -6,6 +6,9 @@
 //! joined view's token and nothing else. What the assistant can call only lowers, proposes, or decides
 //! within what is there.
 //!
+//! A script comes with the step that goes by it, so that one yes is to all of it: it goes by that step's
+//! name, and is there only as long as the step goes by it.
+//!
 //! The server checks what the assistant says a decision falls under, not the deed itself. So each
 //! decision names its areas, the owner sees them, and what they undo takes the level down.
 
@@ -19,7 +22,7 @@ use super::reading::Reading;
 use super::work::{
     note, number, refuse, short, some, uncovered, words, Done, MAX_LABEL, MAX_LINE, MAX_TITLE,
 };
-use super::{By, Group, Message, Question, Running, Source, Stage, Whole};
+use super::{By, Group, Message, Question, Running, Source, Stage, Who, Whole};
 
 const HOUR: u64 = 3600 * 1000;
 const DAY: u64 = 24 * HOUR;
@@ -354,11 +357,16 @@ pub enum What {
         before: Vec<Stage>,
         stages: Vec<Stage>,
     },
+    /// A script that tells from then on whether a step is done.
     Check {
+        /// What it goes by: the step's name.
         name: String,
+        /// The step. One from before a change named it can have no yes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<String>,
         does: String,
         script: String,
-        /// The script of that name that it takes the place of.
+        /// The step's script today, which it takes the place of. Without one a session's word is enough.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<String>,
     },
@@ -439,6 +447,12 @@ pub struct Change {
     pub said: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said_in: Option<u64>,
+    /// The session that wrote it, as the assistant says. Without one it did itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<Who>,
+    /// The one about the same thing that it came after, which the owner hadn't answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<u64>,
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
@@ -563,7 +577,7 @@ pub struct Propose {
     pub examples: Vec<NewExample>,
     /// For a rule: the questions whose answers show it.
     pub answers: Vec<String>,
-    /// For a rule that the owner asked for: the message, and their words in it.
+    /// For what the owner asked for: the message, and their words in it.
     pub said_in: Option<String>,
     pub said: Option<String>,
 }
@@ -594,7 +608,7 @@ pub struct NewStage {
     pub kinds: Vec<String>,
     #[serde(default)]
     pub area: Option<String>,
-    /// One of pooltime's own checks ([`Fact`]), or a script that the owner approved.
+    /// One of pooltime's own checks ([`Fact`]), or the stage's own name for the script that it has.
     #[serde(default)]
     pub check: Option<String>,
 }
@@ -602,7 +616,7 @@ pub struct NewStage {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewCheck {
-    pub name: String,
+    pub step: String,
     pub does: String,
     pub script: String,
 }
@@ -970,6 +984,19 @@ impl Whole {
         let why = seen("`why`", &p.why, 2 * MAX_LINE)?;
         let (mut examples, mut counted) = (Vec::new(), None);
         let (mut said, mut said_in) = (None, None);
+        // When they asked for it, where they did.
+        let mut asked = None;
+        if p.level.is_none() {
+            match (p.said_in.as_deref(), p.said.as_deref()) {
+                (Some(m), Some(quote)) => {
+                    let (n, quote) = self.asked_for(m, quote)?;
+                    asked = Some(self.messages[&n].at);
+                    (said_in, said) = (Some(n), Some(quote));
+                }
+                (None, None) => {}
+                _ => return refuse("`said_in` and `said` go together"),
+            }
+        }
         let what = match (&p.level, &p.rule, &p.stages, &p.check) {
             (Some(l), None, None, None) => {
                 let what = self.level_change(l)?;
@@ -995,27 +1022,20 @@ impl Whole {
             (None, Some(r), None, None) => {
                 let what = self.rule_change(r)?;
                 let area = area(&r.area)?;
-                match (p.said_in.as_deref(), p.said.as_deref()) {
-                    (Some(m), Some(quote)) => {
-                        let (n, quote) = self.asked_for(m, quote)?;
-                        (said_in, said) = (Some(n), Some(quote));
+                if said.is_none() {
+                    let mut from = Vec::new();
+                    for q in &p.answers {
+                        let n = number('Q', q)?;
+                        let its = self.answers_in(area).into_iter().find(|(m, _)| *m == n);
+                        from.push(its.ok_or_else(|| {
+                            format!("Q{n} is no answer of theirs in that area that counts now")
+                        })?);
                     }
-                    (None, None) => {
-                        let mut from = Vec::new();
-                        for q in &p.answers {
-                            let n = number('Q', q)?;
-                            let its = self.answers_in(area).into_iter().find(|(m, _)| *m == n);
-                            from.push(its.ok_or_else(|| {
-                                format!("Q{n} is no answer of theirs in that area that counts now")
-                            })?);
-                        }
-                        from.sort_by_key(|(n, q)| (q.answer.as_ref().map(|a| a.at), *n));
-                        from.dedup_by_key(|(n, _)| *n);
-                        let (e, mut c) = self.evidence(&from, &p.examples)?;
-                        c.others = self.answers_in(area).len() - from.len();
-                        (examples, counted) = (e, Some(c));
-                    }
-                    _ => return refuse("`said_in` and `said` go together"),
+                    from.sort_by_key(|(n, q)| (q.answer.as_ref().map(|a| a.at), *n));
+                    from.dedup_by_key(|(n, _)| *n);
+                    let (e, mut c) = self.evidence(&from, &p.examples)?;
+                    c.others = self.answers_in(area).len() - from.len();
+                    (examples, counted) = (e, Some(c));
                 }
                 what
             }
@@ -1023,7 +1043,7 @@ impl Whole {
             (None, None, None, Some(c)) => self.check_change(c)?,
             _ => return refuse("propose one thing: `level`, `rule`, `stages` or `check`"),
         };
-        self.is_new(&what)?;
+        self.is_new(&what, asked)?;
         if matches!(what, What::Level { .. } | What::Rule { .. }) {
             let lately = |c: &&Change| {
                 let its = matches!(c.what, What::Level { .. } | What::Rule { .. });
@@ -1042,6 +1062,8 @@ impl Whole {
             counted,
             said,
             said_in,
+            by: None,
+            follows: None,
             at: now,
             verdict: None,
             reading: None,
@@ -1055,27 +1077,50 @@ impl Whole {
         Ok(self.put_forward(change))
     }
 
-    /// Refused while the same waits for the owner already, or when they never want it proposed again.
-    pub(super) fn is_new(&self, what: &What) -> Done {
+    /// Refused while the same waits for the owner already, or when they never want it proposed again: for
+    /// a script that is any for its step, for stages those of the same names. `asked`: when they asked
+    /// for it themselves, which counts after such a no.
+    pub(super) fn is_new(&self, what: &What, asked: Option<u64>) -> Done {
         for (n, c) in &self.changes {
             let same = same(&c.what, what);
-            let stages = |w: &What| matches!(w, What::Stages { .. });
-            if c.open() && (same || stages(&c.what) && stages(what)) {
+            if c.open() && same {
                 return refuse(format!(
                     "C{n} waits for them already: take it back with list_settle to propose another"
                 ));
             }
-            let never = c.verdict.as_ref().is_some_and(|v| v.said == Said::Never);
-            if never && (same && !matches!(what, What::Level { .. }) || higher(&c.what, what)) {
-                return refuse(format!("they don't want that proposed again (C{n})"));
+            let never = c.verdict.as_ref().filter(|v| v.said == Said::Never);
+            if !never.is_some_and(|v| asked.is_none_or(|at| at <= v.at)) {
+                continue;
+            }
+            if same && !matches!(what, What::Level { .. })
+                || higher(&c.what, what)
+                || never_again(&c.what, what)
+            {
+                let or = match what {
+                    What::Stages { .. } | What::Check { .. } => {
+                        ", unless they ask for it: then name the message in `said_in` and `said`"
+                    }
+                    _ => "",
+                };
+                return refuse(format!("they don't want that proposed again (C{n}){or}"));
             }
         }
         Ok(())
     }
 
-    /// Lay `change` before the owner; its number.
+    /// Lay `change` before the owner; its number. Another script for the same step, or other stages, that
+    /// still wait give way to it.
     pub(super) fn put_forward(&mut self, mut change: Change) -> u64 {
         self.read_at_once(&mut change);
+        let its = |c: &&mut Change| c.verdict.is_none() && in_place_of(&c.what, &change.what);
+        let mut last = self.changes.iter_mut().rev();
+        if let Some((n, was)) = last.find(|(_, c)| its(c)) {
+            change.follows = Some(*n);
+            if was.open() {
+                was.settled_at = Some(change.at);
+                was.settled = Some("another took its place".into());
+            }
+        }
         self.last.change += 1;
         self.changes.insert(self.last.change, change);
         self.last.change
@@ -1179,7 +1224,7 @@ impl Whole {
                         "a check passes only a stage that is `moving` or `done`, and {name:?} is neither"
                     ));
                 }
-                self.is_a_check(c)?;
+                self.is_a_check(&name, c)?;
             }
             let kinds = s.kinds.iter().map(|k| seen("a kind", k, MAX_TITLE));
             stages.push(Stage {
@@ -1195,20 +1240,27 @@ impl Whole {
         Ok(stages)
     }
 
-    /// A stage can name only a check that there is: else its requests could never be closed.
-    fn is_a_check(&self, name: &str) -> Done {
-        match Fact::of(name).is_some() || self.about.checks.contains_key(name) {
+    /// A stage can name only a check that there is, else its requests could never be closed; and of the
+    /// scripts only its own, as their yes was to that one for this step.
+    fn is_a_check(&self, stage: &str, name: &str) -> Done {
+        let own = name == stage && self.about.checks.contains_key(name);
+        match Fact::of(name).is_some() || own {
             true => Ok(()),
             false => refuse(format!(
-                "there is no check {name:?}: it is one of {}, or a script they approved. Propose the \
-                 script first",
+                "{stage:?} has no check {name:?}: it is one of {}, or the stage's own name for the script \
+                 that they approved for it. Propose a script once the stage is there",
                 Fact::ALL.map(Fact::id).join(", ")
             )),
         }
     }
 
-    pub(super) fn check_change(&self, c: &NewCheck) -> Done<What> {
-        let script = c.script.trim_end();
+    /// Whether `script` is one that can be shown whole and run.
+    pub(super) fn script_reads(&self, script: &str) -> Done {
+        let script = script.trim_end();
+        // What they can't be shown they can't say yes to.
+        if crate::fleet::claude::peek::redact(script) != script || script.contains('•') {
+            return refuse("something in the script looks like a credential: leave it out");
+        }
         let plain = |c: char| matches!(c, '\n' | '\t') || (' '..='~').contains(&c);
         if some(script).is_none() || script.len() > MAX_SCRIPT || !script.chars().all(plain) {
             return refuse(format!(
@@ -1221,18 +1273,107 @@ impl Whole {
                  #!/bin/bash or #!/usr/bin/env python3",
             );
         }
-        let name = seen("a check's name", &c.name, MAX_TITLE)?;
-        if Fact::of(&name).is_some() {
+        Ok(())
+    }
+
+    pub(super) fn check_change(&self, c: &NewCheck) -> Done<What> {
+        let script = c.script.trim_end();
+        self.script_reads(script)?;
+        let name = seen("`step`", &c.step, MAX_TITLE)?;
+        let Some(stage) = self.about.stages.iter().find(|s| s.name == name) else {
             return refuse(format!(
-                "{name} is a check of pooltime's own: take another name"
+                "there is no stage {name:?}: propose the stages first, and its script after their yes"
             ));
+        };
+        if !matches!(stage.group, Group::Moving | Group::Done) {
+            return refuse(format!(
+                "a script passes only a stage that is `moving` or `done`, and {name:?} is neither"
+            ));
+        }
+        if stage.check.as_ref().is_some_and(|c| *c != name) || Fact::of(&name).is_some() {
+            return refuse(format!(
+                "pooltime itself checks {name:?}, and no script takes the place of that"
+            ));
+        }
+        let before = self.about.checks.get(&name).map(|c| c.script.clone());
+        if before.as_deref() == Some(script) {
+            return refuse(format!("{name:?} goes by that script already"));
         }
         Ok(What::Check {
             does: seen("`does`", &c.does, MAX_LINE)?,
             script: script.to_owned(),
-            before: (self.about.checks.get(&name)).map(|c| c.script.clone()),
+            step: Some(name.clone()),
+            before,
             name,
         })
+    }
+
+    /// Whether the steps are still as `what` was made for.
+    fn fits(&self, what: &What) -> bool {
+        match what {
+            What::Level { .. } | What::Rule { .. } => true,
+            What::Stages { before, .. } => *before == self.about.stages,
+            What::Check {
+                name, step, before, ..
+            } => {
+                let stage = self.about.stages.iter().find(|s| s.name == *name);
+                let can = stage.is_some_and(|s| {
+                    let by = s.check.as_ref().is_none_or(|c| c == name);
+                    by && matches!(s.group, Group::Moving | Group::Done)
+                });
+                let now = self.about.checks.get(name).map(|c| &c.script);
+                step.as_ref() == Some(name) && can && now == before.as_ref()
+            }
+        }
+    }
+
+    /// What was proposed for steps that are others now is over.
+    pub(super) fn settle_stale(&mut self, now: u64) {
+        let stale = self.changes.iter().filter(|(_, c)| c.open());
+        let stale: Vec<u64> = stale
+            .filter(|(_, c)| !self.fits(&c.what))
+            .map(|(n, _)| *n)
+            .collect();
+        for n in stale {
+            let c = self.changes.get_mut(&n).expect("it is there");
+            c.settled_at = Some(now);
+            c.settled = Some("the steps changed since".into());
+        }
+    }
+
+    /// Whether what change `n` says is so because of their yes to it.
+    pub fn holds(&self, n: u64) -> bool {
+        let yes = |c: &&Change| c.verdict.as_ref().is_some_and(|v| v.said == Said::Yes);
+        let Some(c) = self.changes.get(&n).filter(yes) else {
+            return false;
+        };
+        match &c.what {
+            What::Level { area, .. } => self.moved(*area).is_some_and(|m| m.change == Some(n)),
+            What::Rule { .. } => self.rules_of(None).any(|(_, r)| r.change == Some(n)),
+            What::Check { name, .. } => self.about.checks.get(name).is_some_and(|c| c.change == n),
+            What::Stages { stages, .. } => bare(stages) == bare(&self.about.stages),
+        }
+    }
+
+    /// The owner takes back their yes to the stages of change `n`: those before are so again, with the
+    /// scripts that still have their yes.
+    pub fn undo_stages(&mut self, n: u64, now: u64) -> Done {
+        let before = match self.changes.get(&n).map(|c| &c.what) {
+            Some(What::Stages { before, .. }) if self.holds(n) => bare(before),
+            Some(What::Stages { .. }) => return refuse("the steps changed since"),
+            _ => return refuse(format!("C{n} is about no stages")),
+        };
+        let script = |mut s: Stage| {
+            let its = self.about.checks.contains_key(&s.name) && s.check.is_none();
+            if its && matches!(s.group, Group::Moving | Group::Done) {
+                s.check = Some(s.name.clone());
+            }
+            s
+        };
+        let before = before.into_iter().map(script).collect();
+        self.set_stages(before)?;
+        self.settle_stale(now);
+        Ok(())
     }
 
     /// The owner answers change `n`, in view `view`. Only here does a yes come in.
@@ -1305,7 +1446,11 @@ impl Whole {
     /// Do what change `n` says, which the owner said yes to.
     fn apply(&mut self, n: u64, now: u64) -> Done {
         let old = || refuse(format!("C{n} is out of date: things changed since"));
-        match self.changes[&n].what.clone() {
+        let what = self.changes[&n].what.clone();
+        if !self.fits(&what) {
+            return old();
+        }
+        match what {
             What::Level { area, from, to, .. } => {
                 never_suggested(area)?;
                 if self.level(area) != from || to <= from || area.does(to).is_none() {
@@ -1334,23 +1479,15 @@ impl Whole {
                 }
                 self.new_rule(area, text, Some(n), now)?;
             }
-            What::Stages { before, stages } => {
-                if self.about.stages != before {
-                    return old();
-                }
+            What::Stages { stages, .. } => {
                 if self.set_stages(stages).is_err() {
                     return old();
                 }
+                self.settle_stale(now);
             }
             What::Check {
-                name,
-                does,
-                script,
-                before,
+                name, does, script, ..
             } => {
-                if self.about.checks.get(&name).map(|c| &c.script) != before.as_ref() {
-                    return old();
-                }
                 let check = Check {
                     does,
                     digest: crate::release::sha256_hex(script.as_bytes()),
@@ -1359,8 +1496,12 @@ impl Whole {
                     change: n,
                     more: Map::new(),
                 };
-                self.about.checks.insert(name, check);
-                self.forget_old_runs();
+                self.about.checks.insert(name.clone(), check);
+                let mut stages = self.about.stages.clone();
+                let its = stages.iter_mut().filter(|s| s.name == name);
+                its.for_each(|s| s.check = Some(name.clone()));
+                self.set_stages(stages)?;
+                self.settle_stale(now);
             }
         }
         Ok(())
@@ -1369,8 +1510,10 @@ impl Whole {
     /// Put `stages` in place of those there are. The owner said yes to them.
     pub(super) fn set_stages(&mut self, stages: Vec<Stage>) -> Done {
         let before = self.about.stages.clone();
-        let named = stages.iter().filter_map(|s| s.check.as_deref());
-        if named.into_iter().any(|c| self.is_a_check(c).is_err()) {
+        let mut named = stages
+            .iter()
+            .filter_map(|s| Some((&s.name, s.check.as_ref()?)));
+        if named.any(|(s, c)| self.is_a_check(s, c).is_err()) {
             return refuse("a stage names a check that isn't there any more");
         }
         // What is the owner's from now on, no session's word has passed. Nor what a check tells,
@@ -1395,6 +1538,8 @@ impl Whole {
             });
             r.waiting.clear();
         }
+        let goes_by = |name: &String| stages.iter().any(|s| s.check.as_ref() == Some(name));
+        self.about.checks.retain(|name, _| goes_by(name));
         self.about.stages = stages;
         self.forget_old_runs();
         Ok(())
@@ -2021,9 +2166,45 @@ fn same(a: &What, b: &What) -> bool {
             },
         ) => a == b && words(x) == words(y),
         (What::Stages { stages: a, .. }, What::Stages { stages: b, .. }) => a == b,
-        (What::Check { script: a, .. }, What::Check { script: b, .. }) => a == b,
+        (
+            What::Check {
+                name: a, script: x, ..
+            },
+            What::Check {
+                name: b, script: y, ..
+            },
+        ) => a == b && x == y,
         _ => false,
     }
+}
+
+/// Whether `new` can only stand in the place of `was`: a script for the same step, or stages, of which
+/// there is one set.
+fn in_place_of(was: &What, new: &What) -> bool {
+    match (was, new) {
+        (What::Check { name: a, .. }, What::Check { name: b, .. }) => a == b,
+        (What::Stages { .. }, What::Stages { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Whether "don't suggest it again" to `was` is said of `new` too.
+fn never_again(was: &What, new: &What) -> bool {
+    let names = |all: &[Stage]| all.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+    match (was, new) {
+        (What::Stages { stages: a, .. }, What::Stages { stages: b, .. }) => names(a) == names(b),
+        (What::Check { .. }, What::Check { .. }) => in_place_of(was, new),
+        _ => false,
+    }
+}
+
+/// `stages` without their scripts, which come and go by a yes of their own.
+fn bare(stages: &[Stage]) -> Vec<Stage> {
+    let mut all = stages.to_vec();
+    for s in &mut all {
+        s.check = s.check.take().filter(|c| Fact::of(c).is_some());
+    }
+    all
 }
 
 /// Whether `new` raises the level that `was` would have raised, as far or further.
@@ -2568,13 +2749,11 @@ mod tests {
         for group in ["yours", "waiting"] {
             refused(l.propose(checked(group, "pr-merged"), 10), "neither");
         }
-        let new = json!([{"name": "your word", "group": "yours", "area": "release"}]);
+        let new = json!([{"name": "your word", "group": "yours", "area": "release"},
+            {"name": "out", "group": "done"}, {"name": "green", "group": "moving", "check": "pr-checks"}]);
         l.propose(stages(new.clone()), 10).unwrap();
         assert_eq!(l.about.stages, was);
-        refused(
-            l.propose(stages(json!([{"name": "b", "group": "done"}])), 11),
-            "C1 waits",
-        );
+        refused(l.propose(stages(new.clone()), 11), "C1 waits");
         let mut moved = l.clone();
         moved.about.stages.pop();
         refused(
@@ -2584,41 +2763,177 @@ mod tests {
         l.answer_change(1, Said::Yes, None, "desk", 20).unwrap();
         assert_eq!(l.about.stages[0].area, Some(Area::Release));
 
-        let check = |s: &str| {
-            propose(
-                json!({"why": "x", "check": {"name": "out", "does": "Is it out?", "script": s}}),
-            )
-        };
-        refused(l.propose(check("echo \u{200b}"), 30), "plain characters");
-        refused(l.propose(check("exit 0"), 30), "first line");
-        let own =
-            json!({"why": "x", "check": {"name": "pr-merged", "does": "x", "script": "#!/bin/sh"}});
-        refused(l.propose(propose(own), 30), "pooltime's own");
-        l.propose(check("#!/bin/sh\nexit 0\n"), 30).unwrap();
-        assert!(l.about.checks.is_empty());
+        refused(
+            l.propose(script("out", "echo \u{200b}"), 30),
+            "plain characters",
+        );
+        refused(l.propose(script("out", "exit 0"), 30), "first line");
+        let key = "#!/bin/sh\ncurl -H 'Authorization: Bearer ghp_FAKEFAKEFAKE'";
+        refused(l.propose(script("out", key), 30), "credential");
+        let masked = crate::fleet::claude::peek::redact(key);
+        refused(l.propose(script("out", &masked), 30), "credential");
+        let fine = "#!/bin/sh\nexit 0\n";
+        for (step, why) in [
+            ("your word", "neither"),
+            ("green", "pooltime itself checks"),
+            ("elsewhere", "no stage"),
+        ] {
+            refused(l.propose(script(step, fine), 30), why);
+        }
+        // What a session said of the step counts no more once a script tells; the owner's does.
+        for (n, said) in [(1, "session"), (2, "owner")] {
+            let by = json!({"out": {"by": said, "proof": "x", "at": 1}});
+            let r = l.requests.get_mut(&n).unwrap();
+            r.passed = serde_json::from_value(by).unwrap();
+            r.waiting = serde_json::from_value(json!({"b": {"why": "x", "at": 1}})).unwrap();
+        }
+        l.propose(script("out", fine), 30).unwrap();
+        assert!(l.about.checks.is_empty() && l.about.stages[1].check.is_none());
+        // One yes is to the script and to its step going by it.
         l.answer_change(2, Said::Yes, None, "desk", 40).unwrap();
         let c = &l.about.checks["out"];
         assert_eq!(c.digest, crate::release::sha256_hex(c.script.as_bytes()));
-        // Another script of that name shows the one it replaces.
-        l.propose(check("#!/bin/sh\nexit 1"), 50).unwrap();
-        assert_eq!(l.changes[&3].asks()["what"]["before"], "#!/bin/sh\nexit 0");
-        // Only now can a stage go by it. What a session said of that stage counts no more; the owner's does.
-        let by = |by: &str| json!({"a": {"by": by, "proof": "x", "at": 1}});
-        for (n, said) in [(1, "session"), (2, "owner")] {
-            let r = l.requests.get_mut(&n).unwrap();
-            r.passed = serde_json::from_value(by(said)).unwrap();
-            r.waiting = serde_json::from_value(json!({"b": {"why": "x", "at": 1}})).unwrap();
-        }
-        l.propose(checked("done", "out"), 60).unwrap();
-        let mut gone = l.clone();
-        gone.end_check("out").unwrap();
+        assert_eq!(l.about.stages[1].check.as_deref(), Some("out"));
+        assert!(l.holds(2));
+        assert!(l.requests[&1].passed.is_empty() && l.requests[&1].waiting.is_empty());
+        assert_eq!(l.requests[&2].passed["out"].by, By::Owner);
         refused(
-            gone.answer_change(4, Said::Yes, None, "desk", 70),
+            l.propose(script("out", fine), 45),
+            "goes by that script already",
+        );
+        // Another script for that step shows the one it replaces.
+        l.propose(script("out", "#!/bin/sh\nexit 1"), 50).unwrap();
+        assert_eq!(l.changes[&3].asks()["what"]["before"], "#!/bin/sh\nexit 0");
+        // Another step can't take it, and what has no step any more is over with it.
+        let other = json!([{"name": "a", "group": "done", "check": "out"}]);
+        refused(l.propose(stages(other), 55), "no check \"out\"");
+        let without = json!([{"name": "a", "group": "done"}]);
+        l.propose(stages(without), 60).unwrap();
+        l.answer_change(4, Said::Yes, None, "desk", 70).unwrap();
+        assert!(l.about.checks.is_empty(), "a script is there with its step");
+        assert_eq!(
+            l.changes[&3].settled.as_deref(),
+            Some("the steps changed since")
+        );
+        refused(l.answer_change(3, Said::Yes, None, "desk", 80), "is over");
+    }
+
+    fn script(step: &str, text: &str) -> Propose {
+        propose(json!({"why": "x", "check": {"step": step, "does": "Is it out?", "script": text}}))
+    }
+
+    /// A list whose stage `out` waits for a script.
+    fn unscripted() -> Whole {
+        let mut l = list();
+        let stages =
+            json!([{"name": "building", "group": "moving"}, {"name": "out", "group": "done"}]);
+        l.about.stages = serde_json::from_value(stages).unwrap();
+        l
+    }
+
+    #[test]
+    fn another_script_takes_the_place_of_one_that_waits() {
+        let mut l = unscripted();
+        l.propose(script("out", "#!/bin/sh\nexit 0"), 10).unwrap();
+        l.propose(script("building", "#!/bin/sh\nexit 0"), 11)
+            .unwrap();
+        l.propose(script("out", "#!/bin/sh\nexit 1"), 12).unwrap();
+        assert_eq!(l.changes[&3].follows, Some(1));
+        assert!(!l.changes[&1].open() && l.changes[&2].open());
+        // A yes to the first is none to the other.
+        refused(l.answer_change(1, Said::Yes, None, "desk", 20), "is over");
+        assert!(l.about.checks.is_empty());
+        // Also one that came after the first was taken back.
+        l.settle_change("C3", "not yet", 21).unwrap();
+        l.propose(script("out", "#!/bin/sh\nexit 2"), 22).unwrap();
+        assert_eq!(l.changes[&4].follows, Some(3));
+        l.answer_change(4, Said::Yes, None, "desk", 23).unwrap();
+        l.propose(script("out", "#!/bin/sh\nexit 3"), 24).unwrap();
+        assert_eq!(
+            l.changes[&5].follows,
+            Some(3),
+            "never one that they answered"
+        );
+    }
+
+    #[test]
+    fn a_no_for_good_is_to_any_script_for_the_step_until_they_ask() {
+        let mut l = unscripted();
+        l.propose(script("out", "#!/bin/sh\nexit 0"), 10).unwrap();
+        l.answer_change(1, Said::Never, None, "desk", 20).unwrap();
+        refused(
+            l.propose(script("out", "#!/bin/sh\nexit 1"), 30),
+            "proposed again",
+        );
+        l.propose(script("building", "#!/bin/sh\nexit 1"), 30)
+            .unwrap();
+        for (n, at) in [(1, 15), (2, 40)] {
+            let m = json!({"text": "please check by a script whether it is out", "at": at, "source": "pressed"});
+            l.messages.insert(n, serde_json::from_value(m).unwrap());
+        }
+        let asked = |m: &str| {
+            let mut p = script("out", "#!/bin/sh\nexit 1");
+            p.said_in = Some(m.into());
+            p.said = Some("check by a script whether it is out".into());
+            p
+        };
+        refused(l.propose(asked("M1"), 50), "proposed again");
+        l.propose(asked("M2"), 50).unwrap();
+        // Stages of the same names, whatever else is in them.
+        let stages =
+            |group: &str| propose(json!({"why": "x", "stages": [{"name": "a", "group": group}]}));
+        l.propose(stages("done"), 60).unwrap();
+        l.answer_change(4, Said::Never, None, "desk", 61).unwrap();
+        refused(l.propose(stages("moving"), 62), "proposed again");
+    }
+
+    #[test]
+    fn a_yes_to_a_script_or_stages_is_taken_back() {
+        let mut l = unscripted();
+        for (i, code) in ["0", "1"].iter().enumerate() {
+            let (n, text) = (i as u64 + 1, format!("#!/bin/sh\nexit {code}"));
+            l.propose(script("out", &text), 10 * n).unwrap();
+            l.answer_change(n, Said::Yes, None, "desk", 10 * n + 1)
+                .unwrap();
+        }
+        assert!(l.holds(2) && !l.holds(1));
+        l.propose(script("out", "#!/bin/sh\nexit 2"), 30).unwrap();
+        // Also after a second one: a session's word is enough again.
+        l.end_check("out", 40).unwrap();
+        assert!(l.about.checks.is_empty() && l.about.stages[1].check.is_none());
+        assert!(!l.holds(2) && !l.changes[&3].open());
+
+        let mut l = unscripted();
+        let was = l.about.stages.clone();
+        let new = json!([{"name": "building", "group": "moving"}, {"name": "out", "group": "done"},
+            {"name": "seen", "group": "done"}]);
+        l.propose(propose(json!({"why": "x", "stages": new})), 10)
+            .unwrap();
+        refused(l.undo_stages(1, 11), "changed since");
+        l.answer_change(1, Said::Yes, None, "desk", 12).unwrap();
+        // A script that came since stays with its step.
+        l.propose(script("out", "#!/bin/sh\nexit 0"), 13).unwrap();
+        l.answer_change(2, Said::Yes, None, "desk", 14).unwrap();
+        assert!(l.holds(1));
+        l.undo_stages(1, 15).unwrap();
+        assert_eq!(bare(&l.about.stages), was);
+        assert_eq!(l.about.stages[1].check.as_deref(), Some("out"));
+        assert!(l.about.checks.contains_key("out") && !l.holds(1));
+    }
+
+    /// One from before a change named its step: the frame couldn't say what a yes does.
+    #[test]
+    fn a_script_without_its_step_can_have_no_yes() {
+        let mut l = unscripted();
+        let what = json!({"kind": "check", "name": "out", "does": "b", "script": "#!/bin/sh"});
+        let c = json!({"what": what, "why": "x", "at": 1});
+        l.changes.insert(1, serde_json::from_value(c).unwrap());
+        refused(
+            l.clone().answer_change(1, Said::Yes, None, "desk", 5),
             "out of date",
         );
-        l.answer_change(4, Said::Yes, None, "desk", 70).unwrap();
-        assert!(l.requests[&1].passed.is_empty() && l.requests[&1].waiting.is_empty());
-        assert_eq!(l.requests[&2].passed["a"].by, By::Owner);
+        l.settle_stale(6);
+        assert!(!l.changes[&1].open());
     }
 
     /// Merging is at `all`, and R1 was asked about, with `more` in the question.
