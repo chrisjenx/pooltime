@@ -1702,7 +1702,7 @@ async fn session_action(
         "reply" => {
             let req: ReplyRequest = json_body(&body, r#"{"text": "your reply"}"#)?;
             if req.after.is_some() {
-                return reply_after(&state, &who, &session_id, req).await;
+                return reply_after(&state, (&who, &headers), &session_id, req).await;
             }
             not_blank(&req.text, "a reply")?;
             if !req.answers.is_empty() && req.dialog.as_deref().unwrap_or_default().is_empty() {
@@ -1895,12 +1895,12 @@ async fn session_action(
 /// The owner's answer to what the session asked in its text. It has no way from here to any other reply.
 async fn reply_after(
     state: &Shared,
-    who: &Principal,
+    (who, headers): (&Principal, &HeaderMap),
     session_id: &str,
     req: ReplyRequest,
 ) -> Result<Json<CommandOutcome>, ApiError> {
     // A program pooltime runs is not its owner's press.
-    if who.is_internal() {
+    if words::speaker(who, headers) != super::lists::Speaker::Owner {
         let why = "only the owner's own views can answer what a session asked in its text";
         return Err(ApiError::new(StatusCode::FORBIDDEN, why));
     }

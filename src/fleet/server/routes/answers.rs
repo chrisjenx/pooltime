@@ -1149,6 +1149,35 @@ mod tests {
         }
     }
 
+    /// A plugin or a command that uses the owner's own token says that it passes words on.
+    #[tokio::test]
+    async fn what_is_passed_on_with_the_owners_token_answers_no_message() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), HOUR);
+        let mut caps = ALL.to_vec();
+        caps.push(capability::REPLY_AFTER);
+        let r = machine_report(&caps, vec![blocked()]);
+        state.registry().report("m1", r, Instant::now());
+        let f = fake(&state, |_| ok());
+        let view = token(&state, Role::View, "phone");
+        for by in ["plugin", "command", "anything"] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/fleet/v1/sessions/s1/reply")
+                .header(VERSION_HEADER, PROTOCOL_VERSION)
+                .header("authorization", format!("Bearer {view}"))
+                .header("content-type", "application/json")
+                .header(crate::fleet::proto::PASSED_ON_HEADER, by)
+                .body(Body::from(an_answer_after().to_string()))
+                .unwrap();
+            let r = crate::fleet::server::router(state.clone())
+                .oneshot(req)
+                .await;
+            assert_eq!(r.unwrap().status(), StatusCode::FORBIDDEN, "{by}");
+        }
+        assert!(f.commands().is_empty());
+    }
+
     /// Whatever its machine says, it never becomes any other reply.
     #[tokio::test]
     async fn what_a_machine_says_of_an_answer_to_a_message_is_passed_on() {
