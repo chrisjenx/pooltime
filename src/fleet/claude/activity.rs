@@ -473,6 +473,12 @@ impl CronTracker {
                         .and_then(|i| i.as_str())
                         .map(str::to_owned)
                         .or_else(|| job_id_in(&body));
+                    // Whoever changes its schedules knows of one that ran out before that.
+                    if let Some(at) = super::transcript::written_at(line) {
+                        let ends = &self.ends;
+                        let end = |c: &LiveCron| ends.get(c.id.as_ref()?).copied();
+                        self.live.retain(|c| end(c).is_none_or(|e| e > at));
+                    }
                     match call {
                         Call::Create(mut cron) => {
                             let age = v.pointer("/toolUseResult/maxAgeMs");
@@ -946,6 +952,12 @@ pub(crate) mod tests {
         );
         assert!(t.next_run(late).unwrap() > late + 20 * minute);
         assert_eq!(t.next_run(start), Some(start + 10 * minute), "both run");
+        // The newer one is cancelled later: the old one doesn't come back.
+        let mut gone: serde_json::Value =
+            serde_json::from_str(&result("u3", "ok", Some("bbbb"), false)).unwrap();
+        gone["timestamp"] = "2027-01-15T12:00:00.000Z".into();
+        feed(&mut t, &[delete("u3", "bbbb"), gone.to_string()]);
+        assert_eq!(t.next_run(late), None);
     }
 
     #[test]

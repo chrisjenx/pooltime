@@ -730,6 +730,7 @@ mod tests {
         let one = format!("/{id}");
         let say = format!("/{id}/messages");
         let left = format!("/{id}/left");
+        let end = format!("/{id}/checks/end");
         let calls = [
             ("GET", "", json!(null)),
             ("POST", "", shop()),
@@ -737,6 +738,7 @@ mod tests {
             ("POST", &one, json!({"title": "Mine"})),
             ("POST", &say, json!({"text": "x", "send_id": "1"})),
             ("POST", &left, json!({"at": 1})),
+            ("POST", &end, json!({"name": "site"})),
             ("DELETE", &one, json!(null)),
         ];
         for (who, want) in &others {

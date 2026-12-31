@@ -401,6 +401,10 @@ async fn how_the_sessions_on_requests_are_is_told_once_and_others_are_not_looked
     };
     let scheduled = SessionInfo {
         scheduled: Some(true),
+        activity: Some(Activity {
+            kind: ActivityKind::Scheduled,
+            ..Default::default()
+        }),
         ..finished("w1")
     };
     let failed = without_process("w1", SessionState::Failed);
@@ -458,7 +462,10 @@ async fn a_result_is_told_also_when_its_session_is_gone_by_then() {
     let sql = "DELETE FROM list_sessions WHERE session = 'w1' AND machine = 'm1'";
     lists.conn().execute(sql, []).unwrap();
     rig.look(NOW, Takes::Yes).await;
-    assert!(!rig.hears(NOW + 4 * MINUTE).await);
+    // Nor is anybody on it, with a machine that nobody has heard of for so long.
+    let told = rig.look(NOW + 4 * MINUTE, Takes::Yes).await;
+    assert!(!told[0].0.contains("is gone"), "{told:?}");
+    assert!(told[0].0.contains("no session is on it"), "{told:?}");
 }
 
 #[tokio::test]
@@ -942,9 +949,10 @@ async fn a_request_with_nobody_nothing_asked_and_no_next_step_comes_up() {
     let n = stands(&rig, json!(null));
     rig.change(|_, l| l.requests.get_mut(&n).unwrap().begun_at = Some(NOW));
     assert!(!rig.hears(NOW).await, "it has an hour for it");
-    let told = rig.look(NOW + HOUR, Takes::Yes).await;
+    assert!(!rig.hears(NOW + HOUR).await, "not at the first sight of it");
+    let told = rig.look(NOW + HOUR + 3 * MINUTE, Takes::Yes).await;
     assert!(told[0].0.contains("no session is on it"), "{told:?}");
-    rig.shown(NOW + HOUR + SECOND);
+    rig.shown(NOW + HOUR + 4 * MINUTE);
     let q = json!({"text": "Which?", "kind": "look", "at": 1, "request": n});
     rig.change(|_, l| {
         l.questions.insert(1, serde_json::from_value(q).unwrap());
@@ -1027,6 +1035,12 @@ async fn a_schedule_that_did_not_run_is_news_also_of_a_closed_request() {
         state: SessionState::Stopped,
         ..at(Some(ran), None)
     };
+    // Its last run ended with a question, which nobody is told of a closed request.
+    let asks = SessionInfo {
+        state: SessionState::Blocked,
+        needs: Some("Shall I go on?".into()),
+        ..at(Some(ran), None)
+    };
     for (s, now, line) in [
         (at(Some(ran), None), ran + 49 * MINUTE, None),
         (
@@ -1042,6 +1056,7 @@ async fn a_schedule_that_did_not_run_is_news_also_of_a_closed_request() {
         (at(None, None), ran + HOUR, None),
         (dialog, ran + HOUR, None),
         (stopped, ran + HOUR, None),
+        (asks, ran + HOUR, Some("its process has ended")),
     ] {
         let rig = Rig::new(Running::On);
         rig.report(vec![idle("a1"), s]);
@@ -1164,6 +1179,10 @@ async fn a_pull_request_that_somebody_has_is_no_news() {
         worktree_branch: Some("b7".into()),
         ..works(vec![])
     };
+    let unknown = |number: u64| PrInfo {
+        state: String::new(),
+        ..at(number)
+    };
     let nothing = |_: &mut Whole| {};
     let linked = |l: &mut Whole| {
         let next = json!({"what": "x", "look": NOW + 9 * DAY});
@@ -1175,13 +1194,20 @@ async fn a_pull_request_that_somebody_has_is_no_news() {
         l.questions.insert(5, serde_json::from_value(q).unwrap());
     };
     let left = |l: &mut Whole| {
-        l.leave("#7", "waits for the spring", NOW - DAY).unwrap();
+        l.leave("acme/shop", "#7", "waits for the spring", NOW - DAY)
+            .unwrap();
     };
     type Has<'a> = &'a dyn Fn(&mut Whole);
-    let cases: [(&str, SessionInfo, Has, bool); 9] = [
+    let cases: [(&str, SessionInfo, Has, bool); 10] = [
         ("nobody", idle("w1"), &nothing, true),
         ("at it", works(vec![at(7), at(3)]), &nothing, false),
         ("on its branch", on_branch, &nothing, false),
+        (
+            "at it, as far as known",
+            works(vec![unknown(3), unknown(7)]),
+            &nothing,
+            false,
+        ),
         (
             "at another one now",
             works(vec![at(3), at(7)]),
@@ -1196,7 +1222,7 @@ async fn a_pull_request_that_somebody_has_is_no_news() {
             "left, and moved since",
             idle("w1"),
             &|l| {
-                l.leave("#7", "waits", NOW - 9 * DAY).unwrap();
+                l.leave("acme/shop", "#7", "waits", NOW - 9 * DAY).unwrap();
             },
             true,
         ),
@@ -1215,6 +1241,37 @@ async fn a_pull_request_that_somebody_has_is_no_news() {
         let named = told.iter().any(|(t, _)| t.contains("pull/7"));
         assert_eq!(named, news, "{why}: {told:?}");
     }
+}
+
+/// What was left goes once it moved, also where there are too many for one answer, and never fills up.
+#[tokio::test]
+async fn what_was_left_is_forgotten_once_it_moved() {
+    let rig = Rig::new(Running::On);
+    rig.report(vec![idle("a1")]);
+    rig.change(|_, l| {
+        for n in 1..=101 {
+            let at = NOW - 9 * DAY + n;
+            l.leave("acme/shop", &n.to_string(), "waits", at).unwrap();
+        }
+        assert_eq!(l.about.leaves.len(), 100);
+        assert!(!l.about.leaves.contains_key("#1"));
+    });
+    let left = |all: bool, now: u64| {
+        let said = Pulls {
+            open: vec![pull(7, NOW - DAY), pull(8, NOW - 20 * DAY)],
+            all,
+            ..Default::default()
+        };
+        let lists = rig.state.lists.clone().unwrap();
+        lists.see_over(&rig.id, &[], Some(&said), now).unwrap();
+        let mut left = Vec::new();
+        rig.change(|_, l| left = l.about.leaves.keys().cloned().collect());
+        left
+    };
+    let some = left(false, NOW);
+    assert_eq!(some.len(), 99);
+    assert!(!some.contains(&"#7".to_owned()));
+    assert_eq!(left(true, NOW), ["#8"]);
 }
 
 /// A request that waits for a merge or a release comes up when that is there.
@@ -1435,4 +1492,70 @@ async fn an_announced_decision_comes_up_once_its_day_is_over() {
     rig.shown(at + SECOND);
     rig.change(|_, l| l.decisions.get_mut(&4).unwrap().gone_at = Some(at));
     assert!(!rig.hears(at + 5 * HOUR).await);
+}
+
+/// What looks like somebody on a request, and is nobody; and what is somebody, though it looks like nobody.
+#[tokio::test]
+async fn a_request_does_not_stand_still_for_ever_behind_a_session_that_does_nothing() {
+    let quiet = Some(Activity {
+        kind: ActivityKind::Idle,
+        since: Some(NOW),
+        ..Default::default()
+    });
+    let wake_long_over = SessionInfo {
+        scheduled: Some(true),
+        activity: quiet.clone(),
+        ..session("w1", SessionState::Working, Some(SessionStatus::Idle))
+    };
+    let done_and_wake_long_over = SessionInfo {
+        scheduled: Some(true),
+        finished_at: Some(NOW),
+        ..idle("w1")
+    };
+    let waits_for_good = SessionInfo {
+        activity: quiet,
+        automated: Some(crate::fleet::proto::Automated {
+            waiting_on: Some("chat".into()),
+            ..Default::default()
+        }),
+        ..without_process("w1", SessionState::Working)
+    };
+    let lost_at_dialog = SessionInfo {
+        dialog: Some("d1".into()),
+        dialog_ended: true,
+        needs: Some("answer: Which one?".into()),
+        ..without_process("w1", SessionState::Blocked)
+    };
+    let routine_lost_at_dialog = SessionInfo {
+        runs_at: Some(NOW),
+        ..lost_at_dialog.clone()
+    };
+    let moves = SessionInfo {
+        moving: serde_json::from_value(json!({"move_id": "m1", "to": "m2", "from": "m1",
+            "step": "running", "started_at": ""}))
+        .ok(),
+        finished_at: Some(NOW),
+        ..idle("w1")
+    };
+    for (why, s, told) in [
+        ("a wake-up long over", wake_long_over, true),
+        ("done, a wake-up long over", done_and_wake_long_over, true),
+        ("waits for good", waits_for_good, true),
+        ("its process ended at a dialog", lost_at_dialog, true),
+        ("a routine lost at a dialog", routine_lost_at_dialog, true),
+        ("it moves", moves, false),
+    ] {
+        let rig = Rig::new(Running::On);
+        let tag = s.automated.clone().unwrap_or_default();
+        rig.report(vec![idle("a1"), s]);
+        rig.state.tag("w1", Some(tag)).unwrap();
+        rig.request("w1");
+        let mut heard = false;
+        for hour in 0..200 {
+            for minute in [0, 4] {
+                heard |= rig.hears(NOW + hour * HOUR + minute * MINUTE).await;
+            }
+        }
+        assert_eq!(heard, told, "{why}");
+    }
 }

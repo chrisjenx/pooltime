@@ -73,8 +73,9 @@ pub(super) fn repo(project: &str) -> Option<String> {
 
 /// Whether `project` is `repo` or a folder in it.
 fn in_repo(project: &str, repo: &str) -> bool {
-    let rest = project.strip_prefix(repo);
-    rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    let start = project.get(..repo.len());
+    start.is_some_and(|s| s.eq_ignore_ascii_case(repo))
+        && matches!(project.as_bytes().get(repo.len()), None | Some(b'/'))
 }
 
 /// What the open requests of `l` wait for and nobody has seen to be over.
@@ -170,10 +171,10 @@ impl ListStore {
                     }
                 }
             }
-            if let Some(said) = said.filter(|s| s.all) {
+            if let Some(said) = said {
                 let as_it_was = |(name, left): (&String, &crate::fleet::list::Leaves)| {
                     let its = said.open.iter().find(|p| format!("#{}", p.number) == *name);
-                    its.is_some_and(|p| p.moved_at <= left.at)
+                    its.map_or(!said.all, |p| p.moved_at <= left.at)
                 };
                 l.about.leaves.retain(|name, left| as_it_was((name, left)));
             }
@@ -197,7 +198,7 @@ pub(super) fn who_has(
         let there = r.repos.iter().filter_map(|p| p.project.as_deref());
         let at_it = r.sessions.iter().map(|s| s.project.as_str());
         let mut there = there.chain(at_it.filter(|_| sessions));
-        there.any(|p| in_repo(&p.to_lowercase(), &repo.to_lowercase()))
+        there.any(|p| in_repo(p, repo))
     };
     let all: Vec<_> = (reg.online_reports(Instant::now()).into_iter())
         .filter(has)
@@ -287,10 +288,16 @@ pub(super) async fn ask(state: &FleetState, head: &Head, l: &Whole, known: &Know
         released,
         profile: head.profile.clone(),
     };
-    let answer = state.call(&machine, command, WAIT).await;
-    let Some(said) = answer.ok().filter(|r| r.ok).and_then(|r| r.pulls) else {
-        tracing::info!(list = %head.id, %machine, "no word from GitHub for an assistant's list");
-        return silent(format!("GitHub could not be asked on {machine}")).await;
+    let said = match state.call(&machine, command, WAIT).await {
+        Ok(r) => r.pulls.filter(|_| r.ok).ok_or(r.error.unwrap_or_default()),
+        Err(e) => Err(e.to_string()),
+    };
+    let said = match said {
+        Ok(said) => said,
+        Err(why) => {
+            tracing::info!(list = %head.id, %machine, %why, "no word from GitHub for an assistant's list");
+            return silent(format!("GitHub could not be asked on {machine}: {why}")).await;
+        }
     };
     let (id, checks) = (head.id.clone(), said.links.is_some());
     on_lists(state, move |l| l.said(&id, &said, now)).await;
@@ -361,13 +368,13 @@ pub(super) fn still(
             let its = p.branch.is_some() && i.worktree_branch == p.branch;
             its && in_repo(&i.project, &repo)
         };
-        // Conversations name many: the one it is at is the newest that is open.
+        // Conversations name many: the one it is at is the newest that is open. Of some a machine can't say
+        // how they are; this one is open.
         let is_at = |i: &SessionInfo| {
-            let mut open = i
-                .prs
-                .iter()
-                .filter(|p| matches!(p.state.as_str(), "open" | "draft"));
-            on_branch(i) || open.next().is_some_and(|x| same(&x.url))
+            let open = |s: &str| matches!(s, "open" | "draft");
+            let mut prs = i.prs.iter();
+            let at = prs.find(|x| open(&x.state) || x.state.is_empty() && same(&x.url));
+            on_branch(i) || at.is_some_and(|x| same(&x.url))
         };
         let has = |i: &SessionInfo| on_branch(i) || i.prs.iter().any(|x| same(&x.url));
         let with_job = |i: &SessionInfo| {
