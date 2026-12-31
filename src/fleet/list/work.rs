@@ -887,6 +887,8 @@ impl Whole {
                 session: None,
                 session_name: None,
                 to: Some(n),
+                about: None,
+                seen_at: None,
                 sorted_at: None,
                 read_at: None,
                 left_out: Vec::new(),

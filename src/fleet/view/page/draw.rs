@@ -1,0 +1,394 @@
+//! The page on the screen: its lines scrolled to where the cursor is, the field, and the line that
+//! says what the keys do.
+
+use std::time::Instant;
+
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
+
+use super::super::app::{within, App};
+use super::super::input::Input;
+use super::super::ui::{grey, AMBER, LAVENDER, RED};
+use super::keys::Typing;
+use super::rows::{self, Builder, Part, Row, NARROW, SMALL};
+use super::{data, Key, Page, Spot, SAID_FOR};
+
+/// The most rows of the field.
+const FIELD: usize = 6;
+
+/// The page as it is drawn.
+pub struct Layout {
+    lines: Vec<Line<'static>>,
+    cursor: Option<(usize, usize)>,
+    /// What each row of the window is.
+    pub spots: Vec<Option<Spot>>,
+    shown: (usize, usize),
+    rows: Vec<Row>,
+}
+
+/// The server's clock, `now_ms` being this computer's.
+fn server_time(page: &Page, now_ms: u64) -> u64 {
+    page.read.as_ref().map_or(now_ms, |r| {
+        r.now.saturating_add(now_ms.saturating_sub(r.at))
+    })
+}
+
+/// The page in a window of `area`.
+pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout> {
+    let page = app.lists.page.as_ref()?;
+    let (width, height) = (area.width as usize, area.height as usize);
+    let at = server_time(page, now_ms);
+    let (field, field_cursor) = field(page, width, height);
+    let failed = failed(page, width);
+    let foot = field.len() + if height < SMALL { 2 } else { 3 } + failed.len();
+    // A row stays free over the field, where there are enough.
+    let free = usize::from(height >= SMALL && failed.is_empty());
+    let room = height.saturating_sub(2 + foot + free);
+    let rows = match &page.read {
+        Some(read) => Builder::new(app, page, read, (width, room, height), now, at).build(),
+        None => loading(page),
+    };
+    let top = scroll(page, &rows, room);
+    page.view.size.set((area.width, area.height));
+
+    let mut lines = vec![
+        rows::head(app, page, width, at),
+        rows::trouble(app, page, width),
+    ];
+    let mut spots = vec![None, None];
+    let mut cursor = None;
+    for r in rows.iter().skip(top).take(room) {
+        if let Some(col) = r.cursor {
+            cursor = Some((lines.len(), col));
+        }
+        lines.push(r.line.clone());
+        spots.push(r.spot.clone());
+    }
+    let shown = (top, (top + room).min(rows.len()));
+    let end = height.saturating_sub(foot);
+    lines.resize(end, Line::default());
+    lines.extend(failed);
+    lines.push(rows::rule(width, &below(app, page, &rows, shown)));
+    if let Some((line, col)) = field_cursor {
+        cursor = Some((lines.len() + line, col));
+    }
+    lines.extend(field);
+    if height >= SMALL {
+        lines.push(rows::rule(width, ""));
+    }
+    lines.push(bottom(app, page, width, now));
+    spots.resize(height, None);
+    Some(Layout {
+        lines,
+        cursor,
+        spots,
+        shown,
+        rows,
+    })
+}
+
+/// Draw it, and note what was in view.
+pub fn paint(frame: &mut Frame, app: &App, l: Layout) {
+    let area = frame.area();
+    if let Some((line, col)) = l.cursor.filter(|(line, _)| *line < area.height as usize) {
+        let x = (area.x + col as u16).min(area.right().saturating_sub(1));
+        frame.set_cursor_position((x, area.y + line as u16));
+    }
+    if let Some(page) = &app.lists.page {
+        let mut spots: Vec<(Spot, Part)> = Vec::new();
+        for r in &l.rows {
+            if let Some(s) = &r.spot {
+                if spots.last().is_none_or(|(last, _)| last != s) {
+                    spots.push((s.clone(), r.part));
+                }
+            }
+        }
+        page.view.spots.replace(spots);
+        let in_view = l.rows[l.shown.0..l.shown.1].iter();
+        page.view
+            .seen
+            .borrow_mut()
+            .extend(in_view.filter_map(|r| r.seen));
+    }
+    frame.render_widget(Paragraph::new(l.lines), area);
+}
+
+fn loading(page: &Page) -> Vec<Row> {
+    let (text, style) = match &page.trouble {
+        Some(why) => (format!("{why} Enter tries again."), Style::new().fg(AMBER)),
+        None => ("reading the list…".to_owned(), grey()),
+    };
+    vec![Row {
+        line: Line::styled(format!("  {text}"), style),
+        spot: None,
+        part: Part::Questions,
+        cursor: None,
+        seen: None,
+    }]
+}
+
+/// The first of `rows` in the window: the cursor's row stays at its height there whatever comes in
+/// above it, and moves only as far as it has to.
+fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
+    let view = &page.view;
+    let last = rows.len().saturating_sub(room);
+    let its = |spot: &Spot| {
+        let from = rows.iter().position(|r| r.spot.as_ref() == Some(spot))?;
+        let more = rows[from..]
+            .iter()
+            .take_while(|r| r.spot.as_ref() == Some(spot));
+        Some((from, from + more.count()))
+    };
+    let Some((from, to)) = its(&page.at) else {
+        let top = view.top.get().min(last);
+        view.top.set(top);
+        return top;
+    };
+    let mut top = view.top.get();
+    let anchor = view.anchor.borrow().clone();
+    if let Some((_, y)) = anchor.filter(|(spot, _)| *spot == page.at) {
+        top = (from as isize - y).max(0) as usize;
+    }
+    if !view.loose.get() {
+        let show = |top: &mut usize, from: usize, to: usize| {
+            if to > *top + room {
+                *top = to - room;
+            }
+            // The start of what is too long.
+            if from < *top {
+                *top = from;
+            }
+        };
+        // All of what is open, where there is room for it.
+        let open = open_of(&page.at).and_then(|open| {
+            let is = |r: &Row| r.spot.as_ref().and_then(open_of).as_ref() == Some(&open);
+            Some((rows.iter().position(is)?, rows.iter().rposition(is)? + 1))
+        });
+        if let Some((from, to)) = open {
+            show(&mut top, from, to);
+        }
+        // What is over it says what it is.
+        let over = rows[..from].iter().rev().take(2);
+        let over = over.take_while(|r| r.spot.is_none()).count();
+        let from = if from < top + over { from - over } else { from };
+        show(&mut top, from, to.max(from + 1));
+    }
+    let top = top.min(last);
+    let y = its(&page.at).map_or(0, |(from, _)| from as isize - top as isize);
+    view.top.set(top);
+    view.anchor.replace(Some((page.at.clone(), y)));
+    top
+}
+
+/// The open thing that a place in it belongs to.
+fn open_of(spot: &Spot) -> Option<super::Open> {
+    use super::Open::{Question, Request};
+    match spot {
+        Spot::Question(k) | Spot::Pictures(k) | Spot::All(k) | Spot::Copy(k) => {
+            Some(Question(k.clone()))
+        }
+        Spot::Choice(k, _) => Some(Question(k.clone())),
+        Spot::Request(n) | Spot::Tell(n) | Spot::On(n, _) | Spot::Link(n, _) => Some(Request(*n)),
+        Spot::Drop(n) | Spot::DropYes(n) | Spot::DropNo(n) => Some(Request(*n)),
+        _ => None,
+    }
+}
+
+/// What is under the window, in a few words.
+fn below(app: &App, page: &Page, rows: &[Row], (top, end): (usize, usize)) -> String {
+    let rest = &rows[end..];
+    if rest.is_empty() {
+        return String::new();
+    }
+    let mut out = Vec::new();
+    let above = |spot: &Spot| rows[..end].iter().any(|r| r.spot.as_ref() == Some(spot));
+    let mut asked: Vec<&Key> = Vec::new();
+    for r in rest {
+        if let Some(Spot::Question(k)) = &r.spot {
+            if app.waits(k) && !asked.contains(&k) && !above(&Spot::Question(k.clone())) {
+                asked.push(k);
+            }
+        }
+    }
+    match asked.len() {
+        0 => {}
+        1 => out.push("1 question".to_owned()),
+        n => out.push(format!("{n} questions")),
+    }
+    if rest.iter().any(|r| r.part == Part::Asked) {
+        let seen = rows[top..end]
+            .iter()
+            .any(|r| r.part == Part::Asked && r.spot.is_some());
+        let all = page.read.as_ref().map_or(0, Builder::open_requests);
+        out.push(match (seen, all) {
+            (true, _) => "more requests".into(),
+            (false, 0) => "what is done".into(),
+            (false, 1) => "1 request".into(),
+            (false, n) => format!("{n} requests"),
+        });
+        return out.join(", ");
+    }
+    use super::Fold;
+    let has = |f: Fold| rest.iter().any(|r| r.spot == Some(Spot::Fold(f)));
+    if has(Fold::Found) {
+        out.push("found".into());
+    }
+    let decides = rest
+        .iter()
+        .any(|r| r.part == Part::Rest && r.spot.is_none());
+    if decides
+        && rest
+            .iter()
+            .any(|r| r.part == Part::Rest && r.line.width() > 0)
+    {
+        out.push("what it decides".into());
+    }
+    if has(Fold::Sessions)
+        || rest
+            .iter()
+            .any(|r| matches!(r.spot, Some(Spot::Session(_))))
+    {
+        out.push("sessions".into());
+    }
+    out.join(", ")
+}
+
+/// Why something was not sent, over the field.
+fn failed(page: &Page, width: usize) -> Vec<Line<'static>> {
+    let Some(why) = &page.failed else {
+        return Vec::new();
+    };
+    let lines = super::super::model::wrap(why, width.saturating_sub(4));
+    let style = Style::new().fg(RED);
+    let lines = lines.into_iter().take(3);
+    lines
+        .map(|l| Line::styled(format!("  {l}"), style))
+        .collect()
+}
+
+/// The field, and where the terminal's cursor is in it.
+fn field(page: &Page, width: usize, height: usize) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+    let typing = page.typing();
+    let input = match &typing {
+        Typing::Find => page.find.as_ref().unwrap_or(&page.field),
+        _ => &page.field,
+    };
+    let hint = |text: String| {
+        let text = super::super::news::cut(&text, width.saturating_sub(2));
+        vec![Line::from(vec![
+            Span::styled("❯ ", grey()),
+            Span::styled(text, grey()),
+        ])]
+    };
+    let elsewhere = match &typing {
+        Typing::Own(_) => Some("you are typing in the question above".to_owned()),
+        Typing::Tell(_) => Some("you are typing about the request above".to_owned()),
+        Typing::Field | Typing::Find => None,
+    };
+    if let Some(text) = elsewhere.filter(|_| input.is_empty()) {
+        return (hint(text), None);
+    }
+    let on = matches!(typing, Typing::Field | Typing::Find);
+    if input.is_empty() {
+        let text = match (&typing, width < NARROW) {
+            (Typing::Find, _) => "type what to find",
+            (_, true) => "tell or ask the assistant",
+            (_, false) => "tell the assistant what you want, or ask it something",
+        };
+        return (hint(text.to_owned()), Some((0, 2)));
+    }
+    let (lines, at) = written(input, width);
+    let most = FIELD.min((height / 4).max(1));
+    let skip = (at.0 + 1).saturating_sub(most);
+    let lines = lines.into_iter().skip(skip).take(most).collect();
+    (lines, on.then_some((at.0 - skip, at.1)))
+}
+
+fn written(input: &Input, width: usize) -> (Vec<Line<'static>>, (usize, usize)) {
+    let chars: Vec<char> = input.text.chars().collect();
+    let rows = input.rows(super::super::ui::input_room(width as u16));
+    let cursor = input.cursor.min(chars.len());
+    let line = rows.iter().rposition(|(a, _)| *a <= cursor).unwrap_or(0);
+    let lines = rows.iter().enumerate().map(|(i, (a, b))| {
+        let lead = if i == 0 { "❯ " } else { "  " };
+        let text: String = chars[*a..*b].iter().collect();
+        Line::from(vec![Span::styled(lead, grey()), Span::raw(text)])
+    });
+    (lines.collect(), (line, 2 + cursor - rows[line].0))
+}
+
+/// What `enter` and `esc` do now, in the longest words there is room for.
+fn bottom(app: &App, page: &Page, width: usize, now: Instant) -> Line<'static> {
+    if let Some((name, machine)) = &app.opening {
+        let text = format!("  Opening {name} on {machine}…");
+        return Line::styled(text, Style::new().fg(LAVENDER));
+    }
+    if let Some((text, _)) = page
+        .note
+        .as_ref()
+        .filter(|(_, at)| within(Some(*at), now, SAID_FOR))
+    {
+        return Line::styled(format!("  {text}"), Style::new().fg(Color::White));
+    }
+    if let Some(s) = app.status_now(now) {
+        let style = if s.error {
+            Style::new().fg(RED)
+        } else {
+            grey()
+        };
+        return Line::styled(format!("  {}", s.text), style);
+    }
+    let esc = page.esc_says();
+    let (long, short) = (page.keys_say(app, false), page.keys_say(app, true));
+    // In between, only what stands last is shortened: the first says what `enter` does.
+    let mut some = long.clone();
+    some.retain(|w| !w.starts_with("→") || long[0] == *w);
+    if let (true, Some(last), Some(brief)) = (some.len() > 1, some.last_mut(), short.last()) {
+        last.clone_from(brief);
+    }
+    let fewer = (1..=short.len())
+        .rev()
+        .map(|n| (short[..n].to_vec(), esc.1));
+    let tiers = [(long, esc.0), (some, esc.1)].into_iter().chain(fewer);
+    for (left, right) in tiers {
+        let left = format!("  {}", left.join(" · "));
+        if left.width() + right.width() + 4 <= width {
+            let left = vec![Span::styled(left, grey())];
+            let right = vec![Span::styled(format!("{right} "), grey())];
+            return rows::ends(left, right, width);
+        }
+    }
+    Line::styled(format!("  {}", short[0]), grey())
+}
+
+impl Page {
+    /// The session's name that `→` opens from here.
+    pub fn leads_to(&self, app: &App) -> Option<(String, String)> {
+        let read = self.read.as_ref()?;
+        let named = |id: &str| {
+            let s = data::session(app, id)?;
+            Some((s.info.session_id.clone(), read.short(&s.info.name)))
+        };
+        let on = |n: u64| {
+            let s = data::on(app, read, Some(n))?;
+            named(&s.info.session_id)
+        };
+        match &self.at {
+            Spot::Question(k)
+            | Spot::Pictures(k)
+            | Spot::All(k)
+            | Spot::Copy(k)
+            | Spot::Choice(k, _) => match k {
+                Key::Session(id) => named(id),
+                Key::Asked(n) => on(read.whole.questions.get(n)?.request?),
+            },
+            Spot::On(_, id) | Spot::Session(id) => named(id),
+            Spot::Request(n) | Spot::Tell(n) | Spot::Link(n, _) | Spot::Drop(n) => on(*n),
+            _ => None,
+        }
+    }
+}

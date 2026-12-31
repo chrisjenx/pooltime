@@ -856,6 +856,61 @@ impl Client {
         }
     }
 
+    /// `GET /lists`: which assistants' lists there are.
+    pub async fn lists(&self) -> anyhow::Result<Vec<super::page::Head>> {
+        let got = self.write::<Value>(reqwest::Method::GET, "/lists", None);
+        Ok(super::page::heads(&got.await?))
+    }
+
+    /// `GET /lists/{id}`: all of one.
+    pub async fn list(&self, id: &str) -> anyhow::Result<Value> {
+        let path = format!("/lists/{}", crate::cli::client::seg(id));
+        self.write(reqwest::Method::GET, &path, None).await
+    }
+
+    /// Something the owner does with list `id`: the list's `rev` with it.
+    async fn list_change(&self, id: &str, what: &str, body: Value) -> anyhow::Result<u64> {
+        let path = format!("/lists/{}/{what}", crate::cli::client::seg(id));
+        let got = self.write::<Value>(reqwest::Method::POST, &path, Some(body));
+        Ok(got.await?["rev"].as_u64().unwrap_or(0))
+    }
+
+    /// Say something to the assistant of list `id`, about request `about`.
+    pub async fn list_say(
+        &self,
+        id: &str,
+        text: &str,
+        send_id: &str,
+        about: Option<u64>,
+    ) -> anyhow::Result<u64> {
+        let mut body = json!({ "text": text, "send_id": send_id });
+        if let Some(r) = about {
+            body["about"] = json!(format!("R{r}"));
+        }
+        self.list_change(id, "messages", body).await
+    }
+
+    /// Answer a question on a list, as it was shown.
+    pub async fn list_answer(&self, a: &super::page::Send) -> anyhow::Result<u64> {
+        let body = json!({ "shown": a.shown, "picked": a.picked, "words": a.words });
+        let what = format!("questions/Q{}/answer", a.question);
+        self.list_change(&a.list, &what, body).await
+    }
+
+    /// Drop request `n` of list `id`.
+    pub async fn list_drop(&self, id: &str, n: u64) -> anyhow::Result<u64> {
+        let body = json!({ "why": "dropped on the list's page" });
+        self.list_change(id, &format!("requests/R{n}/drop"), body)
+            .await
+    }
+
+    /// The owner left the page of a list.
+    pub async fn list_left(&self, left: &super::page::Left) -> anyhow::Result<u64> {
+        let seen: Vec<_> = left.seen.iter().map(|m| format!("M{m}")).collect();
+        let body = json!({ "at": left.at, "seen": seen });
+        self.list_change(&left.list, "left", body).await
+    }
+
     /// A write, its answer decoded as `T`: sent again when a proxy rate limits it.
     async fn write<T: serde::de::DeserializeOwned>(
         &self,

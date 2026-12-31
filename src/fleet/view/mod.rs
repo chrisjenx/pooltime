@@ -20,6 +20,7 @@ mod mirror;
 pub mod model;
 mod newest;
 pub mod news;
+mod page;
 pub mod pool;
 pub mod presence;
 pub mod relay;
@@ -122,6 +123,20 @@ enum Msg {
         name: String,
         outcome: allow::Outcome,
     },
+    /// Which assistants' lists there are, or why that is not known.
+    Lists(Result<Vec<page::Head>, String>),
+    /// The list with this id, as it is now.
+    List(String, Box<Result<page::Read, String>>),
+    /// What came of an answer to a question on a list: the list's `rev` with it.
+    ListAnswered(page::Send, anyhow::Result<u64>),
+    /// What came of words for an assistant.
+    ListSaid {
+        list: String,
+        send_id: String,
+        got: anyhow::Result<u64>,
+    },
+    /// What came of something else done on a list's page; none: it went well.
+    ListTold(Option<String>),
     /// The answer to the start `client_ref`: the new session, none when it did not start.
     Started {
         client_ref: String,
@@ -463,6 +478,12 @@ fn ui_loop(
         .collect();
     sends.append(&mut answers);
     app.flags_quit();
+    if let Some(left) = app.page_left(true) {
+        sends.push(send_left(&rt, &client, left));
+    }
+    for s in app.answers_due(now, true, true) {
+        sends.push(send_answer(&rt, &client, &tx, s));
+    }
     for s in app.held_due(now, true) {
         sends.push(send_dismissal(&rt, &client, &tx, s));
     }
@@ -479,7 +500,12 @@ fn ui_loop(
     drain(&mut app, &mut places, &rx, now);
     let end = End {
         place: app.place.clone(),
-        unsent: [app.flags_unsent(), app.replies_unsent()].concat(),
+        unsent: [
+            app.flags_unsent(),
+            app.replies_unsent(),
+            app.answers_unsent(),
+        ]
+        .concat(),
     };
     (end, res)
 }
@@ -630,6 +656,23 @@ fn ui_turns(
                 let got = c.prompts(&session_id).await.map_err(|e| refusal(&e));
                 let _ = tx.send(Msg::PromptRead { id, got });
             });
+        }
+
+        if let Some(want) = app.lists_wanted(now) {
+            let (c, tx) = (client.clone(), tx.clone());
+            rt.spawn(async move {
+                let _ = tx.send(match want {
+                    page::Want::Heads => Msg::Lists(c.lists().await.map_err(|e| page_trouble(&e))),
+                    page::Want::List(id) => {
+                        let got = c.list(&id).await.map_err(|e| page_trouble(&e));
+                        let read = got.and_then(|v| page::Read::of(&v, now_ms()));
+                        Msg::List(id, Box::new(read))
+                    }
+                });
+            });
+        }
+        if let Some(left) = app.page_left(false) {
+            answers.push(send_left(rt, client, left));
         }
 
         // After `drain`: a session started while another was open is listed by now.
@@ -796,6 +839,37 @@ fn ui_turns(
                     let _ = tx.send(Msg::Replied { n, ended });
                 }));
             }
+            Action::Page(page::Do::Say {
+                list,
+                text,
+                send_id,
+                about,
+            }) => {
+                let (c, tx) = (client.clone(), tx.clone());
+                answers.push(rt.spawn(async move {
+                    let got = c.list_say(&list, &text, &send_id, about).await;
+                    let _ = tx.send(Msg::ListSaid { list, send_id, got });
+                }));
+            }
+            Action::Page(page::Do::Drop { list, request }) => {
+                let (c, tx) = (client.clone(), tx.clone());
+                answers.push(rt.spawn(async move {
+                    let got = c.list_drop(&list, request).await;
+                    let why = got.err().map(|e| format!("Not dropped: {}.", refusal(&e)));
+                    let _ = tx.send(Msg::ListTold(why));
+                }));
+            }
+            Action::Page(page::Do::Pictures(show)) => {
+                let (c, tx) = (client.clone(), tx.clone());
+                rt.spawn(async move {
+                    let _ = tx.send(Msg::ListTold(page::open_pictures(&c, show).await.err()));
+                });
+            }
+            Action::Page(page::Do::Copy(text)) => {
+                if !clipboard::copy(&text) {
+                    app.page_told(Some("It could not be copied here.".into()), now);
+                }
+            }
             Action::OpenUrl(url) if !links::shows_here(&url) => {
                 app.set_status("not opened: that file could run something", true, now);
             }
@@ -833,6 +907,9 @@ fn ui_turns(
         // What was held long enough, and all of it when a session opens.
         for s in app.held_due(now, attach.is_some()) {
             answers.push(send_dismissal(rt, client, tx, s));
+        }
+        for s in app.answers_due(now, attach.is_some(), false) {
+            answers.push(send_answer(rt, client, tx, s));
         }
         answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
@@ -950,6 +1027,39 @@ fn send_dismissal(
             error,
         });
     })
+}
+
+/// Hand an answer over once it was held for its time; what comes of it is a [`Msg::ListAnswered`].
+fn send_answer(
+    rt: &Tasks,
+    client: &Client,
+    tx: &Sender<Msg>,
+    s: page::Send,
+) -> tokio::task::JoinHandle<()> {
+    let (c, tx) = (client.clone(), tx.clone());
+    rt.spawn(async move {
+        tokio::time::sleep(s.wait).await;
+        let got = c.list_answer(&s).await;
+        let _ = tx.send(Msg::ListAnswered(s, got));
+    })
+}
+
+/// Say that the owner left a list's page. Not said again: what they saw is only new to them longer.
+fn send_left(rt: &Tasks, client: &Client, left: page::Left) -> tokio::task::JoinHandle<()> {
+    let c = client.clone();
+    rt.spawn(async move {
+        if let Err(e) = c.list_left(&left).await {
+            relay::debug_log(&format!("a list's page was left: {}", refusal(&e)));
+        }
+    })
+}
+
+/// Why a list could not be read, for its page.
+fn page_trouble(e: &anyhow::Error) -> String {
+    match crate::fleet::retry::refused(e) {
+        Some(r) => format!("The list can't be read: {}.", r.message),
+        None => "The fleet server doesn't answer.".into(),
+    }
 }
 
 /// Send one reorder; its answer comes back as [`Msg::Placed`].
@@ -1259,6 +1369,11 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
                 name,
                 outcome,
             } => app.ask_answered(&answer, &name, outcome, now),
+            Msg::Lists(got) => app.lists_came(got),
+            Msg::List(id, got) => app.list_came(&id, *got, now),
+            Msg::ListAnswered(s, got) => app.answer_sent(&s, got, now),
+            Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got),
+            Msg::ListTold(why) => app.page_told(why, now),
             Msg::Started {
                 client_ref,
                 text,

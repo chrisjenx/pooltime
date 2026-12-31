@@ -673,6 +673,7 @@ fn overview(l: &Whole, all: bool, look: &Look) -> String {
     for (n, m) in l.messages.iter().filter(|(_, m)| m.sorted_at.is_none()) {
         let to =
             m.to.map(|q| format!(", the answer to Q{q}"))
+                .or_else(|| m.about.map(|r| format!(", about R{r}")))
                 .unwrap_or_default();
         let text: String = m.text.chars().take(SHOWN).collect();
         let cut = match text.len() < m.text.len() {
