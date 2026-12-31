@@ -588,8 +588,8 @@ fn strays(
     };
     let (mut out, mut seen) = (Vec::new(), HashSet::new());
     for (i, sends) in &there {
-        let ids = std::iter::once(&i.session_id).chain(&i.other_ids);
-        let Some((id, n)) = ids.into_iter().find_map(|id| jobs.get_key_value(id)) else {
+        // By its own id alone, as a list has it: another of its ids can be another session's own.
+        let Some((id, n)) = jobs.get_key_value(&i.session_id) else {
             continue;
         };
         if mine(id) || i.moving.is_some() {

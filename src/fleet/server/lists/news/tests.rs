@@ -753,6 +753,36 @@ async fn what_the_owner_does_in_a_session_is_not_taken_for_straying() {
 }
 
 #[tokio::test]
+async fn nothing_is_said_of_a_machine_that_sends_no_words_nor_of_another_session_by_the_same_id() {
+    let rig = Rig::new(Running::On);
+    rig.change(|h, _| h.made_at = NOW);
+    let new = SessionInfo {
+        created_at: Some(NOW),
+        ..idle("w1")
+    };
+    let other = SessionInfo {
+        other_ids: vec!["w1".into()],
+        compacted: 1,
+        ..idle("w2")
+    };
+    let r = MachineReport {
+        machine: "m1".into(),
+        capabilities: vec![capability::PEERS.into(), capability::PEERS_INBOUND.into()],
+        sessions: vec![idle("a1"), new, other],
+        ..Default::default()
+    };
+    rig.state.registry().report("m1", r, Instant::now());
+    rig.request("w1");
+    for now in [NOW, NOW + 4 * MINUTE] {
+        let told = format!("{:?}", rig.look(now, Takes::Yes).await);
+        assert!(
+            !told.contains("automated (") && !told.contains("cut down"),
+            "{told}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_open_request_on_one_list_goes_before_a_closed_one_on_another() {
     for (first, second) in [("acme/a", "acme/z"), ("acme/z", "acme/a")] {
         let rig = Rig::new(Running::On);
