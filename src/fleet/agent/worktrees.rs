@@ -173,7 +173,7 @@ impl Limits {
     }
 
     /// How long `wt` must sit untouched. One of Claude's that no session has goes soon: who has
-    /// one is asked, not guessed from the time ([`super::cleanup::claims`]). A subagent's does while
+    /// one is asked, not guessed from the time ([`super::cleanup::claims`]). A subagent's waits longer while
     /// its session is there and may yet take the work over, unless that landed.
     fn for_worktree(self, wt: &Worktree, tier: Tier) -> Duration {
         let limit = self.of(tier);
@@ -262,7 +262,7 @@ fn left_by_move(wt: &Worktree) -> bool {
 
 /// One that no session is known to have goes once nothing in it changed for this long. Claude Code
 /// locks the ones it makes, and who works in one is seen; but whoever made one by hand shows only once
-/// they work in it, and a name that a script or loop puts together is never in the conversation. A new
+/// they work in it, and a name that a script puts together is never in the conversation. A new
 /// worktree and a commit in it are all there is to see then, and they say nothing of what comes next:
 /// hence a time, as short as a big checkout or a pause between two commands.
 pub const UNCLAIMED_QUIET: Duration = Duration::from_secs(10 * 60);

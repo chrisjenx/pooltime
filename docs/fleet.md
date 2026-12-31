@@ -551,7 +551,7 @@ off = []                          # cleaners turned off here: worktrees, build-o
 report_only = []                  # cleaners that only plan and log here
 every_repo = true                 # worktrees of every project here, not only the --repo ones
 unclaimed_hours = 3               # how long a worktree sits untouched before removal once its work landed and
-                                  # only done sessions have it; one no session has goes on the next run
+                                  # only done sessions have it; one no session has: 10 minutes
 worktree_idle_hours = 24          # ... a merged one that a session still has
 on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
 local_days = 30                   # ... one with commits only on its local branch (backup ref first)
@@ -3574,7 +3574,7 @@ The agent removes linked git worktrees, never a repo's main checkout, of every p
   them. One made by hand elsewhere stays. `[cleanup] every_repo = false` leaves these projects'
   worktrees alone.
 
-One that no session has goes on the next run. How long another must sit untouched first depends on who has it. The time counts from the
+One that no session has waits only 10 minutes. How long another must sit untouched first depends on who has it. The time counts from the
 last change to its top folder, its last commit or checkout, or when a session that has it last worked with it,
 whichever is latest.
 
@@ -3592,8 +3592,8 @@ A session can also be on no list for a moment. It keeps its worktree:
 
 - while it starts: Claude Code locks the worktrees it makes for as long as the session's process runs, and a
   background session has its job file before it is listed. One made by hand (`git worktree add`) shows
-  nothing until somebody works in it, and a name that a script or loop puts together (`fix-$i`) is never in the
-  conversation. So a worktree stays for 10 minutes after it was made and after each commit or checkout in it;
+  nothing until somebody works in it, and a name that a script puts together is never in the
+  conversation (of `fix-$i` in a `git worktree add` command, the start is). So a worktree stays for 10 minutes after it was made and after each commit or checkout in it;
 - while it moves to or from this machine, by the agent's record of the move, and after a start that failed
   here and can be tried again. When a record can't be read, no worktree goes early, for 7 days. This is for
   the worktree it takes along; others that it made here have no session any more once it is gone;

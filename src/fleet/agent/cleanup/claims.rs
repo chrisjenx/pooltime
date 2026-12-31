@@ -1,7 +1,7 @@
 //! Which worktrees some session still has, also when it works from another folder: a session in
 //! the main checkout that made one and uses it by its path, its subagents, and sessions of a
 //! Claude Code profile this agent doesn't serve; and a session that is on no list just now, as it
-//! moves here or is started again. A worktree no session has goes without a wait, so whatever can't
+//! moves here or is started again. A worktree no session has goes within minutes, so whatever can't
 //! be read makes every worktree count as claimed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -91,7 +91,7 @@ impl Claims {
             return true;
         }
         let by = |names: &Names| {
-            let mut ids = names.get(&n).into_iter().flatten();
+            let mut ids = named(names, &n).flatten();
             ids.any(|id| owner != Some(id))
         };
         by(&self.own) || by(&self.helpers)
@@ -105,11 +105,14 @@ impl Claims {
         if self.moves(path) {
             return By::Session;
         }
-        match (self.own.get(&n), self.helpers.get(&n)) {
-            (Some(ids), _) if !ids.is_subset(&self.over) => By::Session,
-            (Some(_), _) => By::Done,
-            (None, Some(_)) => By::Subagent,
-            (None, None) => By::Nobody,
+        if named(&self.own, &n).any(|ids| !ids.is_subset(&self.over)) {
+            By::Session
+        } else if named(&self.own, &n).next().is_some() {
+            By::Done
+        } else if named(&self.helpers, &n).next().is_some() {
+            By::Subagent
+        } else {
+            By::Nobody
         }
     }
 
@@ -119,7 +122,7 @@ impl Claims {
 
     /// When a session last worked with the worktree at `path`, as far as conversations say when.
     pub fn last_used(&self, path: &Path) -> Option<SystemTime> {
-        let ms = *self.used.get(&name_of(path)?)?;
+        let ms = *named(&self.used, &name_of(path)?).max()?;
         SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms))
     }
 
@@ -128,6 +131,15 @@ impl Claims {
             names.entry(n).or_default().insert(session.to_owned());
         }
     }
+}
+
+/// Stands after the start of a name in the claims whose rest a command worked out ([`made_by`]).
+const ANY: char = '*';
+
+/// What `names` has for the worktree `name`, by its whole name or by how it starts.
+fn named<'a, T>(names: &'a BTreeMap<String, T>, name: &'a str) -> impl Iterator<Item = &'a T> {
+    let is = move |n: &str| n == name || n.strip_suffix(ANY).is_some_and(|s| name.starts_with(s));
+    names.iter().filter(move |(n, _)| is(n)).map(|(_, v)| v)
 }
 
 /// The folder name after the last `.claude/worktrees/` in `path`.
@@ -218,11 +230,22 @@ fn worked_with(line: &[u8], out: &mut BTreeSet<String>) {
 const ADDS: &[u8] = b"worktree add";
 
 /// The worktrees that `command` may make by a relative path or in a loop (`cd .claude/worktrees; for
-/// n in a b; do git worktree add ../$n`): each of its words may be the name of one.
+/// n in a b; do git worktree add ../$n`): each of its words may be the name of one, or
+/// the start of one (`fix-$n`).
 fn made_by(command: &str, out: &mut BTreeSet<String>) {
+    let part = |c: char| c.is_ascii_alphanumeric() || "-_.+@#~".contains(c);
     if command.as_bytes().windows(ADDS.len()).any(|w| w == ADDS) {
-        let words = command.split(|c: char| !(c.is_ascii_alphanumeric() || "-_.+@#~".contains(c)));
+        let words = command.split(|c| !part(c));
         out.extend(words.filter(|w| !w.is_empty()).map(str::to_owned));
+        for (at, _) in command.match_indices('$') {
+            let start = command[..at]
+                .rsplit(|c| !part(c))
+                .next()
+                .unwrap_or_default();
+            if !start.is_empty() {
+                out.insert(format!("{start}{ANY}"));
+            }
+        }
     }
 }
 
@@ -803,6 +826,27 @@ mod tests {
         let two = made("cd .claude/worktrees; for n in a b; do git worktree add \"$n\"; done");
         assert!(two.contains("a") && two.contains("b"));
         assert!(made("git worktree list; ls ../one").is_empty());
+    }
+
+    #[test]
+    fn a_worktree_with_a_name_from_a_loop_is_claimed_by_how_it_starts() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(".claude");
+        let command = "for i in 1 2; do git worktree add ../fix-$i; done";
+        let row = serde_json::json!({"type": "assistant", "timestamp": "2026-12-01T10:00:00Z",
+            "message": {"content": [{"type": "tool_use", "input": {"command": command}}]}});
+        put(&p.join("projects/-r-app/s1.jsonl"), &format!("{row}\n"));
+        let listed = Listing {
+            ids: HashMap::from([("s1".to_owned(), "s1".to_owned())]),
+            ..Listing::default()
+        };
+        let mut c = find(&[p], &listed, &[], SystemTime::now()).unwrap();
+        assert!(c.has(&wt("fix-1")) && !c.has(&wt("other")));
+        assert!(!c.has_besides(&wt("fix-1"), Some("s1")));
+        assert_eq!(c.by(&wt("fix-2")), By::Session);
+        assert!(c.last_used(&wt("fix-2")).is_some() && c.last_used(&wt("other")).is_none());
+        c.over.insert("s1".to_owned());
+        assert_eq!(c.by(&wt("fix-2")), By::Done);
     }
 
     #[test]
