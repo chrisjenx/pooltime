@@ -10,14 +10,14 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::{authorize, ApiError, Shared};
+use super::{authorize, setup, ApiError, Shared};
 use crate::fleet::claude::peek::redact;
 use crate::fleet::list::checks::Fact;
 use crate::fleet::list::levels::{Area, Level, Said};
 use crate::fleet::list::takeover::Files;
 use crate::fleet::list::work::number;
-use crate::fleet::list::{Message, Running, Source, Whole, MAX_TEXT};
-use crate::fleet::proto::{capability, valid_github_project};
+use crate::fleet::list::{About, Message, Running, Source, Whole, MAX_TEXT};
+use crate::fleet::proto::{capability, valid_github_project, FleetSession};
 use crate::fleet::server::auth::{Principal, Role};
 use crate::fleet::server::lists::{Head, ListError, ListStore, Wish};
 use crate::util::now_ms;
@@ -56,7 +56,7 @@ impl From<ListError> for ApiError {
     }
 }
 
-fn bad(why: impl Into<String>) -> ApiError {
+pub(super) fn bad(why: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, why)
 }
 
@@ -73,8 +73,8 @@ pub(super) fn owner(state: &Shared, headers: &HeaderMap) -> Result<Principal, Ap
 }
 
 /// Run `work` on the lists, off the async threads.
-async fn with<T: Send + 'static>(
-    state: &Shared,
+pub(super) async fn with<T: Send + 'static>(
+    state: &super::super::FleetState,
     work: impl FnOnce(&ListStore) -> Result<T, ListError> + Send + 'static,
 ) -> Result<T, ApiError> {
     let Some(lists) = state.lists.clone() else {
@@ -88,10 +88,19 @@ async fn with<T: Send + 'static>(
     Ok(done.map_err(failed)??)
 }
 
+/// What a list is, without how it was set up: that is said apart ([`setup::shown`]).
+fn about_shown(about: &About) -> Value {
+    let mut v = json!(about);
+    if let Some(o) = v.as_object_mut() {
+        o.shift_remove("setup");
+    }
+    v
+}
+
 /// A list as a view gets it: each request with the `stage` it stands at.
 fn shown(head: &Head, list: &Whole) -> Value {
     let mut v = json!(head);
-    v["about"] = json!(list.about);
+    v["about"] = about_shown(&list.about);
     let numbered = |letter: char, all: Vec<(u64, Value)>| -> Map<String, Value> {
         let name = |(n, v)| (format!("{letter}{n}"), v);
         all.into_iter().map(name).collect()
@@ -156,7 +165,7 @@ pub(super) async fn all(
     let all = with(&state, |l| l.all()).await?;
     let one = |(head, about)| {
         let mut v = json!(head);
-        v["about"] = json!(about);
+        v["about"] = about_shown(&about);
         v
     };
     let lists: Vec<Value> = all.into_iter().map(one).collect();
@@ -173,7 +182,7 @@ pub(super) struct Make {
     title: String,
 }
 
-fn title(t: &str) -> Result<String, ApiError> {
+pub(super) fn title(t: &str) -> Result<String, ApiError> {
     let t = t.trim();
     let fine = !t.is_empty() && t.chars().count() <= MAX_TITLE && !t.contains(char::is_control);
     fine.then(|| redact(t)).ok_or_else(|| {
@@ -311,6 +320,10 @@ pub(super) async fn read(
     })
     .await?;
     let mut v = shown(&head, &list);
+    // It takes the registry's lock itself.
+    if let Some(s) = setup::shown(&state, &head, &list, now_ms()) {
+        v["setup"] = s;
+    }
     let reg = state.registry();
     let machines = machines.into_iter().map(|(name, at)| {
         let sends = reg.has_capability(&name, capability::OWNER_WORDS);
@@ -336,7 +349,20 @@ pub(super) async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let p = owner(&state, &headers)?;
     let its = id.clone();
-    with(&state, move |l| l.delete(&its)).await?;
+    // A list that can't be read, or is shut, is deleted all the same.
+    let gone = setup::session_is_gone(&state, &id).await.unwrap_or(false);
+    with(&state, move |l| {
+        // Else its session would stay, able to do all, with no list that holds it.
+        if let Ok((_, list)) = l.read(&its) {
+            if list.about.setup.is_some() && list.about.running != Running::Off {
+                let why = "its assistant is not turned off: do that first";
+                return Err(ListError::Bad(why.into()));
+            }
+            setup::refuse_unheld(&list, gone)?;
+        }
+        l.delete(&its)
+    })
+    .await?;
     tracing::info!(view = %p.name, list = %id, "an assistant's list was deleted");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -372,10 +398,48 @@ pub(super) async fn set(
                 .ok_or_else(|| bad("no online machine has that session"))?,
         ),
     };
+    if let Some(s) = &session {
+        if s.info.read_only {
+            let why = "that session is an assistant that can only read: set one up instead";
+            return Err(bad(why));
+        }
+    }
+    // It goes on when the view that asks goes away.
+    finish(async move { set_now(&state, p, id, req, new_title, session).await }).await
+}
+
+/// Run `work` to its end, also when who asked for it is gone.
+pub(super) async fn finish<T: Send + 'static>(
+    work: impl std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    let failed = |e: tokio::task::JoinError| ListError::Failed(e.into());
+    tokio::spawn(work).await.map_err(failed)?
+}
+
+async fn set_now(
+    state: &Shared,
+    p: Principal,
+    id: String,
+    req: Set,
+    new_title: Option<String>,
+    session: Option<FleetSession>,
+) -> Result<Json<Value>, ApiError> {
+    let gone = setup::session_is_gone(state, &id).await?;
+    let turned = req.running;
+    if turned == Some(Running::Off) && setup::drop_unapproved(state, &id, &p.name).await? {
+        return Ok(Json(json!({ "dropped": true })));
+    }
     let who = format!("view {}", p.name);
-    let ((), rev) = with(&state, move |l| {
-        l.change(&id, (&who, "set"), now_ms(), |head, list| {
+    let its = id.clone();
+    let ((), rev) = with(state, move |l| {
+        l.change(&its, (&who, "set"), now_ms(), |head, list| {
             if let Some(s) = session {
+                if list.about.setup.is_some() && list.about.running != Running::Off {
+                    let why = "this list has an assistant that was set up: turn that off first";
+                    return Err(ListError::Bad(why.into()));
+                }
+                setup::refuse_unheld(list, gone)?;
+                list.about.setup = None;
                 if s.info.profile.as_deref() != Some(head.profile.as_str()) {
                     let why = "that session belongs to another profile than the list";
                     return Err(ListError::Bad(why.into()));
@@ -384,12 +448,21 @@ pub(super) async fn set(
                 list.about.assistant = Some(s.info.session_id);
             }
             list.about.title = new_title.unwrap_or_else(|| list.about.title.clone());
-            list.about.running = req.running.unwrap_or(list.about.running);
-            Ok(())
+            match req.running {
+                Some(to) => list.turn(to).map_err(ListError::Bad),
+                None => Ok(()),
+            }
         })
     })
     .await?;
-    Ok(Json(json!({ "rev": rev })))
+    let Some(to) = turned else {
+        return Ok(Json(json!({ "rev": rev })));
+    };
+    let done = setup::changed(state, &id, rev).await;
+    if to == Running::Off {
+        setup::let_go(state, &id).await;
+    }
+    Ok(Json(done))
 }
 
 #[derive(Deserialize)]

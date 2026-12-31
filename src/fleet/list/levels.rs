@@ -698,7 +698,7 @@ impl Whole {
     }
 
     /// Put an area at a level. The caller has seen to it that whoever does so may.
-    fn move_level(&mut self, m: Moved) {
+    pub(super) fn move_level(&mut self, m: Moved) {
         let (area, at) = (m.area, m.at);
         let is = self.level(area);
         if m.to == is && (area != Area::Money || self.limit() == m.limit.as_ref()) {
@@ -1116,6 +1116,18 @@ impl Whole {
     }
 
     pub(super) fn stages_change(&self, new: &[NewStage]) -> Done<What> {
+        let stages = self.new_stages(new)?;
+        if stages == self.about.stages {
+            return refuse("these are the stages already");
+        }
+        Ok(What::Stages {
+            before: self.about.stages.clone(),
+            stages,
+        })
+    }
+
+    /// The stages that the assistant proposes, if they can be.
+    pub(super) fn new_stages(&self, new: &[NewStage]) -> Done<Vec<Stage>> {
         if new.is_empty() || new.len() > MAX_STAGES {
             return refuse(format!("there are 1 to {MAX_STAGES} stages"));
         }
@@ -1161,13 +1173,7 @@ impl Whole {
                 more: Map::new(),
             });
         }
-        if stages == self.about.stages {
-            return refuse("these are the stages already");
-        }
-        Ok(What::Stages {
-            before: self.about.stages.clone(),
-            stages,
-        })
+        Ok(stages)
     }
 
     /// A stage can name only a check that there is: else its requests could never be closed.
@@ -1313,34 +1319,9 @@ impl Whole {
                 if self.about.stages != before {
                     return old();
                 }
-                let named = stages.iter().filter_map(|s| s.check.as_deref());
-                if named.into_iter().any(|c| self.is_a_check(c).is_err()) {
+                if self.set_stages(stages).is_err() {
                     return old();
                 }
-                // What is the owner's from now on, no session's word has passed. Nor what a check tells,
-                // and another check than before says it anew.
-                let theirs = |all: &[Stage], name: &str| {
-                    all.iter()
-                        .any(|s| s.name == name && s.group == Group::Yours)
-                };
-                let check = |all: &[Stage], name: &str| {
-                    let its = all.iter().find(|s| s.name == name);
-                    its.and_then(|s| s.check.clone())
-                };
-                let has = |kind: &String| stages.iter().any(|s| s.kinds.contains(kind));
-                for r in self.requests.values_mut().filter(|r| r.closed_at.is_none()) {
-                    // A kind that none of them has would go past all that are for some kinds.
-                    r.kind = r.kind.take().filter(has);
-                    r.passed.retain(|name, p| {
-                        let new = theirs(&stages, name) && !theirs(&before, name);
-                        let now = check(&stages, name);
-                        let told = now.is_some() && now != check(&before, name);
-                        (!new || p.by >= By::Check) && (!told || p.by == By::Owner)
-                    });
-                    r.waiting.clear();
-                }
-                self.about.stages = stages;
-                self.forget_old_runs();
             }
             What::Check {
                 name,
@@ -1363,6 +1344,40 @@ impl Whole {
                 self.forget_old_runs();
             }
         }
+        Ok(())
+    }
+
+    /// Put `stages` in place of those there are. The owner said yes to them.
+    pub(super) fn set_stages(&mut self, stages: Vec<Stage>) -> Done {
+        let before = self.about.stages.clone();
+        let named = stages.iter().filter_map(|s| s.check.as_deref());
+        if named.into_iter().any(|c| self.is_a_check(c).is_err()) {
+            return refuse("a stage names a check that isn't there any more");
+        }
+        // What is the owner's from now on, no session's word has passed. Nor what a check tells,
+        // and another check than before says it anew.
+        let theirs = |all: &[Stage], name: &str| {
+            all.iter()
+                .any(|s| s.name == name && s.group == Group::Yours)
+        };
+        let check = |all: &[Stage], name: &str| {
+            let its = all.iter().find(|s| s.name == name);
+            its.and_then(|s| s.check.clone())
+        };
+        let has = |kind: &String| stages.iter().any(|s| s.kinds.contains(kind));
+        for r in self.requests.values_mut().filter(|r| r.closed_at.is_none()) {
+            // A kind that none of them has would go past all that are for some kinds.
+            r.kind = r.kind.take().filter(has);
+            r.passed.retain(|name, p| {
+                let new = theirs(&stages, name) && !theirs(&before, name);
+                let now = check(&stages, name);
+                let told = now.is_some() && now != check(&before, name);
+                (!new || p.by >= By::Check) && (!told || p.by == By::Owner)
+            });
+            r.waiting.clear();
+        }
+        self.about.stages = stages;
+        self.forget_old_runs();
         Ok(())
     }
 

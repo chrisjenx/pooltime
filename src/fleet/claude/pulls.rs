@@ -33,7 +33,7 @@ pub fn item(link: &str) -> Option<(String, u64)> {
     ok.then_some((project, number))
 }
 
-fn repository(project: &str) -> String {
+pub(super) fn repository(project: &str) -> String {
     let (owner, name) = project.split_once('/').unwrap_or((project, ""));
     format!("repository(owner:\"{owner}\",name:\"{name}\")")
 }
@@ -147,6 +147,17 @@ fn read(links: &[String], out: &str, err: &str) -> Result<Pulls, String> {
     })
 }
 
+/// How the checks of a commit stand, by GitHub's `state` of them all.
+pub(super) fn checks(rollup: Option<&str>) -> &'static str {
+    match rollup {
+        None => "none",
+        Some("SUCCESS") => "green",
+        Some("FAILURE" | "ERROR") => "red",
+        // `PENDING`, `EXPECTED`, or something new: not green in any case.
+        Some(_) => "running",
+    }
+}
+
 fn linked(v: &Value) -> Linked {
     let pull = v["__typename"] == "PullRequest";
     let state = match v["state"].as_str() {
@@ -156,13 +167,9 @@ fn linked(v: &Value) -> Linked {
         _ => "",
     };
     let rollup = &v["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
-    let checks = match rollup.as_str() {
-        _ if !pull => "",
-        None => "none",
-        Some("SUCCESS") => "green",
-        Some("FAILURE" | "ERROR") => "red",
-        // `PENDING`, `EXPECTED`, or something new: not green in any case.
-        Some(_) => "running",
+    let checks = match pull {
+        true => checks(rollup.as_str()),
+        false => "",
     };
     Linked {
         pull,

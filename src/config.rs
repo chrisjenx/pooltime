@@ -46,6 +46,11 @@ pub fn set_thread_home(home: Option<PathBuf>) {
     THREAD_HOME.with(|h| *h.borrow_mut() = home);
 }
 
+/// Whether [`set_thread_home`] holds on this thread: what is installed on the machine isn't its own.
+pub(crate) fn thread_home_is_set() -> bool {
+    THREAD_HOME.with(|h| h.borrow().is_some())
+}
+
 /// `$HOME`, unless unset or empty (or this thread's [`set_thread_home`]).
 pub fn home_dir() -> Option<PathBuf> {
     if let Some(h) = THREAD_HOME.with(|h| h.borrow().clone()) {

@@ -37,6 +37,9 @@ pub(super) struct Assistant {
     pub list: String,
     pub project: String,
     pub session: FleetSession,
+    pub running: Running,
+    /// It was set up ([`super::setup`]).
+    pub set_up: bool,
 }
 
 /// The assistant whose session the request comes from; `None` where it is no assistant's.
@@ -65,11 +68,13 @@ pub(super) async fn assistant(
         let place = to.as_deref().or(h.machine.as_deref());
         h.profile == profile && session.info.is(id) && place == Some(caller)
     };
-    let (head, _) = all.ok()?.into_iter().find(its)?;
+    let (head, about) = all.ok()?.into_iter().find(its)?;
     Some(Assistant {
         list: head.id,
         project: head.project,
         session,
+        running: about.running,
+        set_up: about.setup.is_some(),
     })
 }
 
@@ -759,6 +764,7 @@ pub(super) async fn call(
         list,
         project,
         session,
+        ..
     }) = who
     else {
         return tool_error(
@@ -817,7 +823,7 @@ pub(super) async fn call(
 }
 
 /// `5m`, `3h` or `2d`: how long ago `at` was.
-fn ago(now: u64, at: u64) -> String {
+pub(super) fn ago(now: u64, at: u64) -> String {
     let minutes = now.saturating_sub(at) / 60_000;
     match minutes {
         0..60 => format!("{minutes}m"),
@@ -1018,7 +1024,28 @@ fn overview(l: &Whole, all: bool, look: &Look) -> String {
         out.push("Nothing is open.".into());
     }
     out.splice(..0, stages(l).into_iter().chain(levels(l, look)));
+    if l.about.setup.is_some() {
+        out.splice(..0, role(l));
+    }
     out.join("\n")
+}
+
+/// What an assistant that was set up is there for, and what its owner said of their own sessions.
+fn role(l: &Whole) -> Vec<String> {
+    let mut out = vec![super::setup::ROLE.to_owned()];
+    let page = l.about.setup.as_ref().and_then(|s| s.page.as_ref());
+    let sessions = page.map(|p| p.sessions.as_slice()).unwrap_or_default();
+    for (watch, what) in [
+        (true, "Sessions of your user's that you watch"),
+        (false, "Sessions of your user's that you leave alone"),
+    ] {
+        let its = sessions.iter().filter(|s| s.watch == watch);
+        let names: Vec<_> = its.map(|s| format!("{:?} ({})", s.name, s.id)).collect();
+        if !names.is_empty() {
+            out.push(format!("{what}: {}", names.join(", ")));
+        }
+    }
+    out
 }
 
 /// The level of each area and the rules, once the assistant is on.

@@ -528,6 +528,7 @@ pub(super) fn follow(state: &FleetState, lists: &ListStore) -> Result<(), ListEr
 /// ([`news`]). Needs a tokio runtime.
 pub fn spawn(state: &Arc<FleetState>) {
     news::spawn(state);
+    super::routes::setup::spawn(state);
     let weak: Weak<FleetState> = Arc::downgrade(state);
     tokio::spawn(async move {
         while let Some((state, lists)) = weak

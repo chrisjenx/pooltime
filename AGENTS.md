@@ -256,6 +256,7 @@ it is read by every session, in every project.
 | Auto mode guard rules | `auto()`, `src/secrets/guard.rs` |
 | Fleet MCP instructions and tool descriptions | `src/fleet/server/routes/fleet_mcp.rs` |
 | What an assistant is told: its instructions and the `list_*` tools | `src/fleet/server/routes/list_tools.rs`; the refusals in `src/fleet/list/work.rs` and `levels.rs` |
+| What an assistant is told while it is set up, and once it was: its first message, tools and what it is there for | `src/fleet/server/routes/setup.rs`; the refusals in `src/fleet/list/setup.rs` |
 | What a session reads when its assistant closes its question | `closed`, `src/fleet/dialog.rs`; the tool in `src/fleet/server/routes/close_dialog.rs` |
 | Pool MCP instructions | `src/mcp/mod.rs` |
 | Plugin skills (`/pooltime:*`; `audit` checks projects against the fleet rule) | `plugins/pooltime/skills/` |

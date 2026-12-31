@@ -137,6 +137,9 @@ pub(crate) fn start_move(
             .ok_or_else(|| super::no_holder(&reg, &session_id, now))?;
         let from = row.machine;
         let session = row.info;
+        if session.read_only {
+            return Err(conflict(crate::fleet::claude::read_only::REFUSES_MOVE));
+        }
         // The move goes by its first id, whichever was asked for.
         let session_id = session.session_id.clone();
         let source = reg
