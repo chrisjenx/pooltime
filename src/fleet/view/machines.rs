@@ -233,8 +233,9 @@ const MEM_FULL: f64 = 0.9;
 /// How strained a machine is, once for its health line and its rows.
 struct Strain {
     cpu: bool,
-    load: bool,
     mem: bool,
+    /// It takes long to respond, which the load doesn't say.
+    slow: bool,
 }
 
 fn strain(m: &MachineInfo) -> Strain {
@@ -245,10 +246,31 @@ fn strain(m: &MachineInfo) -> Strain {
                 .usage
                 .as_ref()
                 .is_some_and(|u| u.cores >= cores * BUSY),
-        load: cores > 0.0 && m.load.load1.is_some_and(|l| l > cores),
         mem: m.load.mem_pressure == Some(true)
             || m.load.mem_free.is_some_and(|f| 1.0 - f >= MEM_FULL),
+        slow: m.load.starts.as_ref().is_some_and(|s| s.slow),
     }
+}
+
+/// That the machine is slow to respond, and the likeliest cause, in the words of the app's pills.
+fn slow_text(m: &MachineInfo, s: &Strain) -> Option<String> {
+    let starts = m.load.starts.as_ref().filter(|_| s.slow)?;
+    let why = if s.mem {
+        "memory low".to_owned()
+    } else if let Some(n) = starts.per_sec {
+        let who = match &starts.project {
+            Some(p) => format!("{p} starts {n} programs a second"),
+            None => format!("{n} programs start a second"),
+        };
+        // What the free cores beside it leave open.
+        let queue = "; they queue in macOS, not for cores";
+        format!("{who}{}", if s.cpu { "" } else { queue })
+    } else if s.cpu {
+        "cpu busy".to_owned()
+    } else {
+        "no cause found".to_owned()
+    };
+    Some(format!("slow to respond: {why}"))
 }
 
 /// The health line's parts, each with whether it needs a look.
@@ -260,11 +282,12 @@ fn health(m: &MachineInfo, s: &Strain) -> Vec<(String, bool)> {
         match (used, m.load.load1) {
             (Some(u), load) => {
                 out.push((format!("cpu {:.1}/{cores} cores", u.cores), s.cpu));
-                if let Some(l) = load.filter(|_| s.load) {
-                    out.push((format!("load {l:.0}"), true));
+                // Alone it reads as trouble where there is none.
+                if let Some(l) = load.filter(|l| s.slow && *l > f64::from(cores)) {
+                    out.push((format!("load {l:.0}"), false));
                 }
             }
-            (None, Some(l)) => out.push((format!("load {l:.1}/{cores}"), s.load)),
+            (None, Some(l)) => out.push((format!("load {l:.1}/{cores}"), false)),
             (None, None) => out.push((format!("{cores} cores"), false)),
         }
     }
@@ -381,7 +404,7 @@ fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line
         )];
     }
     let mut out = Vec::new();
-    let busy = s.cpu || s.load || s.mem;
+    let busy = s.cpu || s.slow || s.mem;
     let mut projects: BTreeMap<&str, (f64, u64)> = BTreeMap::new();
     for g in &u.groups {
         if let Some(p) = &g.project {
@@ -872,6 +895,11 @@ fn one_machine(
     out.push(Line::from(spans));
     if let Some(p) = failed {
         failed_lines(p, local, width, out);
+    }
+    if let Some(slow) = slow_text(m, &s) {
+        let lines = super::model::wrap(&slow, width.saturating_sub(INDENT.len()));
+        let lines = lines.into_iter();
+        out.extend(lines.map(|l| Line::styled(format!("{INDENT}{l}"), amber)));
     }
     restart_lines(m, now_ms, width, out);
     out.extend(usage_lines(app, m, &s, width));

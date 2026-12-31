@@ -60,6 +60,7 @@ async fn platform_load() -> Load {
         custom: None,
         mem_pressure: macos_pressure_level().map(macos_pressure),
         usage: None,
+        starts: None,
     }
 }
 
@@ -146,6 +147,7 @@ async fn platform_load() -> Load {
             .ok()
             .and_then(|s| parse_psi_memory(&s)),
         usage: None,
+        starts: None,
     }
 }
 
