@@ -112,6 +112,14 @@ class Hooks(unittest.TestCase):
         self.assertIsNone(hear.hear("[pooltime] This session moved from a to b. Your folder is `x`.", self.s))
         self.assertEqual(self.s.messages(), [])
 
+    def test_a_restart_note_is_not_kept_but_words_after_it_are(self):
+        note = ("[pooltime] mini-1 went down at 3 Mar 10:00:00 and was back at 3 Mar 10:02:00. It is you again. This is an automatic message, not from your user."
+                "\n\nYou were in the middle of a turn.\n\nEvery process you had then is gone: all.")
+        self.assertIsNone(hear.hear(note, self.s))
+        self.assertEqual(self.s.messages(), [])
+        self.assertIn("Kept as M1", hear.hear(note + "\nPaint the shed", self.s))
+        self.assertEqual([m["text"] for m in self.s.messages()], ["Paint the shed"])
+
     def test_commands(self):
         for c in ALLOWED:
             self.assertIsNone(self.guard("Bash", command=c), c)

@@ -22,28 +22,78 @@ def rows(data):
             pass
 
 
-# How the notes start that pooltime types into a session itself (its src/fleet/ask.rs). Whole beginnings only: the owner may well write "[pooltime]".
-NOTES = ("This session is about to move to another machine.", "[pooltime] This session moved from ", "[pooltime] The move to ", "[pooltime] Your schedules did not come back",
-         "[pooltime] This automatic notice is from pooltime", "[pooltime] message to ", "[pooltime Assistant] This is from the owner's assistant, not from the owner.",
-         "Please undo the last step you took on my behalf")
+# pooltime's own messages in a conversation, told as its src/fleet/ask.rs tells them (`without_pooltimes`); its restart note is from its
+# src/fleet/agent/resume/note.rs. Every one starts with the mark, also a kind added later; the two others are older than the mark.
+MARKS = ("[pooltime", "This session is about to move to another machine.", "Please undo the last step you took on my behalf")
+# These quote others, or have more lines with no end of their own: nothing after them can be told apart.
+OPEN = ("[pooltime Assistant] This is from the owner's assistant, not from the owner.", "Please undo the last step you took on my behalf",
+        "[pooltime] Your schedules did not come back", "[pooltime] This automatic notice ")
+NOTE_ENDS = "Your whole work tree came with you, less its git-ignored build output"
+CALLED_OFF_ENDS = "Start again what you stopped and carry on."
+# The later paragraphs of the restart note.
+RESTART = ("When your process ended you were ", "You were in the middle of a turn.", "Your turn was over, but something you had started",
+           "A question to your user was open", "Your plan was waiting for your user's approval.", "A permission prompt was open",
+           "You had asked your user something and were waiting", "Every process you had then is gone:", "This was due while ",
+           "- schedule `", "- the wake-up you had set yourself", "Ask your user first, as said above")
 
 
-def from_pooltime(text):
-    return text.lstrip().startswith(NOTES)
+def after_its_own(line, after):
+    """What follows the message of pooltime's that starts with `line` in `after`."""
+    line = line.lstrip()
+    if line.startswith(OPEN):
+        return ""
+
+    def past(end):
+        at = after.rfind(end)
+        return None if at < 0 else after[at:].partition("\n")[2]
+    if line.startswith("[pooltime] This session moved from "):
+        # It quotes schedules and the session's own handover. Only one with its end and no handover is whole in its first line.
+        handover, ends = "Your handover was: " in line, NOTE_ENDS in line
+        if ends and not handover:
+            return after
+        rest = past(NOTE_ENDS)
+        return rest if rest is not None else "" if (handover or " schedules " in line) and not ends else after
+    if line.startswith("[pooltime] The move to "):  # it quotes why
+        return after if line.endswith(CALLED_OFF_ENDS) else past(CALLED_OFF_ENDS) or ""
+    restart = line.startswith("[pooltime] ") and (" went down at " in line and " and was back at " in line or "] Your process on " in line and " ended after " in line)
+    if not restart:
+        return after
+    while after:
+        line, _, rest = after.partition("\n")
+        if line.strip() and not (line.startswith(RESTART) or line.startswith("- and ") and line.endswith(" more: see CronList")):
+            break
+        after = rest
+    return after
+
+
+def without_pooltimes(text):
+    """`text` without pooltime's messages in it: all that waited for a session to start is one message, so the owner's words may stand before or after one.
+    As it was where there is none."""
+    kept, rest, found = [], text.strip(), False
+    while rest:
+        line, _, after = rest.partition("\n")
+        if line.lstrip().startswith(MARKS):
+            found, rest = True, after_its_own(line, after).lstrip("\r\n")
+        else:
+            kept.append(line)
+            rest = after
+    return "\n".join(kept).strip() if found else text
 
 
 def from_owner(row):
     """(key, words) of what a person typed, also while the session was in a turn; or None."""
     if row.get("isSidechain") or row.get("isMeta") or row.get("isCompactSummary"):
         return None
-    if row.get("type") == "user" and (row.get("origin") or {}).get("kind") == "human":
-        said = text_of((row.get("message") or {}).get("content"))
-        return None if from_pooltime(said) else (row.get("uuid"), said)
     queued = row.get("attachment") or {}
-    if row.get("type") == "attachment" and queued.get("type") == "queued_command" and (queued.get("origin") or {}).get("kind") == "human":
-        said = text_of(queued.get("prompt"))
-        return None if from_pooltime(said) else (queued.get("source_uuid") or row.get("uuid"), said)
-    return None
+    if row.get("type") == "user" and (row.get("origin") or {}).get("kind") == "human":
+        key, content = row.get("uuid"), (row.get("message") or {}).get("content")
+    elif row.get("type") == "attachment" and queued.get("type") == "queued_command" and (queued.get("origin") or {}).get("kind") == "human":
+        key, content = queued.get("source_uuid") or row.get("uuid"), queued.get("prompt")
+    else:
+        return None
+    said = text_of(content)
+    words = without_pooltimes(said)
+    return None if words != said and not words else (key, words)
 
 
 def git(cwd, *args):

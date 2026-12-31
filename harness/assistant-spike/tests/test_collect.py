@@ -617,8 +617,25 @@ class Collect(unittest.TestCase):
         for how in (typed, queued):
             for text in ("This session is about to move to another machine. Finish or stop the current step.", "[pooltime] This session moved from a to b. Your folder is `x`."):
                 self.assertIsNone(how(text))
-            for text in ("[pooltime] the view is slow", "Is this session about to move to another machine?"):
+            for text in ("Why does [pooltime] say that?", "Is this session about to move to another machine?"):
                 self.assertEqual(how(text)[1], text)
+
+    def test_a_restart_note_is_not_the_owners_and_their_words_beside_it_are(self):
+        down = ("[pooltime] mini-1 went down at 3 Mar 10:00:00 and was back at 3 Mar 10:02:00. Your process was cut off with it, and pooltime has started you again. "
+                "This is an automatic message, not from your user.\n\nYou were in the middle of a turn.\n\nEvery process you had then is gone: commands in the background.\n\n"
+                "This was due while the machine was down and did not run. Do each once now:\n- schedule `0 9 * * *`, due 3 Mar 09:00:00: look at the build\n- and 2 more: see CronList\n"
+                "Ask your user first, as said above, unless this doesn't depend on it.")
+        ended = "[pooltime] Your process on mini-1 ended after 3 Mar 10:00:00, seen at 3 Mar 10:02:00. The machine stayed up. pooltime has started you again."
+        moved = "[pooltime] This session moved from a to b. Your handover was: Running:\n- a build\n\nMerge it. Your whole work tree came with you, less its git-ignored build output, secrets."
+        called_off = "[pooltime] The move to b was cancelled (no\nroom). Start again what you stopped and carry on."
+        newer = "[pooltime] Something said in words of a later release."
+        rows = lambda texts: [{"type": "user", "uuid": str(n), "origin": {"kind": "human"}, "timestamp": "2026-03-03T10:0%d:00Z" % n, "message": {"content": t}} for n, t in enumerate(texts)]
+        path = os.path.join(self.tmp.name, "r.jsonl")
+        for note in (down, ended, moved, called_off, newer):
+            with open(path, "w") as f:
+                f.writelines(json.dumps(r) + "\n" for r in rows(["start it", note, "yes, go on", note + "\npaint it\n\nand the roof"]))
+            out, _ = remote_read.new_from_owner(path, None, "2026-01-01")
+            self.assertEqual([w["text"] for w in out], ["start it", "yes, go on", "paint it\n\nand the roof"], note)
 
     def test_the_flag_a_session_raised(self):
         path = os.path.join(self.tmp.name, "f.jsonl")
