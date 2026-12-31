@@ -3,6 +3,7 @@
 //! disagree. The text is the owner's own: it is in no log, and an error never repeats it.
 
 mod checks;
+mod closings;
 mod heard;
 pub(super) mod news;
 mod pulls;
@@ -123,6 +124,7 @@ impl ListStore {
              );
              CREATE INDEX IF NOT EXISTS list_history_of ON list_history (list, kind, n);",
         )?;
+        conn.execute_batch(closings::TABLES)?;
         conn.execute_batch(heard::TABLES)?;
         conn.execute_batch(news::TABLES)?;
         conn.execute_batch(pulls::TABLES)?;
@@ -316,6 +318,7 @@ impl ListStore {
             .prepare("SELECT id, profile, shut_at FROM lists")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
+        closings::sweep(&tx, now)?;
         heard::sweep(&tx, now)?;
         news::sweep(&tx, now)?;
         for (id, profile, shut_at) in rows {
@@ -478,6 +481,7 @@ fn erase(tx: &Transaction<'_>, id: &str) -> Result<bool, ListError> {
     for table in [
         "list_items",
         "list_history",
+        "list_closings",
         "list_heard",
         "list_sessions",
         "list_noting",

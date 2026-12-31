@@ -10,6 +10,7 @@
 //! leaves as it is.
 
 pub mod checks;
+pub mod closing;
 pub mod levels;
 pub mod news;
 pub mod steps;

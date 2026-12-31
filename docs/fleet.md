@@ -3493,6 +3493,33 @@ what Claude Code itself writes. For that the server keeps a hash of what it pass
 if it never gets there (it answered a permission prompt, say), one message of yours that says exactly the same within a day is taken for it. Only `pressed` is a yes of
 yours by itself; a program that types into your terminal can't be told from you.
 
+### Closing a question that is over
+
+A session can stand at a question that nobody needs answered any more: the work was dropped, or something else settled it. The
+assistant then closes that dialog as no longer needed, with a reason (`list_close_dialog`). The session goes on in the same process, with
+all that runs in it, and reads that nobody answered, that the assistant closed the question and why, and that this is no answer of yours and
+no yes to anything. On the list's page you see what it asked, that the assistant closed it, and why, for up to 30 days: in the
+question's own row, or under "Since …" when you come back later.
+
+It is refused, and the dialog stays open, when
+
+- it is a permission prompt or a plan: those are only yours;
+- the session is of another project than the list, or is the assistant's own;
+- the list isn't `on`;
+- you answered it, or began to: you picked or typed something for it in `pooltime view` or the app, or an answer of yours was sent. That
+  holds for as long as the dialog is open. Nothing is closed either while the app shows that session or somebody has it open with
+  `claude attach` or `claude agents`. What you picked there and left again without an answer pooltime can't see;
+- another dialog is open there than the one the assistant looked at, or perhaps more than one;
+- its machine's pooltime is too old for it or `[dialogs] answers` is off there, or the question was asked while an older one ran. The assistant is told so.
+
+It goes through the [hook that waits beside the dialog](#each-question-of-a-dialog-its-own-answer) or not at all, and what comes first counts, your
+answer or this: what you begin to pick in the seconds while it is on its way comes too late. Where nobody confirmed it, the page says that the
+assistant tried, until you answer that dialog in `pooltime view` or the app (one typed in the session itself, or sent as plain text, leaves
+that line). A view or app older than this version doesn't tell the server that you began, so update them too.
+
+For views: `POST /fleet/v1/dialogs/begun` with `{"session": "…", "dialog": "toolu_…"}` says that you began to answer, never what.
+The machine lists `close_dialogs`, and a list has what was closed under `closed`.
+
 ### News, and how an assistant is woken
 
 An assistant doesn't look by itself. The fleet server tells it what happened, in a notice marked as pooltime's and never as

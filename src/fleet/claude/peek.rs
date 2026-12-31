@@ -214,6 +214,12 @@ impl DialogDone {
         (self.answers.as_ref()).is_some_and(|a| all(a) == all(&given.answers))
     }
 
+    /// Whether it was closed with `message` ([`crate::fleet::dialog::closed`]) and not answered.
+    pub fn closed_with(&self, message: &str) -> bool {
+        use super::arrived::even;
+        self.failed && self.answers.is_none() && even(&self.said).contains(&even(message))
+    }
+
     /// Whether `text` answered it, given to it as a whole.
     pub fn took(&self, text: &str) -> bool {
         let text = super::arrived::letters(text);

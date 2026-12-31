@@ -133,6 +133,9 @@ pub mod capability {
     /// Compares what the owner was shown with the dialog's own words before it answers that
     /// ([`super::Command::Answer`]'s `shown`); listed with [`DIALOG_ANSWERS`].
     pub const SHOWN_ANSWERS: &str = "shown_answers";
+    /// Closes a question dialog as no longer needed ([`super::Command::CloseDialog`]); listed with
+    /// [`DIALOG_ANSWERS`].
+    pub const CLOSE_DIALOGS: &str = "close_dialogs";
     /// Sends what the owner types in the sessions that the server names
     /// ([`super::ReportAnswer::words`]).
     pub const OWNER_WORDS: &str = "owner_words";
@@ -3157,6 +3160,11 @@ pub const BAD_ANSWER: &str = "the answer does not fit the dialog";
 pub const NOT_AS_SHOWN: &str = "the dialog is not as it was shown";
 /// The hook took it, and the session did not go on in time: it may have the answer.
 pub const ANSWER_UNSURE: &str = "the session did not confirm the answer";
+/// An agent's refusals of a [`Command::CloseDialog`], besides those above. Somebody has the session open,
+/// or nobody can tell: they may be answering.
+pub const MAY_BE_ANSWERED: &str = "somebody may have that session open";
+/// The hook beside the dialog is of a pooltime that can't close one.
+pub const OLD_HOOK: &str = "the hook beside that dialog can't close it";
 
 /// A command for one agent. Unknown kinds decode to `Unsupported` so an older agent can answer
 /// with an error instead of failing to parse.
@@ -3277,6 +3285,16 @@ pub enum Command {
         /// [`capability::SHOWN_ANSWERS`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shown: Option<Vec<super::dialog::Shown>>,
+    },
+    /// Close the open question dialog `dialog` (the id of its call) as no longer needed, for the
+    /// reason `why`: the session goes on and reads that nobody answered. Only through the hook that
+    /// waits beside it. Refused with [`MOVED_ON`], [`ANSWERED_FIRST`], [`NO_HOOK`], [`OLD_HOOK`],
+    /// [`MAY_BE_ANSWERED`] or [`STOPPED_FOR_MOVE`]. Only for the assistant of the session's project, to
+    /// agents listing [`capability::CLOSE_DIALOGS`].
+    CloseDialog {
+        session_id: String,
+        dialog: String,
+        why: String,
     },
     /// What the session's permission prompts ask that a hook waits beside ([`PermissionPrompt`]).
     /// Only sent for a view, to agents listing [`capability::PROMPT_ANSWERS`].
@@ -3652,6 +3670,7 @@ impl Command {
             Command::Reply { .. } => Some(capability::REPLY),
             Command::Answer { shown: Some(_), .. } => Some(capability::SHOWN_ANSWERS),
             Command::Answer { .. } => Some(capability::DIALOG_ANSWERS),
+            Command::CloseDialog { .. } => Some(capability::CLOSE_DIALOGS),
             Command::Prompts { .. } | Command::AnswerPrompt { .. } => {
                 Some(capability::PROMPT_ANSWERS)
             }

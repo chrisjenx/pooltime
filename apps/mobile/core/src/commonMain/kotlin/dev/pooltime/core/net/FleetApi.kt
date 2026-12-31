@@ -294,6 +294,23 @@ class FleetApi(
     suspend fun seeNews(sessionId: String, at: Long): CommandOutcome =
         command("/sessions/${seg(sessionId)}/news", buildJsonObject { put("seen", at) }.toString())
 
+    /**
+     * The owner began to answer the question dialog [dialog] of the session here, so no assistant closes it
+     * under them. Only the ids go, never what is picked. An older server doesn't know the route.
+     */
+    suspend fun answerBegun(sessionId: String, dialog: String): Unit = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/dialogs/begun")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
+            contentType(ContentType.Application.Json)
+            setBody(buildJsonObject {
+                put("session", sessionId)
+                put("dialog", dialog)
+            }.toString())
+        }
+        if (resp.status.value != 404) checked(resp)
+    }
+
     suspend fun rename(sessionId: String, name: String): CommandOutcome {
         require(name.isNotBlank()) { "a session name cannot be empty" }
         return command("/sessions/${seg(sessionId)}/rename", buildJsonObject { put("name", name.trim()) }.toString())

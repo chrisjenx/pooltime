@@ -464,6 +464,8 @@ pub struct App {
     /// The reply typed in the peek box, of the session under the cursor ([`super::replies`]).
     pub reply: Input,
     pub(super) replies: super::replies::Replies,
+    /// The dialogs that an answer was begun for.
+    pub(super) begun: super::begun::Told,
     /// The list row under the mouse pointer.
     pub hover: Option<RowId>,
     /// Images pasted into the new-session prompt and into the reply, by id.
@@ -606,6 +608,7 @@ impl App {
             ask_fetch: None,
             reply: Input::default(),
             replies: Default::default(),
+            begun: Default::default(),
             hover: None,
             input_images: Vec::new(),
             reply_images: Vec::new(),

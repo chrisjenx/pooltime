@@ -736,8 +736,16 @@ impl Rig {
 
     /// What the fleet's MCP server says to `call` from a session on the laptop.
     pub async fn mcp(&self, call: &Value) -> Value {
+        self.mcp_from("", call).await
+    }
+
+    /// The same, from the session `from`.
+    pub async fn mcp_from(&self, from: &str, call: &Value) -> Value {
         let path = format!("/fleet/v1/fleet-mcp/{}", &PROFILE[1..]);
-        let r = self.view.req_as(&self.laptop.cfg.token, "POST", &path);
+        let mut r = self.view.req_as(&self.laptop.cfg.token, "POST", &path);
+        if !from.is_empty() {
+            r = r.header(pooltime::fleet::proto::SESSION_HEADER, from);
+        }
         r.json(call).send().await.unwrap().json().await.unwrap()
     }
 

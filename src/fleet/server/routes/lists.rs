@@ -303,9 +303,11 @@ pub(super) async fn read(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     owner(&state, &headers)?;
-    let (head, list, machines, from) = with(&state, move |l| {
+    let (head, list, machines, from, closed) = with(&state, move |l| {
         let (head, list) = l.read(&id)?;
-        Ok((head, list, l.machines(&id, now_ms())?, l.taken_from(&id)?))
+        let machines = l.machines(&id, now_ms())?;
+        let (from, closed) = (l.taken_from(&id)?, l.closings(&id)?);
+        Ok((head, list, machines, from, closed))
     })
     .await?;
     let mut v = shown(&head, &list);
@@ -319,6 +321,8 @@ pub(super) async fn read(
     if let Some((from, made)) = from {
         v["taken_over"] = json!({ "from": from, "made": made });
     }
+    // The sessions' own questions that the assistant closed.
+    v["closed"] = json!(closed);
     // The times on it are this server's.
     v["now"] = json!(now_ms());
     Ok(Json(v))

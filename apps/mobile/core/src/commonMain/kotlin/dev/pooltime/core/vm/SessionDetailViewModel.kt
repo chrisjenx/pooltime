@@ -812,7 +812,11 @@ class SessionDetailViewModel(
     fun questionDraft(callId: String): QuestionDraft? = drafts.questionDraft(sessionId)?.takeIf { it.callId == callId }
 
     /** Keep what is picked on question card [callId] (until it is answered or no longer open). */
-    fun saveQuestion(callId: String, picks: Picks, page: Int) = drafts.saveQuestionDraft(sessionId, QuestionDraft(callId, picks, page))
+    fun saveQuestion(callId: String, picks: Picks, page: Int) {
+        val draft = QuestionDraft(callId, picks, page)
+        drafts.saveQuestionDraft(sessionId, draft)
+        if (!draft.empty) repo.answerBegun(currentId, callId)
+    }
 
     init {
         // Picks for a question that is no longer open (answered elsewhere, the turn ended, or

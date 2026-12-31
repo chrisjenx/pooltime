@@ -137,6 +137,14 @@ impl App {
         }
     }
 
+    /// The sessions that something is typed for.
+    pub(super) fn replies_begun(&self) -> Vec<&str> {
+        let away = self.replies.away.iter();
+        let away = away.filter(|(_, (i, _))| !i.is_empty()).map(|(id, _)| id);
+        let on = self.replies.of.iter().filter(|_| !self.reply.is_empty());
+        away.chain(on).map(String::as_str).collect()
+    }
+
     /// Whether [`App::reply`] has anything of its session's own.
     fn reply_worth(&self) -> bool {
         let killed = self.reply.killed();
