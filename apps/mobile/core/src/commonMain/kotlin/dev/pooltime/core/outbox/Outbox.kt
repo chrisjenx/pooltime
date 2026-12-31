@@ -144,23 +144,36 @@ class Outbox(
      * yet in the conversation ([known], and [after] its last row). It stays the answer to question
      * [open] when that is still the one it was for. [board]: what it answers on a board, as its owner
      * reads that now.
+     *
+     * An answer to what its owner was shown ([OutMessage.shown]) stays that, whoever sends it again and
+     * from where: as words, or alone, it would tell its session something else.
      */
     fun again(id: String, known: Set<String> = emptySet(), after: String? = null, open: String? = null, board: BoardRef? = null) {
-        val m = find(id)?.let { if (board == null) it else it.copy(board = board) } ?: return
+        val m = find(id)?.let { if (board == null || it.shown.isNotEmpty()) it else it.copy(board = board) } ?: return
         if (m.state == OutState.Sending) return
         due.remove(id)
         // Not known (its machine is away): it waits under its own id until it is.
-        if (m.state == OutState.Waiting || (m.state == OutState.Unsure && once(m.session) != false)) {
+        if (m.state == OutState.Waiting || (m.state == OutState.Unsure && once(m) != false)) {
             save(m.copy(state = OutState.Waiting, why = null))
             kick(m.session)
             return
         }
         val images = imagesOf(id)
         val now = OutMessage(newId(), m.session, m.job, m.name, m.text, createdAt = clock(), known = m.known + known, after = after ?: m.after, board = m.board)
+        val fresh = if (m.shown.isNotEmpty()) m.copy(
+            id = now.id, createdAt = now.createdAt, known = now.known, after = now.after, state = OutState.Waiting, tries = 0, maybe = mayBeThere(m), firstTry = m.firstTry.takeIf { mayBeThere(m) },
+            takenAt = null, why = null, note = null, ended = null, goneAt = null,
+        )
         // Otherwise not an answer any more, but words for the session.
-        val fresh = if (m.card != null && m.card == open) now.copy(card = m.card, plan = m.plan, dialog = m.dialog, answers = m.answers, also = m.also, shown = m.shown) else now
+        else if (m.card != null && m.card == open) now.copy(card = m.card, plan = m.plan, dialog = m.dialog, answers = m.answers, also = m.also, shown = m.shown) else now
         add(fresh, images)
         delete(id)
+    }
+
+    /** Answer [ref] is known on its board as this by now: its question has another id there. */
+    fun renumber(ref: BoardRef) {
+        fun BoardRef.now() = if (answer == ref.answer) ref else this
+        for (m in _messages.value) if (m.refs.any { it.answer == ref.answer }) save(m.copy(board = m.board?.now(), also = m.also.map { it.now() }))
     }
 
     /** Forget message [id]: the owner took it back, or its session's conversation shows it. */

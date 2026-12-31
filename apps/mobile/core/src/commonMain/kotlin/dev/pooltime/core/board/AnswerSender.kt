@@ -82,9 +82,13 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
 
     /** Send answer [ref] again; false when no message of it is kept. Throws when it can't be kept. */
     fun again(ref: BoardRef, known: Set<String>): Boolean {
-        outbox.again((find(ref.answer) ?: return false).id, known, board = ref)
+        // One for the session that asked stays one for it ([Outbox.again]).
+        outbox.again((find(ref.answer)?.takeIf { it.shown.isEmpty() } ?: return false).id, known, board = ref)
         return true
     }
+
+    /** The question of answer [ref] has another id on its board now. */
+    fun renumber(ref: BoardRef) = outbox.renumber(ref)
 
     /** Take answer [id] back; false when it is on its way, or not kept any more. */
     fun takeBack(id: String): Boolean = find(id)?.let { outbox.takeBack(it.id) } != null

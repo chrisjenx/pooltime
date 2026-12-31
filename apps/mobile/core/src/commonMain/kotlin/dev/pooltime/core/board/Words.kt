@@ -37,11 +37,11 @@ fun standLine(item: BoardItem, name: String, now: Long, offset: (Long) -> Long =
         Stand.OnItsWay -> when (a?.step) {
             AnswerStep.Holding -> "${quoted(a.label)} goes to $to in ${secondsLeft(a.at, now)} s"
             AnswerStep.Sent -> if (a.straight) "$to has ${quoted(a.label)} since ${clockTime(a.at, now, offset)}" else "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)}" + item.reads?.takeIf { !a.read }?.let { " and reads it $it" }.orEmpty()
-            AnswerStep.AtMachine -> "Its machine keeps ${quoted(a.label)} for $name: ${a.why}"
-            AnswerStep.NotSeen -> "$name took ${quoted(a.label)}, but its chat doesn't show it"
+            AnswerStep.AtMachine -> "Its machine keeps ${quoted(a.label)} for $to: ${a.why}"
+            AnswerStep.NotSeen -> "$to took ${quoted(a.label)}, but its chat doesn't show it"
             AnswerStep.Waiting -> if (a.maybe) "Not confirmed yet: ${quoted(a.label)} may have arrived, and goes to $to again ${a.why}" else if (a.to.through) "${turnedAway(item, name)} ${a.why}" else "${quoted(a.label)} is kept on this phone and goes to $to ${a.why}"
             AnswerStep.Sending -> if (a.maybe) "Not confirmed yet: ${quoted(a.label)} may have arrived, and is on its way to $to again" else if (a.to.through) turnedAway(item, name) else "${quoted(a.label)} is on its way to $to"
-            else -> "${quoted(a?.label.orEmpty())} is on its way to $name"
+            else -> "${quoted(a?.label.orEmpty())} is on its way to $to"
         }
         Stand.Kept -> {
             val answer = item.question?.answer?.takeIf { it.isNotBlank() }?.let(::quoted) ?: "Your answer"
@@ -59,7 +59,7 @@ fun goesTo(item: BoardItem, name: String): String = if (item.answer?.straight ==
 private fun turnedAway(item: BoardItem, name: String): String = "${askerOf(item.question)} didn't take ${quoted(item.answer?.label.orEmpty())} directly, so it goes through $name"
 
 /** Said of a question that its owner sees less of than the session wrote; null when all of it shows. */
-fun hiddenLine(q: BoardQuestion): String? = if (q.hides) "••• is a part that is hidden here" else null
+fun hiddenLine(q: BoardQuestion): String? = if (q.hides) "••• hides what looks like a key or password" else null
 
 /** When [s] reads what it was sent, as far as its row tells; null for one that is quiet, or that nothing is known of now. */
 fun readsWhen(s: FleetSession?): String? = when {
@@ -94,6 +94,7 @@ fun noticeLine(n: BoardNotice): String {
         Dropped.Changed -> "$kept. The question has changed: $asked"
         Dropped.Closed -> "$what, the app was closed first: $asked"
         Dropped.NotKept -> "$what, this phone's storage is full: $asked"
+        Dropped.Before -> "$what, your answer before it may have arrived: $asked"
         Dropped.Options -> "$kept. The answers to this have changed: $asked"
     }
 }

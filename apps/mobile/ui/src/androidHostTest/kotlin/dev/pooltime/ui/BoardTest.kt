@@ -177,6 +177,9 @@ class BoardTest {
 
     private fun shown(text: String) = until(text) { rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }
     private fun tagged(tag: String) = until(tag) { rule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }
+
+    /** The list beside the question has [text]: the pane itself is there before the board is read. */
+    private fun beside(text: String) = until(text) { rule.onAllNodes(hasText(text, substring = true) and hasAnyAncestor(hasTestTag(QUESTION_LIST))).fetchSemanticsNodes().isNotEmpty() }
     private fun gone(tag: String) = until("no $tag") { rule.onAllNodesWithTag(tag).fetchSemanticsNodes().isEmpty() }
     private fun inside(tag: String, text: String) = rule.onNode(hasText(text, substring = true) and hasAnyAncestor(hasTestTag(tag)))
 
@@ -623,7 +626,7 @@ class BoardTest {
     fun unfoldedTheLastAnswerCanBeTakenBackToo() {
         server.with(cards)
         show()
-        tagged(QUESTION_PANE)
+        beside("Build the cart card like this?")
         tap("Later")
         tagged(CALM)
         inside(HOLD_BAR, "Undo").performClick()
@@ -806,6 +809,7 @@ class BoardTest {
         server = asking().with(cards, tickets)
         show()
         tagged(QUESTION_CARD)
+        beside("Fix these three tickets now?")
         inside(QUESTION_LIST, "Fix these three tickets now?").performClick()
         shown("Question 2 of 2")
         inside(QUESTION_PANE, "Yes, build it").assertIsDisplayed()
@@ -923,7 +927,7 @@ class BoardTest {
         server.with(q("Q1", "Is this fine? See [pictures.html]($asker/.scratch/show/pictures.html)", ""","from":{"name":"Shop: cards","session":"cards"}"""))
         elsewhere()
         show(ThemeMode.Dark)
-        tagged(QUESTION_PANE)
+        beside("Is this fine? See pictures.html")
         inside(QUESTION_LIST, "Is this fine? See pictures.html").assertIsDisplayed()
         // The file has the whole window, as the list and the question had.
         tapLink("Is this fine?", "pictures.html")
@@ -1018,7 +1022,7 @@ class BoardTest {
         server.files["$folder/board.json"] = covering(key)
         server.push(dialog(version = 2))
         shown("Try the card with the shop's test key")
-        shown("••• is a part that is hidden here")
+        shown("••• hides what looks like a key or password")
         // What was answered is not "no longer asked".
         rule.onNodeWithTag(NOTICE_BAR).assertDoesNotExist()
         shot("straight-hidden-$name")
