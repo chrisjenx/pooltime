@@ -199,6 +199,9 @@ pub struct Resume {
     /// that ended with it, with nobody writing to it in between.
     #[serde(default, skip_serializing_if = "none")]
     pub rounds: usize,
+    /// Commands of its own ran on when Claude Code ended its process.
+    #[serde(default, skip_serializing_if = "no")]
+    pub ran_on: bool,
     /// It ran for long enough after that, or came to its end.
     #[serde(default, skip_serializing_if = "no")]
     pub settled: bool,
@@ -630,8 +633,8 @@ impl Resumer {
                 let free = known.is_none_or(|r| !r.open() && !r.failed());
                 let ended = match had.asleep {
                     _ if had.what != What::Work || !free => Ended::Other,
-                    Some(at) if ended::waits(&p.dir, &s.job_id, at) => Ended::Waits(at),
-                    _ => ended::look(&p.dir, &s.job_id),
+                    Some(at) => ended::asleep(&p.dir, &s.job_id, at),
+                    None => ended::look(&p.dir, &s.job_id),
                 };
                 let gone = had.gone.unwrap_or(now);
                 let was = |gone: u64, asleep: Option<u64>| Was {
@@ -948,10 +951,7 @@ impl Resumer {
             let there = dir.join("jobs").join(&job).is_dir();
             (there, state::read(&dir, &job))
         });
-        // Whoever stopped it since its command ended has the last word.
-        let (dir, at, was) = (p.dir.clone(), r.up, r.was.clone());
-        let stopped = move || was.asleep.is_some() && ended::stopped(&dir, &was.job, at);
-        if tokio::task::spawn_blocking(stopped).await.ok()? {
+        if stopped_since(p, &r).await? {
             return left(r, Reason::Stopped);
         }
         match file.await.ok()? {
@@ -1029,9 +1029,14 @@ impl Resumer {
         if !again.is_ok_and(|(_, now)| now == running) {
             return later(r, Reason::Later, None);
         }
+        if !running && stopped_since(p, &r).await? {
+            return left(r, Reason::Stopped);
+        }
         // Its schedules come back with it, and Claude Code tells it of a command that ended while it slept;
         // there is nothing to say.
-        let theirs = r.was.what == What::Schedule || (r.was.asleep.is_some() && !r.rebooted);
+        // It tells of that once: one that has to be started again gets the message.
+        let woken = r.was.asleep.is_some() && !r.rebooted && r.tries.is_empty();
+        let theirs = r.was.what == What::Schedule || woken;
         let silent = seen.told || (theirs && !seen.missed);
         self.claim(&mut r);
         let done = match (silent, running) {
@@ -1097,6 +1102,7 @@ impl Resumer {
             let lost: Vec<String> = match (&transcript, r.was.what) {
                 (Some(t), What::Turn | What::Work) => super::moves::conversation::in_flight(t)
                     .into_iter()
+                    .filter(|c| r.rebooted || !r.ran_on || c.kind != "bash")
                     .map(|c| c.what)
                     .collect(),
                 _ => Vec::new(),
@@ -1125,6 +1131,7 @@ impl Resumer {
                     rebooted: r.rebooted,
                     again: r.heard,
                     spoken: talk.spoken || theirs,
+                    ran_on: r.ran_on && !r.rebooted,
                     what: r.was.what,
                     needs: r.was.needs.as_deref(),
                     lost: &lost,
@@ -1412,6 +1419,18 @@ fn find(
     all
 }
 
+/// Whether somebody stopped the session since it was last seen at work, which has the last word. What ends
+/// in a shutdown looks stopped too, so only for one whose machine stayed up, or that slept by then.
+async fn stopped_since(p: &ProfileCli, r: &Resume) -> Option<bool> {
+    if r.rebooted && r.was.asleep.is_none() {
+        return Some(false);
+    }
+    let since = r.was.asleep.unwrap_or(r.down);
+    let (dir, job) = (p.dir.clone(), r.was.job.clone());
+    let stopped = tokio::task::spawn_blocking(move || ended::stopped(&dir, &job, since));
+    stopped.await.ok()
+}
+
 /// Whether Claude Code itself ended its process.
 fn put_to_sleep(was: &Was, profiles: &ProfileSet) -> bool {
     let p = profiles.get(&was.profile);
@@ -1429,6 +1448,7 @@ fn wakes(s: &SessionInfo, was: Was, at: u64, known: Option<&Resume>, dir: &Path)
         let spoken = said.is_some_and(|t| talk(&t, last, last).spoken);
         (!spoken).then_some(r.rounds)
     });
+    let ran_on = ended::ran_on(dir, &was.job, at);
     let mut r = Resume {
         session: s.session_id.clone(),
         was: Was { gone: None, ..was },
@@ -1443,6 +1463,7 @@ fn wakes(s: &SessionInfo, was: Was, at: u64, known: Option<&Resume>, dir: &Path)
         armed: None,
         seen: false,
         rounds: before.unwrap_or(0) + usize::from(lost),
+        ran_on,
         settled: false,
         later: None,
     };
@@ -1456,7 +1477,7 @@ fn wakes(s: &SessionInfo, was: Was, at: u64, known: Option<&Resume>, dir: &Path)
 /// looks idle, for a moment before it has read its message or armed its schedules (`was`: at the last
 /// look).
 fn took_up(r: &Resume, was: &Was, machine: &str, profiles: &ProfileSet) -> bool {
-    if r.step == Step::Started && !was.what.rests() {
+    if r.step == Step::Started && r.was.asleep.is_none() && !was.what.rests() {
         return true;
     }
     let since = r.tries.last().copied().unwrap_or(r.up);
@@ -1484,7 +1505,8 @@ fn look_up(f: &mut Found, profiles: &ProfileSet) {
         None => (was::End::Over, None::<SystemTime>),
     };
     f.was.what = was::settle(f.was.what, f.down, job.as_ref(), &end, written);
-    f.stopped = job.as_ref().and_then(|j| j.state.as_deref()) == Some("stopped");
+    f.stopped = job.as_ref().and_then(|j| j.state.as_deref()) == Some("stopped")
+        || (f.was.asleep).is_some_and(|at| ended::stopped(dir, &f.was.job, at));
     f.there = dir.join("jobs").join(&f.was.job).is_dir();
     f.readable = job.is_some();
     f.kept = board::is_there(dir, &f.was.job) && keeper_is_here();
@@ -1513,6 +1535,7 @@ fn judge(f: Found, listed: bool) -> Resume {
         armed: None,
         seen: false,
         rounds: 0,
+        ran_on: false,
         settled: false,
         later: None,
     };

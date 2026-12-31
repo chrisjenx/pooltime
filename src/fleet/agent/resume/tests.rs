@@ -142,6 +142,12 @@ impl Machine {
         writeln!(f, "[{}] [bg] bg {what}", at.unwrap().format(form).unwrap()).unwrap();
     }
 
+    /// Claude Code's service ends its process after an idle hour.
+    fn retired(&self, job: &str) {
+        self.logged(&format!("retire {job}: settled, idle 60m"));
+        self.logged(&format!("settled {job} (done)"));
+    }
+
     fn talk_of(&self, job: &str) -> PathBuf {
         let dir = self.f.dir(0).join("projects/p");
         dir.join(format!("{}.jsonl", sid(job)))
@@ -546,8 +552,6 @@ async fn one_whose_process_ends_before_it_has_read_its_message_is_tried_again() 
     }
 }
 
-const RETIRED: &str = "retire {}: settled, idle 60m";
-
 /// A session that is done and still has a command in the background, which is the process returned.
 async fn waits_for_a_command(m: &Machine, a: &Agent, job: &str) -> std::process::Child {
     m.at_work(job, "local_bash", Some(8));
@@ -565,8 +569,7 @@ fn put_to_sleep(m: &Machine, job: &str, commands: &[&std::process::Child]) {
     let shells: Vec<Value> = commands.iter().map(of).collect();
     let v = json!({"writtenAtMs": now_ms(), "origin": "exit", "shells": shells});
     std::fs::write(m.job_dir(job).join("adopt.json"), v.to_string()).unwrap();
-    m.logged(&RETIRED.replace("{}", job));
-    m.logged(&format!("settled {job} (done)"));
+    m.retired(job);
     m.at_work(job, "local_bash", None);
 }
 
@@ -616,7 +619,7 @@ async fn one_put_to_sleep_goes_on_once_when_its_command_ends() {
     m.rows_as(job, Some(9), "idle", "done");
     m.look(&a).await;
     assert!(m.of(job).unwrap().settled);
-    m.logged(&RETIRED.replace("{}", job));
+    m.retired(job);
     m.all_run(None);
     for _ in 0..3 {
         m.look(&a).await;
@@ -659,7 +662,7 @@ async fn what_was_stopped_or_had_finished_stays_asleep() {
     put_to_sleep(&m, stopped, &[&one]);
     m.logged(&format!("claimed-spare {stopped} (fleet)"));
     m.logged(&format!("settled {stopped} (killed)"));
-    m.logged(&RETIRED.replace("{}", finished));
+    m.retired(finished);
     m.none_run();
     m.look(&a).await;
     // Stopped while it slept.
@@ -699,6 +702,68 @@ async fn one_that_slept_through_its_wait_goes_on_after_a_power_cut() {
     assert!(m.queued(job).contains("mini-1 went down at"));
 }
 
+/// Neither before the machine went down nor by its start does Claude Code note the stop.
+#[tokio::test]
+async fn one_stopped_while_it_slept_stays_so_after_a_power_cut() {
+    let (job, due) = ("aa000033", "aa000034");
+    let mut m = Machine::new(&[job, due]);
+    let a = m.agent();
+    let one = waits_for_a_command(&m, &a, job).await;
+    let two = waits_for_a_command(&m, &a, due).await;
+    put_to_sleep(&m, job, &[&one]);
+    put_to_sleep(&m, due, &[&two]);
+    m.look(&a).await;
+    // The start of this one still waits for the server.
+    end(two);
+    m.look(&a).await;
+    assert_eq!(m.step(due), Some((Step::Waiting, None)));
+    for j in [job, due] {
+        crate::fleet::claude::jobfiles::set_stopped(&m.f.dir(0), j);
+    }
+    drop(a);
+    end(one);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    m.reboot();
+    let a = m.agent();
+    m.look(&a).await;
+    a.r.reached();
+    m.wait().await;
+    for j in [job, due] {
+        assert_eq!(m.starts(j), 0, "{j}");
+        assert_eq!(m.step(j), Some((Step::Left, Some(Reason::Stopped))), "{j}");
+    }
+}
+
+/// Its process ends before Claude Code's word of the command got to it, and that comes only once.
+#[tokio::test]
+async fn one_woken_that_ends_at_once_is_told_by_pooltime() {
+    let job = "aa000035";
+    let m = Machine::new(&[job]);
+    let a = m.agent();
+    a.r.reached();
+    let command = waits_for_a_command(&m, &a, job).await;
+    put_to_sleep(&m, job, &[&command]);
+    m.look(&a).await;
+    end(command);
+    m.look(&a).await;
+    m.until(&a, job, Step::Started).await;
+    m.started(job, 1).await;
+    m.logged(&format!("claimed-spare {job} (fleet)"));
+    m.at_work(job, "local_bash", Some(9));
+    m.look(&a).await;
+    assert!(!m.of(job).unwrap().settled);
+    m.logged(&format!("settled {job} (done)"));
+    m.at_work(job, "local_bash", None);
+    m.look(&a).await;
+    m.until(&a, job, Step::Resumed).await;
+    m.started(job, 2).await;
+    let said = m.queued(job);
+    assert!(
+        said.contains("ran on") && !said.contains("Every process"),
+        "{said}"
+    );
+}
+
 /// What it waited for ended with it: it is told so, and not every hour without end.
 #[tokio::test]
 async fn one_that_loses_what_it_waits_for_each_time_is_given_up() {
@@ -720,7 +785,7 @@ async fn one_that_loses_what_it_waits_for_each_time_is_given_up() {
             let r = &mut inner.restart.as_mut().unwrap().sessions[0];
             r.settled = true;
         }
-        m.logged(&RETIRED.replace("{}", job));
+        m.retired(job);
         m.at_work(job, "monitor", None);
         m.look(&a).await;
         if n <= TRIES {
@@ -738,7 +803,7 @@ async fn one_that_loses_what_it_waits_for_each_time_is_given_up() {
     m.talked(job, &[(now_ms() + 1, asked("go on"))]);
     m.at_work(job, "monitor", Some(9));
     m.look(&a).await;
-    m.logged(&RETIRED.replace("{}", job));
+    m.retired(job);
     m.at_work(job, "monitor", None);
     m.look(&a).await;
     m.until(&a, job, Step::Resumed).await;
