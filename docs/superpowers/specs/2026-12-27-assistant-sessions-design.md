@@ -578,8 +578,9 @@ Made for the try-out or because of it, and of use without an assistant:
 
 ## The list's page in the view (#660)
 
-**Decided:** the owner approved the ten pictures on 30 December, and that the chat takes the whole window. The pictures are the
-design; the text says what they can't show. The project in them is made up. Not built yet: it follows the list in pooltime (#659).
+**Decided:** the owner approved pictures 1 to 10 on 30 December, with the chat over the whole window, and 11 to 14 right after. The pictures are the
+design; the text says what they can't show. The project in them is made up. After the yes, the names of levels and areas were brought in line with
+the set-up's, and one example was replaced; the layout is the approved one. Not built yet: it follows the list in pooltime (#659).
 
 | | |
 |---|---|
@@ -593,9 +594,13 @@ design; the text says what they can't show. The project in them is made up. Not 
 | 8 | [When nothing waits](assets/assistant-page/08-nothing-waits.png) |
 | 9 | [When something goes wrong](assets/assistant-page/09-when-it-goes-wrong.png) |
 | 10 | [Long questions, several choices, a command for the owner](assets/assistant-page/10-other-questions.png) |
+| 11 | [A change of how much the assistant decides](assets/assistant-page/11-a-change-of-what-it-decides.png) |
+| 12 | [After the yes](assets/assistant-page/12-after-the-yes.png) |
+| 13 | [The one place for all of it](assets/assistant-page/13-what-it-decides.png) |
+| 14 | [The same on the phone](assets/assistant-page/14-change-on-the-phone.png) |
 
 ```
-shop assistant                                                          8 to answer · 12 in work
+shop assistant                                               8 to answer · 1 change · 12 in work
 
  ? Show the delivery day in the cart like this?                                      cart    3h
    Today the cart says “2 to 4 days”. 9 customers asked for the day last month.
@@ -608,14 +613,18 @@ shop assistant                                                          8 to ans
 
  ? Which line for the empty cart?                                                    cart    2h
  ? Release now? 2 fixes, both checked                                                        1h
+ …
+
+ ⇄ What it decides: Releases   ●○○ ask me → ●●○ ask about some                               5m
 
 Since yesterday, 18:40
  ▸ went out  2   Postcode check, Faster search
  ▸ decided without you  2   merged Order mails go out twice, removed a finished session
 
 What you asked for
- stands still  1
+ stands still  2
    Search by colour             its session ended in the night, a new one starts now         6h
+   Slow product images          the tests failed 3 times, a second session looks at it       5h
  building  5
    Coupons can be combined      3 of 5 parts done                                            1d
  …
@@ -630,13 +639,13 @@ What you asked for
 1. **The name, and two numbers**: what waits for an answer, and what is in work (without what hasn't started or waits for an answer).
    The row under it is always there and mostly empty: trouble with the assistant itself stands there, so nothing moves when it comes.
 2. **The questions**, the oldest on top, new ones closed at the end. A permission prompt is one of them. The one that is open shows
-   all it takes to answer.
+   all it takes to answer. Under them, apart, a change of what the assistant decides (below).
 3. **Since they were last here**, with the time: answers to what they typed, what went out, and what was decided without them, each
    with its rule and a way to take it back or to be asked again. While they are here, what they type stands in this place too, as
    *Just now*.
 4. **What they asked for**, by stage: first what stands still, with what happens next, then the project's stages in their order.
    What waits for an answer, what hasn't started and what is done are one line each.
-5. **One line each** for what the assistant found by itself, its rules (and how often its pick was theirs), its sessions, and
+5. **One line each** for what the assistant found by itself, what it decides (and how often its pick was theirs), its sessions, and
    pausing, turning off or changing the set-up.
 
 At the bottom, always: the field, and a line that says what `enter` does now. Orange is only for what needs the owner.
@@ -673,6 +682,29 @@ A click on a row is that row and `enter`. All else is as in the session list, a 
 - **Pictures** open in the browser, with what was said around them; the question stays open.
 - **A question that ends without them** keeps its row, with how it ended. Answered and ended rows go when they leave the page.
 
+### A change of what the assistant decides
+
+Another level for an area, or a new rule. The owner asked that it be clearer than one more question on the list. The areas, the levels
+and their signs are those of the set-up (#658).
+
+- **Apart from the questions**, under them, with the sign `⇄`, the area and the levels before and after. The top row counts it by itself
+  (`1 change`). No session waits for it, so it never opens by itself, also not after the last answer.
+- **Open, it has a frame**, which no question has: what the assistant does today, what from now on, why, and one or two of
+  their own past answers, each with what would have happened instead. An answer that doesn't fit the change is counted and shown too,
+  and a yes with a condition is no plain yes. The step suggested is the largest that all of their answers bear out.
+- **Nothing is picked**, and a number and `enter` answer it. What was asked before the change stays theirs to answer.
+- **After the yes** the frame says what holds now, since when, and how to take it back, until they leave the page. For the first 10 seconds
+  nothing has changed yet. Next time the change is a row of its own under *Since …*, with who made it.
+- **Each decision names its level or rule**, a clean-up the reason instead, and under its area in *What it decides* it needs neither. It offers to undo it and to be asked again.
+- **Down it goes by itself** after a decision they undid or an answer against its pick ("Suggestions, decisions and rules"), with a row that
+  says so. Up only by their yes.
+- **A rule they said yes to** may widen or narrow what the set-up's levels mean, such as what counts as a fix. The stricter area still counts.
+- What *ask about some* means for releases in the pictures is an example; the table in "Set-up (#658)" says what is decided.
+- **What it decides** is the one place for all of it: each area with its level, its rules (whose words, since when), what was decided by
+  each in 30 days, and what isn't to be suggested again. A level can be changed there, a rule removed, a decision undone. It is reached from
+  the page, from `ctrl+x` on the assistant, and on the phone from the menu.
+- **On the phone** it comes after the last question, never between two, and its choices weigh the same: no large button for the yes.
+
 ### What they type
 
 - It is kept by pooltime before the assistant reads it, and stands under *Just now* at once, in their words, on two rows: the words, and what
@@ -703,17 +735,18 @@ The place in the list and the text in the field are kept. A wide window doesn't 
 ### Small windows
 
 - The open question comes first, whole, with its choices. Longer than the window: its start, *Show all of it*, what it asks, the choices.
-- Under 20 rows the other questions become one line, and the field has one rule instead of two. Under 60 columns the session's name goes,
+- Under 20 rows the other questions become one line, and the field has one rule instead of two. Under 60 columns the session's name and all counts but `to answer` go,
   and the reason for a pick stands with *Show all of it*.
 
 ### What it needs from the list (#659)
 
 Beside what the try-out's files hold: when the owner last left the page; for each question whether it can't be undone, a caption for each
 picture and the text of each choice; for each message what became of each part, with the answer as text; for each decision its rule
-and whether, and how, it can be taken back; for each request the next step in one line, and the group of its stage.
+and whether, and how, it can be taken back; for each request the next step in one line, and the group of its stage. For a change: the area, both levels or the rule's exact words, the
+past answers it comes from with what would have happened, since when it holds, and whose yes it was.
 
-What the owner has to approve besides (#349: a rule, a stage, a check) stands among the questions, in its exact words. A longer one
-opens over the whole window. That screen is drawn with #659.
+What else the owner has to approve (#349: a stage, a check) stands with the changes and in the same frame, in its exact words. That screen
+is drawn with #659.
 
 ### What the try-out's panel had, and where it is
 
@@ -725,7 +758,8 @@ approve a set-up is #658's.
 
 Somebody new to it was the owner for a day with 8 questions and 25 requests, in a large and a small window, twice. What that changed: a
 second `enter` could have allowed a command, nothing told what had happened in five hours away, what can't be undone looked like
-any other question, and answers pushed the list down.
+any other question, and answers pushed the list down. Somebody else did the same for a change of what the assistant decides: a second
+`enter` could have granted it, and its own example spoke against it.
 
 ## Set-up (#658)
 
@@ -812,8 +846,9 @@ Ids are for the server; the words are what people see. A level that isn't descri
   nothing to go by: *ask me*. Cleaning up starts higher for everybody, as decided on 28 December: what it started, it clears away.
 - Releases and what can't be undone never start higher, whatever the scan shows; the page only suggests it. Money isn't even suggested.
 - What they ask for themselves starts at once, whatever the level of starting work.
-- **Proposed:** later it suggests a change as a question on the list, with the answers it follows from: yes, no, or don't suggest it
-  again. A yes to it is one of those only the owner can give (#349), so how it looks is drawn with #659; picture 5 shows the idea.
+- Later it suggests a change, with the answers it follows from: yes, no, or don't suggest it again. **Decided** (on pictures): it isn't
+  one more question on the list but stands apart, see "A change of what the assistant decides" above, which counts where the set-up's
+  picture 5 still shows a question. A yes to it is one of those only the owner can give (#349).
 - **Proposed:** with cleaning up at *ask me*, the server's own removal of finished automated sessions (after 30 minutes) is off for
   the assistant's sessions. Today it knows no levels.
 - What holds for every level is under "Suggestions, decisions and rules". Nothing counts before the page is approved.
@@ -897,7 +932,7 @@ The two assistants go on with today's tools until the part that replaces each of
      retention page say what is kept, where and for how long. A profile whose text must not be kept can't have an assistant yet,
      and there is no setting for that any more: this part adds one.
    - *Done when* the machine of an assistant can be lost and nothing of its list is.
-3. **The list's page in the view** (#660), as drawn and approved on 30 December (its own section above). Opening an assistant shows it,
+3. **The list's page in the view** (#660), as drawn and approved (its own section above). Opening an assistant shows it,
    over the whole window. It has a field for ideas, wishes, suggestions and questions, which the assistant sorts, finds out about,
    files, answers, hands out or follows up. The chat can be seen from there. The view takes the press, so an answer goes straight
    to its session, once a reply from the command line can be told apart from a press (#349).
