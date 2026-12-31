@@ -80,6 +80,9 @@ pub struct About {
     pub running: Running,
     #[serde(default)]
     pub stages: Vec<Stage>,
+    /// The pull requests that the assistant leaves as they are on purpose, by their number (`#12`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub leaves: BTreeMap<String, Leaves>,
     /// When the owner last left the list's page, in Unix milliseconds: what came after it is new to them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_at: Option<u64>,
@@ -90,6 +93,15 @@ pub struct About {
     /// The checks that the owner approved, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checks: BTreeMap<String, Check>,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// Why a pull request is left as it is, until somebody does something on it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Leaves {
+    pub why: String,
+    pub at: u64,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -217,6 +229,12 @@ pub struct Next {
     /// What it waits for: another request (`R12`), a link, or `release`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+    /// When it was said, in Unix milliseconds: a `release` before that is none it waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_at: Option<u64>,
+    /// Which of those on GitHub are over, and when pooltime saw it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub over: BTreeMap<String, u64>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }

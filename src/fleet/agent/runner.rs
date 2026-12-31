@@ -4717,6 +4717,24 @@ async fn handle(
                 ..Default::default()
             })
         }
+        Command::Pulls {
+            project,
+            links,
+            profile,
+        } => {
+            let dir = profiles.get(profile).map(|p| p.dir.clone());
+            let (project, links) = (project.clone(), links.clone());
+            let ask = move || {
+                let signin = dir.and_then(|d| crate::fleet::claude::pr_status::profile_signin(&d));
+                crate::fleet::claude::pulls::ask(Path::new("gh"), &project, &links, signin.as_ref())
+            };
+            let pulls = tokio::task::spawn_blocking(ask).await?;
+            Ok(CommandResult {
+                ok: true,
+                pulls: Some(pulls.map_err(anyhow::Error::msg)?),
+                ..Default::default()
+            })
+        }
         Command::Rewind {
             session_id,
             message_uuid,
@@ -4825,6 +4843,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::MoveAbort { .. }
         | Command::Dispatch { .. }
         | Command::ListFiles { .. }
+        | Command::Pulls { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
@@ -4873,6 +4892,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::MoveAbort { .. }
         | Command::Dispatch { .. }
         | Command::ListFiles { .. }
+        | Command::Pulls { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
@@ -4893,6 +4913,7 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::Transcript { .. }
             | Command::TranscriptWatch { .. }
             | Command::ListFiles { .. }
+            | Command::Pulls { .. }
             | Command::RewindPoints { .. }
             | Command::Rewind { dry_run: true, .. }
             | Command::OpenTunnel { .. }
@@ -4933,6 +4954,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Transcript { .. } => "transcript",
         Command::TranscriptWatch { .. } => "transcript_watch",
         Command::ListFiles { .. } => "list_files",
+        Command::Pulls { .. } => "pulls",
         Command::Rewind { .. } => "rewind",
         Command::RewindPoints { .. } => "rewind_points",
         Command::OpenTunnel { .. } => "open_tunnel",
@@ -4974,6 +4996,7 @@ fn target_of(command: &Command) -> &str {
         Command::Dispatch { repo, .. } => repo,
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
+        Command::Pulls { project, .. } => project,
         Command::FetchUpload { upload_id, .. } => upload_id,
         Command::MoveStart { session_id, .. }
         | Command::MoveUnpack { session_id, .. }

@@ -1203,6 +1203,7 @@ impl FleetState {
                 | Command::ReadFile { .. }
                 | Command::RewindPoints { .. }
                 | Command::Prompts { .. }
+                | Command::Pulls { .. }
                 | Command::Rewind { dry_run: true, .. }
                 | Command::Peers { .. }
                 | Command::PeerDeliver { .. }

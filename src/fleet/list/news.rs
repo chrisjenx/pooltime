@@ -22,6 +22,8 @@ const SELDOM: u64 = HOUR;
 const IN_TURN: u64 = 2 * MINUTE;
 /// The same thing again, while it still is so: so long after the last time, by how often it was told.
 const AGAIN: [u64; 4] = [4 * HOUR, 8 * HOUR, 16 * HOUR, DAY];
+/// A pull request that nobody went on with, again: so long after the last time.
+const STILL: u64 = 4 * DAY;
 /// The next of its sort from the same session, by how often one was told within a day.
 const NEXT: [u64; 5] = [0, 5 * MINUTE, 15 * MINUTE, HOUR, 4 * HOUR];
 /// How often an assistant is told without its owner having said something.
@@ -54,6 +56,8 @@ pub enum Kind {
     Time,
     /// A request stands still.
     Due,
+    /// Nobody goes on with an open pull request.
+    Still,
     /// A sign that it left the one job it is for.
     Strays,
 }
@@ -62,7 +66,7 @@ impl Kind {
     /// How long it has to be so.
     fn hold(self) -> u64 {
         match self {
-            Kind::Said | Kind::Idle | Kind::Time | Kind::Due => 0,
+            Kind::Said | Kind::Idle | Kind::Time | Kind::Due | Kind::Still => 0,
             Kind::Failed | Kind::Done => MINUTE,
             // A machine that is back runs what is overdue first.
             Kind::Missed => 10 * MINUTE,
@@ -74,7 +78,7 @@ impl Kind {
 impl Kind {
     /// Whether it can wait: until the night is over, and for more of it.
     pub fn follows_up(self) -> bool {
-        matches!(self, Kind::Missed | Kind::Time | Kind::Due)
+        matches!(self, Kind::Missed | Kind::Time | Kind::Due | Kind::Still)
     }
 }
 
@@ -155,6 +159,7 @@ fn due(item: &Item, desk: &Desk, now: u64) -> bool {
         Some(t) if t.at == desk.told_at && desk.unread_now() && t.which == item.which => true,
         // Said once: it may be meant to be so.
         Some(t) if t.which == item.which && item.kind == Kind::Strays => false,
+        Some(t) if t.which == item.which && item.kind == Kind::Still => past(t.at) >= STILL,
         Some(t) if t.which == item.which => {
             let seen = if shown { desk.shown_at } else { 0 };
             past(t.at.max(seen)) >= after(&AGAIN, t.times.saturating_sub(1))
@@ -573,6 +578,13 @@ mod tests {
     fn a_sign_that_a_session_strays_is_told_once() {
         let strays = |_| vec![item("pr:x", Kind::Strays, NOW - HOUR)];
         assert_eq!(times(8 * DAY, strays), 1);
+    }
+
+    #[test]
+    fn a_pull_request_that_stands_still_is_told_every_four_days() {
+        let still = |_| vec![item("pull:7", Kind::Still, NOW - HOUR)];
+        assert_eq!(times(4 * DAY, still), 1);
+        assert_eq!(times(9 * DAY, still), 3);
     }
 
     #[test]

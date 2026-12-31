@@ -12,9 +12,10 @@ use serde_json::Map;
 use super::levels::{named_areas, Decision};
 use super::steps::{Due, Why};
 use super::{
-    left, stages_for, Answer, By, Choice, Group, LeftOut, Message, Next, Passed, Picture, Question,
-    Request, Source, Stage, ToRun, Who, Whole,
+    left, stages_for, Answer, By, Choice, Group, Leaves, LeftOut, Message, Next, Passed, Picture,
+    Question, Request, Source, Stage, ToRun, Who, Whole,
 };
+use crate::fleet::claude::pulls::item;
 
 /// Characters of a title.
 pub(super) const MAX_TITLE: usize = 40;
@@ -31,6 +32,8 @@ const MAX_RUN: usize = 900;
 const MAX_RUN_LINES: usize = 10;
 /// How many things of one sort a request or question takes.
 const MAX_MANY: usize = 20;
+/// How many pull requests are left as they are.
+const MAX_LEFT: usize = 100;
 /// The furthest a next step may lie ahead.
 const FAR: u64 = 92 * 24 * 3600 * 1000;
 /// Characters of a message that the overview has: of a longer one the assistant asks for the rest.
@@ -538,9 +541,7 @@ impl Whole {
         let mut after = Vec::new();
         for a in &step.after {
             let a = a.trim();
-            let link = a.starts_with("https://github.com/")
-                && (a.contains("/pull/") || a.contains("/issues/"));
-            if link || a == "release" {
+            if item(a).is_some() || a == "release" {
                 after.push(a.to_owned());
                 continue;
             }
@@ -576,6 +577,8 @@ impl Whole {
             what,
             look: now + look,
             after,
+            said_at: Some(now),
+            over: Default::default(),
             more: Map::new(),
         }))
     }
@@ -869,6 +872,38 @@ impl Whole {
         }
     }
 
+    /// Leave pull request `pull` (`#12`, or its link) of the list's `project` as it is, until somebody does
+    /// something on it. Its name.
+    pub fn leave(&mut self, project: &str, pull: &str, why: &str, now: u64) -> Done<String> {
+        let pull = pull.trim();
+        let n = match item(pull).filter(|_| pull.contains("/pull/")) {
+            Some((of, n)) => {
+                let own = project.split('/').take(2).collect::<Vec<_>>().join("/");
+                if !of.eq_ignore_ascii_case(&own) {
+                    return refuse(format!("{pull:?} is no pull request of this project"));
+                }
+                Some(n)
+            }
+            None => pull.strip_prefix('#').unwrap_or(pull).parse().ok(),
+        };
+        let Some(n) = n.filter(|n| *n > 0) else {
+            return refuse(format!("{pull:?} is no pull request: give its number, #12"));
+        };
+        let why = short("the reason", why, MAX_LINE)?;
+        let more = Map::new();
+        let name = format!("#{n}");
+        let new = !self.about.leaves.contains_key(&name);
+        if new && self.about.leaves.len() >= MAX_LEFT {
+            // The oldest may long be closed; if not, it comes up again.
+            let all = self.about.leaves.iter();
+            let oldest = all.min_by_key(|(_, l)| l.at).map(|(name, _)| name.clone());
+            self.about.leaves.remove(&oldest.unwrap_or_default());
+        }
+        let leaves = Leaves { why, at: now, more };
+        self.about.leaves.insert(name.clone(), leaves);
+        Ok(name)
+    }
+
     /// The owner answers question `n`: one of its options, or `own` words. They can change it until the
     /// assistant got it. `source` says how it came; only [`Source::Pressed`] passes a stage.
     pub fn answer(
@@ -1141,14 +1176,18 @@ impl Whole {
         }
         // With a next step it goes its way until then, whoever is on it.
         if let Some(next) = &r.next {
-            let other = |a: &String| number('R', a).ok().map(|n| self.requests.get(&n));
-            let over =
-                |a: &String| other(a).is_some_and(|r| r.is_none_or(|r| r.closed_at.is_some()));
-            if !next.after.is_empty() && next.after.iter().all(over) {
-                let closed = |a: &String| other(a).flatten()?.closed_at;
-                let last = next.after.iter().filter_map(closed).max();
+            // When that was over; 0 for a request that is there no more.
+            let over = |a: &String| match next.over.get(a) {
+                Some(at) => Some(*at),
+                None => match self.requests.get(&number('R', a).ok()?) {
+                    Some(r) => r.closed_at,
+                    None => Some(0),
+                },
+            };
+            let over: Option<Vec<u64>> = next.after.iter().map(over).collect();
+            if let Some(last) = over.and_then(|all| all.into_iter().max()) {
                 let text = format!("what it waited for is over; next: {}", next.what);
-                return due(Why::Happened, text, last.unwrap_or(0));
+                return due(Why::Happened, text, last);
             }
             let text = || format!("it is time to look; next: {}", next.what);
             return match next.look <= now {

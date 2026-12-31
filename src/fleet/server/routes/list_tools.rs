@@ -33,6 +33,7 @@ const MAX_ASKED: usize = 600;
 /// The assistant that calls: its list, and its session.
 pub(super) struct Assistant {
     list: String,
+    project: String,
     session: FleetSession,
 }
 
@@ -65,6 +66,7 @@ pub(super) async fn assistant(
     let (head, _) = all.ok()?.into_iter().find(its)?;
     Some(Assistant {
         list: head.id,
+        project: head.project,
         session,
     })
 }
@@ -268,6 +270,15 @@ pub(super) fn tools() -> Vec<Value> {
             &["question", "why"],
         ),
         tool(
+            "list_leave",
+            "Leave an open pull request of the project as it is, on purpose: you aren't told that nobody goes on with it until somebody does something on it. One that a request links needs none of this.",
+            json!({
+                "pull": { "type": "string", "description": "The pull request: #12, or its link" },
+                "why": { "type": "string", "description": "Why, and what it waits for, in a line" },
+            }),
+            &["pull", "why"],
+        ),
+        tool(
             "list_close",
             "Close a request that is done: all of its stages passed and its parts closed. Handing it to somebody isn't closing it. Compare what was done with the user's words and their later answers, and say in `different` what came out other than that. With `drop`, close one of your own findings that nobody needs.",
             json!({
@@ -455,6 +466,13 @@ struct Settle {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Leave {
+    pull: String,
+    why: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Close {
     request: String,
     note: String,
@@ -523,6 +541,8 @@ fn not_itself(mine: &FleetSession, who: &[Who]) -> Result<(), String> {
 struct Look {
     now: u64,
     there: HashSet<String>,
+    /// The list's own.
+    project: String,
 }
 
 fn work(
@@ -650,6 +670,16 @@ fn work(
             };
             ("settled", Box::new(settle))
         }
+        "list_leave" => {
+            let a: Leave = read(args)?;
+            let leave = move |l: &mut Whole| {
+                let name = l.leave(&look.project, &a.pull, &a.why, now)?;
+                Ok(format!(
+                    "{name} is left as it is, until somebody does something on it."
+                ))
+            };
+            ("left a pull request", Box::new(leave))
+        }
         "list_close" => {
             let a: Close = read(args)?;
             let close = move |l: &mut Whole| {
@@ -722,7 +752,12 @@ pub(super) async fn call(
     name: &str,
     mut args: Value,
 ) -> Value {
-    let Some(Assistant { list, session }) = who else {
+    let Some(Assistant {
+        list,
+        project,
+        session,
+    }) = who
+    else {
         return tool_error(
             "the list_ tools are only for the session that is a project's assistant, and this one \
              isn't, as far as the fleet server knows. Nothing was done.",
@@ -734,6 +769,7 @@ pub(super) async fn call(
     let look = Look {
         now,
         there: at_work(&here, now),
+        project,
     };
     let shows = name == "list_show";
     // All of it, not one thing on it.
@@ -957,6 +993,13 @@ fn overview(l: &Whole, all: bool, look: &Look) -> String {
     let open = |r: &Request| all || r.closed_at.is_none();
     let rows = l.requests.iter().filter(|(_, r)| open(r));
     out.extend(rows.map(|(n, _)| line(l, *n, look)));
+    out.extend(l.about.leaves.iter().map(|(name, x)| {
+        let ago = ago(look.now, x.at);
+        format!(
+            "Pull request {name} left as it is on purpose, {ago} ago: {}",
+            x.why
+        )
+    }));
     if out.is_empty() {
         out.push("Nothing is open.".into());
     }
@@ -1288,7 +1331,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_assistants_session_has_the_tools() {
         let rig = Rig::new().await;
-        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 11);
+        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 12);
         let said = |v: &Value| v["instructions"].as_str().unwrap().contains("list_show");
         assert!(said(
             &rig.rpc(&rig.m1, Some("a1"), "initialize", json!({})).await
@@ -1493,6 +1536,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pull_request_is_left_on_purpose() {
+        let rig = Rig::new().await;
+        let leave = |pull: &str| json!({"pull": pull, "why": "waits for the spring"});
+        for pull in ["#12", "12", "https://github.com/O/shop/pull/12/files"] {
+            let said = rig.tool("list_leave", leave(pull)).await.unwrap();
+            assert!(said.starts_with("#12 is left"), "{said}");
+        }
+        for (pull, why) in [
+            ("the old one", "give its number"),
+            ("https://github.com/o/shop/issues/7", "give its number"),
+            ("https://github.com/o/other/pull/7", "of this project"),
+        ] {
+            let no = rig.tool("list_leave", leave(pull)).await.unwrap_err();
+            assert!(no.contains(why), "{no}");
+        }
+        let said = rig.tool("list_show", json!({})).await.unwrap();
+        assert!(said.contains("#12 left as it is on purpose, 0m ago: waits for the spring"));
+    }
+
+    #[tokio::test]
     async fn what_doesnt_read_is_refused_and_not_repeated() {
         let rig = Rig::new().await;
         for (tool, args, why) in [
@@ -1551,7 +1614,7 @@ mod tests {
                     ..Default::default()
                 },
             )]));
-        assert_eq!(tools_of(&rig, &rig.m2, Some("a1")).await.len(), 11);
+        assert_eq!(tools_of(&rig, &rig.m2, Some("a1")).await.len(), 12);
         rig.as_session(&rig.m2, "a1", "list_show", json!({}))
             .await
             .unwrap();
@@ -1572,10 +1635,10 @@ mod tests {
         report(&rig.state, "m2", &["w2"]);
         report(&rig.state, "m1", &["a1", "w1"]);
         rig.state.registry().set_moves(to("m1", "m3"));
-        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 11);
+        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 12);
         crate::fleet::server::lists::follow(&rig.state, rig.state.lists.as_ref().unwrap()).unwrap();
         rig.state.registry().set_moves(Default::default());
-        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 11);
+        assert_eq!(tools_of(&rig, &rig.m1, Some("a1")).await.len(), 12);
     }
 
     /// The assistant's machine is gone for good: its successor on another one has all of the list.

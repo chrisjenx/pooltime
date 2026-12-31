@@ -28,6 +28,9 @@ const QUERIES_PER_ROUND: usize = 4;
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
 /// Why a call failed that another sign-in may answer.
 const NOT_SIGNED_IN: &str = "gh not signed in";
+/// The sign-in works, but not for this project.
+pub(super) const NOT_SEEN: &str = "the project can't be seen on GitHub";
+pub(super) const FAILED: &str = "PR lookup failed";
 
 const RECHECK_OPEN: Duration = Duration::from_secs(120);
 const RECHECK_CLOSED: Duration = Duration::from_secs(600);
@@ -69,7 +72,7 @@ pub fn profile_signin(config_dir: &Path) -> Option<Secret> {
 }
 
 /// Run `gh args` with this machine's own sign-in, and again with `signin` when it has none that
-/// works. `read` makes the answer of what it printed (stdout, stderr), or says why it failed. The
+/// works, or one that can't see the project. `read` makes the answer of what it printed (stdout, stderr), or says why it failed. The
 /// sign-in goes into the child's environment only.
 pub(super) fn ask_gh<T>(
     gh: &Path,
@@ -79,7 +82,7 @@ pub(super) fn ask_gh<T>(
 ) -> Result<T, String> {
     let ask = |with: Option<&Secret>| run_gh(gh, args, with).and_then(|(o, e)| read(&o, &e));
     match (ask(None), signin) {
-        (Err(why), Some(s)) if why == NOT_SIGNED_IN => ask(Some(s)),
+        (Err(why), Some(s)) if why == NOT_SIGNED_IN || why == NOT_SEEN => ask(Some(s)),
         (own, _) => own,
     }
 }
@@ -373,7 +376,7 @@ pub(super) fn failure_reason(text: &str) -> String {
     {
         NOT_SIGNED_IN
     } else {
-        "PR lookup failed"
+        FAILED
     }
     .into()
 }

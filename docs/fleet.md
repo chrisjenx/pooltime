@@ -3462,6 +3462,7 @@ yours, and starts it for that when it sleeps or its process ended: with its conv
 | it is done, or did nothing for 20 minutes | after a minute; at once |
 | it leaves its job (below) | after 3 minutes, once |
 | a request stands still (below) | when it is due, by day |
+| nobody goes on with an open pull request (below) | a day after something was last done on it, by day; again after four |
 | a schedule did not run (below) | over an hour after its time, by day |
 
 Question dialogs and permission prompts are not news: they stand on the page by themselves. Nor is a session that waits for a
@@ -3478,9 +3479,9 @@ to views and the app with each session (`job`), unless the list is off. The assi
   of the list's project that is newer than the list and whose machine sends what you write. One whose tag you took off is left alone.
 
 **Following up.** Each open request has a session on it, a question to you, or a next step: what comes then, and when it is looked at
-again or which request it waits for. The assistant is told of a request, and started for it, when
+again or what it waits for: another request, a pull request or issue on GitHub, or the project's next release. The assistant is told of a request, and started for it, when
 
-- that time has come, or what it waited for is closed; so is it of a decision it announced, once the 24 hours for your no are over;
+- that time has come, or what it waited for is closed or out; so is it of a decision it announced, once the 24 hours for your no are over;
 - nobody is on it and it has no next step, an hour after a session was first on it, a stage passed or you answered about it. A machine that has been away for a day
   counts as nobody, and so does a session that ended a week ago and still says what it waits for, or whose process ended at a question;
 - all of its stages passed and it is still open, or it stands at a stage of yours and no question asks you: after an hour too, the latter after a
@@ -3496,6 +3497,21 @@ the fleet server's own where none has said. [`[fleet.lists] night`](configuratio
 what the session wrote last. An hour after that time without a run, the assistant hears of it, whatever the cause: the
 process ended, the schedule ran out, the machine is away. One that you stopped or that waits for an answer is left out. That holds for each session named on the list, also when its request is
 closed. A durable schedule isn't looked at, since another session of the project may run it.
+
+**Pull requests that stand still.** An open pull request of the list's project that nobody did anything on for a day: no commit, comment, review,
+new title or text, by a person or a session. What bots do doesn't count, nor a merge of the main branch. A rebase does, as it can't be told from new work.
+It is left out while
+
+- an open request links it (that one is followed up itself), or an open question names it;
+- a session that is at work, or that is on an open request, has it as its newest open pull request or is on its branch, or one that has it waits for an answer;
+- a bot makes releases with it (branches `release-please--…` and `changeset-release/…`);
+- the assistant left it as it is on purpose (`list_leave`, with the reason), until somebody does something on it.
+
+GitHub is asked once an hour for each list that is `on`, with one call for all of it, also for what the requests wait for. The server has a machine do it
+that has the project and a pooltime that can (`gh api graphql`, with its own sign-in or the profile's), another one each time. A call that fails waits an hour too, and
+what was said more than three hours ago tells of nothing. Up to 100 open pull requests are looked at, those that stood longest first; 25 where
+GitHub gives up on that many, which is a second call. Only
+numbers, times and branches come from there, no title or text: what others wrote never gets into a notice.
 
 What holds for all news:
 
