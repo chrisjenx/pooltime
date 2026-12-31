@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
-use super::{load, Head, ListError, ListStore, DAY};
+use super::{load, pulls, Head, ListError, ListStore, DAY};
 use crate::fleet::list::news::{
     jobs, links_to, of_the_owner, pick, sessions_on, told, waits, Desk, Item, Kind, Seat, Since,
     Told, IDLE, UNREAD,
@@ -105,6 +105,7 @@ struct Office {
     desk: Desk,
     /// What its owner was told of its assistant.
     flag: Option<String>,
+    github: pulls::Known,
 }
 
 fn desk_of(tx: &Transaction<'_>, id: &str, now: u64) -> Result<(Desk, Option<String>), ListError> {
@@ -170,9 +171,11 @@ impl ListStore {
                 },
                 false => (head, bare),
             };
+            let head_id = head.id.clone();
             out.push(Office {
                 head,
                 list,
+                github: pulls::known(&tx, &head_id, now)?,
                 desk,
                 flag,
             });
@@ -368,7 +371,7 @@ pub(in crate::fleet::server) async fn assistants(state: &FleetState) -> Option<A
 }
 
 /// Run `work` on the lists, off the async threads. `None`: there are none, or it failed.
-async fn on_lists<T: Send + 'static>(
+pub(super) async fn on_lists<T: Send + 'static>(
     state: &FleetState,
     work: impl FnOnce(&ListStore) -> Result<T, ListError> + Send + 'static,
 ) -> Option<T> {
@@ -619,6 +622,10 @@ fn gather(
             line: format!("{}: {}", titled(&o.list, *n), due.why.line()),
         });
     }
+    if let Some(said) = &o.github.said {
+        let on = |id: &str| there.contains(id);
+        out.extend(pulls::still(snap, &o.head, &o.list, said, on, now));
+    }
     let follows = |a: &String| a.starts_with(DUE) || a.starts_with(MISSED);
     let still = |a: &String| out.iter().any(|i| i.about == *a);
     let told = o.desk.told.iter().filter(|(_, t)| t.which != OVER);
@@ -799,6 +806,12 @@ fn text(items: &[&Item]) -> String {
              (list_set, `next`). One that has none of these comes up again.\n",
         );
     }
+    if items.iter().any(|i| i.kind == Kind::Still) {
+        out.push_str(
+            "Have a session go on with such a pull request, ask your user about it, or leave it as it is on \
+             purpose (list_leave).\n",
+        );
+    }
     out.push_str(
         "Call list_show first: it has your user's words and answers, and what is to do. Then do that, \
          and end your turn: you are told when there is more, so don't wait or look by yourself. No reply \
@@ -869,6 +882,11 @@ impl Teller {
         };
         let last_on = Arc::new(last_on);
         for o in offices {
+            if o.list.about.running == Running::On && pulls::is_time(&o.github, now) {
+                let (state, head) = (state.clone(), o.head.clone());
+                let links = pulls::waited_for(&o.list);
+                at_it.spawn(async move { pulls::ask(&state, &head, links, now).await });
+            }
             if !locked(&self.busy).insert(o.head.id.clone()) {
                 continue;
             }
@@ -918,6 +936,12 @@ impl Teller {
             return self.settle(state, &o, &assistant).await;
         }
         let snap = state.snapshot();
+        let seen = pulls::seen_over(&snap, &o.list);
+        if !seen.is_empty() {
+            let list = id.clone();
+            // The next look goes by it.
+            on_lists(state, move |l| l.see_over(&list, &seen, None, now)).await;
+        }
         let (mut items, over) = {
             let mut all = locked(&self.since);
             let since = all.entry(id.clone()).or_default();

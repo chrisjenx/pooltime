@@ -9,8 +9,8 @@ use serde_json::Map;
 
 use super::steps::{Due, Why};
 use super::{
-    left, stages_for, Answer, By, Choice, Group, LeftOut, Message, Next, Passed, Picture, Question,
-    Request, Source, Stage, ToRun, Who, Whole,
+    left, stages_for, Answer, By, Choice, Group, Leaves, LeftOut, Message, Next, Passed, Picture,
+    Question, Request, Source, Stage, ToRun, Who, Whole,
 };
 
 /// Characters of a title.
@@ -28,6 +28,8 @@ const MAX_RUN: usize = 900;
 const MAX_RUN_LINES: usize = 10;
 /// How many things of one sort a request or question takes.
 const MAX_MANY: usize = 20;
+/// How many pull requests are left as they are.
+const MAX_LEFT: usize = 100;
 /// The furthest a next step may lie ahead.
 const FAR: u64 = 92 * 24 * 3600 * 1000;
 /// Characters of a message that the overview has: of a longer one the assistant asks for the rest.
@@ -563,6 +565,8 @@ impl Whole {
             what,
             look: now + look,
             after,
+            said_at: Some(now),
+            over: Default::default(),
             more: Map::new(),
         }))
     }
@@ -827,6 +831,28 @@ impl Whole {
                 Ok(n)
             }
         }
+    }
+
+    /// Leave pull request `pull` (`#12`, or its link) of the list's project as it is, until somebody does
+    /// something on it. Its name.
+    pub fn leave(&mut self, pull: &str, why: &str, now: u64) -> Done<String> {
+        let digits = pull.trim().rsplit(['#', '/']).next().unwrap_or_default();
+        let n: u64 = match digits.parse() {
+            Ok(n) if n > 0 => n,
+            _ => return refuse(format!("{pull:?} is no pull request: give its number, #12")),
+        };
+        let why = short("the reason", why, MAX_LINE)?;
+        let more = Map::new();
+        let name = format!("#{n}");
+        let new = !self.about.leaves.contains_key(&name);
+        if new && self.about.leaves.len() >= MAX_LEFT {
+            return refuse(format!(
+                "{MAX_LEFT} are left already: close those nobody needs"
+            ));
+        }
+        let leaves = Leaves { why, at: now, more };
+        self.about.leaves.insert(name.clone(), leaves);
+        Ok(name)
     }
 
     /// The owner answers question `n`: one of its options, or `own` words. They can change it until the
@@ -1097,14 +1123,18 @@ impl Whole {
         }
         // With a next step it goes its way until then, whoever is on it.
         if let Some(next) = &r.next {
-            let other = |a: &String| number('R', a).ok().map(|n| self.requests.get(&n));
-            let over =
-                |a: &String| other(a).is_some_and(|r| r.is_none_or(|r| r.closed_at.is_some()));
-            if !next.after.is_empty() && next.after.iter().all(over) {
-                let closed = |a: &String| other(a).flatten()?.closed_at;
-                let last = next.after.iter().filter_map(closed).max();
+            // When that was over; 0 for a request that is there no more.
+            let over = |a: &String| match next.over.get(a) {
+                Some(at) => Some(*at),
+                None => match self.requests.get(&number('R', a).ok()?) {
+                    Some(r) => r.closed_at,
+                    None => Some(0),
+                },
+            };
+            let over: Option<Vec<u64>> = next.after.iter().map(over).collect();
+            if let Some(last) = over.and_then(|all| all.into_iter().max()) {
                 let text = format!("what it waited for is over; next: {}", next.what);
-                return due(Why::Happened, text, last.or(Some(0)));
+                return due(Why::Happened, text, Some(last));
             }
             let text = || format!("it is time to look; next: {}", next.what);
             return match next.look <= now {

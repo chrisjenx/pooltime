@@ -6,8 +6,8 @@ use super::*;
 use crate::config::ListsCfg;
 
 use crate::fleet::proto::{
-    capability, Activity, Command, CommandResult, MachineLocation, MachineReport, PeerEntry,
-    PEER_ASLEEP,
+    capability, Activity, Command, CommandResult, MachineLocation, MachineReport, OpenPull,
+    PeerEntry, PrInfo, Pulls, PEER_ASLEEP,
 };
 use crate::fleet::server::auth::FleetAuth;
 use crate::fleet::server::Settings;
@@ -37,6 +37,8 @@ struct Rig {
     id: String,
     /// The sessions as `m1` last reported them.
     there: Mutex<Vec<SessionInfo>>,
+    /// What GitHub says when `m1` asks it, and which links it was asked about each time.
+    github: Arc<Mutex<(Pulls, Vec<Vec<String>>)>>,
     _dir: tempfile::TempDir,
 }
 
@@ -60,6 +62,7 @@ impl Rig {
             teller: Arc::new(Teller::new(Duration::from_millis(1500))),
             id,
             there: Mutex::default(),
+            github: Arc::default(),
             _dir: dir,
         };
         rig.change(|h, l| {
@@ -115,6 +118,7 @@ impl Rig {
     async fn look(&self, now: u64, takes: Takes) -> Vec<(String, bool)> {
         let told: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
         let (s, out) = (self.state.clone(), told.clone());
+        let github = self.github.clone();
         let machine = tokio::spawn(async move {
             loop {
                 let commands = match takes {
@@ -126,10 +130,18 @@ impl Rig {
                         let line = crate::fleet::peers::line::parse(line).unwrap();
                         out.lock().unwrap().push((format!("{line:?}"), *wakes));
                     }
+                    let mut pulls = None;
+                    if let Command::Pulls { links, project, .. } = &q.command {
+                        assert_eq!(project, "acme/shop");
+                        let mut github = github.lock().unwrap();
+                        github.1.push(links.clone());
+                        pulls = Some(github.0.clone());
+                    }
                     let answer = match takes {
                         Takes::No(why) => CommandResult::err(why),
                         _ => CommandResult {
                             ok: true,
+                            pulls,
                             ..Default::default()
                         },
                     };
@@ -179,6 +191,7 @@ fn report(st: &FleetState, sessions: &[SessionInfo]) {
             capability::PEERS,
             capability::PEERS_INBOUND,
             capability::OWNER_WORDS,
+            capability::PULLS,
         ]
         .map(Into::into)
         .to_vec(),
@@ -1021,4 +1034,205 @@ async fn a_schedule_that_did_not_run_is_news_also_of_a_closed_request() {
             }
         }
     }
+}
+
+fn pull(number: u64, moved_at: u64) -> OpenPull {
+    OpenPull {
+        number,
+        moved_at,
+        branch: Some(format!("b{number}")),
+        ..Default::default()
+    }
+}
+
+/// GitHub is asked once an hour with one call; what stands still is told once, and again after four days.
+#[tokio::test]
+async fn a_pull_request_that_stands_still_is_told_and_github_asked_seldom() {
+    let rig = Rig::new(Running::On);
+    let says = |open: Vec<OpenPull>| {
+        rig.github.lock().unwrap().0 = Pulls {
+            open,
+            all: true,
+            ..Default::default()
+        }
+    };
+    let asked = || rig.github.lock().unwrap().1.len();
+    let release = OpenPull {
+        branch: Some("release-please--main".into()),
+        ..pull(9, NOW - 9 * DAY)
+    };
+    says(vec![
+        pull(7, NOW - 2 * DAY),
+        pull(8, NOW - DAY + HOUR),
+        release,
+    ]);
+    assert!(!rig.hears(NOW).await, "it is asked first");
+    let told = rig.look(NOW + MINUTE, Takes::Yes).await;
+    let text = &told[0].0;
+    assert!(text.contains("https://github.com/acme/shop/pull/7: nothing was done on it for 2 days"));
+    assert!(
+        !text.contains("pull/8") && !text.contains("pull/9"),
+        "{text}"
+    );
+    assert!(text.contains("list_leave"));
+    rig.shown(NOW + 2 * MINUTE);
+    for minute in 2..59 {
+        assert!(!rig.hears(NOW + minute * MINUTE).await);
+    }
+    assert_eq!(asked(), 1);
+    // Another server on the same database knows when that was.
+    let known = pulls_known(&rig, NOW + 59 * MINUTE);
+    assert!(!pulls::is_time(&known, NOW + 59 * MINUTE));
+    // 8 is a day old by now.
+    rig.hears(NOW + HOUR).await;
+    assert_eq!(asked(), 2);
+    let told = rig.look(NOW + HOUR + MINUTE, Takes::Yes).await;
+    assert!(told.is_empty() || !told[0].0.contains("pull/7"), "{told:?}");
+    says(vec![pull(7, NOW - 2 * DAY)]);
+    let mut heard = Vec::new();
+    for hour in 2..=100 {
+        let at = NOW + hour * HOUR;
+        for at in [at, at + MINUTE] {
+            for (text, _) in rig.look(at, Takes::Yes).await {
+                heard.extend(text.contains("pull/7").then_some(hour));
+            }
+            rig.shown(at + SECOND);
+        }
+    }
+    assert_eq!(heard, [96]);
+    // Somebody did something on it: quiet for a day.
+    says(vec![pull(7, NOW + 101 * HOUR)]);
+    rig.look(NOW + 101 * HOUR, Takes::Yes).await;
+    assert!(!rig.hears(NOW + 101 * HOUR + MINUTE).await);
+}
+
+fn pulls_known(rig: &Rig, now: u64) -> pulls::Known {
+    let lists = rig.state.lists.clone().unwrap();
+    let mut conn = lists.conn();
+    let tx = conn.transaction().unwrap();
+    pulls::known(&tx, &rig.id, now).unwrap()
+}
+
+/// Quiet: a session is on it, a request links it, the owner is asked about it, or it is left on purpose.
+#[tokio::test]
+async fn a_pull_request_that_somebody_has_is_no_news() {
+    let url = "https://github.com/acme/shop/pull/7";
+    let at = |number: u64| PrInfo {
+        number,
+        url: format!("https://github.com/acme/shop/pull/{number}"),
+        state: "open".into(),
+        ..Default::default()
+    };
+    let works = |prs: Vec<PrInfo>| SessionInfo {
+        prs,
+        ..session("w1", SessionState::Working, Some(SessionStatus::Busy))
+    };
+    let sleeps = |prs| SessionInfo { prs, ..idle("w1") };
+    let on_branch = SessionInfo {
+        worktree_branch: Some("b7".into()),
+        ..works(vec![])
+    };
+    let nothing = |_: &mut Whole| {};
+    let linked = |l: &mut Whole| {
+        let next = json!({"what": "x", "look": NOW + 9 * DAY});
+        let r = json!({"title": "x", "words": "x", "asked_at": 1, "links": [url], "next": next});
+        l.requests.insert(5, serde_json::from_value(r).unwrap());
+    };
+    let asked = |l: &mut Whole| {
+        let q = json!({"text": "Merge #7?", "kind": "merge", "at": 1});
+        l.questions.insert(5, serde_json::from_value(q).unwrap());
+    };
+    let left = |l: &mut Whole| {
+        l.leave("#7", "waits for the spring", NOW - DAY).unwrap();
+    };
+    type Has<'a> = &'a dyn Fn(&mut Whole);
+    let cases: [(&str, SessionInfo, Has, bool); 9] = [
+        ("nobody", idle("w1"), &nothing, true),
+        ("at it", works(vec![at(7), at(3)]), &nothing, false),
+        ("on its branch", on_branch, &nothing, false),
+        (
+            "at another one now",
+            works(vec![at(3), at(7)]),
+            &nothing,
+            true,
+        ),
+        ("asleep", sleeps(vec![at(7)]), &nothing, true),
+        ("linked", idle("w1"), &linked, false),
+        ("asked", idle("w1"), &asked, false),
+        ("left", idle("w1"), &left, false),
+        (
+            "left, and moved since",
+            idle("w1"),
+            &|l| {
+                l.leave("#7", "waits", NOW - 9 * DAY).unwrap();
+            },
+            true,
+        ),
+    ];
+    for (why, s, change, news) in cases {
+        let rig = Rig::new(Running::On);
+        rig.report(vec![idle("a1"), s]);
+        rig.change(|_, l| change(l));
+        rig.github.lock().unwrap().0 = Pulls {
+            open: vec![pull(7, NOW - 2 * DAY)],
+            all: true,
+            ..Default::default()
+        };
+        assert!(!rig.hears(NOW).await, "{why}");
+        let told = rig.look(NOW + MINUTE, Takes::Yes).await;
+        let named = told.iter().any(|(t, _)| t.contains("pull/7"));
+        assert_eq!(named, news, "{why}: {told:?}");
+    }
+}
+
+/// A request that waits for a merge or a release comes up when that is there.
+#[tokio::test]
+async fn what_a_request_waits_for_on_github_brings_it_up() {
+    let link = "https://github.com/acme/other/pull/3";
+    let waits =
+        |after: &str| json!({"what": "x", "look": NOW + 9 * DAY, "after": [after], "said_at": NOW});
+    let over = |over: Vec<String>, released_at| Pulls {
+        over,
+        released_at,
+        all: true,
+        ..Default::default()
+    };
+    for (after, first, then) in [
+        (link, over(vec![], None), over(vec![link.into()], None)),
+        (
+            "release",
+            over(vec![], Some(NOW - 1)),
+            over(vec![], Some(NOW + 1)),
+        ),
+    ] {
+        let rig = Rig::new(Running::On);
+        stands(&rig, waits(after));
+        rig.github.lock().unwrap().0 = first;
+        assert!(!rig.hears(NOW).await);
+        assert!(!rig.hears(NOW + MINUTE).await, "{after}");
+        rig.github.lock().unwrap().0 = then;
+        assert!(
+            !rig.hears(NOW + HOUR).await,
+            "it hears of it with the next look"
+        );
+        let told = rig.look(NOW + HOUR + MINUTE, Takes::Yes).await;
+        assert!(told[0].0.contains("what it waited for is over"), "{after}");
+        let links = rig.github.lock().unwrap().1[0].clone();
+        assert_eq!(links.len(), usize::from(after == link), "{links:?}");
+    }
+    // A session's own pull request is known without asking.
+    let rig = Rig::new(Running::On);
+    stands(&rig, waits(link));
+    let merged = PrInfo {
+        url: link.into(),
+        state: "merged".into(),
+        ..Default::default()
+    };
+    let done = SessionInfo {
+        prs: vec![merged],
+        ..idle("w1")
+    };
+    rig.report(vec![idle("a1"), done]);
+    rig.hears(NOW).await;
+    assert!(rig.hears(NOW + MINUTE).await);
 }

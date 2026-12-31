@@ -4,6 +4,7 @@
 
 mod heard;
 pub(super) mod news;
+mod pulls;
 
 pub use heard::{Deed, Pressed, Speaker, Told};
 pub(super) use news::{assistants, at_work};
@@ -117,6 +118,7 @@ impl ListStore {
         )?;
         conn.execute_batch(heard::TABLES)?;
         conn.execute_batch(news::TABLES)?;
+        conn.execute_batch(pulls::TABLES)?;
         Ok(ListStore {
             conn: Mutex::new(conn),
             cfg,
@@ -449,6 +451,7 @@ fn erase(tx: &Transaction<'_>, id: &str) -> Result<bool, ListError> {
         "list_news",
         "list_news_times",
         "list_desk",
+        "list_pulls",
     ] {
         tx.execute(&format!("DELETE FROM {table} WHERE list = ?1"), [id])?;
     }

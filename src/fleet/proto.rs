@@ -136,6 +136,8 @@ pub mod capability {
     /// Sends what the owner types in the sessions that the server names
     /// ([`super::ReportAnswer::words`]).
     pub const OWNER_WORDS: &str = "owner_words";
+    /// Asks GitHub about a project's open pull requests ([`super::Command::Pulls`]).
+    pub const PULLS: &str = "pulls";
     /// Takes Allow or Deny for a permission prompt ([`super::Command::AnswerPrompt`]) where Claude
     /// Code's hook waits beside it ([`super::SessionInfo::prompt_hooks`]), and says what it asks
     /// ([`super::Command::Prompts`]); listed while the agent listens for the hooks. (1.77's
@@ -729,6 +731,33 @@ pub struct PrInfo {
     /// `rate limited`, `not found`…); empty otherwise, including while a lookup is pending.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub lookup_error: String,
+}
+
+/// What GitHub says of a project, in one call ([`Command::Pulls`]). Without any text from there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pulls {
+    pub open: Vec<OpenPull>,
+    /// `open` is all of them.
+    pub all: bool,
+    /// Which of the links asked about are closed or merged.
+    pub over: Vec<String>,
+    /// When the project's latest release came out, in Unix milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<u64>,
+}
+
+/// An open pull request.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenPull {
+    pub number: u64,
+    /// When somebody last did something on it, no bot (Unix ms).
+    pub moved_at: u64,
+    pub draft: bool,
+    /// Its branch, where that is in the project itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// A plan that waits to be approved.
@@ -3230,6 +3259,15 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         words: Option<String>,
     },
+    /// Ask GitHub, with one call, for the open pull requests of `project` (`owner/repo`), its latest
+    /// release, and whether `links` (pull requests and issues of any project) are closed.
+    Pulls {
+        project: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        links: Vec<String>,
+        /// The profile whose GitHub sign-in is used where the machine has none.
+        profile: String,
+    },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn
     /// ends); a stopped session starts on them with its next message.
@@ -3559,6 +3597,7 @@ impl Command {
             Command::Prompts { .. } | Command::AnswerPrompt { .. } => {
                 Some(capability::PROMPT_ANSWERS)
             }
+            Command::Pulls { .. } => Some(capability::PULLS),
             Command::SetModel { .. } => Some(capability::SESSION_MODEL),
             Command::Tune { .. } => Some(capability::TUNE),
             Command::Respawn { .. } => Some(capability::RESPAWN),
@@ -3643,6 +3682,9 @@ pub struct CommandResult {
     /// [`Command::Prompts`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompts: Option<Vec<PermissionPrompt>>,
+    /// [`Command::Pulls`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pulls: Option<Pulls>,
     /// [`Command::Transcript`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<super::transcript::TranscriptPage>,
