@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use pooltime::fleet::agent::resume::{Reason, Restart, Resume, Step};
+use pooltime::fleet::claude::reply::REPLY_UNSURE;
 use serde_json::{json, Value};
 
 use super::gate;
@@ -385,6 +386,11 @@ async fn e2e_a_wake_up_comes_back_and_a_missed_one_runs_once() {
     // Its time is still to come: it is started for that, and told nothing.
     let r = after(&rig.laptop, &cron).unwrap();
     assert_eq!((r.step, r.why), (Step::Started, None));
+    // Claude Code asks the model first, and writes the message to the conversation a moment later.
+    rig.wait("the message to be written down", SESSION_WAIT, async |r| {
+        (told(&r.laptop, &wake) > 0).then_some(())
+    })
+    .await;
     assert_eq!((told(&rig.laptop, &wake), told(&rig.laptop, &cron)), (1, 0));
     rig.wait("the schedule to be armed", SESSION_WAIT, async |r| {
         let kinds = r.laptop.job(&cron)["inFlight"]["kinds"].to_string();
@@ -426,11 +432,15 @@ async fn e2e_a_shutdown_and_a_second_power_cut() {
     rebooted(&rig.laptop, 0);
     // And before the agent is up, somebody's message has started one of them, which makes Claude
     // Code clear what its files say of the others.
-    rig.laptop
-        .cli
-        .reply_session(&work, "are you there?")
-        .await
-        .unwrap();
+    rig.wait("somebody's message to go", SESSION_WAIT, async |r| {
+        match r.laptop.cli.reply_session(&work, "are you there?").await {
+            Ok(_) => Some(()),
+            // The service that it starts may drop the connection. They would send it again, too.
+            Err(e) if format!("{e:#}").contains(REPLY_UNSURE) => None,
+            Err(e) => r.fail(&format!("the message: {e:#}")).await,
+        }
+    })
+    .await;
     rig.laptop.start();
     all_through(&rig, &[&turn, &ask, &work, &done]).await;
     for sid in [&turn, &ask, &work] {

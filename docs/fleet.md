@@ -825,7 +825,9 @@ cut off took effect before it repeats one: a push, a merge, a deploy, a migratio
 **How it knows.** The agent writes down what each session with a process is at, with every change and
 every 20 seconds (`running.json` in its folder), so nothing depends on a clean shutdown. When it starts
 and finds the processes gone, it reads each session's job file and the end of its conversation, decides,
-and keeps that in `resumes.json`: a second power cut in the middle goes on from there. What was decided stays
+and keeps that in `resumes.json`: a second power cut in the middle goes on from there. A session that was
+started counts as going on once its conversation shows it: until it has read its message it looks idle, and
+if the power goes in that moment, it is resumed again for what it was at before. What was decided stays
 decided when only the agent starts again.
 
 **Only the processes ended**, and the machine stayed up (a logout, a crash of Claude Code's service): a

@@ -485,6 +485,101 @@ async fn one_started_right_before_the_next_power_cut_is_not_lost() {
     assert_eq!(m.of("aa000013").unwrap().tries.len(), 2);
 }
 
+/// `job`, which was at `what`, once it was started again after a reboot, and a look saw its process idle.
+async fn started_and_seen_idle(job: &str, what: What, step: Step) -> Machine {
+    let mut m = Machine::new(&[job]);
+    m.look(&m.agent()).await;
+    let file = m.dir().join(RUNNING);
+    let mut v: Value = read(&file).unwrap();
+    v["sessions"][sid(job)]["what"] = json!(what);
+    std::fs::write(&file, v.to_string()).unwrap();
+    let old = now_ms() - 3_600_000;
+    m.talked(job, &[(old, asked("go")), (old, answered("ok"))]);
+    m.reboot();
+    let a = m.agent();
+    m.look(&a).await;
+    m.until(&a, job, step).await;
+    m.started(job, 1).await;
+    let mut row = json!({"id": job, "sessionId": sid(job), "name": job, "kind": "background",
+        "cwd": m.f.root(), "pid": 8, "status": "idle"});
+    row["state"] = json!("working");
+    std::fs::write(m.f.dir(0).join("agents.json"), json!([row]).to_string()).unwrap();
+    let file = m.job_dir(job).join("state.json");
+    let mut v: Value = read(&file).unwrap();
+    (v["state"], v["tempo"]) = (json!("working"), json!("idle"));
+    std::fs::write(&file, v.to_string()).unwrap();
+    m.look(&a).await;
+    assert!(m.of(job).unwrap().seen);
+    let v: Value = read(&m.dir().join(RUNNING)).unwrap();
+    assert_eq!(v["sessions"][sid(job)]["what"], "idle");
+    m
+}
+
+/// Its process is there before it has read its message, and looks idle until then.
+#[tokio::test]
+async fn one_that_had_not_read_its_message_at_the_next_power_cut_goes_on() {
+    let job = "aa000027";
+    // The message still waits in its file; or it was read from there, and is nowhere yet, or only in
+    // what the conversation notes of its queue.
+    for (queued, noted) in [(true, false), (false, false), (false, true)] {
+        let mut m = started_and_seen_idle(job, What::Turn, Step::Resumed).await;
+        let r = m.of(job).unwrap();
+        let first = note::first_line("mini-1", r.down, r.up, true);
+        assert!(m.queued(job).contains(&first));
+        let old = r.down - 60_000;
+        let mut rows = vec![(old, asked("go")), (old, answered("ok"))];
+        if noted {
+            let row = json!({"type": "queue-operation", "operation": "enqueue", "content": first});
+            rows.push((now_ms(), row));
+        }
+        if !queued {
+            m.talked(job, &rows);
+        }
+        m.reboot();
+        let a = m.agent();
+        m.look(&a).await;
+        let now = m.of(job).unwrap();
+        assert_eq!((now.step, now.was.what), (Step::Waiting, What::Turn));
+        m.until(&a, job, Step::Resumed).await;
+        m.started(job, 2).await;
+        assert_eq!(m.of(job).unwrap().tries.len(), 2);
+    }
+}
+
+/// One that has read it is at what it is at by now.
+#[tokio::test]
+async fn one_that_was_done_with_its_message_at_the_next_power_cut_is_left() {
+    let job = "aa000028";
+    for (done, want) in [(true, What::Idle), (false, What::Turn)] {
+        let mut m = started_and_seen_idle(job, What::Question, Step::Resumed).await;
+        let r = m.of(job).unwrap();
+        let first = note::first_line("mini-1", r.down, r.up, true);
+        let mut rows = vec![(r.down - 60_000, asked("go")), (now_ms(), asked(&first))];
+        if done {
+            rows.push((now_ms(), answered("ok")));
+        }
+        m.talked(job, &rows);
+        m.reboot();
+        let a = m.agent();
+        m.look(&a).await;
+        let r = m.of(job).unwrap();
+        assert_eq!(r.was.what, want);
+        assert_eq!(r.step == Step::Left, done);
+    }
+}
+
+/// Its schedules are armed a moment after its process is there.
+#[tokio::test]
+async fn one_started_for_its_schedules_is_started_again_after_the_next_power_cut() {
+    let job = "aa000029";
+    let mut m = started_and_seen_idle(job, What::Schedule, Step::Started).await;
+    m.reboot();
+    let a = m.agent();
+    m.look(&a).await;
+    m.until(&a, job, Step::Started).await;
+    m.started(job, 2).await;
+}
+
 #[tokio::test]
 async fn without_a_reboot_only_what_was_cut_off_goes_on() {
     let jobs = ["aa000014", "aa000015", "aa000016"];
