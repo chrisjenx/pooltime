@@ -337,6 +337,11 @@ fn whole(text: &str) -> String {
     out
 }
 
+/// As much of a message as is kept.
+fn start(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MAX_TEXT)]
+}
+
 fn squash(text: &str) -> String {
     let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
     one.to_lowercase()
@@ -373,13 +378,13 @@ fn known(source: &str) -> String {
     } else if let Some(s) = source.strip_prefix("start of ") {
         format!("the start of {:?}, maybe another session's words", place(s))
     } else {
-        format!("not the user's own words, from {:?}", place(source))
+        "in a way that they don't say".into()
     }
 }
 
 /// The session that a message's source names.
 fn place(source: &str) -> Option<&str> {
-    let mut all = ["worker ", "start of ", "session "].into_iter();
+    let mut all = ["worker ", "start of "].into_iter();
     all.find_map(|p| source.strip_prefix(p))
 }
 
@@ -476,8 +481,8 @@ impl Heard {
 
     fn has(&self, quote: &str) -> bool {
         let quote = Heard::new(quote);
-        !quote.words.trim().is_empty()
-            && (self.squashed.contains(&quote.squashed) || self.words.contains(&quote.words))
+        let by_word = !quote.words.trim().is_empty() && self.words.contains(&quote.words);
+        by_word || !quote.squashed.is_empty() && self.squashed.contains(&quote.squashed)
     }
 }
 
@@ -901,19 +906,39 @@ impl Work<'_> {
             .iter()
             .filter(|m| named.contains(m.id.as_str()));
         let said: HashMap<&str, Heard> = named
-            .map(|m| (m.id.as_str(), Heard::new(&m.text)))
+            .map(|m| (m.id.as_str(), Heard::new(start(&m.text))))
             .collect();
         let closed: HashSet<&String> = self.f.closed_by_owner.iter().collect();
+        // A kind that no stage has would go past all that are for some kinds, the owner's too.
+        let kinds: HashSet<String> = match self.l.about.stages.is_empty() {
+            true => {
+                let all = self.f.stages.iter().flat_map(|s| &s.kinds);
+                all.map(|k| line(k, MAX_TITLE)).collect()
+            }
+            false => {
+                let all = self.l.about.stages.iter().flat_map(|s| &s.kinds);
+                all.cloned().collect()
+            }
+        };
+        let (mut kindless, mut whole_of) = (Vec::new(), HashSet::new());
         let (mut again, mut found, mut unknown) = (Vec::new(), Vec::new(), BTreeSet::new());
         for (n, r) in &new {
             let from = (r.from.as_deref()).and_then(|m| self.here(m));
             let from = from.filter(|m| self.l.messages.contains_key(m));
-            let own = self.not_theirs(r, from, &said);
+            // `*` is all of the message, which a file could name again and again: once is enough.
+            let all_of_it = r.words.trim() == "*";
+            let own = match all_of_it && !r.own && !whole_of.insert(from) {
+                true => Some("another request has all of that message: "),
+                false => self.not_theirs(r, from, &said),
+            };
+            let kind = r.kind.as_deref().map(|k| line(k, MAX_TITLE));
+            if kind.as_ref().is_some_and(|k| !kinds.contains(k)) {
+                kindless.push(r.id.clone());
+            }
             if own.is_some_and(|why| !why.is_empty()) {
                 found.push(r.id.clone());
             }
-            let all_of_it = r.words.trim() == "*";
-            let words = match from.filter(|_| all_of_it) {
+            let words = match from.filter(|_| all_of_it && own.is_none()) {
                 Some(m) => self.l.messages[&m].text.clone(),
                 None => whole(&r.words),
             };
@@ -959,7 +984,7 @@ impl Work<'_> {
                 answer: None,
                 own: own.map(|why| line(&format!("{why}{words}"), MAX_NOTE)),
                 asked_at: self.past(r.asked_at),
-                kind: r.kind.as_deref().map(|k| line(k, MAX_TITLE)),
+                kind: kind.filter(|k| kinds.contains(k)),
                 parent: self.parent(r),
                 who,
                 begun_at: begun.then_some(last),
@@ -980,6 +1005,12 @@ impl Work<'_> {
                 more: Map::from_iter([(BEFORE.to_owned(), self.was(r))]),
             };
             self.l.requests.insert(*n, request);
+        }
+        if !kindless.is_empty() {
+            self.plan.left.push(format!(
+                "the kind of {}: no stage is for it, so they go through all stages",
+                names(&kindless)
+            ));
         }
         if !again.is_empty() {
             self.plan.know.push(format!(

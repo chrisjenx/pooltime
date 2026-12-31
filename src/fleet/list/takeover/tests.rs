@@ -568,6 +568,41 @@ fn a_name_that_looks_the_same_passes_nothing() {
     }
 }
 
+/// A kind that no stage has would take a request past what is the owner's.
+#[test]
+fn an_unknown_kind_goes_past_nothing() {
+    let mut f = shop();
+    f.requests[1].kind = Some("zzz".into());
+    f.messages[4].text = "?!".into();
+    for (n, words) in [("R7", "?!"), ("R8", "*"), ("R9", "*")] {
+        f.requests.push(OldRequest {
+            id: n.into(),
+            words: words.into(),
+            from: Some("M5".into()),
+            ..OldRequest::default()
+        });
+    }
+    let own = json!([{ "name": "your look", "group": "yours", "kinds": ["screen"] }, { "name": "live", "group": "done" }]);
+    for stages in [json!([]), own] {
+        let mut rig = Rig::new();
+        rig.l.about.stages = serde_json::from_value(stages).unwrap();
+        let plan = rig.run(&f);
+        let r = &rig.l.requests;
+        assert_eq!(
+            (r[&1].kind.as_deref(), &r[&2].kind),
+            (Some("screen"), &None)
+        );
+        has(&plan.left, "the kind of R2");
+        // Words without a letter are theirs too, and all of a message is there once.
+        assert_eq!(
+            (&r[&7].own, r[&8].words.as_str(), &r[&8].own),
+            (&None, "?!", &None)
+        );
+        assert_eq!(r[&9].words, "*");
+        assert!(r[&9].own.is_some());
+    }
+}
+
 /// The assistant and the page hear that an answer is only known from the files.
 #[test]
 fn an_imported_answer_makes_no_wish_of_theirs() {

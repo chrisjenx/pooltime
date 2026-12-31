@@ -1032,7 +1032,14 @@ impl<'a> Builder<'a> {
         let right = self.who("", Some(data::since(r)));
         self.push(ends(left, right, self.width), Some(head.clone()));
         let words = match &r.own {
-            None => format!("You: “{}”", r.words.trim()),
+            None => {
+                let from = r.from.and_then(|m| l.messages.get(&m));
+                let who = match from.map(|m| m.source) {
+                    Some(Source::Imported) => "You, in the list before",
+                    _ => "You",
+                };
+                format!("{who}: “{}”", r.words.trim())
+            }
             Some(why) => format!("The assistant found it: {}", why.trim()),
         };
         self.text(&words, 5, Style::new(), Some(head.clone()));

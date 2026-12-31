@@ -10,6 +10,7 @@ use clap::Args;
 use serde_json::{json, Value};
 
 use crate::fleet::list::takeover::{line, read, Files, Plan};
+use crate::fleet::retry::Refused;
 use crate::fleet::view::client::Client;
 
 #[derive(Debug, Args)]
@@ -155,7 +156,16 @@ pub async fn run(client: &Client, args: TakeOverArgs) -> anyhow::Result<i32> {
     }
     let areas: BTreeMap<String, String> = args.areas.into_iter().collect();
     let mut body = json!({ "files": files, "areas": areas, "without": args.without });
-    let first = client.take_over(body.clone()).await?;
+    let first = client.take_over(body.clone()).await.map_err(|e| {
+        let status = e.downcast_ref::<Refused>().map(|r| r.status.as_u16());
+        match status {
+            // What a server answers that doesn't know this yet, or knows older files.
+            Some(404 | 413 | 422) => {
+                e.context("is the fleet server's pooltime as new as this one?")
+            }
+            _ => e,
+        }
+    })?;
     let a = read_answer(&first)?;
     println!(
         "{}\n",
