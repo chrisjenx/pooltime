@@ -783,12 +783,12 @@ A line in amber under a machine's name says that whoever uses it waits for it, a
 `cpu busy` or `no cause found`. The agent measures it: every 15 seconds it starts a program that does
 nothing (`true`) five times. The machine is slow once three of the last four times took 6 ms or more on
 average (a calm Mac takes 1 to 2 ms, one with all cores computing 3 to 4), or four times its best
-where that is more, until at most one did.
+since the agent started where that is more (10 ms at most), until at most one did.
 
 macOS passes each new process through services that take them one after the other, so hundreds of short
 ones a second (a test run that starts `git`, say) hold up everything else that starts while cores stay
-free. On a Mac the agent counts them, and names the project that started more than half of those it saw; with
-fewer than 300 a second they aren't named as the cause. The load average shows only on a slow
+free. On a Mac the agent counts them, and names the project that started more than half of those it saw, with its
+part of them; with fewer than 300 a second in all they aren't named as the cause. The load average shows only on a slow
 machine, as it is often high on one that responds well. Nothing is limited or refused because of any of this.
 Agents that don't measure it yet say nothing.
 

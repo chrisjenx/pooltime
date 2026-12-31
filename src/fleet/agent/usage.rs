@@ -751,6 +751,7 @@ impl Watch {
             .spawn(move || {
                 let mut meter = Meter::default();
                 let mut pace = starts::Pace::default();
+                let mut timer = starts::Timer::default();
                 let mut looker = platform::Looker::default();
                 let mut last: Option<(Instant, Option<u64>)> = None;
                 loop {
@@ -769,7 +770,7 @@ impl Watch {
                     let elapsed = last.map_or(Duration::ZERO, |(t, _)| at.duration_since(t));
                     let now_ms = crate::util::now_ms();
                     let young = starts::young(&procs, &keys(&procs, &repos), now_ms);
-                    let pace = starts::time().and_then(|t| pace.add(t, elapsed, young));
+                    let pace = pace.add(timer.time(), elapsed, young);
                     *starts.lock().unwrap_or_else(|e| e.into_inner()) = pace;
                     let mut usage = meter.add(
                         procs,

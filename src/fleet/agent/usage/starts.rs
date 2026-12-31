@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use super::{Key, Proc, WINDOW};
@@ -18,8 +19,12 @@ const PAUSE: Duration = Duration::from_millis(20);
 /// Slow from here on. A calm Mac takes 1 to 2 ms and one with all cores computing 3 to 4; one whose
 /// new processes queue takes 7 to 30.
 const SLOW: Duration = Duration::from_millis(6);
-/// On a machine that always takes long (a virus scanner, say), this many times its best.
+/// On a machine that always takes long (a virus scanner, say), this many times its best. No more than
+/// [`BEST_AT_MOST`] counts as that: an agent that began on a slow machine has seen no better.
 const TIMES_BEST: u32 = 4;
+const BEST_AT_MOST: Duration = Duration::from_micros(2_500);
+/// A look waits no longer than this; then it is a slow one.
+const PATIENCE: Duration = Duration::from_secs(2);
 /// Of the last [`WINDOW`] looks, this many slow ones say so, and this few take it back.
 const ON: usize = 3;
 const OFF: usize = 1;
@@ -30,15 +35,56 @@ const YOUNG_MS: u64 = 1_000;
 /// Fewer young ones than this in all looks say nothing.
 const ENOUGH: usize = 8;
 
-/// One timing: how long a start took on average, and a new process's id.
+/// One timing: how long a start took on average, and a new process's id if there is one yet.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Timing {
     pub took: Duration,
-    pub pid: u32,
+    pub pid: Option<u32>,
+}
+
+/// Times starts in a thread of their own: on a stuck machine one may not end for minutes.
+#[derive(Default)]
+pub(super) struct Timer {
+    /// Still under way since an earlier look.
+    running: Option<Receiver<Option<Timing>>>,
+}
+
+impl Timer {
+    /// `None` when nothing could be started.
+    pub(super) fn time(&mut self) -> Option<Timing> {
+        self.wait_for(time, PATIENCE)
+    }
+
+    fn wait_for(
+        &mut self,
+        time: impl FnOnce() -> Option<Timing> + Send + 'static,
+        patience: Duration,
+    ) -> Option<Timing> {
+        let running = match self.running.take() {
+            Some(r) => r,
+            None => {
+                let (done, running) = channel();
+                let thread = std::thread::Builder::new().name("starts".into());
+                thread.spawn(move || done.send(time())).ok()?;
+                running
+            }
+        };
+        match running.recv_timeout(patience) {
+            Ok(t) => t,
+            Err(RecvTimeoutError::Disconnected) => None,
+            Err(RecvTimeoutError::Timeout) => {
+                self.running = Some(running);
+                Some(Timing {
+                    took: patience,
+                    pid: None,
+                })
+            }
+        }
+    }
 }
 
 /// `None` when there is no such program.
-pub(super) fn time() -> Option<Timing> {
+fn time() -> Option<Timing> {
     let program = ["/usr/bin/true", "/bin/true"]
         .into_iter()
         .find(|p| std::path::Path::new(p).exists())?;
@@ -61,7 +107,7 @@ pub(super) fn time() -> Option<Timing> {
     }
     Some(Timing {
         took: took / TIMES,
-        pid,
+        pid: Some(pid),
     })
 }
 
@@ -92,33 +138,38 @@ struct Look {
 pub(super) struct Pace {
     best: Option<Duration>,
     pid: Option<u32>,
+    /// Since `pid` was the newest.
+    since_pid: Duration,
     looks: VecDeque<Look>,
     slow: bool,
 }
 
 impl Pace {
-    /// `None` until there are enough looks to tell.
+    /// `None` until there are enough looks to tell. A look that found out nothing changes nothing.
     pub(super) fn add(
         &mut self,
-        t: Timing,
+        timing: Option<Timing>,
         elapsed: Duration,
         young: HashMap<Option<String>, usize>,
     ) -> Option<Starts> {
-        let best = self.best.map_or(t.took, |b| b.min(t.took));
-        self.best = Some(best);
-        let started = self
-            .pid
-            .replace(t.pid)
-            .filter(|_| !elapsed.is_zero())
-            .and_then(|before| started(before, t.pid))
-            .map(|n| (elapsed.as_secs_f64(), n));
-        self.looks.push_back(Look {
-            slow: t.took >= SLOW.max(best * TIMES_BEST),
-            started,
-            young,
-        });
-        while self.looks.len() > WINDOW {
-            self.looks.pop_front();
+        self.since_pid += elapsed;
+        if let Some(t) = timing {
+            let best = self.best.map_or(t.took, |b| b.min(t.took));
+            self.best = Some(best);
+            let mut new = None;
+            if let Some(pid) = t.pid {
+                let secs = std::mem::take(&mut self.since_pid).as_secs_f64();
+                let before = self.pid.replace(pid).filter(|_| secs > 0.0);
+                new = before.and_then(|b| started(b, pid)).map(|n| (secs, n));
+            }
+            self.looks.push_back(Look {
+                slow: t.took >= SLOW.max(best.min(BEST_AT_MOST) * TIMES_BEST),
+                started: new,
+                young,
+            });
+            while self.looks.len() > WINDOW {
+                self.looks.pop_front();
+            }
         }
         if self.looks.len() < ON {
             return None;
@@ -190,7 +241,8 @@ mod tests {
             .map(|(p, n)| (p.map(str::to_owned), *n))
             .collect();
         let took = Duration::from_millis(ms);
-        p.add(Timing { took, pid }, STEP, young)
+        let pid = Some(pid);
+        p.add(Some(Timing { took, pid }), STEP, young)
     }
 
     fn slow(took: &[u64]) -> Vec<Option<bool>> {
@@ -217,6 +269,8 @@ mod tests {
                 vec![9, 9, 9, 9, 50, 50, 50],
                 vec![None, None, n, n, n, n, y],
             ),
+            // Slow already when the agent began.
+            (vec![12, 13, 12, 1, 1, 1], vec![None, None, y, y, y, n]),
         ] {
             assert_eq!(slow(&took), want, "{took:?}");
         }
@@ -261,6 +315,43 @@ mod tests {
     }
 
     #[test]
+    fn a_look_that_found_out_nothing_changes_nothing() {
+        let mut p = Pace::default();
+        let mut last = None;
+        for i in 0..4 {
+            last = add(&mut p, 12, 1_000 + i * 9_330, &[]);
+        }
+        assert!(last.as_ref().is_some_and(|s| s.slow));
+        assert_eq!(p.add(None, STEP, HashMap::new()), last);
+        // Its time counts with the next one's.
+        assert_eq!(add(&mut p, 12, 1_000 + 5 * 9_330, &[]), last);
+    }
+
+    #[test]
+    fn a_start_that_does_not_end_is_a_slow_one_and_holds_nothing_up() {
+        let mut timer = Timer::default();
+        let (end, ended) = channel::<()>();
+        let stuck = move || {
+            let _ = ended.recv();
+            Some(Timing {
+                took: Duration::from_secs(60),
+                pid: Some(7),
+            })
+        };
+        let short = Duration::from_millis(5);
+        let t = timer.wait_for(stuck, short).unwrap();
+        assert_eq!((t.took, t.pid), (short, None));
+        // No second one is started beside it.
+        let t = timer.wait_for(|| panic!("a second one"), short).unwrap();
+        assert_eq!(t.pid, None);
+        end.send(()).unwrap();
+        let long = Duration::from_secs(60);
+        let t = timer.wait_for(|| panic!("a second one"), long).unwrap();
+        assert_eq!(t.pid, Some(7));
+        assert!(timer.running.is_none());
+    }
+
+    #[test]
     fn the_numbers_are_round() {
         for (n, want) in [(304.0, 300), (616.0, 620), (1_436.0, 1_400), (87.4, 87)] {
             assert_eq!(round(n), want);
@@ -270,6 +361,6 @@ mod tests {
     #[test]
     fn a_program_that_does_nothing_can_be_timed() {
         let t = time().expect("there is a `true`");
-        assert!(t.pid > 0 && !t.took.is_zero());
+        assert!(t.pid.is_some_and(|p| p > 0) && !t.took.is_zero());
     }
 }
