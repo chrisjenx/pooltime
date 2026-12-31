@@ -648,7 +648,6 @@ impl Registry {
         self.version = self.version.wrapping_add(1);
     }
 
-    /// What the sessions had told when the server stopped.
     /// What the sessions on assistants' lists are for. Whether that is another thing than before.
     pub fn set_jobs(&mut self, jobs: HashMap<String, Job>) -> bool {
         let new = jobs != self.jobs;
@@ -659,6 +658,7 @@ impl Registry {
         new
     }
 
+    /// What the sessions had told when the server stopped.
     pub fn set_news(&mut self, news: HashMap<String, Told>) {
         self.news = news;
     }
