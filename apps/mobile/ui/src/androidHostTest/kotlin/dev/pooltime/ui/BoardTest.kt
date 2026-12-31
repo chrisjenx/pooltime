@@ -26,6 +26,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.text.TextLayoutResult
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.DeepLinks
@@ -1025,7 +1026,7 @@ class BoardTest {
         assertEquals(1, replies.size)
         // A part is hidden, and its session takes no answer from here; the board's machine is away by now.
         server.files["$folder/board.json"] = covering(key)
-        server.push(dialog(version = 2))
+        server.push(dialog(version = 3))
         shown("Try the card with the shop's test key")
         shown("••• hides what looks like a key or password")
         // What was answered is not "no longer asked".
@@ -1097,6 +1098,7 @@ class BoardTest {
         server.push(textual(version = 2, works = true))
         shown("Shop: cards has gone on since, so this can’t be sent")
         rule.onNodeWithText("Send").assertDoesNotExist()
+        rule.onNodeWithText("Open Shop: cards").assertIsDisplayed()
         shot("text-gone-on-$name")
         tap("Back")
         shown("Merge the new cart card?")
@@ -1115,8 +1117,11 @@ class BoardTest {
         tagged(FINISHED)
         rule.onNodeWithText("Send").assertIsDisplayed()
         rule.onNodeWithText("Back").assertIsDisplayed()
+        assertTrue(fadedOut(SAID))
         shot("text-long-${theme.name.lowercase()}")
-        inside(SAID, "Shall I merge #12?").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag(SAID).performTouchInput { repeat(4) { swipeUp() } }
+        rule.waitForIdle()
+        inside(SAID, "Shall I merge #12?").assertIsDisplayed()
         rule.onNodeWithText("Send").assertIsDisplayed()
         shot("text-long-end-${theme.name.lowercase()}")
     }
@@ -1126,6 +1131,20 @@ class BoardTest {
 
     @Test
     fun aLongLastMessageLeavesTheButtonsInReachInTheDark() = longMessage(ThemeMode.Dark)
+
+    /** Whether something is written in the last [above] dp of what shows of [tag]. */
+    private fun inkAtEnd(tag: String, above: Float): Boolean {
+        val b = rule.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
+        val all = androidx.core.graphics.createBitmap(rule.activity.window.decorView.width, rule.activity.window.decorView.height)
+        rule.runOnUiThread { rule.activity.window.decorView.draw(Canvas(all)) }
+        val rows = (above * rule.density.density).toInt()
+        // Past the round corners.
+        val ground = all.getPixel(b.center.x.toInt(), b.bottom.toInt() - 2)
+        fun far(p: Int) = maxOf(kotlin.math.abs(android.graphics.Color.red(p) - android.graphics.Color.red(ground)), kotlin.math.abs(android.graphics.Color.green(p) - android.graphics.Color.green(ground)), kotlin.math.abs(android.graphics.Color.blue(p) - android.graphics.Color.blue(ground))) > 40
+        return (b.bottom.toInt() - rows until b.bottom.toInt() - 1).any { y -> (b.left.toInt() + 80 until b.right.toInt() - 80).any { x -> far(all.getPixel(x, y)) } }
+    }
+
+    private fun fadedOut(tag: String) = !inkAtEnd(tag, above = 4f)
 
     private fun smallAndLarge(theme: ThemeMode) {
         asksInText(theme)
@@ -1137,6 +1156,13 @@ class BoardTest {
         rule.onNodeWithText("Back").assertIsDisplayed()
         inside(SAID, "The cart card is done").assertIsDisplayed()
         shot("text-finished-small-large-text-${theme.name.lowercase()}")
+        fun high(tag: String) = rule.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot.height
+        assertTrue("${high(FINISHED)} and ${high(SAID)}", high(FINISHED) > high(SAID))
+        // Neither ends as if that were all of it.
+        for (tag in listOf(FINISHED, SAID)) assertTrue(tag, fadedOut(tag))
+        rule.onNodeWithTag(FINISHED).performTouchInput { repeat(4) { swipeUp() } }
+        rule.waitForIdle()
+        assertTrue("its end is there whole", inkAtEnd(FINISHED, above = 36f))
     }
 
     @Test
@@ -1194,5 +1220,50 @@ class BoardTest {
         inside(QUESTION_PANE, "Goes to Shop: cards as your message").assertIsDisplayed()
         inside(QUESTION_LIST, "Merge the new cart card?").assertIsDisplayed()
         shot("text-finished-unfolded")
+    }
+
+    @Test
+    fun theFleetsNameSaysWhereItGoesAndOpensThatSession() {
+        server = FakeServer(textual(), mapOf("shop" to chat, "cards" to listOf(TranscriptEntry(1, "c1", role = "assistant", blocks = listOf(Block("text", "On the next card now."))))))
+        server.files["$folder/board.json"] = inText(merge.replace("Shop: cards", "Payments"))
+        server.lastSaid["cards"] = LastMessage("m1", said)
+        show()
+        shown("Goes through shop: Shop: cards may ask you again")
+        tap("Yes")
+        tagged(FINISHED)
+        rule.onNodeWithText("Goes to Shop: cards as your message").assertIsDisplayed()
+        rule.onNodeWithText("Shop: cards · 1h · wrote last:").assertIsDisplayed()
+        rule.onAllNodesWithText("Payments", substring = true).assertCountEquals(0)
+        server.push(textual(works = true))
+        shown("Shop: cards has gone on since")
+        tap("Open Shop: cards")
+        shown("On the next card now.")
+        assertEquals(emptyList<String>(), replies)
+    }
+
+    /** Nobody can say what became of it: said once, until it is dismissed. */
+    @Test
+    fun anAnswerWhoseQuestionWentSaysThatItMayHaveArrived() {
+        asksInText()
+        server.refusal = "cut off"
+        tap("Yes")
+        tagged(FINISHED)
+        tap("Send")
+        rule.onNodeWithTag(CHAT_TAB).performClick()
+        until("tried") { replies.isNotEmpty() }
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
+        server.files["$folder/board.json"] = boardOf()
+        server.push(textual(version = 2))
+        shown("“Yes” may have arrived")
+        rule.onNodeWithText("Merge the new cart card?").performClick()
+        shown("Not confirmed yet: “Yes” may have arrived")
+        shot("text-adrift")
+        rule.onNodeWithText("Dismiss").assertDoesNotExist()
+        rule.onNodeWithText("Undo").assertDoesNotExist()
+        // An older server by now, which can't be asked.
+        server.push(dialog(version = 3))
+        shown("Dismiss")
+        tap("Dismiss")
+        until("dismissed") { rule.onAllNodesWithText("Merge the new cart card?").fetchSemanticsNodes().isEmpty() }
     }
 }

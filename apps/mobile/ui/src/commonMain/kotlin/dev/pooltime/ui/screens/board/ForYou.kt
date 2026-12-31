@@ -189,7 +189,7 @@ internal fun questionKey(item: BoardItem?): String? = item?.let { "${it.id}@${it
 
 /** What the answers do, [putInChat] with the words of a question that is no longer asked. */
 @Composable
-fun rememberAnswerActions(vm: BoardViewModel, forYou: ForYou, haptics: Haptics, putInChat: (String) -> Unit): AnswerActions = AnswerActions(
+fun rememberAnswerActions(vm: BoardViewModel, forYou: ForYou, haptics: Haptics, onOpenSession: (String) -> Unit, putInChat: (String) -> Unit): AnswerActions = AnswerActions(
     onPick = { q, o ->
         if (vm.pick(q, o)) haptics.confirm()
     },
@@ -227,6 +227,8 @@ fun rememberAnswerActions(vm: BoardViewModel, forYou: ForYou, haptics: Haptics, 
         forYou.showChat()
     },
     onDiscard = vm::discard,
+    onForget = vm::forget,
+    onOpenSession = onOpenSession,
 )
 
 /** Before the list was read for the first time. */

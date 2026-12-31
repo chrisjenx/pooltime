@@ -94,6 +94,7 @@ import dev.pooltime.core.vm.Stand
 import dev.pooltime.ui.components.LinkHandler
 import dev.pooltime.ui.components.MarkdownText
 import dev.pooltime.ui.components.QuestionText
+import dev.pooltime.ui.components.fadesOut
 import dev.pooltime.ui.screens.prompt.lineOf
 import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Mono
@@ -197,7 +198,7 @@ internal fun AskerLine(ui: BoardUi, item: BoardItem, now: Long, onOpenSession: (
     // Empty for one that is no longer asked: what stands beside it keeps its place.
     val still = item.prompt
     if (item.question == null && still == null) return Spacer(modifier)
-    val from: Asker? = still?.let { Asker(it.session.name.ifBlank { "Session" }, it.session.sessionId) } ?: item.question?.from?.takeIf { it.name.isNotBlank() }
+    val from: Asker? = still?.let { Asker(it.session.name.ifBlank { "Session" }, it.session.sessionId) } ?: item.question?.from?.let { it.copy(name = item.asker ?: it.name) }?.takeIf { it.name.isNotBlank() }
     val style = MaterialTheme.typography.labelMedium
     val old = age(now, askedAt(item))
     val open = from != null && from.session in ui.sessions
@@ -334,7 +335,8 @@ internal fun QuestionBody(
 /** In the question's place while its answer is shown finished: the whole last message of the session that asks. */
 @Composable
 internal fun SaidBody(finished: Finished, links: LinkHandler, modifier: Modifier = Modifier, lead: (@Composable () -> Unit)? = null) = key(finished.answer.answer) {
-    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(SAID).padding(horizontal = Spacing.edge).padding(bottom = Spacing.m)) {
+    val scroll = rememberScrollState()
+    Column(modifier.fillMaxSize().testTag(SAID).fadesOut(scroll, MaterialTheme.colorScheme.background).verticalScroll(scroll).padding(horizontal = Spacing.edge).padding(bottom = Spacing.m)) {
         lead?.invoke()
         QuestionText(
             finished.said, links, Modifier.fillMaxWidth().leadingRule(MaterialTheme.colorScheme.outlineVariant).padding(vertical = Spacing.s),

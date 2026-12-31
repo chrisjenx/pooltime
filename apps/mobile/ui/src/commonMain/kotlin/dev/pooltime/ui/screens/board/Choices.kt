@@ -193,7 +193,7 @@ private fun Choice(ui: BoardUi, item: BoardItem, q: BoardQuestion, o: BoardOptio
                 Text(remember(o, number, counted) { if (counted) labelOf(o, number) else o.label }, style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 22.sp, letterSpacing = 0.2.sp), fontWeight = FontWeight.Medium)
                 if (o.description.isNotBlank()) Text(o.description, style = small, color = c.onSurfaceVariant)
                 q.sends(o)?.let { Text("Sends “$it”", style = small, color = c.onSurfaceVariant) }
-                if (through) Text(throughLine(q, ui.name), style = small, color = c.onSurfaceVariant)
+                if (through) Text(throughLine(item, ui.name), style = small, color = c.onSurfaceVariant)
             }
         }
         if (tag != null) {
