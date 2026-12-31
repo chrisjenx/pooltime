@@ -24,7 +24,7 @@ use super::keys::only_a_number;
 use super::rows::{ends, Builder, Row};
 use super::{Do, Page, Spot, SAID_FOR, TOO_SOON};
 use crate::fleet::list::levels::{Area, Level};
-use crate::fleet::list::setup::{Found, Seen};
+use crate::fleet::list::setup::{is_a_name, Found, Seen};
 use crate::fleet::list::{Message, Running, Stage, MAX_TEXT};
 use crate::fleet::retry;
 
@@ -108,6 +108,14 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    /// What went is there: what they wrote since stays.
+    fn said(&mut self) {
+        let went = self.retry.take();
+        if went.is_some_and(|(text, _)| text == self.wrong.text.trim()) {
+            self.wrong = Input::default();
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.chosen.is_empty() && self.wrong.is_empty()
     }
@@ -170,10 +178,12 @@ impl How {
 }
 
 impl Proposed {
-    /// All of it can be shown: each area once, and nothing in a stage that this version doesn't know.
+    /// All of it can be shown for what it is: each area once, and nothing in a stage that this version
+    /// doesn't know.
     fn is_known(&self) -> bool {
         let areas = self.levels.iter().map(|p| p.area);
-        areas.eq(Area::ALL) && self.stages.iter().all(|s| s.more.is_empty())
+        let shows = |s: &Stage| s.more.is_empty() && is_a_name(&s.name);
+        areas.eq(Area::ALL) && self.stages.iter().all(shows)
     }
 }
 
@@ -192,7 +202,26 @@ pub(super) fn said_of(read: &Read) -> Option<&str> {
     all.rev().find(of_page).map(|m| m.text.as_str())
 }
 
+/// Whether the list has what they said under `id`.
+fn has_said(read: &Read, id: &str) -> bool {
+    let end = format!(":{id}");
+    let mut keys = read.whole.messages.values().filter_map(|m| m.key.as_ref());
+    keys.any(|k| k.ends_with(&end))
+}
+
 impl Page {
+    /// Whether the list shows that `ask` arrived.
+    fn has_done(&self, ask: &Ask) -> bool {
+        let Some(read) = &self.read else {
+            return false;
+        };
+        match ask {
+            Ask::Yes(_) => matches!(read.setup, Some(How::Approved(_))),
+            Ask::Wrong(v) => v["send_id"].as_str().is_some_and(|id| has_said(read, id)),
+            Ask::Again(_) => !matches!(read.setup, Some(How::Failed(_))),
+        }
+    }
+
     /// The set-up that is shown in the place of the list.
     pub(super) fn setting_up(&self) -> Option<&How> {
         setting_up(self.read.as_ref()?)
@@ -216,12 +245,22 @@ impl Page {
         changes && !within(self.setup.at, now, LOOK)
     }
 
-    /// The level that `pick`'s area gets with a yes, and whether the owner set it here.
+    /// The level that `pick`'s area gets with a yes, and whether the owner set it here to another than
+    /// is proposed.
     pub(super) fn level_now(&self, pick: &Pick) -> (Level, bool) {
         match self.words.setup.chosen.get(&pick.area) {
-            Some((l, _)) => (*l, true),
+            Some((l, _)) => (*l, *l != pick.level),
             None => (pick.level, false),
         }
+    }
+
+    /// The levels that aren't as `its` proposes them.
+    fn changed<'a>(
+        &'a self,
+        its: &'a Proposed,
+    ) -> impl Iterator<Item = (&'a Area, &'a (Level, String))> {
+        let all = self.words.setup.chosen.iter();
+        all.filter(|(a, (l, _))| its.levels.iter().any(|p| p.area == **a && p.level != *l))
     }
 
     pub(super) fn wrong(&self) -> &Input {
@@ -283,8 +322,8 @@ impl Page {
             let text = "not approved: go through the page first (↑ ↓, or a larger window)";
             return self.setup_note(text, now);
         }
-        let chosen = self.words.setup.chosen.iter();
-        let levels: Vec<Value> = chosen
+        let levels: Vec<Value> = self
+            .changed(&ready.its)
             .map(|(a, (level, does))| json!({ "area": a, "level": level, "does": does }))
             .collect();
         let body = json!({ "shown": ready.raw, "levels": levels });
@@ -390,12 +429,12 @@ impl Page {
     /// What the keys do now, in the longest words first.
     fn setup_says(&self) -> Vec<String> {
         let all = |t: &[&str]| t.iter().map(|t| (*t).to_owned()).collect();
-        if self.ready().is_none() {
+        let Some(ready) = self.ready() else {
             return match self.setting_up() {
                 Some(How::Failed(_)) => all(&["enter to start it again · esc to go back"]),
                 _ => all(&["esc to go back"]),
             };
-        }
+        };
         if self.setup.sent.is_some() {
             return all(&["on its way… · esc to go back"]);
         }
@@ -414,7 +453,7 @@ impl Page {
                 ]
             }
             Spot::Approve => {
-                let n = self.words.setup.chosen.len();
+                let n = self.changed(&ready.its).count();
                 let with = match n {
                     0 => String::new(),
                     1 => " with your change".into(),
@@ -455,23 +494,26 @@ impl App {
             if before.is_some() {
                 p.setup_anew(now);
                 p.words.setup = Draft::default();
+                p.words.failed = None;
                 p.at = Spot::Nowhere;
             }
             return was.is_none() || before.is_some();
         };
         let read = p.read.as_ref().expect("it was just read");
-        // A level counts as they were shown it, and only while it is another than the proposed one.
+        // A level counts as they were shown it. What is proposed for it later changes nothing about it.
         let mut chosen = std::mem::take(&mut p.words.setup.chosen);
-        if let How::Ready(r) = &how {
-            let its = |a: &Area| r.its.levels.iter().find(|p| p.area == *a);
-            chosen.retain(|a, (l, does)| {
-                let same = read.does(*a, *l).is_some_and(|o| o.does == *does);
-                same && its(a).is_some_and(|p| p.level != *l)
-            });
-        }
+        chosen.retain(|a, (l, does)| read.does(*a, *l).is_some_and(|o| o.does == *does));
+        // Words that were thought lost may be there.
+        let id = p.words.setup.retry.as_ref().map(|(_, id)| id.clone());
+        let arrived = id.is_some_and(|id| has_said(read, &id));
         let rev = read.rev;
         p.words.setup.chosen = chosen;
+        if arrived {
+            p.words.setup.said();
+        }
         if before.as_ref() != Some(&how) {
+            // What went wrong before is no longer so.
+            p.words.failed = None;
             let corrected = was.is_some_and(|r| said_of(r).is_some());
             p.setup_anew(now);
             p.setup.anew = match (&before, &how) {
@@ -505,8 +547,7 @@ impl App {
         let e = match got {
             Ok(rev) => {
                 if let Ask::Wrong(_) = ask {
-                    let d = &mut self.words_of(list).setup;
-                    (d.wrong, d.retry) = (Input::default(), None);
+                    self.words_of(list).setup.said();
                 }
                 if let Some(p) = self.lists.page.as_mut().filter(|_| open) {
                     // Until the list says so itself; it may have by now.
@@ -517,12 +558,22 @@ impl App {
             }
             Err(e) => e,
         };
+        // Its answer was lost, not what they said.
+        let page = self.lists.page.as_ref().filter(|_| open);
+        if page.is_some_and(|p| p.has_done(ask)) {
+            return;
+        }
         let refused = retry::refused(&e);
-        let other = refused.is_some_and(|r| r.status.as_u16() == 409);
+        let other = matches!(ask, Ask::Yes(_)) && refused.is_some_and(|r| r.status.as_u16() == 409);
         let text = match refused {
             _ if other => format!("{not}: the page changed meanwhile. Look at it again."),
             Some(r) => format!("{not}: {}.", r.message.trim_end_matches('.')),
-            None => format!("{not}: the fleet server doesn't answer. Enter tries again."),
+            None if open => {
+                "Not confirmed: the fleet server doesn't answer. Enter tries again.".into()
+            }
+            None => {
+                "Not confirmed: the fleet server doesn't answer. Look at the page again.".into()
+            }
         };
         self.words_of(list).failed = Some(text.clone());
         match self.lists.page.as_mut().filter(|_| open) {
@@ -734,9 +785,13 @@ pub(super) fn layout(
         all.push(blank());
     }
     all.push(Row::plain(head(read, how, inner)));
-    all.push(Row::plain(match top {
-        0 if !app.connected => Line::styled("The fleet server doesn't answer.", amber()),
-        n => more(n, "↑"),
+    let trouble = match app.connected {
+        true => page.trouble.as_deref(),
+        false => Some("The fleet server doesn't answer."),
+    };
+    all.push(Row::plain(match trouble {
+        Some(why) => Line::styled(super::super::news::cut(why, inner), amber()),
+        None => more(top, "↑"),
     }));
     all.extend(rows[shown.0..shown.1].iter().cloned());
     all.push(Row::plain(more(rows.len() - shown.1, "↓")));

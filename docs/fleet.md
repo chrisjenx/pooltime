@@ -3422,11 +3422,13 @@ much the assistant decides, what it found and which sessions it watches. In a sm
 | `Tab` | goes to the answers, and back |
 | `1`, then `Enter` | approves the page with the levels you changed. Then the assistant starts, and its own page opens |
 | `2`, your words, then `Enter` | says what is wrong; the assistant corrects the page and shows it again. The levels you changed stay |
-| `Esc` | goes back to your sessions. The page stays, and so does what you changed and wrote |
+| `Esc` | closes the levels, or leaves what you are writing; else goes back to your sessions. The page stays, and so does what you changed and wrote |
 
-A yes counts only for what was on your screen: not within 1.5 seconds after the page came up or changed, not before all of the stages and
-levels were in view, and not for a page that was changed meanwhile. A page with something on it that this pooltime doesn't know can't be approved
-from it: update it first.
+A yes counts only for the page you were shown: not within 1.5 seconds after it came up or changed, not before how work gets done and all levels were
+in view, and not when it was changed meanwhile. What it found and the sessions may stay folded: you see how many there are. A page with something on it that
+this pooltime doesn't know can't be approved from it: update it first.
+
+Under how work gets done stands for which steps a session's word is enough, since nothing checks them. `(you)` behind a step: only you pass it.
 
 - **Paused**, it can only read again, on its machine and by the server, and the server removes none of its finished sessions. Turned on, it goes
   on with its conversation.

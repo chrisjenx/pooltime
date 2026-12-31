@@ -57,11 +57,13 @@ fn beside(s: &Stage) -> String {
         out.push(format!("only {}", kinds.join(", ")));
     }
     // `your look` says whose it is, where that is so.
-    let named = s.name.to_lowercase().starts_with("you");
+    let name = s.name.to_lowercase();
+    let mut words = name.split(|c: char| !c.is_alphanumeric());
+    let named = words.any(|w| w.starts_with("you") || w.starts_with("owner"));
     let mut whose: Vec<String> = Vec::new();
     match s.group {
-        Group::Yours if !named => whose.push("you".into()),
-        Group::Yours => {}
+        Group::Yours if name.starts_with("your ") => {}
+        Group::Yours => whose.push("you".into()),
         _ if named => whose.push("passes without you".into()),
         _ => {}
     }
@@ -101,16 +103,30 @@ impl Builder<'_> {
     }
 
     fn facts(&self, its: &Proposed) -> Facts {
-        let levels = its.levels.iter().map(|p| Spot::Area(p.area));
-        let levels =
-            levels.filter_map(|s| self.out.iter().position(|r| r.spot.as_ref() == Some(&s)));
-        let first = self.out.iter().position(|r| r.spot.is_some()).unwrap_or(0);
+        // An area with its level: two rows where the window is narrow.
+        let rows = 1 + usize::from(self.width < TEXT);
+        let first = |p: &Pick| {
+            let spot = Some(Spot::Area(p.area));
+            self.out.iter().position(|r| r.spot == spot)
+        };
+        let levels = its.levels.iter().filter_map(first);
+        let levels = levels.flat_map(|i| i..i + rows);
+        let over = self.out.iter().position(|r| r.spot.is_some());
         // How work gets done stands over the first level, with the heading of those.
-        let all = (0..first).chain(levels);
-        let text = |i: usize| self.out[i].text().trim_start_matches('❯').trim().to_owned();
-        all.map(|i| (i, text(i)))
-            .filter(|(_, t)| !t.is_empty())
-            .collect()
+        let all = (0..over.unwrap_or(0)).chain(levels);
+        let fact = |i: usize| {
+            let row = &self.out[i];
+            let text = row.text().trim_start_matches('❯').trim().to_owned();
+            // One that is cut is never in view.
+            let cut = row.line.width() > self.margin();
+            (if cut { usize::MAX } else { i }, text)
+        };
+        all.map(fact).filter(|(_, t)| !t.is_empty()).collect()
+    }
+
+    /// One column of the margin may be used, where there is one.
+    fn margin(&self) -> usize {
+        self.width + usize::from(self.width >= 76)
     }
 
     fn whole_page(&mut self, its: &Proposed, folds: bool) {
@@ -152,8 +168,8 @@ impl Builder<'_> {
         let how = self.heads("How work gets done here", &its.how);
         let mut line = vec![Span::raw("  ")];
         let last = its.stages.len().saturating_sub(1);
-        // One column of the margin may be used, where there is one: this is best read in one row.
-        let most = self.width + usize::from(self.width >= 48);
+        // This is best read in one row.
+        let most = self.margin();
         for (i, s) in its.stages.iter().enumerate() {
             let (name, more) = (plain(&s.name), beside(s));
             let arrow = if i < last { " →" } else { "" };
@@ -183,6 +199,27 @@ impl Builder<'_> {
         }
         if let Some(how) = how {
             self.text(&how, 2, grey(), None);
+        }
+        // A name can say that something was checked. This says where nothing is.
+        let moves = |s: &&Stage| matches!(s.group, Group::Moving | Group::Done);
+        let (checked, not): (Vec<_>, Vec<_>) = its
+            .stages
+            .iter()
+            .filter(moves)
+            .partition(|s| s.check.is_some());
+        let not: Vec<_> = not
+            .iter()
+            .map(|s| format!("“{}”", plain(&s.name)))
+            .collect();
+        if !not.is_empty() {
+            let text = match checked.is_empty() {
+                true => "nothing checks these steps: a session's word is enough".to_owned(),
+                false => format!(
+                    "pooltime checks each step; for {} a session's word is enough",
+                    not.join(", ")
+                ),
+            };
+            self.text(&text, 2, grey(), None);
         }
     }
 
@@ -234,8 +271,14 @@ impl Builder<'_> {
         let spot = Spot::Area(p.area);
         let is = self.page.level_now(p).0;
         let name = Span::styled(p.area.name(), self.style(&spot, Style::new()));
-        let left = fill(vec![self.lead(&spot, 0, 2), name], 2 + AREA);
-        let mut left = [left, fill(level(is), LEVEL)].concat();
+        let mut left = vec![self.lead(&spot, 0, 2), name];
+        if self.width < TEXT {
+            self.push(left, Some(spot.clone()));
+            left = vec![Span::raw("    ")];
+            left.extend(level(is));
+        } else {
+            left = [fill(left, 2 + AREA), fill(level(is), LEVEL)].concat();
+        }
         if self.is_wide() {
             left.push(Span::styled(self.does(p.area, is), grey()));
         }
@@ -358,11 +401,13 @@ impl Builder<'_> {
         let Some(first) = its.first() else { return };
         let why = plain(&first.why);
         let same = its.iter().all(|s| plain(&s.why) == why);
+        // What is said of each stands behind its name.
+        let each = says.is_some() || !same;
         let says = says.map(str::to_owned).or(same.then_some(why));
         let name = |s: &&Seen| {
             let name = self.read.short(&s.name);
             match plain(&s.why) {
-                why if says.is_none() && !why.is_empty() => format!("{name} ({why})"),
+                why if each && !why.is_empty() => format!("{name} ({why})"),
                 _ => name,
             }
         };
@@ -405,6 +450,13 @@ impl Builder<'_> {
             style,
             spot,
         );
+        // The page stays in view, however much they write.
+        let most = (self.height / 4).max(1);
+        let mut written = self.out.split_off(1);
+        let at = written.iter().position(|r| r.cursor.is_some());
+        written.drain(..(at.unwrap_or(0) + 1).saturating_sub(most));
+        written.truncate(most);
+        self.out.extend(written);
         self.out
     }
 

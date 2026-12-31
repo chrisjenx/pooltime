@@ -41,8 +41,8 @@ fn page() -> Value {
     json!({
         "how": "your last 5 merged pull requests all went this way",
         "stages": [
-            stage("asked", "waiting"), stage("building", "moving"), stage("2 checks pass", "moving"),
-            stage("merged (squash)", "moving"), stage("released (version tag)", "done")],
+            stage("asked", "waiting"), stage("building", "moving"), json!({"name": "2 checks pass", "group": "moving", "check": "pr-checks"}),
+            json!({"name": "merged (squash)", "group": "moving", "check": "pr-merged"}), json!({"name": "released (version tag)", "group": "done", "check": "in-release"})],
         "levels": levels,
         "from": "from 12 open issues and 3 pull requests",
         "found": [
@@ -278,7 +278,7 @@ fn what_is_wrong_is_told_and_the_next_page_is_looked_at_anew() {
     let ask = SetupAsk::Wrong(first.clone());
     let gone = anyhow::anyhow!("no route");
     p.app.setup_told("l1", &ask, Err(gone), p.now);
-    p.has("Not sent: the fleet server doesn't answer. Enter tries again.");
+    p.has("Not confirmed: the fleet server doesn't answer. Enter tries again.");
     let again = asked(p.key(KeyCode::Enter));
     assert_eq!(again, ask, "under the same id");
     p.app.setup_told("l1", &again, Ok(6), p.now);
@@ -429,6 +429,117 @@ fn the_first_page_comes_while_they_look_on() {
     next(&mut p, json!({"state": "ready", "page": page()}));
     p.has("1. Approve and start");
     p.hasnt("read it again");
+}
+
+#[test]
+fn a_level_they_lowered_stays_whatever_is_proposed_next() {
+    let mut p = open((120, 30));
+    p.key(KeyCode::Enter);
+    p.quick(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    p.has("you changed it here");
+    let mut same = page();
+    same["levels"][0] = pick(Area::Merge, Level::Ask, "");
+    next(&mut p, json!({"state": "ready", "page": same}));
+    p.has("The page changed: read it again.");
+    p.hasnt("you changed it here");
+    next(&mut p, json!({"state": "ready", "page": page()}));
+    p.has("you changed it here, from “ask about some”");
+    p.key(KeyCode::Tab);
+    assert_eq!(yes(p.key(KeyCode::Enter))["levels"][0]["level"], "ask");
+}
+
+#[test]
+fn a_name_can_not_pose_as_what_the_page_says() {
+    let with = |stage: Value| {
+        let mut v = page();
+        v["stages"][1] = stage;
+        Page_::open(&ready(v), (120, 30))
+    };
+    with(json!({"name": "merged (you)", "group": "moving"}))
+        .has("merged (you) (passes without you)");
+    // Nothing checks this one, whatever it is called.
+    let mut p = with(json!({"name": "all checks pass", "group": "moving"}));
+    p.has("pooltime checks each step; for “all checks pass” a session's word is enough");
+    for name in ["asked → you look", "a -> b", "\u{2800}\u{3164}", "…"] {
+        with(json!({"name": name, "group": "moving"})).has("written by a newer pooltime");
+    }
+}
+
+#[test]
+fn a_lost_answer_is_not_said_to_have_failed() {
+    let lost = || Err(anyhow::anyhow!("no route"));
+    let mut own = shop(&["Q2"]);
+    (own["setup"], own["rev"]) = (json!({"state": "approved"}), json!(6));
+    for list_first in [true, false] {
+        let mut p = open((80, 24));
+        p.key(KeyCode::Tab);
+        let ask = asked(p.key(KeyCode::Enter));
+        if list_first {
+            p.come(&own);
+        }
+        p.app.setup_told("l1", &ask, lost(), p.now);
+        p.come(&own);
+        p.has("Which line for the empty cart?");
+        p.hasnt("Not confirmed");
+    }
+    // What is wrong arrived: it doesn't stand there as something still to send.
+    let mut p = open((80, 24));
+    p.key(KeyCode::Char('2'));
+    p.write("never squash");
+    let ask = asked(p.key(KeyCode::Enter));
+    let SetupAsk::Wrong(v) = &ask else { panic!() };
+    let key = format!("view:me:{}", v["send_id"].as_str().unwrap());
+    p.app.setup_told("l1", &ask, lost(), p.now);
+    let mut l = list(json!({"state": "reading"}));
+    l["messages"] = json!({"M1": {"text": "never squash", "at": NOW, "source": "pressed",
+        "of_page": true, "key": key}});
+    l["rev"] = json!(6);
+    p.come(&l);
+    p.hasnt("Not confirmed");
+    next(&mut p, json!({"state": "ready", "page": page()}));
+    p.key(KeyCode::Tab);
+    yes(p.key(KeyCode::Enter));
+    // Nor a start that takes long.
+    let failed = list(json!({"state": "failed", "why": "its session is gone"}));
+    let mut p = Page_::open(&failed, (80, 24));
+    let ask = asked(p.key(KeyCode::Enter));
+    next(&mut p, json!({"state": "reading"}));
+    p.app.setup_told("l1", &ask, lost(), p.now);
+    p.hasnt("Not confirmed");
+}
+
+#[test]
+fn a_level_that_has_no_room_is_not_approved() {
+    for w in [36, 26, 16] {
+        let mut p = open((w, 60));
+        p.key(KeyCode::Tab);
+        let a = p.key(KeyCode::Enter);
+        if w == 16 {
+            assert_eq!(a, Action::None);
+        } else {
+            p.has("●●○ ask about some");
+            yes(a);
+        }
+    }
+}
+
+#[test]
+fn long_words_leave_the_page_and_their_end_in_view() {
+    let mut p = open((80, 24));
+    p.key(KeyCode::Char('2'));
+    p.app
+        .page_paste(&format!("{} the end", "wrong ".repeat(250)), p.now);
+    p.has("the end");
+    p.has("Can't be undone");
+    p.has("enter to tell it");
+}
+
+#[test]
+fn a_list_that_is_gone_says_so() {
+    let mut p = open((80, 24));
+    p.app.lists_came(Ok(Vec::new()), p.now);
+    p.has("This list is not there any more.");
 }
 
 /// Long words, many things, and nothing at all.

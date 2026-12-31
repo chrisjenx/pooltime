@@ -199,7 +199,7 @@ impl Area {
             (Area::Cleanup, Ask) => "before it removes any session",
             (Area::Cleanup, Some) => "removes its own finished sessions",
             (Area::Cleanup, All) => "removes finished sessions, also yours",
-            (Area::Money, Ask) => "it never suggests to change this",
+            (Area::Money, Ask) => "anything beyond your Claude plan",
             (Area::Money, All) => "up to the limit you set",
             (Area::Irreversible, Ask) => "before it deletes data or the like",
             (Area::Irreversible, All) => "says it a day before, and waits for a no",

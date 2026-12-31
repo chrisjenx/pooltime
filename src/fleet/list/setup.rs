@@ -170,6 +170,21 @@ fn highest(area: Area) -> Level {
     }
 }
 
+/// Whether a stage's name reads as one name: with an arrow in it, it would look like several, and with
+/// nothing to see like none.
+pub fn is_a_name(name: &str) -> bool {
+    let arrow = |c: char| matches!(c, '\u{2190}'..='\u{21ff}' | '\u{27f0}'..='\u{27ff}' | '\u{2900}'..='\u{297f}' | '\u{2b00}'..='\u{2bff}');
+    // Letters by Unicode, or a pattern of no dots, that show nothing.
+    let empty = |c: char| {
+        matches!(
+            c,
+            '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{2800}'
+        )
+    };
+    let odd = |c: char| arrow(c) || empty(c);
+    !name.contains(odd) && !name.contains("->") && name.contains(char::is_alphanumeric)
+}
+
 impl Setup {
     /// The page that waits for the owner's yes.
     pub fn open_page(&self) -> Option<&Page> {
@@ -277,6 +292,12 @@ impl Whole {
                 link,
             })
         };
+        if let Some(s) = new.stages.iter().find(|s| !is_a_name(&s.name)) {
+            return refuse(format!(
+                "a stage's name is a word or two, without an arrow, and {:?} isn't",
+                s.name
+            ));
+        }
         let page = Page {
             at: now,
             how: seen("`how`", &new.how, MAX_LINE)?,

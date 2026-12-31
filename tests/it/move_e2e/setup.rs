@@ -186,6 +186,7 @@ async fn in_the_view(rig: &Rig) {
     v.keys(b"\r");
     v.shows("nothing starts until you approve").await;
     v.shows("1. Approve and start").await;
+    v.shows("for “building” a session's word is enough").await;
     seen(&mut v, "opened");
     v.keys(b"2");
     v.keys("a coupon counts once only".as_bytes());
