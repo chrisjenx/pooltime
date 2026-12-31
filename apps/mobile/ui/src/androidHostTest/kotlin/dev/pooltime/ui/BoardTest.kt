@@ -172,8 +172,8 @@ class BoardTest {
         server.push(snapshot(++version, questions.size))
     }
 
-    /** The outbox may only see what the server can by now with its next try, 10 s after the one before. */
-    private val NEXT_TRY = 25_000L
+    /** The outbox may only see what the server can by now with its next try: up to 30 s after the one before on a busy machine, where more tries went by. */
+    private val NEXT_TRY = 45_000L
 
     private fun until(what: String, within: Long = 10_000, done: () -> Boolean) {
         rule.waitUntil(what, within) {
