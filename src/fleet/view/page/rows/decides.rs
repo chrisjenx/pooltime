@@ -208,6 +208,11 @@ impl Builder<'_> {
             }
             What::Stages { .. } | What::Check { .. } => return,
         };
+        // Of a rule the assistant wrote what it says about today: that is no word of pooltime's.
+        let rule = matches!(c.what, What::Rule { .. });
+        let does = self.read.does(area, from).filter(|_| rule);
+        let own = does.map(|_| plain(today));
+        let today = does.map_or(today, |o| &o.does);
         let today = vec![Span::raw(plain(today))];
         self.at_level("Today", from, today, head);
         self.at_level("From now on", to, then, head);
@@ -236,8 +241,10 @@ impl Builder<'_> {
             let text = format!("You wrote: “{}”", plain(said));
             self.text(&text, label, Style::new(), Some(head.clone()));
         }
-        if !c.why.is_empty() {
-            let text = format!("It says: {}", plain(&c.why));
+        let says: Vec<_> = own.into_iter().chain([plain(&c.why)]).collect();
+        let says = says.join(" ");
+        if !says.trim().is_empty() {
+            let text = format!("It says: {}", says.trim());
             self.text(&text, label, grey(), Some(head.clone()));
         }
         if let Some(r) = self.out.get_mut(first).filter(|_| label > 0) {
@@ -413,9 +420,15 @@ impl Builder<'_> {
             None => "any time now unless you say no".into(),
         };
         let right = vec![Span::styled(when, Style::new().fg(AMBER))];
+        let cut_off = width(&left) + width(&right) + 2 > self.width;
         self.push(ends(left, right, self.width), Some(spot));
         if self.page.open == Some(Open::Decision(n)) {
-            let text = format!("Why: {}. It can't be undone.", plain(&d.why));
+            let what = plain(&d.what);
+            if cut_off {
+                self.text(&what, 5, Style::new(), None);
+            }
+            let why = plain(&d.why);
+            let text = format!("Why: {}. It can't be undone.", why.trim_end_matches('.'));
             self.text(&text, 5, Style::new(), None);
             self.deed(Spot::UndoYes(n), "1 No, don't do it".into(), "");
         }
@@ -498,7 +511,7 @@ impl Builder<'_> {
         let what = plain(&d.what);
         let right = self.who("", d.gone_at);
         let col = match says.is_empty() {
-            true => self.width.saturating_sub(width(&right)),
+            true => self.width.saturating_sub(width(&right) + 2),
             false => self.column(),
         };
         let short = cut(&what, col.saturating_sub(indent + 2));
@@ -751,13 +764,17 @@ impl Builder<'_> {
 
     /// The levels of an area, with what each lets the assistant do.
     fn levels(&mut self, a: Area) {
-        let is = self.read.whole.level(a);
         let offered = self.read.offered.get(&a).map_or(&[][..], |o| o);
         for (i, o) in offered.iter().enumerate() {
             let spot = Spot::Level(a, o.level);
-            let number = Span::styled(format!("{} ", i + 1), self.style(&spot, Style::new()));
+            let number = match a {
+                // There a number is the limit.
+                Area::Money => String::new(),
+                _ => format!("{} ", i + 1),
+            };
+            let number = Span::styled(number, self.style(&spot, Style::new()));
             let lead = [vec![self.lead(&spot, 3, 5), number], level(o.level)].concat();
-            let style = if o.level == is { white() } else { grey() };
+            let style = if self.on(&spot) { white() } else { grey() };
             let (lead, indent) = match self.width >= NARROW {
                 true => (fill(lead, 7 + LEVEL), 7 + LEVEL),
                 false => {
@@ -777,7 +794,11 @@ impl Builder<'_> {
             if (a, o.level) == (Area::Money, Level::All) {
                 let lead = vec![Span::raw(" ".repeat(indent)), Span::raw("✎ ")];
                 let typed = Some(&self.page.words.limit);
-                self.typed(lead, typed, "type the limit, such as 50 €", grey(), spot);
+                let hint = match self.read.whole.limit() {
+                    Some(most) => format!("now {most}: type another limit"),
+                    None => "type the limit, such as 50 €".to_owned(),
+                };
+                self.typed(lead, typed, &hint, grey(), spot);
             }
         }
     }

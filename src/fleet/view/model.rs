@@ -1,6 +1,7 @@
 //! What the list shows: grouping, ordering, filters, glyphs, ages and the new-session input.
 
 use std::collections::{HashMap, HashSet};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use serde::{Deserialize, Serialize};
 
@@ -1239,7 +1240,7 @@ pub fn pad(s: &str, width: usize) -> String {
     format!("{s}{}", " ".repeat(width.saturating_sub(n)))
 }
 
-/// `text` broken into lines of at most `width` characters at spaces (a longer word is cut);
+/// `text` broken into lines of at most `width` columns at spaces (a longer word is cut);
 /// each line break of `text` starts a new line.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
@@ -1247,22 +1248,35 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
     for para in text.lines() {
         let mut line = String::new();
         for word in para.split_whitespace() {
-            let mut rest: Vec<char> = word.chars().collect();
-            while rest.len() > width {
+            let mut word = word;
+            while word.width() > width {
                 if !line.is_empty() {
                     out.push(std::mem::take(&mut line));
                 }
-                out.push(rest.drain(..width).collect());
+                let (mut end, mut used) = (0, 0);
+                for (i, c) in word.char_indices() {
+                    used += c.width().unwrap_or(0);
+                    // One at least, however narrow it is.
+                    if used > width && i > 0 {
+                        break;
+                    }
+                    end = i + c.len_utf8();
+                }
+                let (first, rest) = word.split_at(end);
+                out.push(first.to_owned());
+                word = rest;
             }
-            let word: String = rest.into_iter().collect();
-            let used = line.chars().count();
+            if word.is_empty() {
+                continue;
+            }
+            let used = line.width();
             if used == 0 {
-                line = word;
-            } else if used + 1 + word.chars().count() <= width {
+                line = word.to_owned();
+            } else if used + 1 + word.width() <= width {
                 line.push(' ');
-                line.push_str(&word);
+                line.push_str(word);
             } else {
-                out.push(std::mem::replace(&mut line, word));
+                out.push(std::mem::replace(&mut line, word.to_owned()));
             }
         }
         if !line.is_empty() {

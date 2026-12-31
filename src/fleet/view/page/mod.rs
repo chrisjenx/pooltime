@@ -370,6 +370,8 @@ struct Page {
     changes: Vec<u64>,
     /// "What it decides" is shown in its place.
     behind: Option<Behind>,
+    /// The level that the open levels were shown from.
+    level_was: Level,
     /// The decision that they are asked about whether to undo it.
     undoing: Option<u64>,
     /// How reading the dialogs goes that aren't read yet.
@@ -444,6 +446,7 @@ impl Page {
             rows: Vec::new(),
             changes: Vec::new(),
             behind: None,
+            level_was: Level::Ask,
             undoing: None,
             reading: HashMap::new(),
             titles: HashMap::new(),

@@ -139,6 +139,10 @@ impl Page {
         let Some(Open::Levels(a)) = self.open else {
             return None;
         };
+        // There a number is the limit.
+        if a == Area::Money {
+            return None;
+        }
         let its = self.read.as_ref()?.offered.get(&a)?;
         Some(Spot::Level(a, its.get(n.checked_sub(1)?)?.level))
     }
@@ -159,6 +163,23 @@ impl Page {
             body,
             not,
         })
+    }
+
+    /// The field was sent or cleared: the next `enter` was meant for that, so it is not to do what the
+    /// cursor stood on behind it.
+    pub(super) fn off_a_press(&mut self) {
+        self.at = match &self.at {
+            Spot::Choice(k @ Key::Change(_), n) if *n <= SAYS.len() => Spot::Question(k.clone()),
+            Spot::Back(n) => Spot::Question(Key::Change(*n)),
+            Spot::Level(a, _) => {
+                self.open = None;
+                Spot::Levels(*a)
+            }
+            Spot::UndoYes(n) if self.undoing == Some(*n) => Spot::UndoNo(*n),
+            Spot::UndoYes(n) | Spot::Again(n, _) => Spot::Decision(*n),
+            Spot::EndRule(n) => Spot::Rule(*n),
+            _ => return,
+        };
     }
 
     fn too_soon(&mut self, now: Instant) -> bool {
@@ -193,6 +214,15 @@ impl App {
         for (n, c) in &read.whole.changes {
             if c.open() && here(c) && !p.changes.contains(n) {
                 p.changes.push(*n);
+            }
+        }
+        // What the choices would do isn't what it was when they were opened.
+        if let Some(Open::Levels(a)) = p.open {
+            if read.whole.level(a) != p.level_was {
+                p.open = None;
+                if matches!(p.at, Spot::Level(..)) {
+                    p.at = Spot::Levels(a);
+                }
             }
         }
     }
@@ -259,7 +289,7 @@ impl App {
         let Some(read) = self.page_read() else {
             return Action::None;
         };
-        let from = read.whole.level(area);
+        let from = self.lists.page.as_ref().map_or(Level::Ask, |p| p.level_was);
         let does = read.does(area, level).map(|o| o.does.clone());
         let p = self.page();
         let money = (area, level) == (Area::Money, Level::All);
@@ -330,12 +360,13 @@ impl App {
             }
             Spot::Levels(a) => {
                 let is = p.read.as_ref().map_or(Level::Ask, |r| r.whole.level(a));
+                p.level_was = is;
                 p.open = Some(Open::Levels(a));
                 p.came_up = Some(now);
                 p.at = Spot::Level(a, is);
             }
             Spot::Level(a, l) => return self.set_level(a, l, now),
-            Spot::Rule(n) => p.turn(Open::Rule(n)),
+            Spot::Rule(n) => p.turn(Open::Rule(n), now),
             Spot::EndRule(n) => {
                 let area = p.behind.as_ref().and_then(|b| b.area);
                 p.open = None;
@@ -343,7 +374,7 @@ impl App {
                 let not = "The rule was not removed";
                 return p.set(format!("rules/L{n}/end"), Value::Null, not, now);
             }
-            Spot::Decision(n) => p.turn(Open::Decision(n)),
+            Spot::Decision(n) => p.turn(Open::Decision(n), now),
             Spot::Undo(n) => {
                 p.undoing = Some(n);
                 p.came_up = Some(now);
@@ -390,9 +421,9 @@ impl App {
 }
 
 impl Page {
-    fn turn(&mut self, open: Open) {
+    fn turn(&mut self, open: Open, now: Instant) {
         self.undoing = None;
-        self.came_up = Some(Instant::now());
+        self.came_up = Some(now);
         self.open = (self.open.as_ref() != Some(&open)).then_some(open);
     }
 }

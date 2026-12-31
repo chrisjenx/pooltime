@@ -3448,7 +3448,7 @@ project. You answer it there, and the answer goes straight to that session, not 
 is too, if the session takes the mouse. The session gets a window that is one row lower.
 
 **When the assistant proposes to decide more by itself**, or a new rule, that stands apart under the questions with `⇄`, and is counted by itself (`1 change`). It never opens
-by itself. Opened, it is in a frame: what it does today, what from now on, and why, with answers of yours and what would have happened instead. A number and `Enter` answer it;
+by itself. Opened, it is in a frame: what it does today, what from now on, and why, with answers of yours and what would have happened instead (that last is the assistant's word, as is all after *It says*). A number and `Enter` answer it;
 in a small window a yes counts only once all of it was in view. A yes goes out after 10 seconds. The frame then says what holds and since when, and *Take it back*
 undoes it, until you leave the page. Proposed stages and checks are not on the page yet.
 

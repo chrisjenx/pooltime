@@ -580,7 +580,7 @@ Made for the try-out or because of it, and of use without an assistant:
 
 **Decided:** the owner approved pictures 1 to 10 on 30 December, with the chat over the whole window, and 11 to 14 right after. The pictures are the
 design; the text says what they can't show. The project in them is made up. After the yes, the names of levels and areas were brought in line with
-the set-up's, and one example was replaced; the layout is the approved one. Built: 1 to 13. Left: 14 (the phone), and what the page says of the set-up (#658). A dialog with several questions, which no picture has, asks one after the other, with the answers so far above.
+the set-up's, and one example was replaced; the layout is the approved one. Built: 1 to 13. Left: 14 (the phone), *What it decides* from `ctrl+x` on the assistant and what the page says of the set-up (#658), and how often a rule held something back (nothing counts it). A dialog with several questions, which no picture has, asks one after the other, with the answers so far above.
 
 | | |
 |---|---|

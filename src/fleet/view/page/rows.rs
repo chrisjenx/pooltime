@@ -279,7 +279,9 @@ impl<'a> Builder<'a> {
                 "",
             );
         }
-        if self.page.rows.is_empty() && self.page.changes.is_empty() {
+        let coming = self.read.whole.decisions.values();
+        let coming = coming.filter(|d| d.waits(self.at)).count();
+        if self.page.rows.is_empty() && self.page.changes.is_empty() && coming == 0 {
             let r = &self.read.whole.requests;
             let empty = !r.values().any(|r| r.closed_at.is_none());
             let text = match empty {

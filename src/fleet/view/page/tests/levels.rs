@@ -348,7 +348,7 @@ fn money_takes_a_limit() {
     p.key(KeyCode::Enter);
     p.quick(KeyCode::Down);
     p.key(KeyCode::Enter);
-    p.key(KeyCode::Char('2'));
+    p.key(KeyCode::Down);
     assert_eq!(p.key(KeyCode::Enter), Action::None);
     p.has("type the limit first");
     p.write("120 €");
@@ -459,4 +459,125 @@ fn esc_goes_back_a_step_at_a_time() {
     p.has("▸ What it decides   7 areas, 2 rules");
     p.key(KeyCode::Esc);
     assert!(!p.app.on_page());
+}
+
+/// Words for the assistant, sent or cleared, leave nothing behind them that a second `enter` does.
+#[test]
+fn an_enter_after_words_sets_nothing() {
+    let levels = || {
+        let (mut p, _) = merging();
+        p.quick(KeyCode::Down);
+        p.key(KeyCode::Enter);
+        p.key(KeyCode::Down);
+        assert_eq!(p.page().at, Spot::Level(Area::Merge, Level::All));
+        p
+    };
+    let mut p = levels();
+    p.write("what does this mean?");
+    assert!(matches!(
+        p.key(KeyCode::Enter),
+        Action::Page(Do::Say { .. })
+    ));
+    assert_eq!(p.key(KeyCode::Enter), Action::None);
+    let mut p = levels();
+    p.write("x");
+    p.key(KeyCode::Backspace);
+    assert_eq!(p.key(KeyCode::Enter), Action::None);
+    let mut p = levels();
+    p.write("x");
+    p.ctrl('c');
+    assert_eq!(p.key(KeyCode::Enter), Action::None);
+
+    let (mut p, _) = proposed((104, 40));
+    p.key(KeyCode::Enter);
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Char('x'));
+    at(&mut p, Spot::Choice(Key::Change(1), 1));
+    p.key(KeyCode::Enter);
+    p.key(KeyCode::Enter);
+    assert!(p.app.lists.held.is_empty());
+}
+
+#[test]
+fn choices_close_when_the_level_changes_under_them() {
+    let (mut p, mut l) = merging();
+    p.quick(KeyCode::Down);
+    p.key(KeyCode::Enter);
+    assert_eq!(p.page().at, Spot::Level(Area::Merge, Level::Some));
+    l["about"]["moves"].as_array_mut().unwrap().push(json!(
+        {"area": "merge", "from": "some", "to": "ask", "at": NOW, "by": "assistant", "why": "x"}));
+    l["rev"] = json!(6);
+    p.come(&l);
+    assert_eq!(p.page().at, Spot::Levels(Area::Merge));
+    // It only opens them anew.
+    assert_eq!(p.key(KeyCode::Enter), Action::None);
+}
+
+#[test]
+fn a_click_on_a_level_only_goes_there() {
+    let (mut p, _) = merging();
+    p.quick(KeyCode::Down);
+    p.key(KeyCode::Enter);
+    p.now += Duration::from_secs(2);
+    let left = MouseEventKind::Down(MouseButton::Left);
+    let spot = Spot::Level(Area::Merge, Level::All);
+    let now = p.now;
+    assert_eq!(
+        p.app.page_mouse(left, Some(spot.clone()), now),
+        Action::None
+    );
+    assert_eq!(p.page().at, spot);
+}
+
+#[test]
+fn a_limit_is_only_what_is_typed_or_pasted() {
+    let (mut p, mut l) = merging();
+    l["about"]["moves"].as_array_mut().unwrap().push(json!(
+        {"area": "money", "from": "ask", "to": "all", "at": NOW, "by": "owner",
+         "limit": {"amount": 50, "unit": "€"}}));
+    l["rev"] = json!(6);
+    p.come(&l);
+    at(&mut p, Spot::Area(Area::Money));
+    p.key(KeyCode::Enter);
+    p.quick(KeyCode::Down);
+    p.key(KeyCode::Enter);
+    p.has("now 50 €: type another limit");
+    p.write("1");
+    let now = p.now;
+    p.app.page_paste("60 €", now);
+    let (_, body) = set(p.key(KeyCode::Enter));
+    assert_eq!(body["limit"], "160 €");
+}
+
+/// The assistant writes it, so nothing of it may be cut: also not where letters are two columns wide.
+#[test]
+fn all_of_what_a_yes_is_to_is_shown() {
+    let rule = "漢".repeat(70) + "終";
+    for width in [104, 80, 56, 40] {
+        let mut l = shop(&[]);
+        l["changes"]["C1"] = rule_change();
+        l["changes"]["C1"]["what"]["text"] = json!(rule);
+        let mut p = open(&l, less(&[]).1, (width, 60));
+        p.key(KeyCode::Enter);
+        let s = p.screen().replace('│', " ");
+        let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(s.matches('漢').count(), 70, "{s}");
+        assert!(
+            s.contains('終') && s.contains("A newer library it asks you about."),
+            "{s}"
+        );
+    }
+    let what = "Delete the old customer table and all that hangs on it for good";
+    let mut l = shop(&[]);
+    l["decisions"]["D9"] = json!({"what": what, "why": "nobody reads it.",
+        "areas": {"irreversible": "all"}, "at": NOW - HOUR, "not_before": NOW + 23 * HOUR});
+    let mut p = open(&l, less(&[]).1, (56, 40));
+    p.hasnt("Nothing waits for you");
+    at(&mut p, Spot::Decision(9));
+    p.key(KeyCode::Enter);
+    let s = p.screen().split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        s.contains(&format!("{what} Why: nobody reads it. It can't be undone.")),
+        "{s}"
+    );
 }

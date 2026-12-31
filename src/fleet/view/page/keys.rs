@@ -411,7 +411,7 @@ impl Page {
     fn type_char(&mut self, c: char) {
         self.words.failed = None;
         // After the number of their own words, what follows is those words.
-        let own = matches!(self.typing(), Typing::Own(_) | Typing::Limit) && !c.is_whitespace();
+        let own = matches!(self.typing(), Typing::Own(_)) && !c.is_whitespace();
         let mut before = String::new();
         let mut ticked = Vec::new();
         if own {
@@ -635,6 +635,10 @@ impl App {
                     }
                 }
                 p.go(spot.clone());
+                if matches!(spot, Spot::Level(..)) {
+                    // `enter` sets it: one click is soon done, and it may go up at once.
+                    return Action::None;
+                }
                 if let Spot::Choice(Key::Prompt(_, id), 1) = &spot {
                     // Said again by the prompt itself: all of it was on the screen, and for a while.
                     return self.prompt_press(&id.clone(), Choice::Allow, true, now);
@@ -653,7 +657,13 @@ impl App {
 
     pub(in crate::fleet::view) fn page_key(&mut self, key: KeyEvent, now: Instant) -> Action {
         self.prompt_before();
+        let wrote = !self.page().words.field.is_empty();
         let action = self.page_key_in(key, now);
+        if let Some(p) = &mut self.lists.page {
+            if wrote && p.words.field.is_empty() {
+                p.off_a_press();
+            }
+        }
         if self.on_page() && key.code != KeyCode::Enter {
             self.ask_keyed();
         }

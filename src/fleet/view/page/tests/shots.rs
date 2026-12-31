@@ -231,7 +231,7 @@ fn levels_shots(s: &mut Shots) {
         p.key(KeyCode::Enter);
         p.quick(KeyCode::Down);
         p.key(KeyCode::Enter);
-        p.key(KeyCode::Char('2'));
+        p.key(KeyCode::Down);
         assert_eq!(p.page().at, Spot::Level(Area::Money, Level::All));
         s.take(&format!("13{tag}"), "Spending money", &mut p);
 
