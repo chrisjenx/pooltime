@@ -9,7 +9,9 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::{authorize, ApiError, Shared};
+use crate::fleet::claude::peek::redact;
 use crate::fleet::list::{Message, Running, Source, Whole, MAX_TEXT};
+use crate::fleet::proto::valid_github_project;
 use crate::fleet::server::auth::{Principal, Role};
 use crate::fleet::server::lists::{Head, ListError, ListStore};
 use crate::util::now_ms;
@@ -26,6 +28,10 @@ impl From<ListError> for ApiError {
             ListError::Taken => (
                 StatusCode::CONFLICT,
                 "that profile has a list for this project already".into(),
+            ),
+            ListError::Said => (
+                StatusCode::CONFLICT,
+                "something else was said with that send_id: take a new one".into(),
             ),
             ListError::Bad(why) => (StatusCode::BAD_REQUEST, why),
             // Never what it says: it could be the owner's words.
@@ -120,11 +126,29 @@ pub(super) struct Make {
 fn title(t: &str) -> Result<String, ApiError> {
     let t = t.trim();
     let fine = !t.is_empty() && t.chars().count() <= MAX_TITLE && !t.contains(char::is_control);
-    fine.then(|| t.to_owned()).ok_or_else(|| {
+    fine.then(|| redact(t)).ok_or_else(|| {
         bad(format!(
             "a title has 1 to {MAX_TITLE} characters, on one line"
         ))
     })
+}
+
+/// `p` as the machines report a session's project: GitHub takes any case of `owner/repo`, they all say
+/// it in lower case. A subfolder and a folder's path stay as they are.
+fn project(p: &str) -> String {
+    let p = p.trim();
+    let mut parts = p.splitn(3, '/');
+    let (Some(owner), Some(repo)) = (parts.next(), parts.next()) else {
+        return p.into();
+    };
+    let github = format!("{owner}/{repo}").to_lowercase();
+    if !valid_github_project(&github) {
+        return p.into();
+    }
+    match parts.next() {
+        Some(folder) => format!("{github}/{folder}"),
+        None => github,
+    }
 }
 
 /// `POST /fleet/v1/lists`: make one.
@@ -141,7 +165,7 @@ pub(super) async fn make(
         return Err(bad("that is no project"));
     }
     let title = title(&req.title)?;
-    let (profile, project) = (req.profile, req.project.trim().to_owned());
+    let (profile, project) = (req.profile, project(&req.project));
     let head = with(&state, move |l| {
         l.make(&profile, &project, &title, now_ms())
     })
@@ -253,7 +277,7 @@ pub(super) async fn say(
     }
     let now = now_ms();
     let said = Message {
-        text: crate::fleet::claude::peek::redact(text),
+        text: redact(text),
         at: now,
         source: Source::Pressed,
         // By view, so that none can take another's id.
@@ -266,7 +290,14 @@ pub(super) async fn say(
     };
     let who = format!("view {}", p.name);
     let ((n, _), rev) = with(&state, move |l| {
-        l.change(&id, (&who, "said"), now, |_, list| Ok(list.hear(said)))
+        l.change(&id, (&who, "said"), now, |_, list| {
+            let text = said.text.clone();
+            let (n, new) = list.hear(said);
+            match list.messages[&n].text == text {
+                true => Ok((n, new)),
+                false => Err(ListError::Said),
+            }
+        })
     })
     .await?;
     Ok(Json(json!({ "message": format!("M{n}"), "rev": rev })))
@@ -422,6 +453,24 @@ mod tests {
             let (status, _) = send(&s, "POST", &path, &phone, body).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
         }
+        let other = json!({"text": "Burn it", "send_id": "1"});
+        assert_eq!(
+            send(&s, "POST", &path, &phone, other).await.0,
+            StatusCode::CONFLICT
+        );
+        let key = "ghp_FAKEFAKEFAKE";
+        let body = json!({"text": format!("use {key}"), "send_id": "3"});
+        let (_, said) = send(&s, "POST", &path, &phone, body).await;
+        let (_, v) = send(
+            &s,
+            "GET",
+            &path.replace("/messages", ""),
+            &desk,
+            json!(null),
+        )
+        .await;
+        let kept = v["messages"][said["message"].as_str().unwrap()].to_string();
+        assert!(kept.contains("use ") && !kept.contains(key), "{kept}");
         // Nobody says by themselves where their words come from.
         let body = json!({"text": "x", "send_id": "9", "source": "typed"});
         let (status, _) = send(&s, "POST", &path, &phone, body).await;
@@ -460,6 +509,40 @@ mod tests {
             (&v["about"]["running"], &v["about"]["title"]),
             (&json!("on"), &json!("Shop"))
         );
+    }
+
+    /// A request with its number and the stage worked out.
+    #[tokio::test]
+    async fn a_view_gets_the_stage_of_each_request() {
+        let d = tempfile::tempdir().unwrap();
+        let s = server(d.path());
+        let phone = token(&s, Role::View, "phone");
+        let (_, made) = send(&s, "POST", "", &phone, shop()).await;
+        let id = made["id"].as_str().unwrap();
+        let lists = s.lists.clone().unwrap();
+        let add = |_: &mut Head, l: &mut Whole| {
+            let stage = json!([{"name": "building", "group": "moving"}]);
+            l.about.stages = serde_json::from_value(stage).unwrap();
+            let r = json!({"title": "Paint", "words": "paint it", "asked_at": 1});
+            l.requests.insert(7, serde_json::from_value(r).unwrap());
+            Ok(())
+        };
+        lists.change(id, ("x", "y"), 1, add).unwrap();
+        let (_, v) = send(&s, "GET", &format!("/{id}"), &phone, json!(null)).await;
+        let want = json!({"name": "building", "group": "moving"});
+        assert_eq!(v["requests"]["R7"]["stage"], want);
+    }
+
+    #[test]
+    fn a_project_is_called_as_the_machines_call_it() {
+        for (p, want) in [
+            ("O/Shop", "o/shop"),
+            (" O/Shop/Apps/Web ", "o/shop/Apps/Web"),
+            ("~/Work/Shop", "~/Work/Shop"),
+            ("", ""),
+        ] {
+            assert_eq!(project(p), want);
+        }
     }
 
     #[tokio::test]

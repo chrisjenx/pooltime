@@ -525,7 +525,7 @@ pub struct ListsCfg {
     /// that is there is shut and deleted after 7 days.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refuse_profiles: Vec<String>,
-    /// How long a request is kept after it closed.
+    /// How many days a request is kept after it closed; 0: for good.
     pub keep_days: u32,
 }
 

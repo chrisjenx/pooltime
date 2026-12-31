@@ -6,7 +6,8 @@
 //! out from what passed ([`stands_at`]), never kept.
 //!
 //! Each kind keeps the fields it doesn't know (`more`): a server that is a version behind writes them
-//! back as they were.
+//! back as they were. A list with a value it doesn't know (a new [`Group`], say) it can't read, and
+//! leaves as it is.
 
 use std::collections::BTreeMap;
 
@@ -94,6 +95,8 @@ pub struct LeftOut {
     /// The owner's words.
     pub quote: String,
     pub why: String,
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
 }
 
 /// Something the owner said.
@@ -302,24 +305,43 @@ fn left<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Sta
         .collect()
 }
 
-/// The stage `r` stands at; `None` once it is closed, or has passed them all. With open parts it
-/// stands where the one that is furthest back does.
+/// What is left of `r` itself. With parts, that is only what none of them goes through: the rest is
+/// theirs to say, also of those that are closed.
+fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
+    let theirs = |s: &Stage| {
+        parts.iter().any(|p| {
+            let its = stages_for(stages, p.kind.as_deref());
+            its.iter().any(|x| x.name == s.name)
+        })
+    };
+    let mut own = left(stages, r, parts);
+    own.retain(|s| !theirs(s));
+    own
+}
+
+/// The stage `r` stands at; `None` once it is closed, or has passed them all. With parts it stands
+/// where the open one that is furthest back does, and never past a stage of its own.
 pub fn stands_at<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Option<&'a Stage> {
     if r.closed_at.is_some() {
         return None;
     }
-    let own = left(stages, r, parts).into_iter().next();
-    let place = |s: &Stage| stages.iter().position(|x| x.name == s.name);
+    let place = |s: &&Stage| stages.iter().position(|x| x.name == s.name);
+    // Once one of them was begun, the whole is: a part that waits holds it at the first step after.
+    let begun = !left(stages, r, parts)
+        .iter()
+        .any(|s| s.group == Group::Waiting);
+    let mut its = stages_for(stages, r.kind.as_deref()).into_iter();
+    let first = its.find(|s| s.group != Group::Waiting);
     let open = parts.iter().filter(|p| p.closed_at.is_none());
     // A part with nothing left only has to be closed.
     let back = open
         .filter_map(|p| left(stages, p, &[]).into_iter().next())
-        .min_by_key(|s| place(s));
-    match (own, back) {
-        // Begun by its parts, so it doesn't wait for a session of its own.
-        (_, Some(b)) if b.group != Group::Waiting => Some(b),
-        (own, back) => own.or(back),
-    }
+        .map(|s| match s.group {
+            Group::Waiting if begun => first.unwrap_or(s),
+            _ => s,
+        });
+    let own = its_own(stages, r, parts).into_iter().next();
+    back.chain(own).min_by_key(place)
 }
 
 #[cfg(test)]
@@ -405,8 +427,10 @@ mod tests {
         assert_eq!(at(&new, &[&a, &b]), "building", "the one furthest back");
         assert_eq!(at(&new, &[&a, &closed]), "your look");
         assert_eq!(at(&new, &[&new, &a]), "building", "begun by a part");
-        assert_eq!(at(&new, &[&closed]), "building");
         assert_eq!(at(&new, &[&new]), "asked");
+        assert_eq!(at(&new, &[&closed]), "-", "all of it is done");
+        let merged = request(&["building", "your look", "merged"]);
+        assert_eq!(at(&merged, &[&new]), "building", "a new part");
     }
 
     #[test]
@@ -421,6 +445,17 @@ mod tests {
         assert_eq!(at(&of("screen")), "your look");
         assert_eq!(at(&of("fix")), "merged");
         assert_eq!(at(&request(&["building"])), "your look");
+        // The look at the whole is its own, whatever its parts passed.
+        let part = Request {
+            kind: Some("fix".into()),
+            ..request(&["merged"])
+        };
+        let mut closed = part.clone();
+        closed.closed_at = Some(3);
+        for p in [part, closed] {
+            let whole = stands_at(&all, &of("screen"), &[&p]).unwrap();
+            assert_eq!(whole.name, "your look");
+        }
     }
 
     fn message(key: &str, sorted_at: Option<u64>) -> Message {

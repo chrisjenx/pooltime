@@ -3299,7 +3299,9 @@ on the fleet server, so it outlives the session and its machine. This part is be
 command or screen for it yet, and without a list nothing is kept.
 
 A list belongs to one Claude Code profile and one project, or to none. The routes, all under
-`/fleet/v1/lists` and only for a view or admin you joined, never for a machine, a session or a plugin:
+`/fleet/v1/lists` and only with the token of a view or admin you joined; a machine's token, which is all
+that sessions have through pooltime, and pooltime's own plugins are refused. As everywhere in pooltime, a program
+that runs as your user on a machine with a view could use that view's token:
 
 | Route | Does |
 |---|---|
@@ -3307,17 +3309,18 @@ A list belongs to one Claude Code profile and one project, or to none. The route
 | `POST /fleet/v1/lists` `{profile, project, title}` | makes one |
 | `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, and `rev`, which grows with each change |
 | `POST /fleet/v1/lists/{id}` `{title, running, assistant}` | its title, whether its assistant works (`setting_up`, `on`, `paused`, `off`), and the session that is it |
-| `POST /fleet/v1/lists/{id}/messages` `{text, send_id}` | something you say to it; the same `send_id` again is the same message |
+| `POST /fleet/v1/lists/{id}/messages` `{text, send_id}` | something you say to it; the same `send_id` with the same text again is the same message, so make it random |
 | `DELETE /fleet/v1/lists/{id}` | deletes it with all that is on it |
 
-A server that keeps them lists the capability `lists`.
+A server that keeps them lists the capability `lists`. A standalone one started with a `config.toml` it can't
+read keeps them off until that is mended and it is restarted.
 
 **What is kept.** What you wrote, with credentials masked as in [transcripts](#session-transcripts) (as far as
 they are recognised), the requests it became, and who changed what when. Each message says where it came from:
-`pressed` is one that you sent from a view, which nothing else can claim. It lies in `fleet.db` (mode 0600) on the
+`pressed` is one that came with a view's token; only the server sets that. It lies in `fleet.db` (mode 0600) on the
 fleet server, and in no log or notification.
 
-**For how long.** What is open stays. A closed request goes after 90 days (`[fleet.lists] keep_days`), a
+**For how long.** What is open stays. A closed request goes after 90 days (`[fleet.lists] keep_days`; 0: never), a
 message that no request came from 30 days after it was sorted. What is deleted is overwritten in the
 file; a backup or snapshot of the server's disk still has it.
 

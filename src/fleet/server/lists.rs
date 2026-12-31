@@ -36,6 +36,8 @@ pub enum ListError {
     Refused(String),
     /// There is one for that profile and project.
     Taken,
+    /// Something else was said with that id.
+    Said,
     /// Not as the rules of a list have it; said to whoever asked, as it is.
     Bad(String),
     Failed(anyhow::Error),
@@ -166,10 +168,11 @@ impl ListStore {
         let conn = self.conn();
         let mut q = conn.prepare(&format!("{HEAD} ORDER BY profile, project"))?;
         let rows = q.query_map([], head_of)?.collect::<Result<Vec<_>, _>>()?;
-        (rows.into_iter())
-            .filter(|(h, ..)| !self.refuses(&h.profile))
-            .map(|(h, about, _)| Ok((h, serde_json::from_str(&about)?)))
-            .collect()
+        let kept = rows.into_iter().filter(|(h, ..)| !self.refuses(&h.profile));
+        // One that a newer version wrote, which this one can't read, hides no other.
+        let read =
+            |(h, about, _): (Head, String, u64)| Some((h, serde_json::from_str(&about).ok()?));
+        Ok(kept.filter_map(read).collect())
     }
 
     pub fn read(&self, id: &str) -> Result<(Head, Whole), ListError> {
@@ -278,8 +281,14 @@ impl ListStore {
                     continue;
                 }
             };
-            let keep = u64::from(self.cfg.keep_days) * DAY;
+            let keep = match self.cfg.keep_days {
+                0 => u64::MAX,
+                days => u64::from(days) * DAY,
+            };
             let (requests, messages) = list.forget(now, keep, KEEP_MESSAGES);
+            if !(requests.is_empty() && messages.is_empty()) {
+                tx.execute("UPDATE lists SET rev = rev + 1 WHERE id = ?1", [&id])?;
+            }
             for (kind, gone) in [(REQUEST, requests), (MESSAGE, messages)] {
                 for n in gone {
                     drop_item(&tx, &id, kind, n)?;
@@ -549,7 +558,10 @@ mod tests {
         .unwrap();
         s.sweep(KEEP_MESSAGES + 5).unwrap();
         assert_eq!(s.read(&id).unwrap().1.messages.len(), 2);
+        let rev = |s: &ListStore| s.read(&id).unwrap().0.rev;
+        let was = rev(&s);
         s.sweep(KEEP_MESSAGES + 6).unwrap();
+        assert_eq!(rev(&s), was + 1);
         let left: Vec<u64> = s.read(&id).unwrap().1.messages.into_keys().collect();
         assert_eq!(left, [1]);
         assert!(!in_file(&db, "nothing to do here"));
@@ -561,5 +573,40 @@ mod tests {
             .unwrap();
         assert_eq!(of_2, 0);
         assert_eq!(hear(&s, &id, "a third"), 3, "its number isn't given again");
+
+        let old = serde_json::json!({"title": "x", "words": "an old wish", "asked_at": 1, "closed_at": 1});
+        s.change(&id, ("x", "y"), 7, |_, l| {
+            l.requests.insert(1, serde_json::from_value(old).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        let kept = |keep_days: u32, now: u64| {
+            let cfg = ListsCfg {
+                keep_days,
+                ..ListsCfg::default()
+            };
+            let s = ListStore::open(&db, cfg).unwrap();
+            s.sweep(now).unwrap();
+            s.read(&id).unwrap().1.requests.len()
+        };
+        assert_eq!(kept(0, 9999 * DAY), 1, "0 keeps them");
+        assert_eq!(kept(5, 5 * DAY), 1);
+        assert_eq!(kept(5, 5 * DAY + 1), 0);
+        assert!(!in_file(&db, "an old wish"));
+    }
+
+    /// As after going back to an older version.
+    #[test]
+    fn a_list_that_cant_be_read_hides_no_other_and_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(&d.path().join("fleet.db"), &[]);
+        let new = s.make("a", "", "x", 1).unwrap().id;
+        s.make("b", "", "y", 1).unwrap();
+        let sql = "UPDATE lists SET about = replace(about, 'setting_up', 'dreaming') WHERE id = ?1";
+        assert_eq!(s.conn().execute(sql, [&new]).unwrap(), 1);
+        assert_eq!(s.all().unwrap().len(), 1);
+        assert!(matches!(s.read(&new), Err(ListError::Failed(_))));
+        s.sweep(9999 * DAY).unwrap();
+        assert!(in_file(&d.path().join("fleet.db"), "dreaming"));
     }
 }

@@ -97,8 +97,9 @@ pub struct Settings {
     /// Profiles no machine may adopt MCP sign-ins into (`[fleet] mcp_adopt_refuse`), besides
     /// the work profile, always refused.
     pub adopt_refused_profiles: Vec<String>,
-    /// `[fleet.lists]`: which profiles' text assistants' lists keep, and how long.
-    pub lists: crate::config::ListsCfg,
+    /// `[fleet.lists]`: whose text assistants' lists keep, and how long. `None`: it can't be read, so
+    /// no list is opened.
+    pub lists: Option<crate::config::ListsCfg>,
     /// The fleet dir holding the update policy and the machines' versions ([`update`]).
     /// `None`: the default policy, versions kept in memory only.
     pub update_dir: Option<PathBuf>,
@@ -269,7 +270,7 @@ impl Default for Settings {
             sync_dir: None,
             mcp_dir: None,
             adopt_refused_profiles: Vec::new(),
-            lists: Default::default(),
+            lists: Some(Default::default()),
             update_dir: None,
             first_turn_after: rollout::FIRST_AFTER,
             update_starter: None,
@@ -606,8 +607,9 @@ impl FleetState {
         if mcp.is_some() {
             registry.advertise(crate::fleet::proto::server_capability::MCP_BROKER);
         }
-        let lists = settings.fleet_db.as_deref().and_then(|db| {
-            lists::ListStore::open(db, settings.lists.clone())
+        let lists_in = settings.fleet_db.as_deref().zip(settings.lists.clone());
+        let lists = lists_in.and_then(|(db, cfg)| {
+            lists::ListStore::open(db, cfg)
                 .map_err(|e| {
                     tracing::warn!(error = %format!("{e:#}"), "assistants' lists are off: fleet.db");
                 })
@@ -1612,7 +1614,7 @@ impl Hosted {
                 direct: (cfg.port != 0).then(|| direct::Direct::new(cfg, &material.fingerprint)),
                 push: cfg.push.clone(),
                 adopt_refused_profiles: cfg.mcp_adopt_refuse.clone(),
-                lists: cfg.lists.clone(),
+                lists: Some(cfg.lists.clone()),
                 uploads: Some(uploads::UploadSettings::under(uploads::dir_under(
                     fleet_dir,
                 ))),
@@ -1658,9 +1660,11 @@ impl Hosted {
         self
     }
 
-    /// The config file couldn't be read: until it can, machines keep the settings they last heard.
+    /// The config file couldn't be read: until it can, machines keep the settings they last heard, and
+    /// assistants' lists stay shut, since whose text must not be kept isn't known.
     pub fn with_machines_unknown(mut self) -> Hosted {
         self.settings.machines = None;
+        self.settings.lists = None;
         self
     }
 
@@ -1889,6 +1893,8 @@ mod tests {
         assert_eq!(says(&open()).as_deref(), Some("old_days=1"));
         // Started with a file it couldn't read: it says nothing, not that there are none.
         assert_eq!(says(&open().with_machines_unknown()), None);
+        assert!(open().settings.lists.is_some());
+        assert!(open().with_machines_unknown().settings.lists.is_none());
     }
 
     #[tokio::test]
