@@ -1905,6 +1905,7 @@ async fn view_reply(
         };
         match answers::give_answers(state, &machine, session_id, (answers, images), its).await {
             Ok(true) => {
+                words::landed(state, session_id, dialog).await;
                 return Ok(Json(CommandOutcome {
                     machine,
                     result: CommandResult {
@@ -1913,7 +1914,7 @@ async fn view_reply(
                         ..CommandResult::default()
                     },
                     placement: None,
-                }))
+                }));
             }
             Ok(false) => {}
             // Unless it was their text that answered it: the machine knows.

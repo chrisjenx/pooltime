@@ -472,10 +472,18 @@ async fn a_second_call_hides_no_closing_from_its_owner() {
     assert!(!again);
     let (second, again) = note(of("two", now));
     assert!(again && second == first, "the same try");
+    // One was refused, and nobody knows of the other.
+    lists.closed(&rig.id, &first, Some(false)).unwrap();
+    lists.closed(&rig.id, &first, None).unwrap();
+    let all = lists.closings(&rig.id).unwrap();
+    assert!(
+        matches!(&all[..], [c] if !c.sure && c.why == "one"),
+        "{all:?}"
+    );
     // Whichever of them comes back first.
     for order in [[true, false], [false, true]] {
         for is in order {
-            lists.closed(&rig.id, &first, is).unwrap();
+            lists.closed(&rig.id, &first, Some(is)).unwrap();
         }
         let all = lists.closings(&rig.id).unwrap();
         assert!(
@@ -483,6 +491,8 @@ async fn a_second_call_hides_no_closing_from_its_owner() {
             "{all:?}"
         );
     }
+    lists.closed(&rig.id, &first, None).unwrap();
+    assert!(lists.closings(&rig.id).unwrap()[0].sure, "it stays sure");
     // Nor does an answer that came for it.
     lists.not_closed("w1", "t1").unwrap();
     assert_eq!(lists.closings(&rig.id).unwrap().len(), 1);
@@ -491,17 +501,22 @@ async fn a_second_call_hides_no_closing_from_its_owner() {
 /// The owner answered after a try that nobody confirmed: it was not closed.
 #[tokio::test]
 async fn an_answer_takes_an_unconfirmed_try_off_the_list() {
-    let rig = Rig::new().await;
-    rig.says(said(false, ANSWER_UNSURE));
-    rig.close("w1").await.unwrap_err();
-    assert_eq!(rig.closed().await[0]["sure"], false);
-    rig.says(said(true, ""));
     let shown = serde_json::to_value(color().question.unwrap().questions).unwrap();
-    let reply = json!({"text": "Red", "dialog": "t1", "send_id": "r-1", "shown": shown,
+    for shown in [Some(shown), None] {
+        let rig = Rig::new().await;
+        rig.says(said(false, ANSWER_UNSURE));
+        rig.close("w1").await.unwrap_err();
+        assert_eq!(rig.closed().await[0]["sure"], false);
+        rig.says(said(true, ""));
+        let mut reply = json!({"text": "Red", "dialog": "t1", "send_id": "r-1",
         "answers": [{"question": "Which color?", "picked": ["Red"]}]});
-    let (status, v) = rig.view("/sessions/w1/reply", reply).await;
-    assert_eq!(status, 200, "{v}");
-    assert_eq!(rig.closed().await, json!([]));
+        if let Some(shown) = shown {
+            reply["shown"] = shown;
+        }
+        let (status, v) = rig.view("/sessions/w1/reply", reply).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(rig.closed().await, json!([]));
+    }
 }
 
 #[tokio::test]

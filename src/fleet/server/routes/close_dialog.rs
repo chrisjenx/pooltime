@@ -306,9 +306,10 @@ async fn closes(
     let its = called(s);
     // Of one that was tried before, only that somebody answered it says that it wasn't closed then.
     let note = match ended {
-        Ended::Closed => Some(true),
-        Ended::Not if !again || why == ANSWERED => Some(false),
-        _ => None,
+        Ended::Closed => Some(Some(true)),
+        Ended::Not if !again || why == ANSWERED => Some(Some(false)),
+        Ended::Not => None,
+        Ended::Unsure => Some(None),
     };
     let mut kept = true;
     if let Some(is) = note {

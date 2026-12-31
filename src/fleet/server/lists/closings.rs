@@ -126,19 +126,23 @@ impl ListStore {
         Ok((c, false))
     }
 
-    /// What came of `c` of list `id`: it is closed, or (`false`) nothing was done for sure. One that is
+    /// What came of `c` of list `id`: it is closed, or (`Some(false)`) nothing was done for sure, or nobody
+    /// knows: then it is on the list too, also where another call for it took it off. One that is
     /// closed is on the list whatever another call for it noted meanwhile, and stays there.
-    pub fn closed(&self, id: &str, c: &Closing, is: bool) -> Result<(), ListError> {
+    pub fn closed(&self, id: &str, c: &Closing, is: Option<bool>) -> Result<(), ListError> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if is {
+        if is != Some(false) {
             // Not for a list that is gone by now.
             load(&tx, id)?;
-            let at = c.at as i64;
+            let sure = is.is_some();
+            let or = if sure { "REPLACE" } else { "IGNORE" };
             tx.execute(
-                "INSERT OR REPLACE INTO list_closings (list, session, dialog, name, asked, why, at, sure)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
-                params![id, c.session, c.dialog, c.name, c.asked, c.why, at],
+                &format!(
+                    "INSERT OR {or} INTO list_closings (list, session, dialog, name, asked, why, at, sure)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                ),
+                params![id, c.session, c.dialog, c.name, c.asked, c.why, c.at as i64, sure],
             )?;
         } else {
             tx.execute(

@@ -3512,7 +3512,8 @@ It is refused, and the dialog stays open, when
 
 It goes through the [hook that waits beside the dialog](#each-question-of-a-dialog-its-own-answer) or not at all, and what comes first counts, your
 answer or this: what you begin to pick in the seconds while it is on its way comes too late. Where nobody confirmed it, the page says that the
-assistant tried, until your answer arrives. A view or app older than this version doesn't tell the server that you began, so update them too.
+assistant tried, until you answer that dialog in `pooltime view` or the app (one typed in the session itself, or sent as plain text, leaves
+that line). A view or app older than this version doesn't tell the server that you began, so update them too.
 
 For views: `POST /fleet/v1/dialogs/begun` with `{"session": "…", "dialog": "toolu_…"}` says that you began to answer, never what.
 The machine lists `close_dialogs`, and a list has what was closed under `closed`.
