@@ -43,6 +43,14 @@ pub fn at_dialog(f: &mut Snapshot, name: &str, id: &str, text: &str, ago: u64) {
     });
 }
 
+/// It goes on: nothing is open there any more.
+fn goes_on(f: &mut Snapshot, name: &str) {
+    let i = &mut of(f, name).info;
+    (i.state, i.status) = (SessionState::Working, Some(SessionStatus::Busy));
+    (i.waiting_for, i.dialog, i.dialog_hook, i.asked) = (None, None, None, None);
+    i.prompt_hooks.clear();
+}
+
 pub fn at_prompts(f: &mut Snapshot, name: &str, ids: &[&str]) {
     let i = &mut of(f, name).info;
     (i.state, i.status) = (SessionState::Blocked, Some(SessionStatus::Waiting));
@@ -856,4 +864,64 @@ fn the_reply_fits_what_the_machine_checks() {
     };
     assert!(serde_json::to_string(&command).is_ok());
     assert!(r.send_id.len() <= 64);
+}
+
+// The row over the chat.
+
+fn row_text(chat: &chat::Chat, cols: u16) -> String {
+    let mut p = vt100::Parser::new(2.try_into().unwrap(), cols.try_into().unwrap(), 0);
+    p.process(&chat.row(cols));
+    let ground = p.screen().cell(0, cols - 1).unwrap().bgcolor();
+    assert_ne!(ground, vt100::Color::Default, "all of its width");
+    let row = p.screen().rows(0, cols).next();
+    row.unwrap().trim_end().to_owned()
+}
+
+#[test]
+fn the_chats_row_counts_what_waits_as_the_page_does() {
+    let mut f = able();
+    at_dialog(&mut f, "sale", "d1", "Which colour?", 8 * MINUTE);
+    at_prompts(&mut f, "images", &["p1"]);
+    let mut p = Page_::open(&day(), (104, 52));
+    p.app.set_snapshot(f.clone());
+    p.key(KeyCode::Char('2'));
+    p.key(KeyCode::Enter);
+    let head = p.screen();
+    let head = head.lines().next().unwrap().to_owned();
+    let s = |f: &Snapshot, n: &str| {
+        let id = format!("s-{n}");
+        let its = f.sessions.iter().find(|s| s.info.session_id == id);
+        its.unwrap().clone()
+    };
+    assert!(
+        p.app.chat(&s(&f, "cart")).is_none(),
+        "only over its own chat"
+    );
+    let mut chat = p.app.chat(&s(&f, "assistant")).unwrap();
+    let row = row_text(&chat, 104);
+    assert!(row.starts_with(" shop · the assistant's chat  "), "{row}");
+    assert!(row.ends_with("8 to answer   ← back to the list"), "{row}");
+    assert!(head.contains("8 to answer"), "{head}");
+    // What changes meanwhile.
+    goes_on(&mut f, "sale");
+    chat.came(Some(f.clone()), None);
+    assert!(row_text(&chat, 104).contains("7 to answer"));
+    let mut l = day();
+    l["rev"] = json!(6);
+    l["questions"] = json!({});
+    goes_on(&mut f, "images");
+    chat.came(Some(f), Read::of(&l, NOW).ok());
+    let row = row_text(&chat, 104);
+    assert!(!row.contains("to answer"), "{row}");
+    assert!(row.ends_with("  ← back to the list"));
+    // Where there is less room.
+    chat.came(Some(able()), Read::of(&day(), NOW).ok());
+    let narrow = [(48, "to the list"), (30, "← back"), (20, "")];
+    for (cols, end) in narrow {
+        let row = row_text(&chat, cols);
+        assert!(
+            row.contains("to answer") && row.trim_end().ends_with(end),
+            "{row}"
+        );
+    }
 }

@@ -8,6 +8,7 @@
 //! only what that has, or what is on its way there.
 
 mod asked;
+mod chat;
 mod data;
 mod draw;
 mod keys;
@@ -30,6 +31,7 @@ use crate::fleet::proto::{server_capability, FleetSession};
 use crate::fleet::retry;
 
 pub use asked::{tried_again, Asks, Reply};
+pub(super) use chat::Chat;
 pub use data::{heads, Head, NotRead, Read};
 pub(super) use draw::{layout, paint, Layout};
 pub(super) use pictures::open as open_pictures;
@@ -1129,6 +1131,12 @@ fn put_back(input: &mut Input, text: &str) {
         true => input.set(text),
         false => input.put_line(0, text),
     }
+}
+
+/// What `read` and the fleet's sessions have for the owner to answer, by its keys.
+fn questions_of(app: &App, read: &Read) -> Vec<Key> {
+    let all = data::questions(app, read);
+    all.into_iter().map(|r| r.key).collect()
 }
 
 /// The session that is opened from the page, or why it can't be.

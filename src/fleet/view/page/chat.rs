@@ -1,0 +1,175 @@
+//! The row over an assistant's chat that was opened from the list's page: the project, what waits there
+//! for the owner meanwhile, and the way back (`super::super::top_row`).
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
+
+use super::super::app::App;
+use super::super::client::Client;
+use super::super::newest::Newest;
+use super::super::ui::AMBER;
+use super::rows::ends;
+use super::{data, questions_of, Key, Page, Read};
+use crate::fleet::proto::{FleetSession, Snapshot};
+
+/// The row's own ground, as the approved picture has it.
+const GROUND: (u8, u8, u8) = (0x26, 0x30, 0x4d);
+/// The text on it: said, as the terminal's own colour may be a dark one.
+const TEXT: Color = Color::Rgb(0xe6, 0xe6, 0xe6);
+/// How often the list is asked for while its chat is open.
+const EVERY: Duration = Duration::from_secs(2);
+
+/// What the row goes by: the list's page as it was left, with what became known since.
+pub struct Chat {
+    app: App,
+    list: String,
+    /// What was answered before, and may not be there yet.
+    given: HashSet<Key>,
+    waits: usize,
+    /// The list as it was read since.
+    read: Arc<Mutex<Option<Read>>>,
+}
+
+impl App {
+    /// The row over `s`, if that is the assistant whose list's page is open.
+    pub(in crate::fleet::view) fn chat(&self, s: &FleetSession) -> Option<Chat> {
+        let page = self.lists.page.as_ref()?;
+        let read = page.read.as_ref()?;
+        if data::assistant(self, read)?.info.session_id != s.info.session_id {
+            return None;
+        }
+        let held = self.lists.held.iter().filter(|h| h.list == page.list);
+        let mut given: HashSet<Key> = held.map(|h| h.key.clone()).collect();
+        // What is over for the owner though the fleet's list still has it.
+        let all = questions_of(self, read);
+        given.extend(all.into_iter().filter(|k| !self.waits(k)));
+        let mut app = App::new(None);
+        app.snap = self.snap.clone();
+        app.lists.just = self.lists.just.clone();
+        app.lists.given = self.lists.given.clone();
+        let mut own = Page::new(page.list.clone());
+        own.read = Some(read.clone());
+        app.lists.page = Some(own);
+        let mut chat = Chat {
+            app,
+            list: page.list.clone(),
+            given,
+            waits: 0,
+            read: Arc::default(),
+        };
+        chat.count();
+        Some(chat)
+    }
+}
+
+impl Chat {
+    /// Read the list again and again, until this is dropped or stopped.
+    pub(in crate::fleet::view) fn follow(
+        &self,
+        client: Client,
+    ) -> impl std::future::Future<Output = ()> + std::marker::Send + 'static {
+        let (list, slot) = (self.list.clone(), self.read.clone());
+        let page = self.app.lists.page.as_ref();
+        let mut rev = page.and_then(|p| p.read.as_ref()).map_or(0, |r| r.rev);
+        async move {
+            loop {
+                tokio::time::sleep(EVERY).await;
+                let heads = client.lists().await.unwrap_or_default();
+                if !heads.iter().any(|h| h.id == list && h.rev > rev) {
+                    continue;
+                }
+                let Ok(got) = client.list(&list).await else {
+                    continue;
+                };
+                if let Ok(read) = Read::of(&got, crate::util::now_ms()) {
+                    rev = read.rev;
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
+                }
+            }
+        }
+    }
+
+    /// The newest list of the fleet, where one came since.
+    pub(in crate::fleet::view) fn look(&mut self, newest: &Newest) {
+        let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.came(newest.since(), read);
+    }
+
+    pub(super) fn came(&mut self, snap: Option<Snapshot>, read: Option<Read>) {
+        if snap.is_none() && read.is_none() {
+            return;
+        }
+        if let Some(mut s) = snap {
+            let away = std::mem::take(&mut s.offline_sessions);
+            s.sessions.extend(away);
+            self.app.snap = s;
+        }
+        if let (Some(read), Some(p)) = (read, &mut self.app.lists.page) {
+            p.read = Some(read);
+        }
+        self.count();
+    }
+
+    fn count(&mut self) {
+        let Some(read) = self.app.page_read() else {
+            return;
+        };
+        let all = questions_of(&self.app, read);
+        let waits = |k: &&Key| self.app.waits(k) && !self.given.contains(k);
+        self.waits = all.iter().filter(waits).count();
+    }
+
+    /// The row in `cols`, with its colours.
+    pub(in crate::fleet::view) fn row(&self, cols: u16) -> Vec<u8> {
+        let title = self.app.page_read().map_or(String::new(), Read::title);
+        let room = usize::from(cols);
+        let text = Style::new().fg(TEXT);
+        let count = match self.waits {
+            0 => String::new(),
+            n => format!("{n} to answer"),
+        };
+        let width = |parts: [&str; 4]| -> usize {
+            let all = parts.iter().map(|p| Span::raw(*p).width());
+            all.sum::<usize>() + 7
+        };
+        // What says where they are goes first, and the way back is said shorter.
+        let (whose, back) = [
+            (" · the assistant's chat", "← back to the list"),
+            ("", "← back to the list"),
+            ("", "← back"),
+        ]
+        .into_iter()
+        .find(|(whose, back)| width([&title, whose, &count, back]) <= room)
+        .unwrap_or(("", "←"));
+        let left = vec![
+            Span::raw(" "),
+            Span::styled(title, text.add_modifier(Modifier::BOLD)),
+            Span::styled(whose, text),
+        ];
+        let gap = if count.is_empty() { "" } else { "   " };
+        let right = vec![
+            Span::styled(count, Style::new().fg(AMBER)),
+            Span::raw(gap),
+            Span::styled(back, text),
+            Span::raw(" "),
+        ];
+        let (r, g, b) = GROUND;
+        let ground = format!("\x1b[0;48;2;{r};{g};{b}m");
+        let mut out = String::new();
+        for s in ends(left, right, room).spans {
+            out.push_str(&ground);
+            if s.style.add_modifier.contains(Modifier::BOLD) {
+                out.push_str("\x1b[1m");
+            }
+            if let Some(Color::Rgb(r, g, b)) = s.style.fg {
+                out.push_str(&format!("\x1b[38;2;{r};{g};{b}m"));
+            }
+            out.push_str(&s.content);
+        }
+        out.into_bytes()
+    }
+}

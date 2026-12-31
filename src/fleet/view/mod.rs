@@ -30,6 +30,7 @@ mod relink_terms;
 mod replies;
 #[cfg(test)]
 mod testterm;
+pub mod top_row;
 pub mod ui;
 pub mod upgrade;
 mod wrapped;
@@ -934,7 +935,15 @@ fn ui_turns(
         }
         answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
-            away(app, |app| attach_session(&mut term, app, &s))?;
+            let chat = app.chat(&s);
+            let reads = chat.as_ref().map(|c| rt.spawn(c.follow(client.clone())));
+            let end = away(app, |app| {
+                attach_session(&mut term, app, &s, chat.map(|c| (c, &rx.1)))
+            });
+            if let Some(r) = reads {
+                r.abort();
+            }
+            end?;
             spent = true;
             last_input = Instant::now();
         }
@@ -1613,8 +1622,17 @@ fn attach_claude<'a>(s: &'a FleetSession, m: &'a MachineInfo) -> &'a str {
         .unwrap_or("claude")
 }
 
-/// Hand the terminal to `claude attach` and take it back when that ends.
-fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::Result<()> {
+/// How often the row over an assistant's chat goes by what came in.
+const CHAT_LOOKS: Duration = Duration::from_secs(1);
+
+/// Hand the terminal to `claude attach` and take it back when that ends. With `chat`, its row stands
+/// over the session, kept by what comes in meanwhile.
+fn attach_session(
+    term: &mut Term,
+    app: &mut App,
+    s: &FleetSession,
+    chat: Option<(page::Chat, &newest::Newest)>,
+) -> anyhow::Result<()> {
     let now = Instant::now();
     // Taken here, so an open that fails below leaves nothing to go back to.
     let trail = std::mem::take(&mut app.trail);
@@ -1745,6 +1763,18 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
             done,
         })
     };
+    let top = chat.map(|(c, newest)| (std::sync::Mutex::new((c, Instant::now())), newest));
+    let row = top.as_ref().map(|(chat, newest)| {
+        move |cols: u16| {
+            let mut held = chat.lock().unwrap_or_else(|e| e.into_inner());
+            let (chat, looked) = &mut *held;
+            if looked.elapsed() >= CHAT_LOOKS {
+                *looked = Instant::now();
+                chat.look(newest);
+            }
+            chat.row(cols)
+        }
+    });
     let res = relay::attach(
         launch,
         &session,
@@ -1752,6 +1782,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         &own,
         (!local).then_some(&paste as relay::PasteImage),
         Some(line),
+        row.as_ref().map(|r| r as top_row::Line),
         Some(&mut opening),
     );
     // Seen there, and nothing of the list was on screen.

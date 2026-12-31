@@ -55,6 +55,12 @@ impl Incoming {
 }
 
 impl Newest {
+    /// The list that waits here, which stays: what came while the loop doesn't look.
+    pub fn since(&self) -> Option<Snapshot> {
+        let slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().map(|(_, s)| s.clone())
+    }
+
     /// The list that is `arrived`; `None` when a newer one, which is announced too, took its place.
     pub fn take(&self, arrived: &Arrived) -> Option<Snapshot> {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());

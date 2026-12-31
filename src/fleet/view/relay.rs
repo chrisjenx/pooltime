@@ -898,7 +898,7 @@ pub fn run_pty(
     hold: bool,
     links: Option<&Target>,
 ) -> io::Result<End> {
-    let run = spawn_pty(argv, cwd, io.size_from.and_then(winsize))?;
+    let run = spawn_pty(argv, cwd, io.size())?;
     let hold = hold.then_some(Hold {
         lead: b"",
         on_view_screen: false,
@@ -1078,10 +1078,7 @@ fn relay(
     // From here on nothing hangs the child up: should this process die first, the keeper
     // takes the PTY over and asks the child to leave.
     let mut keeper = Keeper::spawn(master.as_raw_fd(), child.id());
-    let (rows, cols) = io
-        .size_from
-        .and_then(winsize)
-        .map_or((24, 80), |w| (w.ws_row, w.ws_col));
+    let (rows, cols) = io.size().map_or((24, 80), |w| (w.ws_row, w.ws_col));
     let mut screen = vt100::Parser::new(dim(rows, 24), dim(cols, 80), 0);
     let mut notice = None;
     let mut last = Vec::new();
@@ -1446,6 +1443,20 @@ pub struct PtyIo<'a> {
     pub own: &'a [String],
     /// What sessions told their owner, for the bottom row.
     pub news: Option<super::news::Line<'a>>,
+    /// A row of the view's own over the session, which gets the rows under it.
+    pub top: Option<super::top_row::Line<'a>>,
+}
+
+impl PtyIo<'_> {
+    /// The size that the session is to have.
+    fn size(&self) -> Option<libc::winsize> {
+        let mut ws = self.size_from.and_then(winsize)?;
+        if self.top.is_some() && ws.ws_row > 1 {
+            ws.ws_ypixel -= ws.ws_ypixel / ws.ws_row;
+            ws.ws_row -= 1;
+        }
+        Some(ws)
+    }
 }
 
 /// See [`PtyIo::open`].
@@ -1632,13 +1643,14 @@ fn pump(
     let PtyIo {
         input,
         output,
-        size_from,
+        size_from: _,
         winch,
         ending,
         paste,
         open,
         own,
         news,
+        top,
     } = io;
     let mut news = news.map(super::news::Bottom::new);
     let mut buf = vec![0u8; 65536];
@@ -1659,7 +1671,10 @@ fn pump(
     let mut out = Shown::new(output, lead, links);
     out.on_view_screen = on_view_screen;
     let (rows, cols) = screen.screen().size();
-    out.resize(rows, cols);
+    out.resize(rows, cols)?;
+    if let Some(line) = top {
+        out.under(super::top_row::TopRow::new(line, rows.get(), cols.get()))?;
+    }
     let mut queries = Queries::default();
     let mut replies = Replies::new();
     let mut gate = Gate::default();
@@ -1695,16 +1710,16 @@ fn pump(
             replies.expect(now + START_REPLIES);
         }
         if nudge.restore_due(now) {
-            if let Some(ws) = size_from.and_then(winsize) {
+            if let Some(ws) = io.size() {
                 set_size(m, &ws);
             }
         }
         if winch.is_some_and(|w| w.swap(false, Ordering::Relaxed)) {
-            if let Some(ws) = size_from.and_then(winsize) {
+            if let Some(ws) = io.size() {
                 set_size(m, &ws);
                 let (rows, cols) = (dim(ws.ws_row, 24), dim(ws.ws_col, 80));
                 screen.set_size(rows, cols);
-                out.resize(rows, cols);
+                out.resize(rows, cols)?;
             }
         }
         let mut fds = [
@@ -1745,7 +1760,7 @@ fn pump(
         // While the link is down a held frame stays held: what the attach that went drew is
         // never shown half done.
         if !unlinked && reveal.tick(now, screen.screen(), &nudge) {
-            if let Some(mut ws) = size_from.and_then(winsize).filter(|w| w.ws_col > 2) {
+            if let Some(mut ws) = io.size().filter(|w| w.ws_col > 2) {
                 // Drawn at another size: narrow by a column and put it back, all inside
                 // one synchronized frame, so it redraws at ours.
                 ws.ws_col -= 1;
@@ -1862,9 +1877,25 @@ fn pump(
                 }
             }
         }
+        out.top_due(now)?;
         let hold_keys = pasting.as_ref().is_some_and(PasteNote::sending) && !unlinked;
         if fds[0].revents != 0 {
-            let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
+            let mut n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
+            if let Some(top) = out.top.as_mut().filter(|_| n > 0) {
+                let got = top.up(&buf[..n], &queries, now);
+                // Not at the opening screen, which has no such row.
+                if got.clicked && !out.waiting() {
+                    if !unlinked && !hold_keys {
+                        *last = replies.input(&got.data, now, &queries);
+                    }
+                    return Ok((End::Returned, false));
+                }
+                if got.data.is_empty() {
+                    continue;
+                }
+                n = got.data.len();
+                buf[..n].copy_from_slice(&got.data);
+            }
             if let Some(b) = news.as_mut() {
                 b.typed(&buf[..n], now);
             }
@@ -2320,7 +2351,7 @@ impl LeftWatch {
 /// ours early). Only whole escape sequences and UTF-8 characters are passed on: a read that
 /// ends inside one keeps that tail for the next, so a marker of ours always lands between
 /// two (inside one, the terminal would cut it short and print the rest as text).
-struct Shown {
+struct Shown<'a> {
     fd: RawFd,
     holding: bool,
     /// While the session is not shown yet: our frame's start and its output so far, written
@@ -2334,14 +2365,16 @@ struct Shown {
     on_view_screen: bool,
     /// Since when the child is inside a synchronized frame of its own.
     frame: Option<Instant>,
+    /// The view's own row over it.
+    top: Option<super::top_row::TopRow<'a>>,
 }
 
 /// How long a frame the child began is waited for: one that isn't ended by then never is.
 const FRAME_MAX: Duration = Duration::from_secs(1);
 
-impl Shown {
+impl<'a> Shown<'a> {
     /// `hold`: the session is not shown until the first hold ends, then after these bytes.
-    fn new(fd: RawFd, hold: Option<&[u8]>, links: Option<&Target>) -> Shown {
+    fn new(fd: RawFd, hold: Option<&[u8]>, links: Option<&Target>) -> Shown<'a> {
         Shown {
             fd,
             holding: hold.is_some(),
@@ -2351,6 +2384,34 @@ impl Shown {
             links: links.map(|t| Relink::new(t.clone(), dim(24, 24), dim(80, 80))),
             on_view_screen: false,
             frame: None,
+            top: None,
+        }
+    }
+
+    /// Show the session under `top` from now on.
+    fn under(&mut self, mut top: super::top_row::TopRow<'a>) -> io::Result<()> {
+        let begin = top.begin();
+        self.top = Some(top);
+        self.between(&begin)
+    }
+
+    /// Write `bytes` of our own between two of the session's, in whatever frame is open.
+    fn between(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self.pending.as_mut() {
+            Some(p) => p.extend_from_slice(bytes),
+            None => write_all_fd(self.fd, bytes)?,
+        }
+        Ok(())
+    }
+
+    /// Draw the row over the session again when it says something else.
+    fn top_due(&mut self, now: Instant) -> io::Result<()> {
+        if self.waiting() || self.mid_frame(now) {
+            return Ok(());
+        }
+        match self.top.as_mut().and_then(|t| t.due(now)) {
+            Some(row) => self.between(&row),
+            None => Ok(()),
         }
     }
 
@@ -2372,10 +2433,14 @@ impl Shown {
         self.links.as_ref()?.url_at(row, col)
     }
 
-    /// The terminal's size.
-    fn resize(&mut self, rows: NonZeroU16, cols: NonZeroU16) {
+    /// The session's size.
+    fn resize(&mut self, rows: NonZeroU16, cols: NonZeroU16) -> io::Result<()> {
         if let Some(r) = self.links.as_mut() {
             r.resize(rows, cols);
+        }
+        match self.top.as_mut().map(|t| t.resize(rows.get(), cols.get())) {
+            Some(row) => self.between(&row),
+            None => Ok(()),
         }
     }
 
@@ -2407,7 +2472,11 @@ impl Shown {
     /// Hold the session back again, as at the start, to be shown after `lead`: a new attach is
     /// drawing in place of one whose link went. What was held of the old one is dropped.
     fn rehold(&mut self, lead: &[u8]) {
-        self.pending = Some([SYNC_BEGIN, lead].concat());
+        let mut pending = [SYNC_BEGIN, lead].concat();
+        if let Some(t) = self.top.as_mut() {
+            pending.extend(t.begin());
+        }
+        self.pending = Some(pending);
         self.holding = true;
         self.frame = None;
         self.carry.clear();
@@ -2419,6 +2488,8 @@ impl Shown {
     /// Draw `bytes` of our own over what is on the terminal now (not into a frame held back),
     /// in a synchronized update of its own unless one of ours is open.
     fn overlay(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let moved = self.top.as_mut().map(|t| t.over(bytes));
+        let bytes = moved.as_deref().unwrap_or(bytes);
         if self.holding && self.pending.is_none() {
             write_all_fd(self.fd, bytes)
         } else {
@@ -2458,6 +2529,10 @@ impl Shown {
             strip_seqs(&self.point(&buf), &[SYNC_BEGIN, SYNC_END])
         } else {
             self.point(&buf)
+        };
+        let shown = match self.top.as_mut() {
+            Some(t) => t.down(&shown),
+            None => shown,
         };
         self.cap.term(&shown);
         if let Some(p) = self.pending.as_mut() {
@@ -2690,7 +2765,8 @@ pub fn settle_input() {
 /// Attach on the real terminal: raw mode and window-size sync around the relay, everything
 /// restored afterwards. The caller runs [`settle_input`] once it has redrawn.
 /// While the session is not shown yet, `interstitial` draws the view's opening screen. `own`:
-/// see [`PtyIo::own`].
+/// see [`PtyIo::own`]; `top`: see [`PtyIo::top`].
+#[allow(clippy::too_many_arguments)]
 pub fn attach(
     launch: Launch,
     session: &str,
@@ -2698,6 +2774,7 @@ pub fn attach(
     own: &[String],
     paste: Option<PasteImage>,
     news: Option<super::news::Line>,
+    top: Option<super::top_row::Line>,
     mut interstitial: Option<Interstitial>,
 ) -> io::Result<End> {
     // SAFETY: plain termios/sigaction calls on fd 0 with zeroed, then filled, structs.
@@ -2726,8 +2803,9 @@ pub fn attach(
         open: crate::cli::client::may_open_browser().then_some(&open_here as OpenLink),
         own,
         news,
+        top,
     };
-    let size = winsize(0);
+    let size = tty.size();
     let res = launch
         .start(size)
         .and_then(|(run, fallback)| {
@@ -2773,6 +2851,10 @@ pub fn attach(
     let mut out = io::stdout();
     // The caller redraws its own screen and ends this synchronized update.
     let _ = out.write_all(SYNC_BEGIN);
+    if top.is_some() {
+        // All of the screen scrolls again.
+        let _ = out.write_all(b"\x1b[?6l\x1b[r");
+    }
     let _ = out.write_all(b"\x1b[?1049l");
     let _ = out.write_all(RESET_MODES);
     let _ = out.flush();
@@ -2904,6 +2986,7 @@ mod tests {
             open: None,
             own: &[],
             news: None,
+            top: None,
         }
     }
 
@@ -3726,6 +3809,7 @@ mod tests {
                     open: None,
                     own: &[],
                     news: None,
+                    top: None,
                 };
                 // As the view opens a session: with an opening screen up meanwhile, a slow start
                 // doesn't end the hold.
@@ -4511,6 +4595,98 @@ mod tests {
         wait_until(|| bottom() == "own again");
         std::fs::write(&end, "").unwrap();
         joined(h).unwrap();
+    }
+
+    /// The view's own row stands over the session, which has one row less, also after a resize, and a
+    /// click on it leaves the session.
+    #[test]
+    fn a_row_of_the_views_own_stands_over_the_session() {
+        static WINCH: AtomicBool = AtomicBool::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let ws = |ws_row, ws_col| libc::winsize {
+            ws_row,
+            ws_col,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let (terminal, _slave) = open_pty(Some(ws(10, 40))).unwrap();
+        let script = format!(
+            "stty raw -echo; printf '\\033[2J\\033[H'; stty size; printf '\\033[9;1Hlowest\\033[2;1H'; \
+             trap 'printf \"\\033[2J\\033[H\"; stty size' WINCH; \
+             dd bs=1 count=9 of={} 2>/dev/null; while :; do sleep 0.1; done",
+            got.display()
+        );
+        let says = std::sync::Arc::new(std::sync::Mutex::new("2 to answer"));
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let (of, size) = (says.clone(), terminal.as_raw_fd());
+        let h = std::thread::spawn(move || {
+            let line = |cols: u16| {
+                let width = usize::from(cols);
+                format!("{:<width$}", *of.lock().unwrap()).into_bytes()
+            };
+            let io = PtyIo {
+                size_from: Some(size),
+                winch: Some(&WINCH),
+                top: Some(&line),
+                ..plain_io(i, o)
+            };
+            run_pty(&sh(&script), None, io, false, None)
+        });
+        let out = collect(output.r);
+        let rows = |tall: u16| {
+            let mut p = vt100::Parser::new(dim(tall, 24), dim(40, 80), 0);
+            p.process(&out.lock().unwrap());
+            let all = p.screen().rows(0, 40);
+            all.map(|r| r.trim_end().to_owned()).collect::<Vec<_>>()
+        };
+        wait_until(|| rows(10)[9] == "lowest");
+        assert_eq!(rows(10)[..2], ["2 to answer", "9 40"]);
+        *says.lock().unwrap() = "3 to answer";
+        wait_until(|| rows(10)[0] == "3 to answer");
+        assert_eq!(rows(10)[1], "9 40");
+        // The mouse, a row further up for the session.
+        write_all_fd(input.w.as_raw_fd(), b"\x1b[<0;3;4M").unwrap();
+        wait_until(|| std::fs::read(&got).is_ok_and(|g| g == b"\x1b[<0;3;3M"));
+        set_size(terminal.as_raw_fd(), &ws(14, 40));
+        WINCH.store(true, Ordering::Relaxed);
+        wait_until(|| rows(14)[1] == "13 40");
+        assert_eq!(rows(14)[0], "3 to answer");
+        write_all_fd(input.w.as_raw_fd(), b"\x1b[<0;30;1M").unwrap();
+        assert_eq!(joined(h).unwrap(), End::Returned);
+    }
+
+    /// Held back at first it comes with the session, and once more with an attach got back.
+    #[test]
+    fn the_views_row_comes_with_the_session() {
+        let out = pipe();
+        let line = |_: u16| b"the row".to_vec();
+        let mut s = Shown::new(out.w.as_raw_fd(), Some(b"\x1b[?25h"), None);
+        s.under(super::super::top_row::TopRow::new(&line, 5, 20))
+            .unwrap();
+        s.pass(b"\x1b[2J\x1b[Hsession").unwrap();
+        s.top_due(Instant::now()).unwrap();
+        s.end_unless(None).unwrap();
+        s.rehold(&[RESET_MODES, REATTACH_LEAD].concat());
+        s.pass(b"\x1b[Hagain").unwrap();
+        s.end_unless(None).unwrap();
+        s.overlay(&bottom_line("ours", 5, 20)).unwrap();
+        let got = collect(out.r);
+        drop(out.w);
+        let rows = |n: usize| {
+            let all = got.lock().unwrap().clone();
+            let ends = all.windows(SYNC_END.len()).enumerate();
+            let ends = ends.filter(|(_, w)| *w == SYNC_END).map(|(i, _)| i);
+            let mut p = vt100::Parser::new(dim(6, 6), dim(20, 20), 0);
+            p.process(&all[..ends.clone().nth(n)?]);
+            let all = p.screen().rows(0, 20);
+            Some(all.map(|r| r.trim().to_owned()).collect::<Vec<_>>())
+        };
+        wait_until(|| rows(2).is_some());
+        assert_eq!(rows(0).unwrap()[..2], ["the row", "session"]);
+        assert_eq!(rows(1).unwrap()[..2], ["the row", "again"]);
+        assert_eq!(rows(2).unwrap()[5], "ours");
     }
 
     /// Nothing is drawn into a frame of the session's that came in part.
