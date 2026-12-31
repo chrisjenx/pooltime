@@ -13,11 +13,11 @@ const LINES = [
 
 const NEXT = [{ p: [{ t: '' }, { t: 'Yes' }], press: { answer: 'Q2: 1', key: '1' } }]
 
-const start = async ($: any, on: any, next = false) => {
+const start = async ($: any, on: any, next = false, run?: any) => {
   const sent: string[] = []
   on('env.get', () => ({ value: '/x' }))
   let pressed = false
-  on('process.run', (_: any, e: any) => ((pressed ||= next && e.argv.includes('press')), { value: { exitCode: 0, stdout: JSON.stringify(pressed ? NEXT : LINES), stderr: '' } }))
+  on('process.run', (_: any, e: any) => run ? run(e) : ((pressed ||= next && e.argv.includes('press')), { value: { exitCode: 0, stdout: JSON.stringify(pressed ? NEXT : LINES), stderr: '' } }))
   on('clock.every', () => ({ value: {} }))
   on('command.register', () => ({ value: { command: 'pane' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -71,6 +71,54 @@ test('a question that has just come up is not answered by a press meant for the 
   await wait(400)
   await ui.press({ key: 'Q2: 1' })
   expect(sent).toEqual(['Q1: 1', 'Q2: 1'])
+})
+
+// `asks` on a machine that is busy with other things: what a press runs takes a while, and until then its row stands there as before.
+const slow = async ($: any, on: any) => {
+  on('clock.after', () => ({ value: {} }))
+  const two = [...LINES, ...NEXT.map(l => ({ ...l, press: { answer: 'Q2: 1' } }))]
+  let lines: any[] = two
+  const ran: string[] = [], waits: (() => void)[] = []
+  const { sent, ui } = await start($, on, false, async (e: any) => {
+    if (e.argv.includes('press')) {
+      ran.push(e.argv[e.argv.length - 1])
+      await new Promise<void>(r => waits.push(r))
+      lines = lines.filter(l => !l.press.answer.startsWith(ran[ran.length - 1]!.split(':')[0]!))
+    }
+    return { value: { exitCode: 0, stdout: JSON.stringify(lines), stderr: '' } }
+  })
+  await ui.press({ key: 'Q1: 1' }) // in use from here on
+  await wait(1600)
+  return { sent, ui, ran, done: () => waits.splice(0).forEach(r => r()) }
+}
+
+test('an answer that is on its way says so and takes no second press, however long that is', async ($, on) => {
+  const { sent, ui, ran, done } = await slow($, on)
+  const first = ui.press({ key: 'Q1: 1' })
+  await wait(100)
+  const says = JSON.stringify(await $.ui.render(PANE)) // `find` waits until the press is over
+  for (const key of ['Q1: 1', 'Q1: 2']) {
+    await wait(400)
+    await Promise.race([ui.press({ key }), wait(100)])
+  }
+  done()
+  await first
+  expect(ran).toEqual(['Q1: 1'])
+  expect(says).toContain('Open it  ✓ answered')
+  expect(sent).toEqual(['Q1: 1'])
+  expect(await ui.find({ type: 'Text', text: /answered/ })).toBe(undefined)
+})
+
+test('another question can be answered while the answer to the first is on its way', async ($, on) => {
+  const { sent, ui, ran, done } = await slow($, on)
+  const first = ui.press({ key: 'Q1: 1' })
+  await wait(400)
+  const other = ui.press({ key: 'Q2: 1' })
+  await wait(100)
+  expect(ran).toEqual(['Q1: 1', 'Q2: 1'])
+  done()
+  await Promise.all([first, other])
+  expect(sent.sort()).toEqual(['Q1: 1', 'Q2: 1'])
 })
 
 // A list that behaves as `asks` does: two questions, Q1 open by itself.

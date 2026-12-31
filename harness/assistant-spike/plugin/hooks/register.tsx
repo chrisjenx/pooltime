@@ -19,6 +19,14 @@ let used = 0
 let sent = 0
 let focused = false
 let marked = { answer: '', at: 0 }
+// Answers on their way, by their question. On a busy machine that takes many seconds, and until the list is drawn anew their rows still stand
+// there: they say so, and take no second press. One that never gets there is let go of after a while.
+const ON_ITS_WAY = 60_000
+const going = new Map<string, { answer: string; at: number }>()
+const onTheirWay = () => {
+  for (const [q, x] of going) if (Date.now() - x.at > ON_ITS_WAY) going.delete(q)
+  return [...going.values()].map(x => x.answer)
+}
 let changed = 0 // when what can be pressed was last another
 let ring = '' // the choice they are at
 let room = 0 // the rows the pane has now
@@ -126,7 +134,9 @@ const load = async ($: EngineInterface) => {
       stops = reach(was.lines).stops
       if (JSON.stringify(was.opened) !== JSON.stringify(opened)) return was
       if (stops.join('\n') !== next.join('\n')) changed = Date.now()
-      return JSON.stringify(was.lines) === JSON.stringify(lines) && was.marked === marked.answer ? was : { ...was, lines, marked: marked.answer }
+      const sent = onTheirWay()
+      const same = JSON.stringify(was.lines) === JSON.stringify(lines) && was.marked === marked.answer && (was.sent ?? []).join('\n') === sent.join('\n')
+      return same ? was : { ...was, lines, marked: marked.answer, sent }
     })
     const now = reach((await read($, shown)).lines).stops
     if (now.join('\n') !== stops.join('\n')) await stay($, stops, now)
@@ -337,11 +347,23 @@ export const register: Register = on => {
         await $.prompt.fill({ text: what.fill + draft.replace(/^Q\d+: /, '') })
       }
       else if (what.answer ?? what.submit) {
+        const { lines } = await read($, shown)
+        const over = what.answer && about(what.answer)
+        if (over && (onTheirWay().some(x => about(x) === over) || !lines.some(l => l.press?.answer === what.answer))) return // answered by the press before
         const meant = means((what.answer ?? what.submit)!)
         if (meant === 'nothing') return
-        await update($, shown, was => ({ ...was, marked: marked.answer }))
+        const mine = { answer: what.answer ?? '', at: Date.now() }
+        if (over && meant === 'answer') going.set(over, mine)
+        await update($, shown, was => ({ ...was, marked: marked.answer, sent: onTheirWay() }))
         if (meant === 'mark') return
-        if (what.answer) await answered($, what.answer)
+        if (what.answer) {
+          try {
+            await answered($, what.answer)
+          } finally {
+            if (over && going.get(over) === mine) going.delete(over)
+            await update($, shown, was => ({ ...was, sent: onTheirWay() }))
+          }
+        }
         if (what.answer && focused) void toStart($)
         await $.prompt.submit({ text: (what.answer ?? what.submit)!, asUser: true })
       }
@@ -358,6 +380,7 @@ export const register: Register = on => {
             </Text>
           ))
           if (now.marked && now.marked === (what?.answer ?? what?.submit)) pieces.splice(2, pieces.length, <Text color="warning">{'  ◂ press again'}</Text>)
+          else if (what?.answer && now.sent?.includes(what.answer)) pieces.splice(2, pieces.length, <Text color="success">{'  ✓ answered'}</Text>)
           if (!line.p.length) return <Text> </Text>
           if (what?.link)
             return (

@@ -2,6 +2,7 @@ import json, os, re, subprocess, sys, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOOKS = os.path.join(HERE, "..", "plugin", "hooks")
+ASKS = os.path.join(HERE, "..", "plugin", "bin", "asks")
 sys.path[:0] = [HOOKS, os.path.join(HERE, "..", "plugin", "lib")]
 import guard, hear, stop  # noqa: E402
 from store import ONE_JOB, Refused, Store, same_answer  # noqa: E402
@@ -480,6 +481,44 @@ class Hooks(unittest.TestCase):
         asked[0]["answered_at"] -= 900
         self.s.write("questions.json", asked)
         self.assertEqual(self.s.ask("Where does it run?", ["Here", "There"], who="check", key="c3:toolu_1:0"), ("Q3", False))
+
+    def test_the_first_of_two_questions_is_answered_by_one_press_also_beside_one_that_takes_several_picks(self):
+        """A dialog as Claude Code asks it: one question with a single choice, one that takes several, with the assistant's picks and pictures on both."""
+        self.s.write("settings.json", {"title": "shop", "answers": True})
+        shown = {"about_it": {"wrote": "", "items": [{"path": "/x/bar.png"}]}}
+        for n, (text, options) in enumerate((("Top bar: which one?", ["Same height (Recommended)", "Taller", "As it is"]), ("Which of these too?", ["Joined choices", "Red buttons"]))):
+            self.s.ask(text, options, who="shop: screens", key=f"abc:toolu_1:{n}", more={**shown, "stuck": False, "there": False})
+        env = {**os.environ, "ASKS_DIR": self.s.dir}
+        run = lambda *args: subprocess.run([ASKS, *args], env=env, capture_output=True, text=True, check=True).stdout  # noqa: E731
+        run("pick", "Q1", "1", "--why", "calm")
+        run("pick", "Q2", "1,2", "--why", "both fit")
+        rows = lambda: json.loads(run("pane", "78x45"))  # noqa: E731
+        takes = lambda: [r["press"]["answer"] for r in rows() if r.get("press", {}).get("answer")]  # noqa: E731
+        self.assertIn("Q1: 1", takes())
+        run("press", "Q1: 1")
+        self.assertFalse([a for a in takes() if a.startswith("Q1:")])  # before the assistant has heard it
+        self.assertIn("kept in the list", hear.hear("Q1: 1", self.s))
+        kept = self.s.read("questions.json", [])[0]
+        self.assertTrue(kept["open"] and kept["pressed"] and kept["held"])
+        seen = "\n".join("".join(p["t"] for p in r["p"]) for r in rows())
+        self.assertIn("1 question waiting for your answer", seen)
+        self.assertIn("1 answered, kept until the rest", seen)
+        self.assertFalse([a for a in takes() if a.startswith("Q1:")])
+        short = run("show", "--short")
+        self.assertIn("**1 question for you.**", short)
+        self.assertNotIn("- Q1 ", short)
+        self.assertIn("1 answered, waiting for the rest of what that session asks", " ".join(short.split()))
+        self.assertIn("Q1 answered by the owner, kept until", run("show"))
+        for again in ("Q1: 1", "Q1: 1", "Q1: Same height (Recommended)"):  # presses that were on their way already
+            told = hear.hear(again, self.s)
+            self.assertIn("Do nothing for it", told)
+            self.assertNotIn("fleet_answer", told)
+        self.assertEqual(self.s.messages(), [])
+        self.assertIn("kept in the list", hear.hear("Q1: 2", self.s))  # another answer still changes it
+        self.assertEqual(self.s.held()[0]["held"], "Taller")
+        told = hear.hear("Q2: 1", self.s)
+        self.assertIn('"picked": ["Taller"]', told)
+        self.assertIn('"picked": ["Joined choices"]', told)
 
     def test_number_answers_the_top_question(self):
         self.s.ask("From a worker?", ["x"], who="cart", key="k")
