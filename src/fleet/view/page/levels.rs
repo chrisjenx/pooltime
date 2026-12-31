@@ -143,6 +143,13 @@ impl Page {
         Some(Spot::Level(a, its.get(n.checked_sub(1)?)?.level))
     }
 
+    /// Whether decision `n` is only announced.
+    pub(super) fn announced(&self, n: u64) -> bool {
+        let read = self.read.as_ref();
+        let d = read.and_then(|r| r.whole.decisions.get(&n));
+        d.is_some_and(|d| d.not_before.is_some() && d.gone_at.is_none())
+    }
+
     fn set(&mut self, what: String, body: Value, not: &'static str, now: Instant) -> Action {
         self.words.failed = None;
         self.note("on its way…", now);
@@ -163,7 +170,7 @@ impl Page {
     }
 
     /// Close "What it decides", as it was before.
-    pub(super) fn from_behind(&mut self) {
+    pub(super) fn leave_behind(&mut self) {
         if let Some(b) = self.behind.take() {
             self.open = b.open;
             self.undoing = None;

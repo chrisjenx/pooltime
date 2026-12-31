@@ -1736,6 +1736,14 @@ pub fn head(app: &App, page: &Page, width: usize, at: u64) -> Line<'static> {
             right.push(Span::styled(format!("{dot}{n} change{of}"), amber));
         }
     }
+    // Wherever the page is scrolled to: it is done unless they say no.
+    let coming = read.whole.decisions.values().filter(|d| d.waits(at));
+    let coming = coming.count();
+    if coming > 0 {
+        let dot = if right.is_empty() { "" } else { " · " };
+        let text = format!("{dot}{coming} can't be undone");
+        right.push(Span::styled(text, Style::new().fg(AMBER)));
+    }
     if work > 0 && width >= NARROW {
         let dot = if right.is_empty() { "" } else { " · " };
         right.push(Span::styled(format!("{dot}{work} in work"), grey()));

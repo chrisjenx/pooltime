@@ -42,8 +42,8 @@ pub(super) fn change() -> Value {
 
 pub(super) fn rule_change() -> Value {
     json!({
-        "what": {"kind": "rule", "area": "merge", "level": "ask",
-            "today": "A newer library it asks you about.",
+        "what": {"kind": "rule", "area": "merge", "level": "some",
+            "today": "It merges fixes. A newer library it asks you about.",
             "text": "a newer version of a library is a fix"},
         "counted": {"answers": 6, "plain": 6, "others": 2},
         "examples": [
@@ -144,7 +144,7 @@ fn a_yes_takes_a_press_and_goes_after_ten_seconds() {
     let (mut p, _) = proposed((104, 40));
     p.key(KeyCode::Enter);
     p.has("╭─ What it decides: Releases ─");
-    p.has("11 of your last 12 answers about this were a plain yes. For example:");
+    p.has("11 of 12 times you said yes to it and changed nothing. For example:");
     // `enter` alone does nothing, nor does one that comes too soon.
     p.key(KeyCode::Enter);
     p.quick(KeyCode::Enter);
@@ -156,7 +156,7 @@ fn a_yes_takes_a_press_and_goes_after_ten_seconds() {
     assert!(p.app.lists.held.is_empty());
     p.has("not sent: enter again");
     p.key(KeyCode::Enter);
-    p.has("in 10s, on your yes");
+    p.has("starts in 10s, on your yes");
     p.hasnt("Changed");
     // A stray `enter` on it takes nothing back.
     p.quick(KeyCode::Enter);
@@ -399,7 +399,7 @@ fn undoing_says_first_what_it_takes() {
     p.key(KeyCode::Enter);
     let s = p.screen().split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        s.contains("Undo it? #251 is taken out again by a pull request."),
+        s.contains("To undo it: #251 is taken out again by a pull request."),
         "{s}"
     );
     assert!(s.contains("Merging goes to “ask me”."), "{s}");
@@ -437,9 +437,10 @@ fn what_cannot_be_undone_is_said_openly_with_a_no() {
     let mut p = open(&l, less(&["Q7"]).1, (104, 40));
     p.has("! Delete the 340 test orders");
     p.has("in 23h unless you say no");
+    p.has("1 to answer · 1 can't be undone");
     at(&mut p, Spot::Decision(9));
     p.key(KeyCode::Enter);
-    p.quick(KeyCode::Down);
+    p.key(KeyCode::Char('1'));
     let (what, _) = set(p.key(KeyCode::Enter));
     assert_eq!(what, "decisions/D9/undo");
 }

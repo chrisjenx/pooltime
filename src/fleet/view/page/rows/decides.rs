@@ -39,18 +39,6 @@ fn fill(mut spans: Vec<Span<'static>>, to: usize) -> Vec<Span<'static>> {
     spans
 }
 
-/// `after 1 minute`
-fn after(ms: u64) -> String {
-    let (n, of) = match ms / 60_000 {
-        0 => return "at once".into(),
-        m @ 1..=59 => (m, "minute"),
-        m @ 60..=1439 => (m / 60, "hour"),
-        m => (m / 1440, "day"),
-    };
-    let s = if n == 1 { "" } else { "s" };
-    format!("after {n} {of}{s}")
-}
-
 /// What a change is called.
 fn name(c: &Change) -> String {
     match &c.what {
@@ -96,7 +84,11 @@ impl Builder<'_> {
     fn closed_change(&mut self, key: &Key, c: &Change) {
         let spot = Spot::Question(key.clone());
         let mut left = self.sign(&spot, "⇄", Style::new().fg(AMBER));
-        let title = format!("What it decides: {}", name(c));
+        // Where there is little room, both levels say what it is about.
+        let title = match self.width < NARROW {
+            true => name(c),
+            false => format!("What it decides: {}", name(c)),
+        };
         left.push(Span::styled(title, self.style(&spot, Style::new())));
         left.push(Span::raw("   "));
         match &c.what {
@@ -224,22 +216,19 @@ impl Builder<'_> {
         let first = self.out.len();
         if let Some(n) = c.counted {
             let mut text = format!(
-                "{} of your last {} answers about this were a plain yes",
+                "{} of {} times you said yes to it and changed nothing.",
                 n.plain, n.answers
             );
             if n.others > 0 {
+                let area = area.name();
                 text += &format!(
-                    ". It left out {} other{} in {}",
-                    n.others,
-                    if n.others == 1 { "" } else { "s" },
-                    area.name()
+                    " It says {} more in {area} are about other things.",
+                    n.others
                 );
             }
-            text += if c.examples.is_empty() {
-                "."
-            } else {
-                ". For example:"
-            };
+            if !c.examples.is_empty() {
+                text += " For example:";
+            }
             self.text(&text, label, Style::new(), Some(head.clone()));
         }
         self.examples(c, label, head);
@@ -288,7 +277,7 @@ impl Builder<'_> {
     /// Answers of theirs, each with what would have happened instead: in columns where they fit.
     fn examples(&mut self, c: &Change, indent: usize, head: &Spot) {
         let of = |e: &crate::fleet::list::levels::Example| {
-            let said = format!("you: {}, {}", plain(&e.said), after(e.after));
+            let said = format!("you: {}", plain(&e.said));
             [format!("“{}”", plain(&e.text)), said, plain(&e.would)]
         };
         let all: Vec<_> = c.examples.iter().map(of).collect();
@@ -298,8 +287,14 @@ impl Builder<'_> {
         for [text, said, would] in all {
             if !fits {
                 self.text(&text, indent, Style::new(), Some(head.clone()));
-                self.text(&said, indent + 2, Style::new(), Some(head.clone()));
-                self.text(&would, indent + 2, bold(), Some(head.clone()));
+                let lead = format!("{}{said} → ", " ".repeat(indent + 2));
+                if lead.width() + would.width() <= self.width {
+                    let line = vec![Span::raw(lead), Span::styled(would, bold())];
+                    self.push(line, Some(head.clone()));
+                } else {
+                    self.text(&said, indent + 2, Style::new(), Some(head.clone()));
+                    self.text(&would, indent + 2, bold(), Some(head.clone()));
+                }
                 continue;
             }
             let line = fill(
@@ -332,7 +327,7 @@ impl Builder<'_> {
             }
             Some(HeldState::Holding) => {
                 let left = held.map_or(0, |h| h.left(self.now));
-                format!("in {left}s, on your yes")
+                format!("starts in {left}s, on your yes")
             }
             Some(HeldState::Waiting) if self.app.can_change(&Key::Change(n)) => {
                 "not yet: the server doesn't answer".into()
@@ -420,9 +415,9 @@ impl Builder<'_> {
         let right = vec![Span::styled(when, Style::new().fg(AMBER))];
         self.push(ends(left, right, self.width), Some(spot));
         if self.page.open == Some(Open::Decision(n)) {
-            let text = format!("{}. It can't be undone.", plain(&d.why));
+            let text = format!("Why: {}. It can't be undone.", plain(&d.why));
             self.text(&text, 5, Style::new(), None);
-            self.deed(Spot::UndoYes(n), "Say no: it won't be done".into(), "");
+            self.deed(Spot::UndoYes(n), "1 No, don't do it".into(), "");
         }
     }
 
@@ -493,12 +488,6 @@ impl Builder<'_> {
     fn decision(&mut self, n: u64, d: &Decision, area: Option<Area>) {
         let spot = Spot::Decision(n);
         let indent = if area.is_some() { 5 } else { 3 };
-        let col = self
-            .column()
-            .max(self.width / 2 * usize::from(area.is_some()));
-        let what = cut(&plain(&d.what), col.saturating_sub(indent + 2));
-        let what = Span::styled(what, self.style(&spot, Style::new()));
-        let mut left = fill(vec![self.lead(&spot, indent - 3, indent), what], col);
         let cost = d.cost.as_ref().map_or(String::new(), |c| format!(", {c}"));
         let says = match (d.undone_at, area) {
             (Some(_), _) => "you undid it".to_owned(),
@@ -506,23 +495,41 @@ impl Builder<'_> {
             (None, None) if d.areas.keys().all(|a| *a == Area::Cleanup) => plain(&d.why),
             (None, None) => format!("{}, {}{cost}", plain(&d.why), self.by(d)),
         };
-        left.push(Span::styled(says, grey()));
-        let line = ends(left, self.who("", d.gone_at), self.width);
-        self.push(line, Some(spot.clone()));
-        if self.page.open != Some(Open::Decision(n)) {
+        let what = plain(&d.what);
+        let right = self.who("", d.gone_at);
+        let col = match says.is_empty() {
+            true => self.width.saturating_sub(width(&right)),
+            false => self.column(),
+        };
+        let short = cut(&what, col.saturating_sub(indent + 2));
+        let cut_off = short != what;
+        let whole = !cut_off && col + says.width() + width(&right) + 2 <= self.width;
+        let short = Span::styled(short, self.style(&spot, Style::new()));
+        let left = fill(vec![self.lead(&spot, indent - 3, indent), short], col);
+        let open = self.page.open == Some(Open::Decision(n));
+        let more = !whole && area.is_none();
+        // Open, it stands under the row, all of it.
+        let beside = if open && more {
+            String::new()
+        } else {
+            says.clone()
+        };
+        let left = [left, vec![Span::styled(beside, grey())]].concat();
+        self.push(ends(left, right, self.width), Some(spot.clone()));
+        if !open {
             return;
         }
         let deep = indent + 2;
-        let all = match area {
-            Some(_) => format!("{}: {}", plain(&d.what), plain(&d.why)),
-            None => format!(
-                "{}: {}, {}{cost}",
-                plain(&d.what),
-                plain(&d.why),
-                self.by(d)
-            ),
-        };
-        self.text(&all, deep, grey(), Some(spot));
+        if area.is_some() {
+            let why = format!("Why: {}", plain(&d.why));
+            self.text(&why, deep, grey(), Some(spot));
+        } else if more {
+            let all = match cut_off {
+                true => format!("{what}: {says}"),
+                false => says,
+            };
+            self.text(&all, deep, grey(), Some(spot));
+        }
         if self.page.undoing == Some(n) {
             return self.undoing(n, d, deep);
         }
@@ -542,7 +549,7 @@ impl Builder<'_> {
 
     fn undoing(&mut self, n: u64, d: &Decision, indent: usize) {
         let takes = plain(d.undo.as_deref().unwrap_or_default());
-        let mut text = format!("Undo it? {}.", takes.trim_end_matches('.'));
+        let mut text = format!("To undo it: {}.", takes.trim_end_matches('.'));
         let lower = d
             .areas
             .iter()
@@ -646,7 +653,13 @@ impl Builder<'_> {
         });
         let brief = format!("{brief}{}", since.unwrap_or_default());
         let its = data::decided(self.read, self.at.saturating_sub(MONTH), Some(a));
-        let left = [left, vec![Span::styled(brief, grey())]].concat();
+        let brief = if self.width < NARROW {
+            String::new()
+        } else {
+            brief
+        };
+        let brief = Span::styled(brief, grey());
+        let left = [left, vec![brief]].concat();
         let count = vec![Span::styled(its.len().to_string(), grey())];
         self.push(ends(left, count, self.width), Some(spot));
         if open {
@@ -660,6 +673,7 @@ impl Builder<'_> {
     fn within(&mut self, a: Area, its: &[(u64, &Decision)]) {
         if self.page.open == Some(Open::Levels(a)) {
             self.levels(a);
+            self.gap();
         } else {
             self.deed(Spot::Levels(a), "Change the level…".into(), "");
         }

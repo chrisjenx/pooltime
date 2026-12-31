@@ -159,8 +159,10 @@ fn levels_shots(s: &mut Shots) {
     let key = Key::Change(1);
     for (w, h, tag) in [(104, 36, ""), (80, 24, "-80"), (56, 24, "-narrow")] {
         let mut l = shop(&["Q2", "Q7"]);
-        l["changes"]["C1"] = change();
         decided(&mut l);
+        l["changes"]["C1"] = change();
+        l["about"]["moves"] = json!([]);
+        l["decisions"].as_object_mut().unwrap().remove("D1");
         let fleet = less(&["Q2", "Q7"]).1;
         let mut p = open(&l, fleet.clone(), (w, h));
         p.quick(KeyCode::Esc);
@@ -185,6 +187,8 @@ fn levels_shots(s: &mut Shots) {
         s.take(&format!("12{tag}"), "Right after", &mut p);
 
         let mut l = shop(&[]);
+        l["about"]["moves"] = json!([
+            {"area": "merge", "from": "ask", "to": "some", "at": NOW - 28 * DAY, "by": "owner"}]);
         l["changes"]["C1"] = rule_change();
         let mut p = open(&l, fleet.clone(), (w, h));
         at(&mut p, Spot::Question(key.clone()));
@@ -203,6 +207,15 @@ fn levels_shots(s: &mut Shots) {
         p.quick(KeyCode::Down);
         p.key(KeyCode::Enter);
         s.take(&format!("12{tag}"), "Undo it…", &mut p);
+        let mut undone = l.clone();
+        undone["decisions"]["D1"]["undone_at"] = json!(NOW - HOUR);
+        undone["about"]["moves"][1] = json!({"area": "release", "from": "some", "to": "ask",
+            "at": NOW - HOUR, "by": "undone", "decision": 1});
+        s.take(
+            &format!("12{tag}"),
+            "By itself it only ever goes back to asking",
+            &mut open(&undone, fleet.clone(), (w, h)),
+        );
 
         let mut p = open(&l, fleet.clone(), (w, h));
         at(&mut p, Spot::Decides);

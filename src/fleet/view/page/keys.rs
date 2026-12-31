@@ -260,7 +260,13 @@ impl Page {
             Spot::Read(..) => vec!["↓ for the rest of it".into(), chat],
             Spot::Back(_) => vec!["enter to take it back".into(), chat],
             Spot::Levels(_) => vec![say("enter to see the levels", "enter: levels"), chat],
-            Spot::Level(_, l) => vec![format!("enter to set it to “{}”", l.name())],
+            Spot::Level(a, l) => {
+                let is = self.read.as_ref().is_some_and(|r| r.whole.level(*a) == *l);
+                vec![match is {
+                    true => "enter to leave it as it is".to_owned(),
+                    false => format!("enter to set it to “{}”", l.name()),
+                }]
+            }
             Spot::EndRule(_) => vec!["enter to remove it".into(), chat],
             Spot::Undo(_) => vec![
                 say("enter to see what that takes", "enter: what it takes"),
@@ -268,7 +274,7 @@ impl Page {
             ],
             Spot::UndoYes(n) if self.undoing == Some(*n) => vec!["enter to undo it".into()],
             Spot::UndoYes(_) => vec!["enter to say no".into(), chat],
-            Spot::UndoNo(_) => vec!["enter to keep it".into()],
+            Spot::UndoNo(_) => vec!["1 to undo it, enter to keep it".into()],
             Spot::Again(..) => vec!["enter to be asked again".into(), chat],
             Spot::Question(k) if !app.waits(k) => match app.can_change(k) {
                 true => vec![say("enter to change your answer", "enter: change"), chat],
@@ -293,6 +299,13 @@ impl Page {
             Spot::DropYes(_) => vec!["enter to drop it".into()],
             Spot::DropNo(_) => vec!["enter to keep it".into()],
             Spot::Nowhere => vec!["↑↓ to choose".into(), chat],
+            Spot::Decision(n) if self.open == Some(Open::Decision(*n)) => {
+                let says = match self.announced(*n) {
+                    true => "1, then enter, to say no",
+                    false => "↓ for what you can do",
+                };
+                vec![says.into(), chat]
+            }
             Spot::Question(_)
             | Spot::Request(_)
             | Spot::Fold(_)
@@ -467,8 +480,12 @@ impl Page {
                 _ => None,
             };
         }
-        if let Some(Open::Levels(_)) = self.open {
-            return self.nth_level(n);
+        match self.open {
+            Some(Open::Levels(_)) => return self.nth_level(n),
+            Some(Open::Decision(d)) if n == 1 && self.announced(d) => {
+                return Some(Spot::UndoYes(d))
+            }
+            _ => {}
         }
         // No number answers a prompt.
         let key = self
@@ -737,7 +754,7 @@ impl App {
                 match p.find.is_some() {
                     true => p.found_nothing(),
                     false => {
-                        p.from_behind();
+                        p.leave_behind();
                         p.find = Some(Input::default());
                         p.found_from = std::mem::replace(&mut p.at, Spot::Nowhere);
                     }
@@ -910,7 +927,7 @@ impl App {
             None => match p.behind.as_mut().map(|b| b.area.take()) {
                 Some(Some(a)) => p.at = Spot::Area(a),
                 Some(None) => {
-                    p.from_behind();
+                    p.leave_behind();
                     self.page_sync();
                 }
                 None => self.leave_page(),
