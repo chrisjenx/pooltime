@@ -359,7 +359,7 @@ impl Sandbox {
         let host = root.join("host");
         host_tools(&host);
         for (name, body) in STUBS {
-            crate::test_scripts::script(&stubs.join(name), &format!("#!/bin/sh\n{body}\n"));
+            crate::test_scripts::script(&stubs.join(name), format!("#!/bin/sh\n{body}\n"));
         }
         std::fs::write(home.join(".fake/pooltime-stub"), POOLTIME_STUB).unwrap();
         crate::test_scripts::launcher(&home.join(".fake/launcher"), "/bin/sh");
@@ -662,7 +662,7 @@ fn a_one_liner_that_cannot_fetch_fails_saying_why() {
         // A real curl prints its `curl: (22) …` line only without -s (or with -S).
         crate::test_scripts::script(
             &curl,
-            &format!(
+            format!(
                 "#!/bin/sh
 case \"$1\" in *s*) ;; *) echo 'curl: ({code}) failed' >&2 ;; esac\nexit {code}\n"
             ),

@@ -174,6 +174,7 @@ impl Home {
     /// `SSH_TTY` or `DISPLAY`), the temp homes, and never a browser.
     fn env(&self, c: &mut Command) {
         c.env_clear()
+            .envs(crate::support::procs::light())
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("TMPDIR", std::env::temp_dir())
             .env("HOME", self.dir.path())

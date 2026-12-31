@@ -220,6 +220,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn spawn_retries_a_busy_executable() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("prog");
         let mut f = std::fs::File::create(&p).unwrap();
