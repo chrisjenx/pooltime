@@ -142,6 +142,12 @@ impl Machine {
         writeln!(f, "[{}] [bg] bg {what}", at.unwrap().format(form).unwrap()).unwrap();
     }
 
+    /// Claude Code's service starts it, and takes over what it had left.
+    fn took(&self, job: &str) {
+        self.logged(&format!("claimed-spare {job} (fleet)"));
+        let _ = std::fs::remove_file(self.job_dir(job).join("adopt.json"));
+    }
+
     /// Claude Code's service ends its process after an idle hour.
     fn retired(&self, job: &str) {
         self.logged(&format!("retire {job}: settled, idle 60m"));
@@ -610,7 +616,7 @@ async fn one_put_to_sleep_goes_on_once_when_its_command_ends() {
     assert_eq!(restart.result(now_ms()), None);
 
     // It goes on, is done, and sleeps for good.
-    m.logged(&format!("claimed-spare {job} (fleet)"));
+    m.took(job);
     m.talked(job, &[(now_ms() + 1, answered("done"))]);
     m.job(
         job,
@@ -660,7 +666,7 @@ async fn what_was_stopped_or_had_finished_stays_asleep() {
     m.look(&a).await;
     put_to_sleep(&m, later, &[&two]);
     put_to_sleep(&m, stopped, &[&one]);
-    m.logged(&format!("claimed-spare {stopped} (fleet)"));
+    m.took(stopped);
     m.logged(&format!("settled {stopped} (killed)"));
     m.retired(finished);
     m.none_run();
@@ -700,6 +706,73 @@ async fn one_that_slept_through_its_wait_goes_on_after_a_power_cut() {
     m.until(&a, job, Step::Resumed).await;
     m.started(job, 1).await;
     assert!(m.queued(job).contains("mini-1 went down at"));
+}
+
+/// While the agent was away it did all it had to do, and Claude Code ended it after that.
+#[tokio::test]
+async fn one_that_finished_while_the_agent_was_away_stays_asleep() {
+    let jobs = ["aa000038", "aa000039"];
+    let [slept, awake] = jobs;
+    let m = Machine::new(&jobs);
+    let a = m.agent();
+    let one = waits_for_a_command(&m, &a, slept).await;
+    let two = waits_for_a_command(&m, &a, awake).await;
+    put_to_sleep(&m, slept, &[&one]);
+    m.look(&a).await;
+    drop(a);
+    end(one);
+    end(two);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    m.took(slept);
+    for job in jobs {
+        m.job(
+            job,
+            json!({"inFlight": {"tasks": 0, "queued": 0, "kinds": []}}),
+        );
+        m.rows_as(job, None, "idle", "done");
+        m.retired(job);
+    }
+    let a = m.agent();
+    a.r.reached();
+    for _ in 0..3 {
+        m.look(&a).await;
+        m.wait().await;
+    }
+    for job in jobs {
+        assert_eq!((m.starts(job), m.step(job)), (0, None), "{job}");
+    }
+}
+
+/// Claude Code's file of it says nothing of a command that a start took over.
+#[tokio::test]
+async fn one_woken_for_one_command_waits_for_the_other() {
+    let job = "aa00003a";
+    let m = Machine::new(&[job]);
+    let a = m.agent();
+    a.r.reached();
+    let one = waits_for_a_command(&m, &a, job).await;
+    let two = waits_for_a_command(&m, &a, job).await;
+    put_to_sleep(&m, job, &[&one, &two]);
+    m.look(&a).await;
+    end(one);
+    m.look(&a).await;
+    m.until(&a, job, Step::Started).await;
+    m.started(job, 1).await;
+    m.took(job);
+    m.talked(job, &[(now_ms() + 1, answered("one is done"))]);
+    m.job(job, json!({"linkScanPath": m.talk_of(job)}));
+    m.rows_as(job, Some(9), "idle", "done");
+    m.look(&a).await;
+    assert!(m.of(job).unwrap().settled);
+    put_to_sleep(&m, job, &[&two]);
+    m.job(job, json!({"linkScanPath": m.talk_of(job)}));
+    m.rows_as(job, None, "idle", "done");
+    m.look(&a).await;
+    m.wait().await;
+    assert_eq!(m.of(job).unwrap().tries.len(), 1);
+    end(two);
+    m.look(&a).await;
+    m.started(job, 2).await;
 }
 
 /// Neither before the machine went down nor by its start does Claude Code note the stop.
@@ -768,7 +841,7 @@ async fn one_woken_that_ends_at_once_is_told_by_pooltime() {
     m.look(&a).await;
     m.until(&a, job, Step::Started).await;
     m.started(job, 1).await;
-    m.logged(&format!("claimed-spare {job} (fleet)"));
+    m.took(job);
     m.at_work(job, "local_bash", Some(9));
     m.look(&a).await;
     assert!(!m.of(job).unwrap().settled);
@@ -792,7 +865,7 @@ async fn one_that_loses_what_it_waits_for_each_time_is_given_up() {
     let a = m.agent();
     a.r.reached();
     for n in 1..=TRIES + 1 {
-        m.logged(&format!("claimed-spare {job} (fleet)"));
+        m.took(job);
         if let Some(r) = m.of(job) {
             // It had read the message, and set up its watch again.
             m.talked(job, &[(r.tries[0] + 1, answered("I watch it again"))]);
@@ -819,7 +892,7 @@ async fn one_that_loses_what_it_waits_for_each_time_is_given_up() {
     m.wait().await;
     assert_eq!(m.starts(job), TRIES);
     // Its user writes to it, and it begins anew.
-    m.logged(&format!("claimed-spare {job} (fleet)"));
+    m.took(job);
     m.talked(job, &[(now_ms() + 1, asked("go on"))]);
     m.at_work(job, "monitor", Some(9));
     m.look(&a).await;

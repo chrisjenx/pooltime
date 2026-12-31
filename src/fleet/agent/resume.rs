@@ -622,8 +622,13 @@ impl Resumer {
             };
             let job = state::read(&p.dir, &s.job_id);
             let Some(pid) = s.pid else {
-                let stopped = job.as_ref().and_then(|j| j.state.as_deref()) == Some("stopped");
                 let had = inner.running.sessions.get(&s.session_id);
+                // Told to since about the last look that saw its process.
+                let since = inner.running.at.saturating_sub(10_000);
+                let told = had.is_some_and(|w| w.gone.is_none())
+                    && ended::stopped(&p.dir, &s.job_id, since);
+                let state = job.as_ref().and_then(|j| j.state.as_deref());
+                let stopped = told || state == Some("stopped");
                 let Some(had) = had.filter(|_| !stopped) else {
                     continue;
                 };
@@ -632,7 +637,9 @@ impl Resumer {
                 // One that is about to be started, or was given up, is left to that.
                 let free = known.is_none_or(|r| !r.open() && !r.failed());
                 let ended = match had.asleep {
-                    _ if had.what != What::Work || !free => Ended::Other,
+                    // Its user's answer starts one that asks. After a start that took commands over, Claude
+                    // Code's file doesn't name those: one that has any looks finished.
+                    _ if had.what.asks() || !free => Ended::Other,
                     Some(at) => ended::asleep(&p.dir, &s.job_id, at),
                     None => ended::look(&p.dir, &s.job_id),
                 };
@@ -640,6 +647,10 @@ impl Resumer {
                 let was = |gone: u64, asleep: Option<u64>| Was {
                     gone: Some(gone),
                     asleep,
+                    what: match ended {
+                        Ended::Other => had.what,
+                        _ => What::Work,
+                    },
                     ..had.clone()
                 };
                 match ended {

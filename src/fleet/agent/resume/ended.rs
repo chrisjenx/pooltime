@@ -18,8 +18,8 @@ use crate::fleet::peers::entry;
 
 /// The most of the end of the service's log that is read.
 const TAIL: u64 = 2 << 20;
-/// `adopt.json` is written as the process ends, about when the log says so.
-const ABOUT: u64 = 10 * 60_000;
+/// `adopt.json` is written as the process ends, about when the log says so. The next start takes it away.
+const ABOUT: u64 = 60_000;
 
 /// What became of a session without a process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,11 +40,15 @@ pub fn look(config_dir: &Path, job: &str) -> Ended {
     let Some(at) = by_itself(config_dir, job) else {
         return Ended::Other;
     };
+    let ran_on = ran_on(config_dir, job, at);
+    // Its file stays as it was then, until the service itself starts again.
     let kinds = state::read(config_dir, job).and_then(|j| j.in_flight);
     let kinds = kinds.map(|f| f.kinds).unwrap_or_default();
-    let ends_too = |k: &String| !is_wake_kind(k) && !k.contains("bash");
-    match !ran_on(config_dir, job, at) || kinds.iter().any(ends_too) {
+    let ends_too = |k: &String| !is_wake_kind(k) && !(ran_on && k.contains("bash"));
+    match kinds.iter().any(ends_too) {
         true => Ended::Lost(at),
+        // It had finished.
+        false if !ran_on => Ended::Other,
         false if waits(config_dir, job, at) => Ended::Waits(at),
         false => Ended::Due(at),
     }
@@ -213,6 +217,14 @@ mod tests {
         let log = line(&format!("retire {JOB}: settled, idle 60m"))
             + &line(&format!("settled {JOB} (done)"));
         std::fs::write(dir.path().join("daemon.log"), log).unwrap();
+        let kinds = |k: &[&str]| {
+            let v = json!({"state": "done", "inFlight": {"tasks": k.len(), "kinds": k}});
+            std::fs::write(folder.join("state.json"), v.to_string()).unwrap();
+        };
+        assert_eq!(look(dir.path(), JOB), Ended::Other);
+        kinds(&["session_cron"]);
+        assert_eq!(look(dir.path(), JOB), Ended::Other);
+        kinds(&["local_bash"]);
         assert_eq!(look(dir.path(), JOB), Ended::Lost(at));
 
         let me = std::process::id();
@@ -231,10 +243,6 @@ mod tests {
         assert_eq!(adopt(at - 3_600_000, &[&mine]), Ended::Lost(at));
 
         // A watch had ended with its process, whatever else runs on.
-        let kinds = |k: &[&str]| {
-            let v = json!({"state": "done", "inFlight": {"tasks": k.len(), "kinds": k}});
-            std::fs::write(folder.join("state.json"), v.to_string()).unwrap();
-        };
         kinds(&["local_bash", "monitor"]);
         assert_eq!(adopt(at + 200, &[&mine]), Ended::Lost(at));
         kinds(&["local_bash", "session_cron"]);
