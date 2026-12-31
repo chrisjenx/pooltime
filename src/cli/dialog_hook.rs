@@ -1141,7 +1141,13 @@ mod tests {
                 hear(c);
             }
         });
-        let out = ends(input, d.path()).expect("it ends");
+        let (input, at) = (input.to_owned(), d.path().to_owned());
+        // One that is taken shows, also where the agent is gone and isn't told.
+        let ask = move |l: &Limit| {
+            let out = allowed(input.as_bytes(), &at, l)?;
+            Some(out.told().unwrap_or_else(|| "taken, not told".into()))
+        };
+        let out = Clock::new().watching(ask, LONG).expect("it ends");
         agent.join().unwrap();
         out
     }

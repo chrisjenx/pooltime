@@ -1472,7 +1472,8 @@ pub(super) mod tests {
         assert!(early.is_err(), "{early:?}");
         // It is looked at once it can be read.
         rig.goes_on();
-        assert_eq!(wait.await, None);
+        let end = tokio::time::timeout(Duration::from_secs(10), wait).await;
+        assert_eq!(end.expect("it ends"), None);
     }
 
     #[tokio::test]
