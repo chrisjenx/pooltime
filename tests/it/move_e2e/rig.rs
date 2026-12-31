@@ -713,6 +713,12 @@ impl Rig {
                 let shop = "https://github.com/acme/shop.git";
                 git(&repo, &["remote", "set-url", "origin", shop]);
                 mini.trust(&repo);
+                // Claude Code trusts the server too, whose certificate is its own.
+                let file = mini.config.join("settings.json");
+                let mut v: Value = serde_json::from_str(&read(&file)).unwrap();
+                v["env"]["NODE_EXTRA_CA_CERTS"] = json!(mini.cfg.cert);
+                v["env"]["ENABLE_TOOL_SEARCH"] = json!("false");
+                write(&file, &v.to_string());
                 let bin = mini.home.join(".local/bin");
                 std::fs::create_dir_all(&bin).unwrap();
                 let exe = env!("CARGO_BIN_EXE_pooltime");

@@ -3363,7 +3363,8 @@ read keeps them off until that is mended and it is restarted.
 
 `POST /fleet/v1/assistants` starts a session for a project on GitHub (`owner/repo`, or a folder in it) on a remote Mac: an assistant is told
 its news as sessions are told each other's messages, which works [on macOS](#messages) only. It never starts on your own
-machine, and it needs a folder that Claude Code trusts already, or a fresh clone. When something keeps it from starting, no list stays behind.
+machine, and it needs a fleet server at a public https URL (Claude Code doesn't take a pinned certificate) and a folder that Claude Code trusts
+already, or a fresh clone. When something keeps it from starting, no list stays behind.
 
 **Until you say yes it only reads**, and two things hold it to that, each by itself:
 

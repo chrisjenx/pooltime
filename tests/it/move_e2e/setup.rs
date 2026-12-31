@@ -221,6 +221,7 @@ async fn e2e_an_assistant_works_only_between_its_owners_yes_and_their_pause() {
     })
     .await;
     assert!(offered(&rig, "approved").iter().any(|t| t == "Bash"));
+    assert!(dir.join("hook").exists(), "the project's hooks run again");
 
     // Paused and then off it can't, though it is there and hears.
     for to in ["paused", "off"] {

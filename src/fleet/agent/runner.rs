@@ -2091,7 +2091,7 @@ async fn share_loop(
         if let (Some(link), false) = (link, gate_pending) {
             let on = peers_on_here(&fresh.peers, &profile, std::env::consts::OS)
                 && peers.is_some_and(|m| m.gate_passed(&profile))
-                && !cfg.trust.is_pinned();
+                && claude_reaches_server(cfg);
             if fleet_mcp_on != Some(on) {
                 fleet_mcp_on = Some(on);
                 next_fleet_mcp = Instant::now();
@@ -4194,6 +4194,12 @@ async fn run_move_step(
     })
 }
 
+/// Whether Claude Code can call the fleet server: it checks its certificate against the system's
+/// authorities. An end-to-end test hands it the certificate itself.
+fn claude_reaches_server(cfg: &AgentConfig) -> bool {
+    !cfg.trust.is_pinned() || crate::config::thread_home_is_set()
+}
+
 /// The flags of a session of `profile` that can only read, and has the fleet's own tools.
 fn read_only_flags(cfg: &AgentConfig, profile: &str) -> anyhow::Result<Vec<String>> {
     let home = crate::config::home_dir().unwrap_or_default();
@@ -4419,6 +4425,11 @@ async fn handle(
                 (dir, prompt)
             };
             let only = match read_only {
+                true if !claude_reaches_server(cfg) => bail!(
+                    "an assistant can't be set up here: Claude Code reaches the fleet server only at a public \
+                     https URL, and this machine has it pinned (pooltime server join-url URL --trust \
+                     system, then join again)"
+                ),
                 true => Some(read_only_flags(cfg, &p.id)?),
                 false => None,
             };
