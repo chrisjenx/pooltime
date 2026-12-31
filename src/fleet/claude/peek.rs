@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use pooltime_plugin::{
-    AskingMessage, OpenQuestion, OwnerWords, Peek, Question, QuestionOption, ToolCall, ToolStatus,
+    AskingMessage, LastMessage, OpenQuestion, OwnerWords, Peek, Question, QuestionOption, ToolCall,
+    ToolStatus,
 };
 use serde_json::Value;
 
@@ -23,7 +24,7 @@ use crate::fleet::looks::from_home;
 use crate::fleet::stall::{asked_by, asked_of_dialog, owner_questions, prompts, reads_as};
 
 /// How much of the transcript's end is read.
-const TAIL_BYTES: u64 = 2_000_000;
+pub(super) const TAIL_BYTES: u64 = 2_000_000;
 pub const DEFAULT_TOOLS: usize = 12;
 pub const MAX_TOOLS: usize = 50;
 /// Messages kept in `said` (the newest).
@@ -74,6 +75,13 @@ impl ClaudeCli {
                         })
                         .unwrap_or_default();
                     }
+                    let last = super::last::end_of(&text, |uuid| {
+                        live.as_ref().is_some_and(|ix| ix.get().shows(uuid))
+                    });
+                    p.last = last.map(|l| LastMessage {
+                        id: l.id,
+                        text: redact(&l.text),
+                    });
                     p.transcript = true;
                     p
                 }
@@ -528,7 +536,7 @@ pub(crate) fn last_said(transcript: &Path) -> Vec<String> {
     }
 }
 
-fn read_tail(path: &Path) -> Option<String> {
+pub(super) fn read_tail(path: &Path) -> Option<String> {
     read_since(path, u64::MAX)
 }
 

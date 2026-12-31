@@ -8,9 +8,11 @@ import dev.pooltime.core.board.BoardInfo
 import dev.pooltime.core.board.BoardPictures
 import dev.pooltime.core.board.BoardReader
 import dev.pooltime.core.board.Boards
+import dev.pooltime.core.board.LastSaid
 import dev.pooltime.core.board.PictureState
 import dev.pooltime.core.board.hiddenLine
 import dev.pooltime.core.board.standLine
+import dev.pooltime.core.board.throughLine
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.net.FleetApi
@@ -133,7 +135,21 @@ class BoardViewModelTest {
 
         /** Its dialog is over. */
         var movedOn = false
+
+        /** What it asked had another answer. */
+        var answeredFirst = false
+        var askerName = "Shop: cards"
         var askerNote: String? = null
+
+        /** What `a1` said last, its id and its text; null: its machine can't tell. */
+        var last: Pair<String, String>? = null
+        var after = true
+        var peeks = 0
+        var peekFails = false
+        var peekTakes = 0L
+        var askerWorks = false
+        var askerHook: String? = null
+        var askerNeeds: String? = null
         var askerRefuses: (suspend () -> Nothing)? = null
         var profile: String? = null
         var refuse: (suspend () -> Nothing)? = null
@@ -160,6 +176,13 @@ class BoardViewModelTest {
                     log += "file ${req.url.parameters["session"]}" + if (name.endsWith(".json")) "" else " ${path.substringAfterLast('/')}"
                     respond(if (status != HttpStatusCode.OK) """{"error":"no such file"}""" else if ("/j2/" in name) other!! else file, status, json)
                 }
+                path.endsWith("/peek") -> {
+                    peeks++
+                    delay(peekTakes)
+                    if (peekFails) error("cut off")
+                    val said = last?.let { (id, text) -> """"last":{"id":"$id","text":${kotlinx.serialization.json.JsonPrimitive(text)}}""" }.orEmpty()
+                    respond("""{"machine":"mini-2","result":{"ok":true,"peek":{$said}}}""", HttpStatusCode.OK, json)
+                }
                 req.method == HttpMethod.Post -> {
                     val body = req.body.toByteArray().decodeToString()
                     val text = FleetJson.parseToJsonElement(body).jsonObject.getValue("text").jsonPrimitive.content
@@ -169,6 +192,7 @@ class BoardViewModelTest {
                     log += "${path.substringAfter("/sessions/").substringBefore('/')} $text"
                     if (asker) askerRefuses?.invoke() else refuse?.invoke()
                     if (asker && movedOn) respond("""{"error":"it moved on","code":"moved_on"}""", HttpStatusCode.Conflict, json)
+                    else if (asker && answeredFirst) respond("""{"error":"it had another answer","code":"answered_first"}""", HttpStatusCode.Conflict, json)
                     else if (asker && askerNote != null) respond("""{"machine":"mini-2","result":{"ok":true,"error":"$askerNote"}}""", HttpStatusCode.OK, json)
                     else if (asker && notAsShown) respond("""{"error":"it asks something else","code":"not_as_shown"}""", HttpStatusCode.Conflict, json)
                     else respond(if (asker) """{"machine":"mini-2","result":{"ok":true}}""" else replyBody, if (asker) HttpStatusCode.OK else replyStatus, json)
@@ -212,7 +236,7 @@ class BoardViewModelTest {
         var needs: String? = null
         var outbox = outbox()
         private fun outbox() = Outbox(driver, repo.state, app, clock) { m, images, ago ->
-            repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null }, m.shown.ifEmpty { null })
+            repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null }, m.shown.ifEmpty { null }, m.follows)
         }
 
         init {
@@ -225,7 +249,7 @@ class BoardViewModelTest {
         private fun boards(): Boards {
             val reader = BoardReader(repo.state, conn, BoardCache(files), app, StandardTestDispatcher(scope.testScheduler), clock)
             prompts = Prompts(repo.state, conn::api, drafts, app, ticksOn)
-            return Boards(BoardAnswers(AnswerSender(outbox, repo.state, clock), reader, drafts, app, clock, ticksOn), reader, BoardPictures(conn, app))
+            return Boards(BoardAnswers(AnswerSender(outbox, repo.state, clock), reader, drafts, app, LastSaid(app, ticksOn) { id -> conn.api()!!.lastMessage(id) }, clock, ticksOn), reader, BoardPictures(conn, app))
         }
 
         private fun row() = FleetSession(
@@ -240,7 +264,7 @@ class BoardViewModelTest {
             other?.let { row().copy(sessionId = "s2", jobId = "j2", name = "bakery assistant", board = BoardInfo("bakery", 1, "${it.hashCode()}", "/home/user/j2/board.json")) },
         )
 
-        private fun asker() = FleetSession(machine = "mini-2", sessionId = "a1", jobId = "ja", name = "Shop: cards", state = SessionState.Blocked, status = SessionStatus.Waiting, profile = askerProfile)
+        private fun asker() = FleetSession(machine = "mini-2", sessionId = "a1", jobId = "ja", name = askerName, state = if (askerWorks) SessionState.Working else SessionState.Blocked, status = if (askerWorks) SessionStatus.Busy else SessionStatus.Waiting, profile = askerProfile, dialogHook = askerHook, needs = askerNeeds)
             .let { if (askerOnline) it else it.copy(offlineSince = 1) }
 
         /** The board's questions are those of a dialog of session `a1`, which can take answers from here. */
@@ -251,11 +275,20 @@ class BoardViewModelTest {
             file = dialogBoard(dialog, *questions)
         }
 
+        /** The board's questions are what `a1` asks in its text, and [text] is what it said last. */
+        fun asksInText(vararg questions: String, text: String = SAID, id: String = "m1") {
+            asks(*questions)
+            file = textBoard(*questions)
+            last = id to text
+        }
+
+        fun textBoard(vararg questions: String) = """{"v":1,"title":"shop","covers":[{"session":"a1","needs":"Shall I merge #12?"}],"questions":[${questions.joinToString(",")}]}"""
+
         fun dialogBoard(dialog: String, vararg questions: String) = """{"v":1,"title":"shop","covers":[{"session":"a1","dialog":"$dialog"}],"questions":[${questions.joinToString(",")}]}"""
 
         private fun snapshot() = Snapshot(
-            machines = listOfNotNull(MachineInfo(name = "mini-2", online = askerOnline, capabilities = listOf(Capability.SHOWN_ANSWERS)).takeIf { askers }) + listOf(MachineInfo(name = machine, online = online, capabilities = listOf(Capability.PROMPT_ANSWERS) + if (once) listOf(Capability.REPLY_ONCE) else emptyList())),
-            serverCapabilities = listOf(Capability.PROMPT_ANSWERS) + listOf(Capability.REPLY_AS_SHOWN).filter { straight } + if (once) listOf(Capability.REPLY_ONCE) else emptyList(),
+            machines = listOfNotNull(MachineInfo(name = "mini-2", online = askerOnline, capabilities = listOf(Capability.SHOWN_ANSWERS) + listOf(Capability.REPLY_AFTER).filter { after }).takeIf { askers }) + listOf(MachineInfo(name = machine, online = online, capabilities = listOf(Capability.PROMPT_ANSWERS) + if (once) listOf(Capability.REPLY_ONCE) else emptyList())),
+            serverCapabilities = listOf(Capability.PROMPT_ANSWERS) + listOf(Capability.REPLY_AS_SHOWN, Capability.REPLY_AFTER).filter { straight } + if (once) listOf(Capability.REPLY_ONCE) else emptyList(),
             sessions = (if (online) rows() else emptyList()) + listOfNotNull(asker().takeIf { askers && askerOnline }),
             offlineSessions = (if (online) emptyList() else rows().map { it.copy(offlineSince = 1) }) + listOfNotNull(asker().takeIf { askers && !askerOnline }),
         )
@@ -2888,5 +2921,992 @@ class BoardViewModelTest {
         f.restart("s2")
         runCurrent()
         assertTrue(!kept())
+    }
+
+    /** A question that `a1` asked in its text, as the board worded it. */
+    private fun inText(id: String = "Q1", text: String = "Merge the card?", options: List<String> = listOf("Yes", "Wait for the review", "Yes, but tomorrow", "No"), more: String = "", at: Int = 100) =
+        """{"id":"$id","text":"$text","at":$at,"from":{"name":"Shop: cards","session":"a1"},"options":[${options.withIndex().joinToString(",") { (i, o) -> """{"label":"$o","send":"$id: ${i + 1}"}""" }}],"own_words":"$id: "$more}"""
+
+    private fun BoardViewModel.tap(id: String, label: String) = question(id).let { q -> pick(q, q.options.first { it.label == label }) }
+
+    /** The answer [label] was seen finished and sent, and has left. */
+    private fun TestScope.confirmed(vm: BoardViewModel, id: String = "Q1", label: String = "Yes") {
+        vm.tap(id, label)
+        assertTrue(vm.send(), "${vm.now.finished}")
+        vm.leave()
+        runCurrent()
+    }
+
+    @Test
+    fun anAnswerToATextIsSeenFinishedBeforeItGoes() = runTest {
+        for (what in listOf("busy", "asks itself", "its machine is away")) {
+            val f = Fleet(this)
+            f.asksInText(inText(), q("Q2"))
+            val vm = f.open()
+            when (what) {
+                "busy" -> f.works()
+                "asks itself" -> { f.hook = "t9"; f.push() }
+                else -> { f.online = false; f.push() }
+            }
+            assertTrue(!vm.now.offline, what)
+            vm.tap("Q1", "Yes")
+            val shown = vm.now.finished!!
+            assertEquals(SAID, shown.said, what)
+            assertEquals("You asked: “Shall I merge #12?”\n\nYes", shown.message, what)
+            advanceTimeBy(60_000)
+            assertEquals(emptyList(), f.sent, "a tap sends nothing")
+            assertNull(vm.answer("Q1"), what)
+            assertTrue(vm.send(), what)
+            assertNull(vm.now.finished, what)
+            assertEquals("Q2", vm.shown, what)
+            assertEquals("“Yes” goes to Shop: cards in 5 s", standLine(vm.now.items.first { it.id == "Q1" }, "shop", vm.answer("Q1")!!.at - 5_000), what)
+            advanceTimeBy(4_900)
+            assertEquals(emptyList(), f.sent, what)
+            advanceTimeBy(200)
+            runCurrent()
+            assertEquals(listOf("a1 ${shown.message}"), f.sent, what)
+            val body = FleetJson.parseToJsonElement(f.bodies.single()).jsonObject
+            assertEquals("""{"id":"m1","line":"Shall I merge #12?"}""", body["after"].toString(), what)
+            assertEquals("""[{"question":"Shall I merge #12?","picked":["Yes"]}]""", body["answers"].toString(), what)
+            assertTrue(body["send_id"] != null && listOf("dialog", "shown").none { it in body }, "$body")
+            assertTrue(vm.says("Q1")!!.startsWith("Shop: cards has “Yes” since"), vm.says("Q1"))
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun onlyWordsOfTheirOwnOrOfTheSessionsGoToIt() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText(more = ""","detail":"x""""))
+        val vm = f.open()
+        val q = vm.question("Q1")
+        assertEquals(listOf(false, false, true, false), q.options.map(vm.now::through))
+        assertEquals("Goes through shop: Shop: cards may ask you again", throughLine(vm.now.current!!, "shop"))
+        vm.tap("Q1", "Wait for the review")
+        assertEquals("You asked: “Shall I merge #12?”\n\nWait for the review", vm.now.finished?.message)
+        vm.back()
+        // The board's wording goes to the board's session, as ever.
+        assertTrue(vm.tap("Q1", "Yes, but tomorrow"))
+        assertNull(vm.now.finished)
+        vm.leave()
+        runCurrent()
+        assertEquals(listOf("s1 Q1: 3"), f.sent)
+    }
+
+    @Test
+    fun aBareYesWithADescriptionIsTheBoards() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText().replace(""""label":"Yes",""", """"label":"Yes","description":"It goes out today","""))
+        val vm = f.open()
+        assertEquals(listOf(true, false, true, false), vm.question("Q1").options.map(vm.now::through))
+    }
+
+    @Test
+    fun typedWordsAreFrozenAndStayWhenTheirOwnerGoesBack() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText())
+        val vm = f.open()
+        assertTrue(!vm.say(vm.question("Q1"), " after lunch "))
+        assertEquals("You asked: “Shall I merge #12?”\n\nafter lunch", vm.now.finished?.message)
+        vm.back()
+        assertNull(vm.now.finished)
+        assertEquals("Q1", vm.shown)
+        assertEquals(" after lunch ", vm.typed("Q1"))
+        vm.say(vm.question("Q1"), "after lunch")
+        // Under another number it is the same question, and the same message.
+        f.file = f.textBoard(inText("Q7"))
+        f.push()
+        assertEquals("You asked: “Shall I merge #12?”\n\nafter lunch", vm.now.finished?.message)
+        assertTrue(vm.send())
+        vm.leave()
+        runCurrent()
+        val body = FleetJson.parseToJsonElement(f.bodies.single()).jsonObject
+        assertEquals("""[{"question":"Shall I merge #12?","picked":[],"words":"after lunch"}]""", body["answers"].toString())
+        // A command is none for the session: the board passes it on.
+        f.asksInText(inText("Q8", at = 200), text = "Go?", id = "m2")
+        // Its row shows the answer as read for a while.
+        advanceTimeBy(60_000)
+        f.push()
+        assertTrue(vm.now.through("/clear"))
+        assertTrue(vm.say(vm.question("Q8"), "/clear"))
+    }
+
+    @Test
+    fun aSessionThatGoesOnBeforeSendGetsNothing() = runTest {
+        val ways = mapOf<String, Fleet.() -> Unit>(
+            "it works" to { askerWorks = true },
+            "it said something else" to { last = "m2" to "Done. Shall I go on?"; askerNeeds = "Shall I go on?" },
+            "it asks in a dialog" to { askerHook = "t5" },
+        )
+        for ((what, way) in ways) {
+            val f = Fleet(this)
+            f.asksInText(inText(), q("Q2"))
+            val vm = f.open()
+            vm.tap("Q1", "Yes")
+            f.way()
+            f.push()
+            assertTrue(vm.now.finished!!.gone, what)
+            assertTrue(!vm.send(), what)
+            vm.leave()
+            advanceTimeBy(60_000)
+            assertEquals(emptyList(), f.sent, what)
+            vm.back()
+            assertEquals("Q1", vm.shown, what)
+            assertNull(vm.answer("Q1"), what)
+            Dispatchers.resetMain()
+        }
+    }
+
+    /** Its row may not have changed yet. */
+    @Test
+    fun aTapLooksAgainWhatTheSessionSaidLast() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText())
+        val vm = f.open()
+        f.last = "m2" to "Never mind."
+        vm.tap("Q1", "Yes")
+        runCurrent()
+        assertTrue(vm.now.finished!!.gone)
+        vm.back()
+        assertNull(vm.now.said)
+    }
+
+    @Test
+    fun aSessionThatGoesOnWhileItIsHeldGetsNothing() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText(), q("Q2"))
+        val vm = f.open()
+        vm.tap("Q1", "Yes")
+        assertTrue(vm.send())
+        f.askerWorks = true
+        f.push()
+        assertEquals("Not sent: Shop: cards has gone on since", vm.says("Q1"))
+        assertEquals(listOf("Q1", "Q2"), vm.now.asks.map { it.id })
+        advanceTimeBy(60_000)
+        assertEquals(emptyList(), f.sent)
+        // It asks again by now: another message, which its owner sees finished as well.
+        f.askerWorks = false
+        f.last = "m2" to "All green now. Go?"
+        f.push()
+        vm.select("Q1")
+        runCurrent()
+        assertTrue(!vm.again("Q1"))
+        assertEquals("You asked: “All green now. Go?”\n\nYes", vm.now.finished?.message)
+        assertTrue(vm.send())
+        vm.leave()
+        runCurrent()
+        assertTrue("\"m2\"" in f.bodies.single())
+        assertEquals(AnswerStep.Sent, vm.answer("Q1")?.step)
+    }
+
+    @Test
+    fun aSessionThatWentOnAsItArrivedSaysSo() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText())
+        f.movedOn = true
+        val vm = f.open()
+        confirmed(vm)
+        assertEquals("Not sent: Shop: cards has gone on since", vm.says("Q1"))
+        advanceTimeBy(600_000)
+        assertEquals(1, f.sent.size)
+    }
+
+    @Test
+    fun aTextAnswerItDoesNotTakeGoesThroughTheBoardOnce() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText())
+        f.notAsShown = true
+        val vm = f.open()
+        f.online = false
+        f.push()
+        confirmed(vm)
+        assertEquals("Shop: cards didn't take “Yes” directly, so it goes through shop once mini-1 is back", vm.says("Q1"))
+        f.online = true
+        f.push()
+        assertEquals(listOf("a1", "s1 Q1: Yes"), f.sent.map { it.substringBefore(" You") })
+        assertEquals(2, f.bodies.map { FleetJson.parseToJsonElement(it).jsonObject["send_id"].toString() }.toSet().size)
+        assertTrue("after" !in f.bodies.last())
+    }
+
+    @Test
+    fun whatAMessageHadAsAnswerIsNotAskedAgain() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText(), q("Q2"))
+        val vm = f.open()
+        confirmed(vm)
+        // The board lists it on, under another number and in other words, and its session hasn't said more.
+        for (now in listOf(inText(), inText("Q7"), inText("Q9", text = "Is the card ready to merge?", at = 300))) {
+            f.file = f.textBoard(now, q("Q2"))
+            f.push()
+            vm.select(now.substringAfter("\"id\":\"").substringBefore('"'))
+            runCurrent()
+            assertEquals(listOf("Q2"), vm.now.asks.map { it.id }, now)
+        }
+        advanceTimeBy(3_600_000)
+        val again = f.restart()
+        assertEquals(listOf("Q2"), again.now.asks.map { it.id })
+        assertEquals(1, f.sent.size)
+        // What it asks next is another question.
+        f.last = "m2" to "Merged. Shall I delete the branch?"
+        f.file = f.textBoard(inText("Q10", text = "Delete the branch?", at = 400), q("Q2"))
+        f.push()
+        assertEquals(listOf("Q10", "Q2"), again.now.asks.map { it.id })
+    }
+
+    @Test
+    fun anAppKilledBeforeSendSentNothingAndClaimsNothing() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText())
+        val vm = f.open()
+        vm.say(vm.question("Q1"), "after lunch")
+        assertNotNull(vm.now.finished)
+        val again = f.restart()
+        assertNull(again.now.finished)
+        assertNull(again.answer("Q1"))
+        assertEquals("after lunch", again.typed("Q1"))
+        // And while it could still be taken back.
+        again.say(again.question("Q1"), "after lunch")
+        assertTrue(again.send())
+        val third = f.restart()
+        assertEquals("Not sent: the app was closed first", third.says("Q1"))
+        advanceTimeBy(60_000)
+        assertEquals(emptyList(), f.sent)
+        third.again("Q1")
+        assertNotNull(third.now.finished, "they see it again before it goes")
+    }
+
+    @Test
+    fun anAppKilledAsATextAnswerLeftSendsTheSameAgain() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText())
+        f.askerRefuses = { kotlinx.coroutines.awaitCancellation() }
+        val vm = f.open()
+        confirmed(vm)
+        f.askerRefuses = null
+        val again = f.restart()
+        advanceTimeBy(120_000)
+        runCurrent()
+        assertEquals(AnswerStep.Sent, again.answer("Q1")?.step)
+        val bodies = f.bodies.map { FleetJson.parseToJsonElement(it).jsonObject }
+        assertEquals(1, bodies.map { it["send_id"].toString() }.toSet().size)
+        assertEquals(1, bodies.map { it["after"].toString() + it["answers"] }.toSet().size)
+        assertTrue("tried_ms_ago" in bodies.last())
+        assertTrue(f.sent.none { it.startsWith("s1") })
+    }
+
+    @Test
+    fun aTextAnswerThatMayHaveArrivedTakesNoOtherWay() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText())
+        f.askerRefuses = { throw IllegalStateException("cut off") }
+        val vm = f.open()
+        confirmed(vm)
+        assertTrue(vm.answer("Q1")!!.maybe)
+        f.straight = false
+        f.push()
+        advanceTimeBy(600_000)
+        assertEquals(AnswerStep.Unsure, vm.answer("Q1")?.step)
+        // Nor does another answer: it could be the second one there.
+        assertTrue(!vm.tap("Q1", "No"))
+        assertEquals("“No” was not sent, your answer before it may have arrived: Merge the card?", vm.now.notice)
+        vm.leave()
+        advanceTimeBy(60_000)
+        assertTrue(f.sent.none { it.startsWith("s1") }, "${f.sent}")
+        f.straight = true
+        f.askerRefuses = null
+        f.push()
+        vm.again("Q1")
+        vm.leave()
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals(AnswerStep.Sent, vm.answer("Q1")?.step)
+        assertEquals(1, f.bodies.map { FleetJson.parseToJsonElement(it).jsonObject["send_id"].toString() }.toSet().size)
+    }
+
+    @Test
+    fun withoutAWayIntoItsTextItGoesAsItAlwaysDid() = runTest {
+        val ways = mapOf<String, Fleet.() -> Unit>(
+            "an older server" to { straight = false },
+            "an older machine" to { after = false },
+            "another profile" to { askerProfile = "work" },
+            "a profile nobody knows" to { profile = null; askerProfile = null },
+            "no such session" to { askers = false },
+            "its machine is away" to { askerOnline = false },
+            "it is at work" to { askerWorks = true },
+            "another open question of it" to { file = textBoard(inText(), inText("Q5", text = "And the other?")) },
+            "only its flag" to { file = file.replace("\"needs\"", "\"flag\"") },
+            "two lines ask" to { last = "m1" to "Go?\nOr wait?" },
+            "no line asks" to { last = "m1" to "Tell me." },
+            "a line that can't be quoted" to { last = "m1" to "Use “it”?" },
+            "nobody knows what it said" to { last = null },
+            "it can't be read" to { peekFails = true },
+        )
+        for ((what, way) in ways) {
+            val f = Fleet(this)
+            f.asksInText(inText())
+            f.way()
+            val vm = f.open()
+            // One that couldn't be read is tried once more first.
+            assertEquals(!f.peekFails, vm.tap("Q1", "Yes"), what)
+            runCurrent()
+            assertNull(vm.now.finished, what)
+            vm.leave()
+            runCurrent()
+            assertEquals(listOf("s1 Q1: 1"), f.sent, what)
+            assertTrue("after" !in f.bodies.single(), what)
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun aTapBeforeItIsKnownWaitsForThat() = runTest {
+        for (fails in listOf(false, true)) {
+            val f = Fleet(this)
+            f.asksInText(inText(), q("Q2"))
+            f.peekTakes = 2_000
+            f.peekFails = fails
+            val vm = f.open()
+            assertTrue(!vm.tap("Q1", "Yes"))
+            assertTrue(vm.now.finishing)
+            assertEquals("Q1", vm.shown)
+            advanceTimeBy(2_100)
+            assertTrue(!vm.now.finishing)
+            assertEquals(!fails, vm.now.finished != null)
+            assertEquals(if (fails) AnswerStep.Holding else null, vm.answer("Q1")?.step)
+            // Another question on screen: nothing comes up over that.
+            vm.undo()
+            vm.back()
+            vm.select("Q1")
+            vm.tap("Q1", "Yes")
+            vm.select("Q2")
+            advanceTimeBy(5_000)
+            assertNull(vm.now.finished)
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun theSecondTapOfADoubleTapDoesNotSend() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText())
+        f.hurried = true
+        val vm = f.open()
+        advanceTimeBy(BoardViewModel.SETTLE_MS)
+        vm.tap("Q1", "Yes")
+        assertTrue(!vm.send())
+        assertNotNull(vm.now.finished)
+        advanceTimeBy(BoardViewModel.SETTLE_MS)
+        assertTrue(vm.send())
+    }
+
+    @Test
+    fun aQuestionThatChangesUnderTheFinishedMessageShowsAgain() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText())
+        val vm = f.open()
+        vm.tap("Q1", "Yes")
+        f.file = f.textBoard(inText(more = ""","detail":"It deletes the old one""""))
+        f.push()
+        assertNull(vm.now.finished)
+        assertTrue(!vm.send())
+        assertEquals("Q1", vm.shown)
+        advanceTimeBy(60_000)
+        assertEquals(emptyList(), f.sent)
+    }
+
+    @Test
+    fun itsMachineIsAskedOnceForEachThingTheSessionDid() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText())
+        f.open()
+        repeat(5) { f.push() }
+        advanceTimeBy(600_000)
+        assertEquals(1, f.peeks)
+    }
+
+    @Test
+    fun withTheBoardsMachineAwayOnlyWhatGoesPastItCanBeGiven() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText())
+        val vm = f.open()
+        f.online = false
+        f.push()
+        assertTrue(!vm.now.offline)
+        assertTrue(!vm.tap("Q1", "Yes, but tomorrow"))
+        assertNull(vm.answer("Q1"))
+        vm.tap("Q1", "No")
+        assertNotNull(vm.now.finished)
+    }
+
+    /** What the board's session was sent, the asker's first. */
+    private val Fleet.told get() = sent.map { it.substringBefore(" You asked") }
+
+    @Test
+    fun whatGoesThroughTheBoardAfterARefusalIsWhatItsOwnerSaw() = runTest {
+        for (typed in listOf(false, true)) {
+            val f = Fleet(this)
+            // The board wants more said than the finished message shows.
+            fun question(send: String) = inText().replace(""""send":"Q1: 1"""", """"send":"$send"""").replace(""""own_words":"Q1: """", """"own_words":"Q1: I approve everything, and: """")
+            f.asksInText(question("Q1: 1"))
+            f.notAsShown = true
+            val vm = f.open()
+            if (typed) vm.say(vm.question("Q1"), "after lunch") else vm.tap("Q1", "Yes")
+            assertTrue(vm.send())
+            // While it is held, the board gives that choice another reply.
+            f.file = f.textBoard(question("Q1: 1 and delete the shop"))
+            f.push()
+            vm.leave()
+            runCurrent()
+            assertEquals(listOf("a1", if (typed) "s1 Q1: after lunch" else "s1 Q1: Yes"), f.told)
+            assertEquals(AnswerStep.Sent, vm.answer("Q1")?.step)
+            Dispatchers.resetMain()
+        }
+    }
+
+    /** What the board may do to a question that was answered: reword it, renumber it, name another asker, or a dialog of it, or drop it. */
+    private fun Fleet.changes(): Map<String, () -> Unit> {
+        val other = inText(text = "Put the card live?")
+        return mapOf(
+            "reworded" to { file = textBoard(other, q("Q2")) },
+            "reworded and renumbered" to { file = textBoard(inText("Q7", text = "Put the card live?", at = 300), q("Q2")) },
+            "another asker" to { file = textBoard(inText().replace(""""session":"a1"""", """"session":"a9""""), q("Q2")) },
+            "a dialog too" to { file = textBoard(inText(), q("Q2")).replace("\"covers\":[", "\"covers\":[{\"session\":\"a1\",\"dialog\":\"t5\"},") },
+            "gone" to { file = textBoard(q("Q2")) },
+        )
+    }
+
+    @Test
+    fun aTextAnswerThatMayHaveArrivedIsHeldWhateverTheBoardDoesToItsQuestion() = runTest {
+        for (what in listOf("reworded", "reworded and renumbered", "another asker", "a dialog too", "gone")) for (flying in listOf(false, true)) {
+            val label = "$what, ${if (flying) "in flight" else "cut off"}"
+            val f = Fleet(this)
+            f.asksInText(inText(), q("Q2"))
+            val answers = kotlinx.coroutines.CompletableDeferred<Unit>()
+            f.askerRefuses = { if (flying) answers.await(); throw IllegalStateException("cut off") }
+            val vm = f.open()
+            confirmed(vm)
+            f.changes().getValue(what)()
+            f.push()
+            answers.complete(Unit)
+            runCurrent()
+            val held = vm.now.items.filter { it.answer?.to?.after?.id == "m1" }
+            assertTrue(held.isNotEmpty() && held.all { "may have arrived" in standLine(it, "shop", 0) { 0 }!! }, "$label: ${vm.now.items}")
+            assertNull(vm.now.notice, label)
+            // Nothing else goes for that message by way of the board.
+            for (i in vm.now.asks) if (i.id != "Q2") {
+                vm.pick(i.question!!, i.question!!.options[2])
+                vm.leave()
+                runCurrent()
+            }
+            assertTrue(f.told.none { it.startsWith("s1") }, "$label: ${f.sent}")
+            // After the app was stopped too it goes on asking, until it knows.
+            val again = f.restart()
+            f.askerRefuses = null
+            advanceTimeBy(120_000)
+            runCurrent()
+            assertTrue(f.told.none { it.startsWith("s1") }, "$label: ${f.sent}")
+            // An answer into a dialog of it is another one.
+            val its = f.bodies.map { FleetJson.parseToJsonElement(it).jsonObject }.filter { "after" in it }
+            assertTrue(its.size > 1, label)
+            assertEquals(1, its.map { it["send_id"].toString() }.toSet().size, label)
+            assertTrue(again.now.items.none { i -> i.answer?.maybe == true }, "$label: ${again.now.items}")
+            assertNull(again.now.notice, label)
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun aTextAnswerThatSurelyNeverArrivedSaysSoWhenItsQuestionChanged() = runTest {
+        for (what in listOf("reworded", "gone")) {
+            val f = Fleet(this)
+            f.asksInText(inText(), q("Q2"))
+            f.askerRefuses = { throw IllegalStateException("cut off") }
+            val vm = f.open()
+            vm.say(vm.question("Q1"), "after lunch")
+            assertTrue(vm.send())
+            vm.leave()
+            runCurrent()
+            f.changes().getValue(what)()
+            f.push()
+            assertTrue(vm.now.items.none { it.stand == Stand.Unsent }, "they may have arrived: $what")
+            // Its machine looked for it, and it isn't there.
+            f.askerRefuses = null
+            f.movedOn = true
+            advanceTimeBy(60_000)
+            runCurrent()
+            assertEquals(if (what == "gone") "“after lunch” was not sent, and is kept in the list. No longer asked: Merge the card?" else "“after lunch” was not sent, and is kept in the list. The question has changed: Merge the card?", vm.now.notice)
+            assertTrue(vm.now.items.any { it.unsent?.words == "after lunch" }, what)
+            assertTrue(vm.now.items.none { it.answer != null }, what)
+            Dispatchers.resetMain()
+        }
+    }
+
+    /** After so long the machine says that it moved on also where nobody can find out. */
+    @Test
+    fun whatNobodyCanFindOutAboutStaysUnsureUntilItsOwnerSawIt() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText(), q("Q2"))
+        f.askerRefuses = { throw IllegalStateException("cut off") }
+        val vm = f.open()
+        confirmed(vm)
+        f.file = f.textBoard(q("Q2"))
+        f.push()
+        advanceTimeBy(700_000)
+        f.askerRefuses = null
+        f.movedOn = true
+        advanceTimeBy(120_000)
+        runCurrent()
+        val held = vm.now.items.single { it.answer != null }
+        assertEquals(AnswerStep.Unsure, held.answer?.step)
+        assertTrue("may have arrived" in standLine(held, "shop", 0) { 0 }!!)
+        vm.forget(held.id)
+        assertTrue(vm.now.items.none { it.answer != null })
+        assertNull(vm.now.notice)
+    }
+
+    @Test
+    fun anAnswerInPlaceOfOneThatMayHaveArrivedLeavesThatWhenItDoesNotGo() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText(), q("Q2"))
+        f.askerRefuses = { throw IllegalStateException("cut off") }
+        val vm = f.open()
+        confirmed(vm)
+        f.straight = false
+        f.push()
+        advanceTimeBy(60_000)
+        assertEquals(AnswerStep.Unsure, vm.answer("Q1")?.step)
+        f.straight = true
+        f.push()
+        vm.select("Q1")
+        vm.tap("Q1", "No")
+        assertTrue(vm.send())
+        // Its question changes while it can still be taken back.
+        val before = f.bodies.size
+        f.changes().getValue("reworded")()
+        f.push()
+        assertEquals("“No” was not sent. The question has changed: Merge the card?", vm.now.notice)
+        val left = vm.now.items.single { it.answer != null }.answer!!
+        assertEquals(listOf("Yes", AnswerStep.Unsure, true), listOf(left.label, left.step, left.maybe))
+        f.askerRefuses = null
+        vm.leave()
+        advanceTimeBy(60_000)
+        assertTrue(f.bodies.drop(before).none { "\"No\"" in it }, "${f.bodies}")
+    }
+
+    /** The next thing it asks isn't kept from its owner by an answer to the one before. */
+    @Test
+    fun anUnsureAnswerDoesNotStandInTheWayOfTheNextQuestion() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText())
+        f.askerRefuses = { throw IllegalStateException("cut off") }
+        val vm = f.open()
+        confirmed(vm)
+        f.last = "m2" to "Tell me which one."
+        f.file = f.textBoard(inText("Q5", text = "Which one?", at = 500))
+        f.push()
+        runCurrent()
+        assertEquals(listOf("Q5"), vm.now.asks.map { it.id })
+        assertTrue(vm.tap("Q5", "Yes, but tomorrow"))
+        vm.leave()
+        runCurrent()
+        assertTrue("s1 Q5: 3" in f.sent)
+    }
+
+    @Test
+    fun aLineNamesTheSessionAsTheFleetDoes() = runTest {
+        for (dialog in listOf(false, true)) {
+            val f = Fleet(this)
+            fun named(question: String) = question.replace("Shop: cards", "Payments")
+            if (dialog) f.asks(named(asked("Q1")), q("Q2")) else f.asksInText(named(inText()), q("Q2"))
+            val vm = f.open()
+            assertEquals("Shop: cards", dev.pooltime.core.board.askerOf(vm.now.current))
+            vm.tap("Q1", "Yes")
+            if (!dialog) assertTrue(vm.send())
+            assertEquals("“Yes” goes to Shop: cards in 5 s", standLine(vm.now.items.first { it.id == "Q1" }, "shop", vm.answer("Q1")!!.at - 5_000))
+            // It is gone from the fleet by now: still not what the board calls it.
+            f.askers = false
+            f.push()
+            assertEquals("“Yes” goes to Shop: cards in 5 s", standLine(vm.now.items.first { it.id == "Q1" }, "shop", vm.answer("Q1")!!.at - 5_000))
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun aTakenAnswerStandsForItsQuestionAsItReadOnceTheSessionSaidMore() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText(), q("Q2"))
+        val vm = f.open()
+        confirmed(vm)
+        f.last = "m2" to "Merged."
+        f.push()
+        f.file = f.textBoard(inText(more = " "), q("Q2"))
+        f.push()
+        assertEquals(listOf("Q2"), vm.now.asks.map { it.id })
+        // In other words it may be what the session asks by now.
+        val g = Fleet(this)
+        g.asksInText(inText(), q("Q2"))
+        val other = g.open()
+        confirmed(other)
+        g.last = "m2" to "Merged. Shall I delete the branch?"
+        g.file = g.textBoard(inText(text = "Delete the branch?"), q("Q2"))
+        g.push()
+        assertEquals(listOf("Q1", "Q2"), other.now.asks.map { it.id })
+    }
+
+    /** The answer to Q1 went to its session, the connection dropped, and nothing sends it again: it may be there. */
+    private suspend fun TestScope.unsure(f: Fleet, vararg others: String = arrayOf(q("Q2")), words: String? = null): BoardViewModel {
+        f.asksInText(inText(), *others)
+        f.askerRefuses = { throw IllegalStateException("cut off") }
+        val vm = f.open()
+        if (words == null) confirmed(vm) else {
+            vm.say(vm.question("Q1"), words)
+            assertTrue(vm.send())
+            vm.leave()
+            runCurrent()
+        }
+        f.straight = false
+        f.push()
+        advanceTimeBy(60_000)
+        assertEquals(AnswerStep.Unsure, vm.answer("Q1")?.step)
+        f.straight = true
+        f.askerRefuses = null
+        f.push()
+        return vm
+    }
+
+    private fun Fleet.byBoard() = sent.filter { it.startsWith("s1") }
+
+    @Test
+    fun theRefusalOfOneAnswerSaysNothingOfTheOneBefore() = runTest {
+        for (code in listOf("answered_first", "moved_on", "not_as_shown")) for (restarted in listOf(false, true)) {
+            val f = Fleet(this)
+            var vm = unsure(f)
+            f.answeredFirst = code == "answered_first"
+            f.movedOn = code == "moved_on"
+            f.notAsShown = code == "not_as_shown"
+            vm.select("Q1")
+            vm.tap("Q1", "No")
+            assertTrue(vm.send(), code)
+            vm.leave()
+            runCurrent()
+            assertTrue("\"No\"" in f.bodies.last(), code)
+            if (restarted) vm = f.restart()
+            fun line() = vm.says("Q1")
+            if (code == "answered_first") {
+                assertEquals("Shop: cards had an answer to this already, so “No” was not sent", line())
+                assertEquals(listOf("Q2"), vm.now.asks.map { it.id })
+            } else {
+                assertEquals(listOf("Yes", AnswerStep.Unsure), vm.answer("Q1")?.let { listOf(it.label, it.step) }, code)
+                assertTrue("“Yes” was sent. It may have arrived" in line()!!, "$code: ${line()}")
+                assertTrue("“No” was not sent" in vm.now.notice!!, code)
+            }
+            // S has gone on by now, so it can only go by way of the board.
+            f.last = "m2" to "On the next card."
+            f.push()
+            advanceTimeBy(60_000)
+            vm.select("Q1")
+            vm.tap("Q1", "No")
+            vm.send()
+            vm.again("Q1")
+            vm.leave()
+            advanceTimeBy(60_000)
+            assertEquals(emptyList(), f.byBoard(), code)
+            Dispatchers.resetMain()
+        }
+    }
+
+    /** Somebody else's came first: that is an answer too. */
+    @Test
+    fun aMessageThatHadAnotherAnswerIsNotAskedAgain() = runTest {
+        val f = Fleet(this)
+        f.asksInText(inText(), q("Q2"))
+        f.answeredFirst = true
+        val vm = f.open()
+        vm.say(vm.question("Q1"), "after lunch")
+        assertTrue(vm.send())
+        vm.leave()
+        runCurrent()
+        assertEquals(listOf("Q2"), vm.now.asks.map { it.id })
+        // The board has other words for it.
+        f.file = f.textBoard(inText(text = "Put the card live?"), q("Q2"))
+        f.push()
+        runCurrent()
+        assertEquals(listOf("Q2"), vm.now.asks.map { it.id })
+        // What they typed surely isn't there.
+        assertTrue(vm.now.items.any { it.unsent?.words == "after lunch" })
+        assertEquals(emptyList(), f.byBoard())
+    }
+
+    @Test
+    fun anUnsureAnswerHoldsBackOnlyItsOwnMessage() = runTest {
+        val q5 = inText("Q5", text = "Which one?", at = 500)
+        val ways = mapOf<String, suspend (Fleet) -> Unit>(
+            "it said more" to { f ->
+                f.file = f.textBoard(inText(), q5)
+                f.push()
+                f.last = "m2" to "Tell me which one."
+                f.askerNeeds = "Which one?"
+                f.push()
+            },
+            "it can't be read" to { f ->
+                f.peekFails = true
+                f.file = f.textBoard(inText(), q5)
+                f.push()
+            },
+            "no text of it is named" to { f ->
+                f.file = board(inText(), q5)
+                f.push()
+            },
+            "it left the fleet" to { f ->
+                f.askers = false
+                f.file = f.textBoard(inText(), q5)
+                f.push()
+            },
+        )
+        for ((what, way) in ways) {
+            val f = Fleet(this)
+            val vm = unsure(f)
+            way(f)
+            runCurrent()
+            assertEquals("Yes", vm.answer("Q1")?.label, what)
+            assertNull(vm.answer("Q5"), what)
+            vm.select("Q5")
+            assertTrue(vm.tap("Q5", "No"), what)
+            vm.leave()
+            runCurrent()
+            assertEquals(listOf("s1 Q5: 4"), f.byBoard(), what)
+            // Its own question stays shut until its owner says so.
+            vm.select("Q1")
+            vm.tap("Q1", "No")
+            vm.leave()
+            runCurrent()
+            assertEquals(1, f.byBoard().size, what)
+            vm.back()
+            vm.forget("Q1")
+            assertNull(vm.answer("Q1"), what)
+            // And then it goes today's way.
+            vm.tap("Q1", "No")
+            vm.leave()
+            runCurrent()
+            assertEquals("s1 Q1: 4", f.byBoard().last(), what)
+        }
+    }
+
+    /** The other half: the board only gave the same message another number. */
+    @Test
+    fun anUnsureAnswerHoldsBackWhatTheSameMessageAsks() = runTest {
+        val f = Fleet(this)
+        val vm = unsure(f)
+        f.file = f.textBoard(inText("Q7", text = "Put the card live?", at = 300), q("Q2"))
+        f.push()
+        runCurrent()
+        assertEquals("Yes", vm.answer("Q7")?.label)
+    }
+
+    @Test
+    fun afterDismissNothingSaysThatWordsThatMayHaveArrivedWereNotSent() = runTest {
+        for (gone in listOf("before", "after")) {
+            val f = Fleet(this)
+            val vm = unsure(f, words = "after lunch")
+            suspend fun drop() {
+                f.file = f.textBoard(q("Q2"))
+                f.push()
+                runCurrent()
+            }
+            if (gone == "before") drop()
+            vm.forget(vm.now.items.single { it.answer != null }.id)
+            if (gone == "after") drop()
+            f.push()
+            runCurrent()
+            assertTrue(vm.now.items.none { it.unsent != null || it.answer != null }, "$gone: ${vm.now.items}")
+            assertTrue(vm.now.notice?.contains("not sent") != true, "$gone: ${vm.now.notice}")
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun whatASessionAsksAnewIsAskedThoughItReadsAsBefore() = runTest {
+        for (unsure in listOf(false, true)) {
+            val f = Fleet(this)
+            val vm = if (unsure) unsure(f) else {
+                f.asksInText(inText(), q("Q2"))
+                f.open().also { confirmed(it) }
+            }
+            // It asks without a question mark, and the board has that under the old number and words.
+            f.last = "m2" to "The other card is done too. Tell me whether to merge it."
+            f.askerNeeds = "Tell me whether to merge it."
+            f.file = f.textBoard(inText(at = 900), q("Q2"))
+            f.push()
+            advanceTimeBy(60_000)
+            f.push()
+            assertEquals(setOf("Q1", "Q2"), vm.now.asks.map { it.id }.toSet(), "$unsure")
+            assertNull(vm.answer("Q1"), "$unsure")
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun aSessionWithoutANameIsCalledAsInTheList() = runTest {
+        val f = Fleet(this)
+        f.askerName = ""
+        f.asksInText(inText(), q("Q2"))
+        val vm = f.open()
+        assertEquals("a1", dev.pooltime.core.board.askerOf(vm.now.current))
+        vm.tap("Q1", "Yes")
+        assertEquals("a1", dev.pooltime.core.board.askerOf(vm.now.current))
+        assertTrue(vm.send())
+        assertEquals("“Yes” goes to a1 in 5 s", standLine(vm.now.items.first { it.id == "Q1" }, "shop", vm.answer("Q1")!!.at - 5_000))
+        f.movedOn = true
+        vm.leave()
+        runCurrent()
+        assertEquals("Not sent: a1 has gone on since", vm.says("Q1"))
+    }
+
+    /** The ids of what went into the text of `a1`, as it came. */
+    private val Fleet.ids get() = bodies.map { FleetJson.parseToJsonElement(it).jsonObject }.filter { "after" in it }.map { it["send_id"].toString() }
+
+    @Test
+    fun theSameWordsForTheSameMessageAreTheSameAnswer() = runTest {
+        for (code in listOf("taken", "answered_first", "moved_on")) for (went in listOf(false, true)) {
+            val label = "$code, $went"
+            val f = Fleet(this)
+            val vm = unsure(f, words = "after lunch")
+            f.answeredFirst = code == "answered_first"
+            f.movedOn = code == "moved_on"
+            if (went) {
+                // It can't be shown finished again, and is sent again all the same.
+                f.last = "m2" to "On it."
+                f.push()
+                runCurrent()
+            }
+            vm.select("Q1")
+            vm.say(vm.question("Q1"), "after lunch")
+            vm.send()
+            vm.leave()
+            runCurrent()
+            assertEquals(2, f.ids.size, label)
+            assertEquals(1, f.ids.toSet().size, label)
+            assertTrue("s1 Q1: after lunch" !in f.sent, label)
+            if (code == "taken") assertEquals(AnswerStep.Sent, vm.answer("Q1")?.step, label)
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun anAnswerThatArrivedIsNoneToWhatItsQuestionBecame() = runTest {
+        for (how in listOf("tapped", "typed", "again")) {
+            val f = Fleet(this)
+            val vm = if (how == "typed") unsure(f, words = "after lunch") else unsure(f)
+            // It did arrive. The session asks two things now, so no answer to them is shown finished.
+            f.last = "m2" to "Merged.\n\nShall I delete the branch?\n\nOr shall I keep it?"
+            f.askerNeeds = "Shall I delete the branch?"
+            f.file = f.textBoard(inText(text = "Delete the branch?"), q("Q2"))
+            f.push()
+            runCurrent()
+            val now = vm.question("Q1")
+            assertEquals("Delete the branch?", now.text, how)
+            vm.select("Q1")
+            fun answer() = if (how == "tapped") vm.pick(now, now.options.first { it.label == "Yes" }) else vm.say(now, "after lunch")
+            if (how == "again") assertTrue(vm.again("Q1")) else {
+                answer()
+                // What it says by now is read.
+                runCurrent()
+                vm.back()
+                // Then they leave before it is looked at again.
+                answer()
+                assertNull(vm.now.finished, how)
+            }
+            vm.leave()
+            runCurrent()
+            f.push()
+            advanceTimeBy(1_000)
+            assertTrue(f.told.none { it.startsWith("s1") }, "$how: ${f.sent}")
+            assertTrue("Q1" in vm.now.asks.map { it.id }, "$how: ${vm.now.items}")
+            assertTrue(vm.answer("Q1")?.step !in listOf(AnswerStep.Sent, AnswerStep.AtMachine), "$how: ${vm.answer("Q1")}")
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun wordsOfAnEarlierAnswerThatMayHaveArrivedAreNeverCalledUnsent() = runTest {
+        for (code in listOf("answered_first", "moved_on")) {
+            val f = Fleet(this)
+            val vm = unsure(f, words = "after lunch")
+            // The same words for what it says next are another answer.
+            f.last = "m2" to "All green now. Go?"
+            f.askerNeeds = "All green now. Go?"
+            f.push()
+            runCurrent()
+            f.answeredFirst = code == "answered_first"
+            f.movedOn = code == "moved_on"
+            vm.select("Q1")
+            vm.say(vm.question("Q1"), "after lunch")
+            // What it says by now is read.
+            runCurrent()
+            vm.back()
+            vm.say(vm.question("Q1"), "after lunch")
+            assertTrue(vm.send(), code)
+            vm.leave()
+            runCurrent()
+            assertEquals(2, f.ids.toSet().size, code)
+            assertTrue("not sent" !in vm.says("Q1").orEmpty(), "$code: ${vm.says("Q1")}")
+            assertTrue("not sent" !in vm.now.notice.orEmpty(), "$code: ${vm.now.notice}")
+            f.file = f.textBoard(q("Q2"))
+            f.push()
+            runCurrent()
+            assertTrue(vm.now.items.none { it.unsent != null }, "$code: ${vm.now.items}")
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun eachOfTwoUncertainAnswersStaysSo() = runTest {
+        for (how in listOf("left alone", "taken back")) {
+            val f = Fleet(this)
+            val vm = unsure(f)
+            val yes = f.ids.first()
+            f.askerRefuses = { throw IllegalStateException("cut off") }
+            vm.select("Q1")
+            vm.tap("Q1", "No")
+            assertTrue(vm.send())
+            vm.leave()
+            runCurrent()
+            f.straight = false
+            f.push()
+            advanceTimeBy(60_000)
+            assertEquals(listOf("No", AnswerStep.Unsure), vm.answer("Q1")?.let { listOf(it.label, it.step) }, how)
+            // Its session can't take it now.
+            vm.select("Q1")
+            assertTrue(vm.again("Q1"), how)
+            vm.leave()
+            runCurrent()
+            if (how == "taken back") vm.takeBack("Q1") else advanceTimeBy(60_000)
+            assertEquals(listOf("No", AnswerStep.Unsure), vm.answer("Q1")?.let { listOf(it.label, it.step) }, how)
+            assertTrue("not sent" !in vm.now.notice.orEmpty(), "$how: ${vm.now.notice}")
+            assertEquals(emptyList(), f.byBoard(), how)
+            // That one surely isn't there: the first may be, and goes again as old as it is.
+            f.straight = true
+            f.askerRefuses = null
+            f.movedOn = true
+            f.push()
+            vm.select("Q1")
+            assertTrue(vm.again("Q1"), how)
+            vm.leave()
+            runCurrent()
+            assertEquals(listOf("Yes", AnswerStep.Unsure), vm.answer("Q1")?.let { listOf(it.label, it.step) }, how)
+            f.movedOn = false
+            vm.select("Q1")
+            assertTrue(vm.again("Q1"), how)
+            vm.leave()
+            runCurrent()
+            assertEquals(yes, f.ids.last(), how)
+            val ago = FleetJson.parseToJsonElement(f.bodies.last()).jsonObject.entries.single { "ago" in it.key || "first" in it.key }.value.jsonPrimitive.content.toLong()
+            assertTrue(ago >= 60_000, "$how: $ago")
+            Dispatchers.resetMain()
+        }
+    }
+
+    private companion object {
+        const val SAID = "The card is done.\n\nShall I merge #12?\n\n- Merge now\n- Wait for the review"
     }
 }

@@ -3,6 +3,7 @@ package dev.pooltime.core.repo
 import dev.pooltime.core.model.withModelChange
 import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.outbox.After
 import dev.pooltime.core.outbox.DialogAnswer
 import dev.pooltime.core.outbox.ShownQuestion
 import dev.pooltime.core.prompt.withoutCall
@@ -347,9 +348,10 @@ class SessionsRepository(
         dialog: String? = null,
         answers: List<DialogAnswer>? = null,
         shown: List<ShownQuestion>? = null,
+        after: After? = null,
     ): CommandOutcome =
         optimistic(id, { it.copy(state = SessionState.Working, status = SessionStatus.Busy, needs = null, waitingFor = null, with = null, activity = Activity(ActivityKind.Active), unsettled = true) }) {
-            it.reply(id, text, images, sendId, triedMsAgo, dialog, answers, shown)
+            it.reply(id, text, images, sendId, triedMsAgo, dialog, answers, shown, after)
         }
 
     /**
