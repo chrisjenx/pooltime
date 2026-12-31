@@ -46,13 +46,10 @@ impl NoYes {
     /// Beside the grey yes.
     pub fn says(self) -> String {
         match self {
-            NoYes::Unseen => "once all of it was in view".into(),
+            NoYes::Unseen => "read it first".into(),
             NoYes::BeingRead => "once it was checked".into(),
             NoYes::Hidden => "not while part of it is hidden".into(),
-            NoYes::Changed(at) => format!(
-                "changed at {}: a yes to the words above no longer counts",
-                data::clock(at, None)
-            ),
+            NoYes::Changed(at) => format!("changed at {}", data::clock(at, None)),
         }
     }
 
@@ -282,7 +279,10 @@ impl App {
                 if look {
                     self.open_question(Key::Change(new), Instant::now());
                 }
-            } else if matches!(p.at, Spot::Question(_) | Spot::Choice(_, 1)) {
+            } else if matches!(
+                p.at,
+                Spot::Question(_) | Spot::Choice(_, 1) | Spot::Script(_)
+            ) {
                 p.at = Spot::New(n);
                 p.digit = None;
             }

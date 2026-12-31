@@ -10,7 +10,7 @@ use super::super::super::model::plain;
 use super::super::super::ui::{grey, AMBER, RED};
 use super::super::levels;
 use super::super::script::{beside, shows, successor, text_of, Beside, Had, NoYes, Reader};
-use super::super::{data, Fold, Held, HeldState, Key, Spot};
+use super::super::{data, Fold, Key, Spot};
 use super::{bold, ends, fit, green, marked, on_day, width, Builder, Part, NARROW};
 use crate::fleet::list::checks::Fact;
 use crate::fleet::list::levels::{Change, Level, What};
@@ -108,7 +108,7 @@ fn passes(s: &Stage) -> String {
     };
     if !s.kinds.is_empty() {
         let kinds: Vec<_> = s.kinds.iter().map(|k| plain(k)).collect();
-        text += &format!(", and only for: {}", kinds.join(", "));
+        text += &format!(", only for {}", kinds.join(", "));
     }
     text
 }
@@ -144,14 +144,17 @@ impl Builder<'_> {
     /// leads to it.
     pub(super) fn framed_script(&mut self, key: &Key, c: &Change) {
         let start = self.out.len();
-        for whole in [true, false] {
+        for (whole, tight) in [(true, false), (false, false), (false, true)] {
             self.out.truncate(start);
             self.page.scripts.whole.replace(None);
+            self.tight = tight;
             self.framed_as(key, c, whole);
+            self.tight = false;
             if self.out.len() - start <= self.room {
                 break;
             }
         }
+        self.gap();
     }
 
     /// What of `c` stands above its choices; `whole`: with the script, or what is new in it. Why there
@@ -200,21 +203,28 @@ impl Builder<'_> {
             self.labelled("", vec![(text, plain_)], head);
         }
         self.labelled("What it does", vec![(plain(does), plain_)], head);
+        const CAN: &str = "and can do there whatever you can";
         let runs = match self.read.runs_on.as_slice() {
             [] => (
-                "no machine that is up has the project now".to_owned(),
+                format!("no machine that is up has the project now, {CAN}"),
                 amber(),
             ),
-            [one] => (plain(one), plain_),
+            [one] => (format!("{}, {CAN}", plain(one)), plain_),
             all => {
                 let all: Vec<_> = all.iter().map(|m| plain(m)).collect();
                 let (last, first) = all.split_last().expect("there are some");
-                let text = format!("{} or {last}, whichever is up", first.join(", "));
+                let text = format!("{} or {last}, {CAN}", first.join(", "));
                 (text, plain_)
             }
         };
         self.labelled("Runs on", vec![runs], head);
-        let checked = self.checked(c, script);
+        let checked = match next {
+            // Not beside what is there now.
+            Some(_) => vec![("it changed since, see what is new".into(), grey())],
+            None => self.checked(c, script),
+        };
+        let doubt = c.reading.as_ref();
+        let doubt = doubt.is_some_and(|r| r.is_of(script) && r.result == Outcome::Doubt);
         let row = self.out.len();
         self.labelled("Checked", checked, head);
         for r in &mut self.out[row..] {
@@ -237,7 +247,10 @@ impl Builder<'_> {
             Some(h) if !h.same => h.script.as_deref(),
             _ => before.as_deref(),
         };
-        let new = old.and_then(|old| beside(old, script)).filter(|_| whole);
+        let new = old.and_then(|old| beside(old, script));
+        let others = new.iter().flatten();
+        let others = others.filter(|b| matches!(b, Beside::New(..))).count();
+        let new = new.filter(|_| whole);
         let seen = self.page.scripts.was_seen(script);
         let shown = match &new {
             Some(all) => {
@@ -260,8 +273,16 @@ impl Builder<'_> {
                 self.page.scripts.whole.replace(Some(script.clone()));
                 true
             }
+            // What they didn't read they needn't now: another is in its place.
+            None if next.is_some() => false,
             None => {
-                let label = format!("Read the script, {}", self.count(script));
+                let mut label = format!("Read the script, {}", self.count(script));
+                if others > 0 {
+                    let is = if others == 1 { "is" } else { "are" };
+                    label += &format!(", {others} {is} different");
+                }
+                // Said above, where the check has a doubt.
+                let red_lines = if doubt { BTreeSet::new() } else { red_lines };
                 self.leads_to_script(n, label, Some((seen, &red_lines)));
                 seen
             }
@@ -283,7 +304,6 @@ impl Builder<'_> {
             self.push(vec![self.lead(&spot, 0, 2), text], Some(spot));
         }
         self.gap();
-        self.text("It can do there whatever you can.", 0, Style::new(), here());
         self.wrote(n, c, before.is_some());
         match next.and_then(|n| self.read.whole.changes.get(&n)) {
             Some(c) => Some(NoYes::Changed(c.at)),
@@ -303,12 +323,12 @@ impl Builder<'_> {
         };
         match (h.yes, h.same) {
             (true, false) => {
-                format!("Not approved: it changed at {clock}, before your yes counted. {runs}")
+                format!("Not approved: it changed at {clock}. {runs}")
             }
             (true, true) => {
-                format!("Not approved: what the check found came before your yes counted. {runs}")
+                format!("Not approved: see what the check found meanwhile. {runs}")
             }
-            (false, _) => format!("Changed at {clock}, while you had it open."),
+            (false, _) => format!("Changed at {clock}."),
         }
     }
 
@@ -339,10 +359,7 @@ impl Builder<'_> {
         let Some(r) = its else {
             return vec![match c.is_being_read(self.at) {
                 true => ("not yet, it is being read".into(), grey()),
-                false => (
-                    "No. Nothing and nobody has checked this script.".into(),
-                    amber(),
-                ),
+                false => ("No. Nothing has checked this script.".into(), amber()),
             }];
         };
         match r.result {
@@ -351,10 +368,7 @@ impl Builder<'_> {
                 Style::new(),
             )],
             Outcome::None if r.told_nothing() => vec![(format!("No. {}", plain(&r.says)), amber())],
-            Outcome::None => vec![(
-                "No. Nothing and nobody has checked this script.".into(),
-                amber(),
-            )],
+            Outcome::None => vec![("No. Nothing has checked this script.".into(), amber())],
             Outcome::Doubt => {
                 let one = |(i, f): (usize, &crate::fleet::list::reading::Found)| {
                     let says = plain(&f.says);
@@ -404,8 +418,13 @@ impl Builder<'_> {
                 line.push(Span::styled(" seen", grey()));
             }
             if !red_lines.is_empty() {
-                let text = format!("   {}", seem_to_delete(red_lines));
-                line.push(Span::styled(text, red()));
+                let text = Span::styled(format!("   {}", seem_to_delete(red_lines)), red());
+                if width(&line) + text.width() <= self.width {
+                    line.push(text);
+                } else {
+                    self.push(line, Some(spot.clone()));
+                    line = vec![Span::raw(" "), text];
+                }
             }
         }
         self.push(Line::from(fit(line, self.width)), Some(spot));
@@ -516,9 +535,8 @@ impl Builder<'_> {
             None => "The assistant".into(),
         };
         for text in [
-            format!("{who} wrote it, and the lines above but for “Checked”."),
-            "It gets the links of the request. A file of the project that it starts can change unasked."
-                .into(),
+            format!("{who} wrote it, and “Why” and “What it does”."),
+            "If it starts a file of the project, that file can change without asking you.".into(),
             "You can take a yes back at any time, under “How work gets done here”.".into(),
         ] {
             self.text(&text, 4, Style::new(), None);
@@ -598,7 +616,7 @@ impl Builder<'_> {
             self.gap();
             let get = if open == 1 { "gets" } else { "get" };
             let text = format!(
-                "{open} open request{} {get} these steps, where they fit. What is closed stays closed.",
+                "{open} open request{} {get} these steps, where they fit.",
                 s(open)
             );
             self.text(&text, 0, grey(), Some(head.clone()));
@@ -626,26 +644,11 @@ impl Builder<'_> {
     // After the yes.
 
     /// What holds after their yes to `c`, and what taking it back means.
-    pub(super) fn holds_now(&self, c: &Change, held: Option<&Held>, when: &str) -> Vec<String> {
+    pub(super) fn holds_now(&self, c: &Change, when: &str) -> Vec<String> {
         match &c.what {
-            What::Check { name, script, .. } => {
-                let mut when = when.to_owned();
-                if held.is_none_or(|h| h.state == HeldState::Holding) {
-                    let n = script.lines().count();
-                    let del = deletes(script).len();
-                    let with = match del {
-                        0 => String::new(),
-                        n => format!(", with the {n} delete{}", s(n)),
-                    };
-                    when += &format!(" to its {n} line{}{with}", s(n));
-                }
-                let runs = match self.read.runs_on.as_slice() {
-                    [] => String::new(),
-                    [one] => format!(" It runs on {}.", plain(one)),
-                    all => format!(" It runs on {}, whichever is up.", all.join(" or ")),
-                };
-                let does = format!("“{}” is done when the script says so.{runs}", plain(name));
-                vec![when, does]
+            What::Check { name, .. } => {
+                let does = format!("“{}” is done when the script says so.", plain(name));
+                vec![when.to_owned(), does]
             }
             What::Stages { stages, .. } => {
                 let names: Vec<_> = stages.iter().map(|x| plain(&x.name)).collect();
@@ -773,17 +776,18 @@ impl Builder<'_> {
         };
         let style = if open { bold() } else { Style::new() };
         let style = self.style(spot.as_ref().unwrap_or(&nowhere), style);
-        left.push(Span::styled(super::cut(&plain(&x.name), col - 4), style));
+        let narrow = self.width < NARROW;
+        let room = if narrow { self.width } else { col - 4 };
+        left.push(Span::styled(super::cut(&plain(&x.name), room), style));
         let gap = col.saturating_sub(width(&left));
         left.push(Span::raw(" ".repeat(gap)));
-        let narrow = self.width < NARROW;
         if !narrow {
             left.push(Span::styled(what.clone(), grey()));
         }
         let right = vec![Span::styled(counts.join(" · "), grey())];
         self.push(ends(left, right, self.width), spot);
         if narrow {
-            self.text(&what, 5, grey(), None);
+            self.text(&what.replace("   ", ", "), 5, grey(), None);
         }
         if !open {
             return;

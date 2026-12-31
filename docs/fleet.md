@@ -3422,11 +3422,12 @@ that runs as your user on a machine with a view could use that view's token:
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
 | `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/drop` `{why}` | you don't want it any more |
-| `POST /fleet/v1/lists/{id}/changes/{C2}/answer` `{shown, said, words}` | your answer to a change of how it works: `yes`, `no`, `never` (nor propose it again) or `words`. `shown` is the change as the list has it: `what`, `why`, `examples`, `counted`, `said`, `said_in` and, for a script, `reading`, those it has. Anything else is refused (409), but another `reading` only for a yes. A SHA-256 of the change as it is then is kept with your answer |
+| `POST /fleet/v1/lists/{id}/changes/{C2}/answer` `{shown, said, words}` | your answer to a change of how it works: `yes`, `no`, `never` (nor propose it again) or `words`. `shown` is the change as the list has it: `what`, `why`, `examples`, `counted`, `said`, `said_in` and, for a script, `reading`, those it has. Anything else is refused (409), but another `reading` only for a yes. A yes to a script is refused while it is [being read](#checks), for 5 minutes at most. A SHA-256 of the change as it is then is kept with your answer |
 | `POST /fleet/v1/lists/{id}/levels` `{area, level, from, does, limit}` | how much it decides in an [area](#how-much-an-assistant-decides). To raise one, `from` (the level it is at) and `does` (what the new one lets it do) have to be what the list's `areas` says |
 | `POST /fleet/v1/lists/{id}/rules` `{area, text}` | a rule in your own words |
 | `POST /fleet/v1/lists/{id}/rules/{L1}/end` | a rule holds no longer |
-| `POST /fleet/v1/lists/{id}/checks/end` `{name}` | a script you approved runs no longer |
+| `POST /fleet/v1/lists/{id}/changes/{C2}/back` | takes back your yes to other stages: those before are so again |
+| `POST /fleet/v1/lists/{id}/checks/end` `{name}` | a script you approved runs no longer: a session's word is enough again for its stage |
 | `POST /fleet/v1/lists/{id}/decisions/{D4}/undo` | takes back what it decided, or says no to what it announced |
 | `POST /fleet/v1/lists/{id}/left` `{at, seen}` | you left the page: when, by the server's clock, and which of your messages (`["M3"]`) were in view with what became of them |
 | `DELETE /fleet/v1/lists/{id}` | deletes it with all that is on it |
@@ -3508,7 +3509,17 @@ is too, if the session takes the mouse. The session gets a window that is one ro
 **When the assistant proposes to decide more by itself**, or a new rule, that stands apart under the questions with `⇄`, and is counted by itself (`1 change`). It never opens
 by itself. Opened, it is in a frame: what it does today, what from now on, and why, with answers of yours and what would have happened instead (that last is the assistant's word, as is all after *It says*). A number and `Enter` answer it;
 in a small window a yes counts only once all of it was in view. A yes goes out after 10 seconds. The frame then says what holds and since when, and *Take it back*
-undoes it, until you leave the page. Proposed stages and checks are not on the page yet.
+undoes it, until you leave the page.
+
+**When it proposes a script** that tells whether a stage is done, or other stages, that stands there too (`How work gets done: …`). The frame of a script says that it would run by itself, why, what it does,
+on which machines, and what the [automatic check](#checks) found, or that nothing checked it. Then the script itself: in the frame where it has room, else behind *Read the script*, over the whole window.
+
+- **A yes is to the text you had in view.** Until all of the script was, `1` is grey and says so, and so it is while the check reads it. Lines that seem to delete are red, and the yes counts them.
+- **Another script for the same stage** shows the lines that differ from the one that has your yes, and each line that seems to delete. The old one runs until you say yes.
+- **When it changes while you have it open**, nothing moves: `1` turns grey, and *See what is new* leads to the new one. When it changed before your yes got there, the frame says *Not approved*.
+- "*Why*" and "*What it does*" are the words of whoever wrote it, which *Who wrote it* says. Only *Checked* is pooltime's.
+
+**How work gets done here**, at the end of the page, has each stage and what passes it. `Enter` on one with a script leads to reading it and to taking your yes back. The app doesn't show any of this yet.
 
 **What it decided without you** since you were last there is one line under "Since …", and so is each level that changed, with who changed it. `Enter` on a decision offers to undo
 it, and says first what that takes, or to be asked again. What can't be undone stands openly under the questions for the 24 hours before it is done, with a way to say no.
@@ -3577,9 +3588,9 @@ was dropped counts for nothing.
 Whatever a check said is for the links that it saw: when those change, it has to say it anew. Nor can a request change to a kind that doesn't go through a stage with a check.
 
 **Scripts** tell the rest, such as whether a site is live. The assistant proposes one with all of its text, and nothing of it runs before your yes. From
-then on just that text runs, and only for a stage that names it:
+then on just that text runs, and only for the stage it was proposed for (`step`). One yes is to both, and the script goes when its stage does:
 
-- The server keeps its SHA-256 and compares it before each run, and so does the machine. Another text of that name needs another yes, and until then the old one runs.
+- The server keeps its SHA-256 and compares it before each run, and so does the machine. Another text needs another yes, and until then the old one runs.
 - A machine that is up and has the project runs it, the one you work at only when no other has it, in the project's checkout as it is there. The text goes straight to
   `/bin/sh`, `bash` or `python3` (its first line says which), not through a file, and what the request links is handed over beside it, as arguments and as JSON on standard input, never as a part of it.
 - It has a minute. After that, and when it ends, whatever it started is ended too, unless that made itself independent.
@@ -3590,7 +3601,8 @@ then on just that text runs, and only for a stage that names it:
 
 A program that has a machine's token can answer for a run that this machine was given, as with all that machines report. It is **no sandbox**: a script can do what your user can on that machine, so read it before your yes. It gets the profile's GitHub sign-in (`GH_TOKEN`), but not the rest of the agent's
 environment. A file of the checkout that it starts is not a part of what you approved, and sessions can change that. `POST …/checks/end` takes a script back;
-a stage that names it then waits until you approve one of that name or other stages.
+a session's word is then enough for its stage. A new proposal for the same stage takes the place of one you haven't answered (`follows`), and *don't suggest it again* holds for any
+script for that stage, until you ask for one.
 
 **A proposed script is checked by itself**: by rules at once, by a model seconds to minutes later. That lets nothing happen: you are asked as before, and what was found stands on
 the change (`reading`), beside the script.
@@ -3793,15 +3805,15 @@ runs as your user could use the view's token.
 | `pooltime view take-over FOLDER --dry-run` | says what would come over, what is proposed and what is left out with the reason; changes nothing |
 | `pooltime view take-over FOLDER` | says the same, and does just that once you typed `yes` |
 | `… --area L3=merge` | gives a rule its [area](#how-much-an-assistant-decides), where the files don't tell |
-| `… --without NAME` | leaves a script out; its stage is proposed without a check |
+| `… --without NAME` | leaves a script out |
 | `pooltime view take-over FOLDER --back` | deletes the list that these files made here, with all that is on it, also what came since, after a typed `yes`. A list that was there before them it leaves alone |
 
 - **The files are only read.** So the way back is to let the try-out's assistant go on with them. While it still works on them only `--dry-run` goes.
 - **They are data, and no yes of yours.** Your words come with `source` `imported`, and `before` on each thing says how it was known there, what had
   passed and by whom, and the notes. A stage that you had passed there passes nothing here, and an answer you gave there allows nothing: the assistant asks again. What a check had said counts as a
   session's word, until the check here has looked. A request whose words no message has counts as the assistant's own finding.
-- **Scripts and rules are proposed**, for your yes on the list's page, and so are the stages, once you answered every script that they name: run the command again then. A stage whose
-  script you didn't approve is proposed without it. A script gets less here than there, only `request` and `links`: the plan names those that speak of more.
+- **Rules and stages are proposed**, for your yes on the list's page, and so are the scripts, once you said yes to the stages they are for: run the command again then. Until a script has your
+  yes, a session's word is enough for its stage. A script gets less here than there, only `request` and `links`: the plan names those that speak of more.
 - **Run it as often as you like.** What was taken once isn't taken again, also when the list has let go of it since, and nothing on the list is changed. What changed in the files since is named, not taken.
 - **Left out**, each time with the reason: what is over for longer than a list keeps it, questions still open in a session's dialog, what a session wrote, rules you ended, decisions, the history but for the notes,
   and pictures, of which the list has the paths. The levels start as everywhere, and nothing is switched on.

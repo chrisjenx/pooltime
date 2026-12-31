@@ -124,6 +124,8 @@ pub struct Builder<'a> {
     width: usize,
     room: usize,
     height: usize,
+    /// Without empty rows, where all has no room else.
+    tight: bool,
     now: Instant,
     /// The time by the server's clock.
     at: u64,
@@ -149,6 +151,7 @@ impl<'a> Builder<'a> {
             width,
             room,
             height,
+            tight: false,
             now,
             at,
             part: Part::Questions,
@@ -202,7 +205,7 @@ impl<'a> Builder<'a> {
 
     /// An empty row, but never two, nor one at the top.
     fn gap(&mut self) {
-        if self.out.last().is_some_and(|r| r.line.width() > 0) {
+        if !self.tight && self.out.last().is_some_and(|r| r.line.width() > 0) {
             self.push(Line::default(), None);
         }
     }

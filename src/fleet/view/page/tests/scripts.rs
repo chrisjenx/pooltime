@@ -113,6 +113,7 @@ pub(super) fn replaced(l: &mut Value, script: &str) {
     l["changes"]["C1"]["settled_at"] = json!(NOW - 2 * MINUTE);
     l["changes"]["C1"]["settled"] = json!("another took its place");
     let mut c = proposal("announced", script);
+    c["what"]["does"] = json!("Looks whether the blog of the shop has the links of the request.");
     (c["follows"], c["at"]) = (json!(1), json!(NOW - 2 * MINUTE));
     l["changes"]["C2"] = c;
 }
@@ -142,12 +143,11 @@ fn a_short_script_is_read_in_its_frame_and_gets_a_yes() {
     p.has("─ How work gets done: a script checks “announced” ─");
     p.has("From now on this script would run by itself and say when “announced” is done.");
     p.has("Why            Today a session says so. 2 of the last 9 times it was wrong.");
-    p.has("Runs on        mini-1 or mini-2, whichever is up");
+    p.has("Runs on        mini-1 or mini-2, and can do there whatever you can");
     p.has("Checked        ✓ An automatic check read it and found nothing dangerous.");
     for l in NEWS.lines() {
         p.has(l);
     }
-    p.has("It can do there whatever you can.");
     p.has("2 No, a session's word is enough");
     assert!(!p.screen().to_lowercase().contains("safe"));
     // `enter` alone is no yes.
@@ -156,7 +156,7 @@ fn a_short_script_is_read_in_its_frame_and_gets_a_yes() {
     assert!(p.app.lists.held.is_empty());
     let (mut p, _) = news((104, 48));
     yes(&mut p);
-    p.has("on your yes to its 5 lines");
+    p.has("on your yes");
     p.now += HOLD_FOR_GOOD;
     let s = p.app.answers_due(p.now, false, false).remove(0);
     assert_eq!(s.said().unwrap(), Said::Yes);
@@ -173,8 +173,8 @@ fn a_yes_takes_all_of_the_script_in_view() {
     c["reading"] = doubt(&script);
     let mut p = asked(&mut l, c, (104, 30));
     p.has("An automatic check has a doubt: line 64 seems to delete or overwrite something.");
-    p.has("▸ Read the script, 64 lines   line 64 seems to delete");
-    p.has("1 Yes, from now on   once all of it was in view");
+    p.has("▸ Read the script, 64 lines");
+    p.has("1 Yes, from now on   read it first");
     assert_eq!(p.page().at, Spot::Script(1));
     yes(&mut p);
     p.has("not sent: read all of the script first");
@@ -182,7 +182,7 @@ fn a_yes_takes_all_of_the_script_in_view() {
 
     at(&mut p, Spot::Script(1));
     p.key(KeyCode::Enter);
-    p.has("The script for “live”, 64 lines.");
+    p.has("The script for “live”, 64 lines");
     p.has("more lines");
     // Left before its end: still none. Its start alone, or its end alone, isn't all of it.
     p.key(KeyCode::Esc);
@@ -202,7 +202,6 @@ fn a_yes_takes_all_of_the_script_in_view() {
     p.has("1 Yes, from now on, with the 1 delete");
     yes(&mut p);
     assert_eq!(p.app.lists.held.len(), 1);
-    p.has("to its 64 lines, with the 1 delete");
 }
 
 /// Rows scrolled past in one window say nothing of what a narrower one shows.
@@ -217,7 +216,7 @@ fn what_was_skipped_in_the_reader_was_not_in_view() {
     r.top.set(usize::MAX);
     p.has("That was all of it.");
     p.key(KeyCode::Enter);
-    p.has("once all of it was in view");
+    p.has("read it first");
     p.has("▸ Read the script");
 }
 
@@ -264,7 +263,7 @@ fn a_yes_waits_while_it_is_being_read() {
 
 #[test]
 fn no_check_is_claimed_that_was_not_made() {
-    let none = "No. Nothing and nobody has checked this script.";
+    let none = "No. Nothing has checked this script.";
     // It took too long.
     let mut c = proposal("announced", NEWS);
     c.as_object_mut().unwrap().remove("reading");
@@ -307,13 +306,14 @@ fn it_changes_while_it_is_open() {
     p.has("The script, as you had it open");
     p.has("shop.example/news");
     p.has("See what is new, 1 line");
-    p.has("a yes to the words above no longer counts");
+    p.has("1 Yes, from now on   changed at");
+    p.hasnt("found nothing dangerous");
     assert_eq!(p.page().at, Spot::New(1));
     yes(&mut p);
     assert!(p.app.lists.held.is_empty());
     at(&mut p, Spot::New(1));
     p.key(KeyCode::Enter);
-    p.has("while you had it open.");
+    p.has("Changed at");
     p.has("What is different from what you had open");
     p.has("3  - page=$(curl -fsS https://shop.example/news) || exit 1");
     p.has("3  + page=$(curl -fsS https://shop.example/blog) || exit 1");
@@ -371,7 +371,7 @@ fn a_yes_that_came_too_late_says_so_and_shows_what_is_new() {
     p.app.answer_sent(&s, Err(refused()), now);
     next(&mut p, &mut l);
     p.has("Not approved: it changed at");
-    p.has("before your yes counted. Nothing runs.");
+    p.has(". Nothing runs.");
     p.has("What is different from what you had open");
     p.hasnt("✓ Changed");
     assert!(p.app.lists.held.is_empty());
@@ -391,7 +391,7 @@ fn what_the_check_finds_after_the_yes_takes_another_look() {
     p.app.answer_sent(&s, Err(refused()), now);
     l["changes"]["C1"]["reading"] = doubt(NEWS);
     next(&mut p, &mut l);
-    p.has("Not approved: what the check found came before your yes counted. Nothing runs.");
+    p.has("Not approved: see what the check found meanwhile. Nothing runs.");
     p.has("An automatic check has a doubt");
 }
 
@@ -428,7 +428,7 @@ fn a_yes_is_taken_back_in_the_frame_and_later() {
     approved(&mut l, "announced", NEWS, 1, 0);
     next(&mut p, &mut l);
     p.has("✓ Changed: a script checks “announced”");
-    p.has("“announced” is done when the script says so. It runs on mini-1 or mini-2, whichever is up.");
+    p.has("“announced” is done when the script says so.");
     p.has("Take it back: a session's word is enough");
     let end = |a: Action| match a {
         Action::Page(Do::Set { what, body, .. }) => (what, body),
@@ -450,7 +450,7 @@ fn a_yes_is_taken_back_in_the_frame_and_later() {
     p.has("a script, 5 lines   your yes today");
     at(&mut p, Spot::ReadWay("announced".into()));
     p.key(KeyCode::Enter);
-    p.has("The script for “announced”, 5 lines.");
+    p.has("The script for “announced”, 5 lines");
     p.key(KeyCode::Enter);
     at(&mut p, Spot::EndWay("announced".into()));
     assert_eq!(end(p.key(KeyCode::Enter)), want);
@@ -476,7 +476,7 @@ fn stages_show_the_whole_way_and_get_a_yes() {
     let c = more_steps(&l);
     let mut p = asked(&mut l, c, (104, 48));
     p.has("How work gets done: 1 more step");
-    p.has("you looked: done by your yes on this page, and only for: what customers see");
+    p.has("you looked: done by your yes on this page, only for what customers see");
     p.has("2 No, leave it as it is");
     yes(&mut p);
     assert_eq!(p.app.lists.held.len(), 1);

@@ -264,7 +264,21 @@ impl Page {
                 };
                 with(vec![first.into(), from])
             }
-            Spot::Wrote(n) => with(vec!["enter to see who".into(), choose(&Key::Change(*n))]),
+            Spot::Wrote(n) => {
+                let who = match self.unfolded.contains(&Fold::Wrote) {
+                    true => "enter closes it",
+                    false => "enter to see who",
+                };
+                with(vec![who.into(), choose(&Key::Change(*n))])
+            }
+            Spot::Way(s)
+                if self
+                    .behind
+                    .as_ref()
+                    .is_some_and(|b| b.step.as_ref() == Some(s)) =>
+            {
+                vec!["↓ for what you can do".into(), chat]
+            }
             Spot::Way(_) => vec!["enter to see what you can do".into(), chat],
             Spot::ReadWay(_) => vec!["enter to read it".into(), chat],
             Spot::EndWay(_) => vec!["enter to take it back".into(), chat],

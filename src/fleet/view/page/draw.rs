@@ -129,10 +129,7 @@ fn read_script(
                 .fg(Color::White)
                 .add_modifier(ratatui::style::Modifier::BOLD),
         ),
-        Span::styled(
-            format!(", {} lines. It gets the links of the request.", r.lines()),
-            grey(),
-        ),
+        Span::styled(format!(", {} lines", r.lines()), grey()),
     ];
     let mut lines = vec![rows::ends(title, Vec::new(), width), Line::default()];
     let room = height.saturating_sub(4);

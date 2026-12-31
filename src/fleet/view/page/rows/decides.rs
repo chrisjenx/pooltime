@@ -420,7 +420,7 @@ impl Builder<'_> {
             What::Stages { .. } | What::Check { .. } => {
                 let (first, rest) = when.split_at(1);
                 let when = format!("{}{rest}", first.to_uppercase());
-                let says = self.holds_now(c, held, &when);
+                let says = self.holds_now(c, &when);
                 let back = self.back(c, held.is_some());
                 let can = held.is_none() || self.app.can_change(&Key::Change(n));
                 self.framed(title, &head, grey(), |b| {
