@@ -30,6 +30,9 @@ fn session(id: &str, state: SessionState, status: Option<SessionStatus>) -> Sess
     }
 }
 
+/// What GitHub says, if it can be asked, and the links it was asked about each time.
+type Github = (Option<Pulls>, Vec<Vec<String>>);
+
 /// A list, the machine its assistant `a1` is on, and what that machine was handed.
 struct Rig {
     state: Arc<FleetState>,
@@ -38,7 +41,7 @@ struct Rig {
     /// The sessions as `m1` last reported them.
     there: Mutex<Vec<SessionInfo>>,
     /// What GitHub says when `m1` asks it, and which links it was asked about each time.
-    github: Arc<Mutex<(Option<Pulls>, Vec<Vec<String>>)>>,
+    github: Arc<Mutex<Github>>,
     _dir: tempfile::TempDir,
 }
 
@@ -109,7 +112,7 @@ impl Rig {
 
     fn report(&self, sessions: Vec<SessionInfo>) {
         let asks = self.github.lock().unwrap().0.is_some();
-        report_as(&self.state, &sessions, asks);
+        report(&self.state, &sessions, asks);
         let lists = self.state.lists.clone().unwrap();
         lists.wanted("m1", &sessions, NOW).unwrap();
         *self.there.lock().unwrap() = sessions;
@@ -192,11 +195,7 @@ fn state(dir: &Path) -> Arc<FleetState> {
     )
 }
 
-fn report(st: &FleetState, sessions: &[SessionInfo]) {
-    report_as(st, sessions, false);
-}
-
-fn report_as(st: &FleetState, sessions: &[SessionInfo], asks_github: bool) {
+fn report(st: &FleetState, sessions: &[SessionInfo], asks_github: bool) {
     let mut r = MachineReport {
         machine: "m1".into(),
         capabilities: [
