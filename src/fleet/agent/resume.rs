@@ -1367,9 +1367,7 @@ fn find(
                 continue
             }
             // Put to sleep while the agent was away: [`Resumer::look`] sees to it.
-            None if !now.rebooted && was.what == What::Work && put_to_sleep(was, profiles) => {
-                continue
-            }
+            None if !now.rebooted && !was.what.asks() && put_to_sleep(was, profiles) => continue,
             // It only waited to be asked something else.
             _ if !now.rebooted && was.what == What::Asked => continue,
             _ => {}
@@ -1516,6 +1514,10 @@ fn look_up(f: &mut Found, profiles: &ProfileSet) {
         None => (was::End::Over, None::<SystemTime>),
     };
     f.was.what = was::settle(f.was.what, f.down, job.as_ref(), &end, written);
+    if f.was.asleep.is_some() && f.was.what.rests() {
+        // Its file doesn't name a command that a start had taken over.
+        f.was.what = What::Work;
+    }
     f.stopped = job.as_ref().and_then(|j| j.state.as_deref()) == Some("stopped")
         || ended::stopped(dir, &f.was.job, stop_counts_from(&f.was, f.down));
     f.there = dir.join("jobs").join(&f.was.job).is_dir();

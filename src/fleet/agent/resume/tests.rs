@@ -641,6 +641,11 @@ async fn one_put_to_sleep_while_the_agent_is_away_waits_as_well() {
     let a = m.agent();
     let command = waits_for_a_command(&m, &a, job).await;
     drop(a);
+    // It was still in the turn that started the command at the last look.
+    let file = m.dir().join(RUNNING);
+    let mut v: Value = read(&file).unwrap();
+    v["sessions"][sid(job)]["what"] = json!("turn");
+    std::fs::write(&file, v.to_string()).unwrap();
     put_to_sleep(&m, job, &[&command]);
     let a = m.agent();
     m.look(&a).await;
@@ -699,6 +704,11 @@ async fn one_that_slept_through_its_wait_goes_on_after_a_power_cut() {
     let long_ago = json!(now_ms() - 3 * 3_600_000);
     v["sessions"][sid(job)]["gone"] = long_ago;
     std::fs::write(&file, v.to_string()).unwrap();
+    // As for a command that an earlier start had taken over.
+    m.job(
+        job,
+        json!({"state": "done", "tempo": "idle", "inFlight": {"tasks": 0, "kinds": []}}),
+    );
     end(command);
     m.reboot();
     let a = m.agent();
