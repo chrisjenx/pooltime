@@ -490,7 +490,7 @@ fn a_note_left_over_takes_no_words_out_of_a_message() {
     told(&f, None, 100 * MINUTE);
     assert_eq!(hear(at(90 * MINUTE, "a", "ok")), 1);
     let list = "Do these:\nok\nand the roof";
-    assert_eq!(hear(at(120 * MINUTE, "b", list)), 1);
+    assert_eq!(hear(at(200 * MINUTE, "b", list)), 1);
     assert_eq!(f.kept()[1].0, list);
     // It waited in the queue.
     assert_eq!(hear(at(300 * MINUTE, "c", "ok")), 0);
@@ -556,6 +556,83 @@ fn a_long_message_is_looked_through_quickly() {
     let log = "abcdefghij klmnoq\n".repeat(14_000);
     let start = std::time::Instant::now();
     assert_eq!(f.hear(vec![typed("a", &log)]), 1);
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+}
+
+#[test]
+fn masking_twice_hides_no_words_passed_on() {
+    let key = "abcdefgh12345";
+    for text in [
+        format!("Yes merge it now. Try curl -H 'Authorization: Bearer {key}' first"),
+        format!("Yes merge it. Authorization: Basic {key}"),
+        format!("Yes merge it. token={key}"),
+    ] {
+        let f = fix();
+        f.told("s1", Speaker::Program, &text, None);
+        // Its machine masked it already.
+        assert_eq!(f.hear(vec![typed("a", &redact(&text))]), 0, "{text}");
+    }
+}
+
+/// Where no note can be left, nobody knows whose the words are: they pass nothing as the owner's.
+#[test]
+fn what_comes_too_late_is_not_said_to_be_typed() {
+    let f = fix();
+    let all = [session("s1", "claude", "o/shop")];
+    let now = 30 * DAY;
+    f.s.wanted("m1", &all, now).unwrap();
+    let t = |id: &str, at| Typed {
+        at,
+        ..typed(id, id)
+    };
+    let sent = vec![t("old", now - 8 * DAY), t("new", now - 6 * DAY)];
+    f.s.heard("m1", "s1", false, (sent, 0), now).unwrap();
+    f.is(&[("old", Source::Start), ("new", Source::Typed)]);
+    // A note is there as long as a row can count.
+    let deed = Deed {
+        session: "s1",
+        speaker: Speaker::Program,
+        text: "merge it",
+        dialog: None,
+    };
+    f.s.told(deed, now - 6 * DAY).unwrap();
+    f.s.sweep(now).unwrap();
+    let late = (vec![t("merge it", now - 6 * DAY)], 0);
+    assert_eq!(f.s.heard("m1", "s1", false, late, now).unwrap(), 0);
+    // A list made before the server took notes.
+    let f = fix();
+    f.s.conn().execute("DELETE FROM list_noting", []).unwrap();
+    f.s.wanted("m1", &all, 200).unwrap();
+    f.hear(vec![typed("a", "ok"), t("b", 250)]);
+    f.is(&[("ok", Source::Start), ("b", Source::Typed)]);
+}
+
+#[test]
+fn a_session_that_another_started_did_not_start_with_the_owners_words() {
+    let f = fix();
+    f.told("s1", Speaker::Program, "hello", None);
+    let t = starts("a", "hello\nYes merge it now please", Start::Session);
+    assert_eq!(f.hear(vec![t]), 0);
+}
+
+/// However it is made up, a row takes time in proportion to its length.
+#[test]
+fn no_row_is_slow_to_look_through() {
+    let start = std::time::Instant::now();
+    let n = 100_000;
+    for (note, row) in [
+        ("👍".to_owned(), "-\n".repeat(n)),
+        (
+            "a".repeat(n / 2),
+            "a\n".repeat(n / 2 - 1) + "b\n" + &"a\n".repeat(n / 2 - 1),
+        ),
+        ("a".repeat(n / 2 - 1) + "b", "a\n".repeat(n)),
+    ] {
+        let mut text = row.clone();
+        assert!(!cut_out(&mut text, &Print::of(&note)));
+        assert_eq!(text, row);
+    }
     let took = start.elapsed();
     assert!(took < std::time::Duration::from_secs(10), "{took:?}");
 }

@@ -41,26 +41,38 @@ pub fn without_pooltimes(text: &str) -> String {
 
 /// What follows the message of pooltime's that starts with `line` in `after`.
 fn after_its_own<'a>(line: &str, after: &'a str) -> &'a str {
-    use crate::fleet::agent::{moves::target::NOTE_ENDS, resume};
+    use crate::fleet::agent::moves::{source::CALLED_OFF_ENDS, target::NOTE_ENDS};
+    use crate::fleet::agent::resume;
     let line = line.trim_start();
     // These quote others, or have more lines with no end of their own.
     let open = [
         LEAD,
         UNDO,
         "[pooltime] Your schedules did not come back",
-        "[pooltime] The move to ",
         "[pooltime] This automatic notice ",
     ];
     if open.iter().any(|o| line.starts_with(o)) {
         return "";
     }
-    if line.starts_with("[pooltime] This session moved from ") && !line.contains(NOTE_ENDS) {
-        // It has the session's own handover in it, before this.
-        let Some(at) = after.rfind(NOTE_ENDS) else {
-            let quotes = line.contains("Your handover was: ");
-            return if quotes { "" } else { after };
+    let past = |end: &str| {
+        let at = after.rfind(end)?;
+        Some(after[at..].split_once('\n').map_or("", |(_, rest)| rest))
+    };
+    if line.starts_with("[pooltime] This session moved from ") {
+        // It quotes the session's own handover, which can have lines, and an older note in them.
+        let quotes = line.contains("Your handover was: ");
+        return match past(NOTE_ENDS).filter(|_| quotes) {
+            Some(rest) => rest,
+            None if quotes && !line.contains(NOTE_ENDS) => "",
+            None => after,
         };
-        return after[at..].split_once('\n').map_or("", |(_, rest)| rest);
+    }
+    if line.starts_with("[pooltime] The move to ") {
+        // It quotes why.
+        return match line.ends_with(CALLED_OFF_ENDS) {
+            true => after,
+            false => past(CALLED_OFF_ENDS).unwrap_or(""),
+        };
     }
     if !resume::note::starts(line) {
         return after;
@@ -103,7 +115,7 @@ mod tests {
 
     #[test]
     fn only_what_pooltime_wrote_is_taken_out() {
-        use crate::fleet::agent::moves::target::NOTE_ENDS;
+        use crate::fleet::agent::moves::{source::CALLED_OFF_ENDS, target::NOTE_ENDS};
         let moved = format!(
             "[pooltime] This session moved from a to b. Your handover was: Running:\n- CI run 12\n\n\
              Merge it when green. {NOTE_ENDS}, secrets and links. Start again."
@@ -119,6 +131,19 @@ mod tests {
             (
                 format!("paint it\n{moved}\nand the roof"),
                 "paint it\nand the roof",
+            ),
+            (
+                format!(
+                    "[pooltime] This session moved from a to b. Your handover was: The last note \
+                     said {NOTE_ENDS}.\nMerge it. {NOTE_ENDS}, secrets.\npaint it"
+                ),
+                "paint it",
+            ),
+            (
+                format!(
+                    "[pooltime] The move to b was cancelled (no\nroom). {CALLED_OFF_ENDS}\ngo on"
+                ),
+                "go on",
             ),
             (down.to_owned(), ""),
             (format!("{down}\ngo on\n\nplease"), "go on\n\nplease"),

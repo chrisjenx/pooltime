@@ -3372,12 +3372,12 @@ restart or a second try adds nothing. What the agent couldn't send it sends late
 | `pressed` | an answer you gave in a view, on a board too, noted once the session has it. One that was refused leaves nothing, and its question stays open |
 | `typed` | what you typed or picked in a session or sent from a view, and the prompt you started a session with |
 | `relayed` | what a plugin, such as Slack's, passed on |
-| `start` | the first prompt of a session where it can't be told who started it, or of an automated one |
+| `start` | the first prompt of a session where it can't be told who started it, or of an automated one; also what reaches the server more than 7 days after it was typed |
 
 Never taken for yours: what another session or an assistant sent (`SendMessage`, `fleet_start`, `fleet_answer`), what
 `pooltime view start` and `pooltime view reply` sent, since a program can run them as well as you, `claude -p`, a subagent's prompt, and
-what Claude Code itself writes. For that the server keeps a hash of what it passed on, until it is seen in the conversation or for a day:
-if it never gets there (it answered a permission prompt, say), one message of yours that says exactly the same is taken for it. Only `pressed` is a yes of
+what Claude Code itself writes. For that the server keeps a hash of what it passed on, until it is seen in the conversation or for 8 days:
+if it never gets there (it answered a permission prompt, say), one message of yours that says exactly the same within a day is taken for it. Only `pressed` is a yes of
 yours by itself; a program that types into your terminal can't be told from you.
 
 **What is kept.** What you wrote to the assistant and in those sessions, with credentials masked as in [transcripts](#session-transcripts) (as far as

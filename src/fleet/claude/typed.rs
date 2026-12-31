@@ -3,7 +3,6 @@
 //! the words they gave a slash command, and their answers in question dialogs. Not what Claude Code
 //! marks as another's: a session's message, a task's notice, a script's prompt, a suggestion.
 
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
@@ -45,7 +44,7 @@ pub struct Read {
 
 /// The question dialogs with no answer yet, by the id of their call, each with the id that it went by
 /// before that was written.
-pub type Open = BTreeMap<String, String>;
+pub type Open = Vec<(String, String)>;
 /// The most of them that are kept.
 const MAX_OPEN: usize = 64;
 /// How much older than what is asked for a row may be: the clocks of two machines differ, and the
@@ -88,7 +87,7 @@ pub fn read(
         to += n as u64;
         let has = |what: &str| memchr::memmem::find(&line, what.as_bytes()).is_some();
         let calls = has(dialog::TOOL) && has("\"assistant\"");
-        if !(calls || has("\"human\"") || has("\"answers\"")) {
+        if !(calls || has("\"human\"") || asks.open.iter().any(|(id, _)| has(id))) {
             continue;
         }
         let line = String::from_utf8_lossy(&line);
@@ -304,9 +303,9 @@ impl Asks<'_> {
                     unwritten::stand_in(&of, &questions, before)
                 }
             };
-            self.open.insert(id.to_owned(), stood_in);
+            self.open.push((id.to_owned(), stood_in));
             if self.open.len() > MAX_OPEN {
-                self.open.pop_first();
+                self.open.remove(0);
             }
         }
         true
@@ -318,16 +317,17 @@ impl Asks<'_> {
         if row.get("type").and_then(Value::as_str) != Some("user") || flag(row, "isSidechain") {
             return None;
         }
-        let result = row.get("toolUseResult")?;
-        let given = result.get("answers")?.as_object()?;
         let content = row.pointer("/message/content")?.as_array()?;
         let done = content.iter().find(|c| c["type"] == "tool_result")?;
         let id = done.get("tool_use_id")?.as_str()?;
-        // Its call is before it, seen now or on an earlier read.
-        let stood_in = self.open.remove(id)?;
+        // Its call is before it, seen now or on an earlier read. Also one that was refused is over.
+        let at = self.open.iter().position(|(open, _)| open == id)?;
+        let (_, stood_in) = self.open.remove(at);
+        let result = row.get("toolUseResult")?;
         if let Some(q) = result.get("questions") {
             self.done.push((id.to_owned(), q.clone()));
         }
+        let given = result.get("answers")?.as_object()?;
         if flag(done, "is_error") {
             return None;
         }

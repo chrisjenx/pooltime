@@ -160,14 +160,21 @@ impl ListStore {
             title: title.into(),
             ..About::default()
         };
-        let made = self.conn().execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let made = tx.execute(
             "INSERT OR IGNORE INTO lists (id, profile, project, about, rev, last, made_at)
              VALUES (?1, ?2, ?3, ?4, 1, '{}', ?5)",
             params![head.id, profile, project, json(&about)?, now as i64],
         )?;
         match made {
             0 => Err(ListError::Taken),
-            _ => Ok(head),
+            _ => {
+                let sql = "INSERT INTO list_noting (list, at) VALUES (?1, ?2)";
+                tx.execute(sql, params![head.id, now as i64])?;
+                tx.commit()?;
+                Ok(head)
+            }
         }
     }
 
@@ -429,7 +436,13 @@ fn drop_item(tx: &Transaction<'_>, id: &str, kind: &str, n: u64) -> Result<(), L
 
 /// Whether there was one.
 fn erase(tx: &Transaction<'_>, id: &str) -> Result<bool, ListError> {
-    for table in ["list_items", "list_history", "list_heard", "list_sessions"] {
+    for table in [
+        "list_items",
+        "list_history",
+        "list_heard",
+        "list_sessions",
+        "list_noting",
+    ] {
         tx.execute(&format!("DELETE FROM {table} WHERE list = ?1"), [id])?;
     }
     Ok(tx.execute("DELETE FROM lists WHERE id = ?1", [id])? > 0)

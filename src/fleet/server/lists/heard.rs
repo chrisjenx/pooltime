@@ -45,23 +45,27 @@ pub(super) const TABLES: &str = "
         session TEXT NOT NULL,
         speaker TEXT NOT NULL,
         mark TEXT NOT NULL,
+        roll INTEGER NOT NULL,
         chars INTEGER NOT NULL,
         dialog TEXT,
         at INTEGER NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS list_told_to ON list_told (session);";
+    CREATE INDEX IF NOT EXISTS list_told_to ON list_told (session);
+    CREATE TABLE IF NOT EXISTS list_noting (list TEXT PRIMARY KEY, at INTEGER NOT NULL);";
 
 /// How long after a machine last listed a session it may still send its last words.
 const LAST_WORDS: u64 = 7 * DAY;
-/// How long what was passed on is waited for in the conversation.
-const TOLD: u64 = DAY;
+/// How long what was passed on can wait in a session's queue, and how late a row can come and still be
+/// told from it: the notes are kept for both together. An older row may be anybody's.
+const QUEUE: u64 = DAY;
+const LATE: u64 = 7 * DAY;
 /// How often it is written down that a session is still there.
 const STILL: u64 = 60 * 1000;
 /// Around when they were passed on, words are looked for among the lines of a message: what waits for a
 /// session is put together. Later only as a message of their own, as they can have waited in a queue;
 /// earlier not at all.
 const BEFORE: u64 = 2 * 60 * 1000;
-const NEAR: u64 = 15 * 60 * 1000;
+const NEAR: u64 = 60 * 60 * 1000;
 /// How far a machine's clock may be off before its times are put right.
 const OFF: u64 = 5 * 1000;
 /// The longest id of a row.
@@ -126,8 +130,7 @@ pub struct Pressed {
 struct Noted {
     id: i64,
     speaker: String,
-    mark: String,
-    chars: usize,
+    print: Print,
     dialog: Option<String>,
     at: u64,
 }
@@ -136,58 +139,90 @@ fn mark(letters: &str) -> String {
     hex::encode(&Sha256::digest(letters.as_bytes())[..16])
 }
 
-/// The letters of `text` alone, none where it has only signs, and the fingerprint of what it says.
-fn print(text: &str) -> (String, usize) {
-    let bare = |c: &char| c.is_alphanumeric();
-    let all = letters(text);
-    (mark(&all), all.chars().filter(bare).count())
+/// The fingerprint of a text's words.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Print {
+    mark: String,
+    /// A quicker one of its letters alone, to look for it in a longer text.
+    roll: u64,
+    /// How many letters; 0: only signs.
+    chars: usize,
 }
 
-/// Takes the lines out of `text` that `noted` is the fingerprint of; whether they were there.
-fn cut_out(text: &mut String, noted: &Noted) -> bool {
+impl Print {
+    fn of(text: &str) -> Print {
+        let all = letters(text);
+        let bare = || all.chars().filter(|c| c.is_alphanumeric());
+        Print {
+            mark: mark(&all),
+            roll: bare().fold(0, roll),
+            chars: bare().count(),
+        }
+    }
+}
+
+/// A polynomial hash modulo a prime, one letter further.
+const PRIME: u64 = (1 << 61) - 1;
+const BASE: u64 = 0x1b87_3593_cc9e_2d51 % PRIME;
+
+fn times(a: u64, b: u64) -> u64 {
+    (u128::from(a) * u128::from(b) % u128::from(PRIME)) as u64
+}
+
+fn roll(hash: u64, c: char) -> u64 {
+    (times(hash, BASE) + u64::from(u32::from(c))) % PRIME
+}
+
+/// Credentials masked until masking changes nothing: a row was masked before it came here, and once
+/// more is not always the same.
+fn masked(text: &str) -> String {
+    let mut text = redact(text);
+    for _ in 0..8 {
+        let again = redact(&text);
+        if again == text {
+            break;
+        }
+        text = again;
+    }
+    text
+}
+
+/// Takes the lines out of `text` that `noted` is the fingerprint of; whether they were there. Takes
+/// time in proportion to `text`, whatever is in it.
+fn cut_out(text: &mut String, noted: &Print) -> bool {
     let lines: Vec<&str> = text.lines().collect();
-    // All letters in a row, and where those of each line start.
+    // All letters in a row, and at the start of each line: how much of them, how many, their hash.
     let mut all = String::with_capacity(text.len());
     let mut starts = Vec::with_capacity(lines.len() + 1);
-    let mut counted = 0;
+    let (mut counted, mut hash) = (0, 0);
     for l in &lines {
-        starts.push((all.len(), counted));
+        starts.push((all.len(), counted, hash));
         for c in letters(l).chars().filter(|c| c.is_alphanumeric()) {
             all.push(c);
             counted += 1;
+            hash = roll(hash, c);
         }
     }
-    starts.push((all.len(), counted));
-    let mute = |i: usize| starts[i] == starts[i + 1];
-    let is = |from: usize, to: usize| match noted.chars {
-        0 => mark(&letters(&lines[from..to].join("\n"))) == noted.mark,
-        _ => mark(&all[starts[from].0..starts[to].0]) == noted.mark,
+    starts.push((all.len(), counted, hash));
+    let mute = |i: usize| starts[i].1 == starts[i + 1].1;
+    let found = match noted.chars {
+        0 => signs(&lines, mute, noted),
+        n => {
+            let ahead = (0..n.min(counted)).fold(1, |p, _| times(p, BASE));
+            let is = |from: usize, to: usize| {
+                let ((a, _, before), (b, _, after)) = (starts[from], starts[to]);
+                (after + PRIME - times(before, ahead)) % PRIME == noted.roll
+                    && mark(&all[a..b]) == noted.mark
+            };
+            let mut to = 0;
+            (0..lines.len()).filter(|i| !mute(*i)).find_map(|from| {
+                while to < lines.len() && starts[to].1 - starts[from].1.min(starts[to].1) < n {
+                    to += 1;
+                }
+                (starts[to].1 - starts[from].1 == n && is(from, to)).then_some((from, to))
+            })
+        }
     };
-    let mut found = None;
-    let mut to = 0;
-    for from in 0..lines.len() {
-        if noted.chars == 0 {
-            // Signs alone: a line, or all such lines together.
-            let run = (from..lines.len()).take_while(|i| mute(*i)).count();
-            let blank = lines[from].trim().is_empty();
-            if run > 0 && !blank && (is(from, from + 1) || is(from, from + run)) {
-                let n = if is(from, from + 1) { 1 } else { run };
-                found = Some((from, from + n));
-                break;
-            }
-            continue;
-        }
-        if mute(from) {
-            continue;
-        }
-        while to < lines.len() && starts[to].1 - starts[from].1 < noted.chars {
-            to += 1;
-        }
-        if starts[to].1 - starts[from].1 == noted.chars && is(from, to) {
-            found = Some((from, to));
-            break;
-        }
-    }
     let Some((mut from, mut to)) = found else {
         return false;
     };
@@ -202,6 +237,27 @@ fn cut_out(text: &mut String, noted: &Noted) -> bool {
     }
     *text = [&lines[..from], &lines[to..]].concat().join("\n");
     true
+}
+
+/// The lines without letters that `noted` is: one of them, or all that stand together.
+fn signs(lines: &[&str], mute: impl Fn(usize) -> bool, noted: &Print) -> Option<(usize, usize)> {
+    let is = |of: &[&str]| mark(&letters(&of.join("\n"))) == noted.mark;
+    let mut i = 0;
+    while i < lines.len() {
+        let from = i;
+        while i < lines.len() && mute(i) {
+            i += 1;
+        }
+        let one = (from..i).find(|l| !lines[*l].trim().is_empty() && is(&lines[*l..=*l]));
+        if let Some(l) = one {
+            return Some((l, l + 1));
+        }
+        if i > from + 1 && is(&lines[from..i]) {
+            return Some((from, i));
+        }
+        i = i.max(from + 1);
+    }
+    None
 }
 
 fn dialog_key(id: &str) -> String {
@@ -232,6 +288,9 @@ impl ListStore {
             let Some((head, _)) = assistant.or_else(project) else {
                 continue;
             };
+            // A list from before this server took notes: whose the words until now are nobody knows.
+            let sql = "INSERT OR IGNORE INTO list_noting (list, at) VALUES (?1, ?2)";
+            tx.execute(sql, params![head.id, now as i64])?;
             let (id, called) = (s.session_id.as_str(), redact(&s.name));
             let was: Option<(String, String, i64)> = tx
                 .query_row(
@@ -287,15 +346,16 @@ impl ListStore {
         if !any || deed.speaker == Speaker::Owner && !deed.session.is_empty() {
             return Ok(None);
         }
-        let (mark, chars) = print(&cut(&redact(deed.text), MAX_RAW));
+        let print = Print::of(&cut(&masked(deed.text), MAX_RAW));
         conn.execute(
-            "INSERT INTO list_told (session, speaker, mark, chars, dialog, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO list_told (session, speaker, mark, roll, chars, dialog, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 deed.session,
                 deed.speaker.name(),
-                mark,
-                chars as i64,
+                print.mark,
+                print.roll as i64,
+                print.chars as i64,
                 deed.dialog.filter(|d| !d.is_empty()),
                 now as i64
             ],
@@ -344,6 +404,12 @@ impl ListStore {
             }
         }
         typed.sort_by_key(|t| t.at);
+        let noting: Option<i64> = tx
+            .query_row("SELECT at FROM list_noting WHERE list = ?1", [&list], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let known_since = (noting.map_or(now, |at| at as u64)).max(now.saturating_sub(LATE));
         let who = format!("machine {machine}");
         let add = |head: &mut Head, l: &mut crate::fleet::list::Whole| {
             let mut new = 0;
@@ -375,26 +441,28 @@ impl ListStore {
                     }
                     continue;
                 }
-                let n = whose(&tx, session, &t, automated)?.map(|(text, asked, source)| {
-                    new += 1;
-                    let said = Message {
-                        text,
-                        at: t.at.min(now),
-                        source,
-                        key: Some(keys[0].clone()),
-                        session: Some(session.to_owned()),
-                        session_name: Some(name.clone()),
-                        to: None,
-                        asked: asked.as_deref().map(redact),
-                        picked: t.picked,
-                        pictures: t.pictures,
-                        sorted_at: None,
-                        read_at: None,
-                        left_out: Vec::new(),
-                        more: Map::new(),
-                    };
-                    l.hear(said).0
-                });
+                let n = whose(&tx, session, &t, (automated, known_since))?.map(
+                    |(text, asked, source)| {
+                        new += 1;
+                        let said = Message {
+                            text,
+                            at: t.at.min(now),
+                            source,
+                            key: Some(keys[0].clone()),
+                            session: Some(session.to_owned()),
+                            session_name: Some(name.clone()),
+                            to: None,
+                            asked: asked.as_deref().map(redact),
+                            picked: t.picked,
+                            pictures: t.pictures,
+                            sorted_at: None,
+                            read_at: None,
+                            left_out: Vec::new(),
+                            more: Map::new(),
+                        };
+                        l.hear(said).0
+                    },
+                );
                 for k in &keys {
                     hear(&tx, &head.id, k, n)?;
                 }
@@ -430,7 +498,12 @@ impl ListStore {
                 if let Some(m) = l.messages.get_mut(&n) {
                     if m.source != Source::Pressed {
                         m.source = Source::Pressed;
-                        m.text = redact(&p.text);
+                        let text = redact(&p.text);
+                        if m.text != text {
+                            // Whoever sorted it read something else.
+                            m.sorted_at = None;
+                        }
+                        m.text = text;
                         m.asked = Some(redact(&p.asked));
                         (m.picked, m.pictures) = (p.picked, 0);
                     }
@@ -473,14 +546,15 @@ impl ListStore {
 type Theirs = (String, Option<String>, Source);
 
 /// The words of `t` that are the owner's. What was passed on to the session is looked for in the row as
-/// it is, before anything is taken for a quote, a command or pooltime's, and is used up by it.
+/// it is, before anything is taken for a quote, a command or pooltime's, and is used up by it. What was
+/// typed before `known_since` has no such note any more.
 fn whose(
     tx: &Transaction<'_>,
     session: &str,
     t: &Typed,
-    automated: bool,
+    (automated, known_since): (bool, u64),
 ) -> Result<Option<Theirs>, ListError> {
-    let mut text = cut(&redact(&t.text), MAX_RAW);
+    let mut text = cut(&masked(&t.text), MAX_RAW);
     let its = |text: &str, source| match t.dialog {
         true => {
             let text = cut(text.trim(), MAX_TEXT - 4);
@@ -488,32 +562,41 @@ fn whose(
         }
         false => shape(text, t.pictures).map(|s| (s.text, s.asked, source)),
     };
-    let sql = "SELECT id, speaker, mark, chars, dialog, at FROM list_told
+    let sql = "SELECT id, speaker, mark, roll, chars, dialog, at FROM list_told
                WHERE session = ?1 OR (session = '' AND ?2) ORDER BY session = '', id";
     let mut q = tx.prepare_cached(sql)?;
     let noted = q.query_map(params![session, t.start.is_some()], |r| {
         Ok(Noted {
             id: r.get(0)?,
             speaker: r.get(1)?,
-            mark: r.get(2)?,
-            chars: r.get::<_, i64>(3)? as usize,
-            dialog: r.get(4)?,
-            at: r.get::<_, i64>(5)? as u64,
+            print: Print {
+                mark: r.get(2)?,
+                roll: r.get::<_, i64>(3)? as u64,
+                chars: r.get::<_, i64>(4)? as usize,
+            },
+            dialog: r.get(5)?,
+            at: r.get::<_, i64>(6)? as u64,
         })
     })?;
+    // What the row says as a whole: as it is, and as the command that it was written for.
+    let marks = |text: &str| {
+        let all = [Some(text.to_owned()), as_command(text)];
+        all.map(|t| t.map(|t| mark(&letters(&t))).unwrap_or_default())
+    };
+    let mut is = marks(&text);
     let (mut cut, mut relayed) = (false, false);
     for n in noted.collect::<Result<Vec<_>, _>>()? {
         let ids = [Some(&t.id), t.stood_in.as_ref()];
         let of_dialog = t.dialog && n.dialog.is_some() && ids.contains(&n.dialog.as_ref());
         let start = t.start.is_some();
-        if !of_dialog && !start && t.at.saturating_add(BEFORE) < n.at {
+        let waits = n.at.saturating_sub(BEFORE)..=n.at.saturating_add(QUEUE);
+        if !of_dialog && !start && !waits.contains(&t.at) {
             continue;
         }
-        let is = |text: &str| print(text).0 == n.mark;
-        let whole = of_dialog || is(&text) || as_command(&text).is_some_and(|c| is(&c));
+        let whole = of_dialog || is.contains(&n.print.mark);
         let before = text.clone();
         let near = start || t.at < n.at.saturating_add(NEAR);
-        if !whole && !(near && !t.dialog && cut_out(&mut text, &n)) {
+        if !whole && !(near && !t.dialog && cut_out(&mut text, &n.print)) {
             continue;
         }
         tx.execute("DELETE FROM list_told WHERE id = ?1", [n.id])?;
@@ -525,16 +608,22 @@ fn whose(
                 relayed |= source == Source::Relayed;
                 text = before;
             }
-            None => cut = true,
+            None => {
+                cut = true;
+                is = marks(&text);
+            }
         }
         if text.trim().is_empty() {
             return Ok(None);
         }
     }
-    let source = match t.start.filter(|_| !cut) {
-        _ if relayed => Source::Relayed,
-        None => Source::Typed,
+    let source = match t.start {
+        // Its own start, whatever else was sent to it.
         Some(Start::Session) => return Ok(None),
+        _ if relayed => Source::Relayed,
+        _ if t.at < known_since => Source::Start,
+        None => Source::Typed,
+        Some(_) if cut => Source::Typed,
         Some(Start::Nobody) if !automated => Source::Typed,
         Some(_) => Source::Start,
     };
@@ -560,7 +649,10 @@ fn hear(tx: &Transaction<'_>, list: &str, key: &str, n: Option<u64>) -> Result<(
 /// Forget what never came, and sessions long gone.
 pub(super) fn sweep(tx: &Transaction<'_>, now: u64) -> Result<(), ListError> {
     let before = |keep: u64| now.saturating_sub(keep) as i64;
-    tx.execute("DELETE FROM list_told WHERE at < ?1", [before(TOLD)])?;
+    tx.execute(
+        "DELETE FROM list_told WHERE at < ?1",
+        [before(LATE + QUEUE)],
+    )?;
     let sql = "DELETE FROM list_sessions WHERE at < ?1";
     tx.execute(sql, [before(LAST_WORDS)])?;
     Ok(())

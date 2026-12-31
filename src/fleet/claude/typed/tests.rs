@@ -417,3 +417,12 @@ fn an_answer_is_read_far_from_the_end() {
     let near = File::new(&[asks("t1", &color()), blue()]).all();
     assert_eq!(later.typed[0].stood_in, near.typed[0].stood_in);
 }
+
+#[test]
+fn a_refused_dialog_is_not_open_any_more() {
+    let mut no = answers("t1", &color(), json!({}), json!({}));
+    no["toolUseResult"] = "User rejected tool use".into();
+    no["message"]["content"][0]["is_error"] = true.into();
+    let read = File::new(&[asks("t1", &color()), no]).all();
+    assert!(read.open.is_empty() && read.typed.is_empty());
+}
