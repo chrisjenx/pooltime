@@ -10,7 +10,7 @@ use pooltime::fleet::proto::{
     capability, model_change, Activity, ActivityKind, CommandInfo, CommandResult, FlagSource,
     FleetSession, Load, MachineInfo, MachineRole, ModelInfo, NeedsYou, NotResumed, PendingModel,
     Placement, PrBadge, PrInfo, ProfileInfo, Repo, Resources, RestartResult, RolloutStatus,
-    SessionInfo, SessionNews, SessionState, SessionStatus, Snapshot, UpdateProblem, Usage,
+    SessionInfo, SessionNews, SessionState, SessionStatus, Snapshot, Starts, UpdateProblem, Usage,
     UsageGroup, WorktreeInfo,
 };
 use pooltime::fleet::server::auth::{JoinCode, Role};
@@ -166,6 +166,11 @@ fn snapshot() -> Snapshot {
                     attached: false,
                     warning: Some("draws on the CPU".into()),
                 }],
+            }),
+            starts: Some(Starts {
+                slow: true,
+                per_sec: Some(620),
+                project: Some("app".into()),
             }),
         },
         capabilities: [

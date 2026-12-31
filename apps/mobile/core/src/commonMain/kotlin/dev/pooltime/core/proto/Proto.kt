@@ -115,6 +115,19 @@ data class Load(
     @SerialName("mem_pressure") val memPressure: Boolean? = null,
     /** What the processor and memory go to; null from older agents. */
     val usage: Usage? = null,
+    /** How quickly it starts a program; null from older agents and until measured. */
+    val starts: Starts? = null,
+)
+
+/** How a machine responds: the load doesn't say it, as that is high on machines nobody waits for too. */
+@Serializable
+data class Starts(
+    /** Whoever uses the machine waits for it. */
+    val slow: Boolean = false,
+    /** Programs started a second, in round numbers; only when they are many. */
+    @SerialName("per_sec") val perSec: Int? = null,
+    /** The project that starts most of them. */
+    val project: String? = null,
 )
 
 /** What uses a machine, averaged over the last [secs] seconds (0 until it has measured). */

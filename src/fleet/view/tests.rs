@@ -2473,10 +2473,7 @@ fn the_machines_screen_says_what_uses_a_busy_machine() {
                 .position(|l| l.contains(what))
                 .unwrap_or_else(|| panic!("no {what:?} at {width}:\n{s}"))
         };
-        assert!(
-            s.contains("cpu 21.7/18 cores · load 105 · mem 32/64 GB"),
-            "{s}"
-        );
+        assert!(s.contains("cpu 21.7/18 cores · mem 32/64 GB"), "{s}");
         assert!(at("by project  app 17.4 cores 13.0 GB") < at("emulator driver"));
         // The two daemons are one row, under the emulator that takes more.
         assert!(at("emulator driver") < at("gradle daemon ×2"));
@@ -2496,6 +2493,84 @@ fn the_machines_screen_says_what_uses_a_busy_machine() {
         // The others can't say.
         at("what uses it is not reported by pooltime 1.58.0: update this machine");
         assert!(s.lines().all(|l| l.chars().count() <= width as usize));
+    }
+}
+
+/// The load alone says nothing a person can use: it shows, never in amber, only beside what it means.
+#[test]
+fn a_machine_that_is_slow_to_respond_says_so_and_why() {
+    use crate::fleet::proto::Starts;
+    let queue = "; they queue in macOS, not for cores";
+    let web = Some("webshop");
+    // Cores in use of 18, memory free, how it starts programs (none: an older agent) → the line.
+    let slow = |per_sec, project: Option<&str>| {
+        Some(Starts {
+            slow: true,
+            per_sec,
+            project: project.map(Into::into),
+        })
+    };
+    let many = "webshop starts 620 programs a second";
+    for (cores, free, starts, want) in [
+        (
+            9.3,
+            0.6,
+            slow(Some(620), web),
+            Some(format!("{many}{queue}")),
+        ),
+        (
+            9.3,
+            0.6,
+            slow(Some(620), None),
+            Some(format!("620 programs start a second{queue}")),
+        ),
+        // With no core free that would be wrong.
+        (17.9, 0.6, slow(Some(620), web), Some(many.to_owned())),
+        (17.9, 0.6, slow(None, None), Some("cpu busy".to_owned())),
+        (
+            17.9,
+            0.04,
+            slow(Some(620), web),
+            Some("memory low".to_owned()),
+        ),
+        (
+            3.0,
+            0.6,
+            slow(None, None),
+            Some("no cause found".to_owned()),
+        ),
+        (3.0, 0.6, Some(Starts::default()), None),
+        (17.9, 0.6, Some(Starts::default()), None),
+        (3.0, 0.6, None, None),
+    ] {
+        let mut a = machines_with_usage();
+        let mut snap = a.snap.clone();
+        snap.machines.retain(|m| m.name == "mini-1");
+        let load = &mut snap.machines[0].load;
+        load.load1 = Some(140.0);
+        load.mem_free = Some(free);
+        load.usage.as_mut().unwrap().cores = cores;
+        load.starts = starts;
+        a.set_snapshot(snap);
+        for width in [60, 80, 120] {
+            let s = screen(&a, width, 60);
+            // As one line, however it wraps.
+            let words: Vec<&str> = s.split_whitespace().collect();
+            let words = words.join(" ");
+            assert_eq!(words.contains("· load 140 ·"), want.is_some(), "{s}");
+            assert_eq!(words.contains("slow to respond"), want.is_some(), "{s}");
+            if let Some(why) = &want {
+                let line = format!("slow to respond: {why} by project");
+                assert!(words.contains(&line), "no {line:?} at {width}:\n{s}");
+            }
+        }
+        let buf = rendered(&a, 120, 60);
+        if want.is_some() {
+            let (x, y) = find(&buf, "load 140");
+            assert_eq!(buf[(x, y)].fg, super::ui::GREY);
+            let (x, y) = find(&buf, "slow to respond");
+            assert_eq!(buf[(x, y)].fg, super::ui::AMBER);
+        }
     }
 }
 
