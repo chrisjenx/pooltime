@@ -181,6 +181,13 @@ fn wants(app: &App, read: &Read, s: &FleetSession, key: &Key) -> String {
     }
 }
 
+/// All that the sessions of `read` are listed with as waiting for, answered already or not.
+pub fn listed(app: &App, read: &Read) -> Vec<Key> {
+    let all = assistant(app, read).into_iter().chain(sessions(app, read));
+    let waiting = all.filter(|s| asks(s));
+    waiting.flat_map(|s| app.asked_of(s)).collect()
+}
+
 /// Everything that waits for the owner's answer, the oldest first.
 pub fn questions(app: &App, read: &Read) -> Vec<Row> {
     let l = &read.whole;

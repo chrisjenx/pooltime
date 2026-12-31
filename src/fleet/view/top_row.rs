@@ -16,6 +16,10 @@ pub type Line<'a> = &'a (dyn Fn(u16) -> Vec<u8> + Sync);
 /// How long a session's saved place of the cursor keeps the row from being drawn: ours is saved in the
 /// same slot.
 const SAVED_FOR: Duration = Duration::from_secs(1);
+/// Drawn again this often: some terminals let a session's cursor go above the part that is its own.
+const EVERY: Duration = Duration::from_secs(5);
+/// The least rows of a terminal that has room for it.
+pub const LEAST: u16 = 4;
 /// The longest cut-short mouse report that is waited for.
 const REPORT_MAX: usize = 32;
 
@@ -26,6 +30,7 @@ pub struct TopRow<'a> {
     cols: u16,
     /// What was drawn last.
     drawn: Vec<u8>,
+    drawn_at: Option<Instant>,
     /// Something cleared it.
     gone: bool,
     /// The session counts its places from the scrolling part (DECOM), which is moved already.
@@ -76,6 +81,7 @@ impl<'a> TopRow<'a> {
             rows,
             cols,
             drawn: Vec::new(),
+            drawn_at: None,
             gone: false,
             origin: false,
             saved: None,
@@ -91,6 +97,7 @@ impl<'a> TopRow<'a> {
     /// The row drawn, with the cursor and all that goes with it as it was.
     fn paint(&mut self) -> Vec<u8> {
         self.drawn = (self.line)(self.cols);
+        self.drawn_at = Some(Instant::now());
         self.gone = false;
         let mut out = b"\x1b7\x1b[?6l\x1b(B\x0f\x1b[1;1H\x1b[0m".to_vec();
         out.extend_from_slice(&self.drawn);
@@ -130,7 +137,9 @@ impl<'a> TopRow<'a> {
         if self.saved.is_some_and(saved) {
             return None;
         }
-        (self.gone || (self.line)(self.cols) != self.drawn).then(|| self.paint())
+        let old = |t: Instant| now.saturating_duration_since(t) >= EVERY;
+        (self.gone || self.drawn_at.is_some_and(old) || (self.line)(self.cols) != self.drawn)
+            .then(|| self.paint())
     }
 
     /// Whole sequences of our own, drawn over the session by its places: moved down.
@@ -377,6 +386,9 @@ mod tests {
         assert_eq!(rows(&p), ["two", "a", "bc", ""]);
         assert_eq!(p.screen().cursor_position(), (2, 2));
         assert_eq!(top.due(now), None);
+        p.process(b"\x1b7\x1b[1;1Hover\x1b8");
+        p.process(&top.due(now + EVERY + SAVED_FOR).unwrap());
+        assert_eq!(rows(&p)[0], "two");
         // Not while the session has a place saved, which ours would take.
         *text.lock().unwrap() = "three     ";
         p.process(&top.down(b"\x1b7\x1b[3;1Hx"));

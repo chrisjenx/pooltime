@@ -880,6 +880,21 @@ fn row_text(chat: &chat::Chat, cols: u16) -> String {
     row.unwrap().trim_end().to_owned()
 }
 
+/// A prompt that was answered just before is still in the fleet's list for a moment.
+#[test]
+fn the_chats_row_leaves_out_what_was_just_answered() {
+    let (mut p, f) = waiting_prompt((104, 52));
+    let own = f.sessions[0].clone();
+    let count = |p: &Page_| row_text(&p.app.chat(&own).unwrap(), 104);
+    assert!(count(&p).contains("1 to answer"));
+    p.key(KeyCode::Down);
+    let a = answer(p.key(KeyCode::Enter));
+    assert!(!count(&p).contains("to answer"));
+    p.app.ask_answered(&a, "images", Outcome::Taken, p.now);
+    p.app.set_snapshot(f);
+    assert!(!count(&p).contains("to answer"));
+}
+
 #[test]
 fn the_chats_row_counts_what_waits_as_the_page_does() {
     let mut f = able();
@@ -905,6 +920,10 @@ fn the_chats_row_counts_what_waits_as_the_page_does() {
     assert!(row.starts_with(" shop · the assistant's chat  "), "{row}");
     assert!(row.ends_with("8 to answer   ← back to the list"), "{row}");
     assert!(head.contains("8 to answer"), "{head}");
+    // Opened from another session, the way back leads there.
+    p.app.trail = vec!["s-cart".into()];
+    assert!(p.app.chat(&s(&f, "assistant")).is_none());
+    p.app.trail.clear();
     // What changes meanwhile.
     goes_on(&mut f, "sale");
     chat.came(Some(f.clone()), None);

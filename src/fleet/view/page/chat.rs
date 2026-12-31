@@ -27,9 +27,12 @@ const EVERY: Duration = Duration::from_secs(2);
 pub struct Chat {
     app: App,
     list: String,
-    /// What was answered before, and may not be there yet.
+    /// What was answered before, and may not be there yet. One that is refused meanwhile counts again
+    /// on the page.
     given: HashSet<Key>,
     waits: usize,
+    /// The number of the fleet's list that it goes by.
+    seen: Option<u64>,
     /// The list as it was read since.
     read: Arc<Mutex<Option<Read>>>,
 }
@@ -38,19 +41,23 @@ impl App {
     /// The row over `s`, if that is the assistant whose list's page is open.
     pub(in crate::fleet::view) fn chat(&self, s: &FleetSession) -> Option<Chat> {
         let page = self.lists.page.as_ref()?;
+        // Opened by a link from another session, the way back leads there.
+        if !self.trail.is_empty() {
+            return None;
+        }
         let read = page.read.as_ref()?;
         if data::assistant(self, read)?.info.session_id != s.info.session_id {
             return None;
         }
         let held = self.lists.held.iter().filter(|h| h.list == page.list);
         let mut given: HashSet<Key> = held.map(|h| h.key.clone()).collect();
-        // What is over for the owner though the fleet's list still has it.
-        let all = questions_of(self, read);
-        given.extend(all.into_iter().filter(|k| !self.waits(k)));
         let mut app = App::new(None);
         app.snap = self.snap.clone();
         app.lists.just = self.lists.just.clone();
         app.lists.given = self.lists.given.clone();
+        // What is over for the owner though the fleet's list still has it.
+        let listed = data::listed(&app, read);
+        given.extend(listed.into_iter().filter(|k| !self.waits(k)));
         let mut own = Page::new(page.list.clone());
         own.read = Some(read.clone());
         app.lists.page = Some(own);
@@ -59,6 +66,7 @@ impl App {
             list: page.list.clone(),
             given,
             waits: 0,
+            seen: None,
             read: Arc::default(),
         };
         chat.count();
@@ -85,9 +93,13 @@ impl Chat {
                 let Ok(got) = client.list(&list).await else {
                     continue;
                 };
-                if let Ok(read) = Read::of(&got, crate::util::now_ms()) {
-                    rev = read.rev;
-                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
+                match Read::of(&got, crate::util::now_ms()) {
+                    Ok(read) => {
+                        rev = read.rev;
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
+                    }
+                    // One that can't be read is not asked for again and again.
+                    Err(e) => rev = e.rev.unwrap_or(rev),
                 }
             }
         }
@@ -96,13 +108,12 @@ impl Chat {
     /// The newest list of the fleet, where one came since.
     pub(in crate::fleet::view) fn look(&mut self, newest: &Newest) {
         let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).take();
-        self.came(newest.since(), read);
+        let snap = newest.since(self.seen);
+        self.seen = snap.as_ref().map_or(self.seen, |(n, _)| Some(*n));
+        self.came(snap.map(|(_, s)| s), read);
     }
 
     pub(super) fn came(&mut self, snap: Option<Snapshot>, read: Option<Read>) {
-        if snap.is_none() && read.is_none() {
-            return;
-        }
         if let Some(mut s) = snap {
             let away = std::mem::take(&mut s.offline_sessions);
             s.sessions.extend(away);

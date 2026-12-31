@@ -2793,6 +2793,8 @@ pub fn attach(
         (have_tty.then_some(saved), old)
     };
     let started = Instant::now();
+    let room = |w: libc::winsize| w.ws_row >= super::top_row::LEAST;
+    let top = top.filter(|_| winsize(0).is_none_or(room));
     let tty = PtyIo {
         input: 0,
         output: 1,

@@ -55,10 +55,11 @@ impl Incoming {
 }
 
 impl Newest {
-    /// The list that waits here, which stays: what came while the loop doesn't look.
-    pub fn since(&self) -> Option<Snapshot> {
+    /// The list that waits here with its number, if it isn't `seen`. It stays: the loop, which doesn't
+    /// look now, takes it later.
+    pub fn since(&self, seen: Option<u64>) -> Option<(u64, Snapshot)> {
         let slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref().map(|(_, s)| s.clone())
+        slot.as_ref().filter(|(n, _)| Some(*n) != seen).cloned()
     }
 
     /// The list that is `arrived`; `None` when a newer one, which is announced too, took its place.
@@ -107,6 +108,9 @@ mod tests {
         assert_eq!(gone, [left("a"), left("b")], "one moved, one is gone");
 
         assert!(newest.take(&first).is_none() && newest.take(&same).is_none());
+        let (n, waits) = newest.since(None).expect("it waits");
+        assert_eq!(waits.sessions.len(), 1);
+        assert!(newest.since(Some(n)).is_none(), "seen");
         let got = newest.take(&next).expect("the newest");
         assert_eq!(got.sessions.len(), 1);
         assert!(newest.take(&next).is_none(), "taken once");
