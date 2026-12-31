@@ -399,6 +399,10 @@ async fn how_the_sessions_on_requests_are_is_told_once_and_others_are_not_looked
     };
     let scheduled = SessionInfo {
         scheduled: Some(true),
+        activity: Some(Activity {
+            kind: ActivityKind::Scheduled,
+            ..Default::default()
+        }),
         ..finished("w1")
     };
     let failed = without_process("w1", SessionState::Failed);
@@ -1452,6 +1456,11 @@ async fn a_request_does_not_stand_still_for_ever_behind_a_session_that_does_noth
         activity: quiet.clone(),
         ..session("w1", SessionState::Working, Some(SessionStatus::Idle))
     };
+    let done_and_wake_long_over = SessionInfo {
+        scheduled: Some(true),
+        finished_at: Some(NOW),
+        ..idle("w1")
+    };
     let waits_for_good = SessionInfo {
         activity: quiet,
         automated: Some(crate::fleet::proto::Automated {
@@ -1466,6 +1475,10 @@ async fn a_request_does_not_stand_still_for_ever_behind_a_session_that_does_noth
         needs: Some("answer: Which one?".into()),
         ..without_process("w1", SessionState::Blocked)
     };
+    let routine_lost_at_dialog = SessionInfo {
+        runs_at: Some(NOW),
+        ..lost_at_dialog.clone()
+    };
     let moves = SessionInfo {
         moving: serde_json::from_value(json!({"move_id": "m1", "to": "m2", "from": "m1",
             "step": "running", "started_at": ""}))
@@ -1475,8 +1488,10 @@ async fn a_request_does_not_stand_still_for_ever_behind_a_session_that_does_noth
     };
     for (why, s, told) in [
         ("a wake-up long over", wake_long_over, true),
+        ("done, a wake-up long over", done_and_wake_long_over, true),
         ("waits for good", waits_for_good, true),
         ("its process ended at a dialog", lost_at_dialog, true),
+        ("a routine lost at a dialog", routine_lost_at_dialog, true),
         ("it moves", moves, false),
     ] {
         let rig = Rig::new(Running::On);
