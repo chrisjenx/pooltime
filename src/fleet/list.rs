@@ -315,7 +315,7 @@ fn left<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Sta
 }
 
 /// What is left of `r` itself. What one of its parts got past, it did for the whole, unless a session
-/// is on the whole too.
+/// is or was on the whole too: then that has work of its own.
 fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a Stage> {
     let past = |s: &Stage| {
         parts.iter().any(|p| {
@@ -325,7 +325,8 @@ fn its_own<'a>(stages: &'a [Stage], r: &Request, parts: &[&Request]) -> Vec<&'a 
         })
     };
     let mut own = left(stages, r, parts);
-    own.retain(|s| !r.who.is_empty() || !past(s));
+    let worked = r.begun_at.is_some() || !r.who.is_empty();
+    own.retain(|s| worked || !past(s));
     own
 }
 
@@ -449,6 +450,11 @@ mod tests {
             ..request(&[])
         };
         assert_eq!(at(&on_it, &[&done]), "building", "a side job is done");
+        assert_eq!(
+            at(&begun(&[]), &[&done]),
+            "building",
+            "also once its session is gone"
+        );
         let merged = request(&["building", "your look", "merged"]);
         assert_eq!(at(&merged, &[&new]), "building", "a new part");
     }
