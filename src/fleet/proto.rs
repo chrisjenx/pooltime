@@ -144,6 +144,8 @@ pub mod capability {
     /// Runs the checks of an assistant's list: says how each link stands ([`super::Pulls::links`]), and
     /// runs a script that the owner approved ([`super::Command::RunCheck`]).
     pub const LIST_CHECKS: &str = "list_checks";
+    /// Has a model read a script that waits for its owner's yes ([`super::Command::ReadScript`]).
+    pub const SCRIPT_READS: &str = "script_reads";
     /// Starts a session that can only read ([`super::Command::Dispatch`]'s `read_only`), makes one so and
     /// lets it work ([`super::Command::ReadOnly`]), reports [`super::SessionInfo::read_only`], and says what
     /// GitHub has of a project ([`super::Command::Scan`]): what setting up an assistant takes.
@@ -807,6 +809,18 @@ pub struct CheckSaid {
     /// `passed`, `not yet` or `unknown`.
     pub said: String,
     pub why: String,
+}
+
+/// What a model said of a script ([`Command::ReadScript`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScriptRead {
+    /// The run it answers for.
+    pub run: String,
+    /// SHA-256 of what was read.
+    pub digest: String,
+    /// [`crate::fleet::list::reading::Answer`]; null when it answered in another form.
+    pub answer: serde_json::Value,
 }
 
 /// An open pull request.
@@ -3390,6 +3404,17 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         links: Vec<String>,
     },
+    /// Have a model read `script`, which nobody approved yet and which is not run
+    /// ([`crate::fleet::agent::reads`]), and answer what it said ([`ScriptRead`]).
+    ReadScript {
+        /// Names this one run; the answer repeats it.
+        run: String,
+        /// The profile whose Claude Code asks.
+        profile: String,
+        script: String,
+        /// SHA-256 of `script`.
+        digest: String,
+    },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn
     /// ends); a stopped session starts on them with its next message.
@@ -3727,6 +3752,7 @@ impl Command {
             }
             Command::Pulls { .. } => Some(capability::PULLS),
             Command::RunCheck { .. } => Some(capability::LIST_CHECKS),
+            Command::ReadScript { .. } => Some(capability::SCRIPT_READS),
             Command::SetModel { .. } => Some(capability::SESSION_MODEL),
             Command::Tune { .. } => Some(capability::TUNE),
             Command::Respawn { .. } => Some(capability::RESPAWN),
@@ -3870,6 +3896,9 @@ pub struct CommandResult {
     /// [`Command::RunCheck`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckSaid>,
+    /// [`Command::ReadScript`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read: Option<ScriptRead>,
     /// [`Command::Transcript`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<super::transcript::TranscriptPage>,

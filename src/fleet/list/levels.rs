@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::checks::{reads_with, Fact};
+use super::reading::Reading;
 use super::work::{
     note, number, refuse, short, some, uncovered, words, Done, MAX_LABEL, MAX_LINE, MAX_TITLE,
 };
@@ -388,6 +389,10 @@ pub struct Counted {
     pub others: usize,
 }
 
+fn never(n: &u8) -> bool {
+    *n == 0
+}
+
 fn none_of_them(n: &usize) -> bool {
     *n == 0
 }
@@ -437,6 +442,12 @@ pub struct Change {
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
+    /// For a script: what an automatic check found in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<Reading>,
+    /// How often a model was asked about it.
+    #[serde(default, skip_serializing_if = "never")]
+    pub read_tries: u8,
     /// When the assistant got the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_at: Option<u64>,
@@ -457,7 +468,9 @@ impl Change {
 
     /// All of it that a yes is to. A view says with an answer that it showed just this.
     pub fn asks(&self) -> Value {
-        const ASKS: &[&str] = &["what", "why", "examples", "counted", "said", "said_in"];
+        const ASKS: &[&str] = &[
+            "what", "why", "examples", "counted", "said", "said_in", "reading",
+        ];
         let mut v = serde_json::to_value(self).unwrap_or_default();
         if let Some(o) = v.as_object_mut() {
             o.retain(|k, _| ASKS.contains(&k.as_str()));
@@ -1029,6 +1042,8 @@ impl Whole {
             said_in,
             at: now,
             verdict: None,
+            reading: None,
+            read_tries: 0,
             taken_at: None,
             settled_at: None,
             settled: None,
@@ -1056,7 +1071,13 @@ impl Whole {
     }
 
     /// Lay `change` before the owner; its number.
-    pub(super) fn put_forward(&mut self, change: Change) -> u64 {
+    pub(super) fn put_forward(&mut self, mut change: Change) -> u64 {
+        if let What::Check { script, .. } = &change.what {
+            // The same text is not read anew: it could be proposed until nothing is found.
+            if let Some((reading, tries)) = self.known(script) {
+                (change.reading, change.read_tries) = (Some(reading), tries);
+            }
+        }
         self.last.change += 1;
         self.changes.insert(self.last.change, change);
         self.last.change

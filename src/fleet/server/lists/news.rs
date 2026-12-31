@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
-use super::{checks, load, pulls, Head, ListError, ListStore, DAY};
+use super::{checks, load, pulls, reads, Head, ListError, ListStore, DAY};
 use crate::fleet::list::news::{
     jobs, links_to, of_the_owner, pick, sessions_on, told, waits, Desk, Item, Kind, Seat, Since,
     Told, IDLE, UNREAD,
@@ -931,6 +931,7 @@ struct Teller {
     /// The lists whose assistant is being told something.
     busy: Mutex<HashSet<String>>,
     checks: checks::Checks,
+    reads: Arc<reads::Reads>,
     wait: Duration,
 }
 
@@ -965,6 +966,7 @@ impl Teller {
         else {
             return at_it;
         };
+        at_it.spawn(self.reads.clone().look(state.clone(), now));
         let last_on = Arc::new(last_on);
         for o in offices {
             if o.list.about.running == Running::On {

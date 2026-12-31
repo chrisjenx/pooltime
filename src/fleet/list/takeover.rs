@@ -1364,6 +1364,8 @@ impl Work<'_> {
             said_in: None,
             at: self.with.now,
             verdict: None,
+            reading: None,
+            read_tries: 0,
             taken_at: None,
             settled_at: None,
             settled: None,
