@@ -456,6 +456,7 @@ impl Registry {
                 server_capability::SSH,
                 server_capability::REPLY_ONCE,
                 server_capability::REPLY_AS_SHOWN,
+                server_capability::REPLY_AFTER,
                 server_capability::REMOVE_AWAY,
             ]
             .map(String::from)
@@ -2564,6 +2565,7 @@ mod tests {
                 "ssh",
                 "reply_once",
                 "reply_as_shown",
+                "reply_after",
                 "remove_away",
             ]
         );
@@ -2584,6 +2586,7 @@ mod tests {
                 "ssh",
                 "reply_once",
                 "reply_as_shown",
+                "reply_after",
                 "remove_away"
             ])
         );

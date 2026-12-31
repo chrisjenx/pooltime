@@ -145,11 +145,11 @@ class Outbox(
      * [open] when that is still the one it was for. [board]: what it answers on a board, as its owner
      * reads that now.
      *
-     * An answer to what its owner was shown ([OutMessage.shown]) stays that, whoever sends it again and
+     * An answer to what its owner was shown ([OutMessage.checked]) stays that, whoever sends it again and
      * from where: as words, or alone, it would tell its session something else.
      */
     fun again(id: String, known: Set<String> = emptySet(), after: String? = null, open: String? = null, board: BoardRef? = null) {
-        val m = find(id)?.let { if (board == null || it.shown.isNotEmpty()) it else it.copy(board = board) } ?: return
+        val m = find(id)?.let { if (board == null || it.checked) it else it.copy(board = board) } ?: return
         if (m.state == OutState.Sending) return
         due.remove(id)
         // Not known (its machine is away): it waits under its own id until it is.
@@ -160,7 +160,7 @@ class Outbox(
         }
         val images = imagesOf(id)
         val now = OutMessage(newId(), m.session, m.job, m.name, m.text, createdAt = clock(), known = m.known + known, after = after ?: m.after, board = m.board)
-        val fresh = if (m.shown.isNotEmpty()) m.copy(
+        val fresh = if (m.checked) m.copy(
             id = now.id, createdAt = now.createdAt, known = now.known, after = now.after, state = OutState.Waiting, tries = 0, maybe = mayBeThere(m), firstTry = m.firstTry.takeIf { mayBeThere(m) },
             takenAt = null, why = null, note = null, ended = null, goneAt = null,
         )
@@ -354,13 +354,13 @@ class Outbox(
                     continue
                 }
                 // Not to a server or a machine that would send it as a message.
-                val refused = waiting.firstOrNull { it.shown.isNotEmpty() && !it.maybe && asShown(session) == false }
+                val refused = waiting.firstOrNull { it.checked && !it.maybe && takes(it) == false }
                 if (refused != null) {
                     save(refused.copy(state = OutState.Refused, why = NOT_AS_SHOWN))
                     continue
                 }
                 // An answer goes before what waits for its question.
-                val m = waiting.firstOrNull { if (it.shown.isNotEmpty()) (it.maybe || asShown(session) == true) && !held(it) else if (it.card != null) stillAsked(it, s) else !held(it) && !heldByQuestion(it, s, clock()) } ?: break
+                val m = waiting.firstOrNull { if (it.checked) (it.maybe || takes(it) == true) && !held(it) else if (it.card != null) stillAsked(it, s) else !held(it) && !heldByQuestion(it, s, clock()) } ?: break
                 val wait = (due[m.id] ?: 0) - ticks()
                 if (wait > 0) {
                     withTimeoutOrNull(wait) { woken.receive() }
@@ -391,12 +391,12 @@ class Outbox(
         return Capability.REPLY_ONCE in snap.serverCapabilities && Capability.REPLY_ONCE in on.capabilities
     }
 
-    /** Whether an answer goes into the very dialog its owner saw or nowhere, and once; null when that isn't known now. */
-    private fun asShown(session: String): Boolean? = fleet.value.snapshot?.let { snap ->
-        (snap.sessions + snap.offlineSessions).firstOrNull { it.sessionId == session }?.let { takesShown(snap, it) }
+    /** Whether [m], which is [OutMessage.checked], goes to just what its owner saw or nowhere, and once; null when that isn't known now. */
+    private fun takes(m: OutMessage): Boolean? = fleet.value.snapshot?.let { snap ->
+        (snap.sessions + snap.offlineSessions).firstOrNull { it.sessionId == m.session }?.let { if (m.follows != null) takesAfter(snap, it) else takesShown(snap, it) }
     }
 
-    private fun once(m: OutMessage): Boolean? = if (m.shown.isEmpty()) once(m.session) else asShown(m.session)
+    private fun once(m: OutMessage): Boolean? = if (m.checked) takes(m) else once(m.session)
 
     private fun mayGo(session: String): Boolean {
         if (offlineMark(fleet.value.snapshot, session) != null || !fresh()) return false
@@ -437,8 +437,8 @@ class Outbox(
             // Sent now, a restart could send it again.
             return later(m.copy(tries = BACKOFF.size)) { m.copy(why = "this phone's storage is full") }
         }
+        val ago = m.firstTry?.takeIf { m.maybe }?.let { maxOf(0, now - it) }
         try {
-            val ago = m.firstTry?.takeIf { m.maybe }?.let { maxOf(0, now - it) }
             // An older machine knows only questions by their id, and would refuse a plan's as over.
             val out = send(if (m.plan && once(m.session) != true) m.copy(dialog = null) else m, imagesOf(m.id), ago)
             update(m.id) { it.copy(state = OutState.Taken, takenAt = clock(), why = null, note = out.result.error, ended = session(m.session)?.finishedAt, maybe = false) }
@@ -451,7 +451,8 @@ class Outbox(
                 Failure.Maybe -> if (once(m) != false) later(m) { it.copy(state = OutState.Waiting, why = why) } else update(m.id) { it.copy(state = OutState.Unsure, why = why) }
                 Failure.Final -> update(m.id) { it.copy(state = OutState.Refused, why = why, maybe = m.maybe) }
                 Failure.NotAsShown -> update(m.id) { it.copy(state = OutState.Refused, why = NOT_AS_SHOWN, maybe = false) }
-                Failure.Over -> update(m.id) { it.copy(state = OutState.Refused, why = OVER, maybe = m.maybe) }
+                // Its machine looked for a message of its own first, so it isn't there; unless it gave up looking.
+                Failure.Over, Failure.Answered -> update(m.id) { it.copy(state = OutState.Refused, why = if (failureOf(e) == Failure.Answered && m.follows != null) ANSWERED else OVER, maybe = m.maybe && (m.follows == null || (ago ?: 0) >= GIVE_UP_MS)) }
             }
         }
     }
@@ -475,6 +476,9 @@ class Outbox(
         /** [OutMessage.why] of a message the server didn't take because it doesn't know this device any more. */
         const val LOCKED = "locked"
 
+        /** So long after the first try a refusal may only mean that nobody can find out any more (`proto::GIVE_UP_MS`). */
+        private const val GIVE_UP_MS = 10 * 60_000L
+
         private const val FORGET_MS = 7 * 24 * 3_600_000L
 
         /** [OutMessage.why] of a message its session took and the conversation doesn't show. */
@@ -482,6 +486,9 @@ class Outbox(
 
         /** [OutMessage.why] of an answer to a question that is over. */
         const val OVER = "over"
+
+        /** [OutMessage.why] of an answer to what a session said last ([OutMessage.follows]), which had another one: nothing answers that any more. */
+        const val ANSWERED = "answered_first"
 
         /** [OutMessage.why] of an answer the asking session didn't take from here: it surely isn't there. */
         const val NOT_AS_SHOWN = "not_as_shown"
@@ -493,6 +500,10 @@ class Outbox(
 /** Whether an answer can go straight into a dialog of [s], held there against what its owner saw. */
 fun takesShown(snap: Snapshot, s: FleetSession): Boolean =
     Capability.REPLY_AS_SHOWN in snap.serverCapabilities && snap.machines.any { it.name == s.machine && Capability.SHOWN_ANSWERS in it.capabilities }
+
+/** Whether an answer to what [s] asked in its text can go there, held against the last thing it said. */
+fun takesAfter(snap: Snapshot, s: FleetSession): Boolean =
+    Capability.REPLY_AFTER in snap.serverCapabilities && snap.machines.any { it.name == s.machine && Capability.REPLY_AFTER in it.capabilities }
 
 /** What the server or the machine said about a failed try; null when none of them said anything. */
 private fun reasonOf(e: Exception): String? = when (e) {
@@ -506,5 +517,5 @@ private fun reasonOf(e: Exception): String? = when (e) {
 /** The outbox of the sessions in [repo]. */
 fun Outbox(driver: SqlDriver, repo: SessionsRepository, scope: CoroutineScope, clock: () -> Long = ::nowMs): Outbox =
     Outbox(driver, repo.state, scope, clock, ticks = TimeSource.Monotonic.markNow().let { t -> { t.elapsedNow().inWholeMilliseconds } }) { m, images, ago ->
-        repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null }, m.shown.ifEmpty { null })
+        repo.reply(m.session, m.text, images, m.id, ago, m.dialog, m.answers.ifEmpty { null }, m.shown.ifEmpty { null }, m.follows)
     }

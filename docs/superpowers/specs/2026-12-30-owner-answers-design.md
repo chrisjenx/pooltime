@@ -142,7 +142,9 @@ Then it puts the message together itself. It takes one answer for each message o
 only then checks again: `moved_on` is said only when nothing arrived.
 
 **What is left.** Between the last look and the write lies one request to Claude Code's service. S could start a turn in it, and the
-message names its question; or a permission prompt could open, which the words might reach, as with any reply today. A session whose
+message names its question; or a permission prompt could open, which the words might reach, as with any reply today. A rewind inside
+Claude Code that writes no row leaves no trace: an answer could then reach a conversation that no longer has the question, and the
+quoted line says what it was for. A session whose
 process ended, as Claude Code does after an hour, takes no such message: that answer goes through the board's session.
 
 ## #653: a dialog with a masked part

@@ -320,6 +320,9 @@ pub struct Peek {
     pub asks: Option<AskingMessage>,
     /// Its latest text (the last of `said`, or before the last message when `said` is empty).
     pub last_text: Option<String>,
+    /// Its last message whole; `None` when it isn't known, or too long to be shown whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last: Option<LastMessage>,
     /// The most recent tool calls, oldest first.
     pub tools: Vec<ToolCall>,
     /// Local image files the session mentioned since the owner's last message.
@@ -375,6 +378,17 @@ pub struct Belongs {
     /// the question is about a look.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shown: Vec<Shown>,
+}
+
+/// A session's last message: all the texts of it (Claude Code writes each on a row of its own) with a
+/// blank line between two.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastMessage {
+    /// The `uuid` of the transcript's row with the last of its texts.
+    pub id: String,
+    /// Redacted, as all of a peek.
+    pub text: String,
 }
 
 /// Something a session linked to, named or made.
@@ -871,6 +885,10 @@ mod tests {
                 at: Some(1),
             }),
             last_text: Some("hi".into()),
+            last: Some(LastMessage {
+                id: "u".into(),
+                text: "hi".into(),
+            }),
             tools: vec![ToolCall {
                 name: "Bash".into(),
                 summary: "run tests".into(),
