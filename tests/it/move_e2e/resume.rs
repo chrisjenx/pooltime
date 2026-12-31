@@ -28,9 +28,11 @@ fn said(body: &Value) -> Vec<String> {
 }
 
 const NOTE: &str = "[pooltime] laptop went down at ";
-const KINDS: [&str; 9] = [
-    "TURN", "SILENT", "WORK", "ASK", "PROMPT", "CRON", "WAKE", "DONE", "STOP",
+const KINDS: [&str; 10] = [
+    "TURN", "SILENT", "WORK", "ASK", "PROMPT", "CRON", "WAKE", "DONE", "STOP", "WAIT",
 ];
+/// Claude Code takes a session that says so for `done`, whatever still runs.
+const RESULT: &str = "result: The work is finished.";
 
 /// The kind of session a request is from: the word its first message starts with.
 fn kind(body: &Value) -> Option<&'static str> {
@@ -73,8 +75,10 @@ async fn rig(cron: &str) -> Rig {
         let stream = body["stream"].as_bool().unwrap_or(false);
         let tools = body["tools"].as_array().is_some_and(|t| !t.is_empty());
         let again = said(&body).iter().any(|t| t.contains(NOTE)).then_some(NOTE);
-        let (Some(kind), true, false) = (kind(&body), tools, called(&body, again)) else {
-            return answer("ok", stream);
+        let of = kind(&body);
+        let (Some(kind), true, false) = (of, tools, called(&body, again)) else {
+            let done = of == Some("WAIT") && tools;
+            return answer(if done { RESULT } else { "ok" }, stream);
         };
         let (tool, input) = match (kind, again) {
             ("TURN", None) => ("Bash", json!({"command": "sleep 7001", "timeout": 600_000})),
@@ -84,6 +88,10 @@ async fn rig(cron: &str) -> Rig {
             ("WORK", None) => (
                 "Bash",
                 json!({"command": "sleep 7002", "run_in_background": true}),
+            ),
+            ("WAIT", None) => (
+                "Bash",
+                json!({"command": "sleep 7003", "run_in_background": true}),
             ),
             ("ASK", _) => ("AskUserQuestion", question()),
             ("PROMPT", _) => ("Bash", json!({"command": "touch prompted"})),
@@ -461,4 +469,104 @@ async fn e2e_a_shutdown_and_a_second_power_cut() {
     // One at most for each time the machine went down.
     assert!((1..=2).contains(&told(&rig.laptop, &turn)));
     assert_eq!((told(&rig.laptop, &ask), told(&rig.laptop, &work)), (1, 1));
+}
+
+/// What the service of `m` does to a session that is done and was idle for an hour: its process ends as
+/// by a stop, and only the log says why.
+async fn put_to_sleep(m: &Machine, sid: &str) {
+    use std::io::Write;
+    let job = &sid[..8];
+    m.cli.stop(job).await.unwrap();
+    let log = m.config.join("daemon.log");
+    for _ in 0..100 {
+        if read(&log).contains(&format!("bg settled {job} (")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let at = date(0, &["-u", "+%Y-%m-%dT%H:%M:%S.000Z"]);
+    let mut log = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+    writeln!(log, "[{at}] [bg] bg retire {job}: settled, idle 60m").unwrap();
+    writeln!(log, "[{at}] [bg] bg settled {job} (done)").unwrap();
+}
+
+/// End what the background command of `sid` runs, so that the command is over.
+fn end_command(m: &Machine, sid: &str) {
+    let file = m.config.join("jobs").join(&sid[..8]).join("adopt.json");
+    let v: Value = serde_json::from_str(&read(&file)).unwrap();
+    let shell = v["shells"][0]["pid"].to_string();
+    let out = std::process::Command::new("pkill")
+        .args(["-P", &shell])
+        .status();
+    assert!(out.unwrap().success(), "its command ran on: {v}");
+}
+
+/// How often a session was told by Claude Code that its command is over.
+fn told_of_its_end(m: &Machine, sid: &str) -> usize {
+    let text = read(&m.transcript(sid).unwrap());
+    let rows = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+    rows.filter(|r| r["type"] == "user")
+        .filter(|r| {
+            r["message"]["content"]
+                .to_string()
+                .contains("<task-notification>")
+        })
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_one_put_to_sleep_goes_on_once_when_its_command_ends() {
+    let Some(_turn) = gate().await else { return };
+    let mut rig = rig("0 0 1 1 *").await;
+    let (wait, stop, done) = tokio::join!(
+        begin(&rig, "WAIT", "busy"),
+        begin(&rig, "WAIT", "busy"),
+        begin(&rig, "DONE", "idle"),
+    );
+    for sid in [&wait, &stop] {
+        rig.wait("its turn to be over", SESSION_WAIT, async |r| {
+            (r.laptop.job(sid)["state"] == "done").then_some(())
+        })
+        .await;
+    }
+    written_down(&rig, &[(&wait, "work"), (&stop, "work"), (&done, "idle")]).await;
+    for sid in [&wait, &stop, &done] {
+        put_to_sleep(&rig.laptop, sid).await;
+    }
+    rig.wait("the agent to see it asleep", SESSION_WAIT, async |r| {
+        let v: Value = serde_json::from_str(&read(&r.laptop.fleet.join("running.json"))).ok()?;
+        let asleep = |s: &String| v["sessions"][s.as_str()]["asleep"].is_u64();
+        (asleep(&wait) && asleep(&stop)).then_some(())
+    })
+    .await;
+    // Its user stops the other one while it sleeps. And an agent that starts again finds them as they are.
+    rig.laptop.cli.stop_session(&stop).await.unwrap();
+    rig.laptop.stop();
+    rig.laptop.start();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    for sid in [&wait, &stop, &done] {
+        assert!(status(&rig, sid).await.is_null(), "it was started");
+    }
+
+    end_command(&rig.laptop, &wait);
+    end_command(&rig.laptop, &stop);
+    rig.wait("it to go on", SESSION_WAIT, async |r| {
+        let all = r.fake.requests_to("/v1/messages");
+        let mut told = all.iter().map(Recorded::json);
+        told.any(|b| kind(&b) == Some("WAIT") && b.to_string().contains("task-notification"))
+            .then_some(())
+    })
+    .await;
+    // Once, also a while later, and the others not at all.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let r = after(&rig.laptop, &wait).unwrap();
+    assert_eq!((r.step, r.tries.len(), r.settled), (Step::Started, 1, true));
+    assert_eq!(told_of_its_end(&rig.laptop, &wait), 1);
+    for sid in [&stop, &done] {
+        assert!(status(&rig, sid).await.is_null(), "it was started");
+        assert_eq!(told_of_its_end(&rig.laptop, sid), 0);
+        assert_eq!(after(&rig.laptop, sid), None);
+    }
 }
