@@ -644,7 +644,7 @@ pub(super) async fn answer_change(
         return Err(bad(format!("at most {} KB of text", MAX_TEXT / 1024)));
     }
     let work = move |list: &mut Whole, view: &str, now| {
-        if (list.changes.get(&n)).is_some_and(|c| c.asks() != req.shown) {
+        if (list.changes.get(&n)).is_some_and(|c| !c.was_shown(&req.shown, req.said)) {
             return Err(ListError::NotShown);
         }
         let done = list.answer_change(n, req.said, words.as_deref(), view, now);
