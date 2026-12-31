@@ -69,6 +69,8 @@ const MISSED: &str = "missed:";
 const LATE: u64 = 3600 * 1000;
 /// How long the sessions of a machine that is away count as at work.
 const AWAY: u64 = DAY;
+/// How long a request has to be seen with nobody on it.
+const SEEN: u64 = 3 * 60 * 1000;
 /// How long one that has ended counts as at work for something it named that it waits for.
 const NAMED: u64 = 7 * DAY;
 
@@ -437,13 +439,26 @@ fn place(state: &FleetState, snap: &Snapshot, o: &Office) -> Place {
 /// Whether `i` waits for something it named itself: an ended one not for ever.
 fn named(i: &SessionInfo, now: u64) -> bool {
     let named = i.automated.as_ref().is_some_and(|a| a.waiting_on.is_some());
-    let ended = i.finished_at.filter(|_| i.finished());
+    let last = i.activity.as_ref().and_then(|a| a.since);
+    let ended = (i.finished_at.or(last)).filter(|_| i.finished() || i.status.is_none());
     named && ended.is_none_or(|at| now.saturating_sub(at) < NAMED)
 }
 
 /// Whether somebody stopped `i`, and it has no process.
 fn stopped(i: &SessionInfo) -> bool {
     i.state == SessionState::Stopped && i.status.is_none()
+}
+
+/// Whether something is still to come for `i` that it goes on with by itself.
+fn to_come(i: &SessionInfo, now: u64) -> bool {
+    let wakes = i.activity.as_ref().is_some_and(|a| a.wake.is_some());
+    // Without its process only a repeating one says when it is to run ([`missed`]): a wake-up that is over
+    // counts as set, and one to come goes with the process.
+    let to_run = !stopped(i) && i.runs_at.is_some();
+    // With one, its activity knows of a wake-up to come.
+    let idle = i.activity.as_ref().map(|a| a.kind) == Some(ActivityKind::Idle);
+    let scheduled = i.scheduled == Some(true) && i.status.is_some() && !idle;
+    named(i, now) || wakes || to_run || scheduled || i.with.is_some()
 }
 
 /// The sessions of `snap` that have not ended, by their ids: a request with one of them has somebody on it.
@@ -453,10 +468,10 @@ pub(in crate::fleet::server) fn at_work(snap: &Snapshot, now: u64) -> HashSet<St
         let away = s
             .offline_since
             .is_some_and(|at| now.saturating_sub(at) >= AWAY);
-        // One that didn't run by then is news itself.
-        let to_run = !stopped(i) && i.runs_at.is_some_and(|at| now < at + LATE);
-        let ended = i.finished() || i.state == SessionState::Failed;
-        !away && (!ended || named(i, now) || to_run)
+        // No answer can go into its dialog any more.
+        let lost = i.dialog_ended && i.status.is_none();
+        let ended = i.finished() || i.state == SessionState::Failed || lost;
+        !away && (i.moving.is_some() || !ended || to_come(i, now))
     };
     let all = snap.sessions.iter().chain(&snap.offline_sessions);
     all.filter(works)
@@ -490,12 +505,7 @@ fn how(i: &SessionInfo, now: u64) -> How {
             "asks something in its text",
         );
     }
-    let wakes = i.activity.as_ref().is_some_and(|a| a.wake.is_some());
-    // Without its process only a repeating one says when it is to run ([`missed`]): a wake-up that is over
-    // counts as set, and one to come goes with the process.
-    let to_run = !stopped(i) && i.runs_at.is_some();
-    let scheduled = i.scheduled == Some(true) && i.status.is_some();
-    if named(i, now) || wakes || to_run || scheduled || i.with.is_some() {
+    if to_come(i, now) {
         return How::Fine;
     }
     if i.finished() {
@@ -637,6 +647,14 @@ fn gather(
         if !told && now.saturating_sub(due.since) < due.why.grace(on) {
             continue;
         }
+        // Not for a moment without anybody.
+        if !told && due.why == Why::Nobody {
+            let seen = since.of(&about, now);
+            keys.insert(about.clone());
+            if now.saturating_sub(seen) < SEEN {
+                continue;
+            }
+        }
         out.push(Item {
             about,
             which,
@@ -691,8 +709,11 @@ fn missed(
         let i = &s.info;
         let (id, n) = jobs.get_key_value(&i.session_id)?;
         let at = i.runs_at.filter(|at| now >= at + LATE)?;
-        let at_dialog = i.dialog.is_some() && !i.dialog_ended || !i.prompt_hooks.is_empty();
-        let waits = covers::asks(i) || at_dialog;
+        let dialog = (i.dialog.is_some() || i.dialogs) && !i.dialog_ended;
+        let prompt = !i.prompt_hooks.is_empty() || i.status == Some(SessionStatus::Waiting);
+        // What it asks in its text is told only of an open request.
+        let asks = covers::asks(i) && l.requests[n].closed_at.is_none();
+        let waits = dialog || prompt || asks;
         if mine(id) || i.moving.is_some() || stopped(i) || waits {
             return None;
         }
@@ -844,10 +865,8 @@ fn text(items: &[&Item]) -> String {
     for i in items {
         out.push_str(&format!("- {}\n", i.line));
     }
-    if items
-        .iter()
-        .any(|i| matches!(i.kind, Kind::Time | Kind::Due))
-    {
+    let request = |a: &str| a.starts_with(DUE) && !a[DUE.len()..].starts_with('D');
+    if items.iter().any(|i| request(&i.about)) {
         out.push_str(
             "Every open request has a session on it, a question to your user, or a next step with a time \
              (list_set, `next`). One that has none of these comes up again.\n",

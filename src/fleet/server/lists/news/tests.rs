@@ -430,7 +430,10 @@ async fn a_result_is_told_also_when_its_session_is_gone_by_then() {
     let sql = "DELETE FROM list_sessions WHERE session = 'w1' AND machine = 'm1'";
     lists.conn().execute(sql, []).unwrap();
     rig.look(NOW, Takes::Yes).await;
-    assert!(!rig.hears(NOW + 4 * MINUTE).await);
+    // Nor is anybody on it, with a machine that nobody has heard of for so long.
+    let told = rig.look(NOW + 4 * MINUTE, Takes::Yes).await;
+    assert!(!told[0].0.contains("is gone"), "{told:?}");
+    assert!(told[0].0.contains("no session is on it"), "{told:?}");
 }
 
 #[tokio::test]
@@ -914,9 +917,10 @@ async fn a_request_with_nobody_nothing_asked_and_no_next_step_comes_up() {
     let n = stands(&rig, json!(null));
     rig.change(|_, l| l.requests.get_mut(&n).unwrap().begun_at = Some(NOW));
     assert!(!rig.hears(NOW).await, "it has an hour for it");
-    let told = rig.look(NOW + HOUR, Takes::Yes).await;
+    assert!(!rig.hears(NOW + HOUR).await, "not at the first sight of it");
+    let told = rig.look(NOW + HOUR + 3 * MINUTE, Takes::Yes).await;
     assert!(told[0].0.contains("no session is on it"), "{told:?}");
-    rig.shown(NOW + HOUR + SECOND);
+    rig.shown(NOW + HOUR + 4 * MINUTE);
     let q = json!({"text": "Which?", "kind": "look", "at": 1, "request": n});
     rig.change(|_, l| {
         l.questions.insert(1, serde_json::from_value(q).unwrap());
@@ -999,6 +1003,12 @@ async fn a_schedule_that_did_not_run_is_news_also_of_a_closed_request() {
         state: SessionState::Stopped,
         ..at(Some(ran), None)
     };
+    // Its last run ended with a question, which nobody is told of a closed request.
+    let asks = SessionInfo {
+        state: SessionState::Blocked,
+        needs: Some("Shall I go on?".into()),
+        ..at(Some(ran), None)
+    };
     for (s, now, line) in [
         (at(Some(ran), None), ran + 49 * MINUTE, None),
         (
@@ -1014,6 +1024,7 @@ async fn a_schedule_that_did_not_run_is_news_also_of_a_closed_request() {
         (at(None, None), ran + HOUR, None),
         (dialog, ran + HOUR, None),
         (stopped, ran + HOUR, None),
+        (asks, ran + HOUR, Some("its process has ended")),
     ] {
         let rig = Rig::new(Running::On);
         rig.report(vec![idle("a1"), s]);
@@ -1157,4 +1168,59 @@ async fn an_announced_decision_comes_up_once_its_day_is_over() {
     rig.shown(at + SECOND);
     rig.change(|_, l| l.decisions.get_mut(&4).unwrap().gone_at = Some(at));
     assert!(!rig.hears(at + 5 * HOUR).await);
+}
+
+/// What looks like somebody on a request, and is nobody; and what is somebody, though it looks like nobody.
+#[tokio::test]
+async fn a_request_does_not_stand_still_for_ever_behind_a_session_that_does_nothing() {
+    let quiet = Some(Activity {
+        kind: ActivityKind::Idle,
+        since: Some(NOW),
+        ..Default::default()
+    });
+    let wake_long_over = SessionInfo {
+        scheduled: Some(true),
+        activity: quiet.clone(),
+        ..session("w1", SessionState::Working, Some(SessionStatus::Idle))
+    };
+    let waits_for_good = SessionInfo {
+        activity: quiet,
+        automated: Some(crate::fleet::proto::Automated {
+            waiting_on: Some("chat".into()),
+            ..Default::default()
+        }),
+        ..without_process("w1", SessionState::Working)
+    };
+    let lost_at_dialog = SessionInfo {
+        dialog: Some("d1".into()),
+        dialog_ended: true,
+        needs: Some("answer: Which one?".into()),
+        ..without_process("w1", SessionState::Blocked)
+    };
+    let moves = SessionInfo {
+        moving: serde_json::from_value(json!({"move_id": "m1", "to": "m2", "from": "m1",
+            "step": "running", "started_at": ""}))
+        .ok(),
+        finished_at: Some(NOW),
+        ..idle("w1")
+    };
+    for (why, s, told) in [
+        ("a wake-up long over", wake_long_over, true),
+        ("waits for good", waits_for_good, true),
+        ("its process ended at a dialog", lost_at_dialog, true),
+        ("it moves", moves, false),
+    ] {
+        let rig = Rig::new(Running::On);
+        let tag = s.automated.clone().unwrap_or_default();
+        rig.report(vec![idle("a1"), s]);
+        rig.state.tag("w1", Some(tag)).unwrap();
+        rig.request("w1");
+        let mut heard = false;
+        for hour in 0..200 {
+            for minute in [0, 4] {
+                heard |= rig.hears(NOW + hour * HOUR + minute * MINUTE).await;
+            }
+        }
+        assert_eq!(heard, told, "{why}");
+    }
 }
