@@ -26,5 +26,5 @@ Throwaway. See `docs/superpowers/plans/2026-12-27-assistant-sessions-experiment.
 - Open pull requests that stand still for a day with no session on them come up in `sessions next`, and again after four days (`lib/prs.py`). GitHub is asked once an hour,
   with one call per project. `prs.json` has when, what was told, and what the assistant left on purpose (`sessions leave-pr N "why"`, until it moves).
 - The page of a question (`lib/look.py`) begins with what its session said since the owner's last word (typed, or an answer in a dialog), from its conversation
-  (`before_asking` in `lib/remote_read.py`), kept in `about_it.said`. What the assistant adds with `asks show-with` is apart in `gave`: it adds, it never replaces the text.
+  (`before_asking` in `lib/remote_read.py`), kept in `about_it.said`. What the assistant adds with `asks show-with` is apart in `gave`: its links add up, its pictures replace those given before, the text stays.
   A page is made again whenever one of the two changes. More than 40,000 characters: the oldest messages are only counted.

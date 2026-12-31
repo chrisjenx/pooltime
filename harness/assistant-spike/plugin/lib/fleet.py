@@ -73,7 +73,7 @@ def rename(store, state, names):
         store.write("sessions.json", {**shown, "sessions": [{**s, "machine": new(s["machine"])} for s in shown["sessions"]]})
     with store.lock():
         asked, changed = store.read("questions.json", []), False
-        for item in (i for q in asked for part in (q.get("about_it"), q.get("page")) for i in (part or {}).get("items") or []):
+        for item in (i for q in asked for part in (q.get("about_it"), q.get("page"), q.get("gave")) for kind in ("items", "files") for i in (part or {}).get(kind) or []):
             if item.get("machine") in names:
                 item["machine"], changed = new(item["machine"]), True
         if changed:

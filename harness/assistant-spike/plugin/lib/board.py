@@ -66,6 +66,8 @@ def fit(made):
             if most is not None and len(detail) > most:
                 last = q.get("from") and not detail.startswith("In Terminal, on ")
                 q["detail"] = "" if not most else "…" + detail[-most:].lstrip() if last else detail[:most].rstrip() + "…"
+            if most == 0:
+                q["pictures"] = q.get("pictures", [])[:12]
         text = json.dumps(made, ensure_ascii=False)
         if len(text.encode()) <= MOST:
             break

@@ -292,9 +292,23 @@ WHOLE = 40_000  # characters kept of what it said before it asked; the messages 
 
 def before_asking(path, keys):
     """{dialog: what it said to the owner before it, since their last word}, and under "" what it said up to now. Their word is what they typed or an answer
-    in a dialog. It is all there, also behind other messages, much work and a conversation that was cut down: the file keeps it."""
-    every, said, out = {}, [], {}
+    in a dialog. It is all there, also behind other messages, much work and a conversation that was cut down: the file keeps it. Read from the end, as far as needed."""
+    size, back = os.path.getsize(path), 2_000_000
+    while True:
+        out, whole = said_since(path, max(0, size - back), keys)
+        if whole or back >= size:
+            return out
+        back *= 8
+
+
+def said_since(path, start, keys):
+    """That, from a place in the file on, and whether the owner's last word before each of them lies behind that place."""
+    every, said, out, known, had = {}, [], {}, start == 0, set()
+    whole = {"": known}
     with open(path, "rb") as f:
+        f.seek(start)
+        if start:
+            f.readline()  # begins in the middle
         for raw in f:
             if not (b'"human"' in raw or b'"answers"' in raw or b'"assistant"' in raw and (b'"text"' in raw or b"AskUserQuestion" in raw)):
                 continue
@@ -302,21 +316,28 @@ def before_asking(path, keys):
                 row = json.loads(raw)
             except ValueError:
                 continue
-            if row.get("isSidechain") or row.get("isApiErrorMessage"):
+            message = row.get("message") if isinstance(row, dict) else None
+            if not isinstance(row, dict) or row.get("isSidechain") or row.get("isApiErrorMessage") or message is not None and not isinstance(message, dict):
                 continue
-            typed, content = from_owner(row), (row.get("message") or {}).get("content")
+            if row.get("uuid"):
+                if row["uuid"] in had:
+                    continue  # a move can write one twice
+                had.add(row["uuid"])
+            typed, content = from_owner(row), (message or {}).get("content")
             if typed and not typed[1].startswith("[Request interrupted") or answers_in(row, every):
-                said = []
-            if row.get("type") != "assistant" or not isinstance(content, list):
-                continue
-            for b in content:
-                if b.get("type") == "text" and b.get("text", "").strip():
-                    said.append({"at": row.get("timestamp"), "text": b["text"].strip()})
-                elif b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
-                    every[b["id"]] = (b.get("input") or {}).get("questions", [])
+                said, known = [], True
+            for b in content if row.get("type") == "assistant" and isinstance(content, list) else []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
+                    said.append({"at": row.get("timestamp"), "text": b["text"].strip().encode("utf-8", "replace").decode()})
+                elif b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion" and b.get("id"):
+                    asked = (b.get("input") or {}).get("questions")
+                    every[b["id"]] = [q for q in asked if isinstance(q, dict)] if isinstance(asked, list) else []
                     if b["id"] in keys:
-                        out[b["id"]] = kept(said)
-    return {**out, "": kept(said)}
+                        out[b["id"]], whole[b["id"]] = kept(said), known
+    whole[""] = known
+    return {**out, "": kept(said)}, all(whole.get(k) for k in ("", *keys))
 
 
 def kept(said):
@@ -325,7 +346,7 @@ def kept(said):
     while n and (n == len(said) or len(said[n - 1]["text"]) <= room):
         n -= 1
         room -= len(said[n]["text"])
-    return {"said": said[n:], "more": n, "files": [x for m in said[n:] for x in links_in(m["text"], m["at"], FILE)]}
+    return {"read": True, "said": said[n:], "more": n, "files": [x for m in said[n:] for x in links_in(m["text"], m["at"], FILE)]}
 
 
 def unwritten(job, answered, sid=""):
@@ -506,8 +527,11 @@ def read(ask):
             hidden = not found["dialogs"]
             if hidden:
                 found["dialogs"] = unwritten(job, found["answered"], sid)
-            if found["dialogs"] or found["needs"]:
-                found["before"] = before_asking(path, {d["key"] for d in found["dialogs"]})
+            if found["dialogs"] or found["needs"] or found["state"] == "blocked":
+                try:
+                    found["before"] = before_asking(path, {d["key"] for d in found["dialogs"] if not d["key"].startswith("unwritten-")})
+                except Exception:  # noqa: BLE001 - a row nobody thought of: the rest of the machine is still read
+                    found["before"] = {}
                 named = [x for b in found["before"].values() for m in b["said"] for x in links_in(m["text"], m["at"])]
                 if named:
                     shown = [x for x in found["shown"] if not x.get("looked")] + named

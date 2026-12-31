@@ -1,9 +1,10 @@
 """What a session said before it asked: it stands on the page of its question, whole, whatever happens to that page later."""
 import json, os, re, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "plugin", "lib")]
-import board, collect  # noqa: E402
+import board, collect, fleet, look  # noqa: E402
 from pane import screen  # noqa: E402
 from store import Store, now  # noqa: E402
 
@@ -130,14 +131,23 @@ class Said(unittest.TestCase):
         q = self.q()
         self.assertEqual((q["page"]["pictures"], [x["path"] for x in q["page"]["items"]]), (1, [picture]))
         self.assertIn("<td>Rye</td>", self.page())
+        self.assertNotIn(".env", self.page())
         with open(self.s.path("more.json"), "w") as f:
             json.dump([{"session": "cart", "path": self.file("other.png"), "caption": "Other"}], f)
-        os.remove(picture)  # it was fetched while it was there
+        os.remove(picture), os.remove(notes)  # they were fetched while they were there
         self.asks("show-with", "Q1", self.s.path("more.json"))
         self.assertEqual(self.q()["page"]["pictures"], 2)
         self.asks("show-with", "Q1", "--links", "https://github.com/o/shop/issues/7")
         self.assertEqual(self.q()["page"]["pictures"], 2)
-        self.assertNotIn("Not here", self.page())
+        self.asks("show-with", "Q1", "--links", "https://github.com/o/shop/issues/8")
+        page = self.page()
+        self.assertNotIn("ot here", page)
+        for words in ("<td>Rye</td>", "issues/7", "issues/8"):
+            self.assertIn(words, page)
+        self.s.write("collect.json", {"seen": {}, "said": {}})
+        fleet.rename(self.s, self.s.read("collect.json", {}), {".": "oven"})
+        q = self.q()
+        self.assertEqual({x["machine"] for part in ("about_it", "gave", "page") for kind in ("items", "files") for x in q[part].get(kind, [])}, {"oven"})
 
     def test_a_question_that_waits_already_gets_its_text(self):
         rows = [owner("show me ten"), says(ANSWERS), asks()]
@@ -154,9 +164,28 @@ class Said(unittest.TestCase):
         page = self.page()
         for words in ("Order 1.", "Order 10.", "issues/7"):
             self.assertIn(words, page)
-        before = os.stat(self.q()["page"]["path"]).st_ino
-        self.look(*rows)
-        self.assertEqual(os.stat(self.q()["page"]["path"]).st_ino, before)  # made once
+        with mock.patch.object(look, "attach") as made:
+            self.look(*rows)
+        made.assert_not_called()
+        old["about_it"] = {"wrote": "From before their last word.", "items": []}
+        self.s.write("questions.json", [{**old, "page": {**old["page"], "links": []}}])
+        self.look(rows[1], owner("ask me"), asks())
+        self.assertFalse(self.q()["page"])
+
+    def test_the_pictures_chosen_for_a_waiting_question_stay_those(self):
+        pictures = [self.file(f"{n}.png") for n in range(4)]
+        rows = [owner("go"), says(" ".join(f"[Shelf {n}]({p})" for n, p in enumerate(pictures))), *works(), says("I ask now."), asks()]
+        for chosen, now_there in ((pictures[:2], 4), (pictures, 4), ([self.file("better.png")], 5)):
+            self.s.write("questions.json", [])
+            self.look(*rows)
+            old = self.q()
+            item = lambda p: {"session": "cart", "machine": ".", "path": p, "caption": "Chosen"}  # noqa: E731
+            del old["gave"]
+            old.update(about_it={"wrote": "I ask now.", "items": [item(p) for p in pictures]}, page={"path": old["page"]["path"], "pictures": len(chosen), "items": [item(p) for p in chosen], "links": []})
+            self.s.write("questions.json", [old])
+            self.look(*rows)
+            self.assertEqual([x["path"] for x in self.q()["page"]["items"]][:len(chosen)], chosen)
+            self.assertEqual(self.q()["page"]["pictures"], now_there)  # the others stand where its words name them
 
     def test_with_nothing_said_there_is_no_link_to_read_it(self):
         q = self.look(owner("ask me"), asks())
@@ -178,6 +207,33 @@ class Said(unittest.TestCase):
         self.asks("question", "Which bread?", "--from", "cart", "--options", "Rye|Wheat", "--kind", "bread", "--nothing-to-see", "words only")
         self.look(owner("go"), says("Rye or wheat: rye is cheaper."))
         self.assertIn("rye is cheaper", self.page())
+        self.look(owner("go"), says("Rye or wheat: rye is cheaper."), says("Wheat takes longer."))
+        self.assertIn("longer", self.page())
+        self.look(owner("go"), says("Rye or wheat: rye is cheaper."), says("Wheat takes longer."), owner("and the ovens?"), says("Oven A is hotter."))
+        self.assertIn("rye is cheaper", self.page())
+        self.assertNotIn("Oven A", self.page())
+
+    def test_odd_rows_lose_nothing_else(self):
+        odd = [{"type": "assistant", "message": {"content": content}} for content in ([{"type": "text", "text": None}, "x", None], [{"type": "tool_use", "name": "AskUserQuestion", "id": "o", "input": {"questions": None}}], "text")]
+        odd += [{"type": "assistant", "message": "text"}, ["assistant", "text"], {"type": "user", "toolUseResult": {"answers": {"a": "b"}}, "message": {"content": [{"type": "tool_result", "tool_use_id": "o"}]}}]
+        twice = says("Twice.", uuid="u")
+        page = self.page(self.look(*odd, *[{"type": "x", "pad": "." * 50_000}] * 12, owner("go"), twice, twice, says("Here \ud800 it is."), asks()))
+        self.assertEqual(page.count("Twice."), 1)
+        self.assertIn("it is.", page)
+
+    def test_what_comes_while_a_page_is_made_is_on_it(self):
+        self.look(owner("go"), says("Here it is."), asks())
+        real, link = look.page, "https://github.com/o/shop/issues/7"
+
+        def slow(store, q, new):
+            with mock.patch.object(look, "page", real):
+                if not q["gave"]["links"]:
+                    look.attach(store, "Q1", links=[link])  # the assistant's, in between
+            return real(store, q, new)
+        with mock.patch.object(look, "page", slow):
+            look.attach(self.s, "Q1")
+        self.assertIn(link, self.page())
+        self.assertEqual(os.listdir(os.path.join(self.repo, ".scratch", "show")), ["Q1"])
 
     def test_the_phone_gets_it_too_and_loses_the_oldest_first(self):
         self.look(owner("go"), says("The first."), *works(), says(ANSWERS), asks())

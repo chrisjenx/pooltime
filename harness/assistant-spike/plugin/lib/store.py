@@ -91,11 +91,24 @@ def speaks_of_pictures(q):
     return bool(re.search(r"\b(pictures?|screenshots?|mock-?ups?|mocks?|drawings?|drawn|images?|shown above|as shown)\b", q["text"], re.I))
 
 
-def hears(q, seen):
+def gave(q):
+    """What the assistant added to a question: {"items", "links"}. A page from before that was kept apart has it: its pictures, where they aren't just those of the session."""
+    if q.get("gave"):
+        return q["gave"]
+    seen = lambda items: sorted((x["path"], x.get("caption") or "", x.get("said") or "") for x in items or [])  # noqa: E731
+    had, items = q.get("page") or {}, (q.get("page") or {}).get("items") or []
+    return {"items": items if seen(items) != seen((q.get("about_it") or {}).get("items")) else [], "links": had.get("links") or []}
+
+
+def hears(q, seen, later=False):
     """Gives a question what its session said before it, where that isn't what it has: from before that was kept whole, or written after the question was noted."""
     had = q.get("about_it") or {}
-    if not (seen or {}).get("said") or seen["said"] == had.get("said"):
+    said, before = (seen or {}).get("said"), had.get("said")
+    if said == before or not said and not ((seen or {}).get("read") and had.get("wrote")):
         return False
+    if later and before and before[-1] not in said:
+        return False  # it speaks of something else by now: no dialog tells what stood before this question
+    q["gave"] = gave(q)  # told by what it had before
     q["about_it"] = {**seen, **({} if seen["items"] else {k: had[k] for k in ("items", "from") if k in had})}
     q["tries"] = 0
     return True
@@ -564,7 +577,7 @@ class Store:
                         self.write("questions.json", asked)
                         return q["id"], False
                     if key and q.get("key") == key and (more or {}).get("about_it", {}) and more["about_it"]["items"] and q.get("about_it") and (q["about_it"].get("from") or not q["about_it"]["items"]):
-                        q.update(about_it=more["about_it"], tries=0)  # its pictures turned up after all
+                        q.update(gave=gave(q), about_it=more["about_it"], tries=0)  # its pictures turned up after all
                         self.write("questions.json", asked)
                     elif more and "about_it" not in q:
                         q.update(more)
@@ -593,7 +606,7 @@ class Store:
         """What a session said goes with the questions the assistant asks for it, too: those whose key starts so."""
         with self.lock():
             asked = self.read("questions.json", [])
-            if any([hears(q, seen) for q in asked if q["open"] and (q.get("key") or "").startswith(start)]):
+            if any([hears(q, seen, later=True) for q in asked if q["open"] and (q.get("key") or "").startswith(start)]):
                 self.write("questions.json", asked)
 
     @staticmethod

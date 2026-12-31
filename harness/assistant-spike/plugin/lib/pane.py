@@ -308,7 +308,7 @@ class Pane:
             out += [line(p("    " + r, dim=True)) for r in wrap(("✦ " if q.get("pick") or not q["options"] else "") + q["why"], c - 5, 3)]
         if q.get("page"):
             n, said, links = q["page"]["pictures"], q["page"].get("said"), len(q["page"].get("links") or [])
-            words = f"See {n} picture{'s' * (n > 1)}{', and what was said' * bool(said)}" if n else "Read what was said" if said else f"Open its link{'s' * (links > 1)}"
+            words = f"See {n} picture{'s' * (n > 1)}{', and what was said' * bool(said)}" if n else "Read what was said" if said else f"Open its link{'s' * (links > 1)}" if links else "Open its page"
             out.append(line(p("    ▣ " + words), link="file://" + quote(q["page"]["path"])))
         elif said_with(q) or (q.get("about_it") or {}).get("items"):
             out.append(line(p("    ▣ " + ("Getting what was said…" if q.get("tries", 0) < 3 else "What was said can't be shown"), dim=True)))
