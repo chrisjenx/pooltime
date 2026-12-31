@@ -347,7 +347,7 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
         ),
         (
             Kind::Sends,
-            format!(r#"\bcurl\b[^|;]*\s(?:-[a-zA-Z]*[dFT](?:[\s@'"$]|$)|--data|--form|--upload-file|--json|(?:-X|--request)[\s=]*['"]?(?:POST|PUT|PATCH|DELETE))|\bwget\b.*--(?:post|body)|/dev/(?:tcp|udp)/|{AT_OR_QUOTED}(?:nc|ncat|scp|rsync|sftp|ssh|ftp|telnet|sendmail|mail)\b['"]?[\s,]|\brequests\.(?:post|put|patch|delete)\b|\burlopen\(.*\bdata\s*=|\bRequest\(.*(?:\bdata\s*=|method\s*=\s*['"](?:POST|PUT|PATCH|DELETE))|\bsmtplib\b"#),
+            format!(r#"\bcurl\b[^|;]*\s(?:-[a-zA-Z]*[dFT](?:[\s@'"$]|$)|--data|--form|--upload-file|--json|(?:-X|--request)[\s=]*['"]?(?:POST|PUT|PATCH|DELETE))|\bwget\b.*--(?:post|body)|/dev/(?:tcp|udp)/|{AT_OR_QUOTED}(?:nc|ncat|scp|rsync|sftp|ssh|ftp|telnet|sendmail|mail)\b['"]?[\s,]|\brequests\.(?:post|put|patch|delete)\b|\burlopen\(.*\bdata\s*=|\bRequest\(.*(?:\bdata\s*=|method\s*=\s*['"](?:POST|PUT|PATCH|DELETE))|\bsmtplib\b|\bsocket\.(?:socket|create_connection)\b"#),
         ),
         (
             Kind::Deletes,
@@ -378,6 +378,15 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
     all.into_iter().map(made).collect()
 });
 
+/// Whether all addresses in `text` are GitHub's API; `None`: there are none.
+fn only_github(text: &str) -> Option<bool> {
+    let mut all = text.match_indices("://").peekable();
+    all.peek()?;
+    Some(all.all(|(at, _)| {
+        text[..at].ends_with("https") && text[at..].starts_with("://api.github.com/")
+    }))
+}
+
 /// What the plain rules find in `script`.
 pub fn rules(script: &str) -> Vec<Spot> {
     let mut found: BTreeMap<Kind, Vec<usize>> = BTreeMap::new();
@@ -405,9 +414,14 @@ pub fn rules(script: &str) -> Vec<Spot> {
                 found.entry(*kind).or_default().extend(at);
             }
         }
-        // For GitHub it is there to be used.
+        // For GitHub it is there to be used: by the addresses beside it, or where there are none, by all.
         let token = text.contains("GH_TOKEN") || text.contains("GITHUB_TOKEN");
-        if !comment && token && !text.contains("https://api.github.com/") {
+        if !comment
+            && token
+            && !only_github(text)
+                .or_else(|| only_github(script))
+                .unwrap_or(false)
+        {
             found.entry(Kind::Secrets).or_default().extend(at);
         }
     }
