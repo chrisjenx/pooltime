@@ -481,6 +481,8 @@ impl Dialogs {
         let give = {
             let mut held = self.held();
             match held.get_mut(id) {
+                // One beside this closed it since the look above, and its hook is gone already.
+                None if self.handed().get(id).is_some_and(|h| h.closing) => None,
                 None => return CommandResult::err(NO_HOOK),
                 Some(h) if h.session != session => return CommandResult::err(MOVED_ON),
                 Some(h) if h.give.is_none() && h.closing => None,
