@@ -345,10 +345,6 @@ impl Dialogs {
                 _ => CommandResult::err(ANSWERED_FIRST),
             };
         }
-        // With something in front of it that can't be told, and its hook knows.
-        if is_open(transcript, &rows, real).await == Some(false) {
-            return CommandResult::err(MOVED_ON);
-        }
         let bad = |why: String| {
             let what = if said.shown.is_some() {
                 NOT_AS_SHOWN
@@ -362,8 +358,15 @@ impl Dialogs {
             let given = said.of(&raw, &shown);
             return match given.and_then(|a| dialog::given(&raw, &shown, &a)) {
                 Ok(given) => confirmed(transcript, id, &given, CONFIRM).await,
+                // It may be this owner's all the same, sent before.
+                Err(_) if said.shown.is_some() => CommandResult::err(ANSWER_UNSURE),
                 Err(why) => bad(why),
             };
+        }
+        // Not before that: a dialog that isn't written is over for the job's file as soon as its hook
+        // has the answer. With something in front of it that can't be told, and its hook knows.
+        if is_open(transcript, &rows, real).await == Some(false) {
+            return CommandResult::err(MOVED_ON);
         }
         let (given, give) = {
             let mut held = self.held();
@@ -777,11 +780,15 @@ pub(super) async fn say(write: &mut OwnedWriteHalf, word: &Word) -> anyhow::Resu
     Ok(write.write_all(&line).await?)
 }
 
-async fn hand(write: &mut OwnedWriteHalf, given: &Given) -> anyhow::Result<()> {
+async fn hand(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    given: &Given,
+) -> anyhow::Result<()> {
     let mut line = serde_json::to_vec(given)?;
     line.push(b'\n');
     write.write_all(&line).await?;
-    write.shutdown().await?;
+    // It may have read the line and gone by now: what it did with it shows in the transcript.
+    let _ = write.shutdown().await;
     Ok(())
 }
 
@@ -1380,7 +1387,7 @@ pub(super) mod tests {
     }
 
     impl Rig {
-        fn state_file(&self) -> PathBuf {
+        pub fn state_file(&self) -> PathBuf {
             self.f.dir(1).join("jobs/job1/state.json")
         }
 
@@ -1700,5 +1707,33 @@ pub(super) mod tests {
             "{note}"
         );
         assert!(with_images(&answers, &[img(2), img(3)], &dir).is_err());
+    }
+
+    /// It has read the line and gone before the agent closes its side, which macOS calls an error.
+    #[tokio::test]
+    async fn a_hook_that_is_quick_to_leave_was_handed_its_answer() {
+        use std::io::{Error, ErrorKind, Result};
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        struct Left(Vec<u8>);
+        impl tokio::io::AsyncWrite for Left {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context,
+                b: &[u8],
+            ) -> Poll<Result<usize>> {
+                self.0.extend_from_slice(b);
+                Poll::Ready(Ok(b.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context) -> Poll<Result<()>> {
+                Poll::Ready(Err(Error::from(ErrorKind::NotConnected)))
+            }
+        }
+        let mut hook = Left(Vec::new());
+        assert!(hand(&mut hook, &Given::default()).await.is_ok());
+        assert!(hook.0.ends_with(b"\n"));
     }
 }

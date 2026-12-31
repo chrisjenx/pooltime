@@ -1987,13 +1987,15 @@ session wrote. A view that takes your answer there sends it to the session that 
 
 - The session's machine compares `shown` with the dialog's own words on every try, right before the answer goes in: the number and
   order of the questions, each text, label and description, and whether several can be picked (`"multi_select": true`). A text with a
-  masked part counts where `•••` was there to see. An option with a preview or a character that doesn't show is refused.
+  masked part counts where `•••` was there to see. An option with a preview, two options of one label and a character that doesn't show are refused.
 - Every question of the dialog needs an answer, and `dialog`, `answers` and `send_id` are required. `images` are refused.
 - It goes in through the hook, or nowhere: never as a message, and `text` isn't used.
 - Only a view or an admin that you joined can send `shown`. A machine's token, so any session, and pooltime's plugins get `403`.
 - The refusal of its own is `409`, `code: "not_as_shown"`: the dialog asks something else, a question has no answer, or no hook waits
   beside it. Nothing was delivered, now or by a try before. The others are those of any reply
-  ([above](#a-reply-reaches-its-session-once)); `504` means that the session may have it, so send it again with the same id.
+  ([above](#a-reply-reaches-its-session-once)); `504` means that the session may have it, so send it again with the same id. That also
+  holds for a try under another id while an earlier one may be in: for a minute where the dialog is seen to wait still, and for 10
+  minutes where nobody can see what became of it. After that it is `not_as_shown`, or `moved_on`.
 - The server lists `reply_as_shown` and the machine `shown_answers`. Without both, leave `shown` out: an older one ignores it.
 
 **What it needs.** The pooltime plugin in the session's Claude Code profile, an agent that serves

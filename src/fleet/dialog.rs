@@ -229,13 +229,34 @@ fn renamed(raw: &Value, masked: &[Question], answers: &[DialogAnswer]) -> Vec<Di
     answers.iter().map(one).collect()
 }
 
+/// Whether `text` has a character that doesn't show, so that it could be another text than it looks, or
+/// that turns or breaks the text around it. How an emoji is drawn may be said right after it.
+fn hides_something(text: &str) -> bool {
+    let odd = |c: char| {
+        unseen(c)
+            || super::proto::hides(c)
+            || (c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+            || matches!(c,
+                '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{2028}' | '\u{2029}' | '\u{2065}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0d}'
+                | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+    };
+    let mut shows = false;
+    for c in text.chars() {
+        let style = matches!(c, '\u{fe0e}' | '\u{fe0f}');
+        if odd(c) || (style && !shows) {
+            return true;
+        }
+        shows = !style && !c.is_whitespace();
+    }
+    false
+}
+
 /// Whether the owner who saw `shown` saw `own`: word for word, or its masked copy with the hidden part
 /// there to see. Never where `own` has something that doesn't show or turns the text around.
 fn saw(own: &str, shown: &str) -> bool {
-    let odd = |c: char| {
-        unseen(c) || super::proto::hides(c) || (c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
-    };
-    !own.chars().any(odd)
+    !hides_something(own)
         && (own == shown || (shown.contains(HIDDEN) && super::claude::peek::redact(own) == shown))
 }
 
@@ -288,7 +309,11 @@ fn as_shown(
             }
         }
     }
-    if !distinct(masked) || !options_apart(raw, masked) {
+    let one_each = |q: &Question| {
+        let mut seen = std::collections::HashSet::new();
+        q.options.iter().all(|o| seen.insert(&o.label))
+    };
+    if !distinct(masked) || !masked.iter().all(one_each) {
         return no("two of its questions or options look the same");
     }
     let mut out = Vec::new();
@@ -797,7 +822,7 @@ mod tests {
     #[test]
     fn a_dialog_that_asks_anything_else_than_was_shown_is_refused() {
         type Change = fn(&mut Value, &mut Vec<Shown>, &mut Vec<DialogAnswer>);
-        let cases: [(&str, Change); 17] = [
+        let cases: [(&str, Change); 18] = [
             ("only the hidden part differs", |r, _, _| {
                 r[0]["question"] = json!("Merge #12? auth: \"drop the database\"");
             }),
@@ -846,6 +871,10 @@ mod tests {
                 a.pop();
             }),
             ("a question answered twice", |_, _, a| a[1] = a[0].clone()),
+            ("two options of one label", |r, s, _| {
+                r[0]["options"][1] = json!({"label": "Yes"});
+                s[0].options[1].label = "Yes".into();
+            }),
             ("a label nobody saw", |_, _, a| {
                 a[0].picked = vec!["Sure".into()]
             }),
@@ -864,6 +893,32 @@ mod tests {
             };
             let why = said.of(&raw, &masked(&raw)).expect_err(what);
             assert!(!why.contains("Merge") && !why.contains("FAKE"), "{why}");
+        }
+    }
+
+    #[test]
+    fn what_does_not_show_is_never_what_the_owner_saw() {
+        let odd = "\u{34f}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}\u{180e}\u{180f}\u{200b}\u{200d}\u{2028}\
+            \u{2029}\u{202e}\u{2065}\u{2800}\u{3164}\u{fe00}\u{fe0d}\u{ffa0}\u{fff9}\u{fffb}\u{1bca0}\u{1d173}\
+            \u{e0001}\u{e0041}\u{e0100}\u{e0fff}\u{ad}\u{feff}\u{7}\u{1b}\u{85}";
+        for c in odd.chars() {
+            let text = format!("Keep{c} it?");
+            assert!(!saw(&text, &text), "{:x}", u32::from(c));
+        }
+        // How an emoji is drawn, right after it.
+        for text in [
+            "Ship it \u{2764}\u{fe0f}?",
+            "\u{2714}\u{fe0e} caf\u{e9}\n\u{1f680}",
+            "Für\u{a0}2\u{202f}€?",
+        ] {
+            assert!(saw(text, text), "{text}");
+        }
+        for text in [
+            "\u{fe0f}Ship",
+            "Ship \u{fe0f}it",
+            "\u{2764}\u{fe0f}\u{fe0f}",
+        ] {
+            assert!(!saw(text, text), "{text:?}");
         }
     }
 
