@@ -13,6 +13,7 @@ pub mod checks;
 pub mod closing;
 pub mod levels;
 pub mod news;
+pub mod setup;
 pub mod steps;
 pub mod takeover;
 pub mod work;
@@ -96,6 +97,9 @@ pub struct About {
     /// The checks that the owner approved, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checks: BTreeMap<String, Check>,
+    /// How it was set up, unless the owner named its assistant themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<setup::Setup>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }

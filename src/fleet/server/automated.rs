@@ -263,7 +263,9 @@ impl Sweeper {
     /// Remove the sessions that are [`Sweeper::due`], one at a time.
     pub async fn sweep(&mut self, state: &FleetState, now_ms: u64) {
         self.observe(state, now_ms);
-        let ids: Vec<String> = self.ready.keys().cloned().collect();
+        let kept = super::routes::setup::kept(state).await;
+        let ids = self.ready.keys().filter(|id| !kept.contains(*id));
+        let ids: Vec<String> = ids.cloned().collect();
         for id in ids {
             // As it is now: the removals before it took a while.
             let row = state.snapshot().sessions.into_iter().find_map(|s| {

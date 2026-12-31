@@ -3656,6 +3656,7 @@ async fn execute(
             | Command::SetModel { .. }
             | Command::Tune { .. }
             | Command::Respawn { .. }
+            | Command::ReadOnly { .. }
             | Command::Rewind { dry_run: false, .. }
             | Command::FetchUpload { .. }
             | Command::RunCheck { .. }
@@ -4124,6 +4125,9 @@ async fn run_move_step(
             git,
         } => {
             let p = profiles.route(session_id).await?;
+            if p.cli.only_reads(session_id).await? {
+                bail!(crate::fleet::claude::read_only::REFUSES_MOVE);
+            }
             let cmd = source::StartCmd {
                 move_id: move_id.clone(),
                 session_id: session_id.clone(),
@@ -4188,6 +4192,19 @@ async fn run_move_step(
         session_id: session,
         ..Default::default()
     })
+}
+
+/// The flags of a session of `profile` that can only read, and has the fleet's own tools.
+fn read_only_flags(cfg: &AgentConfig, profile: &str) -> anyhow::Result<Vec<String>> {
+    let home = crate::config::home_dir().unwrap_or_default();
+    let bin = super::sync::find_pooltime(&home)
+        .context("no pooltime binary found for Claude Code's headersHelper")?;
+    let helper = super::mcp::header_command(&bin, &state_dir(cfg));
+    let entry = super::mcp::fleet_entry(&cfg.server, profile, &helper);
+    Ok(crate::fleet::claude::read_only::flags(
+        super::mcp::FLEET_MCP_NAME,
+        entry,
+    ))
 }
 
 /// The profile a dispatch starts in: the one it names, else the default.
@@ -4301,6 +4318,7 @@ async fn handle(
             clone,
             folder,
             effort,
+            read_only,
             ..
         } => {
             let p = match profile.as_deref() {
@@ -4400,9 +4418,20 @@ async fn handle(
                 }
                 (dir, prompt)
             };
+            let only = match read_only {
+                true => Some(read_only_flags(cfg, &p.id)?),
+                false => None,
+            };
             let d = p
                 .cli
-                .dispatch_with_model(&dir, name, &prompt, model.as_deref(), effort.as_deref())
+                .dispatch_as(
+                    &dir,
+                    name,
+                    &prompt,
+                    model.as_deref(),
+                    effort.as_deref(),
+                    only,
+                )
                 .await?;
             if *folder {
                 if let Err(e) = super::cleanup::folders::set_session(&dir, &d.session_id) {
@@ -4615,6 +4644,33 @@ async fn handle(
             Ok(CommandResult {
                 model_change: Some(change.to_owned()),
                 ..done(session_id)
+            })
+        }
+        Command::ReadOnly {
+            session_id,
+            on,
+            say,
+        } => {
+            let p = routed.unwrap_or(default);
+            let only = match on {
+                true => Some(read_only_flags(cfg, &p.id)?),
+                false => None,
+            };
+            cli.set_read_only(session_id, only, say.as_deref()).await?;
+            Ok(done(session_id))
+        }
+        Command::Scan { project, profile } => {
+            let dir = profiles.get(profile).map(|p| p.dir.clone());
+            let project = project.clone();
+            let ask = move || {
+                let signin = dir.and_then(|d| crate::fleet::claude::pr_status::profile_signin(&d));
+                crate::fleet::claude::scan::ask(Path::new("gh"), &project, signin.as_ref())
+            };
+            let scan = tokio::task::spawn_blocking(ask).await?;
+            Ok(CommandResult {
+                ok: true,
+                scan: Some(scan.map_err(anyhow::Error::msg)?),
+                ..Default::default()
             })
         }
         Command::MovePin { session_id, to } => {
@@ -4852,6 +4908,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::SetModel { session_id, .. }
         | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
+        | Command::ReadOnly { session_id, .. }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
@@ -4874,6 +4931,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Dispatch { .. }
         | Command::ListFiles { .. }
         | Command::Pulls { .. }
+        | Command::Scan { .. }
         | Command::RunCheck { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
@@ -4903,6 +4961,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::SetModel { session_id, .. }
         | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
+        | Command::ReadOnly { session_id, .. }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
@@ -4925,6 +4984,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Dispatch { .. }
         | Command::ListFiles { .. }
         | Command::Pulls { .. }
+        | Command::Scan { .. }
         | Command::RunCheck { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
@@ -4948,6 +5008,7 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::TranscriptWatch { .. }
             | Command::ListFiles { .. }
             | Command::Pulls { .. }
+            | Command::Scan { .. }
             | Command::RewindPoints { .. }
             | Command::Rewind { dry_run: true, .. }
             | Command::OpenTunnel { .. }
@@ -4983,6 +5044,8 @@ fn kind_of(command: &Command) -> &'static str {
         Command::SetModel { .. } => "set_model",
         Command::Tune { .. } => "tune",
         Command::Respawn { .. } => "respawn",
+        Command::ReadOnly { .. } => "read_only",
+        Command::Scan { .. } => "scan",
         Command::MovePin { .. } => "move_pin",
         Command::ReadFile { .. } => "read_file",
         Command::Peek { .. } => "peek",
@@ -5032,7 +5095,9 @@ fn target_of(command: &Command) -> &str {
         Command::Dispatch { repo, .. } => repo,
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
-        Command::Pulls { project, .. } | Command::RunCheck { project, .. } => project,
+        Command::Pulls { project, .. }
+        | Command::Scan { project, .. }
+        | Command::RunCheck { project, .. } => project,
         Command::FetchUpload { upload_id, .. } => upload_id,
         Command::MoveStart { session_id, .. }
         | Command::MoveUnpack { session_id, .. }
@@ -5057,6 +5122,7 @@ fn target_of(command: &Command) -> &str {
         | Command::SetModel { session_id, .. }
         | Command::Tune { session_id, .. }
         | Command::Respawn { session_id }
+        | Command::ReadOnly { session_id, .. }
         | Command::MovePin { session_id, .. }
         | Command::Peek { session_id, .. }
         | Command::Transcript { session_id, .. }
@@ -5941,6 +6007,7 @@ esac
                 clone: None,
                 folder: false,
                 effort: None,
+                read_only: false,
             }
         }
 

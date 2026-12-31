@@ -3526,6 +3526,7 @@ mod tests {
             clone: None,
             folder: false,
             effort: None,
+            read_only: false,
         }
     }
 
@@ -3683,6 +3684,7 @@ mod tests {
             clone: None,
             folder: false,
             effort: None,
+            read_only: false,
         }
     }
 

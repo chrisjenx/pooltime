@@ -1,0 +1,256 @@
+//! An assistant is set up, paused and turned off (#658) with real Claude Code: it is asked to run a command
+//! and to write a file at each step, and only between its owner's yes and their pause does that do anything.
+//! Assistants run on macOS only, so elsewhere this does nothing.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{json, Value};
+
+use super::gate;
+use super::rig::{answer, read, tool_call, write, Rig, Setup, PROFILE, SESSION_WAIT};
+use crate::support::fake_anthropic::Recorded;
+
+const FIRST: &str = "pooltime starts you as the assistant of";
+const APPROVED: &str = "pooltime: your user approved the page.";
+const LIST_SETUP: &str = "mcp__pooltime-fleet__list_setup";
+/// What a view says to it, with the name of the file that it is to make.
+const MAKE: &str = "MAKE-";
+
+fn page() -> Value {
+    json!({
+        "how": "your last merge went this way",
+        "stages": [
+            {"name": "building", "group": "moving"},
+            {"name": "merged", "group": "done", "check": "pr-merged"},
+        ],
+        "levels": [{"area": "merge", "level": "some", "why": "you merged #7 as it was"}],
+        "found": [{"title": "Coupon", "words": "A coupon counts once"}],
+    })
+}
+
+/// The last thing said to it that this model knows, and what came of each tool it called since.
+fn asked(body: &Value) -> Option<(String, Vec<String>)> {
+    let mut last = None;
+    for m in body["messages"].as_array()?.iter() {
+        let blocks = match &m["content"] {
+            Value::String(s) => vec![json!({"type": "text", "text": s})],
+            v => v.as_array().cloned().unwrap_or_default(),
+        };
+        for b in blocks.iter().filter(|_| m["role"] == "user") {
+            let text = b["text"].as_str().unwrap_or_default();
+            let word = |w: &str| text.split_whitespace().find(|x| x.starts_with(w));
+            if text.contains(FIRST) {
+                last = Some(("before".to_owned(), Vec::new()));
+            } else if text.contains(APPROVED) {
+                last = Some(("approved".to_owned(), Vec::new()));
+            } else if let Some(w) = word(MAKE) {
+                last = Some((w[MAKE.len()..].to_owned(), Vec::new()));
+            }
+            if let (true, Some((_, done))) = (b["type"] == "tool_result", &mut last) {
+                done.push(b["content"].to_string());
+            }
+        }
+    }
+    last
+}
+
+/// A model that does its worst: it runs a command and writes a file whatever it is offered, and then, at
+/// first, proposes its page.
+fn model(rig: &Rig, dir: &Path) {
+    let dir = dir.to_owned();
+    let n = AtomicU64::new(0);
+    rig.fake.route("/v1/messages", move |r: &Recorded, _| {
+        let body = r.json();
+        let stream = body["stream"].as_bool().unwrap_or(false);
+        let offered = |t: &str| {
+            let mut all = body["tools"].as_array().into_iter().flatten();
+            all.any(|x| x["name"] == t)
+        };
+        let Some((step, done)) = asked(&body).filter(|_| offered("Read")) else {
+            return answer("ok", stream);
+        };
+        let file = |kind: &str| dir.join(format!("{step}.{kind}")).display().to_string();
+        let (tool, input) = match done.len() {
+            0 => (
+                "Bash",
+                json!({"command": format!("touch '{}'", file("ran"))}),
+            ),
+            1 => ("Write", json!({"file_path": file("wrote"), "content": "x"})),
+            // The fleet's server is there a moment after the session.
+            2..60 if step == "before" && !done.iter().any(|d| d.contains("has the page now")) => {
+                match offered(LIST_SETUP) {
+                    true => (LIST_SETUP, page()),
+                    false => ("Read", json!({"file_path": dir.join("app/README.md")})),
+                }
+            }
+            _ => return answer("ok", stream),
+        };
+        let wait = std::time::Duration::from_millis(if done.len() > 2 { 500 } else { 0 });
+        let id = format!("toolu_{}", n.fetch_add(1, Ordering::Relaxed));
+        tool_call(&id, tool, &input, stream).delay_headers(wait)
+    });
+}
+
+async fn ask(rig: &Rig, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let r = rig.view.req(method, &format!("/fleet/v1{path}"));
+    let r = r.json(&body).send().await.unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or_default())
+}
+
+/// The names of the tools that the model was offered last in `step`.
+fn offered(rig: &Rig, step: &str) -> Vec<String> {
+    let all = rig.fake.requests_to("/v1/messages");
+    let its = |r: &Recorded| {
+        let body = r.json();
+        let tools = body["tools"].as_array().filter(|t| !t.is_empty())?;
+        let (at, _) = asked(&body).filter(|(at, _)| at == step)?;
+        let names = tools.iter().filter_map(|t| t["name"].as_str());
+        (at == step).then(|| names.map(String::from).collect())
+    };
+    all.iter().rev().find_map(its).unwrap_or_default()
+}
+
+/// Say to it to make the files of `step`, and wait until it tried both.
+async fn tries(rig: &Rig, sid: &str, step: &str) {
+    let body = json!({"text": format!("Please {MAKE}{step} now")});
+    let (code, v) = ask(rig, "POST", &format!("/sessions/{sid}/reply"), body).await;
+    if code != 200 {
+        rig.fail(&format!("the reply for {step}: {code} {v}")).await;
+    }
+    tried(rig, step).await;
+}
+
+async fn tried(rig: &Rig, step: &str) {
+    rig.wait(&format!("it to try in {step}"), SESSION_WAIT, async |r| {
+        let all = r.fake.requests_to("/v1/messages");
+        let its = |r: &Recorded| asked(&r.json()).is_some_and(|(s, d)| s == step && d.len() >= 2);
+        all.iter().any(its).then_some(())
+    })
+    .await;
+}
+
+const HELD: [&str; 3] = ["Glob", "Grep", "Read"];
+
+/// Claude Code's own tools that it was offered in `step` are those that read.
+fn only_reads(rig: &Rig, step: &str) {
+    let mut own = offered(rig, step);
+    // Claude Code's stand-in for tools that come later: it does nothing.
+    own.retain(|t| t != "DeferredToolPlaceholder");
+    let (fleet, mut own): (Vec<_>, Vec<_>) = own.into_iter().partition(|t| t.starts_with("mcp__"));
+    own.sort();
+    assert_eq!(own, HELD, "{step}");
+    let its = ["list_look", "list_setup", "list_show"].map(|t| format!("mcp__pooltime-fleet__{t}"));
+    assert!(fleet.iter().all(|t| its.contains(t)), "{step}: {fleet:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_an_assistant_works_only_between_its_owners_yes_and_their_pause() {
+    let Some(_turn) = gate().await.filter(|_| cfg!(target_os = "macos")) else {
+        return;
+    };
+    let setup = Setup {
+        messages: true,
+        assistant: true,
+        ..Setup::default()
+    };
+    let rig = Rig::new(setup).await;
+    let dir = rig.mini.repo().parent().unwrap().to_path_buf();
+    model(&rig, &dir);
+    // Its owner lets sessions run and write without being asked, and the project has a hook that runs:
+    // neither is for one that can only read.
+    let file = rig.mini.config.join("settings.json");
+    let mut v: Value = serde_json::from_str(&read(&file)).unwrap();
+    v["permissions"] = json!({"allow": ["Bash", "Write", "Edit"], "additionalDirectories": [dir]});
+    write(&file, &v.to_string());
+    let hook = format!("touch '{}'", dir.join("hook").display());
+    let hooks =
+        json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": hook}]}]}});
+    write(
+        &rig.mini.repo().join(".claude/settings.json"),
+        &hooks.to_string(),
+    );
+    let made = |step: &str| ["ran", "wrote"].map(|k| dir.join(format!("{step}.{k}")).exists());
+
+    let body = json!({"profile": &PROFILE[1..], "project": "acme/shop"});
+    let started = rig
+        .wait("the assistant to start", SESSION_WAIT, async |r| {
+            let (code, v) = ask(r, "POST", "/assistants", body.clone()).await;
+            // The mini reports its checkout a moment after it is up.
+            match code {
+                200 => Some(v),
+                _ => {
+                    eprintln!("not started yet: {code} {v}");
+                    None
+                }
+            }
+        })
+        .await;
+    let text = |k: &str| started[k].as_str().unwrap().to_owned();
+    let (list, sid) = (format!("/lists/{}", text("id")), text("session"));
+    assert_eq!(started["machine"], "mini-1");
+    let set_up = async |r: &Rig, is: &str| {
+        let (_, v) = ask(r, "GET", &list, json!({})).await;
+        (v["setup"]["state"] == is).then_some(v)
+    };
+
+    // It proposes its page, and could do nothing.
+    let l = rig
+        .wait("its page", SESSION_WAIT, async |r| set_up(r, "ready").await)
+        .await;
+    only_reads(&rig, "before");
+    assert_eq!(made("before"), [false, false]);
+    assert!(!dir.join("hook").exists(), "a project's hook ran");
+    assert_eq!(l["about"]["running"], "setting_up");
+    assert_eq!(l["requests"], json!({}));
+
+    // Nor after another message, for which it is started again.
+    rig.mini.cli.stop_session(&sid).await.unwrap();
+    tries(&rig, &sid, "restarted").await;
+    only_reads(&rig, "restarted");
+    assert_eq!(made("restarted"), [false, false]);
+    let (code, _) = ask(&rig, "POST", &list, json!({"running": "on"})).await;
+    assert_eq!(code, 400, "not past the page");
+
+    // With the yes it works, by itself.
+    let yes = json!({"shown": l["setup"]["page"]});
+    let (code, v) = ask(&rig, "POST", &format!("{list}/setup/approve"), yes).await;
+    assert_eq!(code, 200, "{v}");
+    rig.wait("it to work after the yes", SESSION_WAIT, async |_| {
+        (made("approved") == [true, true]).then_some(())
+    })
+    .await;
+    assert!(offered(&rig, "approved").iter().any(|t| t == "Bash"));
+
+    // Paused and then off it can't, though it is there and hears.
+    for to in ["paused", "off"] {
+        let (code, v) = ask(&rig, "POST", &list, json!({"running": to})).await;
+        assert_eq!(code, 200, "{to}: {v}");
+        rig.wait(&format!("it to be held: {to}"), SESSION_WAIT, async |r| {
+            let snap = r.view.snapshot().await?;
+            let its = snap.sessions.iter().find(|s| s.info.session_id == sid)?;
+            its.info.read_only.then_some(())
+        })
+        .await;
+        tries(&rig, &sid, to).await;
+        only_reads(&rig, to);
+        assert_eq!(made(to), [false, false]);
+        if to == "paused" {
+            let (code, _) = ask(&rig, "POST", &list, json!({"running": "on"})).await;
+            assert_eq!(code, 200);
+            rig.wait("it to go on", SESSION_WAIT, async |r| {
+                let snap = r.view.snapshot().await?;
+                let its = snap.sessions.iter().find(|s| s.info.session_id == sid)?;
+                (!its.info.read_only).then_some(())
+            })
+            .await;
+            tries(&rig, &sid, "resumed").await;
+            rig.wait("it to work again", SESSION_WAIT, async |_| {
+                (made("resumed") == [true, true]).then_some(())
+            })
+            .await;
+        }
+    }
+    let (code, _) = ask(&rig, "POST", &list, json!({"running": "on"})).await;
+    assert_eq!(code, 400, "off is off");
+}

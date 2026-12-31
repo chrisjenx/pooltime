@@ -37,6 +37,7 @@ mod mcp;
 mod moves;
 mod peers;
 mod prompt;
+pub(super) mod setup;
 mod sync;
 mod transcript;
 mod uploads;
@@ -233,6 +234,9 @@ pub fn router(state: Shared) -> Router {
             "/fleet/v1/lists/{id}",
             get(lists::read).post(lists::set).delete(lists::delete),
         )
+        .route("/fleet/v1/assistants", post(setup::start))
+        .route("/fleet/v1/lists/{id}/setup/approve", post(setup::approve))
+        .route("/fleet/v1/lists/{id}/setup/wrong", post(setup::wrong))
         .route("/fleet/v1/lists/{id}/messages", post(lists::say))
         .route("/fleet/v1/lists/{id}/left", post(lists::left))
         .route(
@@ -1068,6 +1072,9 @@ pub(crate) struct StartRequest {
     /// project's weight says.
     #[serde(default)]
     pub(crate) work: Option<super::placement::Work>,
+    /// It gets no tool that runs or changes anything. The server's own to say ([`setup`]).
+    #[serde(skip)]
+    pub(crate) read_only: bool,
 }
 
 /// Who asks for a new session, which decides where it may go.
@@ -1170,6 +1177,10 @@ pub(crate) async fn start_session(
     if !req.images.is_empty() {
         needs.push(capability::IMAGES);
     }
+    if req.read_only {
+        // It is told its news as another session's message is.
+        needs.extend([capability::ASSISTANTS, capability::PEERS_INBOUND]);
+    }
     let wanted_profile = req.profile.clone().unwrap_or_default();
     let target = match super::placement::parse_target(req.machine.as_deref()) {
         super::placement::Target::Auto if origin == (StartOrigin::Fleet { automated: true }) => {
@@ -1254,6 +1265,7 @@ pub(crate) async fn start_session(
                     .effort
                     .clone()
                     .filter(|e| !e.trim().is_empty() && e != "default"),
+                read_only: req.read_only,
             };
             let (id, rx) = reg
                 .enqueue_placed(&placed, command, now)

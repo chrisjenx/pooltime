@@ -396,6 +396,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         color: job_field(|j| &j.color),
         worktree_branch: job_field(|j| &j.worktree_branch),
         degraded: job.is_none(),
+        read_only: (job.as_ref()).is_some_and(|j| super::read_only::is_on(&j.respawn_flags)),
         activity,
         client_ref: None,
         profile: None,

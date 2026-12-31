@@ -3326,8 +3326,8 @@ Its rules files (`rules/*.md`) and `decisions.md` stay in the `assistant` folder
 
 An assistant is a session that runs a project's other sessions for you
 ([#434](https://github.com/chrisjenx/pooltime/issues/434)). Its list, what you asked for and how far it is, lives
-on the fleet server, so it outlives the session and its machine. This part is being built: there is no
-command that sets one up yet, and without a list nothing is kept. In `pooltime view` a list has [a page](#the-page-of-a-list).
+on the fleet server, so it outlives the session and its machine. This part is being built: the server can
+[set one up](#setting-up-an-assistant), but no command or screen does so yet, and without a list nothing is kept. In `pooltime view` a list has [a page](#the-page-of-a-list).
 
 A list belongs to one Claude Code profile and one project, or to none. The routes, all under
 `/fleet/v1/lists` and only with the token of a view or admin you joined; a machine's token, which is all
@@ -3341,6 +3341,9 @@ that runs as your user on a machine with a view could use that view's token:
 | `POST /fleet/v1/lists/take-over` `{files, areas, without, shown}` | what [taking over a try-out's list](#taking-over-a-try-outs-list) would do (`plan`) and its `digest`. Sent again with that as `shown`, it does just that; when the files or the list would give another plan by then it is refused (409) |
 | `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at, `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), whether its pooltime is new enough to (`sends_words`), and to run [checks](#checks) (`runs_checks`). `own_checks` are pooltime's four; what a stage's check last said stands in the request's `waiting` |
 | `POST /fleet/v1/lists/{id}` `{title, running, assistant}` | its title, whether its assistant works (`setting_up`, `on`, `paused`, `off`), and the session that is it |
+| `POST /fleet/v1/assistants` `{profile, project, title, machine, keep, again}` | starts [setting one up](#setting-up-an-assistant) and answers the list's `id`, the `session` and its `machine` |
+| `POST /fleet/v1/lists/{id}/setup/approve` `{shown, levels}` | your yes to the page it proposes: `shown` is `setup.page` as the list has it, and anything else is refused (409). `levels` are those you changed on it: `{area, level, does}`, with what that level lets it do as you were shown it |
+| `POST /fleet/v1/lists/{id}/setup/wrong` `{text, send_id}` | what is wrong with the page: it proposes another |
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
 | `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/drop` `{why}` | you don't want it any more |
@@ -3355,6 +3358,37 @@ that runs as your user on a machine with a view could use that view's token:
 
 A server that keeps them lists the capability `lists`. A standalone one started with a `config.toml` it can't
 read keeps them off until that is mended and it is restarted.
+
+### Setting up an assistant
+
+`POST /fleet/v1/assistants` starts a session for a project on GitHub (`owner/repo`, or a folder in it) on a remote Mac: an assistant is told
+its news as sessions are told each other's messages, which works [on macOS](#messages) only. It never starts on your own
+machine, and it needs a folder that Claude Code trusts already, or a fresh clone. When something keeps it from starting, no list stays behind.
+
+**Until you say yes it only reads**, and two things hold it to that, each by itself:
+
+- Its machine starts Claude Code with no tool but Read, Grep and Glob and the three below, without the project's settings, hooks and MCP
+  servers. That holds through a restart of the session and of the machine. A machine whose pooltime can't do this isn't asked to.
+- The fleet server refuses that session all other tools of the `pooltime-fleet` MCP server.
+
+`list_look` tells it what GitHub has of the project (the last merges and releases, the rules of the main branch, what is open; read with the
+machine's `gh`) and which sessions there are. `list_setup` proposes one page: the stages, how much it would decide in each
+[area](#how-much-an-assistant-decides), up to five open things, and which sessions it would watch. Whatever it read, it can
+propose *ask me about some* at most, only for merging, visible changes and cleaning up, and for the first two only with what you did that it follows
+from. Everything else starts at *ask me*; you can set any level on the page, but for money, which takes a limit first.
+
+`GET /fleet/v1/lists/{id}` says how far it is in `setup`: `state` is `reading`, `ready` (with the `page`), `failed` (with `why`; start again with
+`again`) or `approved`. Your yes to just that page sets its levels and stages, files what it found, turns it on and starts it again with all its tools.
+
+- **Paused**, it can only read again, on its machine and by the server, and the server removes none of its finished sessions. Turned on, it goes
+  on with its conversation.
+- **Turned off before your yes**, its session goes, and the list too if it was made for it.
+- **Turned off later**, it is held as when paused, for good. The list and the sessions it started stay, and those are yours. Setting one up
+  again takes `keep`: `true` goes on with the list and the levels you had, `false` starts an empty one.
+
+A machine that is offline is asked again until it did it; `setup.waits` then says why it isn't done. The server refuses at once, but a
+session that is already at work on a machine that can't be reached goes on there until it can. A session that can only read
+can't [move](#moving-a-session).
 
 ### The page of a list
 
