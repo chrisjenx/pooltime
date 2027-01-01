@@ -292,6 +292,9 @@ pub struct Timing {
     pub wind_down: Duration,
     /// How often a winding-down session is looked at.
     pub poll: Duration,
+    /// How long a session has to sit idle after its handover before the move goes on without Claude Code's
+    /// word that its turn is over.
+    pub unsaid: Duration,
     /// How long a resumed session may take to read its first message, each time.
     pub first: Duration,
     /// How often that is looked for.
@@ -317,6 +320,7 @@ impl Default for Timing {
         Timing {
             wind_down: Duration::from_secs(10 * 60),
             poll: Duration::from_secs(5),
+            unsaid: Duration::from_secs(30),
             // Claude Code starts one whose process ended again after 10 s.
             first: Duration::from_secs(60),
             first_poll: Duration::from_millis(500),

@@ -535,6 +535,23 @@ and may change in a release.
 
     What a turn started is in `inFlight` before the turn ends. A shell that was taken over after the process had ended
     was in it too here, unlike in 3. of the next part.
+22. (2027-01-01, 2.1.358, with a scripted model, for #871.) The end of a turn is in `state.json` only once the model has
+    answered a request of Claude Code's own, which asks what to call the session (`done`, `working`, `blocked` or
+    `failed`; asked again once if the answer isn't JSON). With that answer held back, `claude agents` says `busy` for
+    60 s, then `idle`, and `state.json` keeps `tempo` `active` and the `inFlight` of the turn's start, until the next turn.
+    Nothing else says that the answer is missing.
+23. (2027-01-01, 2.1.358, in a sandbox profile, for #860.) The process of a session killed right after its start, by `claude --bg
+    --resume <id> -- <message>` or by `claude respawn` with a `queuedPrompt`:
+
+    | After | `state` in `state.json` | `claude agents` |
+    |---|---|---|
+    | the start | `working` (`--bg`), or `starting`, then `running` for some ms, then `working` (`respawn`) | its process |
+    | the kill | `crashed` at once, for 10 s | no process |
+    | 10 s | `resuming`, then `running` | another process, `idle` |
+
+    The new process doesn't get the message: it is in no file and no request, and `daemon.log` has no line about any of
+    this. A message that the first process had written to the conversation (within 0.1 s of reading it) is not lost. A session
+    whose conversation ends in the middle of a turn goes on by itself, as in 6. of "What a power cut leaves": that one needs no message.
 
 ## When Claude Code ends a waiting session's process: 2.1.358 (2026-12-29)
 

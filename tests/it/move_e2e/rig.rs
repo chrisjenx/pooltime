@@ -437,6 +437,31 @@ impl Machine {
         }
     }
 
+    /// The process of the session `sid`, once it has one.
+    fn process_of(&self, sid: &str) -> Option<i32> {
+        let all = std::fs::read_dir(self.config.join("sessions")).ok()?;
+        all.flatten().find_map(|e| {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+            let pid = i32::try_from(v["pid"].as_i64()?).ok()?;
+            (v["sessionId"] == sid).then_some(pid)
+        })
+    }
+
+    /// End the next process of the session `sid` as soon as it is there: a crash, mostly before it has read
+    /// what it was started with.
+    pub fn crash_next(&self, sid: &str) {
+        let until = Instant::now() + SESSION_WAIT;
+        loop {
+            if let Some(pid) = self.process_of(sid) {
+                // SAFETY: a plain kill(2) of the process that this profile's own file names.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                return;
+            }
+            assert!(Instant::now() < until, "{}: no process", self.name);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// The processes that run with this profile as their `CLAUDE_CONFIG_DIR`, and all under them.
     pub fn processes(&self) -> Vec<i32> {
         let mark = format!("CLAUDE_CONFIG_DIR={}", self.config.display());

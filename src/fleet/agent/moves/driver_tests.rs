@@ -357,6 +357,7 @@ fn timing(wind_down: Duration) -> Timing {
     Timing {
         wind_down,
         poll: Duration::from_millis(50),
+        unsaid: Duration::from_millis(300),
         first: Duration::from_millis(300),
         first_poll: Duration::from_millis(20),
         verify: Duration::from_millis(300),
@@ -871,6 +872,26 @@ async fn a_session_still_called_working_after_its_handover_is_not_waited_for() {
     lock::clear_moving(&w.sid);
 }
 
+/// Claude Code says in its file that a turn is over only once the model told it what to call the session,
+/// which may not come (#871). Its process is idle by then.
+#[tokio::test]
+async fn a_session_idle_since_its_handover_is_not_waited_for_without_end() {
+    let active = |queued: u32| {
+        let mut job = between_turns(0, &[]);
+        (job["tempo"], job["inFlight"]["queued"]) = (json!("active"), json!(queued));
+        job
+    };
+    for (state, queued) in [("working", 0), ("working", 1), ("blocked", 0)] {
+        let w = World::new(true, true, Duration::from_secs(20)).await;
+        answers_as(&w, state, "idle", active(queued), "end_turn");
+        w.start(false);
+        let rec = w.src.settle(&w.move_id()).await;
+        assert_eq!(rec.step, MoveStep::Uploaded, "{state}: {:?}", rec.error);
+        assert_eq!(rec.handover.as_deref(), Some("Handover: nothing"));
+        lock::clear_moving(&w.sid);
+    }
+}
+
 #[tokio::test]
 async fn a_session_that_still_works_after_its_handover_is_never_stopped() {
     // Every case is in `source::tests::a_turn_is_over_only_when_all_says_so`.
@@ -879,6 +900,7 @@ async fn a_session_that_still_works_after_its_handover_is_never_stopped() {
         // All but the status looks over while a Stop hook runs, which may send the session on.
         ("working", "busy", between_turns(0, &[])),
         ("blocked", "idle", between_turns(1, &["local_agent"])),
+        ("working", "idle", between_turns(1, &["mcp_task"])),
     ];
     let rest = || between_turns(0, &[]);
     let queued = json!({"type": "queue-operation", "operation": "enqueue", "content": "one more"});
@@ -890,7 +912,7 @@ async fn a_session_that_still_works_after_its_handover_is_never_stopped() {
     ]);
     for (state, status, job, stop_reason, then) in cases {
         let what = format!("{state}, {status}, {job}, {stop_reason}, {then:?}");
-        let w = World::new(true, true, Duration::from_millis(400)).await;
+        let w = World::new(true, true, Duration::from_millis(1_500)).await;
         answers_as(&w, state, status, job, stop_reason);
         if let Some(row) = then {
             let file = w.src.fake.join("answer");
