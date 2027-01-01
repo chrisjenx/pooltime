@@ -400,3 +400,153 @@ fn a_credential_in_a_summary_is_hidden() {
         "{said}"
     );
 }
+
+fn uses(tool: &str, input: Value) -> Vec<Value> {
+    vec![
+        json!({"type": "assistant", "timestamp": "2026-01-02T10:02:00Z", "cwd": "/w/shop",
+        "message": {"content": [{"type": "tool_use", "id": "t", "name": tool, "input": input}]}}),
+    ]
+}
+
+fn runs(command: &str) -> Vec<Value> {
+    uses("Bash", json!({ "command": command }))
+}
+
+/// What is shown with `ask` after `rows`, by its file and where it is from.
+fn shown_with(rows: &[Value], ask: &str) -> Vec<(String, String)> {
+    let all = of(rows, &[ask]).into_iter().next().unwrap_or_default();
+    let name = |t: &str| t.rsplit('/').next().unwrap_or_default().to_owned();
+    all.shown
+        .iter()
+        .map(|s| (name(&s.target), s.from.clone()))
+        .collect()
+}
+
+const LOOK_ASKED: &str = "Which of the two price lists looks better to you?";
+
+#[test]
+fn where_no_picture_is_linked_those_it_made_or_looked_at_are_there() {
+    let drew = [
+        vec![owner("draw the price list")],
+        runs("node draw.js --out=old/before.png"),
+        vec![owner("again, bigger")],
+        runs("node draw.js --out=shots/a.png && cp /tmp/x.png shots/b.png"),
+        uses("Read", json!({"file_path": "/w/shop/shots/c.png"})),
+        uses("Read", json!({"file_path": "/w/shop/src/draw.js"})),
+        uses(
+            "Write",
+            json!({"file_path": "/w/shop/notes.md", "content": "x"}),
+        ),
+    ]
+    .concat();
+    let made = |all: &[(&str, &str)]| -> Vec<(String, String)> {
+        all.iter()
+            .map(|(n, f)| (n.to_string(), f.to_string()))
+            .collect()
+    };
+    let want = made(&[("a.png", "made"), ("b.png", "made"), ("c.png", "seen")]);
+    // Its message with the links is lost, and so is every word of it but a summary.
+    let lost = [drew.clone(), update(LOST, "m9"), opens("m9")].concat();
+    assert_eq!(shown_with(&lost, LOOK_ASKED), want);
+    assert_eq!(shown_with(&lost, POINTS), want);
+    // No summary either.
+    let none = [drew.clone(), opens("m9")].concat();
+    assert_eq!(shown_with(&none, LOOK_ASKED), want);
+    // It is about no look and points at nothing.
+    let other = "Shall the shop close on Sunday in summer, when most people who buy from us are away at the lake?";
+    assert_eq!(shown_with(&lost, other), []);
+    // A picture that it linked goes before all of them.
+    let linked = [
+        drew,
+        vec![says("[Both](/w/shop/shots/both.png)")],
+        works().to_vec(),
+        opens("m9"),
+    ]
+    .concat();
+    assert_eq!(
+        shown_with(&linked, LOOK_ASKED),
+        made(&[("both.png", "message")])
+    );
+}
+
+#[test]
+fn a_heap_of_pictures_is_not_offered() {
+    let mut rows = vec![owner("fetch the photos")];
+    rows.extend(runs("curl -o shots/web.png https://example.com/1.png; wget -O shots/w.png https://example.com/2.png"));
+    for n in 0..40 {
+        rows.extend(runs(&format!("convert photo.png --out=heap/{n}.png")));
+    }
+    rows.extend(uses("Read", json!({"file_path": "/w/shop/heap/7.png"})));
+    rows.extend(runs("node draw.js --out=shots/a.png"));
+    rows.extend(opens("m9"));
+    let want = [("7.png", "seen"), ("a.png", "made")].map(|(n, f)| (n.to_owned(), f.to_owned()));
+    assert_eq!(shown_with(&rows, LOOK_ASKED), want);
+}
+
+#[test]
+fn a_dialog_that_is_not_written_yet_has_the_summary_too() {
+    let rows = [vec![owner("go")], update(LOST, "m9")].concat();
+    assert!(message(&rows, POINTS).ends_with(LOST));
+    let worked = [vec![owner("go")], update(LOST, "m9"), works().to_vec()].concat();
+    assert_eq!(message(&worked, POINTS), "");
+}
+
+#[test]
+fn a_question_that_points_above_has_the_lost_message_beside_an_older_one() {
+    let rows = [
+        vec![owner("raise the prices"), says(PRICES)],
+        works().to_vec(),
+        update(LOST, "m9"),
+        opens("m9"),
+    ]
+    .concat();
+    let said = message(&rows, &format!("As in my message above: {ASK_PRICES}"));
+    assert!(
+        said.starts_with(PRICES) && said.contains(ONLY_A_SUMMARY) && said.ends_with(LOST),
+        "{said}"
+    );
+    assert_eq!(message(&rows, ASK_PRICES), PRICES);
+}
+
+/// What is said about the pictures once it is known which of them open.
+#[test]
+fn its_owner_is_told_which_pictures_are_guessed_or_missing() {
+    let of = |said: &str, shown: &[(&str, &str, bool)]| {
+        let one = |(target, from, opens): &(&str, &str, bool)| Shown {
+            target: (*target).into(),
+            from: (*from).into(),
+            wont: (!opens).then(|| "gone".into()),
+            ..Shown::default()
+        };
+        let mut b = Belongs {
+            said: said.into(),
+            at: None,
+            shown: shown.iter().map(one).collect(),
+        };
+        looked_at(
+            &mut b,
+            &question("Which of new.png and old.png looks better?"),
+        );
+        let left = b.shown.iter().map(|s| s.target.clone()).collect::<Vec<_>>();
+        (b.said, left.join(" "))
+    };
+    let is = |said: &str, left: &str| (said.to_owned(), left.to_owned());
+    let lost = format!("{ONLY_A_SUMMARY}\n\n{LOST}");
+    let noted = |note: &str| format!("{ONLY_A_SUMMARY} {note}\n\n{LOST}");
+    // Linked, and there: nothing to say. One it names that is gone stays, any other goes.
+    let all = [
+        ("/w/new.png", "message", true),
+        ("/w/old.png", "dialog", false),
+        ("/w/other.png", "message", false),
+        ("/w/notes.md", "message", false),
+    ];
+    assert_eq!(of("Both", &all), is("Both", "/w/new.png /w/old.png"));
+    assert_eq!(of("", &all[..1]), is("", "/w/new.png"));
+    // Not linked.
+    let drew = [("/w/a.png", "made", true), ("/w/b.png", "seen", false)];
+    assert_eq!(of("", &drew), is(NOT_LINKED, "/w/a.png"));
+    assert_eq!(of(&lost, &drew), is(&noted(NOT_LINKED), "/w/a.png"));
+    // None at all.
+    assert_eq!(of(&lost, &drew[1..]), is(&noted(NO_PICTURE), ""));
+    assert_eq!(of("", &[]), is("", ""));
+}

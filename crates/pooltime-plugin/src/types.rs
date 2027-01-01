@@ -376,7 +376,8 @@ pub struct Belongs {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
     /// The pictures and files that the question or the message names, or that the session showed where
-    /// the question is about a look.
+    /// the question is about a look; where none is linked, those it drew or looked at (`said` tells). Only
+    /// what opens, and a picture that is named and doesn't ([`Shown::wont`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shown: Vec<Shown>,
 }
@@ -404,7 +405,7 @@ pub struct Shown {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
     /// `message` (in the session's text), `dialog` (in a question), `made` (written by a tool),
-    /// `sent` (to the owner), `used` (an issue or pull request of the session's own repository
+    /// `sent` (to the owner), `seen` (looked at by the session itself), `used` (an issue or pull request of the session's own repository
     /// that it worked with, `#12`) or `typed` (an issue's address, by the owner).
     pub from: String,
     /// Why it does not open: `gone`, `folder`, `big` or `refused`. None where it does, or where

@@ -4859,12 +4859,14 @@ async fn handle(
                 peek.shown = checked(cfg, profiles, p, session_id, peek.shown).await;
             }
             let p = routed.unwrap_or(default);
-            let each = peek.belongs.iter_mut().filter(|b| !b.shown.is_empty());
-            let each = each.map(|b| async move {
-                let shown = std::mem::take(&mut b.shown);
-                b.shown = checked(cfg, profiles, p, session_id, shown).await;
-                // Only what opens is offered.
-                b.shown.retain(|s| s.wont.is_none());
+            let asked = peek.question.iter().flat_map(|q| &q.questions);
+            let each = peek.belongs.iter_mut().zip(asked);
+            let each = each.map(|(b, q)| async move {
+                if !b.shown.is_empty() {
+                    let shown = std::mem::take(&mut b.shown);
+                    b.shown = checked(cfg, profiles, p, session_id, shown).await;
+                }
+                crate::fleet::claude::belongs::looked_at(b, q);
             });
             futures_util::future::join_all(each).await;
             profiles.dialogs().fill(&mut peek.question);
@@ -6692,6 +6694,34 @@ esac
             let targets: Vec<_> = got[0].shown.iter().map(|s| s.target.as_str()).collect();
             assert_eq!(targets.len(), 1, "{targets:?}");
             assert!(targets[0].ends_with("/cart.png"));
+            assert_eq!(got[0].said, "", "they were linked");
+
+            // One that the question names and that is gone is missed, not passed over.
+            let named = ask.replace("Which picture is right?", "Is gone.png right?");
+            std::fs::write(&file, rows.concat() + &named).unwrap();
+            let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+            let got = r.peek.unwrap().belongs;
+            let its = &got[0].shown;
+            assert_eq!(its.len(), 1, "{its:?}");
+            assert!(its[0].target.ends_with("/gone.png"));
+            assert_eq!(its[0].wont.as_deref(), Some("gone"));
+
+            // None is linked: the one it drew, and its owner is told that it is a guess.
+            let drew = row(
+                "2026-12-01T10:01:00Z",
+                serde_json::json!([{"type": "tool_use", "id": "t", "name": "Bash",
+                    "input": {"command": "draw --out=cart.png; draw --out=never.png"}}]),
+            );
+            let text = std::fs::read_to_string(&file).unwrap();
+            let first = text.lines().next().unwrap().to_owned() + "\n";
+            assert!(!first.contains("cart.png"), "{first}");
+            std::fs::write(&file, first + &drew + &ask).unwrap();
+            let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+            let got = r.peek.unwrap().belongs;
+            let its = &got[0].shown;
+            assert_eq!(its.len(), 1, "{its:?}");
+            assert!(its[0].target.ends_with("/cart.png") && its[0].from == "made");
+            assert!(got[0].said.contains("drew or looked at"), "{}", got[0].said);
         }
 
         #[tokio::test]
