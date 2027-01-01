@@ -153,8 +153,10 @@ had seen them for what they are. No step saves most of the 47, which speaks agai
 **The owner's answer, 1 January: this is more than is needed.** Wanted instead are better practices: a
 real contract for the API between app, server and agent, and the smallest set of tests that closes the
 gaps, without making releases slower. That is looked into separately. The five steps below are not
-being done; they stay here as what the audit found and weighed. The random sequences stay out of the
-checks of pull requests for now.
+being done; they stay here as what the audit found and weighed.
+
+The random sequences stay out of the checks of pull requests for now, so that the checks don't get
+longer. That was decided while finishing this work and isn't part of the owner's answer.
 
 ### Three ways
 
