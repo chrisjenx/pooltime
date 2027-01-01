@@ -225,7 +225,7 @@ class NewSessionViewModel(
             local.update { it.copy(error = e.message) }
             return
         }
-        val sent = local.value.prompt
+        val sent = local.value.prompt.trimEnd()
         local.update { it.copy(sending = true, error = null) }
         viewModelScope.launch {
             try {

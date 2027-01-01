@@ -124,7 +124,8 @@ class NewSessionFormTest {
         val vm = form()
         vm.addImage("jpg", "AAAA")
         vm.setRepo("shop")
-        vm.setPrompt("Look at [Image #1]")
+        // A phone's keyboard leaves a space.
+        vm.setPrompt("Look at [Image #1] then ")
         vm.start()
         drafts.replace(DraftKeys.NEW_SESSION, drafts.load(DraftKeys.NEW_SESSION).withShared(Shared("https://example.com/lamp", listOf(DraftImage(1, "image/jpeg", "BBBB"))), session = true))
         runCurrent()

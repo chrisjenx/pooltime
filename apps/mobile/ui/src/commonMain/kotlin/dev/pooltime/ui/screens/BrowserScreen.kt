@@ -82,7 +82,8 @@ fun BrowserScreen(machine: String, session: String, port: Int, onBack: () -> Uni
 }
 
 /** The page to open [url]'s port at: [last], the one it showed, when that is of this port. After the app was killed another one may not be open any more. */
-internal fun pageToOpen(url: String, last: String): String = last.takeIf { it.startsWith(url) } ?: url
+internal fun pageToOpen(url: String, last: String): String =
+    last.takeIf { it.startsWith(url) || it.startsWith(url.replace("127.0.0.1", "localhost")) } ?: url
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

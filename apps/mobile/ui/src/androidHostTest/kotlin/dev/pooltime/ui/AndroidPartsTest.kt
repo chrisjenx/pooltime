@@ -120,6 +120,7 @@ class AndroidPartsTest {
         restore.emulateSavedInstanceStateRestore()
         rule.runOnIdle { assertEquals(home + "orders/7", shadowOf(web()).lastLoadedUrl) }
         assertEquals(home + "orders/7", pageToOpen(home, home + "orders/7"))
+        assertEquals("http://localhost:5173/orders/7", pageToOpen(home, "http://localhost:5173/orders/7"))
         // Another port's page may have no tunnel any more.
         assertEquals(home, pageToOpen(home, "http://127.0.0.1:8080/orders/7"))
         // Another port opens at its own start.
