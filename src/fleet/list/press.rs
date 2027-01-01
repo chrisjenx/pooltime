@@ -124,6 +124,13 @@ impl Press {
     }
 }
 
+impl Fine {
+    /// Whether this press closed `r`, and not the assistant later.
+    pub fn closed(&self, r: &Request) -> bool {
+        r.closed_at == Some(self.at)
+    }
+}
+
 fn digest(shown: &Value) -> String {
     crate::release::sha256_hex(shown.to_string().as_bytes())
 }

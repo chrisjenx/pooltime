@@ -310,7 +310,8 @@ pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool, now: u64) -> Ve
     });
     for (n, r, f) in fine {
         let line = match r.closed_at {
-            Some(_) => format!("R{n}: your user is fine with it, and it is closed"),
+            Some(_) if f.closed(r) => format!("R{n}: your user is fine with it, and it is closed"),
+            Some(_) => format!("R{n}: your user is fine with it"),
             None => format!("R{n}: your user is fine with it, and it goes on"),
         };
         out.push(item(
