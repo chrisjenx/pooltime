@@ -45,7 +45,7 @@ pub(super) fn open(list: &Value, fleet: Snapshot, size: (u16, u16)) -> Page_ {
     p
 }
 
-fn html(p: &mut Page_) -> String {
+pub(super) fn html(p: &mut Page_) -> String {
     let mut term = Terminal::new(TestBackend::new(p.size.0, p.size.1)).unwrap();
     term.draw(|f| {
         render(f, &p.app, p.now, NOW);

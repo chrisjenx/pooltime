@@ -202,11 +202,29 @@ impl Area {
             (Area::Cleanup, Ask) => "before it removes any session",
             (Area::Cleanup, Some) => "removes its own finished sessions",
             (Area::Cleanup, All) => "removes finished sessions, also yours",
-            (Area::Money, Ask) => "it never suggests to change this",
+            (Area::Money, Ask) => "anything beyond your Claude plan",
             (Area::Money, All) => "up to the limit you set",
             (Area::Irreversible, Ask) => "before it deletes data or the like",
             (Area::Irreversible, All) => "says it a day before, and waits for a no",
             (Area::Money | Area::Irreversible, Some) => return None,
+        })
+    }
+
+    /// What the words of its levels mean, and what holds at each of them; `None`: they say it all.
+    pub fn note(self) -> Option<&'static str> {
+        Some(match self {
+            Area::Merge => {
+                "A fix repairs what is broken and adds or changes nothing else. What the repository itself \
+                 demands, such as a review by somebody else, always holds."
+            }
+            Area::Release | Area::Start => {
+                "A fix repairs what is broken and adds or changes nothing else."
+            }
+            Area::Cleanup => {
+                "Removing takes a session off your list, with the copy of the code it made for itself, \
+                 never your own folder. One with work that isn't pushed stays."
+            }
+            Area::Look | Area::Money | Area::Irreversible => return None,
         })
     }
 

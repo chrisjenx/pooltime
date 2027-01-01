@@ -153,6 +153,7 @@ fn area(list: &Whole, a: Area) -> Value {
         "by": last.map(|m| m.by),
         "limit": list.limit().filter(|_| a == Area::Money).map(|l| l.to_string()),
         "offered": offered.collect::<Vec<_>>(),
+        "note": a.note(),
     })
 }
 

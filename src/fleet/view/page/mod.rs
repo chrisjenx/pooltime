@@ -16,6 +16,7 @@ mod levels;
 mod pictures;
 mod rows;
 mod script;
+mod setup;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +39,7 @@ pub(super) use chat::Chat;
 pub use data::{heads, Head, NotRead, Read};
 pub(super) use draw::{layout, paint, Layout};
 pub(super) use pictures::open as open_pictures;
+pub use setup::Ask as SetupAsk;
 
 /// How often the lists are asked for while one is open, and while none is.
 const EVERY: Duration = Duration::from_millis(1500);
@@ -77,6 +79,11 @@ pub enum Do {
     },
     Pictures(pictures::Show),
     Copy(u64, String),
+    /// What the owner says to the page of a set-up.
+    Setup {
+        list: String,
+        ask: SetupAsk,
+    },
 }
 
 /// A question on the page: one on the list, or what a session waits for.
@@ -179,6 +186,9 @@ pub enum Spot {
     HowTo(Area),
     Rule(u64),
     EndRule(u64),
+    /// The answers to the page of a set-up: yes, and what is wrong with it.
+    Approve,
+    Wrong,
 }
 
 /// The one thing that is open.
@@ -340,6 +350,8 @@ struct Words {
     /// Rules for an area, and the most that may be spent.
     rules: HashMap<Area, Input>,
     limit: Input,
+    /// What they changed and wrote on the page of a set-up.
+    setup: setup::Draft,
     said: Vec<Said>,
     /// Words that didn't arrive, under the id they had: they may be there after all.
     retry: Vec<(String, Option<u64>, String)>,
@@ -403,6 +415,8 @@ struct Page {
     /// The requests on it, with their stage, when the cursor came among them: none changes its place
     /// meanwhile.
     pinned: RefCell<Option<Vec<(u64, data::Place)>>>,
+    /// How it goes with the page of a set-up, while that is what is shown.
+    setup: setup::State,
     view: View,
 }
 
@@ -476,6 +490,7 @@ impl Page {
             esc: None,
             dropping: None,
             pinned: RefCell::default(),
+            setup: setup::State::default(),
             view: View::default(),
         }
     }
@@ -659,7 +674,7 @@ impl App {
                     (_, Some(h)) if p.unread == Some(h.rev) => false,
                     (None, None) => p.trouble.is_none(),
                     (None, Some(_)) => true,
-                    (Some(r), h) => h.is_some_and(|h| h.rev > r.rev),
+                    (Some(r), h) => h.is_some_and(|h| h.rev > r.rev) || p.setup_asks(now),
                 };
                 new.then(|| Want::List(p.list.clone()))
             }
@@ -736,9 +751,10 @@ impl App {
                 p.words.set_as_written(&read);
                 let has = |h: &Held| matches!(h.state, HeldState::Sent(rev) if rev <= read.rev);
                 self.lists.held.retain(|h| h.list != id || !has(h));
-                p.read = Some(read);
+                let was = p.read.replace(read);
+                let begins = self.setup_came(was.as_ref(), now);
                 self.page_sync();
-                if first {
+                if begins {
                     self.page_begin(now);
                 }
             }
@@ -1295,7 +1311,12 @@ impl Words {
             false => !a.written(false).is_empty(),
         };
         let picked = self.asks.iter().any(kept);
-        self.field.is_empty() && self.said.is_empty() && !picked && all.all(Input::is_empty)
+        let setup = self.setup.is_empty();
+        self.field.is_empty()
+            && self.said.is_empty()
+            && setup
+            && !picked
+            && all.all(Input::is_empty)
     }
 
     /// The list has `messages`: what was thought lost and is among them did arrive.

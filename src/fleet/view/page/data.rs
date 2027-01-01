@@ -44,6 +44,10 @@ pub struct Read {
     pub offered: BTreeMap<Area, Vec<Offered>>,
     /// The machines that would run its scripts now.
     pub runs_on: Vec<String>,
+    /// What else holds in an area at every level, where there is something to say.
+    pub notes: BTreeMap<Area, String>,
+    /// How far its set-up is, for one that was set up.
+    pub setup: Option<super::setup::How>,
 }
 
 /// A level as the server offers it.
@@ -119,6 +123,8 @@ impl Read {
             closed: Vec::deserialize(&v["closed"]).unwrap_or_default(),
             offered: offered(&v["areas"]).ok_or_else(newer)?,
             runs_on: Vec::deserialize(&v["runs_on"]).unwrap_or_default(),
+            notes: notes(&v["areas"]),
+            setup: super::setup::How::of(&v["setup"]),
         })
     }
 
@@ -172,6 +178,14 @@ fn offered(v: &Value) -> Option<BTreeMap<Area, Vec<Offered>>> {
     let all = v.as_array().into_iter().flatten();
     all.map(|v| Its::deserialize(v).ok().map(|i| (i.area, i.offered)))
         .collect()
+}
+
+fn notes(v: &Value) -> BTreeMap<Area, String> {
+    let one = |v: &Value| {
+        let area = Area::deserialize(&v["area"]).ok()?;
+        Some((area, v["note"].as_str()?.to_owned()))
+    };
+    v.as_array().into_iter().flatten().filter_map(one).collect()
 }
 
 /// The session `id`, as the fleet has it.

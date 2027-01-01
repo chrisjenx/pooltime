@@ -38,7 +38,7 @@ pub enum Typing {
 }
 
 /// Whether `text` is only a number: it was meant for a choice, not as words.
-fn only_a_number(text: &str) -> bool {
+pub(super) fn only_a_number(text: &str) -> bool {
     let text = text.trim();
     !text.is_empty()
         && text
@@ -329,7 +329,7 @@ impl Page {
             ],
             Spot::DropYes(_) => vec!["enter to drop it".into()],
             Spot::DropNo(_) => vec!["enter to keep it".into()],
-            Spot::Nowhere => vec!["↑↓ to choose".into(), chat],
+            Spot::Nowhere | Spot::Approve | Spot::Wrong => vec!["↑↓ to choose".into(), chat],
             Spot::Decision(n) if self.open == Some(Open::Decision(*n)) => {
                 let says = match self.announced(*n) {
                     true => "1, then enter, to say no",
@@ -392,7 +392,7 @@ impl Page {
     }
 
     /// Move the cursor by `by` places.
-    fn step(&mut self, by: isize) {
+    pub(super) fn step(&mut self, by: isize) {
         let to = {
             let spots = self.view.spots.borrow();
             let Some(last) = spots.len().checked_sub(1) else {
@@ -410,12 +410,23 @@ impl Page {
         self.go(to);
     }
 
-    fn go(&mut self, to: Spot) {
+    pub(super) fn go(&mut self, to: Spot) {
         self.view.loose.set(false);
         if !matches!(self.at, Spot::Choice(..)) || !matches!(to, Spot::Choice(..)) {
             self.lifted = None;
         }
         self.at = to;
+    }
+
+    pub(super) fn wheel(&mut self, down: bool) {
+        let v = &self.view;
+        v.loose.set(true);
+        let top = v.top.get().saturating_add_signed(if down { 3 } else { -3 });
+        let moved = top as isize - v.top.get() as isize;
+        v.top.set(top);
+        if let Some((_, y)) = v.anchor.borrow_mut().as_mut() {
+            *y -= moved;
+        }
     }
 
     /// To the first place of the next part of the page, or of the one before.
@@ -595,6 +606,9 @@ impl App {
         if self.reads_script() {
             return;
         }
+        if self.page().setting_up().is_some() {
+            return self.setup_paste(text);
+        }
         self.prompt_before();
         self.typed_beside(now);
         let p = self.page();
@@ -637,6 +651,9 @@ impl App {
             self.reader_mouse(kind);
             return Action::None;
         }
+        if self.page().setting_up().is_some() {
+            return self.setup_mouse(kind, at, now);
+        }
         self.prompt_before();
         let action = self.page_mouse_at(kind, at, now);
         self.ask_sync();
@@ -648,19 +665,7 @@ impl App {
         use crossterm::event::MouseButton;
         match kind {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                let by: isize = if kind == MouseEventKind::ScrollDown {
-                    3
-                } else {
-                    -3
-                };
-                let v = &self.page().view;
-                v.loose.set(true);
-                let top = v.top.get().saturating_add_signed(by);
-                let moved = top as isize - v.top.get() as isize;
-                v.top.set(top);
-                if let Some((_, y)) = v.anchor.borrow_mut().as_mut() {
-                    *y -= moved;
-                }
+                self.page().wheel(kind == MouseEventKind::ScrollDown);
                 Action::None
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -700,6 +705,9 @@ impl App {
     pub(in crate::fleet::view) fn page_key(&mut self, key: KeyEvent, now: Instant) -> Action {
         if self.reads_script() {
             return self.reader_key(key, now);
+        }
+        if self.page().setting_up().is_some() {
+            return self.setup_key(key, now);
         }
         self.prompt_before();
         let wrote = !self.page().words.field.is_empty();
@@ -1210,7 +1218,7 @@ impl App {
             }
             Spot::Fold(f) => self.page().toggle(f),
             Spot::Request(n) => self.enter_request(n),
-            Spot::Tell(_) => {}
+            Spot::Tell(_) | Spot::Approve | Spot::Wrong => {}
             Spot::On(_, id) | Spot::Session(id) => return attach(self, &id, now),
             Spot::Link(n, i) => {
                 let r = self.page_read().and_then(|r| r.whole.requests.get(&n));
