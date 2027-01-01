@@ -89,3 +89,5 @@ skip entropy .private-info-allow
 # The check's own test fixtures are made of the very values it rejects.
 skip all scripts/tests/private-info/*
 skip all scripts/tests/check-private-info-test.sh
+# The phone app's public certificate.
+skip entropy packaging/android/app-signing.crt

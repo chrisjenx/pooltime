@@ -367,13 +367,13 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: publish release
+    name: ${{ needs.plan.outputs.publish == 'true' && 'publish release' || 'list what was built' }}
     needs: [plan, build, app, app-sign]
     # The app is part of the release: one that has it and couldn't build or sign it isn't published
     # (re-run the failed jobs). A tag from before the app has none (app-sign is skipped).
+    # A run without a tag only makes the list, as a check; nothing is signed or uploaded.
     if: >-
-      ${{ !cancelled() && needs.build.result == 'success' && needs.plan.outputs.publish == 'true'
-      && needs.app.result == 'success'
+      ${{ !cancelled() && needs.build.result == 'success' && needs.app.result == 'success'
       && (needs.app-sign.result == 'success' || needs.app.outputs.built == 'false') }}
     runs-on: ubuntu-latest
     permissions:
@@ -410,22 +410,26 @@ jobs:
       # (packaging/release-keys/), so a missing or mismatched signing key fails here, before
       # anything is published.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.plan.outputs.publish == 'true'
         with:
           ref: ${{ needs.plan.outputs.ref }}
           path: src
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: needs.plan.outputs.publish == 'true'
         with:
           toolchain: stable
 
       # Built without the signing keys in the environment: build scripts of its dependencies run
       # here, and only the signer itself gets the secret, in the next step.
       - name: Build the signer
+        if: needs.plan.outputs.publish == 'true'
         working-directory: src
         run: cargo build --release --locked -q -p pooltime-release-sign
 
       - name: Sign the checksums
+        if: needs.plan.outputs.publish == 'true'
         working-directory: src
         env:
           POOLTIME_RELEASE_SIGNING_KEYS: ${{ secrets.POOLTIME_RELEASE_SIGNING_KEYS }}
@@ -440,6 +444,7 @@ jobs:
       # release-please created the tag and a draft release with the changelog section as its notes.
       # Attach the assets first, then publish, so the release never appears without them.
       - name: Upload the assets and publish the release
+        if: needs.plan.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
@@ -451,7 +456,7 @@ jobs:
   tap:
     name: update Homebrew tap
     needs: [plan, release]
-    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.plan.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
