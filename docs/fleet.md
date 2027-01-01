@@ -3605,6 +3605,11 @@ The first that fits counts:
 - `ask` is a step of yours in the middle of the work where nobody asked you, or said where to look.
 - **You are asked once.** After your press, or your word on what is missing, the assistant can't ask about that request until it knows of it, and there is no second question about a step
   while one is open or your answer to it unread. What you say is missing also settles an open question about that step.
+- **Nor does a session ask beside the list.** The assistant can say that its question stands for what a session waits with at that moment: what it asks in its text, or the flag it raised
+  (*Needs you: …*). That one need then shows nowhere else, nor once you answered the question, also when the request is closed or the assistant paused. The session has to be one of the
+  assistant's project, or one that it started or had on a request. The need shows again when the question is taken back, or the assistant is stopped or offline for 10 minutes. Whatever the
+  session needs after that shows, the same flag raised again after your answer too, and dialogs and permission prompts always do.
+  One gap: where a session goes on and asks again in exactly the same words while the server can't see it (its machine is offline, the server restarts, or within a few seconds), that counts as the first question.
 
 ### The page of a list
 

@@ -2095,6 +2095,278 @@ mod inference {
         assert!(pool.state.erroring(&pool.meta.id, now).is_some());
     }
 
+    /// `work`'s access token has expired: its next use needs a refresh.
+    fn expire(pool: &Pool, id: &str) {
+        let id: pooltime::accounts::AccountId = id.parse().unwrap();
+        pool.reg.write_creds(&id, &creds(ACCESS, -60)).unwrap();
+    }
+
+    fn refused() -> Reply {
+        Reply::json(400, &json!({"error": "invalid_grant"}))
+    }
+
+    /// The reason of the request's journal entry and of each of its attempts.
+    async fn reasons(addr: std::net::SocketAddr, resp: &HttpResp) -> (String, Vec<String>) {
+        let j = journal_entry(addr, resp.header(REQUEST_ID_HEADER).unwrap()).await;
+        assert_eq!(j["request"]["status"], resp.status, "{j}");
+        (
+            j["request"]["reason"].as_str().unwrap_or("-").to_string(),
+            chain(&j).into_iter().map(|(_, _, r)| r).collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn passing_refresh_failure_is_a_retryable_502() {
+        // The token host answers 5xx, or nothing listens there.
+        for status in [Some(500), Some(503), Some(529), None] {
+            let fake = FakeAnthropic::start().await;
+            let token_url = match status {
+                Some(s) => {
+                    fake.script(TOKEN, vec![Reply::error(s, "api_error", "down")]);
+                    format!("{}{TOKEN}", fake.url())
+                }
+                None => format!("http://{}{TOKEN}", support::procs::free_addr()),
+            };
+            let pool = Pool::new();
+            expire(&pool, "work");
+            let p = anthropic_at(&pool, &fake.url(), &token_url);
+            let booted = pool.boot(Boot::default().provider(Arc::new(p))).await;
+            let resp = post(booted.addr, &simple_body()).await;
+            // What Claude Code backs off on and retries; a 401 makes it ask for a sign-in.
+            assert_eq!(resp.status, 502, "{status:?}: {}", resp.text());
+            assert_eq!(resp.json()["error"]["type"], "api_error");
+            assert_eq!(resp.header("x-should-retry"), Some("true"));
+            assert_eq!(resp.header("x-pool-retryable-transport"), Some("1"));
+            let want = status.map_or("refresh:network:connect".into(), |s| {
+                format!("refresh:server:{s}")
+            });
+            let (reason, _) = reasons(booted.addr, &resp).await;
+            assert_eq!(reason, want);
+            // Recorded as before, and the sign-in isn't blamed.
+            let st = pool.state.state(&pool.meta.id, OffsetDateTime::now_utc());
+            assert_eq!(st.last_error.unwrap().reason.detail(), want);
+            assert_eq!(
+                pool.state
+                    .status(&pool.meta.id, true, OffsetDateTime::now_utc()),
+                AccountStatus::Ready
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_refresh_alone_is_still_a_401() {
+        // (what the token host answers, the account's status after it)
+        for (reply, needs_login) in [
+            (refused(), true),
+            (Reply::error(400, "invalid_request_error", "no"), false),
+        ] {
+            let fake = FakeAnthropic::start().await;
+            fake.script(TOKEN, vec![reply]);
+            let pool = Pool::new();
+            expire(&pool, "work");
+            let booted = pool
+                .boot(Boot::default().provider(anthropic(&pool, &fake)))
+                .await;
+            let resp = post(booted.addr, &simple_body()).await;
+            assert_eq!(resp.status, 401, "{}", resp.text());
+            assert_eq!(resp.json()["error"]["type"], "authentication_error");
+            assert!(resp.header("x-should-retry").is_none());
+            assert!(resp.header("x-pool-retryable-transport").is_none());
+            let status = pool
+                .state
+                .status(&pool.meta.id, true, OffsetDateTime::now_utc());
+            assert_eq!(status == AccountStatus::NeedsLogin, needs_login);
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_refresh_never_hides_an_earlier_limit() {
+        // `work` is at its limit, then `second`'s sign-in turns out to have ended.
+        let fake = FakeAnthropic::start().await;
+        fake.script(MESSAGES, vec![quota_429()]);
+        fake.script(TOKEN, vec![refused()]);
+        let pool = Pool::new();
+        let second = pool.add_account("second", ProviderId::Anthropic, 200, ACCESS);
+        expire(&pool, "second");
+        let booted = pool
+            .boot(Boot::default().provider(anthropic(&pool, &fake)))
+            .await;
+        let resp = post(booted.addr, &simple_body()).await;
+        assert_eq!(resp.status, 429, "{}", resp.text());
+        assert_eq!(resp.json()["error"]["type"], "rate_limit_error");
+        assert_eq!(resp.header("retry-after"), Some("120"));
+        assert_eq!(resp.header("x-pool-account"), Some("work"));
+        let (reason, chain) = reasons(booted.addr, &resp).await;
+        assert_eq!(reason, "quota");
+        assert_eq!(chain, ["quota", "refresh:invalid_grant"]);
+        // The ended sign-in is reported as before.
+        assert_eq!(
+            pool.state
+                .status(&second.id, true, OffsetDateTime::now_utc()),
+            AccountStatus::NeedsLogin
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_refresh_never_hides_an_earlier_passing_failure() {
+        // The token host fails for `work`, then refuses `second`.
+        let fake = FakeAnthropic::start().await;
+        fake.script(
+            TOKEN,
+            vec![Reply::error(503, "api_error", "down"), refused()],
+        );
+        let pool = Pool::new();
+        pool.add_account("second", ProviderId::Anthropic, 200, ACCESS);
+        expire(&pool, "work");
+        expire(&pool, "second");
+        let booted = pool
+            .boot(Boot::default().provider(anthropic(&pool, &fake)))
+            .await;
+        let resp = post(booted.addr, &simple_body()).await;
+        assert_eq!(resp.status, 502, "{}", resp.text());
+        let (reason, chain) = reasons(booted.addr, &resp).await;
+        assert_eq!(reason, "refresh:server:503");
+        assert_eq!(chain, ["refresh:server:503", "refresh:invalid_grant"]);
+    }
+
+    #[tokio::test]
+    async fn refused_refresh_after_a_denied_account() {
+        // A denial (403) is nothing to wait for: the refused refresh answers, unless an account
+        // before it was at its limit.
+        let denied = || Reply::error(403, "permission_error", "not allowed");
+        for (replies, want) in [
+            (vec![denied()], 401),
+            (vec![quota_429(), denied()], 429),
+            (vec![denied(), quota_429()], 429),
+        ] {
+            let fake = FakeAnthropic::start().await;
+            let n = replies.len() as u32;
+            fake.script(MESSAGES, replies);
+            fake.script(TOKEN, vec![refused()]);
+            let pool = Pool::new();
+            for i in 1..n {
+                let token = format!("tok-{i}");
+                pool.add_account(&format!("acct{i}"), ProviderId::Anthropic, 100 + i, &token);
+            }
+            pool.add_account("last", ProviderId::Anthropic, 200, ACCESS);
+            expire(&pool, "last");
+            let booted = pool
+                .boot(Boot::default().provider(anthropic(&pool, &fake)))
+                .await;
+            let resp = post(booted.addr, &simple_body()).await;
+            assert_eq!(resp.status, want, "{}", resp.text());
+            let (_, chain) = reasons(booted.addr, &resp).await;
+            assert_eq!(chain.len() as u32, n + 1);
+            assert_eq!(chain.last().unwrap(), "refresh:invalid_grant");
+        }
+    }
+
+    #[tokio::test]
+    async fn passing_refresh_failure_hops_to_the_other_provider() {
+        // A refused one doesn't, as before.
+        for (reply, want) in [
+            (Reply::error(503, "api_error", "down"), 200),
+            (refused(), 401),
+        ] {
+            let fake = FakeAnthropic::start().await;
+            fake.script(TOKEN, vec![reply]);
+            let pool = Pool::new();
+            expire(&pool, "work");
+            // An exact tie: Anthropic is tried first.
+            pool.add_account("codex1", ProviderId::OpenAi, 100, "tok-codex");
+            let codex =
+                FakeProvider::new(ProviderId::OpenAi, |_, _| done(json!({"from": "codex"})));
+            let booted = pool
+                .boot(Boot {
+                    models: Some(mapped_models()),
+                    ..Boot::default()
+                        .provider(anthropic(&pool, &fake))
+                        .provider(codex.clone())
+                })
+                .await;
+            let resp = post(booted.addr, &simple_body()).await;
+            assert_eq!(resp.status, want, "{}", resp.text());
+            assert_eq!(codex.calls().len(), usize::from(want == 200));
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_refresh_of_the_other_provider_never_hides_the_first_answer() {
+        // Claude is at its limit; the Codex account a mapped request hops to has lost its
+        // sign-in.
+        let fake = FakeAnthropic::start().await;
+        fake.script(MESSAGES, vec![quota_429()]);
+        let pool = Pool::new();
+        pool.add_account("codex1", ProviderId::OpenAi, 100, "tok-codex");
+        let codex = FakeProvider::new(ProviderId::OpenAi, |_, _| {
+            pooltime::providers::anthropic::refresh_failure_outcome(RefreshErrorKind::InvalidGrant)
+        });
+        let booted = pool
+            .boot(Boot {
+                models: Some(mapped_models()),
+                ..Boot::default()
+                    .provider(anthropic(&pool, &fake))
+                    .provider(codex.clone())
+            })
+            .await;
+        let resp = post(booted.addr, &simple_body()).await;
+        assert_eq!(codex.calls().len(), 1);
+        assert_eq!(resp.status, 429, "{}", resp.text());
+        assert_eq!(resp.header("retry-after"), Some("120"));
+        assert_eq!(resp.header("x-pool-account"), Some("work"));
+        let (reason, chain) = reasons(booted.addr, &resp).await;
+        assert_eq!(reason, "quota");
+        assert_eq!(chain, ["quota", "refresh:invalid_grant"]);
+    }
+
+    #[tokio::test]
+    async fn accounts_serve_again_at_once_when_the_token_host_is_back() {
+        // Every token has expired and the token host is down for a while.
+        let fake = FakeAnthropic::start().await;
+        fake.script(MESSAGES, vec![Reply::json(200, &ok_message(1, 1))]);
+        let down = Arc::new(AtomicBool::new(true));
+        let d = down.clone();
+        fake.route(TOKEN, move |_, i| {
+            if d.load(Ordering::SeqCst) {
+                return Reply::error(503, "api_error", "down");
+            }
+            Reply::json(
+                200,
+                &json!({"access_token": format!("new-{i}"), "refresh_token": format!("next-{i}"), "expires_in": 3600}),
+            )
+        });
+        let pool = Pool::new();
+        pool.add_account("second", ProviderId::Anthropic, 200, ACCESS);
+        expire(&pool, "work");
+        expire(&pool, "second");
+        let booted = pool
+            .boot(Boot::default().provider(anthropic(&pool, &fake)))
+            .await;
+        let erroring = |id: &str| {
+            let now = OffsetDateTime::now_utc();
+            pool.state.erroring(&id.parse().unwrap(), now).is_some()
+        };
+
+        // Claude Code tries again and again: far past what shows an account as `erroring`.
+        for n in 1..=10 {
+            let resp = post(booted.addr, &simple_body()).await;
+            assert_eq!(resp.status, 502, "{}", resp.text());
+            // That is only shown: every request still tries both.
+            assert_eq!(fake.requests_to(TOKEN).len(), 2 * n);
+        }
+        assert!(erroring("work") && erroring("second"));
+
+        // The very next request is served, and so is the other account's when it gets one.
+        down.store(false, Ordering::SeqCst);
+        for id in ["work", "second"] {
+            let resp = post(booted.addr, &simple_body()).await;
+            assert_eq!(resp.status, 200, "{}", resp.text());
+            assert_eq!(resp.header("x-pool-account"), Some(id));
+            assert!(!erroring(id), "{id}");
+            limited(&pool, id);
+        }
+    }
+
     #[tokio::test]
     async fn token_host_dns_failure_keeps_a_still_valid_token() {
         // Inside the refresh skew (expires in 60 s, skew 5 min) but not expired.

@@ -26,7 +26,7 @@ use crate::fleet::server::lists::{asking::Asking, is_ours};
 const AT_MOST: u32 = 3;
 
 /// After a start the machines report one by one: this long a session that is listed nowhere may still come.
-const EARLY: Duration = Duration::from_secs(10 * 60);
+pub(super) const EARLY: Duration = Duration::from_secs(10 * 60);
 
 /// What was told of is kept this long: longer than a question is likely to stand.
 const KEEP: Duration = Duration::from_secs(90 * 86_400);
@@ -242,6 +242,11 @@ impl<'a> Look<'a> {
         }
     }
 
+    /// The sessions whose board was there a moment ago, that their owner was told of.
+    pub fn boards_away(&self) -> &HashSet<String> {
+        &self.boards_away
+    }
+
     /// Whether `k` is known to be settled: answered, done, or its session is gone.
     fn is_over(&self, k: &Key) -> bool {
         match self.sessions.get(k.of.as_str()) {
@@ -323,6 +328,12 @@ impl Alerts {
             ),
         }
         out
+    }
+
+    /// The sessions whose owner was told of something they wait for.
+    pub fn sessions_told(&self) -> HashSet<String> {
+        let all = self.told.iter().filter(|k| !k.is_listed());
+        all.map(|k| k.of.clone()).collect()
     }
 
     fn knows(&self, k: &Key) -> bool {

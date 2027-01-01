@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.94.0](https://github.com/chrisjenx/pooltime/compare/v1.93.0...v1.94.0) (2027-01-01)
+
+
+### Features
+
+* **fleet:** one state for each request of an assistant's list, and a press that closes a finished one ([#807](https://github.com/chrisjenx/pooltime/issues/807)) ([6f31454](https://github.com/chrisjenx/pooltime/commit/6f314541b231704fece291fd796a1db5279addd6))
+* **view:** an answer goes at once, and a finished request is closed with one key ([#850](https://github.com/chrisjenx/pooltime/issues/850)) ([02b199c](https://github.com/chrisjenx/pooltime/commit/02b199ccfc4f81969cda7f7cd395a83334460e1b))
+* **view:** an assistant's page shows each request once, by what happens with it ([#835](https://github.com/chrisjenx/pooltime/issues/835)) ([66ad238](https://github.com/chrisjenx/pooltime/commit/66ad23860477513ebf8dd2611d5222abed91ae43))
+* **view:** an assistant's settings and sessions have a page of their own ([#809](https://github.com/chrisjenx/pooltime/issues/809)) ([240e3b4](https://github.com/chrisjenx/pooltime/commit/240e3b4f6ef18d7b68c33ce4f80e3e976a2530bc))
+
+
+### Bug Fixes
+
+* **fleet:** "Needs you" for a script goes soon after the script ended ([133b60c](https://github.com/chrisjenx/pooltime/commit/133b60cd2f4be0bbb8f9fd7a550b60f9bdad4ba1))
+* **fleet:** "Needs you" on an assistant goes within seconds once it is over ([133b60c](https://github.com/chrisjenx/pooltime/commit/133b60cd2f4be0bbb8f9fd7a550b60f9bdad4ba1))
+* **fleet:** a move no longer waits 10 minutes and fails when Claude Code never notes that the session is done ([411717b](https://github.com/chrisjenx/pooltime/commit/411717b7bbf3f5ec366bcd4fadfad3f0221fce21))
+* **fleet:** a session made read-only right after its start stays so ([#852](https://github.com/chrisjenx/pooltime/issues/852)) ([2936374](https://github.com/chrisjenx/pooltime/commit/29363748fe7ff10967a0482bfa532ce3ebe99f30))
+* **fleet:** a session that was moved, or resumed after a power cut, gets its first message also when its process crashed before it had read it ([411717b](https://github.com/chrisjenx/pooltime/commit/411717b7bbf3f5ec366bcd4fadfad3f0221fce21))
+* **fleet:** an answer that arrived is no longer reported as unsure ([#889](https://github.com/chrisjenx/pooltime/issues/889)) ([2849689](https://github.com/chrisjenx/pooltime/commit/2849689afc5196d696a49e19c1999067286b32ce))
+* **fleet:** an assistant that works is no longer said not to react to its news ([133b60c](https://github.com/chrisjenx/pooltime/commit/133b60cd2f4be0bbb8f9fd7a550b60f9bdad4ba1))
+* **fleet:** sessions no longer use up GitHub's hourly limits ([#886](https://github.com/chrisjenx/pooltime/issues/886)) ([33b97f5](https://github.com/chrisjenx/pooltime/commit/33b97f5192543c47369b2ecca2a79e1145c111c1))
+
 ## [1.93.0](https://github.com/chrisjenx/pooltime/compare/v1.92.0...v1.93.0) (2027-01-01)
 
 

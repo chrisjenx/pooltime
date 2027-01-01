@@ -50,7 +50,7 @@ Size for reference: pool ≈11.5K LOC TS (accounts 2.7K, Anthropic upstream 1.8K
 | 403 | entitlement wording (organization/subscription/billing/credit balance — deliberately narrow) → billing block; else access-denied 1h cooldown. Evict pins, fail over |
 | other non-OK | record error, terminal passthrough |
 | transport throw | 502 `api_error` with transport flag → fail over |
-| refresh failure | 401 `authentication_error` → fail over |
+| refresh failure | 401 `authentication_error` → fail over. **Changed in pooltime** (#810): a refresh that failed on the network or with a 5xx answers a retryable 502, and a refused one never hides an earlier 429/5xx, because Claude Code takes a 401 as its own sign-in having ended and stops the turn |
 
 **Streaming**
 - Buffer prefix until committed or 64 KiB. `ping` doesn't commit. Initial `error` event with rate-limit → bench +
@@ -65,7 +65,8 @@ Size for reference: pool ≈11.5K LOC TS (accounts 2.7K, Anthropic upstream 1.8K
 - **Client disconnect: never error the response stream and never record an error after the client is gone** — in
   Bun this killed the daemon. Test with a real socket.
 
-**Exhaustion**: last retry's status/type/message, else 503 `overloaded_error` ("No Claude accounts configured…" /
+**Exhaustion**: last retry's status/type/message (pooltime: a refused refresh gives way to an earlier 429/5xx, see
+the refresh failure row), else 503 `overloaded_error` ("No Claude accounts configured…" /
 "All Claude accounts are currently unavailable…"). Transport exhaustion adds `X-Pool-Retryable-Transport: 1`.
 
 **Response headers set by pool**: `X-Pool-Account`, `X-Pool-Route: classifier`, `x-pool-upstream-rejected`,
@@ -181,7 +182,8 @@ account id from id_token claim. Import from `~/.codex/auth.json`.
   non-Claude id → 400; per-row effort sanitized; POST overlays onto **live** set. Families by substring order
   `fable, mythos, opus, sonnet, haiku`.
 - Cross-provider fallback: at most one hop on 429/500/503/529 or retryable-transport; never on upstream-rejected;
-  both fail → return the **first** response (log the second!). Shared slot-wait budget across providers.
+  both fail → return the **first** response (log the second!); in pooltime a refused refresh of the second counts as
+  failed. Shared slot-wait budget across providers.
 - Classifier (Claude Code auto-mode security monitor): non-stream, no tools, max_tokens ≤1024, a system block
   starting with the literal `You are a security monitor for autonomous AI coding agents` → start on Anthropic, keep mapped fallback, never touch
   affinity, `X-Pool-Route: classifier`. Marker-drift warning (5-min throttle). `CLASSIFIER_ROUTE=default` disables.

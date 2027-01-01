@@ -240,6 +240,7 @@ impl Asks {
             settled_at: None,
             areas: Default::default(),
             rule: None,
+            need: None,
             settled: None,
             more: Map::new(),
         }
