@@ -1725,6 +1725,10 @@ pub struct ProfileInfo {
     /// The profile's `model` setting, when it has one (`opus`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    /// Whether its sessions take messages from any other one, rather than hold some for the owner to
+    /// accept. `None`: an agent that doesn't say, or a missing profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takes_messages: Option<bool>,
 }
 
 /// Why the server put a new session on a machine: the rule that decided and the numbers it
@@ -5396,6 +5400,7 @@ mod tests {
                     ..Default::default()
                 }],
                 default_model: None,
+                takes_messages: None,
             }],
             ..r
         };

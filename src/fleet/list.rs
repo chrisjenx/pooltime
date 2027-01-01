@@ -421,9 +421,9 @@ pub struct Question {
     pub for_good: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<u64>,
-    /// The session whose need it is: what that wrote or flagged before stands here ([`listed`]).
+    /// The need of a session that it stands for: that asks the owner nowhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
+    pub need: Option<listed::Need>,
     /// The stage of that request which option `yes` passes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,

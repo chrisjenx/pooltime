@@ -134,6 +134,7 @@ impl ListStore {
         conn.execute_batch(closings::TABLES)?;
         conn.execute_batch(heard::TABLES)?;
         conn.execute_batch(news::TABLES)?;
+        news::add_columns(&conn)?;
         conn.execute_batch(pulls::TABLES)?;
         conn.execute_batch(takeover::TABLES)?;
         Ok(ListStore {
@@ -223,6 +224,28 @@ impl ListStore {
         Ok(kept.filter_map(read).collect())
     }
 
+    /// Whether the owner answered the flag raised at `since` on one of the lists.
+    pub fn flag_answered(&self, since: u64) -> Result<bool, ListError> {
+        for (h, _) in self.all()? {
+            // One that this build can't read hides no flag either.
+            if self.read(&h.id).is_ok_and(|(_, l)| l.flag_answered(since)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether [`ListStore::all`] leaves one out that it can't read.
+    fn hides_any(&self) -> Result<bool, ListError> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT about FROM lists")?;
+        let all = q.query_map([], |r| r.get::<_, String>(0))?;
+        let all = all.collect::<Result<Vec<_>, _>>()?;
+        Ok(all
+            .iter()
+            .any(|a| serde_json::from_str::<About>(a).is_err()))
+    }
+
     pub fn read(&self, id: &str) -> Result<(Head, Whole), ListError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -280,6 +303,9 @@ impl ListStore {
                 json(&list.last)?
             ],
         )?;
+        if was.about.assistant != list.about.assistant {
+            news::begins_anew(tx, id)?;
+        }
         let note = |kind: &str, n: u64| {
             tx.execute(
                 "INSERT INTO list_history (list, kind, n, at, who, what)

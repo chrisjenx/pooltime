@@ -20,7 +20,9 @@
 //! bundle (`e2e_commits_in_the_pack_when_no_git_way_works`, the remote unreachable too), or,
 //! when that bundle can't apply on the mini, through the rig's bare remote on a temporary
 //! branch the mini asks for (`e2e_commits_through_the_remote`). And a session cleared since it
-//! started, there and back (`e2e_a_cleared_session_moves_and_comes_home`).
+//! started, there and back (`e2e_a_cleared_session_moves_and_comes_home`). Two things of Claude Code's own
+//! that a move must get over: a process that crashes as the session is resumed, and a model that never
+//! says what to call a session.
 //!
 //! The same rig tries replies to a session ([`replies`]), and sessions that go on after a power cut
 //! ([`resume`]), an assistant that is started for its news ([`news`]), one that is set up ([`setup`])
@@ -34,6 +36,8 @@ mod setup;
 mod take_over;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -130,6 +134,36 @@ async fn e2e_linked_worktree() {
         git(rig.laptop.repo(), &["status", "--porcelain"]),
         main_before
     );
+    rig.records_closed(&id).await;
+}
+
+/// Claude Code starts a session whose process ended anew, but without the message it was started with
+/// (#860): a moved session gets that again, and once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_moved_session_whose_process_crashes_still_gets_its_message() {
+    let Some(_turn) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let wt = worktree(&rig, "feat");
+    git(&wt, &["push", "-qu", "origin", "feat"]);
+    let s = rig.start_session(&wt).await;
+    rig.add_wip(&s);
+    let since = rig.asked_so_far();
+    let id = rig.start_move(&s.sid, "mini-1").await;
+    tokio::task::block_in_place(|| rig.mini.crash_next(&s.sid));
+    rig.follow(&id, "done").await;
+    let handover = rig.handover();
+    rig.wait("the message", rig::SESSION_WAIT, async |r| {
+        r.resumed_with(since, "laptop", "mini-1", &handover)
+            .then_some(())
+    })
+    .await;
+    // Once, also a while later.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let said = rig::told(&read(&rig.mini.transcript(&s.sid).unwrap()));
+    let first = "[pooltime] This session moved from laptop to mini-1.";
+    let times = said.iter().filter(|r| r["type"] == "user");
+    let times = times.filter(|r| r["message"].to_string().contains(first));
+    assert_eq!(times.count(), 1);
     rig.records_closed(&id).await;
 }
 
@@ -519,6 +553,45 @@ async fn e2e_what_runs_in_the_background_ends_before_the_move() {
     let moved = read(&rig.mini.transcript(&s.sid).unwrap());
     assert!(moved.contains("SUBTASK-ENDED"), "the subagent was cut off");
     laptop_worktree_gone(&rig, &s, &wt);
+    rig.records_closed(&id).await;
+}
+
+/// Claude Code asks the model what to call a session after each turn, and only then writes to the job's
+/// file that the turn is over (#871). An answer that doesn't come holds no move up: the session is idle
+/// after a minute, and has given its handover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_move_goes_on_while_claude_code_waits_for_the_sessions_label() {
+    let Some(_turn) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let handover = rig.handover();
+    let held_back = Arc::new(AtomicUsize::new(0));
+    let held = held_back.clone();
+    rig.fake.route("/v1/messages", move |r: &Recorded, _| {
+        let body = r.json();
+        let stream = body["stream"].as_bool().unwrap_or(false);
+        let said = replies::user_text(&body);
+        let of_the_handover = said.contains("Current state:") && said.contains(&handover);
+        let reply = rig::answer(&rig::reply_text(&body, &handover), stream);
+        match of_the_handover {
+            true => {
+                held.fetch_add(1, Ordering::Relaxed);
+                reply.delay_headers(Duration::from_secs(600))
+            }
+            false => reply,
+        }
+    });
+    let wt = worktree(&rig, "feat");
+    git(&wt, &["push", "-qu", "origin", "feat"]);
+    let s = rig.start_session(&wt).await;
+    rig.add_wip(&s);
+    let id = move_done(&rig, &s, "mini-1").await;
+    // Else this says nothing: Claude Code may word that request in another way by now.
+    assert!(
+        held_back.load(Ordering::Relaxed) > 0,
+        "no label was asked for"
+    );
+    let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
+    rig.has_wip(&there);
     rig.records_closed(&id).await;
 }
 

@@ -292,6 +292,13 @@ pub struct Timing {
     pub wind_down: Duration,
     /// How often a winding-down session is looked at.
     pub poll: Duration,
+    /// How long a session has to sit idle after its handover before the move goes on without Claude Code's
+    /// word that its turn is over.
+    pub unsaid: Duration,
+    /// How long a resumed session may take to read its first message, each time.
+    pub first: Duration,
+    /// How often that is looked for.
+    pub first_poll: Duration,
     /// How long a resumed session's schedules may take to come back, each time.
     pub verify: Duration,
     /// How often they are looked for.
@@ -313,6 +320,10 @@ impl Default for Timing {
         Timing {
             wind_down: Duration::from_secs(10 * 60),
             poll: Duration::from_secs(5),
+            unsaid: Duration::from_secs(30),
+            // Claude Code starts one whose process ended again after 10 s.
+            first: Duration::from_secs(60),
+            first_poll: Duration::from_millis(500),
             verify: Duration::from_secs(90),
             verify_poll: Duration::from_secs(3),
             // Three tries over about a minute (20 s, then 40 s).
@@ -1132,15 +1143,20 @@ mod tests {
         for d in ["m-done-old.in/home", "m-done-old.replaced"] {
             std::fs::create_dir_all(dir.path().join("moves").join(d)).unwrap();
         }
+        // What its start was to have: what the session had said is in both.
+        for f in ["m-done-old.manifest.json", "m-done-old.note"] {
+            std::fs::write(dir.path().join("moves").join(f), "{}").unwrap();
+        }
         for m in [&done, &fresh, &stuck] {
             moves.put(m).unwrap();
         }
         moves.prune(KEEP_FINISHED, now);
         let ids: Vec<String> = moves.progress().into_iter().map(|p| p.move_id).collect();
         assert_eq!(ids, ["m-done-new", "m-stuck"]);
-        for f in ["m-done-old.json", "m-done-old.in", "m-done-old.replaced"] {
-            assert!(!dir.path().join("moves").join(f).exists(), "{f}");
-        }
+        let left = std::fs::read_dir(dir.path().join("moves")).unwrap();
+        let left = left.map(|e| e.unwrap().file_name().into_string().unwrap());
+        let left: Vec<String> = left.filter(|f| f.starts_with("m-done-old")).collect();
+        assert!(left.is_empty(), "{left:?}");
 
         // Loading prunes too (a record left by an agent stopped for a week).
         let mut older = source("m-done-older", "moves-test-prune-4", MoveStep::Aborted);

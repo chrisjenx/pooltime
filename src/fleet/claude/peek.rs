@@ -552,7 +552,7 @@ pub(crate) fn last_said(transcript: &Path) -> Vec<String> {
     }
 }
 
-pub(super) fn read_tail(path: &Path) -> Option<String> {
+pub(in crate::fleet) fn read_tail(path: &Path) -> Option<String> {
     read_since(path, u64::MAX)
 }
 

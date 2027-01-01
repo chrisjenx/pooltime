@@ -6,6 +6,7 @@ use super::super::fake::{fake_fcm, register_phone_with, FakeFcm};
 use super::super::{moved, news, presence, PushPrefs};
 use super::*;
 use crate::config::ListsCfg;
+use crate::fleet::list::listed::mark;
 use crate::fleet::list::{Running, Whole};
 use crate::fleet::proto::{Automated, MachineReport, SessionInfo, SessionState, SessionStatus};
 use crate::fleet::server::auth::FleetAuth;
@@ -1205,129 +1206,275 @@ async fn waits_of(rig: &Rig, who: &str) -> (Vec<String>, bool) {
     (its.map(|o| o.text).collect(), watch::needs_owner(s))
 }
 
+const DRAWN: &str = "answer the question about the pictures";
+
+/// What its agent reports of a session whose turn ended on a text that Claude Code reads as a question.
+fn wrote(id: &str, needs: &str) -> SessionInfo {
+    SessionInfo {
+        needs: Some(needs.into()),
+        ..session(id, SessionState::Blocked)
+    }
+}
+
+/// The list's question 1 about request 1 stands for `need`.
+fn stands_for(rig: &Rig, at: u64, need: Value) {
+    let mut q = json!({"text": "Like these three?", "kind": "look", "at": at, "request": 1});
+    q["need"] = need;
+    rig.change(|_, l| {
+        l.questions.insert(1, serde_json::from_value(q).unwrap());
+    });
+}
+
 /// A session wrote to its assistant that its pictures are final, and its turn ended. Claude Code reads that
 /// as a question, and the assistant has asked the real one on its list: that is the only one.
 #[tokio::test]
 async fn what_a_session_wrote_is_no_question_beside_the_one_on_the_list() {
-    const WROTE: u64 = 1_000;
-    let drawn = |wrote: Option<u64>| SessionInfo {
-        needs: Some("answer the question about the pictures".into()),
-        activity: Some(crate::fleet::proto::Activity {
-            kind: crate::fleet::proto::ActivityKind::Idle,
-            since: wrote,
-            ..Default::default()
-        }),
-        ..session("drawn", SessionState::Blocked)
-    };
-    let about = |rig: &Rig, n: u64, more: Value| {
-        let mut q = json!({"text": "Like these three?", "kind": "look", "at": WROTE, "request": 1});
-        for (k, v) in more.as_object().unwrap() {
-            q[k] = v.clone();
-        }
-        rig.change(|_, l| {
-            l.questions.insert(n, serde_json::from_value(q).unwrap());
-        });
-    };
-    let answer = |at: u64| json!({"answer": {"picked": 1, "at": at, "source": "pressed"}});
+    let its = json!({"session": "drawn", "text": mark(DRAWN)});
     // While its request is open its assistant answers it, whatever is on the list.
-    for more in [None, Some(json!({})), Some(answer(WROTE + 5))] {
+    for need in [None, Some(json!(null)), Some(its.clone())] {
         let rig = Rig::new().await;
         rig.request(1, "drawn", None);
-        if let Some(more) = more {
-            about(&rig, 1, more);
+        if let Some(need) = need {
+            stands_for(&rig, 1, need);
         }
-        rig.report(vec![drawn(Some(WROTE))]);
+        rig.report(vec![wrote("drawn", DRAWN)]);
         assert_eq!(waits_of(&rig, "drawn").await.0, [""; 0]);
     }
     // Once that is closed, or the assistant rests, it is the owner's: but for what is asked on the list.
-    let none = json!(null);
-    let other = json!({"request": null});
-    let named = json!({"request": null, "session": "drawn"});
-    let elses = json!({"session": "other"});
-    let back = json!({"settled_at": WROTE + 5, "settled": "not needed"});
-    for (more, wrote, shows) in [
-        (none, Some(WROTE), true),
-        (json!({}), Some(WROTE), false),
-        (json!({}), None, false),
-        (answer(WROTE + 5), Some(WROTE), false),
-        // It wrote that after the answer, or nobody knows when.
-        (answer(WROTE - 5), Some(WROTE), true),
-        (answer(WROTE + 5), None, true),
-        (other, Some(WROTE), true),
-        (named, Some(WROTE), false),
-        (elses, Some(WROTE), true),
-        (back, Some(WROTE), true),
+    for (need, shows) in [
+        (its, false),
+        // The question says nothing of it, or is about another need or session.
+        (json!(null), true),
+        (
+            json!({"session": "drawn", "text": mark("say which database")}),
+            true,
+        ),
+        (json!({"session": "other", "text": mark(DRAWN)}), true),
+        (json!({"session": "drawn", "flag": 1}), true),
     ] {
-        for paused in [false, true] {
+        for (paused, answered) in [(false, false), (false, true), (true, false), (true, true)] {
             let rig = Rig::new().await;
             rig.request(1, "drawn", (!paused).then_some(5));
-            if more.is_object() {
-                about(&rig, 1, more.clone());
+            stands_for(&rig, 1, need.clone());
+            if answered {
+                rig.answered(1);
             }
             if paused {
                 rig.run(Running::Paused);
             }
-            rig.report(vec![drawn(wrote)]);
+            rig.report(vec![wrote("drawn", DRAWN)]);
             let (rows, needs) = waits_of(&rig, "drawn").await;
-            let case = format!("{more} {wrote:?} paused: {paused}");
+            let case = format!("{need} paused: {paused}, answered: {answered}");
             assert_eq!((rows.len(), needs), (shows.into(), shows), "{case}");
         }
     }
-    // Two are on it: whose question that is nobody can tell.
-    let rig = Rig::new().await;
-    rig.request(1, "drawn", Some(5));
-    rig.change(|_, l| {
-        let who = json!({"id": "other", "name": "other"});
-        let r = l.requests.get_mut(&1).unwrap();
-        r.who.push(serde_json::from_value(who).unwrap());
-    });
-    about(&rig, 1, json!({}));
-    rig.report(vec![drawn(Some(WROTE))]);
-    assert_eq!(waits_of(&rig, "drawn").await.0.len(), 1);
-    // A dialog and a permission prompt show, whatever the list says.
-    for s in [at_dialog("drawn", "t1"), at_prompt("drawn")] {
-        let rig = Rig::new().await;
-        rig.request(1, "drawn", Some(5));
-        about(&rig, 1, json!({"session": "drawn"}));
-        rig.report(vec![s]);
-        assert!(waits_of(&rig, "drawn").await.1);
+}
+
+/// A real session that ended its turn on a question, as Claude Code 2.1.358 listed it and wrote its
+/// `state.json`; only its paths and what it was told are left out.
+fn recorded() -> SessionInfo {
+    const LISTED: &str = r#"[{"pid":23496,"id":"37622928","cwd":"/w/shop","kind":"background",
+        "startedAt":1798827037277,"sessionId":"37622928-0b10-4456-ac6b-317d29cf4056","name":"banners",
+        "status":"idle","state":"blocked"}]"#;
+    const JOB: &str = r#"{"state":"blocked","detail":"Which of the three banners goes on the start page?",
+        "tempo":"blocked","inFlight":{"tasks":0,"queued":0,"kinds":[],"drainableMonitors":0},"tokens":41,
+        "needs":"Which of the three banners goes on the start page?",
+        "needsAsk":{"id":"005d5605-3eba-485c-8f6a-f2ea4c839245",
+            "text":"Which of the three banners goes on the start page?"},
+        "output":null,"children":null,"linkScanOffset":122917,"template":"bg",
+        "respawnFlags":["--name","banners","--model","haiku"],"name":"banners","nameSource":"user",
+        "sessionId":"37622928-0b10-4456-ac6b-317d29cf4056",
+        "resumeSessionId":"37622928-0b10-4456-ac6b-317d29cf4056","daemonShort":"37622928",
+        "cliVersion":"2.1.358","cwd":"/w/shop","backend":"daemon",
+        "createdAt":"2027-01-01T18:10:36.235Z","updatedAt":"2027-01-01T18:10:38.287Z",
+        "firstTerminalAt":null}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let job = dir.path().join("jobs/37622928");
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::write(job.join("state.json"), JOB).unwrap();
+    let mut all = crate::fleet::claude::list::parse_agents(LISTED, dir.path()).unwrap();
+    // What its machine adds.
+    SessionInfo {
+        profile: Some("claude".into()),
+        project: "o/shop".into(),
+        ..all.remove(0)
     }
 }
 
-/// A flag is another need than a question, unless the assistant says that it asks for that session.
+/// From what a real session reports to what the owner sees, before and after their answer.
+#[tokio::test]
+async fn a_real_session_that_asks_in_its_text_asks_once() {
+    let real = recorded();
+    let id = real.session_id.clone();
+    let asks = real.needs.clone().unwrap();
+    for paused in [false, true] {
+        let rig = Rig::new().await;
+        rig.request(1, &id, (!paused).then_some(5));
+        if paused {
+            rig.run(Running::Paused);
+        }
+        rig.report(vec![real.clone()]);
+        assert_eq!(waits_of(&rig, &id).await, (vec![asks.clone()], true));
+        // The assistant asks it, and the owner answers there.
+        let need = json!({"session": id, "text": mark(&asks)});
+        stands_for(&rig, crate::util::now_ms(), need);
+        assert_eq!(waits_of(&rig, &id).await, (vec![], false), "asked");
+        rig.answered(1);
+        rig.report(vec![real.clone()]);
+        assert_eq!(waits_of(&rig, &id).await, (vec![], false), "answered");
+    }
+}
+
+/// Only that one need stands there: whatever comes up after it, and all where nobody reads the answer, shows.
+#[tokio::test]
+async fn what_the_question_does_not_stand_for_shows() {
+    let of = |id: &str| json!({"session": id, "text": mark(DRAWN)});
+    let new = || async {
+        let rig = Rig::new().await;
+        rig.request(1, "drawn", Some(5));
+        stands_for(&rig, 1, of("drawn"));
+        rig.answered(1);
+        rig.report(vec![wrote("drawn", DRAWN)]);
+        assert!(!waits_of(&rig, "drawn").await.1);
+        rig
+    };
+    // Another question, and the same words again after it went on.
+    let rig = new().await;
+    rig.report(vec![wrote("drawn", "say which database")]);
+    assert!(waits_of(&rig, "drawn").await.1);
+    let rig = new().await;
+    rig.report(vec![working("drawn")]);
+    rig.report(vec![wrote("drawn", DRAWN)]);
+    assert!(waits_of(&rig, "drawn").await.1);
+    // A dialog and a permission prompt.
+    for s in [at_dialog("drawn", "t1"), at_prompt("drawn")] {
+        let rig = new().await;
+        rig.report(vec![s]);
+        assert!(waits_of(&rig, "drawn").await.1);
+    }
+    // The question was taken back.
+    let rig = new().await;
+    rig.change(|_, l| l.questions.get_mut(&1).unwrap().settled_at = Some(9));
+    assert!(waits_of(&rig, "drawn").await.1);
+    // Somebody stopped the assistant.
+    let rig = new().await;
+    let lead = SessionInfo {
+        status: None,
+        ..session(LEAD, SessionState::Stopped)
+    };
+    rig.report(vec![wrote("drawn", DRAWN), lead]);
+    assert!(waits_of(&rig, "drawn").await.1);
+    // A session that the assistant has no say over: of another project, and never on a request.
+    let rig = Rig::new().await;
+    stands_for(&rig, 1, of("far"));
+    let far = SessionInfo {
+        project: "o/other".into(),
+        ..wrote("far", DRAWN)
+    };
+    rig.report(vec![far.clone()]);
+    assert!(waits_of(&rig, "far").await.1);
+    // Once it was on one it has.
+    rig.request(1, "far", Some(5));
+    assert!(!waits_of(&rig, "far").await.1);
+    // Nor one of another profile, whoever was on what.
+    let far = SessionInfo {
+        profile: Some("other".into()),
+        ..far
+    };
+    rig.report(vec![far]);
+    assert!(waits_of(&rig, "far").await.1);
+}
+
+/// What came up after it is new, also where this server didn't see it begin.
+#[tokio::test]
+async fn a_restart_hides_no_question_that_came_after() {
+    let rig = Rig::new().await;
+    rig.request(1, "drawn", Some(5));
+    let need = json!({"session": "drawn", "text": mark(DRAWN)});
+    stands_for(&rig, crate::util::now_ms() + 60_000, need);
+    rig.answered(1);
+    rig.report(vec![wrote("drawn", DRAWN)]);
+    assert!(!waits_of(&rig, "drawn").await.1);
+    let rig = rig.restarted();
+    rig.report(vec![wrote("drawn", DRAWN)]);
+    assert!(
+        !waits_of(&rig, "drawn").await.1,
+        "it still waits with that one"
+    );
+    rig.report(vec![working("drawn")]);
+    waits_of(&rig, "drawn").await;
+    rig.report(vec![wrote("drawn", DRAWN)]);
+    assert!(waits_of(&rig, "drawn").await.1);
+    let rig = rig.restarted();
+    rig.report(vec![wrote("drawn", DRAWN)]);
+    assert!(waits_of(&rig, "drawn").await.1, "after the restart");
+}
+
+/// A flag stands on the list only where the question is for that very flag.
 #[tokio::test]
 async fn a_flag_that_is_asked_on_the_list_stands_there() {
-    let later = 9_000_000_000_000u64;
-    for (who, at, answered, shows) in [
-        (json!("draws"), later, false, false),
-        (json!("draws"), later, true, false),
-        (json!(null), later, false, true),
-        (json!("other"), later, false, true),
-        // Raised after that was asked: something else.
-        (json!("draws"), 1, false, true),
-    ] {
+    const LOOK: &str = "Look at the pictures";
+    for (its, answered) in [(true, false), (true, true), (false, false), (false, true)] {
         let rig = Rig::new().await;
         rig.request(1, "draws", None);
         rig.report(vec![working("draws")]);
-        let q =
-            json!({"text": "Like these?", "kind": "look", "at": at, "request": 1, "session": who});
-        rig.change(|_, l| {
-            l.questions.insert(1, serde_json::from_value(q).unwrap());
-        });
+        rig.state.raise_flag("draws", LOOK, false).unwrap();
+        let since = rig.state.registry().needs_you("draws").unwrap().since;
+        let flag = if its { since } else { since - 1 };
+        stands_for(&rig, 1, json!({"session": "draws", "flag": flag}));
         if answered {
             rig.answered(1);
         }
-        let flag = rig.state.raise_flag("draws", "Look at the pictures", false);
-        flag.unwrap();
         let (rows, needs) = waits_of(&rig, "draws").await;
-        assert_eq!((rows.len(), needs), (shows.into(), shows), "{who} {at}");
+        let case = format!("its: {its}, answered: {answered}");
+        assert_eq!((rows.len(), needs), ((!its).into(), !its), "{case}");
         let lists = crate::fleet::server::lists::asking::see(&rig.state).await;
         let snap = rig.state.registry().snapshot(Instant::now());
         let alerts = items(&lists[0], &snap, Instant::now()).len();
-        assert_eq!(
-            alerts,
-            usize::from(shows) + usize::from(!answered),
-            "{who} {at}"
-        );
+        let all = usize::from(!its) + usize::from(!answered);
+        assert_eq!(alerts, all, "{case}");
+        // Another one.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        rig.state.raise_flag("draws", "Plug it in", false).unwrap();
+        assert!(waits_of(&rig, "draws").await.1, "{case}");
+    }
+}
+
+/// The same flag again is the same need while it is asked, and a new one once that was answered, whatever this
+/// server saw of it until then.
+#[tokio::test]
+async fn a_flag_raised_again_after_the_answer_shows() {
+    const LOOK: &str = "Look at the pictures";
+    for (answered, stopped, restarts) in [
+        (false, false, false),
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let mut rig = Rig::new().await;
+        rig.request(1, "draws", None);
+        rig.report(vec![working("draws")]);
+        rig.state.raise_flag("draws", LOOK, false).unwrap();
+        let since = rig.state.registry().needs_you("draws").unwrap().since;
+        stands_for(&rig, 1, json!({"session": "draws", "flag": since}));
+        if stopped {
+            let lead = SessionInfo {
+                status: None,
+                ..session(LEAD, SessionState::Stopped)
+            };
+            rig.report(vec![working("draws"), lead]);
+        }
+        if answered {
+            rig.answered(1);
+        }
+        if restarts {
+            rig = rig.restarted();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // Nobody looked at the lists since.
+        rig.state.raise_flag("draws", LOOK, false).unwrap();
+        rig.report(vec![working("draws")]);
+        let case = format!("answered: {answered}, stopped: {stopped}, restarts: {restarts}");
+        assert_eq!(waits_of(&rig, "draws").await.1, answered, "{case}");
     }
 }
