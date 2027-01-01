@@ -358,14 +358,6 @@ class SetUps(
         pages { all -> all.filterKeys { it in open } }
     }
 
-    /** Why it was refused; null where nobody knows whether it arrived. */
-    private fun refusal(e: Exception, start: Boolean): String? = when (e) {
-        // What a gateway says tells nothing of a start; the server's words do, with the same status, but for a machine that it waited for in vain.
-        is ApiError.Server -> e.message?.takeIf { e.status in 400..499 && e.status != 408 || start && e.own && e.status != 504 }
-        is ApiError.Unauthorized, is ApiError.Forbidden, is ApiError.VersionMismatch, is ApiError.CertificateMismatch, is IllegalStateException -> e.message
-        else -> null
-    }
-
     /** Leaving the fleet forgets it all; the drafts go with theirs. */
     fun clearAll() {
         looking?.cancel()
@@ -379,4 +371,12 @@ class SetUps(
         const val LOST_MS = 6 * 60_000L
         private const val SOON_MS = 1_500L
     }
+}
+
+/** Why it was refused; null where nobody knows whether it arrived. */
+internal fun refusal(e: Exception, start: Boolean): String? = when (e) {
+    // What a gateway says tells nothing of a start; the server's words do, with the same status, but for a machine that it waited for in vain.
+    is ApiError.Server -> e.message?.takeIf { e.status in 400..499 && e.status != 408 || start && e.own && e.status != 504 }
+    is ApiError.Unauthorized, is ApiError.Forbidden, is ApiError.VersionMismatch, is ApiError.CertificateMismatch, is IllegalStateException -> e.message
+    else -> null
 }
