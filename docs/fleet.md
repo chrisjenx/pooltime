@@ -2684,7 +2684,10 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    what was running and what it needs to start again. The move waits for that answer (a reply
    after the message, not before it) and for the session to be idle, up to 10 minutes (schedules
    waiting to fire don't count as busy; nor does Claude Code calling it blocked when its handover
-   reads as waiting on you, as long as it sits idle, not at a question or permission prompt). On a
+   reads as waiting on you, as long as it sits idle, not at a question or permission prompt). A
+   background shell, a subagent or an MCP task that still runs is waited for. Once the handover ended
+   the turn and Claude Code's own files say that nothing runs or is queued, the move goes on within
+   seconds; when they don't say so, it waits until the session has been quiet for 90 s. On a
    timeout the move fails and the session is left
    running, and told the move was cancelled. A session with nothing running and no schedule is not
    asked. An agent restarted while it waits doesn't ask again.
@@ -3263,7 +3266,7 @@ file, an ignored note, build output and a schedule), moves it through the server
 fleet move` does, and checks where it runs, what came along and what the source kept. The cases:
 a linked worktree, the main checkout, a detached HEAD, a branch with no upstream, a dirty main
 checkout on the target, a target main checkout ahead, a repo the target lacks, a round trip home,
-and a handover asking to wait for instructions. Run them before a release, and when moving or
+a handover asking to wait for instructions, and a shell and a subagent that still run after it. Run them before a release, and when moving or
 Claude Code changes:
 
 ```sh

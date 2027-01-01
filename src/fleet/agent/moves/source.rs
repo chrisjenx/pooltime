@@ -29,6 +29,7 @@ use super::{
 use crate::fleet::claude::activity::{CronTracker, LiveCron};
 use crate::fleet::claude::lock;
 use crate::fleet::claude::rewind::{busy, checkout_top};
+use crate::fleet::claude::state::{self, InFlight, JobState};
 use crate::fleet::proto::{
     ActivityKind, GitPushed, GitRemote, GitWay, MoveSide, MoveStep, SessionInfo, SessionState,
     SessionStatus,
@@ -631,10 +632,12 @@ async fn wind_down(
         .await
         .ok()
         .flatten();
-        if let Some(handover) = answered {
+        if let Some(answer) = answered {
             if let Ok((row, _)) = prof.cli.session_row(sid).await {
-                if turn_over(&row) {
-                    return Ok(handover);
+                // Read after the listing, so that it is never older than the idle process there.
+                let job = state::read(&prof.dir, &row.job_id);
+                if turn_over(&row, job.as_ref(), answer.ended) {
+                    return Ok(answer.text);
                 }
             }
         }
@@ -647,12 +650,29 @@ async fn wind_down(
     }
 }
 
-/// Whether the session's turn is over, after its handover: not busy, or `blocked` while its
-/// process sits idle, not at a prompt. Claude Code labels a session blocked when its last reply
-/// reads as waiting on the user, and a handover ("wait for instructions there") often does; a
-/// real question or permission prompt shows as waiting, and stays busy.
-fn turn_over(row: &SessionInfo) -> bool {
-    !busy(row) || (row.state == SessionState::Blocked && row.status == Some(SessionStatus::Idle))
+/// Whether the session's turn is over, after its handover, and nothing it started still runs:
+/// it is not busy, or its process sits idle and it is only called
+/// - `blocked`: Claude Code labels a session so when its last reply reads as waiting on the user,
+///   and a handover ("wait for instructions there") often does. A real question or permission
+///   prompt shows as waiting, and stays busy;
+/// - `working`: Claude Code may go on calling it that after its answer, which [`busy`] believes
+///   until its transcript has been quiet for 90 s. Here its answer `ended` the turn and its `job`
+///   file says that nothing is left ([`JobState::at_rest`]); short of both, it is waited for.
+fn turn_over(row: &SessionInfo, job: Option<&JobState>, ended: bool) -> bool {
+    if !busy(row) {
+        return true;
+    }
+    if row.status != Some(SessionStatus::Idle) {
+        return false;
+    }
+    match row.state {
+        SessionState::Blocked => {
+            let in_flight = job.and_then(|j| j.in_flight.as_ref());
+            !in_flight.is_some_and(InFlight::works)
+        }
+        SessionState::Working => ended && job.is_some_and(JobState::at_rest),
+        _ => false,
+    }
 }
 
 /// Whether the transcript row `v` is the user's message holding the wind-down text: a user
@@ -681,10 +701,18 @@ fn is_wind_down(v: &serde_json::Value) -> bool {
     }
 }
 
+/// What a session answered to the wind-down message.
+#[derive(Debug, PartialEq)]
+struct Answer {
+    /// Its last text (cut to [`HANDOVER_MAX`] characters), when it has one.
+    text: Option<String>,
+    /// That text ended the turn (`end_turn`), and nothing was said or done since.
+    ended: bool,
+}
+
 /// `Some` once the transcript has, after byte `mark` (and, with `since`, in rows written from
-/// then on), the wind-down message as a user row and an answer after it: the answer's last text
-/// (cut to [`HANDOVER_MAX`] characters), when it has one.
-fn answer_after(transcript: &Path, mark: u64, since: Option<SystemTime>) -> Option<Option<String>> {
+/// then on), the wind-down message as a user row and an answer after it.
+fn answer_after(transcript: &Path, mark: u64, since: Option<SystemTime>) -> Option<Answer> {
     let since = since.map(|t| {
         let d = t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
         u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
@@ -693,6 +721,7 @@ fn answer_after(transcript: &Path, mark: u64, since: Option<SystemTime>) -> Opti
     f.seek(SeekFrom::Start(mark)).ok()?;
     let mut asked = false;
     let mut answered = false;
+    let mut ended = false;
     let mut last = None;
     for line in std::io::BufReader::new(f)
         .split(b'\n')
@@ -715,10 +744,16 @@ fn answer_after(transcript: &Path, mark: u64, since: Option<SystemTime>) -> Opti
             // Only what came after the message answers it.
             asked = true;
             answered = false;
+            ended = false;
             last = None;
             continue;
         }
-        if !asked || v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+        let kind = v.get("type").and_then(|t| t.as_str());
+        if kind == Some("user") {
+            // A tool's result, or another message: the turn goes on, or a new one began.
+            ended = false;
+        }
+        if !asked || kind != Some("assistant") {
             continue;
         }
         answered = true;
@@ -733,21 +768,22 @@ fn answer_after(transcript: &Path, mark: u64, since: Option<SystemTime>) -> Opti
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .collect();
+        let stop = v.get("message").and_then(|m| m.get("stop_reason"));
+        ended = !text.is_empty() && stop.and_then(|s| s.as_str()) == Some("end_turn");
         if !text.is_empty() {
             last = Some(text.join("\n"));
         }
     }
-    answered.then(|| {
-        last.map(|t| {
-            if t.chars().count() > HANDOVER_MAX {
-                let mut cut: String = t.chars().take(HANDOVER_MAX - 1).collect();
-                cut.push('…');
-                cut
-            } else {
-                t
-            }
-        })
-    })
+    let text = last.map(|t| {
+        if t.chars().count() > HANDOVER_MAX {
+            let mut cut: String = t.chars().take(HANDOVER_MAX - 1).collect();
+            cut.push('…');
+            cut
+        } else {
+            t
+        }
+    });
+    answered.then_some(Answer { text, ended })
 }
 
 /// The session's live session-only crons per its transcript at `transcript`.
@@ -2272,7 +2308,8 @@ mod tests {
         let mut body = std::fs::read_to_string(&t).unwrap();
         body.push_str(&said("still on the earlier step"));
         std::fs::write(&t, &body).unwrap();
-        assert_eq!(answer_after(&t, mark, None), None);
+        let text = |mark| answer_after(&t, mark, None).map(|a| a.text);
+        assert_eq!(text(mark), None);
         // The message arrives (as blocks), and only what follows it answers.
         body.push_str(&row(
             serde_json::json!({"type": "user", "message": {"content": [
@@ -2280,15 +2317,11 @@ mod tests {
             ]}}),
         ));
         std::fs::write(&t, &body).unwrap();
-        assert_eq!(
-            answer_after(&t, mark, None),
-            None,
-            "asked, not answered yet"
-        );
+        assert_eq!(text(mark), None, "asked, not answered yet");
         body.push_str(&said("Handover: dev server on :3000"));
         std::fs::write(&t, &body).unwrap();
         assert_eq!(
-            answer_after(&t, mark, None),
+            text(mark),
             Some(Some("Handover: dev server on :3000".into()))
         );
         // As a plain string too.
@@ -2298,7 +2331,167 @@ mod tests {
                 + &said("done"),
         )
         .unwrap();
-        assert_eq!(answer_after(&t, 0, None), Some(Some("done".into())));
+        assert_eq!(text(0), Some(Some("done".into())));
+    }
+
+    #[test]
+    fn an_answer_has_ended_only_with_its_last_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("t.jsonl");
+        let user =
+            |c: serde_json::Value| serde_json::json!({"type": "user", "message": {"content": c}});
+        let said = |stop: serde_json::Value, block: serde_json::Value| serde_json::json!({"type": "assistant", "message": {"stop_reason": stop, "content": [block]}});
+        let words = || serde_json::json!({"type": "text", "text": "Handover: nothing"});
+        let asked = || user(WIND_DOWN.into());
+        let end = || said("end_turn".into(), words());
+        let call = || {
+            let tool =
+                serde_json::json!({"type": "tool_use", "id": "t1", "name": "Bash", "input": {}});
+            said("tool_use".into(), tool)
+        };
+        let result = || user(serde_json::json!([{"type": "tool_result", "tool_use_id": "t1"}]));
+        let other = |kind: &str| serde_json::json!({"type": kind, "subtype": "turn_duration"});
+        let side = || {
+            let mut v = call();
+            v["isSidechain"] = true.into();
+            v
+        };
+        let cases = [
+            ("its handover", vec![asked(), end()], true),
+            (
+                "after its tools",
+                vec![asked(), call(), result(), end()],
+                true,
+            ),
+            (
+                "rows of no message since",
+                vec![asked(), end(), other("system"), side()],
+                true,
+            ),
+            (
+                "words before a tool",
+                vec![asked(), said("tool_use".into(), words()), call()],
+                false,
+            ),
+            ("a tool that runs", vec![asked(), end(), call()], false),
+            ("a tool's result", vec![asked(), call(), result()], false),
+            (
+                "a message since",
+                vec![asked(), end(), user("one more".into())],
+                false,
+            ),
+            ("asked again", vec![asked(), end(), asked(), call()], false),
+            (
+                "cut short",
+                vec![asked(), said("max_tokens".into(), words())],
+                false,
+            ),
+            (
+                "no reason given",
+                vec![asked(), said(().into(), words())],
+                false,
+            ),
+            (
+                "no words",
+                vec![
+                    asked(),
+                    said("end_turn".into(), serde_json::json!({"type": "thinking"})),
+                ],
+                false,
+            ),
+        ];
+        for (what, rows, ended) in cases {
+            let body: String = rows.iter().map(|r| format!("{r}\n")).collect();
+            std::fs::write(&t, body).unwrap();
+            assert_eq!(answer_after(&t, 0, None).unwrap().ended, ended, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_turn_is_over_only_when_all_says_so() {
+        use serde_json::{json, Value};
+        let cfg = tempfile::tempdir().unwrap();
+        let sid = "abcd1234-1111-4222-8333-444455556666";
+        // Written just now, as after any answer: for 90 s its activity is still "working".
+        let transcript = cfg.path().join("t.jsonl");
+        std::fs::write(&transcript, "{}\n").unwrap();
+        let file = cfg.path().join("jobs/abcd1234/state.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // Of a session listed as `state` and `status`, its job file at rest but for `at`.
+        let over = |state: &str, status: &str, at: &str, v: Value, ended: bool| {
+            let mut job = json!({"sessionId": sid, "state": state, "linkScanPath": transcript,
+                "tempo": "idle", "fan": [], "inFlight":
+                    {"tasks": 0, "queued": 0, "kinds": [], "drainableMonitors": 0}});
+            if !at.is_empty() {
+                *job.pointer_mut(at).unwrap() = v;
+            }
+            std::fs::write(&file, job.to_string()).unwrap();
+            let listed = json!([{"id": "abcd1234", "sessionId": sid, "kind": "background",
+                "cwd": "/", "state": state, "status": status, "pid": 4242}]);
+            let rows = crate::fleet::claude::list::parse_agents(&listed.to_string(), cfg.path());
+            let job = state::read(cfg.path(), "abcd1234");
+            turn_over(&rows.unwrap()[0], job.as_ref(), ended)
+        };
+        let none = || Value::Null;
+        for state in ["working", "blocked", "done"] {
+            assert!(over(state, "idle", "", none(), true), "{state}");
+        }
+        let runs = |kind: &str| json!({"tasks": 1, "queued": 0, "kinds": [kind]});
+        let shell = json!([{"kind": "shell", "id": "b1", "label": "sleep 9", "startedAt": 1}]);
+        let agent = json!([{"kind": "agent", "id": "a1"}]);
+        let cases = [
+            ("a shell", "working", "/inFlight", runs("local_bash")),
+            ("a subagent", "working", "/inFlight", runs("local_agent")),
+            ("an MCP task", "working", "/inFlight", runs("mcp_task")),
+            ("an unknown kind", "working", "/inFlight", runs("teleport")),
+            ("a bare count", "working", "/inFlight/tasks", json!(1)),
+            (
+                "a monitor",
+                "working",
+                "/inFlight/drainableMonitors",
+                json!(1),
+            ),
+            ("a shell only `fan` has", "working", "/fan", shell),
+            ("a subagent only `fan` has", "working", "/fan", agent),
+            // A shell or subagent that just ended wakes the session.
+            ("a queued message", "working", "/inFlight/queued", json!(1)),
+            ("a turn", "working", "/tempo", json!("active")),
+            // What this build can't read is no proof that nothing runs.
+            ("no word of what runs", "working", "/inFlight", none()),
+            ("no tempo", "working", "/tempo", none()),
+            (
+                "a shell, blocked",
+                "blocked",
+                "/inFlight",
+                runs("local_bash"),
+            ),
+            (
+                "a subagent, blocked",
+                "blocked",
+                "/inFlight",
+                runs("local_agent"),
+            ),
+            ("a shell, done", "done", "/inFlight", runs("local_bash")),
+        ];
+        for (what, state, at, v) in cases {
+            assert!(!over(state, "idle", at, v, true), "{what}");
+        }
+        // All but the status looks over while a Stop hook runs, which may send the session on.
+        for status in ["busy", "waiting", "shell"] {
+            assert!(!over("working", status, "", none(), true), "{status}");
+            assert!(!over("blocked", status, "", none(), true), "{status}");
+        }
+        assert!(
+            !over("working", "idle", "", none(), false),
+            "no handover yet"
+        );
+        // Wake-ups move with the session: they are no work.
+        for state in ["working", "blocked"] {
+            assert!(
+                over(state, "idle", "/inFlight", runs("session_cron"), true),
+                "{state}"
+            );
+        }
     }
 
     #[test]

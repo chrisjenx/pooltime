@@ -66,6 +66,16 @@ pub struct InFlight {
     pub kinds: Vec<String>,
 }
 
+impl InFlight {
+    /// Whether any of it runs now: a subagent, a shell, an MCP task, a monitor or a kind this build
+    /// does not know. Wake-ups alone only start the session again later.
+    pub fn works(&self) -> bool {
+        self.kinds.iter().any(|k| !is_wake_kind(k))
+            || (self.kinds.is_empty() && self.tasks > 0)
+            || self.monitors > 0
+    }
+}
+
 /// A running shell of a session, from `fan` in `state.json`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shell {
@@ -114,6 +124,10 @@ fn fan(v: Option<&Value>) -> (Vec<Shell>, bool) {
 
 fn in_flight(v: &Value) -> Option<InFlight> {
     let obj = v.as_object()?;
+    if !obj.contains_key("tasks") && !obj.contains_key("kinds") {
+        // Another shape than this build knows: no word of what runs.
+        return None;
+    }
     let n = |k: &str| {
         obj.get(k)
             .and_then(Value::as_u64)
@@ -222,6 +236,18 @@ impl JobState {
         }
     }
 
+    /// Whether it says outright that nothing goes on between turns: no turn runs, and nothing is
+    /// pending, queued or scheduled. Never by a field that is missing. Claude Code writes the
+    /// whole file at once, and work that a turn started is in it before the turn ends. It says so
+    /// too while a Stop hook runs, which may send the session on: only `claude agents` still has
+    /// that one as busy.
+    pub fn at_rest(&self) -> bool {
+        self.tempo.as_deref() == Some("idle")
+            && self.in_flight == Some(InFlight::default())
+            && self.shells.is_empty()
+            && !self.others_run
+    }
+
     /// Whether `id` is this job's session: its stable `sessionId`, the transcript it runs now,
     /// or one it ran before a move.
     pub fn names(&self, id: &str) -> bool {
@@ -313,6 +339,35 @@ mod tests {
         assert_eq!(s.cli_version.as_deref(), Some("2.1.33"));
         assert_eq!(s.state.as_deref(), Some("blocked"));
         assert_eq!(s.tempo.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn a_job_is_at_rest_only_when_its_file_says_so() {
+        let rest = serde_json::json!({"state": "working", "tempo": "idle", "fan": [],
+            "inFlight": {"tasks": 0, "queued": 0, "kinds": [], "drainableMonitors": 0}});
+        let at_rest = |v: &Value| parse(&v.to_string()).unwrap().at_rest();
+        assert!(at_rest(&rest));
+        let agent = |done: Value| serde_json::json!([{"kind": "agent", "id": "a", "doneAt": done}]);
+        let mut ended = rest.clone();
+        ended["fan"] = agent(5.into());
+        assert!(at_rest(&ended));
+        for (at, v) in [
+            ("/tempo", "active".into()),
+            ("/tempo", "blocked".into()),
+            ("/tempo", Value::Null),
+            ("/inFlight", Value::Null),
+            ("/inFlight", serde_json::json!({})),
+            ("/inFlight/tasks", 1.into()),
+            ("/inFlight/queued", 1.into()),
+            ("/inFlight/drainableMonitors", 1.into()),
+            ("/inFlight/kinds", serde_json::json!(["local_bash"])),
+            ("/inFlight/kinds", serde_json::json!(["session_cron"])),
+            ("/fan", agent(Value::Null)),
+        ] {
+            let mut job = rest.clone();
+            *job.pointer_mut(at).unwrap() = v.clone();
+            assert!(!at_rest(&job), "{at} {v}");
+        }
     }
 
     #[test]

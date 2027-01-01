@@ -821,6 +821,112 @@ async fn a_session_at_a_prompt_after_its_handover_is_not_wound_down() {
     assert!(!w.src.calls().iter().any(|c| c.starts_with("stop")));
 }
 
+/// Once it has answered, Claude Code lists the session as `state` with its process `status`, and its
+/// job file holds `job` besides. `stop_reason` is how its answer ended.
+fn answers_as(w: &World, state: &str, status: &str, job: serde_json::Value, stop_reason: &str) {
+    let row = json!([{"id": w.job, "sessionId": w.sid, "name": "feat work", "cwd": w.folder,
+        "kind": "background", "state": state, "pid": 4242, "status": status}]);
+    std::fs::write(w.src.fake.join("agents-idle.json"), row.to_string()).unwrap();
+    job_says(w, job);
+    let asked = json!({"type": "user", "uuid": "u2",
+        "message": {"role": "user", "content": source::WIND_DOWN}});
+    let said = json!({"type": "assistant", "uuid": "a2", "message": {"role": "assistant",
+        "stop_reason": stop_reason, "content": [{"type": "text", "text": "Handover: nothing"}]}});
+    std::fs::write(w.src.fake.join("answer"), format!("{asked}\n{said}\n")).unwrap();
+}
+
+/// Set `fields` in the session's job file.
+fn job_says(w: &World, fields: serde_json::Value) {
+    let file = w.src.cfg.join("jobs").join(&w.job).join("state.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for (k, x) in fields.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    // Whole at once, as Claude Code writes it: a move may be reading it.
+    let new = file.with_extension("new");
+    write(&new, &v.to_string());
+    std::fs::rename(new, file).unwrap();
+}
+
+/// The job file of a session between turns with `tasks` tasks of `kinds` in flight.
+fn between_turns(tasks: u32, kinds: &[&str]) -> serde_json::Value {
+    json!({"tempo": "idle", "fan": [],
+        "inFlight": {"tasks": tasks, "queued": 0, "kinds": kinds, "drainableMonitors": 0}})
+}
+
+#[tokio::test]
+async fn a_session_still_called_working_after_its_handover_is_not_waited_for() {
+    // Its transcript was written just now, so its activity is still "working" (for 90 s).
+    let w = World::new(true, true, Duration::from_secs(20)).await;
+    answers_as(&w, "working", "idle", between_turns(0, &[]), "end_turn");
+    w.start(false);
+    let rec = w.src.settle(&w.move_id()).await;
+    assert_eq!(rec.step, MoveStep::Uploaded, "{:?}", rec.error);
+    assert_eq!(rec.handover.as_deref(), Some("Handover: nothing"));
+    lock::clear_moving(&w.sid);
+}
+
+#[tokio::test]
+async fn a_session_that_still_works_after_its_handover_is_never_stopped() {
+    // Every case is in `source::tests::a_turn_is_over_only_when_all_says_so`.
+    let cases = [
+        ("working", "idle", between_turns(1, &["local_bash"])),
+        // All but the status looks over while a Stop hook runs, which may send the session on.
+        ("working", "busy", between_turns(0, &[])),
+        ("blocked", "idle", between_turns(1, &["local_agent"])),
+    ];
+    for (state, status, job) in cases {
+        let what = format!("{state}, {status}, {job}");
+        let w = World::new(true, true, Duration::from_millis(400)).await;
+        answers_as(&w, state, status, job, "end_turn");
+        w.start(false);
+        let rec = w.src.settle(&w.move_id()).await;
+        assert_eq!(rec.step, MoveStep::Failed, "{what}");
+        let error = rec.error.unwrap();
+        assert!(error.contains("did not wind down"), "{what}: {error}");
+        let calls = w.src.calls();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("stop")),
+            "{what}: {calls:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_move_waits_for_what_runs_in_the_background_and_goes_on_when_it_ends() {
+    for (state, kind) in [
+        ("working", "local_bash"),
+        ("working", "local_agent"),
+        ("blocked", "local_agent"),
+    ] {
+        let w = World::new(true, true, Duration::from_secs(20)).await;
+        answers_as(&w, state, "idle", between_turns(1, &[kind]), "end_turn");
+        w.start(false);
+        // It looks at the answered session a few times, and leaves it alone.
+        let looks = || {
+            let calls = w.src.calls();
+            assert!(
+                !calls.iter().any(|c| c.starts_with("stop")),
+                "{kind}: {calls:?}"
+            );
+            let log = std::fs::read_to_string(w.src.fake.join("calls.log")).unwrap_or_default();
+            let after = log.split_once("|respawn").map_or("", |(_, l)| l);
+            after.matches("|agents").count()
+        };
+        for _ in 0..400 {
+            if looks() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(looks() >= 4, "{kind}");
+        job_says(&w, between_turns(0, &[]));
+        let rec = w.src.settle(&w.move_id()).await;
+        assert_eq!(rec.step, MoveStep::Uploaded, "{kind}: {:?}", rec.error);
+        lock::clear_moving(&w.sid);
+    }
+}
+
 #[tokio::test]
 async fn wind_down_timeout_fails_and_unlocks() {
     let w = World::new(true, true, Duration::from_millis(400)).await;
