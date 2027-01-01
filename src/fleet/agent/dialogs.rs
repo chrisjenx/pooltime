@@ -1614,15 +1614,15 @@ pub(super) mod tests {
                 .collect(),
             ..Given::default()
         };
-        let hook = |id: &'static str, picked: &str| {
+        let hook = |id: &'static str, picked: &str, within| {
             let (at, given) = (rig.transcript.clone(), given(picked));
-            async move { confirmed(&at, id, &given, LOOK * 5).await.error }
+            async move { confirmed(&at, id, &given, within).await.error }
         };
-        let text = |id: &'static str, picked: &'static str| {
+        let text = |id: &'static str, picked: &'static str, within| {
             let at = rig.transcript.clone();
             async move {
                 let ours = |d: &DialogDone| d.took(picked);
-                (outcome(&at, id, LOOK * 5, ours, ANSWER_UNSURE).await).error
+                (outcome(&at, id, within, ours, ANSWER_UNSURE).await).error
             }
         };
         let unsure = Some(ANSWER_UNSURE.to_owned());
@@ -1631,16 +1631,16 @@ pub(super) mod tests {
         rig.answered("t1", json!({"Which color?": "Red"}));
         rig.opens("t2");
         copy(&["t1", "t2"]);
-        assert_eq!(hook("t2", "Red").await, unsure);
-        assert_eq!(text("t2", "Red").await, unsure);
+        assert_eq!(hook("t2", "Red", LOOK * 5).await, unsure);
+        assert_eq!(text("t2", "Red", LOOK * 5).await, unsure);
         // It was answered by hand with something else.
         rig.answered("t2", json!({"Which color?": "Blue"}));
         let first = Some(ANSWERED_FIRST.to_owned());
-        assert_eq!(hook("t2", "Red").await, first);
-        assert_eq!(text("t2", "Red").await, unsure);
+        assert_eq!(hook("t2", "Red", CONFIRM).await, first);
+        assert_eq!(text("t2", "Red", CONFIRM).await, unsure);
         // What it was answered with is found behind the copy.
-        assert_eq!(hook("t2", "Blue").await, None);
-        assert_eq!(text("t2", "Blue").await, None);
+        assert_eq!(hook("t2", "Blue", CONFIRM).await, None);
+        assert_eq!(text("t2", "Blue", CONFIRM).await, None);
     }
 
     #[tokio::test]
