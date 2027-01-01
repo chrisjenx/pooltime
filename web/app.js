@@ -1387,7 +1387,8 @@
         (pool.accounts === 1 ? " subscription." : " subscriptions."));
     }
     if (!parts.length) return null;
-    return [h("p", { class: "keysum", text: "Last 7 days: " + parts.join(" ") }),
+    const cut = active.some(cutShort) ? " No request from before the last " + spanOf(recorded()) + " is recorded, so keys count from then." : "";
+    return [h("p", { class: "keysum", text: "Last 7 days: " + parts.join(" ") + cut }),
       h("p", { class: "section-note last", text: "Subscription use is an estimate: what each account used of its weekly allowance, " +
         "split between the requests it served by their tokens. 100% is all one subscription may use in a week." })];
   }
@@ -1398,14 +1399,20 @@
     return Number.isNaN(at) ? Infinity : now() - at;
   };
 
-  // The time a key's 7 days cover: the numbers of a younger key, or of a shorter journal, are never
+  function spanOf(ms) {
+    const [n, unit] = ms >= 2 * DAY_MS ? [Math.floor(ms / DAY_MS), "day"] : [Math.max(1, Math.floor(ms / 3600000)), "hour"];
+    return n === 1 ? unit : n + " " + unit + "s";
+  }
+
+  // Whether the requests recorded begin within the 7 days and after the key was made. A day is let
+  // pass: a new pool's first request comes a little after its first key.
+  const cutShort = (k) => recorded() < 7 * DAY_MS && recorded() < keyAge(k) - DAY_MS;
+
+  // The time a key's 7 days cover: the numbers of a younger key, or of a shorter record, are never
   // scaled up.
   function keySpan(k) {
-    const age = Math.min(keyAge(k), recorded());
-    if (!(age < 7 * DAY_MS)) return "last 7 days";
-    const [n, unit] = age >= 2 * DAY_MS ? [Math.floor(age / DAY_MS), "day"] : [Math.max(1, Math.floor(age / 3600000)), "hour"];
-    const span = n === 1 ? unit : n + " " + unit + "s";
-    return age < keyAge(k) ? "last " + span + ", as far back as requests are kept" : "its first " + span;
+    if (cutShort(k)) return "last " + spanOf(recorded()) + ", nothing older is recorded";
+    return keyAge(k) < 7 * DAY_MS ? "its first " + spanOf(keyAge(k)) : "last 7 days";
   }
 
   function keyUse(k) {
@@ -1586,7 +1593,7 @@
     const requests = c.window
       ? num(win.requests) + since + (win.errors ? " (" + num(win.errors) + " failed)" : "") + " · " + num(life.requests) + " all time"
       : null;
-    // Codex counts cached tokens in its input, Anthropic beside it: every number here is without them.
+    // Codex counts cached tokens in its input, Anthropic beside it: "in" is without them here.
     const input = a.provider === "openai" ? Math.max(0, (win.input_tokens || 0) - (win.cache_read || 0)) : win.input_tokens;
     const tokens = c.window && (win.input_tokens || win.output_tokens || win.cache_read || win.cache_write)
       ? compact(input) + " in · " + compact(win.output_tokens) + " out · " + compact(win.cache_read) + " cache read · " + compact(win.cache_write) + " cache write" + since

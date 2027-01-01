@@ -17,8 +17,8 @@
 //! journaled tokens behind it stays unattributed (`quota.unattributed`). Without any sampled
 //! consumption in the range the estimate is `null`; nothing is made up.
 //!
-//! The journal can be shorter than the range (`journal_max_requests`, `journal_max_mb`, a young
-//! pool). Only what was consumed since its oldest request is split then ([`Consumed`]); what came
+//! The journal can be shorter than the range (`journal_days`, `journal_max_requests`,
+//! `journal_max_mb`, a young pool). Only what was consumed since its oldest request is split then ([`Consumed`]); what came
 //! before is unattributed too, since the requests it went to are not there any more.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

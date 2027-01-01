@@ -17,7 +17,8 @@
 //!   apart, and at most once beats spam.
 //!   A `billing` problem is also sent at most once a day per account ([`BILLING_QUIET`]): a usage
 //!   check that works clears the state ([`crate::accounts::StateBook::replace_poll_snapshot`]) and
-//!   the next request may be refused again, minutes later and with a new `since`.
+//!   the next request may be refused again, minutes later and with a new `since`. One that is still
+//!   there when the day is over is sent then.
 //! - **Runway** (pool-wide): the runway forecast ([`crate::analytics::runway`]) is at risk, i.e.
 //!   at the current burn rate the pool runs out of 7-day quota at least `alerts.runway_warn_hours`
 //!   before capacity comes back (`0` disables it). Key `pool:runway:<cycle>`, where the cycle is
@@ -104,6 +105,15 @@ enum Near {
     Sent(String, Duration),
 }
 
+/// What [`Alerts::fire`] finds of an event.
+enum Fresh {
+    Yes,
+    /// Sent before.
+    No,
+    /// Not now, but if it is still so when the quiet time is over.
+    Later,
+}
+
 /// How long an account's billing problem is not sent again, whatever its start.
 const BILLING_QUIET: Duration = Duration::days(1);
 /// Runway keys: `pool:runway:<cycle>`.
@@ -157,7 +167,7 @@ impl Alerts {
                 Ok(Some(n)) => due.push(n),
                 Ok(None) => {}
                 Err(()) => {
-                    // Not recorded: retried next time (the account is not marked as seen).
+                    // Retried next time (the account is not marked as seen).
                     let id = accounts
                         .iter()
                         .map(|a| &a.id)
@@ -187,16 +197,18 @@ impl Alerts {
     }
 
     /// Record `ev`'s keys, then show it when one of them is new (and no key near it was
-    /// recorded). `Err` when the keys could not be recorded (nothing shown; logged).
+    /// recorded). `Err` when it is to be tried again: the keys could not be recorded (nothing
+    /// shown; logged), or it is too soon after another one ([`Near::Sent`]).
     async fn fire(&self, ev: &Event, now: OffsetDateTime) -> Result<Option<Notification>, ()> {
         let (keys, near) = (ev.keys.clone(), ev.near.clone());
         let ts = now.unix_timestamp();
         // Recorded before anything is shown; only a key new to the table fires.
-        let fresh = self
+        match self
             .store
             .exec(move |conn| {
                 let tx = conn.transaction()?;
                 let mut near_hit = false;
+                let later = matches!(near, Some(Near::Sent(..)));
                 match near {
                     Some(Near::Time(prefix, at)) => {
                         let mut st = tx.prepare(
@@ -220,7 +232,7 @@ impl Alerts {
                     None => {}
                 }
                 if near_hit {
-                    return Ok(false);
+                    return Ok(if later { Fresh::Later } else { Fresh::No });
                 }
                 let mut fresh = false;
                 for k in &keys {
@@ -230,18 +242,17 @@ impl Alerts {
                     )? == 1;
                 }
                 tx.commit()?;
-                Ok(fresh)
+                Ok(if fresh { Fresh::Yes } else { Fresh::No })
             })
-            .await;
-        let fresh = match fresh {
-            Ok(f) => f,
+            .await
+        {
+            Ok(Fresh::Yes) => {}
+            Ok(Fresh::No) => return Ok(None),
+            Ok(Fresh::Later) => return Err(()),
             Err(e) => {
                 tracing::warn!(subject = %ev.subject, error = %format!("{e:#}"), "could not record alert");
                 return Err(());
             }
-        };
-        if !fresh {
-            return Ok(None);
         }
         let n = Notification {
             message: ev.message.clone(),
@@ -637,6 +648,12 @@ mod tests {
         let after = later + Duration::minutes(5);
         a.evaluate(&ready(after), after).await;
         assert!(a.evaluate(&held(Some(after)), after).await.is_empty());
+        // One that stays is not lost: it is said when the day is over, and once.
+        for (hours, fired) in [(1, 0), (23, 0), (24, 1), (25, 0), (60, 0)] {
+            let at = later + Duration::hours(hours);
+            let got = a.evaluate(&held(Some(after)), at).await.len();
+            assert_eq!(got, fired, "{hours} h after the alert");
+        }
     }
 
     #[tokio::test]

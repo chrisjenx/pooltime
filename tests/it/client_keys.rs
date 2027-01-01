@@ -238,6 +238,9 @@ async fn a_key_reports_its_part_of_the_subscriptions() {
         .await
         .unwrap();
     let v = r.listed().await;
+    let oldest = time::OffsetDateTime::from_unix_timestamp(now - 120).unwrap();
+    let format = &time::format_description::well_known::Rfc3339;
+    assert_eq!(v["recorded_since"], oldest.format(format).unwrap());
     for window in ["last_24h", "last_7d", "last_30d"] {
         let (ci, idle) = (&v["keys"][0][window], &v["keys"][1][window]);
         assert_eq!(ci["est_subs"], 0.1, "{window}: {v}");

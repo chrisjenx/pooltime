@@ -322,12 +322,19 @@ const tests = {
     const ago = (days) => new Date(Date.now() - days * 864e5).toISOString();
     const use = { requests: 9, errors: 0, tokens: 900, sessions: 1, est_subs: 0.1 };
     const key = { name: 'ci', client: 'key:ci', created_at: ago(90), last_used: ago(0), last_24h: use, last_7d: use, last_30d: { ...use, est_subs: 0.6 } };
-    const text = async (recorded_since) => (await open({ [STATUS]: status(), 'GET /api/v1/keys': { keys: [key], pool: { accounts: 1 }, recorded_since } }, { hash: '#keys' })).text();
+    const text = async (recorded_since) => (await open({ [STATUS]: status(), 'GET /api/v1/keys': { keys: [key], pool: { accounts: 1, last_7d: { est_subs: 0.5 } }, recorded_since } }, { hash: '#keys' })).text();
     assert.match(await text(ago(60)), /14% a week on average/);
     assert.match(await text(ago(21)), /20% a week on average/);
     assert.doesNotMatch(await text(ago(10)), /a week on average/, 'too short for an average');
+    const older = /No request from before the last 3 days is recorded/;
     assert.match(await text(ago(60)), /last 7 days · 1 session/);
-    assert.match(await text(ago(3)), /last 3 days, as far back as requests are kept/);
+    assert.doesNotMatch(await text(ago(60)), older);
+    assert.match(await text(ago(3)), /last 3 days, nothing older is recorded/);
+    assert.match(await text(ago(3)), older, 'beside what the whole pool used in 7 days');
+    // A new pool's first request comes a little after its first key.
+    Object.assign(key, { created_at: ago(3.01) });
+    assert.match(await text(ago(3)), /its first 3 days · 1 session/);
+    assert.doesNotMatch(await text(ago(3)), older);
   },
 
   async 'an account that cannot be used shows no usage in any view'() {
