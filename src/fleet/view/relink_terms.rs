@@ -95,7 +95,7 @@ fn both(rows: u16, cols: u16, reads: &[&str]) -> Both {
     b
 }
 
-/// What Claude Code 2.1.354 sent, recorded with the terminal's questions answered as the named
+/// What Claude Code 2.1.354 (the questions: 2.1.358) sent, recorded with the terminal's questions answered as the named
 /// terminal does: a line `size ROWS COLS`, and then one for each frame; `mark` where the links
 /// are looked at before a key is pressed.
 fn recorded(name: &str) -> Vec<String> {
@@ -284,24 +284,115 @@ fn a_question_keeps_its_links_as_keys_are_pressed() {
 /// has a link rather than one to a wrong file.
 #[test]
 fn a_question_taller_than_the_screen_has_links() {
-    let mail = format!("{SHOTS}fee-check-email.png");
-    let whole = link(&[&mail[..95], &mail[95..]], &mail);
-    let got = play("question-tall").into_iter().map(|links| {
-        let mail = ours(links)
-            .into_iter()
-            .filter(|l| l.1.ends_with("email.png"));
-        mail.collect::<Vec<_>>()
-    });
-    let got: Vec<Vec<Linked>> = got.collect();
-    assert_eq!(
-        got,
-        [
-            vec![whole.clone()],
-            vec![whole.clone()],
-            vec![whole],
-            vec![]
-        ]
-    );
+    let files = ["fee-check-email.png", "after.png", "before.png"].map(|n| format!("{SHOTS}{n}"));
+    let [mail, ..] = &files;
+    let whole = link(&[&mail[..95], &mail[95..]], mail);
+    let mut got = Vec::new();
+    for links in play("question-tall") {
+        let links = ours(links);
+        for (_, url) in &links {
+            let right = files.iter().any(|f| url.ends_with(f.as_str()));
+            assert!(right || url.ends_with("docs/notes.md?line=12#L12"), "{url}");
+        }
+        got.push(links.contains(&whole));
+    }
+    assert_eq!(got, [true, true, true, false]);
+}
+
+/// Any rows of a question alone on the screen: a link is to one of its files, or there is none.
+#[test]
+fn part_of_a_question_has_no_link_to_a_wrong_file() {
+    let lines = recorded("question-keys");
+    let mut b = Both::new(40, 96);
+    for l in lines[1..].iter().take_while(|l| *l != "mark") {
+        b.read(l.as_bytes(), &|| format!("{l:?}"));
+    }
+    let picture = b.plain.picture();
+    let text = |r: usize| -> String { picture.rows[r].iter().map(|c| c.text.as_str()).collect() };
+    let rows: Vec<String> = (0..40).map(text).collect();
+    let files = ["fee-check-email.png", "after.png", "before.png"];
+    let mut linked = 0;
+    for height in 3..16 {
+        for top in 0..40 - height {
+            let part: Vec<&str> = rows[top..top + height]
+                .iter()
+                .map(|r| r.trim_end())
+                .collect();
+            // The rest of a path whose start is off the top is no link; what is one is whole.
+            let t = both(
+                height as u16,
+                96,
+                &[&format!("\x1b[2J\x1b[H{}", part.join("\r\n"))],
+            );
+            for (_, url) in ours(t.linked.texts()) {
+                let right = files.iter().any(|f| url.ends_with(&format!("{SHOTS}{f}")));
+                let notes = url.ends_with("/Users/me/app/docs/notes.md?line=12#L12");
+                assert!(right || notes, "{url} in {part:#?}");
+                linked += usize::from(right);
+            }
+        }
+    }
+    assert!(linked > 100, "{linked}");
+}
+
+/// A menu that an answer quotes makes no question of the text around it.
+#[test]
+fn a_menu_in_an_answer_is_no_question() {
+    let folder = format!("/Users/me/git/app/docs/{}", "d".repeat(40));
+    let readme = vec![link(&["README.md"], "/Users/me/app/README.md")];
+    let menu = "  ❯ 1. Yes\r\n    2. No";
+    let end = format!("{}\r\n❯ ", "─".repeat(folder.len() + 4));
+    for (top, between) in [
+        ("  text before", "\r\n⏺ Another answer. The menu:\r\n"),
+        ("❯ go", "\r\n⏺ Another answer. The menu:\r\n"),
+        ("  text before", "\r\n"),
+    ] {
+        let screen = format!(
+            "{top}\r\n\r\n  {folder}\r\n  README.md is new\r\n{between}\r\n{menu}\r\n\r\n{end}"
+        );
+        let b = both(16, folder.len() as u16 + 4, &[&screen]);
+        assert_eq!(b.linked.texts(), readme, "{top:?} {between:?}");
+    }
+    // Broken at the very edge, as an answer's text is.
+    let (a, rest) = (&folder[..], "name.png");
+    let whole = vec![link(&[a, rest], &format!("{folder}{rest}"))];
+    let screen = format!("  text\r\n\r\n  {a}\r\n  {rest} ok\r\n\r\n{menu}\r\n\r\n{end}");
+    let b = both(12, folder.len() as u16 + 2, &[&screen]);
+    assert_eq!(b.linked.texts(), whole);
+    // The user's message, with the menu pasted into it.
+    let screen = format!("❯ {a}\r\n  {rest} ok\r\n{menu}\r\n\r\n{end}");
+    let b = both(12, folder.len() as u16 + 3, &[&screen]);
+    assert_eq!(b.linked.texts(), whole);
+}
+
+/// A Markdown link drawn as it was written: its name is a link only where that is the same file.
+#[test]
+fn the_name_of_a_link_is_no_other_file() {
+    let here = |t: &str| link(&[t], &format!("/Users/me/app/{t}"));
+    let there = || link(&["/Users/me/a/mail.png"], "/Users/me/a/mail.png");
+    for (text, want) in [
+        ("[mail.png](/Users/me/a/mail.png)", vec![there()]),
+        ("[`mail.png`](/Users/me/a/mail.png)", vec![there()]),
+        ("[the mail.png file](/Users/me/a/mail.png)", vec![there()]),
+        ("[mail.png](https://example.com/mail.png)", vec![]),
+        ("[notes.md](docs/notes.md#L12)", vec![]),
+        (
+            "[docs/a.md](docs/a.md)",
+            vec![here("docs/a.md"), here("docs/a.md")],
+        ),
+        ("[docs/a.md](docs/a.md#L12)", vec![here("docs/a.md")]),
+        ("[docs/a.md](#top)", vec![here("docs/a.md")]),
+        (
+            "[docs/a.md] (see docs/b.md)",
+            vec![here("docs/a.md"), here("docs/b.md")],
+        ),
+        (
+            "[x] docs/a.md, [y](docs/b.md)",
+            vec![here("docs/a.md"), here("docs/b.md")],
+        ),
+    ] {
+        assert_eq!(both(4, 90, &[text]).linked.texts(), want, "{text}");
+    }
 }
 
 /// A question's text stands there as it was written, Markdown and all: a list's item goes on at
