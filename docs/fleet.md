@@ -106,7 +106,7 @@ pool's host).
   encoding can reach anything else. On loopback the relay adds well under a millisecond per
   request.
 - **Who may use it.** The server route takes machine tokens (views and admins are refused) and
-  [client keys](remote-access.md#client-keys-for-ci), for Claude Code outside the fleet:
+  [client keys](remote-access.md#client-keys-for-ci-and-scripts), for programs outside the fleet:
   those reach `/v1/*` and the probe, not `/health`, and their answers don't name the account.
   The relay itself checks no key: it passes on the key Claude Code sends (`ANTHROPIC_AUTH_TOKEN`:
   the machine's own pool key from `agent join`, or the pool's `proxy_key` that `agent setup`
