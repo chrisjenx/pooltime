@@ -1271,8 +1271,8 @@
       const draft = "keys:new";
       const top = h("div", { class: "panel" },
         h("h2", { text: "Client keys" }),
-        h("p", { class: "section-note", text: "A client key lets Claude Code outside the fleet (in a CI job, say) use this pool. " +
-          "Anthropic refuses requests that don't come from Claude Code with a 429. The key can only run requests: it cannot manage the pool or see accounts. A key is shown once, when it is added. Lost it? Remove it and add a new one." }),
+        h("p", { class: "section-note", text: "A client key lets something outside the fleet (a CI job, a script) send requests through this pool. " +
+          "It can only run requests: it cannot manage the pool or see accounts. A key is shown once, when it is added. Lost it? Remove it and add a new one." }),
         h("form", { class: "inline", onsubmit: (ev) => { ev.preventDefault(); addKey(); } },
           h("input", { placeholder: "name, e.g. ci-app", value: ui.drafts[draft] ?? "", "aria-label": "name of the new key",
             autocomplete: "off", spellcheck: "false", maxlength: 64, oninput: (ev) => { ui.drafts[draft] = ev.target.value; } }),
