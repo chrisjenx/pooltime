@@ -888,6 +888,7 @@ impl Registry {
         let is_theirs = for_owner && self.paused.contains(&info.session_id);
         let tag = self.automated(&info.session_id);
         info.automated = tag.filter(|_| !is_theirs).cloned();
+        info.handed_over = is_theirs && tag.is_some();
         info.job = self.jobs.get(&info.session_id).cloned();
         let told = self.news.get(&info.session_id);
         info.news = told.filter(|_| tag.is_none()).and_then(Told::shown);

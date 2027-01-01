@@ -1453,8 +1453,8 @@ async fn see_to_all(state: &Arc<FleetState>) {
     }
 }
 
-/// Tell the registry which sessions are of assistants that are paused: what those ask stands among what
-/// waits for the owner, and is pushed.
+/// Tell the registry which sessions are of assistants that are paused, or off and about to let go of them:
+/// what those ask stands among what waits for the owner, and is pushed.
 pub(super) async fn note_paused(state: &FleetState) {
     /// What was read first never takes the place of what was read after it.
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -1465,7 +1465,8 @@ pub(super) async fn note_paused(state: &FleetState) {
     let read = with(state, |l| {
         let mut out = HashSet::new();
         for (head, about) in l.all()? {
-            if about.running != Running::Paused {
+            let frees = about.setup.as_ref().is_some_and(|s| s.frees);
+            if about.running != Running::Paused && !frees {
                 continue;
             }
             // One that can't be read keeps no other from being seen.

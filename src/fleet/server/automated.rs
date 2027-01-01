@@ -267,8 +267,10 @@ impl Sweeper {
             tracing::warn!("no automated session is removed: an assistant's list can't be read");
             return;
         };
-        let ids = self.ready.keys().filter(|id| !kept.contains(*id));
-        let ids: Vec<String> = ids.cloned().collect();
+        // Their time starts once nothing keeps them, as when a paused assistant goes on: it looks at
+        // what they did first.
+        self.ready.retain(|id, _| !kept.contains(id));
+        let ids: Vec<String> = self.ready.keys().cloned().collect();
         for id in ids {
             // As it is now: the removals before it took a while.
             let row = state.snapshot().sessions.into_iter().find_map(|s| {

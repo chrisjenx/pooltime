@@ -225,6 +225,8 @@ struct Seen {
     /// session goes busy and kept while it stays busy or waits for input, so a peer message
     /// landing mid-turn does not change whose turn it is.
     peer_turn: bool,
+    /// Another session answered for it: it was tagged automated.
+    automated: bool,
     /// The flag it shows, last, after a shell's that the agent's own covers: that one shows again
     /// once the agent's is settled. Empty without a flag.
     flags: Vec<Known>,
@@ -271,7 +273,16 @@ impl Detector {
         self.boards_away.clear();
         for s in &snap.sessions {
             let known_machine = self.machines.contains_key(&s.machine);
-            let before = self.known.get(&s.info.session_id).cloned();
+            let mut before = self.known.get(&s.info.session_id).cloned();
+            // Its assistant was to answer it until now: nothing of what it waits for was told.
+            if let Some(b) = before
+                .as_mut()
+                .filter(|b| b.automated && s.info.handed_over)
+            {
+                (b.waiting, b.own, b.guessed) = (false, false, false);
+                (b.question, b.board, b.blocks) = (None, None, None);
+                b.flags.clear();
+            }
             let before = before.as_ref();
             let had = before.and_then(|b| b.board.as_ref());
             let on_board = on_board(s);
@@ -444,6 +455,7 @@ impl Detector {
                 baseline,
                 busy,
                 peer_turn,
+                automated: s.info.automated.is_some(),
                 flags,
                 blocks,
                 at: now,
@@ -1432,6 +1444,30 @@ mod tests {
             events(&d.next(&mine(SessionState::Blocked), now)),
             [("a", PushEvent::NeedsInput)]
         );
+    }
+
+    /// One that waits when its assistant is paused was for that to answer until then.
+    #[test]
+    fn what_waits_when_its_assistant_is_paused_is_news() {
+        let now = Instant::now();
+        for flag in [false, true] {
+            let waits = match flag {
+                true => blocked(flagged(sess("a", SessionState::Working), "Plug it in", 1)),
+                false => sess("a", SessionState::Blocked),
+            };
+            let mut tagged = waits.clone();
+            tagged.info.automated = Some(Default::default());
+            let mut theirs = waits;
+            theirs.info.handed_over = true;
+            let mut d = Detector::default();
+            d.next(&snap(vec![sess("a", SessionState::Working)]), now);
+            for _ in 0..2 {
+                assert!(d.next(&snap(vec![tagged.clone()]), now).is_empty());
+                let told = d.next(&snap(vec![theirs.clone()]), now);
+                assert_eq!(events(&told), [("a", PushEvent::NeedsInput)], "{flag}");
+                assert!(d.next(&snap(vec![theirs.clone()]), now).is_empty(), "once");
+            }
+        }
     }
 
     #[test]

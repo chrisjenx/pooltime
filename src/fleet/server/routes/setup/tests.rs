@@ -711,15 +711,18 @@ async fn the_sessions_of_a_paused_assistant_are_not_swept_away() {
     report(&rig.state, "mini", MachineLocation::Remote, done);
     rig.state.tag_by_owner(&worker, true).unwrap();
     let removes = |c: &Command| matches!(c, Command::RemoveFinished { .. });
-    // Seen as finished, then long after it.
-    let day = 24 * 3600 * 1000;
-    for (to, goes) in [("paused", false), ("on", true)] {
+    // Once it goes on its time starts anew: the assistant looks at what it did first.
+    let hour = 3600 * 1000;
+    let mut sweeper = Sweeper::new(Duration::from_secs(1));
+    for (to, at, goes) in [
+        ("paused", 0, false),
+        ("paused", 24, false),
+        ("on", 25, false),
+        ("on", 26, true),
+    ] {
         rig.turn(&id, to).await;
-        let mut sweeper = Sweeper::new(Duration::from_secs(1));
-        for at in [now_ms(), now_ms() + day] {
-            sweeper.sweep(&rig.state, at).await;
-        }
-        assert_eq!(rig.seen().iter().any(removes), goes, "{to}");
+        sweeper.sweep(&rig.state, now_ms() + at * hour).await;
+        assert_eq!(rig.seen().iter().any(removes), goes, "{to}, {at} h");
     }
 }
 
@@ -776,7 +779,23 @@ async fn a_session_of_a_paused_assistant_that_asks_is_its_owners() {
         assert_eq!(tagged(), !is_theirs, "{to}: it asks");
         assert_eq!(pushed(), usize::from(is_theirs), "{to}: it asks");
         assert_eq!(in_short().await["sessions"], json!([worker]), "{to}");
+        // It may do no more than before: the tag still counts for what automated sessions may not.
+        for (tool, args) in [
+            (
+                "fleet_needs_you",
+                json!({"session": worker, "what": "Look at this"}),
+            ),
+            ("fleet_move", json!({"session": worker, "to": "@local"})),
+        ] {
+            let no = rig.tool(&worker, false, tool, args).await.unwrap_err();
+            assert!(no.contains("automated"), "{to}, {tool}: {no}");
+        }
     }
+    // It asked before that: until then the assistant was to answer.
+    rig.turn(&id, "paused").await;
+    assert_eq!((tagged(), pushed()), (false, 1));
+    rig.turn(&id, "on").await;
+    assert_eq!((tagged(), pushed()), (true, 0));
     assert_eq!(in_short().await["asks"]["open"], 0);
     let ask = json!({"text": "Which first?", "options": [{"label": "The coupon"}, {"label": "The cart"}], "pick": 1, "why": "it loses money", "kind": "order", "areas": {}});
     rig.tool(&s, false, "list_ask", ask).await.unwrap();
@@ -784,6 +803,7 @@ async fn a_session_of_a_paused_assistant_that_asks_is_its_owners() {
     assert_eq!(in_short().await["asks"], asks);
     rig.turn(&id, "off").await;
     assert!(!tagged());
+    assert_eq!(pushed(), 0, "theirs as by their own hand");
     assert_eq!(in_short().await.get("sessions"), None);
 }
 
