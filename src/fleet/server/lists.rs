@@ -17,6 +17,7 @@ pub(super) use checks::runs_on;
 pub use heard::{Deed, Pressed, Speaker, Told};
 pub(super) use lives::{asks, listed, standing, Known};
 pub(super) use news::{assistants, at_work, is_ours};
+pub(super) use pictures::IN_ALL as PICTURES_IN_ALL;
 pub use takeover::{TakenOver, Wish};
 
 use std::collections::BTreeMap;
@@ -389,7 +390,6 @@ impl ListStore {
                 0 => u64::MAX,
                 days => u64::from(days) * DAY,
             };
-            pictures::sweep(&tx, &id, &list, now)?;
             let gone = list.forget(now, keep, KEEP_MESSAGES);
             let gone = [
                 (REQUEST, gone.requests),
@@ -634,6 +634,56 @@ mod tests {
         assert!(!in_file(&db, "Paint the shed green"), "still in the file");
         assert!(matches!(s.read(&id), Err(ListError::Unknown)));
         assert!(matches!(s.delete(&id), Err(ListError::Unknown)));
+    }
+
+    /// The copies of pictures go with their question, and are never more than there is room for: those of a
+    /// question that is over make room, never those of one that waits.
+    #[test]
+    fn a_questions_pictures_have_an_end_and_a_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("fleet.db");
+        let s = store(&db, &[]);
+        let id = s.make("claude", "o/shop", "Shop", 1).unwrap().id;
+        let set = |n: u64, ended: serde_json::Value| {
+            let mut q = serde_json::json!({"text": "This one?", "kind": "look", "at": 1});
+            q.as_object_mut()
+                .unwrap()
+                .extend(ended.as_object().unwrap().clone());
+            let q: Question = serde_json::from_value(q).unwrap();
+            let add = |_: &mut Head, l: &mut Whole| {
+                l.questions.insert(n, q);
+                Ok(())
+            };
+            s.change(&id, ("assistant", "asked"), 5, add).unwrap();
+        };
+        let open = || serde_json::json!({});
+        let keep = |n: u64, text: &str| {
+            let all = [(1, text.as_bytes().to_vec())];
+            s.keep_pictures(&id, n, &all, 30).unwrap()
+        };
+        let has = |n: u64| s.picture(&id, n, 1).unwrap().is_some();
+        (1..=4).for_each(|n| set(n, open()));
+        assert!(keep(1, "ten bytes1") && keep(2, "ten bytes2") && keep(3, "ten bytes3"));
+        assert_eq!(s.picture(&id, 1, 1).unwrap().unwrap(), b"ten bytes1");
+        assert_eq!(s.picture(&id, 1, 2).unwrap(), None);
+        // All of them wait: there is no room, and nothing of theirs goes.
+        assert!(!keep(4, "ten bytes4"));
+        assert_eq!([1, 2, 3, 4].map(has), [true, true, true, false]);
+        // One that is over makes room, the one that has been the longest.
+        set(3, serde_json::json!({"settled_at": 7, "settled": "over"}));
+        let answer = serde_json::json!({"picked": 1, "at": 2, "source": "pressed"});
+        set(1, serde_json::json!({"answer": answer, "taken_at": 6}));
+        assert!(keep(4, "ten bytes4"));
+        assert_eq!([1, 2, 3, 4].map(has), [false, true, true, true]);
+        // No question, no copy.
+        assert!(s.keep_pictures(&id, 9, &[(1, vec![1])], 90).unwrap() && !has(9));
+        // They go with their question, and with the list.
+        let keep_answers = KEEP_MESSAGES;
+        s.sweep(7 + keep_answers).unwrap();
+        assert_eq!([2, 3, 4].map(has), [true, false, true]);
+        assert!(in_file(&db, "ten bytes2") && !in_file(&db, "ten bytes3"));
+        s.delete(&id).unwrap();
+        assert!(!has(2) && !in_file(&db, "ten bytes2"));
     }
 
     #[test]

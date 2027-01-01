@@ -15,7 +15,7 @@ use crate::fleet::list::work::number;
 use crate::fleet::list::Picture;
 use crate::fleet::looks::is_picture;
 use crate::fleet::proto::{FleetSession, Snapshot};
-use crate::fleet::server::lists::ListStore;
+use crate::fleet::server::lists::{ListStore, PICTURES_IN_ALL};
 
 /// The largest picture that is copied: what a machine sends in one part.
 const LARGEST: u64 = crate::fleet::agent::files::MAX_SPAN;
@@ -81,7 +81,7 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
         };
         let got = futures_util::future::join_all(pictures.iter().map(one)).await;
         let (mut kept, mut room) = (Vec::new(), TOGETHER);
-        let (mut missing, mut only_there) = (String::new(), String::new());
+        let [mut missing, mut only_there, mut no_room] = [const { String::new() }; 3];
         for (at, (p, got)) in pictures.iter().zip(got).enumerate() {
             match got {
                 Got::Copy(b) if b.len() <= room => {
@@ -98,12 +98,19 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
             }
         }
         if !kept.is_empty() {
-            let keep = move |l: &ListStore| l.keep_pictures(&list, n, &kept);
-            if let Err(e) = with(&state, keep).await {
+            let its: Vec<usize> = kept.iter().map(|(at, _)| *at).collect();
+            let keep = move |l: &ListStore| l.keep_pictures(&list, n, &kept, PICTURES_IN_ALL);
+            let done = with(&state, keep).await;
+            if let Err(e) = &done {
                 tracing::warn!(
                     why = e.message(),
                     "the pictures of a question were not copied"
                 );
+            }
+            if !matches!(done, Ok(true)) {
+                for at in its {
+                    let _ = write!(no_room, "\n- {}", pictures[at - 1].path);
+                }
             }
         }
         let mut said = String::new();
@@ -114,13 +121,18 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
                  (list_settle) and ask it again.{missing}"
             );
         }
+        let stay = "so your user sees these only as long as their files stay where they are";
         if !only_there.is_empty() {
+            let (one, all) = (LARGEST >> 20, TOGETHER >> 20);
             let _ = write!(
                 said,
-                "\n\nToo large to be copied ({} MB each, {} MB together), so your user sees these only as long as \
-                 the files stay where they are:{only_there}",
-                LARGEST >> 20,
-                TOGETHER >> 20
+                "\n\nToo large to be copied ({one} MB each, {all} MB together), {stay}:{only_there}"
+            );
+        }
+        if !no_room.is_empty() {
+            let _ = write!(
+                said,
+                "\n\nThe fleet server has no room for more copies, {stay}:{no_room}"
             );
         }
         said
