@@ -58,10 +58,15 @@ data class Board(
     val manages: List<String> = emptyList(),
     /** The open dialogs of other sessions its questions stand for. */
     val covers: List<Cover> = emptyList(),
+    /** The sessions that asked in their text what its questions stand for, by any id they go by. */
+    val texts: List<String> = emptyList(),
 ) {
     /** The dialog that [q] is a question of; null when the board names none, or several, of its asker. */
     fun dialogOf(q: BoardQuestion): String? =
         q.from?.session?.ifBlank { null }?.let { s -> covers.filter { it.session == s }.map { it.dialog }.distinct().singleOrNull() }
+
+    /** What [q] is known by whatever number the board gives it: its dialog, or the session that asks it in its text and when; null for any other. */
+    fun waitOf(q: BoardQuestion): String? = dialogOf(q) ?: q.at?.let { at -> q.from?.session?.takeIf { it in texts }?.let { "$it@$at" } }
 
     /** The questions that stand here for [dialog], answered ones too. */
     fun questionsOf(dialog: String): List<BoardQuestion> = questions.filter { (it.open || it.kept) && dialogOf(it) == dialog }
@@ -69,12 +74,14 @@ data class Board(
     /**
      * Whether [q] is what [ref] answers. A dialog's question is known by its words there, whatever
      * number the board gives it. While the board names no dialog for it, it has to be the same in all.
+     * One that a session asked in its text is known by its words and when it was asked.
      */
     fun same(ref: BoardRef, q: BoardQuestion): Boolean =
-        if (ref.dialog == null) ref.sameAs(q) else q.text == ref.asked && (dialogOf(q)?.let { it == ref.dialog } ?: (ref.sameAs(q) && q.from?.session == ref.asker))
+        if (ref.after != null) dialogOf(q) == null && q.from?.session == ref.asker && q.text == ref.asked && q.at == ref.at && (q.at != null || q.id == ref.question)
+        else if (ref.dialog == null) ref.sameAs(q) else q.text == ref.asked && (dialogOf(q)?.let { it == ref.dialog } ?: (ref.sameAs(q) && q.from?.session == ref.asker))
 
-    /** The open question that [ref] answers, or that stands in its place under the same id; one of a dialog has no such place. */
-    fun find(ref: BoardRef): BoardQuestion? = if (ref.dialog == null) open(ref.question) else questions.firstOrNull { it.open && same(ref, it) }
+    /** The open question that [ref] answers, or that stands in its place under the same id; one that goes straight to its asker has no such place. */
+    fun find(ref: BoardRef): BoardQuestion? = if (!ref.straight) open(ref.question) else questions.firstOrNull { it.open && same(ref, it) }
 
     /** Question [id], or null when it isn't open here. */
     fun open(id: String): BoardQuestion? = questions.firstOrNull { it.id == id && it.open }
@@ -99,7 +106,13 @@ fun BoardRef.sawAll(q: BoardQuestion): Boolean = look == null || look == q.look
 fun BoardRef.fits(q: BoardQuestion): Boolean =
     // Into a dialog go the label or the words, not the board's reply.
     if (dialog != null) shown == q.shown && q.plain
+    // Nor does what the board would be told go to a session that asked in its text.
+    else if (after != null) offers(q)
+    // They saw what it says, whatever else the board would have said for it.
+    else if (seen) sameAs(q) && offers(q)
     else sameAs(q) && if (option != null) q.options.any { it.label == option && q.reply(it) == send } else q.reply(words.orEmpty()) == send
+
+private fun BoardRef.offers(q: BoardQuestion): Boolean = option == null || q.options.any { it.label == option }
 
 /** A dialog of [session] that the board stands for, by the id of its call. */
 data class Cover(val session: String, val dialog: String)
@@ -238,7 +251,10 @@ fun parseBoard(text: String): Board {
         val c = e as? JsonObject ?: return@mapNotNull null
         Cover(c.text("session")?.ifBlank { null } ?: return@mapNotNull null, c.text("dialog")?.ifBlank { null } ?: return@mapNotNull null)
     }
-    return Board(top.text("title").orEmpty().trim(), questions, unread, manages, covers)
+    val texts = top.list("covers").mapNotNull { e ->
+        (e as? JsonObject)?.takeIf { !it.text("needs").isNullOrBlank() }?.text("session")?.ifBlank { null }
+    }
+    return Board(top.text("title").orEmpty().trim(), questions, unread, manages, covers, texts)
 }
 
 private fun question(o: JsonObject): BoardQuestion? = BoardQuestion(

@@ -364,7 +364,7 @@ pub struct Machine {
     pub fleet: PathBuf,
     pub log: PathBuf,
     pub cli: ClaudeCli,
-    cfg: AgentConfig,
+    pub cfg: AgentConfig,
     running: Option<Running>,
 }
 

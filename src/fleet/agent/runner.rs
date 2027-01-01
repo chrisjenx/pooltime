@@ -3652,6 +3652,7 @@ async fn execute(
         Command::Dispatch { .. }
             | Command::Reply { .. }
             | Command::Answer { .. }
+            | Command::ReplyAfter { .. }
             | Command::CloseDialog { .. }
             | Command::AnswerPrompt { .. }
             | Command::SetModel { .. }
@@ -3661,6 +3662,7 @@ async fn execute(
             | Command::Rewind { dry_run: false, .. }
             | Command::FetchUpload { .. }
             | Command::RunCheck { .. }
+            | Command::ReadScript { .. }
     );
     // A file create or read: too small to move off this thread.
     let claim = if once {
@@ -4570,6 +4572,34 @@ async fn handle(
                 ..r
             })
         }
+        Command::ReplyAfter {
+            session_id,
+            after,
+            answer,
+            send_id,
+            tried_ms_ago,
+        } => {
+            let following = super::replies::Following {
+                cli,
+                dialogs: profiles.dialogs(),
+                prompts: profiles.prompts(),
+                session: session_id,
+                after,
+                answer,
+            };
+            let r = following
+                .deliver(&state_dir(cfg), send_id, *tried_ms_ago)
+                .await;
+            tracing::info!(
+                session = %session_id,
+                outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },
+                "answer to a message"
+            );
+            Ok(CommandResult {
+                session_id: Some(session_id.clone()),
+                ..r
+            })
+        }
         Command::CloseDialog {
             session_id,
             dialog,
@@ -4812,6 +4842,14 @@ async fn handle(
             check: Some(super::checks::run(cfg, profiles, command).await?),
             ..Default::default()
         }),
+        Command::ReadScript { .. } => {
+            let work = model_run::work_dir(&state_dir(cfg));
+            Ok(CommandResult {
+                ok: true,
+                read: Some(super::reads::read(profiles, &work, command).await?),
+                ..Default::default()
+            })
+        }
         Command::Pulls {
             project,
             links,
@@ -4918,6 +4956,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::ReplyAfter { session_id, .. }
         | Command::CloseDialog { session_id, .. }
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }
@@ -4949,6 +4988,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Pulls { .. }
         | Command::Scan { .. }
         | Command::RunCheck { .. }
+        | Command::ReadScript { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
@@ -4971,6 +5011,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::ReplyAfter { session_id, .. }
         | Command::CloseDialog { session_id, .. }
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }
@@ -5002,6 +5043,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Pulls { .. }
         | Command::Scan { .. }
         | Command::RunCheck { .. }
+        | Command::ReadScript { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
         | Command::PeerDeliver { .. }
@@ -5025,6 +5067,7 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::ListFiles { .. }
             | Command::Pulls { .. }
             | Command::Scan { .. }
+            | Command::ReadScript { .. }
             | Command::RewindPoints { .. }
             | Command::Rewind { dry_run: true, .. }
             | Command::OpenTunnel { .. }
@@ -5054,6 +5097,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::SetOrder { .. } => "set_order",
         Command::Reply { .. } => "reply",
         Command::Answer { .. } => "answer",
+        Command::ReplyAfter { .. } => "reply_after",
         Command::CloseDialog { .. } => "close_dialog",
         Command::Prompts { .. } => "prompts",
         Command::AnswerPrompt { .. } => "answer_prompt",
@@ -5070,6 +5114,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::ListFiles { .. } => "list_files",
         Command::Pulls { .. } => "pulls",
         Command::RunCheck { .. } => "run_check",
+        Command::ReadScript { .. } => "read_script",
         Command::Rewind { .. } => "rewind",
         Command::RewindPoints { .. } => "rewind_points",
         Command::OpenTunnel { .. } => "open_tunnel",
@@ -5114,6 +5159,7 @@ fn target_of(command: &Command) -> &str {
         Command::Pulls { project, .. }
         | Command::Scan { project, .. }
         | Command::RunCheck { project, .. } => project,
+        Command::ReadScript { run, .. } => run,
         Command::FetchUpload { upload_id, .. } => upload_id,
         Command::MoveStart { session_id, .. }
         | Command::MoveUnpack { session_id, .. }
@@ -5132,6 +5178,7 @@ fn target_of(command: &Command) -> &str {
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
         | Command::Answer { session_id, .. }
+        | Command::ReplyAfter { session_id, .. }
         | Command::CloseDialog { session_id, .. }
         | Command::Prompts { session_id }
         | Command::AnswerPrompt { session_id, .. }

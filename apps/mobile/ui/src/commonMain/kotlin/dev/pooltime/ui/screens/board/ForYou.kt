@@ -178,6 +178,9 @@ fun rememberForYou(ui: BoardUi, vm: BoardViewModel, chatFocus: ComposerFocus, di
     // One that needs nothing was opened from the calm list: back there first.
     BackPress(enabled = dialog != null && forYou.past && forYou.tab == BoardTab.ForYou) { forYou.toDialog() }
     BackPress(enabled = ui.info != null && forYou.tab == BoardTab.ForYou && ui.asks.isEmpty() && ui.current != null && ui.current?.stand != Stand.Unsent) { vm.select(null) }
+    // What is shown finished has the question's place, and the pictures' too.
+    LaunchedEffect(ui.finished != null) { if (ui.finished != null) forYou.viewing = null }
+    BackPress(enabled = ui.finished != null && forYou.tab == BoardTab.ForYou) { vm.back() }
     return forYou
 }
 
@@ -186,12 +189,12 @@ internal fun questionKey(item: BoardItem?): String? = item?.let { "${it.id}@${it
 
 /** What the answers do, [putInChat] with the words of a question that is no longer asked. */
 @Composable
-fun rememberAnswerActions(vm: BoardViewModel, forYou: ForYou, haptics: Haptics, putInChat: (String) -> Unit): AnswerActions = AnswerActions(
+fun rememberAnswerActions(vm: BoardViewModel, forYou: ForYou, haptics: Haptics, onOpenSession: (String) -> Unit, putInChat: (String) -> Unit): AnswerActions = AnswerActions(
     onPick = { q, o ->
         if (vm.pick(q, o)) haptics.confirm()
     },
     onSay = { q, words ->
-        vm.say(q, words).also { if (it) haptics.confirm() }
+        vm.say(q, words).also { if (it) haptics.confirm() } || vm.ui.value.run { finished != null || finishing }
     },
     words = vm::words,
     onType = vm::type,
@@ -199,6 +202,13 @@ fun rememberAnswerActions(vm: BoardViewModel, forYou: ForYou, haptics: Haptics, 
         haptics.tap()
         vm.undo()
         forYou.showQuestions()
+    },
+    onSend = {
+        if (vm.send()) haptics.confirm()
+    },
+    onBack = {
+        haptics.tap()
+        vm.back()
     },
     onTakeBack = {
         haptics.tap()
@@ -217,6 +227,8 @@ fun rememberAnswerActions(vm: BoardViewModel, forYou: ForYou, haptics: Haptics, 
         forYou.showChat()
     },
     onDiscard = vm::discard,
+    onForget = vm::forget,
+    onOpenSession = onOpenSession,
 )
 
 /** Before the list was read for the first time. */
@@ -269,7 +281,7 @@ fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkH
 
 /** The question shown with its choices; [now] where the line that says who asks leads it. */
 @Composable
-private fun Question(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, item: BoardItem, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, typing: Boolean, answers: AnswerActions?, now: Long?, modifier: Modifier) = QuestionBody(
+private fun Question(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, item: BoardItem, links: LinkHandler, onOpenFile: (String) -> Unit, onOpenSession: (String) -> Unit, typing: Boolean, answers: AnswerActions?, now: Long?, modifier: Modifier) = ui.finished?.let { SaidBody(it, links, modifier, lead = now?.let { { AskerLine(ui, item, it, onOpenSession, room = 6.dp) } }) } ?: QuestionBody(
     ui, item, links, vm::picture, { forYou.viewing = it }, onOpenFile, forYou.reading, typing, modifier,
     lead = now?.let { { AskerLine(ui, item, it, onOpenSession, room = 6.dp) } },
     answers = answers?.let { a -> { q -> Choices(ui, item, q, a, forYou.focus, typing, forYou.reading, forYou.reading.pane) } },

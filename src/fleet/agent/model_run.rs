@@ -1,4 +1,4 @@
-//! The agent's own small model runs, for [`super::shell_waits`]: a `claude -p` without tools in the
+//! The agent's own small model runs, for [`super::shell_waits`] and [`super::reads`]: a `claude -p` without tools in the
 //! session's own Claude profile, started in a work folder named `pooltime-assistant` so the pool's
 //! usage by project shows them under that name.
 //!
@@ -46,6 +46,20 @@ const KEPT_SETTINGS: &[&str] = &[
     "forceLoginMethod",
     "forceLoginOrgUUID",
     "cleanupPeriodDays",
+];
+
+/// Those of [`KEPT_SETTINGS`] that change which model answers, or how.
+const PICKS: &[&str] = &[
+    "model",
+    "modelSettings",
+    "modelOverrides",
+    "availableModels",
+    "enforceAvailableModels",
+    "fallbackModel",
+    "maxEffortLevel",
+    "alwaysThinkingEnabled",
+    "fastMode",
+    "language",
 ];
 
 /// The tools whose permission rules name a path.
@@ -189,6 +203,23 @@ pub(super) struct RunSettings {
     /// arguments or be copied to a file. All but `PATH`, which is in `json`: Claude Code gives it
     /// to what it starts, while in the process it would pick which `claude` runs.
     env: Vec<(String, String)>,
+}
+
+impl RunSettings {
+    /// These without [`PICKS`] and without variables that pick a model, an effort or how it thinks.
+    fn without_picks(mut self) -> RunSettings {
+        if let Ok(Value::Object(mut all)) = serde_json::from_str(&self.json) {
+            all.retain(|k, _| !PICKS.contains(&k.as_str()));
+            self.json = Value::Object(all).to_string();
+        }
+        let picks = |k: &str| {
+            ["MODEL", "EFFORT", "THINKING"]
+                .iter()
+                .any(|p| k.contains(p))
+        };
+        self.env.retain(|(k, _)| !picks(k));
+        self
+    }
 }
 
 /// The [`RunSettings`] from the `settings.json` in `config_dir`: [`KEPT_SETTINGS`], `env`, and the
@@ -359,6 +390,30 @@ pub(super) async fn run_claude<T: DeserializeOwned>(
         .await
         .map_err(|e| anyhow!(failure(&format!("{e:#}"), &args)))?;
     parse_output(&out)
+}
+
+/// [`run_claude`] without what of the profile's settings picks another model or effort ([`PICKS`]): what it
+/// printed, whatever its status.
+pub(super) async fn run_as_told(
+    cli: &ClaudeCli,
+    work_dir: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> Result<String> {
+    let settings = ready(cli, work_dir).await?.without_picks();
+    let mut cli = cli.clone();
+    cli.env.extend(settings.env);
+    let mut args = args.to_vec();
+    let at = args
+        .iter()
+        .position(|a| a == "--settings")
+        .ok_or_else(|| anyhow!("a run without settings"))?;
+    args[at + 1] = settings.json;
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let ran = cli.run_capture(&refs, Some(work_dir), timeout).await;
+    Ok(ran
+        .map_err(|e| anyhow!(failure(&format!("{e:#}"), &args)))?
+        .stdout)
 }
 
 /// What to say of a failed run: the failure line names every argument (the prompt, so the

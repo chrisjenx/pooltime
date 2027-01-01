@@ -12,6 +12,7 @@ use super::super::app::App;
 use super::super::model::{needs_owner, plain, row_age, summary};
 use super::{Key, Row};
 use crate::fleet::list::closing::Closing;
+use crate::fleet::list::levels::{Area, Decision, Level};
 use crate::fleet::list::work::number;
 use crate::fleet::list::{About, Group, Request, Source, Whole};
 use crate::fleet::proto::{FleetSession, SessionState};
@@ -38,6 +39,21 @@ pub struct Read {
     pub whole: Whole,
     /// The sessions' own questions that the assistant closed, the oldest first.
     pub closed: Vec<Closing>,
+    /// The levels that the server offers for each area, with what the assistant does at each, in a
+    /// sentence and in a few words. None from a server that knows no levels.
+    pub offered: BTreeMap<Area, Vec<Offered>>,
+    /// What else holds in an area at every level, where there is something to say.
+    pub notes: BTreeMap<Area, String>,
+    /// How far its set-up is, for one that was set up.
+    pub setup: Option<super::setup::How>,
+}
+
+/// A level as the server offers it.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Offered {
+    pub level: Level,
+    pub does: String,
+    pub brief: String,
 }
 
 /// The answer of `GET /lists`. One that this version can't read hides no other.
@@ -86,6 +102,11 @@ impl Read {
             messages: numbered(&v["messages"], 'M').ok_or_else(newer)?,
             requests: numbered(&v["requests"], 'R').ok_or_else(newer)?,
             questions: numbered(&v["questions"], 'Q').ok_or_else(newer)?,
+            // A sort of change that this version doesn't know hides nothing else, and can't be
+            // answered here.
+            changes: known(&v["changes"], 'C'),
+            rules: numbered(&v["rules"], 'L').ok_or_else(newer)?,
+            decisions: numbered(&v["decisions"], 'D').ok_or_else(newer)?,
             ..Whole::default()
         };
         Ok(Read {
@@ -98,12 +119,20 @@ impl Read {
             whole,
             // An older server says nothing of them.
             closed: Vec::deserialize(&v["closed"]).unwrap_or_default(),
+            offered: offered(&v["areas"]).ok_or_else(newer)?,
+            notes: notes(&v["areas"]),
+            setup: super::setup::How::of(&v["setup"]),
         })
     }
 
     /// The project's name, as the page calls it.
     pub fn title(&self) -> String {
         plain(&self.whole.about.title)
+    }
+
+    /// What the assistant does in `area` at `level`, as the server says it.
+    pub fn does(&self, area: Area, level: Level) -> Option<&Offered> {
+        self.offered.get(&area)?.iter().find(|o| o.level == level)
     }
 
     /// The dialog of `session` that the assistant closed since `at`.
@@ -129,6 +158,31 @@ fn numbered<T: DeserializeOwned>(v: &Value, letter: char) -> Option<BTreeMap<u64
     };
     let one = |(k, v): (&String, &Value)| Some((number(letter, k).ok()?, T::deserialize(v).ok()?));
     all.iter().map(one).collect()
+}
+
+fn known<T: DeserializeOwned>(v: &Value, letter: char) -> BTreeMap<u64, T> {
+    let one = |(k, v): (&String, &Value)| Some((number(letter, k).ok()?, T::deserialize(v).ok()?));
+    let all = v.as_object().into_iter().flatten();
+    all.filter_map(one).collect()
+}
+
+fn offered(v: &Value) -> Option<BTreeMap<Area, Vec<Offered>>> {
+    #[derive(Deserialize)]
+    struct Its {
+        area: Area,
+        offered: Vec<Offered>,
+    }
+    let all = v.as_array().into_iter().flatten();
+    all.map(|v| Its::deserialize(v).ok().map(|i| (i.area, i.offered)))
+        .collect()
+}
+
+fn notes(v: &Value) -> BTreeMap<Area, String> {
+    let one = |v: &Value| {
+        let area = Area::deserialize(&v["area"]).ok()?;
+        Some((area, v["note"].as_str()?.to_owned()))
+    };
+    v.as_array().into_iter().flatten().filter_map(one).collect()
 }
 
 /// The session `id`, as the fleet has it.
@@ -362,6 +416,17 @@ pub fn line(app: &App, read: &Read, n: u64, place: &Place) -> String {
 /// Since when it is so.
 pub fn since(r: &Request) -> u64 {
     r.closed_at.or(r.line_at).unwrap_or(r.asked_at)
+}
+
+/// What was decided without the owner since `since`, in `area` or all, the newest first.
+pub fn decided(read: &Read, since: u64, area: Option<Area>) -> Vec<(u64, &Decision)> {
+    let its = read.whole.decisions.iter().filter(|(_, d)| {
+        let lately = d.gone_at.is_some_and(|at| at > since);
+        lately && area.is_none_or(|a| d.areas.contains_key(&a))
+    });
+    let mut all: Vec<_> = its.map(|(n, d)| (*n, d)).collect();
+    all.sort_by_key(|(n, d)| std::cmp::Reverse((d.gone_at, *n)));
+    all
 }
 
 /// The messages that the owner typed for the assistant, and hasn't seen what became of.

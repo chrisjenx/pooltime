@@ -82,7 +82,7 @@ val coreModule: Module = module {
         val fleet = get<SessionsRepository>().state
         val reader = dev.pooltime.core.board.BoardReader(fleet, get(), dev.pooltime.core.board.BoardCache(get()), main)
         dev.pooltime.core.board.Boards(
-            dev.pooltime.core.board.BoardAnswers(dev.pooltime.core.board.AnswerSender(get(), fleet), reader, get(), main),
+            dev.pooltime.core.board.BoardAnswers(dev.pooltime.core.board.AnswerSender(get(), fleet), reader, get(), main, dev.pooltime.core.board.LastSaid(main, { dev.pooltime.core.util.nowMs() }) { id -> (get<ConnectionRepository>().api() ?: error("not joined")).lastMessage(id) }),
             reader,
             dev.pooltime.core.board.BoardPictures(get(), main),
         )

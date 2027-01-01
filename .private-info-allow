@@ -78,6 +78,8 @@ allow entropy nw4Cig7sk_DT0QSX9Qn-3UKs33fmbbp8bRuv1b5-wXw
 skip entropy tests/*
 skip entropy */tests/*
 skip entropy *tests.rs
+# Made-up scripts for tests, some of them encoded.
+skip entropy src/fleet/list/reading/tried.rs
 skip entropy *_test.*
 skip entropy *Test.kt
 skip entropy *Tests.swift

@@ -145,6 +145,12 @@ enum Msg {
     },
     /// What came of something else done on a list's page; none: it went well.
     ListTold(Option<String>),
+    /// What came of the owner's word to the page of a set-up.
+    SetupTold {
+        list: String,
+        ask: page::SetupAsk,
+        got: anyhow::Result<u64>,
+    },
     /// The answer to the start `client_ref`: the new session, none when it did not start.
     Started {
         client_ref: String,
@@ -884,6 +890,26 @@ fn ui_turns(
                     let _ = tx.send(Msg::ListTold(why));
                 }));
             }
+            Action::Page(page::Do::Set {
+                list,
+                what,
+                body,
+                not,
+            }) => {
+                let (c, tx) = (client.clone(), tx.clone());
+                answers.push(rt.spawn(async move {
+                    let got = c.list_change(&list, &what, body).await;
+                    let why = got.err().map(|e| format!("{not}: {}.", refusal(&e)));
+                    let _ = tx.send(Msg::ListTold(why));
+                }));
+            }
+            Action::Page(page::Do::Setup { list, ask }) => {
+                let (c, tx) = (client.clone(), tx.clone());
+                answers.push(rt.spawn(async move {
+                    let got = c.setup_say(&list, &ask).await;
+                    let _ = tx.send(Msg::SetupTold { list, ask, got });
+                }));
+            }
             Action::Page(page::Do::Pictures(show)) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 rt.spawn(async move {
@@ -1088,6 +1114,10 @@ fn send_answer(
                 None => {
                     let got = c.list_answer(&s).await;
                     let again = got.as_ref().is_err_and(|e| page::not_taken(e).is_none());
+                    let maybe = got.as_ref().err().and_then(page::tried_again);
+                    if maybe == Some(true) && matches!(s.key, page::Key::Change(_)) {
+                        s.tried.get_or_insert(asked);
+                    }
                     (got, again)
                 }
                 Some(reply) => {
@@ -1446,6 +1476,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
             } => app.dialog_read(&session, &dialog, got, now),
             Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got, now),
             Msg::ListTold(why) => app.page_told(why, now),
+            Msg::SetupTold { list, ask, got } => app.setup_told(&list, &ask, got, now),
             Msg::Started {
                 client_ref,
                 text,

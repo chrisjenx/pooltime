@@ -241,6 +241,28 @@ pub(crate) fn former_ids(job: &Path) -> Vec<String> {
         .collect()
 }
 
+/// pooltime's file in `jobs/<id>/`: when the session was last stopped from here. Claude Code notes that
+/// nowhere for a session that sleeps.
+const STOPPED: &str = "pooltime-stopped";
+
+/// Note that job `job_id` was stopped now.
+pub fn set_stopped(config_dir: &Path, job_id: &str) {
+    let done = job_dir(config_dir, job_id).and_then(|dir| {
+        let now = crate::util::now_ms().to_string();
+        crate::fsutil::atomic_write(&dir.join(STOPPED), now.as_bytes(), 0o600)
+            .context("noting that the session was stopped")
+    });
+    if let Err(e) = done {
+        tracing::warn!(job = job_id, "{e:#}");
+    }
+}
+
+/// When it last was (Unix ms), as far as pooltime did it.
+pub fn stopped_at(config_dir: &Path, job_id: &str) -> Option<u64> {
+    let file = job_path(config_dir, job_id)?.join(STOPPED);
+    std::fs::read_to_string(file).ok()?.trim().parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

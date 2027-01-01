@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pooltime.core.board.BoardOption
 import dev.pooltime.core.board.BoardQuestion
+import dev.pooltime.core.board.throughLine
 import dev.pooltime.core.vm.BoardItem
 import dev.pooltime.core.vm.BoardUi
 import dev.pooltime.ui.components.ComposerFocus
@@ -164,7 +165,8 @@ internal fun Choices(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: An
 @Composable
 private fun Choice(ui: BoardUi, item: BoardItem, q: BoardQuestion, o: BoardOption, number: Int, counted: Boolean, pane: Pane, seen: Seen, onClick: () -> Unit) {
     val c = MaterialTheme.colorScheme
-    val on = !ui.offline
+    val through = ui.through(o)
+    val on = !ui.offline && !(ui.away && through)
     val pick = o === q.options.firstOrNull { it.pick }
     // What they answered before: the line over their own words says how that stands.
     val given = item.answer?.takeIf { it.to.option == o.label }
@@ -173,7 +175,7 @@ private fun Choice(ui: BoardUi, item: BoardItem, q: BoardQuestion, o: BoardOptio
     val side = with(LocalDensity.current) { 24.sp.toDp() }
     val tag = if (!pick) null else if (q.prepared) "${ui.name}’s pick" else "Suggested"
     // One line alone gets a finger's height, also over the reason's own target.
-    val pad = if (o.description.isBlank() && q.sends(o) == null) 14.dp else 9.dp
+    val pad = if (o.description.isBlank() && q.sends(o) == null && !through) 14.dp else 9.dp
     Column(Modifier.fillMaxWidth().background(mark?.copy(alpha = 0.1f) ?: Color.Transparent)) {
         Row(
             Modifier.fillMaxWidth().clickable(enabled = on, role = Role.Button, onClick = onClick).semantics { if (tag != null) stateDescription = tag }.alpha(if (on) 1f else 0.5f)
@@ -191,6 +193,7 @@ private fun Choice(ui: BoardUi, item: BoardItem, q: BoardQuestion, o: BoardOptio
                 Text(remember(o, number, counted) { if (counted) labelOf(o, number) else o.label }, style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 22.sp, letterSpacing = 0.2.sp), fontWeight = FontWeight.Medium)
                 if (o.description.isNotBlank()) Text(o.description, style = small, color = c.onSurfaceVariant)
                 q.sends(o)?.let { Text("Sends “$it”", style = small, color = c.onSurfaceVariant) }
+                if (through) Text(throughLine(item, ui.name), style = small, color = c.onSurfaceVariant)
             }
         }
         if (tag != null) {

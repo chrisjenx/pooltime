@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::checks::{reads_with, Fact};
+use super::reading::Reading;
 use super::work::{
     note, number, refuse, short, some, uncovered, words, Done, MAX_LABEL, MAX_LINE, MAX_TITLE,
 };
@@ -42,7 +43,7 @@ const MAX_SCRIPT: usize = 8000;
 const MAX_MOVES: usize = 100;
 
 /// What an assistant's decisions fall under.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Area {
     Merge,
@@ -55,7 +56,7 @@ pub enum Area {
 }
 
 /// How much of an area the assistant decides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
     /// Nothing: it asks.
@@ -198,7 +199,7 @@ impl Area {
             (Area::Cleanup, Ask) => "before it removes any session",
             (Area::Cleanup, Some) => "removes its own finished sessions",
             (Area::Cleanup, All) => "removes finished sessions, also yours",
-            (Area::Money, Ask) => "it never suggests to change this",
+            (Area::Money, Ask) => "anything beyond your Claude plan",
             (Area::Money, All) => "up to the limit you set",
             (Area::Irreversible, Ask) => "before it deletes data or the like",
             (Area::Irreversible, All) => "says it a day before, and waits for a no",
@@ -206,8 +207,26 @@ impl Area {
         })
     }
 
+    /// What the words of its levels mean, and what holds at each of them; `None`: they say it all.
+    pub fn note(self) -> Option<&'static str> {
+        Some(match self {
+            Area::Merge => {
+                "A fix repairs what is broken and adds or changes nothing else. What the repository itself \
+                 demands, such as a review by somebody else, always holds."
+            }
+            Area::Release | Area::Start => {
+                "A fix repairs what is broken and adds or changes nothing else."
+            }
+            Area::Cleanup => {
+                "Removing takes a session off your list, with the copy of the code it made for itself, \
+                 never your own folder. One with work that isn't pushed stays."
+            }
+            Area::Look | Area::Money | Area::Irreversible => return None,
+        })
+    }
+
     /// The highest level below `level` that is offered.
-    fn below(self, level: Level) -> Level {
+    pub fn below(self, level: Level) -> Level {
         let lower = |l: &Level| *l < level && self.does(*l).is_some();
         let all = Level::ALL.into_iter().rev();
         all.clone().find(lower).unwrap_or(Level::Ask)
@@ -388,6 +407,10 @@ pub struct Counted {
     pub others: usize,
 }
 
+fn is_zero<N: Default + PartialEq>(n: &N) -> bool {
+    *n == N::default()
+}
+
 fn none_of_them(n: &usize) -> bool {
     *n == 0
 }
@@ -437,6 +460,14 @@ pub struct Change {
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
+    /// For a script: what an automatic check found in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<Reading>,
+    /// How often a model was asked about it, or [`u8::MAX`] once that is over, and when it last was.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub read_tries: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub read_tried_at: u64,
     /// When the assistant got the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_at: Option<u64>,
@@ -457,7 +488,9 @@ impl Change {
 
     /// All of it that a yes is to. A view says with an answer that it showed just this.
     pub fn asks(&self) -> Value {
-        const ASKS: &[&str] = &["what", "why", "examples", "counted", "said", "said_in"];
+        const ASKS: &[&str] = &[
+            "what", "why", "examples", "counted", "said", "said_in", "reading",
+        ];
         let mut v = serde_json::to_value(self).unwrap_or_default();
         if let Some(o) = v.as_object_mut() {
             o.retain(|k, _| ASKS.contains(&k.as_str()));
@@ -478,7 +511,7 @@ impl Change {
     }
 
     /// The area whose level it shows.
-    fn area(&self) -> Option<Area> {
+    pub fn area(&self) -> Option<Area> {
         match self.what {
             What::Level { area, .. } | What::Rule { area, .. } => Some(area),
             _ => None,
@@ -1029,6 +1062,9 @@ impl Whole {
             said_in,
             at: now,
             verdict: None,
+            reading: None,
+            read_tries: 0,
+            read_tried_at: 0,
             taken_at: None,
             settled_at: None,
             settled: None,
@@ -1056,7 +1092,8 @@ impl Whole {
     }
 
     /// Lay `change` before the owner; its number.
-    pub(super) fn put_forward(&mut self, change: Change) -> u64 {
+    pub(super) fn put_forward(&mut self, mut change: Change) -> u64 {
+        self.read_at_once(&mut change);
         self.last.change += 1;
         self.changes.insert(self.last.change, change);
         self.last.change

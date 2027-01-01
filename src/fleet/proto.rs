@@ -133,6 +133,8 @@ pub mod capability {
     /// Compares what the owner was shown with the dialog's own words before it answers that
     /// ([`super::Command::Answer`]'s `shown`); listed with [`DIALOG_ANSWERS`].
     pub const SHOWN_ANSWERS: &str = "shown_answers";
+    /// Takes an answer to what a session asked in its last message ([`super::Command::ReplyAfter`]).
+    pub const REPLY_AFTER: &str = "reply_after";
     /// Closes a question dialog as no longer needed ([`super::Command::CloseDialog`]); listed with
     /// [`DIALOG_ANSWERS`].
     pub const CLOSE_DIALOGS: &str = "close_dialogs";
@@ -144,6 +146,8 @@ pub mod capability {
     /// Runs the checks of an assistant's list: says how each link stands ([`super::Pulls::links`]), and
     /// runs a script that the owner approved ([`super::Command::RunCheck`]).
     pub const LIST_CHECKS: &str = "list_checks";
+    /// Has a model read a script that waits for its owner's yes ([`super::Command::ReadScript`]).
+    pub const SCRIPT_READS: &str = "script_reads";
     /// Starts a session that can only read ([`super::Command::Dispatch`]'s `read_only`), makes one so and
     /// lets it work ([`super::Command::ReadOnly`]), reports [`super::SessionInfo::read_only`], and says what
     /// GitHub has of a project ([`super::Command::Scan`]): what setting up an assistant takes.
@@ -807,6 +811,18 @@ pub struct CheckSaid {
     /// `passed`, `not yet` or `unknown`.
     pub said: String,
     pub why: String,
+}
+
+/// What a model said of a script ([`Command::ReadScript`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScriptRead {
+    /// The run it answers for.
+    pub run: String,
+    /// SHA-256 of what was read.
+    pub digest: String,
+    /// [`crate::fleet::list::reading::Answer`]; null when it answered in another form.
+    pub answer: serde_json::Value,
 }
 
 /// An open pull request.
@@ -1981,6 +1997,9 @@ pub mod server_capability {
     /// Takes `shown` with a reply's `answers`: they go into the dialog that has those very words, or
     /// nowhere, on machines with [`super::capability::SHOWN_ANSWERS`].
     pub const REPLY_AS_SHOWN: &str = "reply_as_shown";
+    /// Takes `after` with a reply's `answers`: they go to the session while the message they answer is
+    /// its last one, or nowhere, on machines with [`super::capability::REPLY_AFTER`].
+    pub const REPLY_AFTER: &str = "reply_after";
     /// Pairs port tunnels (`/fleet/v1/tunnels`).
     pub const TUNNEL: &str = "tunnel";
     /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).
@@ -3193,6 +3212,14 @@ pub const MAY_BE_ANSWERED: &str = "somebody may have that session open";
 /// The hook beside the dialog is of a pooltime that can't close one.
 pub const OLD_HOOK: &str = "the hook beside that dialog can't close it";
 
+/// How long after a try whose end nobody knows it counts as one that may have arrived, where nobody can
+/// find out.
+pub const GIVE_UP_MS: u64 = 10 * 60 * 1000;
+
+/// An agent's refusal of a [`Command::ReplyAfter`] that passes: the session is at something, though
+/// nothing came in after the message. Nothing was sent, now or by a try before.
+pub const NOT_NOW: &str = "the session is at something: try again when it is done";
+
 /// A command for one agent. Unknown kinds decode to `Unsupported` so an older agent can answer
 /// with an error instead of failing to parse.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3332,6 +3359,21 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shown: Option<Vec<super::dialog::Shown>>,
     },
+    /// The owner's answer to what the session asked in its text, as their own next message there: only
+    /// while the message with that question is the session's last and it waits for them. Never queued,
+    /// and never for a session that has stopped. The agent makes the message. Refused with
+    /// [`NOT_AS_SHOWN`], [`MOVED_ON`], [`ANSWERED_FIRST`] and [`NOT_NOW`], each only once it is sure that
+    /// nothing arrived, and with [`ANSWER_UNSURE`]. Only sent for the owner's own views, to agents
+    /// listing [`capability::REPLY_AFTER`].
+    ReplyAfter {
+        session_id: String,
+        after: super::after::After,
+        answer: super::dialog::DialogAnswer,
+        /// As a [`Command::Reply`]'s.
+        send_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tried_ms_ago: Option<u64>,
+    },
     /// Close the open question dialog `dialog` (the id of its call) as no longer needed, for the
     /// reason `why`: the session goes on and reads that nobody answered. Only through the hook that
     /// waits beside it. Refused with [`MOVED_ON`], [`ANSWERED_FIRST`], [`NO_HOOK`], [`OLD_HOOK`],
@@ -3389,6 +3431,17 @@ pub enum Command {
         request: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         links: Vec<String>,
+    },
+    /// Have a model read `script`, which nobody approved yet and which is not run
+    /// ([`crate::fleet::agent::reads`]), and answer what it said ([`ScriptRead`]).
+    ReadScript {
+        /// Names this one run; the answer repeats it.
+        run: String,
+        /// The profile whose Claude Code asks.
+        profile: String,
+        script: String,
+        /// SHA-256 of `script`.
+        digest: String,
     },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn
@@ -3721,12 +3774,14 @@ impl Command {
             Command::Reply { .. } => Some(capability::REPLY),
             Command::Answer { shown: Some(_), .. } => Some(capability::SHOWN_ANSWERS),
             Command::Answer { .. } => Some(capability::DIALOG_ANSWERS),
+            Command::ReplyAfter { .. } => Some(capability::REPLY_AFTER),
             Command::CloseDialog { .. } => Some(capability::CLOSE_DIALOGS),
             Command::Prompts { .. } | Command::AnswerPrompt { .. } => {
                 Some(capability::PROMPT_ANSWERS)
             }
             Command::Pulls { .. } => Some(capability::PULLS),
             Command::RunCheck { .. } => Some(capability::LIST_CHECKS),
+            Command::ReadScript { .. } => Some(capability::SCRIPT_READS),
             Command::SetModel { .. } => Some(capability::SESSION_MODEL),
             Command::Tune { .. } => Some(capability::TUNE),
             Command::Respawn { .. } => Some(capability::RESPAWN),
@@ -3870,6 +3925,9 @@ pub struct CommandResult {
     /// [`Command::RunCheck`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckSaid>,
+    /// [`Command::ReadScript`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read: Option<ScriptRead>,
     /// [`Command::Transcript`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<super::transcript::TranscriptPage>,

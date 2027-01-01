@@ -113,7 +113,7 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
     OutState.Refused -> if (m.why == Outbox.GONE && m.maybe) Delivery.Unsure(gone = true) else Delivery.Refused(
         when (m.why) {
             Outbox.GONE -> Why.Gone
-            Outbox.OVER -> if (m.board != null) Why.NotAsked else Why.QuestionOver
+            Outbox.OVER, Outbox.ANSWERED -> if (m.board != null) Why.NotAsked else Why.QuestionOver
             else -> Why.Said(m.why ?: "the server refused it")
         },
     )
@@ -155,10 +155,10 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
 
 /**
  * Whether plain message [m] has to stay here for now: [session] asks something, and would take it as
- * the answer. One just written to a session that asked is meant for that, where no card says what.
+ * the answer. What answers its last message goes: the machine takes it for nothing else. One just written to a session that asked is meant for that, where no card says what.
  */
 fun heldByQuestion(m: OutMessage, session: FleetSession, now: Long): Boolean =
-    session.dialogHook != null || (asksOwner(session) && !(m.asked && now - m.createdAt in 0 until JUST_MS))
+    m.follows == null && (session.dialogHook != null || (asksOwner(session) && !(m.asked && now - m.createdAt in 0 until JUST_MS)))
 
 private const val JUST_MS = 10_000L
 
