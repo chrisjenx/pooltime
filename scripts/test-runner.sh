@@ -17,7 +17,8 @@ export LC_MESSAGES="${LC_MESSAGES:-C}" LC_TIME="${LC_TIME:-C}"
 
 # A commit starts git's maintenance in the background. It takes a worktree that is being added at
 # that moment for a broken one and removes it, and it writes to folders whose age a test has set.
-# This way it is off for every git that a test starts, its own and pooltime's.
+# This way it is off for the git that a test or its pooltime starts, unless that clears `GIT_*` from
+# its environment: then it needs `-c maintenance.auto=false -c gc.auto=0`.
 n="${GIT_CONFIG_COUNT:-0}"
 export "GIT_CONFIG_KEY_$n=maintenance.auto" "GIT_CONFIG_VALUE_$n=false"
 export "GIT_CONFIG_KEY_$((n + 1))=gc.auto" "GIT_CONFIG_VALUE_$((n + 1))=0"

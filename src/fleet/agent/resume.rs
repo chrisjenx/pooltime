@@ -434,7 +434,7 @@ pub struct Resumer {
     timing: Timing,
     boot: String,
     /// See [`keeper`]. By the home this agent started with: it is looked for on other threads, too.
-    keeper: PathBuf,
+    keeper: Option<PathBuf>,
     /// When the machine came up, or, where only the sessions had ended, this agent (Unix ms).
     up: u64,
     started: Instant,
@@ -515,7 +515,7 @@ impl Resumer {
             let now = Now {
                 boot: &boot,
                 machine,
-                keeper: &keeper,
+                keeper: keeper.as_deref(),
                 up,
                 rebooted: inner.rebooted,
                 settle: timing.settle.as_millis() as u64,
@@ -712,7 +712,7 @@ impl Resumer {
         let mut all: Vec<Resume> = Vec::new();
         for mut f in inner.found.take().unwrap_or_default() {
             if f.unread {
-                look_up(&mut f, profiles, &self.keeper);
+                look_up(&mut f, profiles, self.keeper.as_deref());
             }
             let row = inner.rows.get(&f.session).copied();
             if !f.rebooted && row.is_some_and(|(pid, _)| pid.is_some()) {
@@ -979,7 +979,7 @@ impl Resumer {
             _ => {}
         }
         let (dir, job, keeper) = (p.dir.clone(), r.was.job.clone(), self.keeper.clone());
-        let kept = move || board::is_there(&dir, &job) && keeper.exists();
+        let kept = move || board::is_there(&dir, &job) && keeper.is_some_and(|k| k.exists());
         if tokio::task::spawn_blocking(kept).await.ok()? {
             return left(r, Reason::Kept);
         }
@@ -1307,7 +1307,7 @@ fn write(path: &Path, value: &impl Serialize) {
 struct Now<'a> {
     boot: &'a str,
     machine: &'a str,
-    keeper: &'a Path,
+    keeper: Option<&'a Path>,
     up: u64,
     rebooted: bool,
     settle: u64,
@@ -1506,7 +1506,7 @@ fn took_up(r: &Resume, was: &Was, machine: &str, profiles: &ProfileSet) -> bool 
 }
 
 /// Read what the files say of `f`.
-fn look_up(f: &mut Found, profiles: &ProfileSet, keeper: &Path) {
+fn look_up(f: &mut Found, profiles: &ProfileSet, keeper: Option<&Path>) {
     let Some(p) = profiles.get(&f.was.profile) else {
         f.was.what = was::settle(f.was.what, f.down, None, &was::End::Over, None);
         return;
@@ -1528,14 +1528,14 @@ fn look_up(f: &mut Found, profiles: &ProfileSet, keeper: &Path) {
         || ended::stopped(dir, &f.was.job, stop_counts_from(&f.was, f.down));
     f.there = dir.join("jobs").join(&f.was.job).is_dir();
     f.readable = job.is_some();
-    f.kept = board::is_there(dir, &f.was.job) && keeper.exists();
+    f.kept = board::is_there(dir, &f.was.job) && keeper.is_some_and(Path::exists);
 }
 
 /// What launchd has where the assistants of this machine are started again by their own keeper
 /// (`assistant keep`). Other sessions have a board, too.
-fn keeper() -> PathBuf {
+fn keeper() -> Option<PathBuf> {
     const KEEPER: &str = "Library/LaunchAgents/dev.pooltime.assistants-keep.plist";
-    crate::config::home_dir().unwrap_or_default().join(KEEPER)
+    crate::config::home_dir().map(|h| h.join(KEEPER))
 }
 
 /// What becomes of a session whose process is gone. `listed`: Claude Code still lists it.
