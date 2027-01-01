@@ -101,22 +101,24 @@ fn save_stdout(argv: &[&str], path: &Path) -> bool {
     out.status.success() && !out.stdout.is_empty() && std::fs::write(path, &out.stdout).is_ok()
 }
 
+/// That pasted image `id` is there and not too large to send; its type.
+pub fn check(id: u32, path: &Path) -> anyhow::Result<String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| anyhow::anyhow!("image #{id} ({}): {e}", path.display()))?;
+    if meta.len() > MAX_IMAGE {
+        anyhow::bail!("image #{id} is over {} MB", MAX_IMAGE >> 20);
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+    Ok(ext.to_ascii_lowercase())
+}
+
 /// The pasted images to send with a prompt or reply.
 pub fn load(images: &[(u32, PathBuf)]) -> anyhow::Result<Vec<PastedImage>> {
     images
         .iter()
         .map(|(id, path)| {
-            let meta = std::fs::metadata(path)
-                .map_err(|e| anyhow::anyhow!("image #{id} ({}): {e}", path.display()))?;
-            if meta.len() > MAX_IMAGE {
-                anyhow::bail!("image #{id} is over {} MB", MAX_IMAGE >> 20);
-            }
+            let ext = check(*id, path)?;
             let bytes = std::fs::read(path)?;
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("png")
-                .to_ascii_lowercase();
             Ok(PastedImage {
                 id: *id,
                 ext,

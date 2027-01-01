@@ -3,7 +3,7 @@
 
 use std::io;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::signal::unix::{signal, SignalKind};
@@ -15,6 +15,14 @@ static ON_STDIN: AtomicBool = AtomicBool::new(false);
 
 /// How long the view has to end by itself after a signal: longer than it waits for the server.
 const END_WITHIN: Duration = Duration::from_secs(8);
+
+/// Seconds it may take beyond [`END_WITHIN`], for what it still sends.
+static MORE: AtomicU64 = AtomicU64::new(0);
+
+/// The end of the view waits up to `more` for something on its way: a signal gives it that long too.
+pub(super) fn allow(more: Duration) {
+    MORE.store(more.as_secs(), Ordering::Relaxed);
+}
 
 /// Set once the view is to end.
 pub(super) fn flag() -> &'static AtomicBool {
@@ -40,13 +48,14 @@ pub(super) fn watch() -> io::Result<()> {
         ENDING.store(true, Ordering::Relaxed);
         // A closing terminal hangs up more than once (its shell passes it on): only a stop counts.
         let again = async { while next().await != libc::SIGTERM {} };
-        let _ = tokio::time::timeout(END_WITHIN, async {
-            tokio::select! {
-                _ = again => {}
-                _ = free_a_read() => {}
-            }
-        })
-        .await;
+        let late = async {
+            let _ = tokio::time::timeout(END_WITHIN, free_a_read()).await;
+            tokio::time::sleep(Duration::from_secs(MORE.load(Ordering::Relaxed))).await;
+        };
+        tokio::select! {
+            _ = again => {}
+            _ = late => {}
+        }
         std::process::exit(128 + first);
     });
     Ok(())
