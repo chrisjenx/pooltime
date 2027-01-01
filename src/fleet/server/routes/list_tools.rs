@@ -178,7 +178,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "list_set",
-            "Change a request: how it stands, who is on it, what comes next. Every open request has a session on it, an open question to the user, or a next step with a time; list_show names those that have none. The stage is not set here: it follows from what passed.",
+            "Change a request: how it stands, who is on it, what comes next. Every open request has a session on it, an open question to the user, or a next step with a time; list_show names those that have none. The stage is not set here: it follows from what passed. The user sees a request whose session did nothing for 20 minutes as stuck, unless a question or `next` says what it waits for.",
             json!({
                 "request": request,
                 "title": { "type": "string" },
@@ -187,11 +187,13 @@ pub(super) fn tools() -> Vec<Value> {
                 "links": { "type": "array", "items": { "type": "string" }, "description": "All of its pull requests and issues" },
                 "kind": { "type": "string" },
                 "part_of": { "type": "string", "description": "The request it is a part of; \"\" for none" },
+                "live": { "type": "string", "description": "Once it is done, or at a step of the user's: where they find it, in a few words they read (`release 2.4, on your machines`; `the pictures in #12`). The page shows it beside \"fine, close it\". Say it anew once what they said is missing is there" },
                 "next": {
                     "type": "object",
                     "description": "What comes next while no session is on it; {} takes it away",
                     "properties": {
-                        "what": { "type": "string", "description": "In plain words that the user reads" },
+                        "for": { "type": "string", "description": "Only what it waits for, to be read after \"waiting for\": `the checks of #12`, `the delivery service's answer`" },
+                        "what": { "type": "string", "description": "Only what comes after that, in plain words that the user reads: `then it goes into the release`" },
                         "look": { "type": "string", "description": "When you look at it again: 4h, 3d or 2w from now. You are told then, by day, and again until it moved" },
                         "after": { "type": "array", "items": { "type": "string" }, "description": "What it waits for: a request (R12), the link of a pull request or issue, or `release`. `look` is then the latest (a week without it)" },
                     },
@@ -202,7 +204,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "list_pass",
-            "Say that a request passed a stage. Without `said_in` it is a session's word, for stages that nothing can check. A stage of the user's passes by their answer to a list_ask about it, and only where they agreed to that by what they wrote in a message (`said_in` and `said`).",
+            "Say that a request passed a stage. Without `said_in` it is a session's word, for stages that nothing can check. A stage of the user's passes by their press on the page, by their answer to a list_ask about it, and only where they agreed to that by what they wrote in a message (`said_in` and `said`).",
             json!({
                 "request": request,
                 "stage": { "type": "string", "description": "The stage's name" },
@@ -215,7 +217,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "list_ask",
-            "Ask the user something that only they decide. They answer from what they see here and nothing else, so bring all of it: the decision first, in 140 characters at most; pictures for anything that has a look; what they are to run, whole. It can't be changed once it is asked. Their answer comes with list_show. What a session wants to know in its own dialog stands on the list without you; list_close_dialog closes one whose question is over.",
+            "Ask the user something that only they decide. They answer from what they see here and nothing else, so bring all of it: the decision first, in 140 characters at most; pictures for anything that has a look; what they are to run, whole. It can't be changed once it is asked. Their answer comes with list_show. Never ask whether something may be closed: a request with only their own stage left stands on their page under \"Finished: fine to close?\" by itself, with your `live` (list_set). What a session wants to know in its own dialog stands on the list without you; list_close_dialog closes one whose question is over.",
             json!({
                 "text": { "type": "string", "description": "The question" },
                 "options": {
@@ -287,7 +289,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "list_close",
-            "Close a request that is done: all of its stages passed and its parts closed. Handing it to somebody isn't closing it. Compare what was done with the user's words and their later answers, and say in `different` what came out other than that. With `drop`, close one of your own findings that nobody needs.",
+            "Close a request that is done: all of its stages passed and its parts closed. Handing it to somebody isn't closing it. One with only the user's own stage left they close themselves. Compare what was done with the user's words and their later answers, and say in `different` what came out other than that. With `drop`, close one of your own findings that nobody needs.",
             json!({
                 "request": request,
                 "note": { "type": "string", "description": "What was done, what was decided and why" },
@@ -868,11 +870,31 @@ fn line(l: &Whole, n: u64, look: &Look) -> String {
     }
     if let Some(next) = &r.next {
         let hours = next.look.saturating_sub(look.now) / 3_600_000;
+        if let Some(w) = &next.waits_for {
+            let _ = write!(out, " · waits for {w}");
+        }
         let _ = write!(out, " · next: {} (in {hours}h at the latest", next.what);
         if !next.after.is_empty() {
             let _ = write!(out, ", after {}", next.after.join(", "));
         }
         out.push(')');
+    }
+    if let Some(p) = l.press(n) {
+        out.push_str(match p.closes {
+            true => " · FINISHED: their page asks them to close it, so don't",
+            false => " · their page asks them whether it is fine, so don't",
+        });
+        if p.proof.is_none() {
+            out.push_str(" · TO DO: say where they find it (list_set, `live`)");
+        }
+    }
+    if let Some(m) = r.missing.as_ref().filter(|_| r.closed_at.is_none()) {
+        let ago = ago(look.now, m.at);
+        let _ = write!(
+            out,
+            " · the user said {ago} ago what is missing (M{})",
+            m.message
+        );
     }
     if let Some(due) = l.due(n, look.now, |id| look.there.contains(id)) {
         let _ = write!(out, " · TO DO: {due}");
@@ -940,6 +962,28 @@ fn stages(l: &Whole) -> Option<String> {
     (!all.is_empty()).then(|| format!("Stages: {}", all.join(" → ")))
 }
 
+/// What the owner said is fine, and who is still on it where that closed it.
+fn fine(n: u64, r: &Request, at: u64, look: &Look) -> String {
+    let when = ago(look.now, at);
+    let Some(_) = r.closed_at else {
+        return format!(
+            "R{n} {}: the user said {when} ago that it is fine. It goes on",
+            r.title
+        );
+    };
+    let mut out = format!("R{n} {} CLOSED by the user {when} ago: it is fine", r.title);
+    let on = r.who.iter().filter(|w| look.there.contains(&w.id));
+    let on: Vec<_> = on.map(|w| w.name.as_str()).collect();
+    if !on.is_empty() {
+        let _ = write!(
+            out,
+            " · TO DO: {} still on it: have them clean up and end",
+            on.join(", ")
+        );
+    }
+    out
+}
+
 /// What the owner dropped, and who still works on it.
 fn dropped(n: u64, r: &Request, look: &Look) -> String {
     let when = ago(look.now, r.closed_at.unwrap_or(look.now));
@@ -967,7 +1011,14 @@ fn overview(l: &Whole, all: bool, look: &Look) -> String {
                     m.change
                         .map(|c| format!(", the answer to your proposal C{c}"))
                 })
-                .or_else(|| m.about.map(|r| format!(", about R{r}")))
+                .or_else(|| {
+                    let r = m.about?;
+                    let says = |r: &Request| r.missing.as_ref().is_some_and(|x| x.message == *n);
+                    Some(match l.requests.values().any(says) {
+                        true => format!(", what is missing of R{r}: their no to it as it is"),
+                        false => format!(", about R{r}"),
+                    })
+                })
                 .unwrap_or_default();
         let text: String = m.text.chars().take(SHOWN).collect();
         let cut = match text.len() < m.text.len() {
@@ -1016,6 +1067,11 @@ fn overview(l: &Whole, all: bool, look: &Look) -> String {
         .iter()
         .filter(|(_, r)| r.by_owner && lately(r.told_at));
     out.extend(gone.map(|(n, r)| dropped(*n, r, look)));
+    let pressed = l.requests.iter().filter_map(|(n, r)| {
+        let f = r.fine.as_ref().filter(|f| lately(f.told_at))?;
+        Some(fine(*n, r, f.at, look))
+    });
+    out.extend(pressed);
     let open = |r: &Request| all || r.closed_at.is_none();
     let rows = l.requests.iter().filter(|(_, r)| open(r));
     out.extend(rows.map(|(n, _)| line(l, *n, look)));
@@ -1372,6 +1428,222 @@ mod tests {
         }
     }
 
+    impl Rig {
+        /// Do `work` to the list as no route does.
+        fn change(&self, work: impl FnOnce(&mut Whole)) {
+            let lists = self.state.lists.as_ref().unwrap();
+            let done = lists.change(&self.id, ("test", "test"), 1, |_, l| {
+                work(l);
+                Ok(())
+            });
+            done.unwrap();
+        }
+
+        async fn list(&self) -> Value {
+            self.view("GET", "/ID", json!(null)).await.1
+        }
+
+        /// R1 is built and live, and only waits for the user's look.
+        async fn finish_one(&self) {
+            self.change(|l| {
+                l.about.stages = serde_json::from_value(json!([
+                    {"name": "asked", "group": "waiting"},
+                    {"name": "building", "group": "moving"},
+                    {"name": "live", "group": "done"},
+                    {"name": "you look", "group": "yours"},
+                ]))
+                .unwrap();
+            });
+            self.say("Paint it green").await;
+            let it = json!({"title": "Green", "words": "Paint it green"});
+            let sort = json!({"message": "M1", "requests": [it]});
+            self.tool("list_sort", sort).await.unwrap();
+            let who = json!({"request": "R1", "who": ["w1"], "live": "release 2.4"});
+            self.tool("list_set", who).await.unwrap();
+            for stage in ["building", "live"] {
+                let pass = json!({"request": "R1", "stage": stage, "proof": "w1 says so"});
+                self.tool("list_pass", pass).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_users_press_closes_what_waits_for_their_look() {
+        let rig = Rig::new().await;
+        rig.finish_one().await;
+        let v = rig.list().await;
+        let stands = &v["requests"]["R1"]["stands"];
+        assert_eq!(stands["state"], "close");
+        assert_eq!(stands["live"]["proof"], "release 2.4");
+        assert_eq!(
+            (&v["counts"]["close"], &v["counts"]["working"]),
+            (&json!(1), &json!(0))
+        );
+        let press = stands["press"].clone();
+        let said = rig.tool("list_show", json!({})).await.unwrap();
+        assert!(said.contains("FINISHED: their page asks them"), "{said}");
+
+        // Not with a machine's token, whatever session it names; nor by a tool, nor with the field itself.
+        let path = format!("/fleet/v1/lists/{}/requests/R1/close", rig.id);
+        let body = json!({"shown": press});
+        for (token, session) in [
+            (&rig.m1, Some("a1")),
+            (&rig.m1, None),
+            (&rig.m2, Some("w2")),
+        ] {
+            let (status, _) = rig.send("POST", &path, token, session, body.clone()).await;
+            assert_eq!(status, 403);
+        }
+        for (tool, a) in [
+            (
+                "list_pass",
+                json!({"request": "R1", "stage": "you look", "proof": "the user pressed"}),
+            ),
+            (
+                "list_close",
+                json!({"request": "R1", "note": "x", "different": "nothing"}),
+            ),
+            ("list_set", json!({"request": "R1", "fine": {"at": 1}})),
+            ("list_set", json!({"request": "R1", "closed_at": 1})),
+        ] {
+            assert!(rig.tool(tool, a.clone()).await.is_err(), "{tool} {a}");
+        }
+        assert_eq!(rig.list().await["requests"]["R1"]["closed_at"], json!(null));
+
+        // Only as they saw it.
+        let mut other = press.clone();
+        other["proof"] = json!("release 2.3");
+        let close = "/ID/requests/R1/close";
+        assert_eq!(
+            rig.view("POST", close, json!({"shown": other})).await.0,
+            409
+        );
+        assert_eq!(rig.view("POST", close, body.clone()).await.0, 200);
+        let v = rig.list().await;
+        assert_eq!(v["requests"]["R1"]["stands"]["state"], "closed");
+        assert_eq!(v["requests"]["R1"]["passed"]["you look"]["by"], "owner");
+
+        // The assistant doesn't hear of it while they can take it back.
+        let said = rig.tool("list_show", json!({})).await.unwrap();
+        assert!(!said.contains("CLOSED"), "{said}");
+        assert_eq!(
+            rig.view("POST", "/ID/requests/R1/reopen", json!({}))
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            rig.list().await["requests"]["R1"]["stands"]["state"],
+            "close"
+        );
+        assert_eq!(rig.view("POST", close, body).await.0, 200);
+        rig.change(|l| {
+            let f = l.requests.get_mut(&1).unwrap().fine.as_mut().unwrap();
+            f.at -= crate::fleet::list::press::GRACE;
+        });
+        let said = rig.tool("list_show", json!({})).await.unwrap();
+        assert!(said.contains("R1 Green CLOSED by the user"), "{said}");
+        assert!(said.contains("Shop: w1 still on it"), "{said}");
+        let (status, v) = rig.view("POST", "/ID/requests/R1/reopen", json!({})).await;
+        assert_eq!((status, &v["code"]), (409, &json!("read")));
+    }
+
+    #[tokio::test]
+    async fn what_is_missing_brings_it_back_to_work() {
+        let rig = Rig::new().await;
+        rig.finish_one().await;
+        let press = rig.list().await["requests"]["R1"]["stands"]["press"].clone();
+        let words = json!({"text": "The door too", "send_id": "a", "about": "R1", "missing": true});
+        assert_eq!(rig.view("POST", "/ID/messages", words.clone()).await.0, 200);
+        assert_eq!(
+            rig.view("POST", "/ID/messages", words).await.0,
+            200,
+            "sent again"
+        );
+        let nowhere = json!({"text": "x", "send_id": "b", "missing": true});
+        assert_eq!(rig.view("POST", "/ID/messages", nowhere).await.0, 400);
+        let v = rig.list().await;
+        assert_eq!(
+            v["requests"]["R1"]["stands"]["state"], "working",
+            "by its session"
+        );
+        assert_eq!(v["messages"]["M2"]["read_at"], json!(null));
+        let close = "/ID/requests/R1/close";
+        assert_eq!(
+            rig.view("POST", close, json!({"shown": press})).await.0,
+            409
+        );
+
+        let said = rig.tool("list_show", json!({})).await.unwrap();
+        assert!(said.contains("what is missing of R1"), "{said}");
+        assert!(rig.list().await["messages"]["M2"]["read_at"].is_u64());
+        let live = json!({"request": "R1", "live": "the door too, in release 2.5"});
+        rig.tool("list_set", live).await.unwrap();
+        let v = rig.list().await;
+        assert_eq!(v["requests"]["R1"]["stands"]["state"], "close");
+        assert_eq!(
+            v["requests"]["R1"]["stands"]["live"]["proof"],
+            "the door too, in release 2.5"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_can_be_changed_until_it_was_read() {
+        let rig = Rig::new().await;
+        let ask = json!({"text": "Red?", "kind": "look", "areas": {},
+            "options": [{"label": "Yes"}, {"label": "No"}]});
+        rig.tool("list_ask", ask).await.unwrap();
+        let shown = json!({"text": "Red?", "options": [{"label": "Yes"}, {"label": "No"}]});
+        let answer = |n: u64| json!({"shown": shown, "picked": n});
+        let path = "/ID/questions/Q1/answer";
+        assert_eq!(rig.view("POST", path, answer(1)).await.0, 200);
+        assert_eq!(rig.view("POST", path, answer(2)).await.0, 200);
+        assert_eq!(rig.list().await["questions"]["Q1"]["taken_at"], json!(null));
+        let said = rig.tool("list_show", json!({})).await.unwrap();
+        assert!(said.contains("→ No") && !said.contains("→ Yes"), "{said}");
+        let (status, v) = rig.view("POST", path, answer(1)).await;
+        assert_eq!((status, &v["code"]), (409, &json!("read")));
+        assert_eq!(
+            rig.view("POST", path, answer(2)).await.0,
+            200,
+            "the same, sent again"
+        );
+        let q = rig.list().await["questions"]["Q1"].clone();
+        assert!(q["taken_at"].is_u64());
+        assert_eq!(q["answer"]["picked"], 2);
+    }
+
+    /// A view reads the list again when its sessions change how it stands, though nothing on it changed.
+    #[tokio::test]
+    async fn the_mark_follows_the_sessions() {
+        let rig = Rig::new().await;
+        rig.finish_one().await;
+        rig.say("Mend the door").await;
+        let it = json!({"title": "Door", "words": "Mend the door"});
+        let sort = json!({"message": "M2", "requests": [it]});
+        rig.tool("list_sort", sort).await.unwrap();
+        let who = json!({"request": "R2", "who": ["w2"]});
+        rig.tool("list_set", who).await.unwrap();
+        let v = rig.list().await;
+        assert_eq!(v["requests"]["R2"]["stands"]["state"], "working");
+        let head = async || rig.view("GET", "", json!(null)).await.1["lists"][0].clone();
+        assert_eq!(head().await["mark"], v["mark"]);
+        assert_eq!(head().await["asks"]["close"], 1);
+        // Its machine has it no more.
+        report(&rig.state, "m2", &[]);
+        let after = rig.list().await;
+        assert_eq!(after["rev"], v["rev"]);
+        assert_ne!(after["mark"], v["mark"]);
+        assert_eq!(head().await["mark"], after["mark"]);
+        let stands = &after["requests"]["R2"]["stands"];
+        assert_eq!(
+            (&stands["state"], &stands["stuck"]["why"]),
+            (&json!("stuck"), &json!("gone"))
+        );
+        let can = rig.state.snapshot().server_capabilities;
+        assert!(can.iter().any(|c| c == "list_states"));
+    }
+
     async fn tools_of(rig: &Rig, token: &str, session: Option<&str>) -> Vec<String> {
         let v = rig.rpc(token, session, "tools/list", json!({})).await;
         let all = v["tools"].as_array().unwrap().iter();
@@ -1481,7 +1753,7 @@ mod tests {
         );
         let built = json!({"request": "R1", "stage": "building", "proof": "Shop: w2"});
         let said = rig.tool("list_pass", built).await.unwrap();
-        assert!(said.contains("no question asks them"), "{said}");
+        assert!(said.contains("FINISHED: their page asks them"), "{said}");
         let look = json!({"request": "R1", "stage": "your look", "proof": "they like it"});
         assert!(rig
             .tool("list_pass", look)
@@ -1555,7 +1827,7 @@ mod tests {
         let again = show().await.unwrap();
         assert!(again.contains("Q1 answered 0m ago (R1): Green"), "{again}");
         let late = rig.view("POST", path, answer("Green like this?", 2)).await;
-        assert_eq!(late.0, 400);
+        assert_eq!(late.0, 409);
 
         let close = json!({"request": "R1", "note": "painted"});
         let why = rig.tool("list_close", close.clone()).await.unwrap_err();

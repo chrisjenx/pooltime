@@ -13,9 +13,12 @@ pub mod checks;
 pub mod closing;
 pub mod levels;
 pub mod news;
+pub mod open;
+pub mod press;
 pub mod reading;
 pub mod setup;
 pub mod stands;
+pub mod state;
 pub mod steps;
 pub mod takeover;
 pub mod work;
@@ -185,7 +188,7 @@ pub struct Message {
     /// When the assistant said what became of all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sorted_at: Option<u64>,
-    /// When the assistant was shown all of one that is too long for the overview.
+    /// When the assistant was first shown all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -235,7 +238,11 @@ pub struct Passed {
 /// What comes next for a request that no session is on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Next {
+    /// What comes then. In one from before [`Next::waits_for`] also what it waits for.
     pub what: String,
+    /// What it waits for, in words for the owner: `the checks of #12`.
+    #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<String>,
     /// When it is looked at again at the latest, in Unix milliseconds.
     pub look: u64,
     /// What it waits for: another request (`R12`), a link, or `release`.
@@ -306,6 +313,14 @@ pub struct Request {
     /// The stages of the owner's that their last answer was no yes to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turned_down: Vec<String>,
+    /// Where they find what was done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<press::Live>,
+    /// They pressed that it is fine, and what they last said is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fine: Option<press::Fine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<press::Missing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<u64>,
     /// It was closed without being done.
@@ -760,6 +775,9 @@ mod tests {
             passed: passed.iter().map(by).collect(),
             waiting: BTreeMap::new(),
             turned_down: Vec::new(),
+            live: None,
+            fine: None,
+            missing: None,
             closed_at: None,
             dropped: false,
             by_owner: false,

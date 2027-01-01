@@ -92,6 +92,7 @@ impl Whole {
         let answered = |(_, q): (u64, &super::Question)| q.answer.as_ref().map(|a| a.at);
         (r.passed.values().map(|p| p.at))
             .chain(r.begun_at)
+            .chain(r.missing.as_ref().map(|m| m.at))
             .chain(self.asked_about(n).into_iter().filter_map(answered))
             .fold(r.asked_at, u64::max)
     }

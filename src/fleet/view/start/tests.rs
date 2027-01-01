@@ -3,14 +3,15 @@
 //! the approved pictures as HTML, drawn by the real code.
 
 use ratatui::backend::TestBackend;
+use ratatui::style::Color;
 use ratatui::Terminal;
 
 use super::super::model::{GroupKey, RowId};
 use super::super::page::tests::shots::screen_html;
 use super::super::page::{heads, Read};
-use super::super::ui::render;
+use super::super::ui::{render, AMBER};
 use super::*;
-use crate::fleet::proto::{SessionState, Snapshot};
+use crate::fleet::proto::{NeedsYou, SessionState, Snapshot};
 
 const NOW: u64 = 1_800_000_000_000;
 const MINUTE: u64 = 60_000;
@@ -256,6 +257,22 @@ impl Way {
             self.app.list_came("l1", Read::of(l, NOW), self.now);
         }
         self.screen();
+    }
+
+    /// The colour that `text` begins with.
+    fn colour(&self, text: &str) -> Option<Color> {
+        let mut term = Terminal::new(TestBackend::new(self.size.0, self.size.1)).unwrap();
+        term.draw(|f| {
+            render(f, &self.app, self.now, NOW);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        (0..self.size.1).find_map(|y| {
+            let row: Vec<&str> = (0..self.size.0).map(|x| buf[(x, y)].symbol()).collect();
+            let at = row.concat().find(text)?;
+            let x = row.concat()[..at].chars().count();
+            Some(buf[(x as u16, y)].fg)
+        })
     }
 
     #[track_caller]
@@ -1013,6 +1030,27 @@ fn what_goes_wrong_later_stands_in_its_row() {
     w.lists(&asks);
     w.has("✻ shop 1 question · Coupon: the tests fail after 3 tries. What now?");
     w.has("2 awaiting input");
+    // All of it in the colour of what needs them, as a flag's.
+    for what in ["✻ shop", "1 question · Coupon"] {
+        assert_eq!(w.colour(what), Some(AMBER), "{what}");
+    }
+    asks["asks"] = json!({"open": 5, "changes": 1, "first": "May I close #188?"});
+    w.lists(&asks);
+    w.has("✻ shop 5 questions · 1 change to approve · May I close #188?");
+    // The age is that of what waits.
+    asks["asks"]["since"] = json!(NOW - 14 * MINUTE);
+    w.lists(&asks);
+    w.has("May I close #188? mini-1 14m");
+    asks["asks"] = json!({"open": 0, "changes": 2, "first": "Merging: “don't ask”"});
+    w.lists(&asks);
+    w.has("✻ shop 2 changes to approve · Merging: “don't ask”");
+    w.has("2 awaiting input");
+    // All answered: as before, with the view open all through.
+    w.lists(&works("on"));
+    w.hasnt("to approve");
+    w.has("1 awaiting input");
+    asks["asks"] = json!({"open": 1, "first": "Coupon: the tests fail after 3 tries. What now?"});
+    w.lists(&asks);
     // What they can do something about comes first.
     let until = Some("14:20".to_owned());
     w.app.pool = Some(super::super::pool::Pool {
@@ -1040,8 +1078,30 @@ fn what_goes_wrong_later_stands_in_its_row() {
     let its = snap.sessions.iter_mut();
     its.filter(|s| s.info.name == "Assistant for shop")
         .for_each(|s| s.info.state = SessionState::Failed);
-    w.app.set_snapshot(snap);
+    w.app.set_snapshot(snap.clone());
     w.hasnt("session at work");
+    // But not what waits for them.
+    let came = |w: &mut Way, l: &Value| {
+        (w.app).lists_came(Ok(heads(&json!({ "lists": [l] }))), w.now);
+    };
+    came(&mut w, &asks);
+    w.has("✻ shop failed · 1 question · Coupon");
+    // A flag of its own says what it is.
+    let its = snap.sessions.iter_mut();
+    its.filter(|s| s.info.name == "Assistant for shop")
+        .for_each(|s| {
+            s.info.state = SessionState::Done;
+            s.info.needs_you = Some(NeedsYou {
+                what: "plug the phone in".into(),
+                ..NeedsYou::default()
+            });
+        });
+    w.app.set_snapshot(snap);
+    w.has("✻ shop 1 question · needs you: plug the phone in");
+    came(&mut w, &works("on"));
+    w.has("✻ shop needs you: plug the phone in");
+    assert_eq!(w.colour("needs you: plug"), Some(AMBER));
+    asks["asks"]["open"] = json!(2);
     w.app.set_snapshot(was);
     // Its machine goes.
     w.lists(&works("on"));
@@ -1052,6 +1112,19 @@ fn what_goes_wrong_later_stands_in_its_row() {
         .for_each(|s| s.offline_since = Some(NOW - MINUTE));
     w.app.set_snapshot(snap.clone());
     w.has("! shop mini-1 is offline. Waits for it");
+    w.has("0 awaiting input");
+    came(&mut w, &asks);
+    w.has("! shop mini-1 is offline. 2 questions · Coupon");
+    w.has("1 awaiting input");
+    // Its row can't say that its page is ready, so that isn't counted.
+    came(&mut w, &list(json!({"state": "ready"})));
+    w.has("0 awaiting input");
+    let group = GroupKey::State(super::super::model::Group::Assistants);
+    w.app.select(&RowId::Header(group.clone()));
+    w.key(KeyCode::Enter);
+    w.has("Assistants 1");
+    w.hasnt("1 waiting");
+    w.key(KeyCode::Enter);
     w.app
         .lists_came(Ok(heads(&json!({"lists": [works("paused")]}))), w.now);
     w.has("‖ shop paused · mini-1 is offline");
@@ -1080,6 +1153,14 @@ fn how_it_goes_stands_in_its_row() {
     w.key(KeyCode::Enter);
     w.has("Assistants 1");
     w.hasnt("Set up another");
+    w.hasnt("1 waiting");
+    let mut asks = works("on");
+    asks["asks"] = json!({"open": 5, "changes": 1, "first": "May I close the coupon issue?"});
+    w.lists(&asks);
+    w.has("Assistants 1 · 1 waiting");
+    w.key(KeyCode::Enter);
+    // With little room more is left of the question.
+    w.has("✻ shop 5 questions · 1 change · May I close the");
 }
 
 #[test]

@@ -3430,16 +3430,18 @@ that runs as your user on a machine with a view could use that view's token:
 
 | Route | Does |
 |---|---|
-| `GET /fleet/v1/lists` | the lists there are. One whose assistant is `on` or `paused` also has `sessions`, the ids of those that work for it, and `asks`: how many questions wait for you (`open`) and the `first` |
+| `GET /fleet/v1/lists` | the lists there are. One whose assistant is `on` or `paused` also has `sessions`, the ids of those that work for it, and `asks`, what its row says: how many questions wait for you (`open`), how many proposals of the assistant (`changes`), the `first`, and `since` when the oldest waits, where that is known; also what it `announced`, the `steps` of yours in the middle of a request, and what is finished and yours to `close`. Its `mark` is another one once any of its requests [stands differently](#the-state-of-a-request), also when only a session changed. What an automated session of the list's project, or on an open request, waits for is one of them; what a session of your own asks isn't, as that has its own row |
 | `POST /fleet/v1/lists` `{profile, project, title}` | makes one |
 | `POST /fleet/v1/lists/take-over` `{files, areas, without, shown}` | what [taking over a try-out's list](#taking-over-a-try-outs-list) would do (`plan`) and its `digest`. Sent again with that as `shown`, it does just that; when the files or the list would give another plan by then it is refused (409) |
-| `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at and how it `stands` for you (`at`: `still`, `stage`, `in_work`, `closing`, `waits`, `not_started`, `found` or `done`; what happens with it in a `line`; `since` when), `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), whether its pooltime is new enough to (`sends_words`), and to run [checks](#checks) (`runs_checks`). `own_checks` are pooltime's four; what a stage's check last said stands in the request's `waiting` |
+| `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at and how it `stands` for you (its [`state`](#the-state-of-a-request), how many there are of each in `counts`, and the list's `mark`; for older views `at`: `still`, `stage`, `in_work`, `closing`, `waits`, `not_started`, `found` or `done`; what happens with it in a `line`; `since` when), `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), whether its pooltime is new enough to (`sends_words`), and to run [checks](#checks) (`runs_checks`). `own_checks` are pooltime's four; what a stage's check last said stands in the request's `waiting` |
 | `POST /fleet/v1/lists/{id}` `{title, running, assistant}` | its title, whether its assistant works (`setting_up`, `on`, `paused`, `off`), and the session that is it |
 | `POST /fleet/v1/assistants` `{profile, project, title, machine, keep, again, taken_over}` | starts [setting one up](#setting-up-an-assistant) and answers the list's `id`, the `session` and its `machine`. With `taken_over`, the `areas` of a list that was [taken over](#taking-over-a-try-outs-list) as they were shown, it works at once; 409 when they changed |
 | `POST /fleet/v1/lists/{id}/setup/approve` `{shown, levels}` | your yes to the page it proposes: `shown` is `setup.page` as the list has it, and anything else is refused (409). `levels` are those you changed on it: `{area, level, does}`, with what that level lets it do as you were shown it |
 | `POST /fleet/v1/lists/{id}/setup/wrong` `{text, send_id}` | what is wrong with the page: it proposes another |
-| `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
-| `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
+| `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about, missing}` | something you say to it, `about` a request (`R12`) or not, and with `missing` what is missing of one that is finished but for you: a no to it as it is. `read_at` on a message says when the assistant was given it; the same `send_id` with the same text again is the same message, so make it random |
+| `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it (`taken_at`); after that it is refused with the code `read` |
+| `POST /fleet/v1/lists/{id}/requests/{R12}/close` `{shown}` | it is fine: your own step passes, and where nothing else is left it is closed, with its parts. `shown` is the request's `stands.press` as the list has it; anything else is refused (409) |
+| `POST /fleet/v1/lists/{id}/requests/{R12}/reopen` `{}` | takes that back, until the assistant was told, which is a minute later at the earliest; then it is refused with the code `read` |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/drop` `{why}` | you don't want it any more |
 | `POST /fleet/v1/lists/{id}/changes/{C2}/answer` `{shown, said, words}` | your answer to a change of how it works: `yes`, `no`, `never` (nor propose it again) or `words`. `shown` is the change as the list has it: `what`, `why`, `examples`, `counted`, `said`, `said_in` and, for a script, `reading`, those it has. Anything else is refused (409), but another `reading` only for a yes. A yes to a script is refused while it is [being read](#checks), for 5 minutes at most. A SHA-256 of the change as it is then is kept with your answer |
 | `POST /fleet/v1/lists/{id}/levels` `{area, level, from, does, limit}` | how much it decides in an [area](#how-much-an-assistant-decides). To raise one, `from` (the level it is at) and `does` (what the new one lets it do) have to be what the list's `areas` says |
@@ -3451,7 +3453,7 @@ that runs as your user on a machine with a view could use that view's token:
 | `POST /fleet/v1/lists/{id}/left` `{at, seen}` | you left the page: when, by the server's clock, and which of your messages (`["M3"]`) were in view with what became of them |
 | `DELETE /fleet/v1/lists/{id}` | deletes it with all that is on it |
 
-A server that keeps them lists the capability `lists`. A standalone one started with a `config.toml` it can't
+A server that keeps them lists the capability `lists`, and `list_states` where it says the state of each request and takes `close`. A standalone one started with a `config.toml` it can't
 read keeps them off until that is mended and it is restarted.
 
 ### Setting up an assistant
@@ -3542,8 +3544,35 @@ its list can't be deleted, set up again or given to another session, unless its 
 session that is already at work on a machine that can't be reached goes on there until it can. A session that can only read
 can't [move](#moving-a-session) or be rewound.
 
+**When it needs you**, its row in the group *Assistants* turns amber within about 5 seconds and says what for: `5 questions · May I close #188?`,
+`1 change to approve · …`, with how long the oldest question or proposal has waited. It does so while the assistant works or sleeps too, and with `stopped · ` or `failed · ` before it once its session is over. What an automated session of its project asks counts too; what a session of your own asks has its
+own row under *Needs input*. With a flag of its own it says both: `2 questions · needs you: plug the phone in`. The count at the top and the folded group include it, and the row goes back once nothing is open. A paused one stays grey and says `paused · 5 questions · …`.
+
 **When something is wrong later**, its row in the group *Assistants* says it, in place of what it works on: its machine is offline, it
-stopped or failed, a question waits for you, your plan is used up until a time, it is paused, or reading stopped and why (`Enter` tries again).
+stopped or failed, your plan is used up until a time, it is paused, or reading stopped and why (`Enter` tries again).
+
+### The state of a request
+
+The fleet server works out one `state` for each request, from the list and from what its sessions do, so that every view says the same.
+The first that fits counts:
+
+| `state` | Means | With it |
+|---|---|---|
+| `closed` | it is over | `live`: since when it is there, and where you find it |
+| `answer` | something about it waits for you: a question, a dialog or permission prompt of its session, a decision announced | `asks`: which (`Q7`, `dialog:…`). What a session asks stands at one request only |
+| `close` | every step but your own has passed: your press closes it | `live`, and `press`, which a view sends back with your press |
+| `pass` | your own step has come, more comes after it, and the assistant said where to look: your press passes only that step | as `close` |
+| `finished` | every step has passed and none is yours: the assistant closes it | `live` |
+| `queued` | nobody has begun it | |
+| `working` | its session, or something that session started, is at work, or was less than 20 minutes ago | `who`: the session, when it was last active (`active_at`, left out: now), what it `says` |
+| `waiting` | something outside has to happen first: its next step with what that waits for, the checks of its session's pull request, a schedule, a machine that is offline | `for` in words, left out where nobody said it, and when somebody looks again at the latest (`look`) |
+| `stuck` | nobody and nothing moves it | `stuck`: `why` (`ended`, `failed`, `gone`, `idle`, `offline`, `nobody`, `overdue`, `ask`), since when (`at`), and when the assistant was told (`told_at`) |
+
+- **With parts** it takes the state of those that are open: `stuck` before `working` before `waiting` before `queued`. Parts have a state too, marked `part`, and are
+  not counted. `parts` says how many are done.
+- **`stuck` begins** when the assistant is told too: after 20 minutes without a sign of life. What it has to do itself gets an hour first: to take up
+  what you said, or a next step whose time has come, at night until the morning.
+- `ask` is a step of yours in the middle of the work where nobody asked you, or said where to look.
 
 ### The page of a list
 
@@ -3753,7 +3782,7 @@ server](#starting-and-ending-sessions-fleet_start-fleet_machines-fleet_stop-flee
 what is done. Which session calls is what the machine's `pooltime agent mcp header` says, by the process that runs it, not
 what the model says; it is no wall against a program on that machine, which has the machine's token. So the tools never do what
 is yours: a stage of yours passes by your answer to a question that names it, or, only where you agreed to that, by words of yours
-that are newer than the request, and the list shows which it was. Your last answer about a stage counts: a no takes an earlier yes back. It can't drop what you asked for, nor sort a message without saying
+that are newer than the request, or by your press on the list's page, and the list shows which it was. No tool does what that press does. Your last answer about a stage counts: a no takes an earlier yes back. It can't drop what you asked for, nor sort a message without saying
 what became of each part. A list goes along when its session [moves](#moving-a-session). A session that is made an assistant
 while it runs is shown the tools once it connects again (`pooltime fleet respawn`).
 
@@ -3818,6 +3847,7 @@ yours, and starts it for that when it sleeps or its process ended: with its conv
 | What | Told |
 |---|---|
 | you wrote to it, answered a question, or dropped a request | at once; into a running turn after 2 minutes |
+| you said on the page that something is fine | after a minute, so that you can take it back |
 | you typed in another session of the project, or began one with words that may be yours; what you wrote in the assistant's own chat isn't sorted yet | after 3 minutes, or with other news |
 | a session on an open request ended before it was done | after a minute |
 | it asks something in its text, or is gone | after 3 minutes |
@@ -3840,13 +3870,13 @@ to views and the app with each session (`job`), unless the list is off. The assi
 - stands among your own sessions, not tagged automated, though you never wrote in it. That is only said in its first day, of a session
   of the list's project that is newer than the list and whose machine sends what you write. One whose tag you took off is left alone.
 
-**Following up.** Each open request has a session on it, a question to you, or a next step: what comes then, and when it is looked at
+**Following up.** Each open request has a session on it, a question to you, a press of yours on the page, or a next step: what it waits for in words (`for`), what comes then (`what`), and when it is looked at
 again or what it waits for: another request, a pull request or issue on GitHub, or the project's next release. The assistant is told of a request, and started for it, when
 
 - that time has come, or what it waited for is closed or out; so is it of a decision it announced, once the 24 hours for your no are over;
 - nobody is on it and it has no next step, an hour after a session was first on it, a stage passed or you answered about it. A machine that has been away for a day
   counts as nobody, and so does a session that ended a week ago and still says what it waits for, or whose process ended at a question;
-- all of its stages passed and it is still open, or it stands at a stage of yours and no question asks you: after an hour too, the latter after a
+- all of its stages passed and it is still open, or it stands at a stage of yours with more after it, and no question asks you, nor did the assistant say where to look: after an hour too, the latter after a
   day while a session is on it;
 - its session has other requests too, and nothing was noted on it for a day.
 
