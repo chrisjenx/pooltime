@@ -95,6 +95,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import dev.pooltime.core.drafts.AttachmentUi
+import dev.pooltime.core.drafts.PlanDraft
 import dev.pooltime.core.drafts.QuestionDraft
 import dev.pooltime.core.util.nowMs
 import androidx.compose.material3.DropdownMenu
@@ -130,7 +131,8 @@ import androidx.compose.foundation.layout.FlowRow
  * with [top] above its field, the field shown only when `showField`. [onReplyInChat] runs once the
  * field is back (to focus it). [startFolded]: a card that appears while the user types in the
  * composer starts folded, so the field does not vanish under their fingers. [savedPicks] and
- * [onPicks] keep the question's picks outside the card (see [QuestionCard]). Raising [unfold] opens a
+ * [onPicks] keep the question's picks outside the card (see [QuestionCard]), [savedWords] and [onWords]
+ * what is written about a plan. Raising [unfold] opens a
  * folded card. [prompt], a permission prompt of the session, stands before everything else: while
  * [promptOpen] it is all there is.
  */
@@ -140,11 +142,14 @@ fun AskOrReply(
     plan: ToolCall?,
     busy: Boolean,
     onLink: LinkHandler,
-    onAnswer: (String, List<DialogAnswer>) -> Unit,
+    /** The card's id, and what was answered on it. */
+    onAnswer: (card: String, String, List<DialogAnswer>) -> Unit,
     startFolded: Boolean = false,
     onReplyInChat: () -> Unit = {},
     savedPicks: (callId: String) -> QuestionDraft? = { null },
     onPicks: (QuestionDraft) -> Unit = {},
+    savedWords: (callId: String) -> PlanDraft? = { null },
+    onWords: (PlanDraft) -> Unit = {},
     unfold: Int = 0,
     promptOpen: Boolean = false,
     prompt: (@Composable () -> Unit)? = null,
@@ -154,7 +159,9 @@ fun AskOrReply(
     composer: @Composable (showField: Boolean, top: @Composable () -> Unit) -> Unit,
 ) {
     val card = question ?: plan
-    val fold = rememberSaveable(card?.id) { mutableStateOf(startFolded) }
+    // By key, here and below: a card's saved state is no other's, and waits for its card after the app
+    // was killed. The inputs of rememberSaveable are not looked at when it is restored.
+    val fold = key(card?.id) { rememberSaveable { mutableStateOf(startFolded) } }
     val open = card != null && !fold.value
     val asked = remember { unfold }
     if (unfold > asked) LaunchedEffect(unfold) { fold.value = false }
@@ -167,9 +174,11 @@ fun AskOrReply(
         prompt?.invoke()
         when {
             promptOpen -> {}
-            question != null -> QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply.takeUnless { takesNoText }, savedPicks = savedPicks, onPicks = onPicks, onlyInSession = onlyInSession, onAnswer = onAnswer)
+            question != null -> key(question.id) {
+                QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply.takeUnless { takesNoText }, savedPicks = savedPicks, onPicks = onPicks, onlyInSession = onlyInSession) { text, answers -> onAnswer(question.id, text, answers) }
+            }
             // Another plan starts at its top.
-            plan != null -> key(plan.id) { PlanCard(plan, busy, onLink, fold = fold, onReplyInChat = reply, onAnswer = onAnswer) }
+            plan != null -> key(plan.id) { PlanCard(plan, busy, onLink, fold = fold, onReplyInChat = reply, savedWords = savedWords, onWords = onWords) { text, answers -> onAnswer(plan.id, text, answers) } }
             else -> noCard()
         }
     }
@@ -512,23 +521,21 @@ fun ChoiceChips(choices: List<String>, enabled: Boolean, onPick: (String) -> Uni
 /** Test tag of the row of [ChoiceChips]. */
 const val CHOICE_CHIPS = "choice-chips"
 
-/** What is being written about a plan, and whether its dialog is [open]. */
-internal data class PlanWords(val text: String = "", val open: Boolean = false)
+/** The [PlanDraft] of plan [id], from [saved] and to [onWords] with each change. */
+internal class PlanWords(first: PlanDraft, private val onWords: (PlanDraft) -> Unit) {
+    var now by mutableStateOf(first)
+        private set
 
-/**
- * The [PlanWords] of the plan [id], under a key of its own. Under the usual one, made from the place in
- * the screen, they were lost in a turned phone: for the card of a plan that came while the screen was
- * open it seems to be another than for that of a plan that is there from the start. Compose advises
- * against own keys as two places may share one; the plan's id is only here.
- */
-@Suppress("DEPRECATION")
+    fun change(text: String = now.text, open: Boolean = now.open) {
+        now = now.copy(text = text, open = open)
+        onWords(now)
+    }
+}
+
 @Composable
-internal fun rememberPlanWords(id: String): MutableState<PlanWords> {
-    val saver = listSaver<MutableState<PlanWords>, Any>(
-        save = { listOf(it.value.text, it.value.open) },
-        restore = { (text, open) -> mutableStateOf(PlanWords(text as String, open as Boolean)) },
-    )
-    return rememberSaveable(id, saver = saver, key = "plan-words:$id") { mutableStateOf(PlanWords()) }
+internal fun rememberPlanWords(id: String, saved: (callId: String) -> PlanDraft?, onWords: (PlanDraft) -> Unit): PlanWords {
+    val keep by rememberUpdatedState(onWords)
+    return remember(id) { PlanWords(saved(id) ?: PlanDraft(id)) { keep(it) } }
 }
 
 /** A plan waiting for approval: it scrolls inside the card, its buttons stay; folds like [QuestionCard]. */
@@ -539,11 +546,13 @@ fun PlanCard(
     onLink: LinkHandler,
     fold: MutableState<Boolean> = rememberSaveable(call.id) { mutableStateOf(false) },
     onReplyInChat: (() -> Unit)? = null,
+    savedWords: (callId: String) -> PlanDraft? = { null },
+    onWords: (PlanDraft) -> Unit = {},
     onAnswer: (String, List<DialogAnswer>) -> Unit,
 ) {
-    // What they write stays through a turned phone, a killed app and a tap beside the dialog.
-    var kept by rememberPlanWords(call.id)
-    val (feedback, refuses) = kept
+    // What they write is kept past this card by whoever keeps [onWords]: it stays through a turned phone,
+    // a killed app, a tap beside the dialog, and while the card is away.
+    val words = rememberPlanWords(call.id, savedWords, onWords)
     val accent = LocalStatusColors.current.needsInput
     AskPanel {
         if (fold.value) {
@@ -563,24 +572,24 @@ fun PlanCard(
                 verticalArrangement = Arrangement.spacedBy(Spacing.xs),
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 6.dp),
             ) {
-                OutlinedButton(onClick = { kept = kept.copy(open = true) }, enabled = !busy, modifier = Modifier.heightIn(min = 44.dp)) { Text("Keep planning") }
+                OutlinedButton(onClick = { words.change(open = true) }, enabled = !busy, modifier = Modifier.heightIn(min = 44.dp)) { Text("Keep planning") }
                 Button(onClick = { onAnswer(PLAN_APPROVED, emptyList()) }, enabled = !busy, modifier = Modifier.heightIn(min = 44.dp)) { Text("Approve") }
             }
         }
     }
-    if (refuses) {
+    if (words.now.open) {
         AlertDialog(
-            onDismissRequest = { kept = kept.copy(open = false) },
+            onDismissRequest = { words.change(open = false) },
             title = { Text("What should change?") },
-            text = { OutlinedTextField(feedback, { kept = kept.copy(text = it) }, minLines = 3, modifier = Modifier.fillMaxWidth()) },
+            text = { OutlinedTextField(words.now.text, { words.change(text = it) }, minLines = 3, modifier = Modifier.fillMaxWidth()) },
             confirmButton = {
-                TextButton(enabled = feedback.isNotBlank(), onClick = {
-                    val said = kept.text
-                    kept = PlanWords()
-                    onAnswer(PLAN_REFUSED + said, emptyList())
+                TextButton(enabled = words.now.text.isNotBlank(), onClick = {
+                    // They go with their plan: until then the answer can fail to be kept, or be taken back.
+                    words.change(open = false)
+                    onAnswer(PLAN_REFUSED + words.now.text, emptyList())
                 }) { Text("Send") }
             },
-            dismissButton = { TextButton(onClick = { kept = kept.copy(open = false) }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { words.change(open = false) }) { Text("Cancel") } },
         )
     }
 }

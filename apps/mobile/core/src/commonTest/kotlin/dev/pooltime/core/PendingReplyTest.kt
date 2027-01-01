@@ -1,6 +1,7 @@
 package dev.pooltime.core
 
 import dev.pooltime.core.drafts.DraftStore
+import dev.pooltime.core.drafts.PlanDraft
 import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.outbox.Delivery
 import dev.pooltime.core.outbox.DialogAnswer
@@ -186,7 +187,7 @@ class PendingReplyTest {
     @Test
     fun aMessageToASessionThatWaitsForItsOwnerStaysInView() = rig(listOf(asks), """"state":"blocked","status":"waiting","waiting_for":"permission prompt","needs":"approve Bash"""") {
         assertNotNull(vm.transcript.value.question)
-        vm.answer("Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        vm.answer("t1", "Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
         settle(5_000)
         // For its question, answer by answer.
         assertEquals("t1", sent.single()["dialog"]!!.jsonPrimitive.content)
@@ -216,7 +217,7 @@ class PendingReplyTest {
         assertEquals("Which color?" to listOf("Red", "Blue"), asked.question to asked.options.map { it.label })
         assertEquals("warm", asked.options.first().description)
         assertFalse(vm.transcript.value.onlyInSession)
-        vm.answer("Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        vm.answer("unwritten:1", "Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
         settle(1)
         assertEquals("unwritten:1", sent.single()["dialog"]!!.jsonPrimitive.content)
         assertNull(vm.transcript.value.question)
@@ -245,7 +246,7 @@ class PendingReplyTest {
         assertFalse(vm.transcript.value.onlyInSession)
         settle(60_000)
         assertEquals(0, sent.size)
-        vm.answer("Which color?: Red\nWhich size?: Blue", listOf(DialogAnswer("Which color?", listOf("Red")), DialogAnswer("Which size?", listOf("Blue"))))
+        vm.answer("unwritten:1", "Which color?: Red\nWhich size?: Blue", listOf(DialogAnswer("Which color?", listOf("Red")), DialogAnswer("Which size?", listOf("Blue"))))
         settle(1)
         assertEquals("unwritten:1", sent.single()["dialog"]!!.jsonPrimitive.content)
     }
@@ -255,7 +256,7 @@ class PendingReplyTest {
     fun anAnswerKeptForAQuestionThatIsInTheConversationByNowStillGoes() = rig(session = unwritten(1, hook = true)) {
         val ok = answer
         answer = { respond("""{"error":"away","code":"try_again"}""", HttpStatusCode.Conflict, json) }
-        vm.answer("Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        vm.answer("unwritten:1", "Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
         settle(1)
         val before = sent.size
         answer = ok
@@ -276,7 +277,7 @@ class PendingReplyTest {
     /** With nothing in front of it, an answer never says it waits for the question it answers. */
     @Test
     fun anAnswerItsQuestionNeverTookSaysSo() = rig(listOf(asks), """"state":"blocked","status":"waiting"""") {
-        vm.answer("Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        vm.answer("t1", "Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
         settle(5_000)
         report()
         assertEquals(Delivery.Held(HeldBy.Start), kept.single().kept!!.delivery)
@@ -306,7 +307,7 @@ class PendingReplyTest {
     @Test
     fun aRefusedAnswerBringsItsCardBackAndStays() = rig(listOf(asks), """"state":"blocked"""") {
         answer = { respond("""{"error":"moved on","code":"moved_on"}""", HttpStatusCode.Conflict, json) }
-        vm.answer("Red")
+        vm.answer("t1", "Red")
         settle()
         assertEquals(Delivery.Refused(Why.QuestionOver), kept.single().kept!!.delivery)
         assertNotNull(vm.transcript.value.question)
@@ -390,7 +391,7 @@ class PendingReplyTest {
         vm.stopTranscript()
         repo.stop()
         settle()
-        vm.answer("Yes, go ahead with the plan.")
+        vm.answer("planA", "Yes, go ahead with the plan.")
         settle()
         assertEquals(0, sent.size)
         rows = rows + """{"offset":20,"uuid":"r1","role":"user","blocks":[{"type":"tool_result","tool_use_id":"planA","text":"The user refused the plan."}]}""" + plan("planB", 30)
@@ -404,11 +405,55 @@ class PendingReplyTest {
         assertEquals(Delivery.Refused(Why.QuestionOver), kept.single().kept!!.delivery)
     }
 
+    /** The next card may be open before the last one is off the screen. */
+    @Test
+    fun anAnswerIsForTheCardItWasGivenOn() {
+        fun over(id: String, n: Int) = """{"offset":$n,"uuid":"r$n","role":"user","blocks":[{"type":"tool_result","tool_use_id":"$id","text":"Answered in a terminal."}]}"""
+        val asksNext = asks.replace("\"t1\"", "\"t2\"").replace("a1", "a3").replace("Which color?", "Which wall?")
+        for (once in listOf(true, false)) {
+            rig(listOf(plan("planA", 10), over("planA", 20), plan("planB", 30)), """"state":"blocked","status":"waiting"""", once = once) {
+                assertEquals("planB", vm.transcript.value.plan?.id)
+                vm.answer("planA", "Yes, go ahead with the plan.")
+                settle(60_000)
+                assertEquals(emptyList(), sent.mapNotNull { it["dialog"]?.jsonPrimitive?.content }.filter { it != "planA" })
+                if (!once) assertEquals(0, sent.size, "this machine would take it for planB")
+                assertEquals("planB", vm.transcript.value.plan?.id, "still to be answered")
+            }
+            rig(listOf(asks, over("t1", 20), asksNext), """"state":"blocked","status":"waiting"""", once = once) {
+                vm.answer("t1", "Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+                settle(60_000)
+                assertEquals(emptyList(), sent.mapNotNull { it["dialog"]?.jsonPrimitive?.content }.filter { it != "t1" })
+                if (!once) assertEquals(0, sent.size)
+                assertEquals("t2", vm.transcript.value.question?.id)
+            }
+        }
+    }
+
+    /** What is written about a plan goes with its plan, and no sooner. */
+    @Test
+    fun whatIsWrittenAboutAPlanStaysUntilThePlanIsOver() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""") {
+        val words = PlanDraft("planA", "Not the lamp", open = true)
+        vm.savePlan(words)
+        settle()
+        assertEquals(words, vm.planDraft("planA"))
+        assertNull(vm.planDraft("planB"))
+        // Its answer is on its way, and can be taken back.
+        vm.answer("planA", "No, keep planning: Not the lamp")
+        settle()
+        assertNull(vm.transcript.value.plan)
+        assertEquals(words, vm.planDraft("planA"))
+        rows = rows + """{"offset":20,"uuid":"r1","role":"user","blocks":[{"type":"tool_result","tool_use_id":"planA","text":"The user doesn't want to proceed: Not the lamp"}]}"""
+        vm.stopTranscript()
+        vm.startTranscript()
+        settle()
+        assertNull(vm.planDraft("planA"))
+    }
+
     /** Where the machine takes an approval only for its own plan, it needs no open screen, and says which plan. */
     @Test
     fun anApprovalNamesItsPlan() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""") {
         answer = { respond("""{"error":"another plan is open","code":"moved_on"}""", HttpStatusCode.Conflict, json) }
-        vm.answer("Yes, go ahead with the plan.")
+        vm.answer("planA", "Yes, go ahead with the plan.")
         settle()
         assertEquals("planA", sent.single()["dialog"]!!.jsonPrimitive.content)
         assertEquals(Delivery.Refused(Why.QuestionOver), kept.single().kept!!.delivery)
@@ -416,7 +461,7 @@ class PendingReplyTest {
 
     @Test
     fun anOlderMachineGetsAnApprovalWithoutItsPlansId() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""", once = false) {
-        vm.answer("Yes, go ahead with the plan.")
+        vm.answer("planA", "Yes, go ahead with the plan.")
         settle()
         assertEquals("Yes, go ahead with the plan.", sent.single()["text"]!!.jsonPrimitive.content)
         assertNull(sent.single()["dialog"])

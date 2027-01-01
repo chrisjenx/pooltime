@@ -25,10 +25,14 @@ import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.drafts.AttachmentUi
 import dev.pooltime.core.drafts.DraftFile
+import dev.pooltime.core.drafts.PlanDraft
 import dev.pooltime.core.drafts.QuestionDraft
+import dev.pooltime.core.drafts.clearPlanDraft
 import dev.pooltime.core.drafts.clearQuestionDraft
+import dev.pooltime.core.drafts.planDraft
 import dev.pooltime.core.drafts.questionDraft
 import dev.pooltime.core.drafts.questionDraftStale
+import dev.pooltime.core.drafts.savePlanDraft
 import dev.pooltime.core.drafts.saveQuestionDraft
 import dev.pooltime.core.drafts.UPLOAD_INTERRUPTED
 import dev.pooltime.core.drafts.attachmentsOf
@@ -50,6 +54,7 @@ import dev.pooltime.core.transcript.BackgroundItem
 import dev.pooltime.core.transcript.backgroundWork
 import dev.pooltime.core.transcript.Suggestion
 import dev.pooltime.core.transcript.ToolCall
+import dev.pooltime.core.transcript.ToolKind
 import dev.pooltime.core.transcript.Trigger
 import dev.pooltime.core.transcript.apply
 import dev.pooltime.core.transcript.buildItems
@@ -700,32 +705,33 @@ class SessionDetailViewModel(
     }
 
     /**
-     * Answer the open question (or plan) with [text]; [answers] is what was picked for each of the
-     * question's questions. Kept until the conversation shows it, as a message is ([Outbox]).
+     * Answer question (or plan) [card] with [text]; [answers] is what was picked for each of the
+     * question's questions. Kept until the conversation shows it, as a message is ([Outbox]). It is for
+     * the card it was given on and no other: another may have come this very moment.
      */
-    fun answer(text: String, answers: List<DialogAnswer> = emptyList()) {
+    fun answer(card: String, text: String, answers: List<DialogAnswer> = emptyList()) {
         if (text.isBlank()) return
-        // The picks stay with the card, for when the answer is taken back.
+        // The picks (or the words about a plan) stay with the card, for when the answer is taken back.
         drafts.flush()
-        keep(text.trim(), emptyList(), answers)
+        keep(text.trim(), emptyList(), answers, card)
     }
 
-    /** Put [text] in the outbox, for the question or plan open now if one is; false when it can't be kept. */
-    private fun keep(text: String, images: List<PastedImage>, answers: List<DialogAnswer> = emptyList()): Boolean {
+    /** Put [text] in the outbox, for question or plan [card], else for the one open now if one is; false when it can't be kept. */
+    private fun keep(text: String, images: List<PastedImage>, answers: List<DialogAnswer> = emptyList(), card: String? = null): Boolean {
         val t = transcript.value
         val items = shown()
         val s = ui.value.session
         // One that takes no message as its answer holds it back until it is over.
-        val message = answers.isEmpty() && t.takesNoText
-        val question = t.question?.takeUnless { message }
-        val plan = t.plan?.takeIf { t.question == null }
+        val message = card == null && t.takesNoText
+        val of = card ?: if (message) null else (t.question ?: t.plan)?.id
+        val plan = of != null && items.any { it is Item.Tool && it.call.id == of && it.call.kind == ToolKind.ExitPlanMode }
         return keeping {
             // Nothing is taken from the composer or the card when it fails.
             outbox.add(
                 OutMessage(
                     outbox.id(), currentId, s?.jobId.orEmpty(), s?.name.orEmpty(), text, createdAt = clock(),
-                    card = question?.id ?: plan?.id, plan = plan != null,
-                    dialog = question?.id ?: plan?.id, answers = answers,
+                    card = of, plan = plan,
+                    dialog = of, answers = answers,
                     asked = !message && s?.let(::asksOwner) == true,
                     // This device's own copy may lack what came since: the time tells then.
                     known = saying(items, text), after = items.lastOrNull()?.key?.takeIf { t.loaded && !t.cached },
@@ -831,7 +837,19 @@ class SessionDetailViewModel(
         if (!draft.empty) repo.answerBegun(currentId, callId)
     }
 
+    /** What was written about plan [callId], kept as [questionDraft] is; null when nothing was. */
+    fun planDraft(callId: String): PlanDraft? = drafts.planDraft(sessionId)?.takeIf { it.callId == callId }
+
+    fun savePlan(draft: PlanDraft) = drafts.savePlanDraft(sessionId, draft)
+
     init {
+        // And what was written about a plan that isn't.
+        viewModelScope.launch {
+            transcript.collect { t ->
+                val saved = drafts.planDraft(sessionId) ?: return@collect
+                if (questionDraftStale(saved.callId, openPlan(t.items.filterNot { it is Item.UserText && it.pending })?.id, settled = t.loaded && !t.cached)) drafts.clearPlanDraft(sessionId)
+            }
+        }
         // Picks for a question that is no longer open (answered elsewhere, the turn ended, or
         // another question came) go.
         viewModelScope.launch {

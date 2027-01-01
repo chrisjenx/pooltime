@@ -1,10 +1,9 @@
 package dev.pooltime.ui
 
 import androidx.compose.foundation.layout.Column
-import androidx.compose.runtime.MutableState
-import androidx.compose.runtime.remember
-import androidx.compose.ui.test.junit4.StateRestorationTester
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.junit4.createComposeRule
+import dev.pooltime.core.drafts.PlanDraft
 import dev.pooltime.ui.screens.transcript.PlanWords
 import dev.pooltime.ui.screens.transcript.rememberPlanWords
 import org.junit.Assert.assertEquals
@@ -21,29 +20,49 @@ class PlanWordsTest {
     @get:Rule
     val rule = createComposeRule()
 
-    private val written = PlanWords("Not the lamp", open = true)
+    /** As the session keeps it outside the card. */
+    private var saved: PlanDraft? = null
 
-    /** Write about plan p1, make the screen anew with plan [next] at another place in it, and say what stands there. */
-    private fun after(next: String): PlanWords {
-        var plan = "p1"
-        lateinit var words: MutableState<PlanWords>
-        val restore = StateRestorationTester(rule)
-        var first = true
-        restore.setContent {
-            val late = remember { first.also { first = false } }
-            if (late) Column { words = rememberPlanWords(plan) } else words = rememberPlanWords(plan)
+    /** The plan on the card (none: it is away), and whether the composer stands at another place. */
+    private val plan = mutableStateOf<String?>("p1")
+    private val elsewhere = mutableStateOf(false)
+    private var words: PlanWords? = null
+
+    private fun show() = rule.setContent {
+        val id = plan.value
+        words = null
+        if (id != null) {
+            if (elsewhere.value) Column { words = rememberPlanWords(id, { saved?.takeIf { s -> s.callId == it } }, { saved = it }) }
+            else words = rememberPlanWords(id, { saved?.takeIf { s -> s.callId == it } }, { saved = it })
         }
-        rule.runOnIdle {
-            words.value = written
-            plan = next
-        }
-        restore.emulateSavedInstanceStateRestore()
-        return rule.runOnIdle { words.value }
+    }
+
+    private fun write() = rule.runOnIdle { words!!.change("Not the lamp", open = true) }
+    private fun now() = rule.runOnIdle { words!!.now }
+    private val written = PlanDraft("p1", "Not the lamp", open = true)
+
+    @Test
+    fun theyStayWhileTheCardIsAway() {
+        show()
+        write()
+        rule.runOnIdle { plan.value = null }
+        rule.runOnIdle { plan.value = "p1" }
+        assertEquals(written, now())
     }
 
     @Test
-    fun theyStayInATurnedPhone() = assertEquals(written, after("p1"))
+    fun theyStayWhenTheComposerMoves() {
+        show()
+        write()
+        rule.runOnIdle { elsewhere.value = true }
+        assertEquals(written, now())
+    }
 
     @Test
-    fun theyAreNeverAnotherPlans() = assertEquals(PlanWords(), after("p2"))
+    fun theyAreNeverAnotherPlans() {
+        show()
+        write()
+        rule.runOnIdle { plan.value = "p2" }
+        assertEquals(PlanDraft("p2"), now())
+    }
 }

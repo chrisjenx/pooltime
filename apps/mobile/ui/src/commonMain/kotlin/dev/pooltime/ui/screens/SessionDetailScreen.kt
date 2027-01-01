@@ -400,8 +400,8 @@ fun SessionDetailScreen(
         }
     }
     // A message sent while a question is open would answer it (Claude Code takes the session's next
-    // message as the answer): ask first.
-    var confirmSend by remember { mutableStateOf(false) }
+    // message as the answer): ask first, and for this question (its id) alone.
+    var confirmSend by remember { mutableStateOf<String?>(null) }
     val typing = imeVisible()
     val composerBox: @Composable (Modifier) -> Unit = { mod ->
         if (s != null) {
@@ -415,12 +415,14 @@ fun SessionDetailScreen(
                 plan = transcript.plan,
                 busy = ui.busy,
                 onLink = links,
-                onAnswer = { text, answers -> haptics.confirm(); vm.answer(text, answers) },
+                onAnswer = { card, text, answers -> haptics.confirm(); vm.answer(card, text, answers) },
                 startFolded = focus.focused,
                 onReplyInChat = { if (canReply && !ui.gone) focus.request() },
                 // Kept by the session, not the screen: opening another session and back keeps them.
                 savedPicks = vm::questionDraft,
                 onPicks = { vm.saveQuestion(it.callId, it.picks, it.page) },
+                savedWords = vm::planDraft,
+                onWords = vm::savePlan,
                 unfold = unfold,
                 promptOpen = promptOpen,
                 prompt = {
@@ -469,7 +471,7 @@ fun SessionDetailScreen(
                     onSend = {
                         // One that takes no message as its answer holds it back.
                         if (transcript.question != null && !transcript.takesNoText) {
-                            confirmSend = true
+                            confirmSend = transcript.question?.id
                         } else {
                             haptics.confirm()
                             // An Undo of an edit is over with it.
@@ -859,9 +861,11 @@ fun SessionDetailScreen(
             dismissButton = { TextButton(onClick = { renaming = false }) { Text("Cancel") } },
         )
     }
-    if (confirmSend) {
+    // Another question, or none: what they say yes to here would answer that, or nothing.
+    if (confirmSend != transcript.question?.id) confirmSend = null
+    if (confirmSend != null) {
         AlertDialog(
-            onDismissRequest = { confirmSend = false },
+            onDismissRequest = { confirmSend = null },
             title = { Text("Claude is waiting on its question") },
             text = {
                 Text(
@@ -871,12 +875,14 @@ fun SessionDetailScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    confirmSend = false
+                    val of = confirmSend
+                    confirmSend = null
+                    if (of != vm.transcript.value.question?.id) return@TextButton
                     haptics.confirm()
                     vm.sendReply()
                 }) { Text("Send as the answer") }
             },
-            dismissButton = { TextButton(onClick = { confirmSend = false }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { confirmSend = null }) { Text("Cancel") } },
         )
     }
     if (confirmRemove && s != null) {
