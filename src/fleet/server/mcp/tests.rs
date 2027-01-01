@@ -1966,6 +1966,93 @@ async fn an_adopt_whose_machine_stops_waiting_after_the_refresh_still_stores_the
     assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
 }
 
+/// From here on `mcp.db` refuses `write` (`INSERT ON mcp_adopted`, say): what is on disk then is
+/// what a server that stopped right before that write leaves behind.
+fn stop_before(fleet_dir: &Path, write: &str) {
+    Connection::open(fleet_dir.join(DB_FILE))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER stopped BEFORE {write} BEGIN SELECT RAISE(ABORT, 'stopped'); END;"
+        ))
+        .unwrap();
+}
+
+/// The server starts again on what [`stop_before`] left.
+fn start_again(fleet_dir: &Path) -> Broker {
+    Connection::open(fleet_dir.join(DB_FILE))
+        .unwrap()
+        .execute_batch("DROP TRIGGER stopped")
+        .unwrap();
+    Broker::open(fleet_dir).unwrap()
+}
+
+#[tokio::test]
+async fn a_server_that_stops_while_it_stores_an_adoption_never_holds_tokens_it_says_it_did_not_take(
+) {
+    // Each write after the refresh. Together: each waits out the store's retries.
+    let stops = [
+        "UPDATE ON mcp_grants WHEN NEW.status = 'ok'",
+        "INSERT ON mcp_adopted",
+        "DELETE ON mcp_adopting WHEN (SELECT status FROM mcp_grants) = 'ok'",
+    ];
+    futures_util::future::join_all(stops.map(|write| async move {
+        let f = fake_upstream().await;
+        *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+        let fx = fleet();
+        fx.allow("mini-1");
+        let dir = fx._dir.path();
+        stop_before(dir, write);
+        let r = fx.adopt(&fx.machine, &f, json!({})).await;
+        assert_eq!(r.status(), 409, "{write}: the stop was reached");
+        assert_eq!(f.refreshes.load(Ordering::SeqCst), 1, "{write}");
+
+        let b = start_again(dir);
+        let hash = crate::fleet::sync::sha256_hex(b"RT-LAPTOP");
+        let taken = adopted_before(&b, "claude-personal", "linear", "", &hash)
+            .await
+            .unwrap();
+        let held = b.store.grant("claude-personal", "linear").unwrap();
+        // Holding the new tokens while the machine is told to go on with its used-up copy is
+        // what gets both revoked.
+        assert_eq!(
+            (held.map(|g| g.status), taken),
+            (None, false),
+            "{write}: all of it or nothing"
+        );
+        assert!(b.store.unfinished_adoptions().unwrap().is_empty());
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_sign_out_that_stops_halfway_changes_nothing() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    assert_eq!(fx.adopt(&fx.machine, &f, json!({})).await.status(), 200);
+    let dir = fx._dir.path();
+    stop_before(dir, "DELETE ON mcp_grants");
+    let store = &fx.state.mcp.as_ref().unwrap().store;
+    assert!(store.remove("claude-personal", "linear").is_err());
+
+    let b = start_again(dir);
+    let hash = crate::fleet::sync::sha256_hex(b"RT-LAPTOP");
+    assert!(b
+        .store
+        .grant("claude-personal", "linear")
+        .unwrap()
+        .is_some());
+    assert!(
+        adopted_before(&b, "claude-personal", "linear", "", &hash)
+            .await
+            .unwrap(),
+        "still signed in, so still known as taken from the machine"
+    );
+    assert!(b.store.remove("claude-personal", "linear").unwrap());
+    assert!(!b.store.remove("claude-personal", "linear").unwrap());
+}
+
 #[test]
 fn an_adoption_a_stopped_server_left_halfway_is_undone_at_the_next_start() {
     let dir = tempfile::tempdir().unwrap();
