@@ -28,6 +28,8 @@ data class ListsState(
     val at: Long? = null,
     /** Why the newest isn't here; nothing of what is on one. */
     val error: String? = null,
+    /** Those that the last reading didn't get: they are as they were before. */
+    val old: Set<String> = emptySet(),
 )
 
 /**
@@ -116,6 +118,7 @@ class Lists(
             val sessions = statesOf(s.snapshot)
             val was = _state.value.lists.associateBy { it.id }
             var error: String? = null
+            val old = HashSet<String>()
             val now = clock()
             val with = HashMap(readWith)
             val lists = parseHeads(from.lists()).mapNotNull { head ->
@@ -127,20 +130,27 @@ class Lists(
                     parseList(from.list(head.id)).also { with[head.id] = sessions to now }
                 } catch (e: ListUnreadable) {
                     error = e.message
+                    old += head.id
+                    known
+                } catch (e: ApiError.Unreachable) {
+                    // The others may be read all the same.
+                    error = e.message
+                    old += head.id
                     known
                 } catch (e: ApiError.Server) {
                     // Deleted since.
                     if (e.status == 404) return@mapNotNull null
                     error = e.message
+                    old += head.id
                     known
                 }
             }
             readWith = with
-            _state.value = ListsState(lists, loaded = true, at = clock(), error = error)
+            _state.value = ListsState(lists, loaded = true, at = clock(), error = error, old = old)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            _state.value = _state.value.copy(error = e.message ?: "they could not be read")
+            _state.value = _state.value.copy(error = e.message ?: "they could not be read", old = emptySet())
         }
     }
 

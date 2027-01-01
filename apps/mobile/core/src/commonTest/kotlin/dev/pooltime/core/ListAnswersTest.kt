@@ -1,9 +1,14 @@
 package dev.pooltime.core
 
+import dev.pooltime.core.proto.SessionState
+import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.ActivityKind
+import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.lists.GivenStep
 import dev.pooltime.core.lists.ListAnswers
 import dev.pooltime.core.lists.Lists
+import dev.pooltime.core.lists.OnLists
 import dev.pooltime.core.lists.OwnerList
 import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.proto.FleetJson
@@ -49,6 +54,10 @@ class ListAnswersTest {
         /** So long the server takes for what is sent, and the list it can't write. */
         var takes = 0L
         var broken: String? = null
+
+        /** The list nobody can read: by an error, or (with [cut]) without an answer. */
+        var unread: String? = null
+        var cut = false
         private val json = headersOf("Content-Type", "application/json")
         private val engine = testEngine(scope.testScheduler) { req ->
             val path = req.url.encodedPath.removePrefix("/fleet/v1/lists").trim('/')
@@ -56,6 +65,7 @@ class ListAnswersTest {
             if (req.method == HttpMethod.Get) {
                 reads += path
                 if (path.isEmpty()) respond("""{"lists":[${rev.entries.joinToString(",") { """{"id":"${it.key}","rev":${it.value}}""" }}]}""", headers = json)
+                else if (path == unread) if (cut) error("gone") else respond("""{"error":"no"}""", HttpStatusCode.InternalServerError, json)
                 else respond(body(path), headers = json)
             } else {
                 posts += path to FleetJson.parseToJsonElement(req.body.toByteArray().decodeToString()).jsonObject
@@ -271,6 +281,41 @@ class ListAnswersTest {
         f.reads.clear()
         advanceTimeBy(600_000)
         assertEquals(emptyList(), f.reads)
+    }
+
+    /** Where a request stands hangs on the sessions, and on the time. */
+    @Test
+    fun aListIsReadAgainForItsSessionsAndItsAge() = runTest {
+        val f = Fleet(this)
+        fun sessions(vararg s: FleetSession) {
+            f.state.value = SessionsState(Snapshot(sessions = s.toList(), serverCapabilities = listOf(ServerCapability.LISTS)), Link.Live)
+        }
+        val a = FleetSession(sessionId = "a", state = SessionState.Working)
+        sessions(a)
+        advanceTimeBy(Lists.OFTEN_MS + 1)
+        f.reads.clear()
+        sessions(a.copy(activity = Activity(ActivityKind.Idle)))
+        advanceTimeBy(Lists.OFTEN_MS)
+        assertEquals(listOf("", "blog", "shop"), f.reads.sorted())
+        f.reads.clear()
+        advanceTimeBy(Lists.AGE_MS + Lists.OFTEN_MS)
+        assertEquals(1, f.reads.count { it == "shop" })
+    }
+
+    @Test
+    fun aListThatCantBeReadHoldsUpNoOther() = runTest {
+        for (without in listOf(false, true)) {
+            val f = Fleet(this)
+            f.cut = without
+            f.unread = "shop"
+            f.rev["shop"] = 5
+            f.answers.pick("blog", f.q("blog", "Q1"), 1)
+            advanceTimeBy(ListAnswers.HOLD_MS + Lists.OFTEN_MS + 1)
+            assertEquals(setOf("shop"), f.lists.state.value.old)
+            assertEquals(2, f.list("shop").questions.size)
+            assertEquals(0, f.list("blog").questions.size)
+            assertEquals(OnLists(), f.answers.state.value)
+        }
     }
 
     @Test

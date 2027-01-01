@@ -105,6 +105,9 @@ class ListAnswers(
     /** Until what failed is tried again. */
     private var pause: Job? = null
 
+    /** Something new is to be sent, or the connection is back: what failed in this round goes again without a [pause]. */
+    private var afresh = false
+
     init {
         scope.launch { fleet.map { it.link == Link.Live }.distinctUntilChanged().collect { if (it) go() } }
         scope.launch { lists.state.collect(::settle) }
@@ -204,11 +207,14 @@ class ListAnswers(
     /** Send all that waits, one after the other; what failed before is tried again at once. */
     private fun go() {
         pause?.cancel()
+        afresh = true
         if (sending?.isActive == true) return
         sending = scope.launch {
             var tries = 0
             while (fleet.value.link == Link.Live) {
                 val to = api() ?: return@launch
+                if (afresh) tries = 0
+                afresh = false
                 // A list that can't be reached holds up no other; on one, messages keep their order.
                 val stuck = mutableSetOf<String>()
                 while (true) {
@@ -218,6 +224,7 @@ class ListAnswers(
                     if (g != null) send(to, g) || stuck.add(g.list) else if (t != null) send(to, t) || stuck.add(t.list) else break
                 }
                 if (stuck.isEmpty()) return@launch
+                if (afresh) continue
                 val wait = launch { delay(AGAIN_MS[minOf(tries++, AGAIN_MS.lastIndex)]) }
                 pause = wait
                 wait.join()
@@ -257,10 +264,12 @@ class ListAnswers(
 
     /** A newer list: what it has is over, and so is what was refused and is no longer asked. */
     private fun settle(s: ListsState) {
-        if (!s.loaded || s.error != null) return
+        // An error that names no list: none was read.
+        if (!s.loaded || (s.error != null && s.old.isEmpty())) return
         val lists = s.lists.associateBy { it.id }
         change { all ->
             all.copy(given = all.given.filter { g ->
+                if (g.list in s.old) return@filter true
                 val list = lists[g.list]
                 when (g.step) {
                     GivenStep.Holding, GivenStep.Going -> true
