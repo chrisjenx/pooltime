@@ -10,6 +10,8 @@ import dev.pooltime.core.lists.underWay
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.AlertsWith
+import dev.pooltime.core.proto.Automated
+import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.SessionState
@@ -79,6 +81,12 @@ class AssistantsTest {
         // Its own dialog is one more; what it only wrote is about its questions, and alone is said in words.
         assertEquals(3, open(2, asking("a-1", "answer: Which?").copy(dialog = "t2")).open)
         assertEquals(2, open(2, asking("a-1", "Have a look?")).open)
+        assertEquals(3, open(2, asking("a-1", "approve ExitPlanMode")).open)
+        fun flag(source: FlagSource) = at("a-1").copy(needsYou = NeedsYou(what = "send feedback", source = source, since = 1))
+        assertEquals(listOf(2, 3), listOf(FlagSource.Agent, FlagSource.Shell).map { open(2, flag(it)).open })
+        // Away, nobody can answer that.
+        val away = asking("a-1", "answer: Which?").copy(offlineSince = 1)
+        assertEquals(2, assistants(listOf(list("a", questions = 2)), OnLists(), Snapshot(offlineSessions = listOf(away))).single().open)
         open(0, asking("a-1", "Have a look?")).let { assertTrue(it.open == 0 && it.waits) }
         // Paused it speaks for none of them, and from an older server nobody says so.
         assertEquals(2, open(2, session("a-1"), prompts.copy(alertsWith = null)).open)
@@ -93,5 +101,17 @@ class AssistantsTest {
         assertEquals(4, counts(snap, all).blocked)
         assertEquals(1, counts(snap, all).working)
         assertEquals(2, counts(snap).blocked)
+    }
+
+    /** A session of its that counts itself isn't counted once more with it; an automated one has only that. */
+    @Test
+    fun whatItsSessionsWaitForCountsOnce() {
+        for (automated in listOf(null, Automated())) {
+            val s = session("x").copy(state = SessionState.Blocked, needs = "approve Bash: ls", automated = automated, alertsWith = AlertsWith("a", "a-1", waits = true))
+            val snap = Snapshot(sessions = listOf(session("a-1"), s))
+            val all = assistants(listOf(list("a")), OnLists(), snap)
+            assertEquals(1, all.single().open)
+            assertEquals(1, counts(snap, all).blocked, "$automated")
+        }
     }
 }

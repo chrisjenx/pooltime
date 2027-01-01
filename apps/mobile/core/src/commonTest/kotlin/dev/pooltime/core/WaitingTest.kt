@@ -659,6 +659,32 @@ class WaitingNotificationsTest {
         assertEquals(listOf("b"), cues)
     }
 
+    /** The first list can overtake the word that the app is on screen: what the next one brings has its banner. */
+    @OptIn(kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi::class)
+    @Test
+    fun a_list_before_the_word_of_the_foreground_takes_no_cue_along() = kotlinx.coroutines.test.runTest {
+        val fg = kotlinx.coroutines.flow.MutableStateFlow(true)
+        val late = object : kotlinx.coroutines.flow.StateFlow<Boolean> by fg {
+            override suspend fun collect(collector: kotlinx.coroutines.flow.FlowCollector<Boolean>): Nothing {
+                kotlinx.coroutines.delay(100)
+                fg.collect(collector)
+            }
+        }
+        val states = kotlinx.coroutines.flow.MutableStateFlow(live(s("a", SessionState.Working)).copy(updatedAt = 1))
+        val rec = Recorder()
+        val w = dev.pooltime.core.notify.WaitingNotifications(states, { true }, rec, backgroundScope, late) { true }
+        val cues = mutableListOf<String>()
+        backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) { w.inApp.collect { cues += it.sessionId } }
+        w.start()
+        testScheduler.runCurrent()
+        assertEquals(1, rec.kept.size)
+        testScheduler.advanceTimeBy(200)
+        states.value = live(s("a", SessionState.Blocked)).copy(updatedAt = 2)
+        testScheduler.runCurrent()
+        assertEquals(listOf("a"), cues)
+        assertEquals(1, rec.kept.size)
+    }
+
     @Test
     fun a_long_question_is_cut_between_letters() {
         val needs = "x".repeat(98) + "\uD83D\uDE00 and more"

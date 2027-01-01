@@ -429,15 +429,20 @@ class WaitingNotifications(
         // counts (not only a changed snapshot): the first after a return to the foreground sweeps
         // even when nothing changed while away.
         val signals = merge(
-            foreground.map { Signal.Foreground(it) },
+            foreground.map { Signal.Foreground },
             states.filter { !it.cached && it.snapshot != null }.map { Signal.Fresh(it.snapshot!!, it.updatedAt) },
         )
         job = scope.launch {
             var sweep = false
+            var on = false
             var last: Long? = null
             signals.collect { sig ->
+                // Read here, not taken from the signal: a list can overtake that, and the one after it would count as the return.
+                val shown = foreground.value
+                if (shown && !on) sweep = true
+                on = shown
                 when (sig) {
-                    is Signal.Foreground -> if (sig.on) sweep = true
+                    Signal.Foreground -> Unit
                     is Signal.Fresh -> {
                         val snap = sig.snapshot
                         val pushed = ServerCapability.APP_PRESENCE in snap.serverCapabilities && registered()
@@ -446,7 +451,6 @@ class WaitingNotifications(
                         val news = newsWatcher.next(snap)
                         val spokenFor = spokenFor(snap)
                         ended.filter { it !in spokenFor }.forEach(notifier::clear)
-                        val shown = foreground.value
                         // While it connects again the old list comes once more: that doesn't know what began to wait meanwhile.
                         val isNew = sig.at == null || sig.at != last
                         last = sig.at
@@ -477,7 +481,7 @@ class WaitingNotifications(
         (snap.sessions + snap.offlineSessions).filter { it.alertsWith?.waits == true }.flatMapTo(HashSet()) { listOf(it.sessionId, it.alertsWith!!.session) }
 
     private sealed interface Signal {
-        data class Foreground(val on: Boolean) : Signal
+        data object Foreground : Signal
         class Fresh(val snapshot: Snapshot, val at: Long?) : Signal
     }
 

@@ -1,6 +1,8 @@
 package dev.pooltime.core.lists
 
 import dev.pooltime.core.prompt.atPrompt
+import dev.pooltime.core.prompt.toolOf
+import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.SessionsState
@@ -29,24 +31,27 @@ data class Assistant(
 
     val waits: Boolean get() = asks.isNotEmpty() || others.isNotEmpty() || stuck
 
+    /** Whether it counts as one more that waits: not for sessions of its that count themselves. */
+    val counts: Boolean get() = asks.isNotEmpty() || stuck || others.any { it.automated != null }
+
     /**
      * How many things its row counts, as many as the alert on the phone says ([FleetSession.alertsWith]); 0 where nothing but
-     * its own session waits: the row says what for. What that only wrote, and its flag, are about the questions beside them.
+     * its own session waits: the row says what for. What that only wrote, and the flag its agent raised, are about the questions beside them.
      */
     val open: Int get() {
         if (asks.isEmpty() && others.isEmpty()) return 0
-        val own = session?.takeIf { it.alertsWith != null && stuck }
-        return asks.size + others.sumOf { maxOf(1, standsAt(it)) } + (own?.let { maxOf(if (asks.isEmpty()) 1 else 0, standsAt(it)) } ?: 0)
+        val own = session?.takeIf { it.alertsWith != null && it.offlineSince == null && stuck }
+        return asks.size + others.sumOf { maxOf(1, standsAt(it)) } + (own?.let { maxOf(if (asks.isEmpty() || it.needsYou?.source == FlagSource.Shell) 1 else 0, standsAt(it)) } ?: 0)
     }
 
     fun goesBy(session: String): Boolean = id == session || list.assistant == session || this.session?.let { it.jobId == session || session in it.otherIds } == true
 }
 
-/** How many permission prompts and question dialogs [s] stands at. */
+/** How many permission prompts, plans and question dialogs [s] stands at. */
 private fun standsAt(s: FleetSession): Int {
     if (!asks(s)) return 0
     val dialog = setOfNotNull(s.dialog, s.dialogHook).size == 1 && !s.dialogs
-    val some = atPrompt(s) || s.dialogs || s.dialog != null || s.dialogHook != null || s.needs.orEmpty().trimStart().startsWith("answer:")
+    val some = atPrompt(s) || s.waitingFor != null || s.needs?.let(::toolOf) != null || s.dialogs || s.dialog != null || s.dialogHook != null || s.needs.orEmpty().trimStart().startsWith("answer:")
     return maxOf(if (some) 1 else 0, s.promptHooks.size + if (dialog) 1 else 0)
 }
 
