@@ -1,0 +1,40 @@
+shop assistant   on · ctrl+x: its settings, pause           4 to answer · 3 to close  ·  2 stuck · 9 being worked on · 7 waiting · 18 queued
+
+ Needs you ──────────────────────────────────────────────────────────────────────────────────────────────────────────── who asks · since ──
+ ✓ Show the delivery day in the cart like this?  Yes                                                                        cart has read it
+ ? Delete the 340 test orders from last spring?   can't be undone                                                         clean orders    1h
+   All have the mail address of the test account. None was paid. They distort the sales figures.
+
+   1 Delete the 340 orders for good
+   2 Keep them, and leave them out of the sales figures
+   3 ✎ In my own words
+
+ ? images wants to run a command                                                                                                images   40m
+ ? Pay for the address service? About 12 € a month                                                                       the assistant   20m
+ ? May it stop asking about changes that match pictures you approved?                                                    the assistant    5m
+
+ ✓ Finished: fine to close?  3
+   Postcode check                     live in the shop since yesterday 18:10 · release 2.4
+   Faster search                      live in the shop since yesterday 18:10 · release 2.4
+   Wish list                          live in the shop since Monday · release 2.3
+
+ Since you were here yesterday, 11:00 ─────────────────────────────────────────────────────────────────────────────────────────────────────
+ ▸ it decided without you  2   Released 2.5: 3 fixes · Merged #251, a newer date library                                              3h ago
+   you asked: “can people pick a saturday?”                                                                                  answered 4h ago
+     Not today: the delivery service has it for 2 € more per parcel, but it is off in your contract.
+
+ Work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ! stuck  2   the assistant has to get these going again                                                                         it was told
+   Search by colour                   nobody is on it: its session ended 6h ago                                                      40m ago
+   Sizes in a table                   its session sizes did nothing for 3h                                                            2h ago
+ ● being worked on  9                                                                                   session · last active · what it says
+   Coupons can be combined            coupons       now         tests are running · 3 of 5 parts done
+   Vouchers that expire               vouchers      now         writes the reminder mail · 2 of 4 parts done
+   Refund without a call              refund        40s ago     the form is done, the mail is still to do
+   Search suggests products           search        now         the index is built, the search box is still to do
+   Login with a code by mail          login         now         its 2 subagents run the tests
+   Export of the order history        export        now         started 50 minutes ago
+──────────────────────────────────────────────────────────────────────────────────────────── ↓ opt+↓ next part: more work · the assistant ──
+❯ a wish, an idea or a question for the assistant
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  1–3, then enter, to answer · → opens the session clean orders · tab for the chat                            ← or esc: fold it, then leave

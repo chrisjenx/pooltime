@@ -1,0 +1,24 @@
+shop    5 to answer · 3 to close · 2 stuck · 9 worked on · 7 waiting · 18 queued
+
+   Refund without a call      refund    40s ago  the form is done, the mail is…
+   Search suggests products   search    now      the index is built, the searc…
+   Login with a code by mail  login     now      its 2 subagents run the tests
+   Export of the order histo… export    now      started 50 minutes ago
+   Sort by delivery time      sorting   1m ago   started 25 minutes ago
+   Faster checkout on phones  checkout  now      answers the review of #244
+   Address step               address   now      second review of #240, one re…
+ ◷ waiting  7                                               for what · next look
+   Cart remembers you         for the checks of #241                      in 50m
+   Fewer steps to pay         for the checks of #238                      in 50m
+   Dark footer                for a review of #246                         in 2h
+   Order mails go out twice   for the next release: #236 is merged      tomorrow
+   Footer links to the retur… for the next release: #243 is merged      tomorrow
+   Receipt as a PDF           for the next release: #239 is merged      tomorrow
+   Phone number is asked for… for the delivery service's answer         tomorrow
+ ▸ queued  18   not begun · next: Gift cards
+ The assistant ────────────────────────────────────────────────────────────────
+❯▸ It is on, 13 sessions.   Settings, sessions, pause
+────────────────────────────────────────────────────────────────────────────────
+❯ a wish, an idea or a question for the assistant
+────────────────────────────────────────────────────────────────────────────────
+  enter opens it · opt+↑ part before · tab: chat                ← esc: sessions

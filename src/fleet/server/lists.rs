@@ -6,7 +6,7 @@ pub(super) mod asking;
 mod checks;
 mod closings;
 mod heard;
-mod lives;
+pub mod lives;
 pub(super) mod news;
 mod pulls;
 mod reads;
@@ -222,6 +222,17 @@ impl ListStore {
         let read =
             |(h, about, _): (Head, String, String)| Some((h, serde_json::from_str(&about).ok()?));
         Ok(kept.filter_map(read).collect())
+    }
+
+    /// Whether the owner answered the flag raised at `since` on one of the lists.
+    pub fn flag_answered(&self, since: u64) -> Result<bool, ListError> {
+        for (h, _) in self.all()? {
+            // One that this build can't read hides no flag either.
+            if self.read(&h.id).is_ok_and(|(_, l)| l.flag_answered(since)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether [`ListStore::all`] leaves one out that it can't read.

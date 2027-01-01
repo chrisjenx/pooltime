@@ -1,0 +1,40 @@
+shop assistant › its settings and sessions
+
+ What it may decide by itself ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   Merging          ●●○ ask about some  merges fixes, once all checks are green      you set it on 18 December        4 decisions in 30 days
+   Releases         ●●○ ask about some  releases fixes, once all checks are green    your yes, yesterday               1 decision in 30 days
+   Visible changes  ●○○ ask me          shows you pictures first, also for a fix     unchanged since the set-up
+   Starting work    ●○○ ask me          what it finds waits for you                  unchanged since the set-up
+   Cleaning up      ●●○ ask about some  removes its own finished sessions            unchanged since the set-up        1 decision in 30 days
+   Spending money   ●○○ ask me          anything beyond your Claude plan             unchanged since the set-up
+   Can't be undone  ●○○ ask me          before it deletes data or the like           unchanged since the set-up
+   Your rules       2   a newer version of a library is a fix · nothing is merged on a Friday evening
+ ▸ You said never to suggest  1   raising Cleaning up to “don't ask”
+   When two of these apply, the stricter one counts.
+
+ How work gets done here ───────────────────────────────────────────────────────────────────── each step, and what shows that it is done ──
+   planned → building → in review → merged → live → you look
+   building         its session says so
+   in review        its session says so
+   merged           GitHub says the pull request is merged
+   live             a script you approved looks at the shop
+   you look         only you: “fine, close it” on the list
+
+ Its sessions ────────────────────────────────────────────────────────────────────────────────────────────── works on · is · last active ──
+   coupons        Coupons can be combined          at work                                                                               now
+   vouchers       Vouchers that expire             at work                                                                               now
+   refund         Refund without a call            at work                                                                           40s ago
+   search         Search suggests products         at work                                                                               now
+ ❯ login          Login with a code by mail        at work                                                                               now
+   export         Export of the order history      at work                                                                               now
+   sorting        Sort by delivery time            at work                                                                            1m ago
+   checkout       Faster checkout on phones        at work                                                                               now
+   address        Address step                     at work                                                                               now
+   cart           Delivery day in the cart         asks you                                                                           3h ago
+   clean orders   Old test orders                  asks you                                                                           1h ago
+   images         Slow product images              asks you                                                                          40m ago
+   sizes          Sizes in a table                 idle                                                                               3h ago
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ a wish, an idea or a question for the assistant
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  → or enter opens the session login · opt+↑ the part before · tab for the chat                            ← or esc: back to shop assistant

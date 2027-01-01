@@ -11,7 +11,7 @@ use super::super::super::ui::{grey, AMBER, RED};
 use super::super::levels;
 use super::super::script::{beside, shows, successor, text_of, Beside, Had, NoYes, Reader};
 use super::super::{data, Fold, Key, Spot};
-use super::{bold, ends, fit, green, marked, width, Builder, NARROW};
+use super::{bold, fit, green, marked, width, Builder, NARROW};
 use crate::fleet::list::checks::Fact;
 use crate::fleet::list::levels::{Change, What};
 use crate::fleet::list::reading::{deletes, Outcome};
@@ -684,25 +684,6 @@ impl Builder<'_> {
             What::Check { .. } => "a session's word is enough".into(),
             _ => "the steps before".into(),
         }
-    }
-
-    /// What they said yes to since they were last here.
-    pub(super) fn agreed(&mut self, c: &Change, at: u64, holds: bool) {
-        let mut why = format!("your yes, {}", data::clock(at, None));
-        if !holds {
-            why += ", changed again since";
-        }
-        let title = match self.width < NARROW {
-            true => name(c),
-            false => format!("How work gets done: {}", name(c)),
-        };
-        let left = vec![
-            Span::raw(" ⇄ "),
-            Span::raw(title),
-            Span::styled(format!("   {why}"), grey()),
-        ];
-        let right = self.who("", Some(at));
-        self.push(ends(left, right, self.width), None);
     }
 
     /// The rows of a script that has the whole window, and how many of them are the script's.

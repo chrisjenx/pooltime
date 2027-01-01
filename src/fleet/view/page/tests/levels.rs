@@ -124,8 +124,8 @@ fn a_change_stands_apart_and_never_opens_by_itself() {
     let mut l = shop(&["Q7"]);
     l["changes"]["C1"] = change();
     let mut p = open(&l, less(&["Q7"]).1, (104, 40));
-    p.has("1 to answer · 1 change");
-    p.has("⇄ What it decides: Releases   ●○○ ask me → ●●○ ask about some");
+    p.has("2 to answer");
+    p.has(" ? May it decide more by itself? Releases: “ask about some” instead of “ask me”");
     // The last question is answered: nothing opens.
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
@@ -140,7 +140,7 @@ fn a_change_stands_apart_and_never_opens_by_itself() {
 }
 
 #[test]
-fn a_yes_takes_a_press_and_goes_after_ten_seconds() {
+fn a_yes_takes_a_press_and_goes_at_once() {
     let (mut p, _) = proposed((104, 40));
     p.key(KeyCode::Enter);
     p.has("╭─ What it decides: Releases ─");
@@ -156,13 +156,10 @@ fn a_yes_takes_a_press_and_goes_after_ten_seconds() {
     assert!(p.app.lists.held.is_empty());
     p.has("not sent: enter again");
     p.key(KeyCode::Enter);
-    p.has("starts in 10s, on your yes");
+    p.has("your yes is on its way");
     p.hasnt("Changed");
     // A stray `enter` on it takes nothing back.
     p.quick(KeyCode::Enter);
-    p.now += Duration::from_secs(9);
-    assert!(sent(&mut p).is_empty());
-    p.now += Duration::from_secs(1);
     let s = sent(&mut p).remove(0);
     assert_eq!(s.said().unwrap(), crate::fleet::list::levels::Said::Yes);
     assert_eq!(s.shown["what"]["to"], "some");
@@ -178,7 +175,7 @@ fn a_yes_is_taken_back_before_and_after() {
     assert_eq!(p.page().at, Spot::Back(1));
     p.key(KeyCode::Enter);
     assert!(p.app.lists.held.is_empty());
-    p.has("1 change");
+    p.has("3 to answer");
 
     l["changes"]["C1"]["verdict"] = json!({"said": "yes", "at": NOW, "digest": "", "view": "me"});
     l["about"]["moves"] = json!([
@@ -211,7 +208,6 @@ fn a_yes_that_may_have_arrived_is_not_taken_back_unseen() {
     p.key(KeyCode::Enter);
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
-    p.now += HOLD_FOR_GOOD;
     let mut s = sent(&mut p).remove(0);
     s.tried = Some(p.now);
     let now = p.now;
@@ -229,8 +225,8 @@ fn no_and_own_words_go_as_they_are() {
         p.key(KeyCode::Enter);
         p.key(KeyCode::Char(n));
         p.key(KeyCode::Enter);
-        p.has("enter to change it");
-        p.now += HOLD;
+        p.has("on its way");
+        assert!(p.says().starts_with("enter changes your answer"));
         assert_eq!(sent(&mut p).remove(0).said().unwrap(), said);
     }
     let (mut p, _) = proposed((104, 40));
@@ -238,7 +234,6 @@ fn no_and_own_words_go_as_they_are() {
     p.key(KeyCode::Char('4'));
     p.write("only on workdays");
     p.key(KeyCode::Enter);
-    p.now += HOLD;
     let s = sent(&mut p).remove(0);
     assert_eq!(
         (s.said().unwrap(), s.words.as_deref()),
@@ -260,7 +255,7 @@ fn no_and_own_words_go_as_they_are() {
 fn a_yes_in_a_small_window_takes_all_of_it_seen() {
     let (_, mut l) = proposed((56, 16));
     l["changes"]["C1"]["why"] =
-        json!("you said yes to it each time and changed nothing. ".repeat(6));
+        json!("you said yes to it each time and changed nothing. ".repeat(12));
     let small = || {
         let mut p = open(&l, less(&["Q2", "Q7"]).1, (56, 16));
         p.quick(KeyCode::Esc);
@@ -392,8 +387,9 @@ fn undoing_says_first_what_it_takes() {
     let mut l = shop(&[]);
     decided(&mut l);
     let mut p = open(&l, less(&[]).1, (104, 40));
-    p.has("decided without you  2");
-    p.has("⇄ Releases   ●○○ ask me → ●●○ ask about some   your yes,");
+    p.has("▸ it decided without you  2   ");
+    // What they set themselves stands on its own page.
+    p.hasnt("” again");
     at(&mut p, Spot::Fold(Fold::Decided));
     p.key(KeyCode::Enter);
     at(&mut p, Spot::Decision(2));
@@ -441,7 +437,7 @@ fn what_cannot_be_undone_is_said_openly_with_a_no() {
     let mut p = open(&l, less(&["Q7"]).1, (104, 40));
     p.has("! Delete the 340 test orders");
     p.has("in 23h unless you say no");
-    p.has("1 to answer · 1 can't be undone");
+    p.has("2 to answer");
     at(&mut p, Spot::Decision(9));
     p.key(KeyCode::Enter);
     p.key(KeyCode::Char('1'));

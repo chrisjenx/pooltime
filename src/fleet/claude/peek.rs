@@ -300,6 +300,11 @@ fn dialogs_of(path: &Path, tool: &str) -> Option<DialogRows> {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        // What was sent to the model has the answer too, without what was picked, and can come first.
+        let kind = row.get("type").and_then(Value::as_str);
+        if kind.is_some_and(|k| k.starts_with("api-request")) {
+            continue;
+        }
         let shown = |uuid: &str| live.as_ref().is_none_or(|ix| ix.get().shows(uuid));
         if row.get("isSidechain").and_then(Value::as_bool) == Some(true)
             || !(row.get("uuid").and_then(Value::as_str)).is_none_or(shown)
@@ -1348,6 +1353,35 @@ mod tests {
         rows.push(done("b"));
         let none = p(&rows);
         assert!(none.answered_at.is_some() && none.asks.is_none());
+    }
+
+    /// Claude Code notes what it sends to the model in rows of its own. One of these can come before the row
+    /// of the answer, and doesn't say what was answered.
+    #[test]
+    fn the_copy_of_an_answer_sent_to_the_model_does_not_answer_a_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.jsonl");
+        let raw = json!([{"question": "Which color?", "options": []}]);
+        let asked = tool("t1", "AskUserQuestion", json!({"questions": raw}));
+        let result =
+            json!({"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "Blue"}]});
+        let sent = line(json!({"type": "api-request-blob", "message": result}));
+        let answer = line(
+            json!({"type": "user", "timestamp": "2027-01-01T10:00:00.000Z",
+            "message": result, "toolUseResult": {"answers": {"Which color?": "Blue"}}}),
+        );
+        let read = |rows: &[&String]| {
+            let rows: Vec<&str> = rows.iter().map(|r| r.as_str()).collect();
+            std::fs::write(&p, rows.join("\n")).unwrap();
+            dialogs(&p).unwrap()
+        };
+        let d = read(&[&asked, &answer, &sent]);
+        assert!(d.open.is_empty() && d.done[0].took("Blue"));
+        let d = read(&[&asked, &sent, &answer]);
+        assert!(d.open.is_empty() && d.done[0].took("Blue"));
+        // Only sent so far: what it was answered is still to come.
+        let d = read(&[&asked, &sent]);
+        assert!(d.open.len() == 1 && d.done.is_empty());
     }
 
     #[test]

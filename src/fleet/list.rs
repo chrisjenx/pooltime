@@ -12,6 +12,7 @@
 pub mod checks;
 pub mod closing;
 pub mod levels;
+pub mod listed;
 pub mod news;
 pub mod open;
 pub mod press;
@@ -420,6 +421,9 @@ pub struct Question {
     pub for_good: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<u64>,
+    /// The need of a session that it stands for: that asks the owner nowhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need: Option<listed::Need>,
     /// The stage of that request which option `yes` passes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,

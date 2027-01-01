@@ -15,6 +15,7 @@ mod keys;
 mod levels;
 mod message;
 mod pictures;
+mod press;
 mod rows;
 mod script;
 mod setup;
@@ -33,6 +34,7 @@ use super::app::{within, Action, App};
 use super::input::Input;
 use super::model::RowId;
 use crate::fleet::list::levels::{Area, Level};
+use crate::fleet::list::state::State;
 use crate::fleet::list::{Question, Running};
 use crate::fleet::proto::{server_capability, FleetSession};
 use crate::fleet::retry;
@@ -43,6 +45,7 @@ pub(super) use chat::Chat;
 pub use data::{heads, Head, NotRead, Read, Waits};
 pub(super) use draw::{layout, paint, Layout};
 pub(super) use pictures::{kind as picture_kind, open as open_pictures};
+pub use press::Ask as PressAsk;
 pub use setup::Ask as SetupAsk;
 pub(super) use web::{FromWeb, Here};
 
@@ -53,9 +56,12 @@ const SELDOM: Duration = Duration::from_secs(30);
 const WATCHED: Duration = Duration::from_secs(5);
 /// How long an answer to a question takes at the most before another may be asked for.
 const GIVE_UP: Duration = Duration::from_secs(40);
-/// How long an answer is held, in which it can be changed; and one that can't be undone.
-const HOLD: Duration = Duration::from_secs(5);
-const HOLD_FOR_GOOD: Duration = Duration::from_secs(10);
+/// An `enter` within this long of the last one is that, held down: most keyboards begin to repeat a key
+/// sooner.
+const HELD_DOWN: Duration = Duration::from_millis(700);
+/// Two of them closer than this are one that is held down, which repeats. So long an answer that can't be
+/// undone waits before it goes: a slow keyboard's first repeat looks like a second press until the next one.
+const REPEATS: Duration = Duration::from_millis(500);
 /// How long a question's row says that whoever asked has the answer, before it leaves.
 const LEAVES: Duration = Duration::from_secs(5);
 /// How long until one that couldn't be handed over is tried again.
@@ -73,6 +79,8 @@ pub enum Do {
         text: String,
         send_id: String,
         about: Option<u64>,
+        /// What they say is missing there, of something finished.
+        missing: bool,
     },
     Drop {
         list: String,
@@ -88,6 +96,8 @@ pub enum Do {
     },
     Pictures(pictures::Show),
     Copy(u64, String),
+    /// A request is fine, or is that no more.
+    Press(PressAsk),
     /// What the owner says to the page of a set-up.
     Setup {
         list: String,
@@ -124,7 +134,8 @@ impl Key {
 pub enum Fold {
     /// The questions beside the open one, in a small window.
     Others,
-    WentOut,
+    /// What is finished since they were here.
+    Finished,
     /// What the assistant decided without them.
     Decided,
     /// More of what it decided in an area.
@@ -135,9 +146,9 @@ pub enum Fold {
     Rules,
     /// Who wrote a script that wants a yes.
     Wrote,
-    Waits,
-    NotStarted,
-    Done,
+    /// The requests that nobody has begun.
+    Queued,
+    /// What a set-up found.
     Found,
     Sessions,
     /// Those of the project that aren't the assistant's.
@@ -169,6 +180,9 @@ pub enum Spot {
     Drop(u64),
     DropYes(u64),
     DropNo(u64),
+    /// Of a finished request: it is fine, and something is missing.
+    Fine(u64),
+    Missing(u64),
     Session(String),
     /// More of a change that is longer than the window, from 1.
     Read(Key, usize),
@@ -205,6 +219,46 @@ pub enum Spot {
     Turn,
 }
 
+impl Spot {
+    /// The row that a line in something open belongs to.
+    fn row(&self) -> Option<Spot> {
+        use Spot::*;
+        Some(match self {
+            Back(n) => Question(Key::Change(*n)),
+            On(n, _) | Link(n, _) | Tell(n) | Drop(n) | DropYes(n) | DropNo(n) => Request(*n),
+            Fine(n) | Missing(n) => Request(*n),
+            Undo(n) | UndoYes(n) | UndoNo(n) | Again(n, _) => Decision(*n),
+            ReadWay(s) | EndWay(s) => Way(s.clone()),
+            EndRule(n) => Rule(*n),
+            Level(a, _) | HowTo(a) => Area(*a),
+            _ => match draw::open_of(self)? {
+                Open::Question(k) => Question(k),
+                _ => return None,
+            },
+        })
+    }
+
+    /// Whether it is the row of something, on which `enter` only opens, folds or leads on.
+    fn is_row(&self) -> bool {
+        use Spot::*;
+        matches!(
+            self,
+            Question(_)
+                | Request(_)
+                | Fold(_)
+                | Decision(_)
+                | Message(_)
+                | Session(_)
+                | Assistant
+                | Area(_)
+                | Rule(_)
+                | Way(_)
+                | Steps
+                | Turn
+        )
+    }
+}
+
 /// The one thing that is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Open {
@@ -225,6 +279,7 @@ struct Behind {
     open: Option<Open>,
     at: Spot,
     top: usize,
+    trail: Vec<Spot>,
 }
 
 /// An answer that the assistant doesn't have yet.
@@ -243,7 +298,6 @@ struct Held {
     asks: Option<Asks>,
     /// Since when it may have arrived: another answer can't take its place then.
     tried: Option<Instant>,
-    for_good: bool,
     due: Instant,
     state: HeldState,
     /// To the task that sends it, while a session is open.
@@ -267,12 +321,34 @@ pub enum Go {
 
 #[derive(Debug, PartialEq)]
 enum HeldState {
-    Holding,
+    /// It goes with the next turn of the view.
+    New,
     Sending,
     /// It couldn't be handed over, and is tried again.
     Waiting,
     /// The server has it: in the list of this `rev`.
     Sent(u64),
+}
+
+/// An answer that wants a second `enter`: to which question, as it was shown, and what.
+#[derive(Clone, Debug, PartialEq)]
+struct Unsure {
+    question: u64,
+    shown: serde_json::Value,
+    picked: Option<usize>,
+    words: Option<String>,
+    /// A click that only brings the window to the front is no second `enter`, nor the other way round.
+    clicked: bool,
+}
+
+/// What was last pressed to do something.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Stroke {
+    #[default]
+    Enter,
+    /// An `enter` that is held down.
+    Repeat,
+    Click,
 }
 
 /// An answer on its way.
@@ -298,6 +374,10 @@ struct Said {
     send_id: String,
     text: String,
     about: Option<u64>,
+    /// What is missing there ([`Do::Say`]).
+    missing: bool,
+    /// The group that request stood in then.
+    stood: Option<State>,
     /// The server has it: in the list of this `rev`.
     kept: Option<u64>,
 }
@@ -372,6 +452,10 @@ struct Words {
     limit: Input,
     /// What they changed and wrote on the page of a set-up.
     setup: setup::Draft,
+    /// The requests that were said to be fine here ([`press`]).
+    fine: BTreeMap<u64, press::Fine>,
+    /// The requests of which what is written in `tell` is missing, each with the group it stood in then.
+    lacks: HashMap<u64, State>,
     said: Vec<Said>,
     /// Words that didn't arrive, under the id they had: they may be there after all.
     retry: Vec<(String, Option<u64>, String)>,
@@ -393,8 +477,6 @@ struct Page {
     at: Spot,
     open: Option<Open>,
     unfolded: HashSet<Fold>,
-    /// Nothing waited for the owner when it was opened.
-    quiet: bool,
     /// Answers that are shown whole.
     whole: HashSet<u64>,
     /// Questions that are.
@@ -403,13 +485,13 @@ struct Page {
     find: Option<Input>,
     /// Where the cursor was before finding.
     found_from: Spot,
-    /// The question whose own words came out of the field, by Tab.
-    lifted: Option<Key>,
     /// A number that chose something, and where the cursor was: typing on makes it text.
     digit: Option<Digit>,
     came_up: Option<Instant>,
     /// When words came into the field by themselves.
     moved: Option<Instant>,
+    /// When the cursor went to another row by itself, as its own was gone ([`App::land`]).
+    landed: Option<Instant>,
     /// The questions on the page in their order: one that ended without the owner stays until the page
     /// is left, one that they answered leaves by itself ([`App::answers_leave`]).
     rows: Vec<Row>,
@@ -440,10 +522,31 @@ struct Page {
     copied: Option<(Key, String)>,
     note: Option<(String, Instant)>,
     esc: Option<Instant>,
+    /// They closed the request that the cursor is on: it goes to what stands for that ([`App::land`]).
+    follow: bool,
+    /// The rows around the cursor as finding began.
+    found_trail: Vec<Spot>,
+    /// They had this page open before.
+    was_here: bool,
+    /// When they last did something here.
+    keyed: Option<Instant>,
     dropping: Option<u64>,
-    /// The requests on it, with their stage, when the cursor came among them: none changes its place
+    /// The request of which they say what is missing.
+    missing: Option<u64>,
+    /// An answer that can't be undone, with the question as it was shown: `enter` once more sends it.
+    sure: Option<(Unsure, Instant)>,
+    /// Whether that it asks for it was on the screen.
+    sure_shown: bool,
+    stroke: Stroke,
+    /// `1` or `2` was the last key: it may begin what they want to say.
+    began: Option<press::Began>,
+    /// When what a press on the request under the cursor does became something else.
+    other: Option<Instant>,
+    /// When the last `enter` came.
+    entered: Option<Instant>,
+    /// The requests on it, with their state, when the cursor came among them: none changes its place
     /// meanwhile.
-    pinned: RefCell<Option<Vec<(u64, data::Place)>>>,
+    pinned: RefCell<Option<Vec<(u64, State)>>>,
     /// How it goes with the page of a set-up, while that is what is shown.
     setup: setup::State,
     /// The assistant's own page opens once the list is there.
@@ -476,6 +579,9 @@ struct View {
     spots: RefCell<Vec<(Spot, bool)>>,
     /// Which of them the cursor was on last.
     index: Cell<usize>,
+    /// The rows after that one then, and the ones before it, the nearest first: where the cursor goes when its
+    /// own row is gone.
+    trail: RefCell<Vec<Spot>>,
     /// The sorted messages that were in view.
     seen: RefCell<BTreeSet<u64>>,
     /// Which rows of the open change were in view, of how many at which width, and whether all were.
@@ -501,16 +607,15 @@ impl Page {
             at: Spot::Nowhere,
             open: None,
             unfolded: HashSet::new(),
-            quiet: false,
             whole: HashSet::new(),
             all: HashSet::new(),
             words: Words::default(),
             find: None,
             found_from: Spot::Nowhere,
-            lifted: None,
             digit: None,
             came_up: None,
             moved: None,
+            landed: None,
             rows: Vec::new(),
             leaving: HashMap::new(),
             elsewhere: None,
@@ -527,7 +632,18 @@ impl Page {
             copied: None,
             note: None,
             esc: None,
+            follow: false,
+            found_trail: Vec::new(),
+            was_here: false,
+            keyed: None,
             dropping: None,
+            missing: None,
+            sure: None,
+            sure_shown: false,
+            stroke: Stroke::default(),
+            began: None,
+            other: None,
+            entered: None,
             pinned: RefCell::default(),
             setup: setup::State::default(),
             to_itself: false,
@@ -549,9 +665,10 @@ impl Page {
         };
         if draw::open_of(&self.at) == self.open {
             self.at = Spot::Question(key);
-            (self.digit, self.lifted) = (None, None);
+            self.digit = None;
         }
         self.open = None;
+        self.sure = None;
     }
 
     fn asks(&self, key: &Key) -> Option<&Asks> {
@@ -612,9 +729,6 @@ impl Page {
         }
         if self.open_question() == Some(was) {
             self.open = Some(Open::Question(key.clone()));
-        }
-        if self.lifted.as_ref() == Some(was) {
-            self.lifted = Some(key.clone());
         }
         if self.all.remove(was) {
             self.all.insert(key.clone());
@@ -754,6 +868,7 @@ impl App {
         let mut words = page.words;
         // Only its page waits for the list to say so itself.
         words.said.retain(|s| s.kept.is_none());
+        words.fine.retain(|_, f| f.pending());
         self.lists.words.insert(page.list.clone(), words);
         self.lists
             .held
@@ -810,7 +925,12 @@ impl App {
                     (_, Some(h)) if p.unread == Some(h.rev) => false,
                     (None, None) => p.trouble.is_none(),
                     (None, Some(_)) => true,
-                    (Some(r), h) => h.is_some_and(|h| h.rev > r.rev) || p.setup_asks(now),
+                    (Some(r), h) => {
+                        // A head without one says nothing of how its requests stand.
+                        let stands = |h: &Head| h.mark.is_some() && h.mark != r.mark;
+                        let other = |h: &Head| h.rev > r.rev || (h.rev == r.rev && stands(h));
+                        h.is_some_and(other) || p.setup_asks(now)
+                    }
                 };
                 new.then(|| Want::List(p.list.clone()))
             }
@@ -862,6 +982,16 @@ impl App {
     }
 
     pub(super) fn list_came(&mut self, id: &str, got: Result<Read, NotRead>, now: Instant) {
+        let before = self.offered();
+        self.list_read(id, got, now);
+        let after = self.offered();
+        if let (Some(p), true) = (&mut self.lists.page, after != before) {
+            // A number from just now was for what stood there.
+            p.other = Some(now);
+        }
+    }
+
+    fn list_read(&mut self, id: &str, got: Result<Read, NotRead>, now: Instant) {
         self.lists.flying = false;
         let Some(p) = self.lists.page.as_mut().filter(|p| p.list == id) else {
             return;
@@ -876,10 +1006,16 @@ impl App {
             // Two answers can pass each other.
             Ok(read) if p.read.as_ref().is_some_and(|r| r.rev > read.rev) => {}
             Ok(read) => {
+                // What came is as new as what the heads say, or newer: it isn't read for that again.
+                let heads = self.lists.heads.iter_mut();
+                for h in heads.filter(|h| h.id == id && h.rev <= read.rev) {
+                    h.mark.clone_from(&read.mark);
+                }
                 let first = p.read.is_none();
                 if first {
                     p.opened = read.now;
                     p.since = read.whole.about.left_at.unwrap_or(read.made_at);
+                    p.was_here = read.whole.about.left_at.is_some();
                 }
                 (p.trouble, p.unread) = (None, None);
                 let there = |s: &Said| s.kept.is_some_and(|rev| rev <= read.rev);
@@ -919,6 +1055,19 @@ impl App {
                     p.open_itself();
                 }
                 p.is_set(now);
+                // What was asked about one that is over by now isn't asked any more.
+                let over = |n: u64| {
+                    let all = p.read.as_ref().map(|r| &r.whole.requests);
+                    all.and_then(|a| a.get(&n))
+                        .is_none_or(|r| r.closed_at.is_some())
+                };
+                if p.dropping.is_some_and(over) {
+                    p.dropping = None;
+                    // Only from there: they may be writing somewhere else by now.
+                    if let Spot::Drop(n) | Spot::DropYes(n) | Spot::DropNo(n) = p.at {
+                        (p.digit, p.at) = (None, Spot::Request(n));
+                    }
+                }
             }
         }
     }
@@ -1107,18 +1256,9 @@ impl App {
     /// The first thing that can be done stands open, or under the cursor.
     fn page_begin(&mut self, now: Instant) {
         if !self.open_next(None, now) {
-            // Nothing waits: there is room for what else is of interest, as long as the page is open.
-            let p = self.lists.page.as_mut().expect("it is open");
-            p.quiet = p.rows.iter().all(|r| match &r.key {
-                Key::Asked(n) => (p.read.as_ref())
-                    .is_some_and(|l| l.whole.questions.get(n).is_some_and(|q| q.unread())),
-                _ => false,
-            });
-            if p.quiet {
-                p.unfolded.insert(Fold::NotStarted);
-            }
             // The cursor stands on what may change, which opens only by a press, else on the first
             // request, else on the first row there is.
+            let p = self.lists.page.as_ref().expect("it is open");
             let (width, height) = p.view.size.get();
             let area = ratatui::layout::Rect::new(0, 0, width, height.max(1000));
             let at = layout(self, area, now, crate::util::now_ms()).and_then(|l| {
@@ -1236,29 +1376,109 @@ impl App {
         }
     }
 
-    /// Keep the answer to question `n` for a moment, then send it; the next question opens, but after
-    /// what can't be undone.
+    /// Send the answer to question `n`; the next one opens.
     fn answer(&mut self, n: u64, picked: Option<usize>, words: Option<String>, now: Instant) {
         let Some(q) = self.question(n) else {
             return;
         };
-        let (shown, for_good) = (q.asks(), q.for_good);
+        let shown = q.asks();
+        let settles = is_for_good(q, picked);
         let p = self.lists.page.as_ref().expect("it is open");
         if p.open_question() != Some(&Key::Asked(n)) {
             return;
         }
-        self.hold(Key::Asked(n), shown, picked, words, for_good, now);
-        self.close_answered(&Key::Asked(n), !for_good, now);
+        let clicked = p.stroke == Stroke::Click;
+        self.hold(Key::Asked(n), shown, picked, words, now);
+        if let Some(h) = self.lists.held.last_mut().filter(|_| settles && !clicked) {
+            h.due = now + REPEATS;
+        }
+        self.close_answered(&Key::Asked(n), true, now);
     }
 
-    /// Hold an answer to `key`, which was `shown`, before it goes: longer with `for_good`.
+    /// Whether an answer to question `n` goes with this `enter`: what can't be undone takes a second one.
+    fn is_sure(
+        &mut self,
+        n: u64,
+        picked: Option<usize>,
+        words: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        let Some(q) = self.question(n).filter(|q| is_for_good(q, picked)) else {
+            return true;
+        };
+        let it = Unsure {
+            question: n,
+            shown: q.asks(),
+            picked,
+            words: words.map(str::to_owned),
+            clicked: self
+                .lists
+                .page
+                .as_ref()
+                .is_some_and(|p| p.stroke == Stroke::Click),
+        };
+        let p = self.page();
+        let was = p.sure.take().filter(|(was, _)| *was == it);
+        let asked = match was {
+            // Held down it asks anew each time, and too soon after the first it asks on.
+            Some((_, at)) if p.stroke != Stroke::Repeat => at,
+            _ => now,
+        };
+        let sure = now.saturating_duration_since(asked) >= HELD_DOWN;
+        p.sure = (!sure).then_some((it, asked));
+        sure
+    }
+
+    /// What the page shows is on the screen: a second `enter` counts only from then on.
+    pub(super) fn page_shown(&mut self, now: Instant) {
+        if let Some(p) = &mut self.lists.page {
+            let shown = std::mem::replace(&mut p.sure_shown, p.sure.is_some());
+            if let Some((_, at)) = p.sure.as_mut().filter(|_| !shown) {
+                *at = now;
+            }
+        }
+    }
+
+    /// The `enter` that sent an answer for good to `key` is held down: it was no second one. The question
+    /// asks again.
+    fn not_sent_after_all(&mut self, key: &Key, now: Instant) -> bool {
+        let Some(list) = self.lists.page.as_ref().map(|p| p.list.clone()) else {
+            return false;
+        };
+        let its = |h: &Held| h.key == *key && h.list == list;
+        let waits = |h: &Held| h.state == HeldState::New && h.due > now;
+        let Some(i) = (self.lists.held.iter()).position(|h| its(h) && waits(h)) else {
+            return false;
+        };
+        let h = self.lists.held.remove(i);
+        let Key::Asked(question) = h.key else {
+            return false;
+        };
+        let last = h.shown["options"].as_array().map_or(0, Vec::len) + 1;
+        let p = self.page();
+        p.open = Some(Open::Question(key.clone()));
+        p.at = Spot::Choice(key.clone(), h.picked.unwrap_or(last));
+        if let Some(text) = h.words.as_ref().or(h.draft.as_ref()) {
+            put_back(p.words.own.entry(key.clone()).or_default(), text);
+        }
+        let it = Unsure {
+            question,
+            shown: h.shown,
+            picked: h.picked,
+            words: h.words,
+            clicked: false,
+        };
+        p.sure = Some((it, now));
+        true
+    }
+
+    /// Keep an answer to `key`, which was `shown`, until it is there.
     fn hold(
         &mut self,
         key: Key,
         shown: serde_json::Value,
         picked: Option<usize>,
         words: Option<String>,
-        for_good: bool,
         now: Instant,
     ) {
         let p = self.lists.page.as_mut().expect("it is open");
@@ -1274,29 +1494,29 @@ impl App {
             reply: None,
             asks: None,
             tried: None,
-            for_good,
-            due: now + if for_good { HOLD_FOR_GOOD } else { HOLD },
-            state: HeldState::Holding,
+            due: now,
+            state: HeldState::New,
             go: None,
             web: None,
         });
     }
 
-    /// Question `key` has its answer: it folds, and with `next` the one after it opens.
+    /// Question `key` has its answer: it folds, and with `next` the one after it opens. The cursor stays on
+    /// the answer: what is pressed next is not for a question that came up just now.
     fn close_answered(&mut self, key: &Key, next: bool, now: Instant) {
         let p = self.lists.page.as_mut().expect("it is open");
         p.open = None;
-        p.lifted = None;
         p.at = Spot::Question(key.clone());
         if next {
             self.open_next(Some(key), now);
+            self.page().at = Spot::Question(key.clone());
         }
         self.ask_sync();
     }
 
-    /// The answers that are to go now. With `all` the rest too, each still held for its time: a
-    /// session is open, and nobody looks at the page meanwhile. With `at_once`, not even that: the
-    /// view ends.
+    /// The answers that are to go now. With `all` also those that couldn't be handed over, each once it is
+    /// tried again: a session is open, and nobody looks at the page meanwhile. With `at_once` right now:
+    /// the view ends.
     pub(super) fn answers_due(&mut self, now: Instant, all: bool, at_once: bool) -> Vec<Send> {
         let mut out = Vec::new();
         for h in self.lists.held.iter_mut().filter(|h| h.web.is_none()) {
@@ -1309,10 +1529,10 @@ impl App {
                 };
                 let _ = go.send(tell);
                 if back && h.state == HeldState::Sending {
-                    h.state = HeldState::Holding;
+                    h.state = HeldState::Waiting;
                 }
             }
-            let ready = matches!(h.state, HeldState::Holding | HeldState::Waiting);
+            let ready = matches!(h.state, HeldState::New | HeldState::Waiting);
             if !ready || !(all || h.due <= now) {
                 continue;
             }
@@ -1345,22 +1565,22 @@ impl App {
         let Some(i) = self.lists.held.iter().position(its) else {
             return;
         };
-        let why = match got {
+        let why = match &got {
             // The page has it already: this one was sent twice.
-            Ok(rev) if self.page_has(&s.list, rev) => {
+            Ok(rev) if self.page_has(&s.list, *rev) => {
                 self.lists.held.remove(i);
                 return;
             }
             Ok(rev) => {
                 self.lists.held[i].go = None;
-                self.lists.held[i].state = HeldState::Sent(rev);
+                self.lists.held[i].state = HeldState::Sent(*rev);
                 // Nobody waits for the list to say so where its page isn't open.
                 if self.lists.page.as_ref().is_none_or(|p| p.list != s.list) {
                     self.lists.held.remove(i);
                 }
                 return;
             }
-            Err(e) => match not_taken(&e) {
+            Err(e) => match not_taken(e) {
                 Some(why) => why,
                 None => {
                     let h = &mut self.lists.held[i];
@@ -1373,7 +1593,9 @@ impl App {
         };
         // It is open again, and what the owner wrote is still there.
         let h = self.lists.held.remove(i);
+        let read = refused_as_read(&got);
         let text = match h.is_yes() {
+            _ if read => "It has read your answer already: say below what is different.".into(),
             true => format!("Not approved: {why}."),
             false => format!("Your answer was not taken: {why}."),
         };
@@ -1381,8 +1603,11 @@ impl App {
             self.yes_refused(&s.list, &s.key, &h.shown);
         }
         let words = self.words_of(&s.list);
-        if let Some(w) = h.words.or(h.draft) {
-            put_back(words.own.entry(h.key).or_default(), &w);
+        match h.words.or(h.draft) {
+            // Nothing takes them there any more.
+            Some(w) if read => put_back(&mut words.field, &w),
+            Some(w) => put_back(words.own.entry(h.key).or_default(), &w),
+            None => {}
         }
         words.failed = Some(text.clone());
         if self.lists.page.as_ref().is_none_or(|p| p.list != s.list) {
@@ -1424,6 +1649,11 @@ impl App {
         if all.any(|w| w.said.iter().any(|s| s.kept.is_none()) || w.unsent()) {
             out.push("What you told your assistant may not have arrived: look at its list again.");
         }
+        let open = self.lists.page.iter().map(|p| &p.words);
+        let mut all = self.lists.words.values().chain(open);
+        if all.any(|w| w.fine.values().any(press::Fine::pending)) {
+            out.push("A request you said is fine, or took that back of, may not have changed: look at it again.");
+        }
         out.into_iter().map(str::to_owned).collect()
     }
 
@@ -1463,6 +1693,7 @@ impl App {
             None => &mut words.field,
         };
         put_back(input, &s.text);
+        words.lacks.extend(s.about.zip(s.stood));
         words.retry.push((s.text, s.about, s.send_id));
         let title = self.page_read().and_then(|r| {
             let r = r.whole.requests.get(&s.about?)?;
@@ -1470,9 +1701,11 @@ impl App {
         });
         let mut text = format!("Not sent: {why}.");
         if let Some(p) = self.lists.page.as_mut().filter(|_| open) {
+            p.missing = p.missing.or(s.about.filter(|_| s.missing));
             // The cursor goes back with it, unless it is elsewhere by now.
             if let Some(n) = s.about.filter(|n| p.at == Spot::Request(*n)) {
-                if p.open == Some(Open::Request(n)) {
+                p.missing = s.missing.then_some(n).or(p.missing);
+                if p.open == Some(Open::Request(n)) || s.missing {
                     p.at = Spot::Tell(n);
                 }
             }
@@ -1528,6 +1761,18 @@ impl App {
     }
 }
 
+/// Whether the answer `picked` to `q` lets something happen that can't be undone: a choice that is known not
+/// to be the yes lets nothing happen.
+fn is_for_good(q: &Question, picked: Option<usize>) -> bool {
+    q.for_good && (picked.is_none() || q.yes.is_none() || q.yes == picked)
+}
+
+/// Whether the server took it no more because the assistant has read what was there.
+pub(super) fn refused_as_read<T>(got: &anyhow::Result<T>) -> bool {
+    let code = |e| retry::refused(e)?.code.as_deref();
+    got.as_ref().err().and_then(code) == Some("read")
+}
+
 /// Why the server refused an answer, if it did: trying again changes nothing.
 pub(super) fn not_taken(e: &anyhow::Error) -> Option<String> {
     let r = retry::refused(e)?;
@@ -1561,6 +1806,7 @@ impl Words {
         let setup = self.setup.is_empty();
         self.field.is_empty()
             && self.said.is_empty()
+            && self.fine.is_empty()
             && setup
             && !picked
             && all.all(Input::is_empty)

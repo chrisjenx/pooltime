@@ -178,7 +178,7 @@ impl Page_ {
     }
 
     fn held(&mut self) -> Vec<Send> {
-        let t = self.now + HOLD;
+        let t = self.now;
         self.app.answers_due(t, false, false)
     }
 }
@@ -222,7 +222,7 @@ fn a_dialog_is_read_when_it_opens_and_answered_with_what_was_shown() {
     assert!(p.says().starts_with("enter to answer: Green"));
     p.quick(KeyCode::Enter);
     p.has("✓ Which colour for the sale banner?  Green");
-    p.has("goes to sale · enter to change it");
+    p.has("on its way");
     let sent = p.held();
     assert_eq!(sent.len(), 1);
     let r = sent[0].reply.clone().unwrap();
@@ -453,7 +453,11 @@ fn a_dialogs_answer_is_tried_again_as_the_same_one() {
     p.app.set_snapshot(f.clone());
     p.app
         .answer_sent(&first, Err(refused(409, Some("try_again"))), p.now);
-    p.has("waits for mini-1 · enter to change it");
+    p.has("waits for mini-1");
+    assert!(p
+        .says()
+        .starts_with("enter changes your answer, until its session has read it"));
+    p.now += AGAIN;
     let again = p.held().remove(0);
     assert_eq!(again.reply, first.reply);
     let mut lost = again.clone();
@@ -462,6 +466,7 @@ fn a_dialogs_answer_is_tried_again_as_the_same_one() {
     p.has("not confirmed yet, tried again");
     p.key(KeyCode::Enter);
     assert_eq!(p.app.lists.held.len(), 1, "it may be there");
+    p.now += AGAIN;
     let third = p.held().remove(0);
     assert_eq!(
         (third.reply, third.tried),
@@ -637,7 +642,8 @@ fn a_prompt_is_allowed_only_by_going_there() {
 ";
     p.has(want);
     assert!(
-        p.says().starts_with("↓ to choose · → opens images"),
+        p.says()
+            .starts_with("↓ to choose · → opens the session images"),
         "{}",
         p.says()
     );
@@ -887,7 +893,7 @@ fn the_reply_fits_what_the_machine_checks() {
 
 // The row over the chat.
 
-fn row_text(chat: &chat::Chat, cols: u16) -> String {
+pub(super) fn row_text(chat: &chat::Chat, cols: u16) -> String {
     let mut p = vt100::Parser::new(2.try_into().unwrap(), cols.try_into().unwrap(), 0);
     p.process(&chat.row(cols));
     let ground = p.screen().cell(0, cols - 1).unwrap().bgcolor();

@@ -266,8 +266,10 @@ entry), and the shade groups them in one stack (one per profile when the title n
 When a session no longer needs input (answered anywhere, or [on another session's
 board](fleet.md#a-sessions-board)) and has no flag up, or is gone, the server sends the phone a
 silent message that removes its notification (never news); when you come to a view it removes the "finished" ones, which
-the view shows. A removal held back by an FCM backoff or a failure is tried again on a later tick. A server
-restart forgets what the phones show: what was up before it goes when you open the app or tap it. The Android app from this change draws these notifications itself
+the view shows. A removal held back by an FCM backoff or a failure is tried again on a later tick. A restart or
+update of the server changes none of this: `fleet.db` keeps which session's notification each phone shows, and why, never its words. What
+ends while the server is down goes once the session's machine has reported to the new one; that of a session no machine lists any more, after
+10 minutes. The Android app draws these notifications itself
 (it registers `draws` and `clears`): grouped with a summary, the profile under the title. On
 iOS the removal is a background push, which iOS may delay or drop when the phone is low on power
 or the app has not run lately: best effort. Older apps get the notifications as before and no
