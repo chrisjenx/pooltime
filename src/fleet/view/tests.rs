@@ -1233,7 +1233,7 @@ fn a_session_here_whose_folder_is_gone_opens_through_the_agent() {
 #[test]
 fn what_the_view_says_is_shown_whole() {
     let said = "could not open There it is: its folder is gone. Make it again on the session's \
-                machine, then open it: mkdir -p '/Users/me/git/app-of-mine/worktrees/a-long-name'";
+                machine, then try again: mkdir -p '/Users/me/git/app-of-mine/worktrees/a-long-name'";
     let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     for (w, h) in [(60, 24), (80, 24), (120, 30), (200, 50)] {
         for peek in [false, true] {

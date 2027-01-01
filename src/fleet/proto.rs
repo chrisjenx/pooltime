@@ -3183,6 +3183,10 @@ pub fn valid_move_id(s: &str) -> bool {
 /// What an agent says of an image that it takes from nobody, whenever it comes. Nothing was sent.
 pub const IMAGE_REFUSED: &str = "an image can't be taken";
 
+/// How an agent's words begin for a session that can't be started, as its folder is gone and there is no
+/// other for it. Nothing was sent, and the same again would be refused until somebody makes the folder.
+pub const FOLDER_GONE: &str = "its folder is gone";
+
 /// An agent's refusal of a [`Command::Reply`] for a question dialog that is not in the transcript: the
 /// text would close it with only the first of its questions answered, and no hook waits beside it that
 /// takes each answer. Nothing was sent.

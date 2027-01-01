@@ -520,6 +520,8 @@ async fn send(
         match code {
             "ENOJOB" => return Delivery::NotRunning,
             "ESTARTING" | "ENOREPLY" if busy < BUSY_RETRIES => busy += 1,
+            // It may take longer with a long conversation: that passes.
+            "ESTARTING" | "ENOREPLY" => return gave_up(&error),
             "ERESPAWNING" => {}
             "EAUTH" if !reauthed => {
                 // The service may have rotated its key since it was read.
@@ -765,6 +767,29 @@ mod tests {
             seen[0],
             json!({"proto": 1, "op": "reply", "short": "aacb3435", "text": "hi there", "auth": "k1"})
         );
+    }
+
+    /// A long conversation takes its time to load: whoever sent the reply is to send it again.
+    #[tokio::test]
+    async fn one_that_starts_for_long_is_given_up_as_passing() {
+        let cfg = config_with_key("k1");
+        let sock = cfg.path().join("c.sock");
+        let starting = r#"{"ok":false,"code":"ESTARTING","error":"starting"}"#;
+        serve(sock.clone(), vec![starting; BUSY_RETRIES as usize + 1]);
+        let mut trace = Trace::default();
+        let got = send(
+            &sock,
+            cfg.path(),
+            "a",
+            "t",
+            Duration::ZERO,
+            far(),
+            &mut trace,
+        )
+        .await;
+        // The words the server knows it by.
+        let want = "starting (gave up waiting for the session)";
+        assert_eq!(got, Delivery::Failed(want.into()));
     }
 
     #[tokio::test]
