@@ -313,7 +313,7 @@ fn part_of_a_question_has_no_link_to_a_wrong_file() {
     let files = ["fee-check-email.png", "after.png", "before.png"];
     let mut linked = 0;
     for height in 3..16 {
-        for top in 0..40 - height {
+        for top in 0..=40 - height {
             let part: Vec<&str> = rows[top..top + height]
                 .iter()
                 .map(|r| r.trim_end())
@@ -353,6 +353,10 @@ fn a_menu_in_an_answer_is_no_question() {
         let b = both(16, folder.len() as u16 + 4, &[&screen]);
         assert_eq!(b.linked.texts(), readme, "{top:?} {between:?}");
     }
+    // A drawing over it.
+    let screen = format!("  text\r\n  │ {folder}\r\n  │ README.md\r\n\r\n  then\r\n{menu}");
+    let b = both(8, folder.len() as u16 + 6, &[&screen]);
+    assert_eq!(b.linked.texts(), []);
     // Broken at the very edge, as an answer's text is.
     let (a, rest) = (&folder[..], "name.png");
     let whole = vec![link(&[a, rest], &format!("{folder}{rest}"))];
@@ -382,6 +386,15 @@ fn the_name_of_a_link_is_no_other_file() {
         ),
         ("[docs/a.md](docs/a.md#L12)", vec![here("docs/a.md")]),
         ("[docs/a.md](#top)", vec![here("docs/a.md")]),
+        ("[docs/a.md](/docs/a.md)", vec![here("docs/a.md")]),
+        ("[LICENSE.md](LICENSE)", vec![here("LICENSE.md")]),
+        ("[README.md](/docs/README.md)", vec![]),
+        ("[README.md](docs/)", vec![]),
+        ("[my notes.md](docs/my%20notes.md)", vec![]),
+        (
+            "[mail.png](\x1b]8;;https://example.com/m\x1b\\https://example.com/m\x1b]8;;\x1b\\)",
+            vec![],
+        ),
         (
             "[docs/a.md] (see docs/b.md)",
             vec![here("docs/a.md"), here("docs/b.md")],
@@ -391,7 +404,38 @@ fn the_name_of_a_link_is_no_other_file() {
             vec![here("docs/a.md"), here("docs/b.md")],
         ),
     ] {
-        assert_eq!(both(4, 90, &[text]).linked.texts(), want, "{text}");
+        assert_eq!(ours(both(4, 90, &[text]).linked.texts()), want, "{text}");
+    }
+    // Broken inside the link, in a question.
+    let title = format!("{}\r\n  Ask · Mail", "─".repeat(60));
+    for (a, b, want) in [
+        ("[mail.png", "](/Users/me/a/mail.png)", vec![there()]),
+        ("[mail.png]", "(/Users/me/a/mail.png)", vec![there()]),
+        (
+            "[the mail.png",
+            "picture](/Users/me/a/mail.png)",
+            vec![there()],
+        ),
+        // Brackets that are no link's.
+        ("[docs/a.md", "and more]", vec![here("docs/a.md")]),
+    ] {
+        let a = format!("{}{a}", "x ".repeat(27).split_at(54 - a.len()).0);
+        let screen = format!("{title}\r\n  │ {a}\r\n  │ {b}");
+        let got = both(6, 60, &[&screen]).linked.texts();
+        assert_eq!(got, want, "{a:?} over {b:?}");
+    }
+}
+
+/// A path in an option's own line, with neither the title nor the keys in view.
+#[test]
+fn an_option_out_of_its_question_has_no_link_to_a_wrong_file() {
+    let folder = format!("/Users/me/git/app/docs/{}", "d".repeat(40));
+    for top in ["    1. One", "❯ go"] {
+        for sign in ["❯", " "] {
+            let option = format!("  {sign} 2. {folder}\r\n       ab/name.png\r\n    3. Three");
+            let b = both(8, folder.len() as u16 + 9, &[&format!("{top}\r\n{option}")]);
+            assert_eq!(b.linked.texts(), [], "{top:?} {sign:?}");
+        }
     }
 }
 

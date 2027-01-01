@@ -184,6 +184,15 @@ impl Row {
             })
     }
 
+    /// An option in a question's box, chosen or not: `2. Wait`.
+    fn is_ask_option(&self) -> bool {
+        self.is_ask_choice()
+            || self.start().is_some_and(|(col, t)| {
+                let number = t.split_once(". ").is_some_and(|(n, _)| is_number(n));
+                col == 2 * ASK_MARGIN && number
+            })
+    }
+
     /// The last row in a question's box: the keys it takes.
     fn is_ask_keys(&self) -> bool {
         self.start().is_some_and(|(col, t)| {
@@ -329,7 +338,8 @@ struct Screen<'a> {
 }
 
 /// Whether each row is in the box of a question: under its title; or, where that is scrolled off
-/// the top, over its keys, the last row of the screen, or behind its bar over the chosen option.
+/// the top, over its keys, the last row of the screen, or behind its bar right over the
+/// options, one of them chosen.
 /// None where only the start of what it is in could tell. An answer can quote a menu, so the chosen
 /// option alone says nothing of the rows without a bar.
 fn in_question(rows: &[Row]) -> Vec<Option<bool>> {
@@ -354,14 +364,17 @@ fn in_question(rows: &[Row]) -> Vec<Option<bool>> {
     }
     let end = rows.iter().rposition(|r| !r.parts.is_empty());
     let keys = known == rows.len() && end.is_some_and(|r| rows[r].is_ask_keys());
+    if keys {
+        asks.iter_mut().for_each(|a| *a = a.or(Some(true)));
+    }
     let choice = rows[..known].iter().rposition(Row::is_ask_choice);
-    for (r, asks) in asks.iter_mut().enumerate().take(known) {
-        let barred = || {
-            let bar = rows[r].start();
-            bar.is_some_and(|(col, t)| col == ASK_MARGIN && t.starts_with('│'))
+    for r in (0..choice.unwrap_or(0)).rev() {
+        // The options stand right under the question, whose empty rows have the bar too.
+        let Some((col, text)) = rows[r].start() else {
+            break;
         };
-        if asks.is_none() && (keys || (choice.is_some_and(|c| r < c) && barred())) {
-            *asks = Some(true);
+        if asks[r].is_none() && col == ASK_MARGIN && text.starts_with('│') {
+            asks[r] = Some(true);
         }
     }
     asks
@@ -400,9 +413,9 @@ impl Screen<'_> {
         if asks == Some(true) {
             return sure(&[ASK_MARGIN]);
         }
-        if p.barred && asks.is_none() && self.rows[r].start().is_some_and(|(c, _)| c == ASK_MARGIN)
-        {
-            // A question, or a drawing in an answer.
+        let behind_bar = p.barred && self.rows[r].start().is_some_and(|(c, _)| c == ASK_MARGIN);
+        if asks.is_none() && (behind_bar || self.rows[r].is_ask_option()) {
+            // A question, or a drawing or a list in an answer.
             return Margin {
                 is: &[],
                 may_be: &[0, 1, ASK_MARGIN],
@@ -633,12 +646,23 @@ pub fn refs(
                 end = rows[r2].parts[k2];
                 text.add(r2, &rows[r2], &end);
             }
+            let below = || {
+                let mut text = String::new();
+                let (mut r, mut p) = (r2, end);
+                while let Some(k) = screen.part_below(r, &p).filter(|_| r < r2 + 4) {
+                    r += 1;
+                    p = rows[r].parts[k];
+                    text.push_str(rows[r].slice(p.first, p.end));
+                }
+                text
+            };
             let clipped = session && (r == 0 || (r == 1 && pinned));
             text.refs(
                 clipped || above[r][k] == Joint::Unsure,
                 screen.full(r2, &end, 1) != Joint::Apart,
                 target,
                 kept,
+                &below,
                 &mut out,
             );
         }
@@ -686,12 +710,14 @@ impl Text {
 
     /// Its references. `cut_before`: its first word may be the rest of one not seen;
     /// `at_edge`: its last word runs to the edge, and what follows is not known to go on from it.
+    /// `below`: the text of the next rows.
     fn refs(
         &self,
         cut_before: bool,
         at_edge: bool,
         target: &Target,
         kept: Kept,
+        below: &dyn Fn() -> String,
         out: &mut Vec<Ref>,
     ) {
         let b = self.text.as_bytes();
@@ -743,7 +769,7 @@ impl Text {
                 };
                 for (at, f) in found {
                     let (from, to) = (i + at, i + at + f.len);
-                    if names_another(b, from, to, &f, &target.cwd) {
+                    if names_another(b, (from, to), &f, &target.cwd, &below()) {
                         next = to;
                         continue;
                     }
@@ -765,17 +791,18 @@ impl Text {
 }
 
 /// Whether the file `f` at `from..to` only stands in the name of a Markdown link, drawn as it was
-/// written, to something else: `[mail.png](/tmp/shots/mail.png)`.
-fn names_another(b: &[u8], from: usize, to: usize, f: &Found, cwd: &str) -> bool {
+/// written, to something else: `[mail.png](/tmp/shots/mail.png)`. `below` is the text under `b`,
+/// where the link may go on.
+fn names_another(b: &[u8], (from, to): (usize, usize), f: &Found, cwd: &str, below: &str) -> bool {
     let bracket = |c: &u8| matches!(c, b'[' | b']');
-    let opened = b[..from].iter().rfind(|c| bracket(c)) == Some(&b'[');
-    let Some(close) = b[to..].iter().position(bracket).map(|i| to + i) else {
-        return false;
-    };
-    if !opened || !b[close..].starts_with(b"](") {
+    if b[..from].iter().rfind(|c| bracket(c)) != Some(&b'[') {
         return false;
     }
-    let address = &b[close + 2..];
+    let rest = [&b[to..], below.as_bytes()].concat();
+    let close = rest.iter().position(bracket).unwrap_or(rest.len());
+    let Some(address) = rest[close..].strip_prefix(b"](") else {
+        return false;
+    };
     let Some(end) = address.iter().position(|&c| c == b')') else {
         return true; // It goes on where it can't be seen.
     };
@@ -783,10 +810,15 @@ fn names_another(b: &[u8], from: usize, to: usize, f: &Found, cwd: &str) -> bool
     let address = address.strip_prefix(b"<").unwrap_or(address);
     let end = address.iter().position(|c| matches!(c, b'#' | b'>'));
     let address = &address[..end.unwrap_or(address.len())];
-    match file_ref(address, cwd) {
-        Some(its) => its.path != f.path,
-        None => starts_abs(address) || address.windows(3).any(|w| w == b"://"),
+    if let Some(its) = file_ref(address, cwd) {
+        return its.path != f.path;
     }
+    // None that can be read: the same place, the same file from the root of its project, or that
+    // without its extension.
+    let name = &b[from..to];
+    let name = &name[..name.iter().position(|&c| c == b':').unwrap_or(name.len())];
+    let stem = name.len() - ext_of(name).len() - 1;
+    !(address.is_empty() || address.strip_prefix(b"/") == Some(name) || *address == name[..stem])
 }
 
 /// Whether `word`, cut at the edge, ends in the start of a usual extension (`shot.p`), which
