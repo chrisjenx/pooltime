@@ -69,7 +69,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ env.ROOT }}
-          shared-key: tests-${{ inputs.macos && 'macos' || 'linux' }}
+          shared-key: tests-${{ inputs.macos && 'macos' || inputs.build-on }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
         with:
@@ -84,6 +84,10 @@ jobs:
           path: ${{ runner.temp }}/tests.tar.zst
           compression-level: 0
           retention-days: 1
+      # They have no part in the archive. macOS runs them on main.
+      - name: doc tests
+        if: ${{ !inputs.macos }}
+        run: cargo test --doc
 
   run:
     name: run ${{ matrix.part }}
