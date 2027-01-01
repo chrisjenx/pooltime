@@ -426,3 +426,42 @@ fn a_refused_dialog_is_not_open_any_more() {
     let read = File::new(&[asks("t1", &color()), no]).all();
     assert!(read.open.is_empty() && read.typed.is_empty());
 }
+
+/// Their own messages and answers, and nothing else that a transcript has.
+#[test]
+fn when_the_owner_wrote_is_told_from_a_row() {
+    let at = |row: &Value| wrote_at(row.to_string().as_bytes());
+    let t = parse_iso_ms(T);
+    assert!(t.is_some());
+    let given = json!({"Which color?": "Blue"});
+    let answer = answers("q1", &color(), given, json!({}));
+    assert_eq!(at(&typed("m1", "It is plugged in")), t);
+    assert_eq!(at(&answer), t);
+    // By when it was typed, not when it was taken from the queue.
+    assert_eq!(
+        at(&queued("m2", "Done")),
+        parse_iso_ms("2026-01-01T09:59:00.000Z")
+    );
+    let command = "<command-name>/go</command-name><command-args>on with it</command-args>";
+    assert_eq!(
+        at(&with(typed("m3", command), "promptSource", Value::Null)),
+        t
+    );
+    let peer = json!({"kind": "peer", "from": "uds:/x"});
+    let none = [
+        with(typed("n1", "hi"), "origin", peer),
+        with(typed("n2", "hi"), "isSidechain", true.into()),
+        with(typed("n3", "a summary"), "isCompactSummary", true.into()),
+        typed("n4", "<command-name>/model</command-name>"),
+        typed("n5", "<bash-input>ls</bash-input>"),
+        with(answer.clone(), "isSidechain", true.into()),
+        answers("q2", &color(), json!({}), json!({})),
+        with(answer, "toolUseResult", "User rejected tool use".into()),
+        asks("q3", &color()),
+        json!({"type": "user", "uuid": "n6", "timestamp": T, "message": {"role": "user", "content":
+            [{"type": "tool_result", "tool_use_id": "b", "content": "\"human\" \"answers\""}]}}),
+    ];
+    for row in none {
+        assert_eq!(at(&row), None, "{row}");
+    }
+}

@@ -935,6 +935,10 @@ pub struct SessionInfo {
     /// does not change who started it. `None` from older agents, and when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_origin: Option<String>,
+    /// When its owner last wrote in the session itself, a message or an answer in a question dialog (Unix
+    /// milliseconds, by the clock of its machine). `None` from older agents, and when they never did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_wrote_at: Option<u64>,
     /// Size of the session's own no-project folder ([`Command::Dispatch`]'s `folder`), when it
     /// runs in one and it has been measured. `None` for sessions in a repo.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1175,6 +1179,7 @@ impl Default for SessionInfo {
             moving: None,
             moved_from: None,
             turn_origin: None,
+            user_wrote_at: None,
             folder_bytes: None,
             cleaned: None,
             model_info: None,
