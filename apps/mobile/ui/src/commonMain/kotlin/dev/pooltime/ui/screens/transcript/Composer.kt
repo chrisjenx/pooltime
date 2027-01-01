@@ -74,6 +74,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -167,7 +168,8 @@ fun AskOrReply(
         when {
             promptOpen -> {}
             question != null -> QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply.takeUnless { takesNoText }, savedPicks = savedPicks, onPicks = onPicks, onlyInSession = onlyInSession, onAnswer = onAnswer)
-            plan != null -> PlanCard(plan, busy, onLink, fold = fold, onReplyInChat = reply, onAnswer = onAnswer)
+            // Another plan starts at its top.
+            plan != null -> key(plan.id) { PlanCard(plan, busy, onLink, fold = fold, onReplyInChat = reply, onAnswer = onAnswer) }
             else -> noCard()
         }
     }
@@ -514,10 +516,12 @@ const val CHOICE_CHIPS = "choice-chips"
 internal data class PlanWords(val text: String = "", val open: Boolean = false)
 
 /**
- * The [PlanWords] of the plan [id], under a key of its own. By its place in the screen, as usual, they
- * were lost in a turned phone: the card of a plan that came while the screen was open has another place
- * than that of a plan that is there from the start.
+ * The [PlanWords] of the plan [id], under a key of its own. Under the usual one, made from the place in
+ * the screen, they were lost in a turned phone: for the card of a plan that came while the screen was
+ * open it seems to be another than for that of a plan that is there from the start. Compose advises
+ * against own keys as two places may share one; the plan's id is only here.
  */
+@Suppress("DEPRECATION")
 @Composable
 internal fun rememberPlanWords(id: String): MutableState<PlanWords> {
     val saver = listSaver<MutableState<PlanWords>, Any>(
@@ -537,7 +541,7 @@ fun PlanCard(
     onReplyInChat: (() -> Unit)? = null,
     onAnswer: (String, List<DialogAnswer>) -> Unit,
 ) {
-    // What they write stays through a turned phone, a killed app and a tap beside the dialog, as long as the session is open.
+    // What they write stays through a turned phone, a killed app and a tap beside the dialog.
     var kept by rememberPlanWords(call.id)
     val (feedback, refuses) = kept
     val accent = LocalStatusColors.current.needsInput
@@ -571,8 +575,9 @@ fun PlanCard(
             text = { OutlinedTextField(feedback, { kept = kept.copy(text = it) }, minLines = 3, modifier = Modifier.fillMaxWidth()) },
             confirmButton = {
                 TextButton(enabled = feedback.isNotBlank(), onClick = {
+                    val said = kept.text
                     kept = PlanWords()
-                    onAnswer(PLAN_REFUSED + feedback, emptyList())
+                    onAnswer(PLAN_REFUSED + said, emptyList())
                 }) { Text("Send") }
             },
             dismissButton = { TextButton(onClick = { kept = kept.copy(open = false) }) { Text("Cancel") } },

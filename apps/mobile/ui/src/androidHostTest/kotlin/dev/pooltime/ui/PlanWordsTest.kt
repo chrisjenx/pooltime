@@ -23,7 +23,7 @@ class PlanWordsTest {
 
     private val written = PlanWords("Not the lamp", open = true)
 
-    /** Write about plan p1, which came while the screen was open; make the screen anew with plan [next] there from the start, and say what stands there. */
+    /** Write about plan p1, make the screen anew with plan [next] at another place in it, and say what stands there. */
     private fun after(next: String): PlanWords {
         var plan = "p1"
         lateinit var words: MutableState<PlanWords>
