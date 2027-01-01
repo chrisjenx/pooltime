@@ -516,6 +516,16 @@ fn is_over(state: &FleetState, snap: &Snapshot, o: &Office, s: &FleetSession, no
     }
 }
 
+/// Whether `i` on `machine` is in a turn. A command left in the background is none.
+pub(in crate::fleet::server) fn in_turn(
+    state: &FleetState,
+    machine: &str,
+    i: &SessionInfo,
+) -> bool {
+    let active = i.activity.as_ref().map(|a| a.kind) == Some(ActivityKind::Active);
+    (i.status == Some(SessionStatus::Busy) || active) && !state.registry().only_waits(machine, i)
+}
+
 fn place(state: &FleetState, snap: &Snapshot, o: &Office) -> Place {
     let Some(s) = its_session(state, snap, o) else {
         return Place::Not;
@@ -533,15 +543,10 @@ fn place(state: &FleetState, snap: &Snapshot, o: &Office) -> Place {
         // A dialog of a process before this one is over.
         Some(_) if i.dialogs || !i.prompt_hooks.is_empty() => Place::Not,
         Some(_) if i.dialog.is_some() && !i.dialog_ended => Place::Not,
-        Some(status) => {
-            let active = i.activity.as_ref().map(|a| a.kind) == Some(ActivityKind::Active);
-            let turn = status == SessionStatus::Busy || active;
-            // A command left in the background is no turn.
-            match turn && !state.registry().only_waits(&s.machine, i) {
-                true => here(Seat::InTurn),
-                false => here(Seat::Free),
-            }
-        }
+        Some(_) => match in_turn(state, &s.machine, i) {
+            true => here(Seat::InTurn),
+            false => here(Seat::Free),
+        },
     }
 }
 

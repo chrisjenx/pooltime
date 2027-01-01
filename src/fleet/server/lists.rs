@@ -15,7 +15,7 @@ mod takeover;
 pub(super) use checks::runs_on;
 pub use heard::{Deed, Pressed, Speaker, Told};
 pub(super) use lives::{asks, listed, standing, Known};
-pub(super) use news::{assistants, at_work, is_ours};
+pub(super) use news::{assistants, at_work, in_turn, is_ours};
 pub use takeover::{TakenOver, Wish};
 
 use std::collections::BTreeMap;
