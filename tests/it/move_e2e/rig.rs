@@ -854,8 +854,17 @@ impl Rig {
                 format!("{:?}: {cut}", r.header("authorization"))
             })
             .collect();
+        let known = self.view.snapshot().await.map(|s| s.sessions);
+        let known: Vec<String> = (known.iter().flatten())
+            .map(|s| {
+                let (i, on) = (&s.info, &s.machine);
+                let (id, state) = (&i.session_id, &i.state);
+                format!("{id} on {on}: {state:?}, read-only {}", i.read_only)
+            })
+            .collect();
+        let known = known.join("\n");
         panic!(
-            "{why}\n--- the model's last requests (newest first)\n{}\n--- the server's moves\n{moves}\n{}{}",
+            "{why}\n--- the sessions as the server knows them\n{known}\n--- the model's last requests (newest first)\n{}\n--- the server's moves\n{moves}\n{}{}",
             asked.join("\n"),
             self.laptop.dump().await,
             self.mini.dump().await

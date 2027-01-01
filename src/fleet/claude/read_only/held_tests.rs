@@ -18,6 +18,11 @@ const LATE: &str = r#"cp "$S" "$FAKE_DIR/old"; rm -f "$FAKE_DIR/up"
 /// Ends it before `stop` returns.
 const AT_ONCE: &str = r#"rm -f "$FAKE_DIR/up"
 sed 's/"state": *"[a-z]*"/"state":"stopped"/' "$S" > "$FAKE_DIR/new"; mv "$FAKE_DIR/new" "$S""#;
+/// Says at once that it was stopped; its process goes on for a moment, and writes the file as it was.
+const LINGERS: &str = r#"cp "$S" "$FAKE_DIR/old"
+sed 's/"state": *"[a-z]*"/"state":"stopped"/' "$S" > "$FAKE_DIR/new"; mv "$FAKE_DIR/new" "$S"
+(sleep 0.3; cp "$FAKE_DIR/old" "$FAKE_DIR/new"; mv "$FAKE_DIR/new" "$S"
+ rm -f "$FAKE_DIR/up"; touch "$FAKE_DIR/wrote") > /dev/null 2>&1 &"#;
 /// The file as the test began, flags and all.
 const OLD_FLAGS: &str = r#"cp "$FAKE_DIR/first" "$S""#;
 
@@ -159,6 +164,26 @@ async fn what_claude_code_writes_as_it_ends_the_session_does_not_undo_it() {
 }
 
 #[tokio::test]
+async fn nor_does_what_its_process_writes_after_the_word_that_it_was_stopped() {
+    let f = Fake::new(LINGERS);
+    f.hold().await.unwrap();
+    assert!(f.path("wrote").exists(), "its flags wait for the process");
+    assert_eq!(f.calls("stop"), 1);
+    assert!(Fake::only_reads(&f.state()), "{}", f.state());
+}
+
+#[test]
+fn a_session_is_seen_to_once_at_a_time() {
+    let (dir, other) = (Path::new("/a"), Path::new("/b"));
+    let one = Lost::take(dir, "s").unwrap();
+    assert!(Lost::take(dir, "s").is_none());
+    assert!(Lost::take(dir, "s").is_none(), "the one held stays so");
+    assert!(Lost::take(dir, "t").is_some() && Lost::take(other, "s").is_some());
+    drop(one);
+    assert!(Lost::take(dir, "s").is_some());
+}
+
+#[tokio::test]
 async fn one_whose_work_was_over_is_held_though_nothing_says_that_it_was_stopped() {
     let f = Fake::new(r#"rm -f "$FAKE_DIR/up""#);
     let done = f.state().to_string().replace("working", "done");
@@ -235,7 +260,7 @@ async fn it_is_not_said_to_be_held_while_the_flags_do_not_stay() {
     let f = Fake::new(AT_ONCE);
     f.put("agents.sh", OLD_FLAGS);
     let why = f.hold().await.unwrap_err().to_string();
-    assert!(why.contains("read"), "{why}");
+    assert!(why.contains("don't stay"), "{why}");
     // Nor while it goes on running.
     let f = Fake::new("true");
     assert!(f.hold().await.is_err());
@@ -288,6 +313,10 @@ async fn each_listing_sees_to_one_that_lost_them() {
         cli.hold_pass(&rows).is_empty(),
         "without a note it is the user's"
     );
+    f.starts().await;
+    crate::fleet::claude::lock::wait_restarts(&f.sid, Duration::from_secs(20))
+        .await
+        .unwrap();
     cli.hold_again(&f.sid).await.unwrap();
     assert!(!Fake::only_reads(&f.state()));
     assert_eq!(f.calls("stop"), stops);

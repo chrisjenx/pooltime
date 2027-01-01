@@ -6,8 +6,9 @@
 //!
 //! The flags are in the job's `respawnFlags`, so every restart has them: after a message, a reboot, a
 //! newer Claude Code or another model. Claude Code rewrites that file, so they are also noted in one of
-//! pooltime's own beside it ([`jobfiles::note_read_only`]): each start and each listing goes by that, and
-//! puts them back when they are gone. A move starts the session anew without them, so one that can only
+//! pooltime's own beside it ([`jobfiles::note_read_only`]): each start by the agent and each listing goes by
+//! that, and puts them back when they are gone. (`claude attach` in a terminal, or by a view on the same
+//! machine, asks nobody: what it starts without them is stopped with the next listing.) A move starts the session anew without them, so one that can only
 //! read is not moved ([`REFUSES_MOVE`]).
 
 use std::collections::HashSet;
@@ -122,7 +123,10 @@ struct Lost((PathBuf, String));
 impl Lost {
     fn take(dir: &Path, session: &str) -> Option<Lost> {
         let of = (dir.to_owned(), session.to_owned());
-        seen_to().insert(of.clone()).then_some(Lost(of))
+        // Built only when it was free: one made and dropped here would free the one held, and wait for
+        // the lock that this holds.
+        let is_free = seen_to().insert(of.clone());
+        is_free.then(|| Lost(of))
     }
 }
 
@@ -178,7 +182,7 @@ impl ClaudeCli {
             false => Ok(noted?),
         };
         // Asked again, since the answer got lost: it works already.
-        if !on && !row.read_only && running {
+        if !on && !row.read_only && !row.degraded && running {
             return Ok(());
         }
         self.stop_with(&row.session_id, &job, running, only).await?;
