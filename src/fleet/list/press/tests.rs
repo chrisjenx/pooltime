@@ -432,3 +432,55 @@ fn a_later_word_on_what_is_missing_keeps_the_earlier_one() {
         ["you look", "you sign"]
     );
 }
+
+#[test]
+fn two_presses_before_the_assistant_knows_are_taken_back_together() {
+    let mut l = list(false);
+    let more = json!({"name": "you sign", "group": "yours"});
+    let at = l
+        .about
+        .stages
+        .iter()
+        .position(|s| s.name == "you look")
+        .unwrap();
+    (l.about.stages).insert(at + 1, serde_json::from_value(more).unwrap());
+    request(&mut l, 1, json!({"passed": {"building": built(5)}}));
+    set(&mut l, 1, json!({"live": "pictures"}), 7).unwrap();
+    let before = l.requests[&1].passed.clone();
+    assert!(press(&mut l, 1, 20) && press(&mut l, 1, 30));
+    assert_eq!(
+        l.requests[&1].fine.as_ref().unwrap().passed,
+        ["you look", "you sign"]
+    );
+    assert_eq!(l.as_told().requests[&1].passed, before);
+    let mut back = l.clone();
+    back.unsay_fine(1).unwrap();
+    assert_eq!(back.requests[&1].passed, before);
+
+    // One that it knows of stays.
+    let mut l = back;
+    press(&mut l, 1, 20);
+    l.tell(20 + GRACE);
+    press(&mut l, 1, 20 + GRACE);
+    l.unsay_fine(1).unwrap();
+    assert!(l.requests[&1].passed.contains_key("you look"));
+    assert!(!l.requests[&1].passed.contains_key("you sign"));
+}
+
+#[test]
+fn what_was_closed_since_is_not_taken_back() {
+    let mut l = list(true);
+    request(&mut l, 1, json!({}));
+    request(&mut l, 2, finished());
+    request(&mut l, 3, json!({}));
+    for n in [2, 3] {
+        l.requests.get_mut(&n).unwrap().parent = Some(1);
+    }
+    set(&mut l, 2, json!({"live": "pictures"}), 7).unwrap();
+    assert!(press(&mut l, 1, 20));
+    assert!(l.requests[&2].fine.is_some() && l.requests[&2].closed_at.is_none());
+    l.close("R2", "done", Some("nothing"), 25).unwrap();
+    let was = l.clone();
+    assert!(l.unsay_fine(2).is_err());
+    assert_eq!(l, was);
+}

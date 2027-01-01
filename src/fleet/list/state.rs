@@ -348,10 +348,8 @@ impl Whole {
         if no {
             let rest: Vec<Stood> = rest.iter().map(|m| self.alone(*m, n, look)).collect();
             let works = |s: &&Stood| s.state == Some(State::Working);
-            let busy: Vec<Stood> = all.iter().chain(&rest).filter(works).cloned().collect();
-            if !busy.is_empty() {
-                all = busy;
-            } else if all.is_empty() {
+            all.extend(rest.iter().filter(works).cloned());
+            if all.is_empty() {
                 all = rest;
             }
         }
@@ -450,8 +448,7 @@ impl Whole {
             let Some(told) = x.at.map(|at| at + time) else {
                 return false;
             };
-            let until = x.told_at.map_or(told, |at| at.min(told) + SOON);
-            look.now < until
+            look.now < x.told_at.map_or(told, |at| at.min(told)) + SOON
         });
         match has {
             true => Stood::waits(Some(SEES.into()), None),

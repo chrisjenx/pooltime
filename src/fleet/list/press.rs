@@ -128,6 +128,17 @@ fn digest(shown: &Value) -> String {
     crate::release::sha256_hex(shown.to_string().as_bytes())
 }
 
+/// What a step that a press passed goes by.
+const PRESSED: &str = "“fine”, pressed on the list's page";
+
+/// Requests, each with the steps of theirs that a press passes.
+type Steps = Vec<(u64, Vec<String>)>;
+
+fn is_pressed(r: &Request, stage: &str) -> bool {
+    let its = |p: &super::Passed| p.by == By::Owner && p.proof == PRESSED;
+    r.passed.get(stage).is_some_and(its)
+}
+
 impl Whole {
     /// Request `n` and its open parts.
     pub(super) fn open_family(&self, n: u64) -> Vec<u64> {
@@ -204,7 +215,7 @@ impl Whole {
 
     /// The steps of the owner's that request `n` and its open parts are at, whatever was said of them: with
     /// nothing else left, all of them (`true`), else the first that each is at.
-    fn their_steps(&self, n: u64) -> (bool, Vec<(u64, Vec<String>)>) {
+    fn their_steps(&self, n: u64) -> (bool, Steps) {
         let yours = |s: &&&Stage| s.group == Group::Yours;
         let its = self.open_family(n).into_iter();
         let all: Vec<(u64, Vec<&Stage>)> = its.map(|m| (m, self.left_of(m))).collect();
@@ -234,7 +245,7 @@ impl Whole {
     /// The steps of request `n` and its open parts that a press can pass now, each with its request, and
     /// whether that closes it all. Of several in the middle one goes at a time, so that the owner sees what
     /// they pass.
-    fn pressable(&self, n: u64) -> Option<(bool, Vec<(u64, Vec<String>)>)> {
+    fn pressable(&self, n: u64) -> Option<(bool, Steps)> {
         let r = self.requests.get(&n)?;
         if r.closed_at.is_some() || r.parent.is_some() {
             return None;
@@ -278,8 +289,7 @@ impl Whole {
     pub(super) fn waits_for_press(&self, n: u64) -> Option<bool> {
         let top = self.requests.get(&n)?.parent.unwrap_or(n);
         let (closes, steps) = self.pressable(top)?;
-        let its = n == top || steps.iter().any(|(m, _)| *m == n);
-        its.then_some(closes)
+        steps.iter().any(|(m, _)| *m == n).then_some(closes)
     }
 
     /// Whether a press passes `stage` of request `n`, now or once those before it are through.
@@ -328,8 +338,7 @@ impl Whole {
         };
         for i in &press.items {
             for stage in &i.stages {
-                let proof = "“fine”, pressed on the list's page".to_owned();
-                self.mark(i.request, stage, By::Owner, proof, None, now);
+                self.mark(i.request, stage, By::Owner, PRESSED.to_owned(), None, now);
             }
         }
         let fine = |passed: &[String], with: Option<u64>| Fine {
@@ -347,7 +356,12 @@ impl Whole {
             let r = self.requests.get_mut(&i.request).expect("it is open");
             // For a step in the middle it is that request's own, so that each can be taken back.
             let with = (press.closes && i.request != n).then_some(n);
-            r.fine = Some(fine(&i.stages, with));
+            // One that the assistant doesn't know of yet goes with it, and is taken back with it.
+            let before = r.fine.take().filter(|f| f.told_at.is_none());
+            let mut passed = before.map_or(Vec::new(), |f| f.passed);
+            passed.retain(|s| is_pressed(r, s) && !i.stages.contains(s));
+            passed.extend(i.stages.iter().cloned());
+            r.fine = Some(fine(&passed, with));
             if press.closes {
                 r.closed_at = Some(now);
                 r.note = Some(match &i.proof {
@@ -361,8 +375,7 @@ impl Whole {
     }
 
     /// The owner takes back that request `n` is fine (the first of [`Press::items`]): all is as it was
-    /// before. Only until its assistant was
-    /// told ([`Whole::told_fine`]).
+    /// before. Only until its assistant was told ([`Whole::told_fine`]), or closed it itself.
     pub fn unsay_fine(&mut self, n: u64) -> Done {
         let Some(at) = (self.requests.get(&n))
             .and_then(|r| r.fine.as_ref())
@@ -376,14 +389,22 @@ impl Whole {
                 "the assistant knows already that R{n} is fine: tell it what is missing"
             ));
         }
+        let its = |m: u64, f: &Fine| f.at == at && (m == n || f.with == Some(n));
+        for (m, r) in &self.requests {
+            let since = r.closed_at.is_some_and(|c| c != at);
+            if since && r.fine.as_ref().is_some_and(|f| its(*m, f)) {
+                return refuse(format!(
+                    "R{m} was closed since: tell the assistant what is missing"
+                ));
+            }
+        }
         for (m, r) in &mut self.requests {
-            let its = |f: &Fine| f.at == at && (*m == n || f.with == Some(n));
-            let Some(fine) = r.fine.take_if(|f| its(f)) else {
+            let Some(fine) = r.fine.take_if(|f| its(*m, f)) else {
                 continue;
             };
             for s in &fine.passed {
                 // An answer since then stays.
-                if r.passed.get(s).is_some_and(|p| p.at == at) {
+                if is_pressed(r, s) {
                     r.passed.remove(s);
                 }
             }
