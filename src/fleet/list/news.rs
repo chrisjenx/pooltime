@@ -113,6 +113,8 @@ pub struct Desk {
     pub shown_at: u64,
     /// How often in a row it was told something and didn't look.
     pub unread: u32,
+    /// How often in a row it was told something and did nothing with its tools since.
+    pub silent: u32,
     /// How often in a row it could not be told, and when that was last tried.
     pub failed: u32,
     pub tried_at: u64,

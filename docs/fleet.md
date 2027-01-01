@@ -3896,12 +3896,15 @@ What holds for all news:
   pooltime's; what came up meanwhile it hears once it goes on. What its machine had fetched when you paused it may
   still arrive: then its tools refuse all but reading.
 - **One that was stopped stays stopped** (`claude stop`, `ctrl+x`), also while its list is `on`. If news waits for it for
-  10 minutes, its row says so, once.
+  10 minutes, its row says so, once, until it runs again.
+- **One that doesn't react** is no secret: after four notices in a row without a call of any of its `fleet_` or `list_` tools its
+  row says so. The next call of one takes that back within seconds. A turn alone is no sign, as each notice starts one.
 - **No loop.** What it does itself is no news. The next notice waits until it has looked at its list, or 15 minutes. What stays
   as it is is told again after 4, 8 and 16 hours, then daily; a session that is done again and again ever more seldom.
   At most 6 notices an hour and 40 a day, and 30 an hour with something you said.
-- **If it can't be told**, that is tried three times, then hourly, and its row says once what is wrong. Once it is up again
-  or looks at its list, news goes to it at once. While its machine is away the news waits.
+- **If it can't be told**, that is tried three times, then hourly, and its row says once what is wrong, until that is over: it is at
+  work, its profile takes messages, or it is on a machine that does. Once it is up again or calls one of its tools, news goes to
+  it at once. While its machine is away the news waits. Nothing of this stays on a session that is no assistant any more.
 - **Macs only**, as [messages between sessions](#sessions-talking-across-machines) are: an assistant on a Linux machine can't be told anything, and
   its row says so.
 

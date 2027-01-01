@@ -757,6 +757,18 @@ fn work(
     })
 }
 
+/// The assistant of `list` called one of the fleet's tools, whichever it is and whatever comes of it: it
+/// is at work, and its owner isn't told any more that it doesn't react.
+pub(super) async fn acted(state: &FleetState, list: &str) {
+    let Some(lists) = state.lists.clone() else {
+        return;
+    };
+    let id = list.to_owned();
+    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || lists.acted(&id)).await {
+        tracing::warn!(error = ?crate::fleet::server::lists::kind_of(&e), "that an assistant is at work was not noted");
+    }
+}
+
 /// Answer a call of the tool `name`, for `who` calls it: `None` is no assistant.
 pub(super) async fn call(
     state: &FleetState,
@@ -1369,6 +1381,31 @@ mod tests {
             let id = crate::util::random_hex(4);
             let body = json!({"text": text, "send_id": id});
             assert_eq!(self.view("POST", "/ID/messages", body).await.0, 200);
+        }
+    }
+
+    /// Whichever of its tools it calls, and whatever comes of it: it reacts. What it only asks when it
+    /// starts is no sign.
+    #[tokio::test]
+    async fn a_call_of_any_tool_shows_that_the_assistant_reacts() {
+        let rig = Rig::new().await;
+        let db = rusqlite::Connection::open(rig._dir.path().join("fleet.db")).unwrap();
+        let silent = || -> u32 {
+            let sql = "SELECT silent FROM list_desk WHERE list = ?1";
+            db.query_row(sql, [&rig.id], |r| r.get(0)).unwrap()
+        };
+        let sql = "INSERT OR REPLACE INTO list_desk (list, told_at, silent) VALUES (?1, 1, 4)";
+        for (name, works) in [("fleet_machines", true), ("list_look", false)] {
+            db.execute(sql, [&rig.id]).unwrap();
+            for asks in ["initialize", "tools/list", "ping"] {
+                rig.rpc(&rig.m1, Some("a1"), asks, json!({})).await;
+            }
+            let other = rig.as_session(&rig.m1, "w1", "fleet_machines", json!({}));
+            other.await.unwrap();
+            assert_eq!(silent(), 4, "another session's");
+            let said = rig.tool(name, json!({})).await;
+            assert_eq!(said.is_ok(), works, "{said:?}");
+            assert_eq!(silent(), 0, "{name}");
         }
     }
 

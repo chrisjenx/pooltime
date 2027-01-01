@@ -130,6 +130,7 @@ impl ListStore {
         conn.execute_batch(closings::TABLES)?;
         conn.execute_batch(heard::TABLES)?;
         conn.execute_batch(news::TABLES)?;
+        news::add_columns(&conn)?;
         conn.execute_batch(pulls::TABLES)?;
         conn.execute_batch(takeover::TABLES)?;
         Ok(ListStore {

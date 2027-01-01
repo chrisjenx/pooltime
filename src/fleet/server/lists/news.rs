@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::types::Null;
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::{checks, load, pulls, reads, Head, ListError, ListStore, DAY};
 use crate::fleet::list::news::{
@@ -17,7 +18,7 @@ use crate::fleet::list::news::{
 use crate::fleet::list::steps::{is_night, Why};
 use crate::fleet::list::{Running, Whole};
 use crate::fleet::proto::{
-    capability, Activity, ActivityKind, FleetSession, Job, SessionInfo, SessionState,
+    capability, Activity, ActivityKind, FleetSession, Job, ProfileInfo, SessionInfo, SessionState,
     SessionStatus, Snapshot,
 };
 use crate::fleet::server::notices::{plain, send, NOT_FETCHED, NO_MESSAGES, WAIT};
@@ -46,8 +47,22 @@ pub(super) const TABLES: &str = "
         unread INTEGER NOT NULL DEFAULT 0,
         failed INTEGER NOT NULL DEFAULT 0,
         tried_at INTEGER NOT NULL DEFAULT 0,
-        flag TEXT
+        flag TEXT,
+        silent INTEGER NOT NULL DEFAULT 0
     );";
+
+/// What [`TABLES`] of an earlier pooltime lack.
+pub(super) fn add_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let has = conn
+        .prepare("SELECT 1 FROM pragma_table_info('list_desk') WHERE name = 'silent'")?
+        .exists([])?;
+    match has {
+        true => Ok(()),
+        false => {
+            conn.execute_batch("ALTER TABLE list_desk ADD COLUMN silent INTEGER NOT NULL DEFAULT 0")
+        }
+    }
+}
 
 pub(super) const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// How long what was told is kept: longer than it takes to be told again.
@@ -123,7 +138,7 @@ struct Office {
 
 fn desk_of(tx: &Transaction<'_>, id: &str, now: u64) -> Result<(Desk, Option<String>), ListError> {
     let sql =
-        "SELECT told_at, shown_at, unread, failed, tried_at, flag FROM list_desk WHERE list = ?1";
+        "SELECT told_at, shown_at, unread, failed, tried_at, flag, silent FROM list_desk WHERE list = ?1";
     let ms = |r: &rusqlite::Row<'_>, i| Ok::<_, rusqlite::Error>(r.get::<_, i64>(i)? as u64);
     let read = |r: &rusqlite::Row<'_>| {
         let desk = Desk {
@@ -132,6 +147,7 @@ fn desk_of(tx: &Transaction<'_>, id: &str, now: u64) -> Result<(Desk, Option<Str
             unread: r.get(2)?,
             failed: r.get(3)?,
             tried_at: ms(r, 4)?,
+            silent: r.get(6)?,
             ..Desk::default()
         };
         Ok((desk, r.get(5)?))
@@ -241,8 +257,8 @@ impl ListStore {
             params![id, now as i64, owner],
         )?;
         tx.execute(
-            "INSERT INTO list_desk (list, told_at, unread) VALUES (?1, ?2, ?3)
-             ON CONFLICT (list) DO UPDATE SET told_at = ?2, unread = ?3",
+            "INSERT INTO list_desk (list, told_at, unread, silent) VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT (list) DO UPDATE SET told_at = ?2, unread = ?3, silent = silent + 1",
             params![id, now as i64, unread],
         )?;
         tx.commit()?;
@@ -273,7 +289,8 @@ impl ListStore {
         let sql = "DELETE FROM list_news_times WHERE list = ?1 AND at = ?2";
         tx.execute(sql, params![id, now as i64])?;
         tx.execute(
-            "UPDATE list_desk SET told_at = ?2, unread = ?3, failed = failed + ?4,
+            "UPDATE list_desk SET told_at = ?2, unread = ?3, silent = MAX(silent - 1, 0),
+                 failed = failed + ?4,
                  tried_at = CASE WHEN ?4 THEN ?5 ELSE tried_at END WHERE list = ?1",
             params![id, was.told_at as i64, was.unread, failed, now_ms() as i64],
         )?;
@@ -291,9 +308,21 @@ impl ListStore {
     pub fn shown(&self, id: &str, now: u64) -> Result<(), ListError> {
         let sql = format!(
             "INSERT INTO list_desk (list, shown_at) VALUES (?1, ?2)
-             ON CONFLICT (list) DO UPDATE SET shown_at = ?2, unread = 0, {WORKS}"
+             ON CONFLICT (list) DO UPDATE SET shown_at = ?2, unread = 0, silent = 0, {WORKS}"
         );
         (self.conn()).execute(&sql, params![id, now as i64, HOLDS, ELSEWHERE])?;
+        Ok(())
+    }
+
+    /// The assistant of list `id` called one of its tools. A sign that it reacts, though not that it knows
+    /// all of its news: it is still told that again.
+    pub fn acted(&self, id: &str) -> Result<(), ListError> {
+        let sql = format!(
+            "UPDATE list_desk SET silent = 0, {WORKS}
+             WHERE list = ?1 AND (silent > 0 OR failed > 0)"
+        );
+        // There is no `?2`.
+        (self.conn()).execute(&sql, params![id, Null, HOLDS, ELSEWHERE])?;
         Ok(())
     }
 
@@ -408,10 +437,9 @@ enum Place {
     Not,
 }
 
-fn place(state: &FleetState, snap: &Snapshot, o: &Office) -> Place {
-    let Some(id) = o.list.about.assistant.as_deref() else {
-        return Place::Not;
-    };
+/// The session of the assistant of `o`.
+fn its_session<'a>(state: &FleetState, snap: &'a Snapshot, o: &Office) -> Option<&'a FleetSession> {
+    let id = o.list.about.assistant.as_deref()?;
     // By the server's own record of moves, as for its tools: the list follows once an hour.
     let moved = state.registry().moved_to(id).map(str::to_owned);
     let on = moved.or_else(|| o.head.machine.clone());
@@ -420,7 +448,48 @@ fn place(state: &FleetState, snap: &Snapshot, o: &Office) -> Place {
             && on.as_ref().is_none_or(|m| *m == s.machine)
             && s.info.profile.as_deref() == Some(o.head.profile.as_str())
     };
-    let Some(s) = snap.sessions.iter().find(its) else {
+    snap.sessions.iter().find(its)
+}
+
+/// Whether the profile of `s` takes messages, as its machine says.
+fn takes_messages(snap: &Snapshot, s: &FleetSession) -> Option<bool> {
+    let m = snap.machines.iter().find(|m| m.name == s.machine)?;
+    let its = |p: &&ProfileInfo| Some(p.id.as_str()) == s.info.profile.as_deref();
+    m.profiles.iter().find(its)?.takes_messages
+}
+
+/// Whether what its owner was told of the assistant of `o`, which is `s`, is so no more: each by its own
+/// reason alone, whatever else is open. What is not known to be over stays.
+fn is_over(state: &FleetState, snap: &Snapshot, o: &Office, s: &FleetSession, now: u64) -> bool {
+    let (i, desk) = (&s.info, &o.desk);
+    let arrived = desk.failed == 0;
+    match o.flag.as_deref() {
+        Some(START_IT) => !stopped(i),
+        // Not for the moment in which one that crashes again and again is up.
+        Some(DOESNT_START) => {
+            arrived || (at_something(i) && now.saturating_sub(desk.tried_at) >= UP)
+        }
+        Some(DOESNT_READ) => desk.silent <= UNREAD,
+        Some(HOLDS) => arrived || takes_messages(snap, s) == Some(true),
+        Some(ELSEWHERE) => {
+            arrived || (state.registry()).has_capability(&s.machine, capability::PEERS_INBOUND)
+        }
+        // Of another pooltime.
+        Some(_) => arrived && !desk.unread_now(),
+        None => false,
+    }
+}
+
+/// Whether `i` has a process that is at something, or asks.
+fn at_something(i: &SessionInfo) -> bool {
+    let active = i.activity.as_ref().map(|a| a.kind) == Some(ActivityKind::Active);
+    let busy = i.status.is_some_and(|s| s != SessionStatus::Idle);
+    let asks = (i.dialog.is_some() && !i.dialog_ended) || i.dialogs || !i.prompt_hooks.is_empty();
+    i.status.is_some() && (busy || active || asks)
+}
+
+fn place(state: &FleetState, snap: &Snapshot, o: &Office) -> Place {
+    let Some(s) = its_session(state, snap, o) else {
         return Place::Not;
     };
     let i = &s.info;
@@ -960,7 +1029,11 @@ impl Teller {
     async fn look(self: &Arc<Self>, state: &Arc<FleetState>, now: u64) -> tokio::task::JoinSet<()> {
         self.see_jobs(state).await;
         let mut at_it = tokio::task::JoinSet::new();
-        let Some((offices, last_on)) = on_lists(state, move |l| {
+        let Some((offices, last_on, on)) = on_lists(state, move |l| {
+            let on = |(_, a): (Head, crate::fleet::list::About)| {
+                a.assistant.filter(|_| a.running == Running::On)
+            };
+            let on: Vec<String> = l.all()?.into_iter().filter_map(on).collect();
             let offices = l.offices(now)?;
             let mut last_on = HashMap::new();
             for (id, ..) in offices.iter().flat_map(|o| sessions_on(&o.list)) {
@@ -968,12 +1041,13 @@ impl Teller {
                     last_on.insert(id, m);
                 }
             }
-            Ok((offices, last_on))
+            Ok((offices, last_on, on))
         })
         .await
         else {
             return at_it;
         };
+        sweep_flags(state, &on);
         at_it.spawn(self.reads.clone().look(state.clone(), now));
         let last_on = Arc::new(last_on);
         for o in offices {
@@ -1025,7 +1099,7 @@ impl Teller {
     async fn one(
         &self,
         state: &Arc<FleetState>,
-        o: Office,
+        mut o: Office,
         last_on: &HashMap<String, String>,
         now: u64,
     ) {
@@ -1038,6 +1112,18 @@ impl Teller {
             return self.settle(state, &o, &assistant).await;
         }
         let snap = state.snapshot();
+        // Before all that can keep news from it: it may be at a dialog.
+        if let Some(s) = its_session(state, &snap, &o) {
+            if is_over(state, &snap, &o, s, now) {
+                self.settle(state, &o, &s.info.session_id).await;
+                // Nothing keeps news from it any more: it goes at the next look.
+                if matches!(o.flag.as_deref(), Some(HOLDS | ELSEWHERE | DOESNT_START)) {
+                    let list = id.clone();
+                    on_lists(state, move |l| l.arrived(&list)).await;
+                }
+                o.flag = None;
+            }
+        }
         let seen = pulls::seen_over(&snap, &o.list);
         if !seen.is_empty() {
             let list = id.clone();
@@ -1091,10 +1177,8 @@ impl Teller {
             // The next look goes by it.
             return;
         }
-        if o.desk.unread >= UNREAD && o.desk.unread_now() {
+        if o.desk.silent > UNREAD && o.desk.unread_now() {
             self.flag(state, &o, &to, DOESNT_READ).await;
-        } else if o.desk.failed == 0 && !o.desk.unread_now() {
-            self.settle(state, &o, &to.info.session_id).await;
         }
         let picked: Vec<Item> = (pick(&items, &o.desk, seat, now).into_iter())
             .map(|i| items[i].clone())
@@ -1152,6 +1236,8 @@ impl Teller {
                     _ if off => None,
                     // Trying again changes nothing.
                     NO_MESSAGES => Some(ELSEWHERE),
+                    // As far as its machine last said it takes them: it is tried again.
+                    _ if holds && takes_messages(&snap, &to) == Some(true) => None,
                     _ if holds => Some(HOLDS),
                     _ => (o.desk.failed + 1 >= UNREAD).then_some(DOESNT_START),
                 };
@@ -1192,6 +1278,25 @@ impl Teller {
         }
         let list = o.head.id.clone();
         on_lists(state, move |l| l.set_flag(&list, None)).await;
+    }
+}
+
+/// Take back what pooltime said of sessions that are the assistant of none of the lists that are on, by
+/// `on`: their list was deleted, or has another one.
+fn sweep_flags(state: &FleetState, on: &[String]) {
+    let ours: Vec<String> = {
+        let reg = state.registry();
+        let all = reg.flags().filter(|(_, what)| is_ours(what));
+        all.map(|(id, _)| id.to_owned()).collect()
+    };
+    for id in ours {
+        let s = state.registry().listed(&id, Instant::now());
+        let is = |a: &String| *a == id || s.as_ref().is_some_and(|s| s.info.is(a));
+        if !on.iter().any(is) {
+            if let Err(e) = state.settle_flag(&id) {
+                tracing::warn!("a flag of a former assistant's stays: {e:#}");
+            }
+        }
     }
 }
 

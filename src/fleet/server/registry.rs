@@ -809,6 +809,12 @@ impl Registry {
     }
 
     /// The flag `session_id`'s agent raised.
+    /// The sessions with a flag of their agent's (or pooltime's own), and what each says.
+    pub fn flags(&self) -> impl Iterator<Item = (&str, &str)> {
+        let all = self.needs_you.iter();
+        all.map(|(id, f)| (id.as_str(), f.what.as_str()))
+    }
+
     pub fn needs_you(&self, session_id: &str) -> Option<&NeedsYou> {
         self.needs_you.get(session_id)
     }
