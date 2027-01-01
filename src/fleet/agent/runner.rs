@@ -1209,6 +1209,14 @@ async fn report_loop(
                             .filter(|s| s.profile.as_deref().unwrap_or(default) == p.id),
                     );
                 }
+                // Sessions that can only read, and lost the flags for it.
+                for p in profiles.all() {
+                    let default = profiles.default().id.as_str();
+                    let its = |s: &&SessionInfo| s.profile.as_deref().unwrap_or(default) == p.id;
+                    if !listing.failed.contains(&p.id) {
+                        p.cli.hold_pass(sessions.iter().filter(its));
+                    }
+                }
                 // Sessions on an older Claude Code than their profile's: marked, and respawned
                 // when asked for or idle.
                 for p in profiles.all() {

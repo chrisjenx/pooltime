@@ -256,6 +256,34 @@ pub fn set_read_only(config_dir: &Path, job_id: &str, only: Option<&[String]>) -
     })
 }
 
+/// pooltime's file in `jobs/<id>/` of a session that can only read: the flags that make it so. They hold
+/// whatever becomes of those in `state.json`, which Claude Code rewrites. It goes with the job.
+pub(super) const READ_ONLY: &str = "pooltime-read-only.json";
+
+/// Note that job `job_id` can only read, with the flags `only`; without them, that it no longer is so.
+pub fn note_read_only(config_dir: &Path, job_id: &str, only: Option<&[String]>) -> Result<()> {
+    let file = job_dir(config_dir, job_id)?.join(READ_ONLY);
+    let done = match only {
+        Some(only) => crate::fsutil::atomic_write(&file, &serde_json::to_vec(only)?, 0o600),
+        None => match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    };
+    done.context("noting whether the session can only read")
+}
+
+/// The flags that [`note_read_only`] noted; `None`: it isn't to be held to reading.
+pub fn noted_read_only(config_dir: &Path, job_id: &str) -> Result<Option<Vec<String>>> {
+    let what = "reading whether the session can only read";
+    let job = job_path(config_dir, job_id).context("invalid job id")?;
+    match std::fs::read(job.join(READ_ONLY)) {
+        Ok(b) => serde_json::from_slice(&b).map(Some).context(what),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context(what),
+    }
+}
+
 /// Write `stateOrder`, the millisecond stamp Claude Code sorts a session by (highest first).
 pub fn set_order(config_dir: &Path, job_id: &str, order: u64) -> Result<()> {
     let file = job_dir(config_dir, job_id)?.join("stateOrder");

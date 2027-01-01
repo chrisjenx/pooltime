@@ -179,6 +179,13 @@ impl ClaudeCli {
         let Some(job_id) = parse_backgrounded(&out) else {
             bail!("could not find the job id in claude --bg output");
         };
+        if let Some(only) = read_only {
+            let (dir, job) = (self.resolved_config_dir(), job_id.clone());
+            let note = move || super::jobfiles::note_read_only(&dir, &job, Some(&only));
+            if let Err(e) = tokio::task::spawn_blocking(note).await? {
+                tracing::warn!(job = %job_id, "a session started to only read is so by its flags alone: {e:#}");
+            }
+        }
         if let Some(row) = self.started_row(&job_id).await {
             return Ok(Dispatched {
                 job_id,
@@ -324,7 +331,11 @@ impl ClaudeCli {
     /// `claude respawn <job>`, for up to [`RESTART_TIMEOUT`]. A session started without
     /// [`APPROVE_PROJECT_MCP`] (by hand, or by an older pooltime) gets it first: a server its
     /// repo's `.mcp.json` gained since would hold the restarted session on Claude Code's dialog.
+    /// One that can only read doesn't start without its flags for that.
     pub(super) async fn respawn(&self, job_id: &str) -> Result<()> {
+        let (dir, job) = (self.resolved_config_dir(), job_id.to_owned());
+        let held = move || super::read_only::before_start(&dir, &job);
+        tokio::task::spawn_blocking(held).await??;
         let (dir, job) = (self.resolved_config_dir(), job_id.to_owned());
         let patched = tokio::task::spawn_blocking(move || {
             super::jobfiles::approve_project_mcp(&dir, &job).map(drop)

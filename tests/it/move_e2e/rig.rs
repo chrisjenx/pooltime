@@ -552,10 +552,29 @@ impl Machine {
             Ok(rows) => serde_json::to_string_pretty(&rows).unwrap_or_default(),
             Err(e) => format!("(not listed: {e})"),
         };
+        let jobs: Vec<String> = std::fs::read_dir(self.config.join("jobs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let v: Value = serde_json::from_str(
+                    &std::fs::read_to_string(e.path().join("state.json")).ok()?,
+                )
+                .ok()?;
+                let flags = v["respawnFlags"].as_array().into_iter().flatten();
+                // Their names alone: a value can be long.
+                let flags: Vec<&str> = flags
+                    .filter_map(|f| f.as_str()?.split('=').next())
+                    .collect();
+                let (job, state) = (e.file_name(), &v["state"]);
+                Some(format!("{}: {state} {flags:?}", job.to_string_lossy()))
+            })
+            .collect();
         format!(
-            "--- {name}: claude agents\n{agents}\n--- {name}: move records\n{records}\n--- {name}: \
+            "--- {name}: claude agents\n{agents}\n--- {name}: what its sessions start with\n{jobs}\n--- {name}: move records\n{records}\n--- {name}: \
              agent log (last 200 lines)\n{log}\n",
             name = self.name,
+            jobs = jobs.join("\n"),
             records = records.join("\n"),
             log = tail(&self.log, 200),
         )
