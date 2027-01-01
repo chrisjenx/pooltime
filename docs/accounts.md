@@ -65,7 +65,7 @@ MCP, most severe first:
 | State | Meaning | Routed? |
 |---|---|---|
 | `needs_login` | refresh token refused (or never signed in) | no |
-| `billing` | provider reports a billing / entitlement problem | no |
+| `billing` | provider reports a billing / entitlement problem; cleared by the next usage check that works, so an account paid for again is back within minutes. If requests are still refused it comes back, with one alert a day at most | no |
 | `access_denied` | provider refused access; retried after a cooldown | no |
 | `erroring` | 3+ non-quota failures (refresh network/5xx, persistent 401, access denied) in 15 min with no success; a host that does not resolve (DNS) never counts (a lasting one shows in `doctor` and the dashboard banner instead) | yes (display only) |
 | `rate_limited` | a quota window is spent; shows which and when it resets | no, until reset |

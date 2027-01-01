@@ -1894,6 +1894,8 @@ mod tests {
         ] {
             s.plan(id);
             let c = s.plan_hook(id).await;
+            let whole = || s.rig.profiles.dialogs().plans.whole(&s.rig.sid);
+            assert_eq!(whole().map(|p| (p.id, p.cut)), Some((id.to_owned(), false)));
             // One for another plan, before or after it.
             let e = s.deliver("yes", Some("p0")).await.unwrap_err();
             assert_eq!(e.to_string(), crate::fleet::proto::MOVED_ON);
@@ -1902,6 +1904,7 @@ mod tests {
             let (sent, refused) = tokio::join!(sent, s.takes(id, c));
             sent.unwrap();
             assert_eq!(refused.as_deref(), (id != "p1").then_some(text));
+            assert_eq!(whole(), None, "it is answered");
             // Sent again, as after a connection that broke; and by another view.
             let again = out.deliver(s.fleet.path(), Some(id), Some(50));
             again.await.unwrap();
@@ -1966,6 +1969,25 @@ mod tests {
         let e = s.deliver("/compact", Some("p1")).await.unwrap_err();
         assert_eq!(e.to_string(), AT_PROMPT);
         assert!(s.sent().is_empty());
+    }
+
+    /// As with a question: a session that does nothing waits at no plan.
+    #[tokio::test]
+    async fn a_session_that_does_nothing_has_no_plan_open() {
+        use crate::fleet::agent::dialogs::{GONE, LOOK};
+        use crate::fleet::proto::SessionStatus::{Idle, Waiting};
+        let s = Session::new().await;
+        s.plan("p1");
+        let c = s.plan_hook("p1").await;
+        for status in [Waiting, Idle] {
+            s.rig.look(Some(status));
+            assert!(s.rig.reported().plan.is_some(), "one look: {status:?}");
+            tokio::time::sleep(GONE + LOOK).await;
+        }
+        s.rig.look(Some(Idle));
+        let said = heard(c).await;
+        assert!(said.ends_with("\"let_go\"\n"), "{said}");
+        until(|| s.rig.reported().plan.is_none()).await;
     }
 
     /// Claude Code ended the process, or the machine restarted: the plan is open nowhere, and the words

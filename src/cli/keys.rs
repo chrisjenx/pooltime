@@ -225,6 +225,10 @@ fn table(v: &Value, now: OffsetDateTime) -> String {
     if young {
         out += "* added less than 7 days ago: covers only the time since then\n";
     }
+    if let Some(since) = parse(&v["recorded_since"]).filter(|t| now - *t < WEEK) {
+        let day = since.date();
+        out += &format!("no request from before {day} is recorded: keys count from then\n");
+    }
     if let Some(used) = v["pool"]["last_7d"]["est_subs"].as_f64() {
         let s = if accounts == 1 { "" } else { "s" };
         out += &format!("pool: {used:.2} of {accounts} subscription{s} used in the last 7 days\n");
@@ -278,6 +282,14 @@ mod tests {
             ]
         );
         assert!(lines.iter().all(|l| l.len() <= 88), "{t}");
+        // The journal holds less than the 7 days.
+        let doc = |since: &str| {
+            json!({"keys": [keys[0]], "pool": {"accounts": 4, "last_7d": {"est_subs": 2.3}},
+                   "recorded_since": since})
+        };
+        let note = "no request from before 2026-12-27 is recorded: keys count from then";
+        assert!(table(&doc("2026-12-27T08:00:00Z"), now).contains(note));
+        assert!(!table(&doc("2026-12-20T08:00:00Z"), now).contains("recorded"));
         // No young key, nothing sampled, an older pool.
         let t = table(
             &json!({"keys": [keys[2]], "pool": {"accounts": 1, "last_7d": {"est_subs": null}}}),

@@ -95,12 +95,26 @@ fn both(rows: u16, cols: u16, reads: &[&str]) -> Both {
     b
 }
 
-/// What Claude Code 2.1.354 sent, recorded with the terminal's questions answered as the named
-/// terminal does: a line `size ROWS COLS`, and then one for each frame.
+/// What Claude Code 2.1.354 (the questions: 2.1.358) sent, recorded with the terminal's questions answered as the named
+/// terminal does: a line `size ROWS COLS`, and then one for each frame; `mark` where the links
+/// are looked at before a key is pressed.
 fn recorded(name: &str) -> Vec<String> {
     let text = match name {
         "iterm2" => include_str!("../../../tests/fixtures/claude-code-screen/iterm2.txt"),
         "ghostty" => include_str!("../../../tests/fixtures/claude-code-screen/ghostty.txt"),
+        "question" => include_str!("../../../tests/fixtures/claude-code-screen/question.txt"),
+        "question-keys" => {
+            include_str!("../../../tests/fixtures/claude-code-screen/question-keys.txt")
+        }
+        "question-tall" => {
+            include_str!("../../../tests/fixtures/claude-code-screen/question-tall.txt")
+        }
+        "question-markdown" => {
+            include_str!("../../../tests/fixtures/claude-code-screen/question-markdown.txt")
+        }
+        "question-dash" => {
+            include_str!("../../../tests/fixtures/claude-code-screen/question-dash.txt")
+        }
         _ => include_str!("../../../tests/fixtures/claude-code-screen/layouts.txt"),
     };
     let plain = |l: &str| {
@@ -113,7 +127,7 @@ fn recorded(name: &str) -> Vec<String> {
     text.lines().map(plain).collect()
 }
 
-/// A recording played; the links after each of its sizes.
+/// A recording played; the links after each of its sizes, and at its marks.
 fn play(name: &str) -> Vec<Vec<Linked>> {
     let mut b: Option<Both> = None;
     let mut out = Vec::new();
@@ -128,6 +142,8 @@ fn play(name: &str) -> Vec<Vec<Linked>> {
                 }
                 None => b = Some(Both::new(rows, cols)),
             }
+        } else if l == "mark" {
+            out.extend(b.as_ref().map(|b| b.linked.texts()));
         } else if let Some(b) = b.as_mut() {
             b.read(l.as_bytes(), &|| format!("{l:?}"));
         }
@@ -200,6 +216,351 @@ fn a_long_path_is_one_link_in_every_kind_of_text() {
         // end of its path is a link of Claude Code's own.)
         assert_eq!(names, "uqert", "size {size}: {ours:#?}");
     }
+}
+
+/// The folder of the paths in the recorded questions (2.1.358), 91 characters long.
+const SHOTS: &str = "/Users/me/git/app/.claude/worktrees/x-nightly-fee-check/build/qa/\
+                     x-nightly-fee-check/shots/";
+
+/// The links of ours, as the rows they are on.
+fn ours(links: Vec<Linked>) -> Vec<Linked> {
+    links
+        .into_iter()
+        .filter(|l| l.1.starts_with(BASE))
+        .collect()
+}
+
+/// A path in a question's text and in an option's description, at three widths: the first as it
+/// was reported (the row happens to end in a hyphen), one where a whole path fits a row.
+#[test]
+fn a_path_in_a_question_is_one_link() {
+    let (mail, after, before) = (
+        format!("{SHOTS}fee-check-email.png"),
+        format!("{SHOTS}after.png"),
+        format!("{SHOTS}before.png"),
+    );
+    let got: Vec<Vec<Linked>> = play("question").into_iter().map(ours).collect();
+    // Where each path is broken, in characters; 0 where it is not.
+    let want = [[95, 0, 0], [79, 63, 79], [63, 47, 63]].map(|at| {
+        let mut links = vec![link(
+            &["docs/notes.md:12"],
+            "/Users/me/app/docs/notes.md?line=12#L12",
+        )];
+        for (path, at) in [&mail, &after, &before].into_iter().zip(at) {
+            let rows = [&path[..at], &path[at..]];
+            links.push(link(&rows[usize::from(at == 0)..], path));
+        }
+        links
+    });
+    assert_eq!(got, want);
+}
+
+/// The same once another option is chosen, and in the next question, which takes several answers.
+#[test]
+fn a_question_keeps_its_links_as_keys_are_pressed() {
+    let broken = |names: [(&str, usize); 3]| {
+        names.map(|(name, at)| {
+            let path = format!("{SHOTS}{name}");
+            link(&[&path[..at], &path[at..]], &path)
+        })
+    };
+    let notes = link(
+        &["docs/notes.md:12"],
+        "/Users/me/app/docs/notes.md?line=12#L12",
+    );
+    let first = broken([
+        ("fee-check-email.png", 79),
+        ("after.png", 63),
+        ("before.png", 79),
+    ]);
+    let first = [&[notes], &first[..]].concat();
+    let next = broken([("mails.html", 66), ("all.png", 80), ("none.png", 80)]).to_vec();
+    let got: Vec<Vec<Linked>> = play("question-keys").into_iter().map(ours).collect();
+    assert_eq!(got, [first.clone(), first, next.clone(), next]);
+}
+
+/// One taller than the screen: its title isn't in view at first, then its keys aren't either, and
+/// at last not even the chosen option. Then it could be a drawing in an answer, and neither row
+/// has a link rather than one to a wrong file.
+#[test]
+fn a_question_taller_than_the_screen_has_links() {
+    let files = ["fee-check-email.png", "after.png", "before.png"].map(|n| format!("{SHOTS}{n}"));
+    let [mail, ..] = &files;
+    let whole = link(&[&mail[..95], &mail[95..]], mail);
+    let mut got = Vec::new();
+    for links in play("question-tall") {
+        let links = ours(links);
+        for (_, url) in &links {
+            let right = files.iter().any(|f| url.ends_with(f.as_str()));
+            assert!(right || url.ends_with("docs/notes.md?line=12#L12"), "{url}");
+        }
+        got.push(links.contains(&whole));
+    }
+    assert_eq!(got, [true, true, true, false]);
+}
+
+/// Any rows of a question alone on the screen: a link is to one of its files, or there is none.
+#[test]
+fn part_of_a_question_has_no_link_to_a_wrong_file() {
+    let lines = recorded("question-keys");
+    let mut b = Both::new(40, 96);
+    for l in lines[1..].iter().take_while(|l| *l != "mark") {
+        b.read(l.as_bytes(), &|| format!("{l:?}"));
+    }
+    let picture = b.plain.picture();
+    let text = |r: usize| -> String { picture.rows[r].iter().map(|c| c.text.as_str()).collect() };
+    let rows: Vec<String> = (0..40).map(text).collect();
+    let files = ["fee-check-email.png", "after.png", "before.png"];
+    let mut linked = 0;
+    for height in 3..16 {
+        for top in 0..=40 - height {
+            let part: Vec<&str> = rows[top..top + height]
+                .iter()
+                .map(|r| r.trim_end())
+                .collect();
+            // The rest of a path whose start is off the top is no link; what is one is whole.
+            let t = both(
+                height as u16,
+                96,
+                &[&format!("\x1b[2J\x1b[H{}", part.join("\r\n"))],
+            );
+            for (_, url) in ours(t.linked.texts()) {
+                let right = files.iter().any(|f| url.ends_with(&format!("{SHOTS}{f}")));
+                let notes = url.ends_with("/Users/me/app/docs/notes.md?line=12#L12");
+                assert!(right || notes, "{url} in {part:#?}");
+                linked += usize::from(right);
+            }
+        }
+    }
+    assert!(linked > 100, "{linked}");
+}
+
+/// A menu that an answer quotes makes no question of the text around it.
+#[test]
+fn a_menu_in_an_answer_is_no_question() {
+    let folder = format!("/Users/me/git/app/docs/{}", "d".repeat(40));
+    let readme = vec![link(&["README.md"], "/Users/me/app/README.md")];
+    let menu = "  ❯ 1. Yes\r\n    2. No";
+    let end = format!("{}\r\n❯ ", "─".repeat(folder.len() + 4));
+    for (top, between) in [
+        ("  text before", "\r\n⏺ Another answer. The menu:\r\n"),
+        ("❯ go", "\r\n⏺ Another answer. The menu:\r\n"),
+        ("  text before", "\r\n"),
+    ] {
+        let screen = format!(
+            "{top}\r\n\r\n  {folder}\r\n  README.md is new\r\n{between}\r\n{menu}\r\n\r\n{end}"
+        );
+        let b = both(16, folder.len() as u16 + 4, &[&screen]);
+        assert_eq!(b.linked.texts(), readme, "{top:?} {between:?}");
+    }
+    // A drawing over it.
+    let screen = format!("  text\r\n  │ {folder}\r\n  │ README.md\r\n\r\n  then\r\n{menu}");
+    let b = both(8, folder.len() as u16 + 6, &[&screen]);
+    assert_eq!(b.linked.texts(), []);
+    // Broken at the very edge, as an answer's text is.
+    let (a, rest) = (&folder[..], "name.png");
+    let whole = vec![link(&[a, rest], &format!("{folder}{rest}"))];
+    let screen = format!("  text\r\n\r\n  {a}\r\n  {rest} ok\r\n\r\n{menu}\r\n\r\n{end}");
+    let b = both(12, folder.len() as u16 + 2, &[&screen]);
+    assert_eq!(b.linked.texts(), whole);
+    // The user's message, with the menu pasted into it.
+    let screen = format!("❯ {a}\r\n  {rest} ok\r\n{menu}\r\n\r\n{end}");
+    let b = both(12, folder.len() as u16 + 3, &[&screen]);
+    assert_eq!(b.linked.texts(), whole);
+}
+
+/// A Markdown link drawn as it was written: its name is a link only where that is the same file.
+#[test]
+fn the_name_of_a_link_is_no_other_file() {
+    let here = |t: &str| link(&[t], &format!("/Users/me/app/{t}"));
+    let there = || link(&["/Users/me/a/mail.png"], "/Users/me/a/mail.png");
+    for (text, want) in [
+        ("[mail.png](/Users/me/a/mail.png)", vec![there()]),
+        ("[`mail.png`](/Users/me/a/mail.png)", vec![there()]),
+        ("[the mail.png file](/Users/me/a/mail.png)", vec![there()]),
+        ("[mail.png](https://example.com/mail.png)", vec![]),
+        ("[notes.md](docs/notes.md#L12)", vec![]),
+        (
+            "[docs/a.md](docs/a.md)",
+            vec![here("docs/a.md"), here("docs/a.md")],
+        ),
+        ("[docs/a.md](docs/a.md#L12)", vec![here("docs/a.md")]),
+        ("[docs/a.md](#top)", vec![here("docs/a.md")]),
+        ("[docs/a.md](docs/a.md?raw=1)", vec![here("docs/a.md")]),
+        ("[docs/a.md](/docs/a.md)", vec![here("docs/a.md")]),
+        ("[LICENSE.md](LICENSE)", vec![here("LICENSE.md")]),
+        ("[README.md](/docs/README.md)", vec![]),
+        ("[README.md](docs/)", vec![]),
+        ("[my notes.md](docs/my%20notes.md)", vec![]),
+        (
+            "[mail.png](\x1b]8;;https://example.com/m\x1b\\https://example.com/m\x1b]8;;\x1b\\)",
+            vec![],
+        ),
+        (
+            "[docs/a.md] (see docs/b.md)",
+            vec![here("docs/a.md"), here("docs/b.md")],
+        ),
+        (
+            "[x] docs/a.md, [y](docs/b.md)",
+            vec![here("docs/a.md"), here("docs/b.md")],
+        ),
+    ] {
+        assert_eq!(ours(both(4, 90, &[text]).linked.texts()), want, "{text}");
+    }
+    // Broken inside the link, in a question.
+    let title = format!("{}\r\n  Ask · Mail", "─".repeat(60));
+    for (a, b, want) in [
+        ("[mail.png", "](/Users/me/a/mail.png)", vec![there()]),
+        ("[mail.png]", "(/Users/me/a/mail.png)", vec![there()]),
+        (
+            "[the mail.png",
+            "picture](/Users/me/a/mail.png)",
+            vec![there()],
+        ),
+        // Brackets that are no link's.
+        ("[docs/a.md", "and more]", vec![here("docs/a.md")]),
+    ] {
+        let a = format!("{}{a}", "x ".repeat(27).split_at(54 - a.len()).0);
+        let screen = format!("{title}\r\n  │ {a}\r\n  │ {b}");
+        let got = both(6, 60, &[&screen]).linked.texts();
+        assert_eq!(got, want, "{a:?} over {b:?}");
+    }
+}
+
+/// Text in brackets over a row that starts with one of its own is no Markdown link.
+#[test]
+fn brackets_on_two_rows_are_no_link_of_markdown() {
+    let here = |t: &str| link(&[t], &format!("/Users/me/app/{t}"));
+    let (a, b) = (here("docs/a.md"), here("docs/b.md"));
+    for (screen, want) in [
+        (
+            "⏺ Changed:\r\n  [docs/a.md]\r\n  (see docs/b.md)",
+            vec![a.clone(), b.clone()],
+        ),
+        (
+            "  ⎿  files: [docs/a.md]\r\n     (generated)",
+            vec![a.clone()],
+        ),
+        (
+            "⏺ x\r\n  [\"docs/a.md\",\r\n   \"docs/b.md\"]\r\n  (x)",
+            vec![a, b],
+        ),
+    ] {
+        assert_eq!(both(5, 60, &[screen]).linked.texts(), want, "{screen:?}");
+    }
+}
+
+/// A list's item in an answer whose start is off the top looks like an option, but its full rows
+/// run to the very edge, as no question's do.
+#[test]
+fn a_path_in_a_list_without_its_start_is_one_link() {
+    let folder = format!("/Users/me/git/app/docs/{}", "d".repeat(40));
+    let whole = link(&[&folder, "ab/name.png"], &format!("{folder}ab/name.png"));
+    let screen = format!("  before\r\n  - item\r\n    1. {folder}\r\n       ab/name.png ok");
+    let b = both(6, folder.len() as u16 + 7, &[&screen]);
+    assert_eq!(b.linked.texts(), [whole]);
+}
+
+/// A path in an option's own line, with neither the title nor the keys in view.
+#[test]
+fn an_option_out_of_its_question_has_no_link_to_a_wrong_file() {
+    let folder = format!("/Users/me/git/app/docs/{}", "d".repeat(40));
+    for top in ["    1. One", "❯ go"] {
+        for sign in ["❯", " "] {
+            let option = format!("  {sign} 2. {folder}\r\n       ab/name.png\r\n    3. Three");
+            let b = both(8, folder.len() as u16 + 9, &[&format!("{top}\r\n{option}")]);
+            assert_eq!(b.linked.texts(), [], "{top:?} {sign:?}");
+        }
+    }
+}
+
+/// A question's text stands there as it was written, Markdown and all: a list's item goes on at
+/// the left edge, and the name a link has is not a file of its own (its address is the file).
+#[test]
+fn markdown_in_a_question_links_its_files() {
+    let broken = |name: &str, at: usize| {
+        let path = format!("{SHOTS}{name}");
+        match at {
+            0 => link(&[&path], &path),
+            _ => link(&[&path[..at], &path[at..]], &path),
+        }
+    };
+    let want = [
+        broken("fee-check-email.png", 73),
+        broken("item-of-list.png", 99),
+        broken("quote-of-it.png", 0),
+        broken("code.png", 0),
+        broken("d.png", 0),
+    ];
+    assert_eq!(
+        play("question-markdown").pop().map(ours),
+        Some(want.to_vec())
+    );
+}
+
+/// A click on any row of the path finds the whole file, so it opens that and never reaches the
+/// question.
+#[test]
+fn a_click_on_a_path_in_a_question_opens_the_file() {
+    let lines = recorded("question");
+    let mut b = Both::new(40, 112);
+    for l in lines[1..].iter().take_while(|l| !l.starts_with("size ")) {
+        b.read(l.as_bytes(), &|| format!("{l:?}"));
+    }
+    let links = b.linked.links();
+    let mail = links.iter().find(|l| l.url.ends_with("email.png"));
+    let mail = mail.expect("the path is a link");
+    assert_eq!(mail.rows.len(), 2);
+    for (row, col, text) in &mail.rows {
+        for at in [*col, col + text.len() as u16 - 1] {
+            let (row, press) = (*row, format!("\x1b[<0;{};{}M", at + 1, row + 1));
+            assert_eq!(b.relink.url_at(row, at).as_ref(), Some(&mail.url));
+            let click = format!("{press}{}", press.replace('M', "m"));
+            let judged = super::clicks::Clicks::default().input(
+                click.as_bytes(),
+                std::time::Instant::now(),
+                |r, c| b.relink.url_at(r, c),
+            );
+            assert_eq!(judged.open, [(mail.url.clone(), 0)]);
+            assert!(judged.pass.is_empty(), "{:?}", judged.pass);
+        }
+    }
+}
+
+/// A drawing in an answer stands behind the same bar in the same column, but its full rows run to
+/// the edge: one that ends where a question's would is not joined to the next.
+#[test]
+fn a_drawing_in_an_answer_is_no_question() {
+    let folder = "/tmp/a-long-folder/of-drawings/one-";
+    let text =
+        |top: &str| format!("\x1b[2J\x1b[H{top}\r\n  │ {folder}\r\n  │ README.md is new\r\n");
+    let cols = 4 + folder.len() as u16 + 2;
+    let readme = link(&["README.md"], "/Users/me/app/README.md");
+    let title = format!("{}\r\n  Ask · Folder", "─".repeat(usize::from(cols)));
+    for (top, want) in [
+        ("⏺ It is there:", vec![readme]),
+        // Nothing says what it is in.
+        ("", vec![]),
+        (
+            &title,
+            vec![link(&[folder, "README.md"], &format!("{folder}README.md"))],
+        ),
+    ] {
+        assert_eq!(both(8, cols, &[&text(top)]).linked.texts(), want, "{top:?}");
+    }
+}
+
+/// A folder that really ends in a hyphen, over a line that starts with a file name: the file is
+/// its own, unless the folder fills its row to the last column. That can't be told from a broken
+/// path, in any text (docs/fleet.md).
+#[test]
+fn a_folder_that_ends_in_a_hyphen_is_not_joined_to_the_next_line() {
+    let readme = link(&["README.md"], "/Users/me/app/README.md");
+    let notes = link(&["notes.md"], "/Users/me/app/notes.md");
+    let joined = format!("{SHOTS}fe-README.md");
+    let full = link(&[&joined[..94], "README.md"], &joined);
+    let got: Vec<Vec<Linked>> = play("question-dash").into_iter().map(ours).collect();
+    assert_eq!(got, [vec![full, notes.clone()], vec![readme, notes]]);
 }
 
 /// Characters terminals draw and the model's store doesn't.

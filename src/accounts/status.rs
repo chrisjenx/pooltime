@@ -910,7 +910,10 @@ impl StateBook {
     ///
     /// Replaces duration-keyed windows (keeps e.g. `overage`); a spent account-wide window
     /// extends `rate_limited_until` (extend-only); if nothing blocks, a stale cooldown is
-    /// dropped; a billing block is cleared only by a poll that started at or after it.
+    /// dropped; a billing block is cleared only by a poll that started at or after it. That holds
+    /// for a block a request met too, though the poll doesn't prove that requests work again: an
+    /// account paid for again is back at the next check, not after the recheck cooldown, and a
+    /// request that finds it still refused goes to another account and blocks it again.
     pub fn replace_poll_snapshot(
         &self,
         id: &AccountId,

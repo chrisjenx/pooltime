@@ -52,10 +52,11 @@ impl Page {
     pub(super) fn options(&self, key: &Key) -> Option<usize> {
         match key {
             Key::Asked(n) => Some(self.read.as_ref()?.whole.questions.get(n)?.options.len()),
-            Key::Dialog(..) => Some(self.asks(key).filter(|a| a.whole())?.options()),
+            Key::Dialog(..) | Key::Need(..) | Key::Session(_) => {
+                Some(self.asks(key).filter(|a| a.whole())?.options())
+            }
             Key::Change(_) => Some(SAYS.len()),
             Key::Prompt(..) => Some(1),
-            Key::Session(_) => None,
         }
     }
 
@@ -197,6 +198,7 @@ impl Page {
             let opens = opens.clone().filter(|_| !short);
             first
                 .into_iter()
+                .filter(|w| !w.is_empty())
                 .chain(opens)
                 .chain([chat.clone()])
                 .collect()
@@ -204,6 +206,7 @@ impl Page {
         let choose = |k: &Key| {
             let n = self.options(k).unwrap_or(0) + 1;
             match n {
+                _ if self.options(k).is_none() => String::new(),
                 n if self.several(k) && n > 1 => format!("1–{} to tick", n - 1),
                 1 if short => "1, enter: answer".to_owned(),
                 1 => "1, then enter, to answer".to_owned(),
@@ -217,6 +220,9 @@ impl Page {
             None => choose(&Key::Change(*n)),
         };
         match &self.at {
+            Spot::Pictures(Key::Session(_)) => {
+                with(vec!["enter to answer it in your browser".into()])
+            }
             Spot::Pictures(k) => with(vec![
                 say("enter to see the pictures", "enter: pictures"),
                 choose(k),
@@ -250,12 +256,20 @@ impl Page {
                         let q = app.question(*q);
                         q.and_then(|q| Some(plain(&q.options.get(n - 1)?.label)))
                     }
-                    _ => self.asks(k).and_then(|a| a.label(*n)).map(plain),
+                    _ => self.asks(k).and_then(|a| a.label(*n)).map(|l| plain(&l)),
                 };
                 let label = label.unwrap_or_default();
                 let label = super::super::model::truncate(&label, if short { 24 } else { 40 });
-                let first = format!("enter to answer: {label}");
+                let first = match k {
+                    Key::Need(..) => format!("enter sends: {label}"),
+                    _ => format!("enter to answer: {label}"),
+                };
                 match later(k, String::new()) {
+                    // That it goes to the session, and the way there, matters more than the chat.
+                    _ if matches!(k, Key::Need(..)) => match opens.filter(|_| !short) {
+                        Some(opens) => vec![first, opens],
+                        None => vec![first, chat],
+                    },
                     l if l.is_empty() => with(vec![first]),
                     l => vec![first, l],
                 }
@@ -862,6 +876,9 @@ impl App {
         at: Option<Spot>,
         now: Instant,
     ) -> Action {
+        if matches!(kind, MouseEventKind::Down(_)) {
+            self.page().back = None;
+        }
         if self.reads_script() {
             self.reader_mouse(kind);
             return Action::None;
@@ -890,6 +907,7 @@ impl App {
                 };
                 let p = self.page();
                 (p.stroke, p.began, p.arrow) = (Stroke::Click, None, None);
+
                 if p.at != spot {
                     p.sure = None;
                 }
@@ -1074,7 +1092,10 @@ impl App {
                 }
             },
             KeyCode::Char('p') if ctrl => {
-                let of = p.open_question().cloned().and_then(|k| p.in_browser(&k));
+                let key = p.open_question().cloned();
+                let of = key.as_ref().and_then(|k| p.in_browser(k));
+                let of = of.or_else(|| self.on_board(&key?));
+                let p = self.page();
                 match of {
                     Some(of) => {
                         p.note("opening it in your browser…", now);
@@ -1528,7 +1549,14 @@ impl App {
             Spot::Steps => {}
             Spot::Question(key) => self.enter_question(key, now),
             Spot::Pictures(Key::Asked(n)) => return self.see(n, now),
-            Spot::Pictures(key @ Key::Dialog(..)) => return self.see_waiting(&key, now),
+            Spot::Pictures(key @ (Key::Dialog(..) | Key::Need(..))) => {
+                return self.see_waiting(&key, now)
+            }
+            Spot::Pictures(key @ Key::Session(_)) => {
+                let of = self.on_board(&key);
+                self.page().note("opening it in your browser…", now);
+                return of.map_or(Action::None, Action::Answer);
+            }
             Spot::All(key) => {
                 let p = self.page();
                 p.all.insert(key.clone());
@@ -1545,7 +1573,7 @@ impl App {
                 let c = if n == 1 { Choice::Allow } else { Choice::Deny };
                 return self.prompt_press(&id, c, false, now);
             }
-            Spot::Choice(key @ Key::Dialog(..), n) => {
+            Spot::Choice(key @ (Key::Dialog(..) | Key::Need(..)), n) => {
                 let p = self.page();
                 let own = p.typing() != Typing::Field;
                 let ticks = p.asks(&key).and_then(|a| a.ticks()).cloned();
@@ -1740,7 +1768,7 @@ impl App {
         let list = self.page().list.clone();
         let held = &mut self.lists.held;
         let i = held.iter().position(|h| h.key == key && h.list == list);
-        if let (Some(i), Key::Dialog(..)) = (i, &key) {
+        if let (Some(i), Key::Dialog(..) | Key::Need(..)) = (i, &key) {
             let h = held.remove(i);
             self.dialog_back(h);
         } else if let Some(words) = i.map(|i| held.remove(i)).and_then(|h| h.words.or(h.draft)) {
@@ -1783,6 +1811,20 @@ impl App {
         p.dropping = None;
         p.view.loose.set(false);
         p.at = Spot::Request(top);
+    }
+
+    /// What opens the questions on its own board in the browser, where that is what the session of `key` waits
+    /// with.
+    pub(super) fn on_board(&self, key: &Key) -> Option<super::super::ask_page::Of> {
+        let Key::Session(id) = key else {
+            return None;
+        };
+        let s = data::session(self, id).filter(|s| s.offline_since.is_none())?;
+        let asks = super::super::model::board_asks(&s.info) > 0 && !self.asks_itself(s);
+        asks.then(|| super::super::ask_page::Of::Board {
+            session: s.info.session_id.clone(),
+            id: None,
+        })
     }
 
     /// The question `key`, which waits, with what belongs to it, in the browser: it can be answered there.

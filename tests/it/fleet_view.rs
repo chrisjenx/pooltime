@@ -241,16 +241,27 @@ async fn the_client_follows_compressed_lists_and_an_older_servers_plain_ones() {
         .unwrap();
         let (tx, mut lists) = tokio::sync::mpsc::unbounded_channel();
         let follower = tokio::spawn(async move { client.follow(|s| drop(tx.send(s))).await });
+        let mut downs = 0;
         for n in 1..4 {
             f.report(&m, &machine("mini", &["app"], n)).await;
             let listed = async {
                 // `None`: the stream is down, and comes back.
-                while (lists.recv().await.unwrap()).is_none_or(|s| s.sessions.len() != n) {}
+                loop {
+                    match lists.recv().await.unwrap() {
+                        Some(s) if s.sessions.len() == n => break,
+                        Some(_) => {}
+                        None => downs += 1,
+                    }
+                }
             };
             let listed = tokio::time::timeout(Duration::from_secs(10), listed).await;
             listed.unwrap_or_else(|_| panic!("{kind}: no list with {n} sessions"));
         }
         follower.abort();
+        // A server that ended a stream after a list is asked again without a word.
+        if kind == "cut" {
+            assert_eq!(downs, 0, "the view said it was reconnecting");
+        }
     }
     server.abort();
     let seen = seen.lock().unwrap();

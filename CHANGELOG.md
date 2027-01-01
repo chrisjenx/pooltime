@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.95.0](https://github.com/chrisjenx/pooltime/compare/v1.94.0...v1.95.0) (2027-01-01)
+
+
+### Features
+
+* **view:** → on a closed question or request opens it, the next one goes into its session ([#875](https://github.com/chrisjenx/pooltime/issues/875)) ([75da582](https://github.com/chrisjenx/pooltime/commit/75da582253fecd800aa8b4a757e2d7a846f424f3))
+* **view:** a session's whole question on an assistant's page, answered there ([#897](https://github.com/chrisjenx/pooltime/issues/897)) ([ad1b9cc](https://github.com/chrisjenx/pooltime/commit/ad1b9ccb021c762e49ba630735ff167e6e1c92d1))
+
+
+### Bug Fixes
+
+* **fleet:** a notification on your phone goes once it is over, also after an update or restart of the server ([924eb14](https://github.com/chrisjenx/pooltime/commit/924eb14164868919a60b2113f7a99ae28aa34493))
+* **fleet:** a session that forgot to take its "Needs you" down is told so, once, after you wrote to it ([d016469](https://github.com/chrisjenx/pooltime/commit/d01646950fe2d55aada857d3e8fa813e8e2d2d01))
+* **fleet:** sessions and assistants are told how to write a job and to start it on a small model ([#919](https://github.com/chrisjenx/pooltime/issues/919)) ([082a97e](https://github.com/chrisjenx/pooltime/commit/082a97e76da618fd74d1eafee7c4f14de88f2e93))
+* **fleet:** what a session wrote is no second question beside the one on its assistant's list ([0992c94](https://github.com/chrisjenx/pooltime/commit/0992c9443dd13175601e96d1e4f872adff5579f5))
+* **pool:** a passing sign-in refresh failure no longer makes Claude Code ask to sign in ([#894](https://github.com/chrisjenx/pooltime/issues/894)) ([66d81b8](https://github.com/chrisjenx/pooltime/commit/66d81b8bb0e96447d403a2654f033db889a8557c)), refs [#810](https://github.com/chrisjenx/pooltime/issues/810)
+* **pool:** an ended sign-in no longer hides that another account only waits for its limit ([#905](https://github.com/chrisjenx/pooltime/issues/905)) ([96af01b](https://github.com/chrisjenx/pooltime/commit/96af01b8b723297b77b0a49f0b56c98064644b7a))
+* **view:** ← held down on an assistant's page goes back one step only ([#895](https://github.com/chrisjenx/pooltime/issues/895)) ([e96b8e9](https://github.com/chrisjenx/pooltime/commit/e96b8e949844c2c2e47b9b275d9f7a8c76258b17))
+* **view:** a file path broken over lines in a question is one link to the whole file ([#893](https://github.com/chrisjenx/pooltime/issues/893)) ([365d2b2](https://github.com/chrisjenx/pooltime/commit/365d2b2af2853f6cda8d90713de9698dbdb76b2a))
+* **view:** opt+p switches the profile, so a task can start with p ([#904](https://github.com/chrisjenx/pooltime/issues/904)) ([070c88e](https://github.com/chrisjenx/pooltime/commit/070c88e04716b42401c06091b97a64d1c9f26fb4)), refs [#836](https://github.com/chrisjenx/pooltime/issues/836)
+
 ## [1.94.0](https://github.com/chrisjenx/pooltime/compare/v1.93.0...v1.94.0) (2027-01-01)
 
 

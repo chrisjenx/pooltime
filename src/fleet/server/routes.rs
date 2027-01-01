@@ -784,8 +784,8 @@ async fn report(
 
 /// An agent's long poll. One that sends `ack` gets acked delivery (see the registry); one that
 /// doesn't (older) gets each command once. The answer's [`ACKS_HEADER`] tells the agent which.
-/// A server about to exit for a newer one answers at once ([`super::Hosted::end_waits`]): its exit
-/// would cut the wait, and the agent's next poll reaches the new one.
+/// A server a newer one has taken over from answers at once ([`super::Hosted::hand_over`]): the
+/// agent's next poll reaches that one.
 async fn poll_commands(
     State(state): State<Shared>,
     waits: Option<axum::Extension<super::Waits>>,
@@ -961,10 +961,12 @@ struct EventsQuery {
 
 async fn events(
     State(state): State<Shared>,
+    follows: Option<axum::Extension<super::Follows>>,
     headers: HeaderMap,
     Query(q): Query<EventsQuery>,
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers, Role::View)?;
+    let ending = super::Follows::ending(follows);
     // Any other encoding is one this server doesn't know: plain, as from an older server.
     let mut zstd = match q.encoding.as_deref() {
         Some("zstd") => crate::compress::StreamEncoder::new().ok(),
@@ -974,6 +976,7 @@ async fn events(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(8);
     let mut changed = state.changed.subscribe();
     tokio::spawn(async move {
+        tokio::pin!(ending);
         let mut last: Arc<str> = Arc::from("");
         let mut sent_at = Instant::now();
         loop {
@@ -1009,6 +1012,7 @@ async fn events(
                 _ = changed.changed() => {}
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 _ = tx.closed() => return,
+                () = &mut ending => return,
             }
             // At most one snapshot per gap, so a burst of changes goes out as one; the first
             // change after a quiet spell goes at once (a new session shows without delay).
@@ -1399,6 +1403,9 @@ struct PinOrderRequest {
 struct PeekRequest {
     #[serde(default)]
     tools: Option<u32>,
+    /// Also what the session showed, and what goes with its last message.
+    #[serde(default)]
+    shown: bool,
 }
 
 #[derive(Deserialize)]
@@ -1722,7 +1729,7 @@ async fn session_action(
             Command::Peek {
                 session_id: session_id.clone(),
                 tools: req.tools.map(|t| t.min(50)),
-                shown: false,
+                shown: req.shown,
             }
         }
         "model" => {
