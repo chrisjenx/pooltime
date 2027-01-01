@@ -406,8 +406,8 @@ class FleetApi(
     suspend fun answerQuestion(id: String, question: String, shown: JsonObject, picked: Int?, words: String?): Long =
         onList(id, "/questions/${seg(question)}/answer", ListAnswerRequest(shown, picked, words), ListAnswerRequest.serializer())
 
-    /** Say [text] to the assistant of list [id], perhaps [about] its request of that number; with the same [sendId] it is there once however often it is sent. */
-    suspend fun tellAssistant(id: String, text: String, sendId: String, about: Long? = null): Long =
+    /** Say [text] to the assistant of list [id], perhaps [about] one of its requests (`R12`); with the same [sendId] it is there once however often it is sent. */
+    suspend fun tellAssistant(id: String, text: String, sendId: String, about: String? = null): Long =
         onList(id, "/messages", ListMessageRequest(text, sendId, about), ListMessageRequest.serializer())
 
     private suspend fun <T> onList(id: String, path: String, body: T, s: kotlinx.serialization.KSerializer<T>): Long = call {

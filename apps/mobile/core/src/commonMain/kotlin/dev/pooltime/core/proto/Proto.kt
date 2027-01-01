@@ -769,7 +769,7 @@ data class ListAnswerRequest(val shown: JsonObject, val picked: Int? = null, val
 
 /** Something its owner says to an assistant (`routes::lists::Say`). */
 @Serializable
-data class ListMessageRequest(val text: String, @SerialName("send_id") val sendId: String, val about: Long? = null)
+data class ListMessageRequest(val text: String, @SerialName("send_id") val sendId: String, /** The request it is about (`R12`). */ val about: String? = null)
 
 /** What a change of a list answers: where the list is with it. */
 @Serializable

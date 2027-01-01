@@ -26,6 +26,8 @@ import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.ProfileFilterStore
 import dev.pooltime.core.repo.SessionsState
+import dev.pooltime.core.sessions.effectiveFilter
+import dev.pooltime.core.sessions.profileCounts
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,6 +53,8 @@ data class AssistantUi(
     val told: List<Told> = emptyList(),
     /** What it was told last from this screen, once it has that. */
     val sent: String? = null,
+    /** Counts the times that words were put in the field for [shown] from somewhere else. */
+    val put: Int = 0,
 ) {
     /** A question is open. */
     val asking: Boolean get() = board.current != null
@@ -89,6 +93,10 @@ class AssistantViewModel(
     private var open: String? = null
     private var began = false
     private var notice: String? = null
+    private var put = 0
+
+    /** Its owner is in the chat, or writes to the assistant: no other one takes its place by itself. */
+    private var staying = false
 
     /** What is open, and when ([ticks]) it came there without its owner's doing. */
     private var showing: List<Any?>? = null
@@ -111,7 +119,7 @@ class AssistantViewModel(
     fun left() = lists.unwatch(list = true)
 
     private fun all(): List<Assistant> {
-        val filter = profiles.current()
+        val filter = effectiveFilter(profiles.current(), fleet.value.snapshot?.let(::profileCounts).orEmpty())
         // From what is known this moment: [dev.pooltime.core.lists.Assistants] may come after the lists.
         return assistants(lists.state.value.lists, answers.state.value, fleet.value.snapshot).filter { it.list.id == page || it.goesBy(first) || filter.matches(it.list.profile) }
     }
@@ -174,10 +182,13 @@ class AssistantViewModel(
         // The open one went without an answer from here.
         open?.takeIf { id -> read.loaded && items.none { it.id == id } }?.let { id ->
             was.items.firstOrNull { it.id == id }?.takeIf { it.waits }?.let { gone(it) }
-            go(after(id, was.items, items))
+            if (staying) {
+                page = id.substringBeforeLast('/')
+                open = null
+            } else go(after(id, was.items, items))
         }
         // Done: it stays as it was while the screen goes.
-        if (answering && began && open == null) return
+        if (answering && began && open == null && !staying) return
         val current = items.firstOrNull { it.id == open }
         val shows = current?.let { listOf(it.id, it.asked, it.question) }
         if (own) changed = null else if (shows != showing && shows != null) changed = ticks()
@@ -206,6 +217,7 @@ class AssistantViewModel(
             offline = fleet.value.link.let { it is Link.Reconnecting || it is Link.Failed },
             told = told.filter { it.list == shown?.list?.id },
             sent = sent?.takeIf { it.list == shown?.list?.id }?.text,
+            put = put,
         )
     }
 
@@ -216,10 +228,9 @@ class AssistantViewModel(
         notice = "No longer asked: ${withoutMarks(item.asked)}"
         if (typed.isBlank()) return
         answers.type(list, q, "")
-        if (answers.typed(list).isBlank()) {
-            answers.type(list, "", typed)
-            notice += ". What you typed is in the field for ${item.of}."
-        }
+        answers.type(list, "", sequenceOf(answers.typed(list), typed).filter { it.isNotBlank() }.joinToString("\n"))
+        put++
+        notice += ". What you typed is in the field for ${item.of}."
     }
 
     /** Open [next], or be done. */
@@ -228,10 +239,18 @@ class AssistantViewModel(
         if (next == null && answering) ended.trySend(Unit)
     }
 
-    /** Open question [id]; null for the page. */
-    fun select(id: String?) {
+    /** Open question [id]; null for the page. [own]: not by itself, so their next tap is meant for it. */
+    fun select(id: String?, own: Boolean = true) {
         open = id
-        refresh(own = true)
+        refresh(own)
+    }
+
+    /** See [staying]; after it the questions go on. */
+    fun stay(on: Boolean) {
+        staying = on
+        if (on || !answering || !began || open != null) return
+        go(items(all()).firstOrNull { it.waits }?.id)
+        refresh()
     }
 
     /** One question on or back ([by] 1 or -1). */
@@ -279,28 +298,35 @@ class AssistantViewModel(
 
     private fun typed(): String = open?.let { answers.typed(it.substringBeforeLast('/'), it.substringAfterLast('/')) }.orEmpty()
 
-    fun words(q: BoardQuestion): String = open?.takeIf { it.endsWith("/${q.id}") }?.let { typed() }.orEmpty()
+    /** Whose [q] is: another list may have one of the same number. */
+    private fun ownerOf(q: BoardQuestion): String? = _ui.value.board.items.firstOrNull { it.question == q }?.id?.substringBeforeLast('/')
 
-    fun type(words: String) {
-        open?.let { answers.type(it.substringBeforeLast('/'), it.substringAfterLast('/'), words) }
+    fun words(q: BoardQuestion): String = ownerOf(q)?.let { answers.typed(it, q.id) }.orEmpty()
+
+    /** [words] are typed for [q], which may not be the open one any more. */
+    fun type(q: BoardQuestion, words: String) {
+        ownerOf(q)?.let { answers.type(it, q.id, words) }
     }
 
-    /** What is typed for the assistant shown. */
-    fun message(): String = _ui.value.shown?.let { answers.typed(it.list.id) }.orEmpty()
+    /** What is typed for the assistant of [list]. */
+    fun message(list: String): String = answers.typed(list)
 
-    fun typeMessage(words: String) {
-        _ui.value.shown?.let { answers.type(it.list.id, "", words) }
-    }
+    fun typeMessage(list: String, words: String) = answers.type(list, "", words)
 
-    /** Say it to the assistant shown, perhaps [about] one of its requests. */
-    fun tell(words: String, about: String?): Boolean {
+    /** Say it to the assistant of [list], perhaps [about] one of its requests. */
+    fun tell(list: String, words: String, about: String?): Boolean {
         sent = null
-        return _ui.value.shown?.let { answers.tell(it.list.id, words, about) } == true
+        return answers.tell(list, words, about)
     }
 
     fun tellAgain(t: Told) = answers.tellAgain(t)
 
-    fun untell(t: Told) = answers.untell(t)
+    /** Its words are in the field again. */
+    fun untell(t: Told) {
+        answers.untell(t)
+        put++
+        refresh()
+    }
 
     fun noticed() {
         notice = null
@@ -311,10 +337,12 @@ class AssistantViewModel(
 
     fun retryPicture(q: BoardQuestion, p: BoardPicture) = key(q, p).let { (k, from) -> pictures.retry(from) { it == k } }
 
-    /** A picture lies on the machine of the session that made it. */
+    /** The session that made the picture at [path], on whose machine it lies. */
+    fun madeBy(q: BoardQuestion, path: String): FleetSession? = _ui.value.shown.let { a -> a?.list?.question(q.id)?.picturesOf?.get(path)?.let(::session) ?: a?.session }
+
     private fun key(q: BoardQuestion, p: BoardPicture): Pair<PictureKey, PictureSource> {
         val a = _ui.value.shown
-        val from = a?.list?.question(q.id)?.picturesOf?.get(p.path)?.let(::session) ?: a?.session
+        val from = madeBy(q, p.path)
         return PictureKey("list:${a?.list?.id}", p.path, "${q.id}@${q.at}:${q.text}") to PictureSource(from?.machine.orEmpty(), from?.sessionId.orEmpty())
     }
 

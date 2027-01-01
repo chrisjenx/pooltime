@@ -239,7 +239,7 @@ class ListAnswers(
     }) { why -> change { s -> s.copy(given = s.given.map { if (it == g) g.copy(step = GivenStep.Failed, why = why) else it }) } }
 
     private suspend fun send(to: FleetApi, t: Told): Boolean = attempt({
-        to.tellAssistant(t.list, t.text, t.id, t.about?.drop(1)?.toLongOrNull())
+        to.tellAssistant(t.list, t.text, t.id, t.about)
         change { it.copy(told = it.told - t) }
     }) { why -> change { s -> s.copy(told = s.told.map { if (it.id == t.id) it.copy(why = why) else it }) } }
 

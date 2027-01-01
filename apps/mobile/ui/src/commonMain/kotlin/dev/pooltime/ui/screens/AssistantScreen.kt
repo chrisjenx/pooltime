@@ -40,6 +40,7 @@ import dev.pooltime.ui.screens.board.AssistantPage
 import dev.pooltime.ui.screens.board.BoardTab
 import dev.pooltime.ui.screens.board.Choices
 import dev.pooltime.ui.screens.board.Pane
+import dev.pooltime.ui.screens.board.NewsBars
 import dev.pooltime.ui.screens.board.OfflineStrip
 import dev.pooltime.ui.screens.board.PictureViewer
 import dev.pooltime.ui.screens.board.QUESTIONS_SHEET
@@ -84,8 +85,13 @@ fun AssistantScreen(
     LaunchedEffect(ui.board.current?.id, ui.board.loaded) { if (ui.board.loaded) open = ui.board.current?.id }
     val tab = rememberSaveable { mutableStateOf(BoardTab.ForYou) }
     val wide = calculatePaneScaffoldDirective(currentWindowAdaptiveInfo()).maxHorizontalPartitions > 1
-    // Beside the page there is always room for its first question.
-    LaunchedEffect(wide, ui.asking, ui.own.firstOrNull()?.id) { if (wide && !ui.asking) ui.own.firstOrNull()?.let { vm.select(it.id) } }
+    // Beside the page there is room for its first question; but one that comes takes the chat from nobody who reads it there.
+    val beside = rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(wide, ui.asking, ui.own.firstOrNull()?.id, ui.shown != null, beside.value) {
+        if (!wide || ui.asking || ui.shown == null || beside.value) return@LaunchedEffect
+        val next = ui.own.firstOrNull()
+        if (next == null) beside.value = true else vm.select(next.id, own = false)
+    }
     val toPage = !answering && !wide && ui.asking && tab.value == BoardTab.ForYou
     val id = ui.shown?.id
     if (id == null) {
@@ -93,7 +99,7 @@ fun AssistantScreen(
         return
     }
     key(id) {
-        val part = rememberAssistantPart(vm, ui, tab, wide, onOpenSession)
+        val part = rememberAssistantPart(vm, ui, tab, beside, wide, onOpenFile, onOpenSession)
         SessionDetailScreen(id, { if (toPage) vm.select(null) else onBack() }, onOpenFile, onOpenPort, onOpenSession, assistant = part)
         BackPress(enabled = toPage) { vm.select(null) }
         BackPress(enabled = part.viewing != null) { part.viewing = null }
@@ -114,6 +120,8 @@ class AssistantPart internal constructor(
     private val tellFocus: ComposerFocus,
     private val reading: Reading,
     private val about: MutableState<String?>,
+    private val beside: MutableState<Boolean>,
+    private val onFile: (machine: String, path: String, session: String) -> Unit,
     private val onOpenSession: (String) -> Unit,
 ) {
     var tab by tab
@@ -133,6 +141,7 @@ class AssistantPart internal constructor(
     fun show(t: BoardTab) {
         viewing = null
         tab = t
+        if (t == BoardTab.ForYou) beside.value = false
     }
 
     /** Where the session's fields let go of the keyboard, as a file opens. */
@@ -194,6 +203,10 @@ class AssistantPart internal constructor(
         if (asking && !wide) Answers(modifier, typing, fill) else TellBar(ui, vm, about, tellFocus, actions, modifier)
     }
 
+    /** An answer that can still be taken back, where something else has the place of [Bottom]. */
+    @Composable
+    internal fun Held() = NewsBars(ui.board, actions, heldOnly = true)
+
     @Composable
     internal fun Answers(modifier: Modifier, typing: Boolean, fill: Boolean = false, viewer: Boolean = false) = Column(modifier) {
         if (!typing) OfflineStrip(ui)
@@ -220,14 +233,16 @@ class AssistantPart internal constructor(
         val at = viewing
         if (q == null || at == null || q.pictures.isEmpty()) return content()
         PictureViewer(
-            q, at, vm::picture, vm::retryPicture, { viewing = it }, onOpenFile, onOpenSession.takeIf { q.from?.session in ui.board.sessions }, { viewing = null },
+            q, at, vm::picture, vm::retryPicture, { viewing = it },
+            // A picture lies where it was made; a page beside it is the question's.
+            { path -> vm.madeBy(q, path)?.takeIf { q.pictures.any { p -> p.path == path } }?.let { onFile(it.machine, path, it.sessionId) } ?: onOpenFile(path) }, onOpenSession.takeIf { q.from?.session in ui.board.sessions }, { viewing = null },
             answers = { Answers(Modifier, typing, viewer = true) },
         )
     }
 }
 
 @Composable
-private fun rememberAssistantPart(vm: AssistantViewModel, ui: AssistantUi, tab: MutableState<BoardTab>, wide: Boolean, onOpenSession: (String) -> Unit): AssistantPart {
+private fun rememberAssistantPart(vm: AssistantViewModel, ui: AssistantUi, tab: MutableState<BoardTab>, beside: MutableState<Boolean>, wide: Boolean, onFile: (String, String, String) -> Unit, onOpenSession: (String) -> Unit): AssistantPart {
     val current = ui.board.current
     val picture = key(questionKey(current)) { rememberSaveable { mutableStateOf<Int?>(null) } }
     val reading = key(questionKey(current)) {
@@ -239,6 +254,8 @@ private fun rememberAssistantPart(vm: AssistantViewModel, ui: AssistantUi, tab: 
     val focus = rememberComposerFocus()
     val tellFocus = rememberComposerFocus()
     val haptics = rememberHaptics()
+    val stays = tab.value == BoardTab.Chat || tellFocus.focused
+    LaunchedEffect(vm, stays) { vm.stay(stays) }
     val actions = remember(vm) {
         fun taken(it: Boolean) = it.also { if (it) haptics.confirm() }
         AnswerActions(
@@ -247,7 +264,7 @@ private fun rememberAssistantPart(vm: AssistantViewModel, ui: AssistantUi, tab: 
             },
             onSay = { _, words -> taken(vm.say(words)) },
             words = vm::words,
-            onType = { _, words -> vm.type(words) },
+            onType = vm::type,
             onUndo = {
                 haptics.tap()
                 vm.undo()
@@ -257,10 +274,13 @@ private fun rememberAssistantPart(vm: AssistantViewModel, ui: AssistantUi, tab: 
             onAgain = { taken(vm.again()) },
             onSelect = vm::select,
             onNoticed = vm::noticed,
-            onOpenChat = { tab.value = BoardTab.Chat },
+            onOpenChat = {
+                picture.value = null
+                tab.value = BoardTab.Chat
+            },
             onToChat = {}, onDiscard = {}, onForget = {},
             onOpenSession = onOpenSession,
         )
     }
-    return AssistantPart(vm, ui, tab, wide, picture, actions, focus, tellFocus, reading, about, onOpenSession)
+    return AssistantPart(vm, ui, tab, wide, picture, actions, focus, tellFocus, reading, about, beside, onFile, onOpenSession)
 }

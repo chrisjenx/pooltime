@@ -42,6 +42,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -146,8 +147,8 @@ internal fun AssistantPage(ui: AssistantUi, onSelect: (String) -> Unit, onAbout:
             )
         }
         fun rows(of: List<Wanted>, still: Boolean = false) = things(of, l, ui, now, open, still, { open = if (open == it) null else it }, onAbout, onOpenSession)
-        for (s in stages) {
-            item(key = "stage:${s.name}") {
+        stages.forEachIndexed { i, s ->
+            item(key = "stage:$i") {
                 Text(s.name, Modifier.padding(horizontal = Spacing.edge).padding(top = Spacing.m, bottom = Spacing.xxs).semantics { heading() }, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             rows(s.of, s.still)
@@ -266,13 +267,13 @@ internal fun TellBar(ui: AssistantUi, vm: AssistantViewModel, about: MutableStat
         Surface(color = c.surfaceContainerLowest) {
             Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))) {
                 HorizontalDivider(color = c.outlineVariant)
-                ToldLine(ui, vm)
+                ToldLine(ui, vm) { about.value = it }
                 val of = about.value?.let { id -> a.list.wanted.firstOrNull { it.id == id } }
                 if (of != null) Row(Modifier.fillMaxWidth().padding(start = Spacing.edge), verticalAlignment = Alignment.CenterVertically) {
                     Text("About: ${of.title}", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = c.primary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     IconButton(onClick = { about.value = null }) { Icon(Icons.Default.Close, "Not about this", Modifier.size(18.dp)) }
                 }
-                Field(a.list.title, vm, focus) { words -> vm.tell(words, of?.id).also { if (it) about.value = null } }
+                Field(a.list.id, a.list.title, ui.put, vm, focus) { words -> vm.tell(a.list.id, words, of?.id).also { if (it) about.value = null } }
             }
         }
     }
@@ -289,17 +290,16 @@ internal fun OfflineStrip(ui: AssistantUi) {
 }
 
 @Composable
-private fun Field(name: String, vm: AssistantViewModel, focus: ComposerFocus, onSend: (String) -> Boolean) {
+private fun Field(list: String, name: String, put: Int, vm: AssistantViewModel, focus: ComposerFocus, onSend: (String) -> Boolean) {
     val c = MaterialTheme.colorScheme
-    var text by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(vm.message().let { TextFieldValue(it, TextRange(it.length)) }) }
+    var text by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(vm.message(list).let { TextFieldValue(it, TextRange(it.length)) }) }
     // Words that were put there from somewhere else.
-    val kept = vm.message()
-    if (text.text.isEmpty() && kept.isNotEmpty()) text = TextFieldValue(kept, TextRange(kept.length))
+    LaunchedEffect(put) { if (put > 0) text = vm.message(list).let { TextFieldValue(it, TextRange(it.length)) } }
     Row(Modifier.fillMaxWidth().padding(start = Spacing.edge, end = Spacing.s), verticalAlignment = Alignment.Bottom) {
         BasicTextField(
             value = text,
             onValueChange = {
-                if (it.text != text.text) vm.typeMessage(it.text)
+                if (it.text != text.text) vm.typeMessage(list, it.text)
                 text = it
             },
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = c.onSurface),
@@ -329,7 +329,7 @@ private fun Field(name: String, vm: AssistantViewModel, focus: ComposerFocus, on
 
 /** What they said last, as soon as they sent it, and how it stands. */
 @Composable
-private fun ToldLine(ui: AssistantUi, vm: AssistantViewModel) {
+private fun ToldLine(ui: AssistantUi, vm: AssistantViewModel, onAbout: (String?) -> Unit) {
     val name = ui.shown?.list?.title.orEmpty()
     // What needs them first.
     val t: Told? = ui.told.firstOrNull { it.why != null } ?: ui.told.lastOrNull()
@@ -346,7 +346,10 @@ private fun ToldLine(ui: AssistantUi, vm: AssistantViewModel) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(how, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = if (t?.why != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
             if (t?.why != null) {
-                TextButton(onClick = { vm.untell(t) }) { Text("Edit", maxLines = 1) }
+                TextButton(onClick = {
+                    vm.untell(t)
+                    onAbout(t.about)
+                }) { Text("Edit", maxLines = 1) }
                 TextButton(onClick = { vm.tellAgain(t) }) { Text("Try again", maxLines = 1) }
             }
         }

@@ -683,7 +683,10 @@ fun SessionDetailScreen(
         },
         // Side by side, one for both panes ([BoardPanes]).
         snackbarHost = { if (!((hasBoard || assistant != null) && forYou.wide)) SnackbarHost(snackbar, Modifier.floats()) },
-        bottomBar = { if (withComposer) CompositionLocalProvider(LocalBarRoom provides room) { if (page) { if (asking && !assistant!!.asking) composerBox(Modifier) else assistant!!.Bottom(Modifier, typing) } else if (questions) answersBox(false, false) else if (part == SessionPart.Chat) composerForYou(Modifier) else Column {
+        bottomBar = { if (withComposer) CompositionLocalProvider(LocalBarRoom provides room) { if (page) { if (asking && !assistant!!.asking && !assistant.wide) Column {
+            assistant.Held()
+            composerBox(Modifier)
+        } else assistant!!.Bottom(Modifier, typing) } else if (questions) answersBox(false, false) else if (part == SessionPart.Chat) composerForYou(Modifier) else Column {
             // What became of an answer is said also once the board is gone.
             if (!hasBoard && board.notice != null) NewsBars(BoardUi(name = board.name, notice = board.notice), answerActions, heldOnly = typing)
             composerBox(Modifier)

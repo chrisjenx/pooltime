@@ -25,7 +25,7 @@ data class Assistant(
 
     val waits: Boolean get() = asks.isNotEmpty() || stuck
 
-    fun goesBy(session: String): Boolean = id == session || list.assistant == session
+    fun goesBy(session: String): Boolean = id == session || list.assistant == session || this.session?.let { it.jobId == session || session in it.otherIds } == true
 }
 
 /** Those that are set up and not turned off, in the order of their lists. */
