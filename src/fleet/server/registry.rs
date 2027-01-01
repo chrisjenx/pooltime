@@ -334,6 +334,9 @@ pub struct Registry {
     needs_you: HashMap<String, NeedsYou>,
     /// What the sessions told their owner, by session id.
     news: HashMap<String, Told>,
+    /// When words that are not their owner's last went to the sessions as if typed there
+    /// ([`Registry::passed_on`]).
+    passed_on: HashMap<String, u64>,
     /// What sessions are for, by their ids ([`SessionInfo::job`]).
     jobs: HashMap<String, Job>,
     /// Those whose news is another than was last written down ([`Registry::news_changed`]).
@@ -423,6 +426,11 @@ pub struct KnownMachine {
     pub report: MachineReport,
 }
 
+/// How long after words were passed on to a session they may land there, as it may have to start first; and
+/// how far the clock of its machine may be behind for them to be known.
+const PASSED_LANDS: u64 = 2 * 60 * 1000;
+const PASSED_CLOCKS: u64 = 10 * 1000;
+
 /// The one of `rows` that `id` names, by its id or another one it goes by
 /// ([`SessionInfo::other_ids`]): `$CLAUDE_CODE_SESSION_ID` is the conversation it runs, not
 /// always the id it is reported under. A session's own id wins, also that of one of `offline`
@@ -490,6 +498,7 @@ impl Registry {
             listed: HashMap::new(),
             needs_you: HashMap::new(),
             news: HashMap::new(),
+            passed_on: HashMap::new(),
             jobs: HashMap::new(),
             news_changed: HashSet::new(),
             dismissed_shells: HashMap::new(),
@@ -835,6 +844,25 @@ impl Registry {
         self.needs_you.get(session_id)
     }
 
+    /// Words of pooltime's, a command's or another session's go to `session_id` at `now_ms`. Its transcript
+    /// has them as typed by its owner.
+    pub fn passed_on(&mut self, session_id: &str, now_ms: u64) {
+        self.passed_on.insert(session_id.to_owned(), now_ms);
+    }
+
+    /// When the owner of `s` last wrote to it, as far as its machine and this server know: not what was
+    /// passed on right before then.
+    pub fn owner_wrote_at(&self, s: &SessionInfo) -> Option<u64> {
+        let passed = self.passed_on.get(&s.session_id);
+        let its = |at: &u64| {
+            passed.is_some_and(|p| {
+                let (from, to) = (p.saturating_sub(PASSED_CLOCKS), p + PASSED_LANDS);
+                (from..to).contains(at)
+            })
+        };
+        s.user_wrote_at.filter(|at| !its(at))
+    }
+
     /// Show no flag for this shell of `session_id` any more.
     pub fn dismiss_shell(&mut self, session_id: &str, shell_id: &str) {
         self.dismissed_shells
@@ -918,6 +946,7 @@ impl Registry {
         self.needs_you.remove(session_id);
         self.news.remove(session_id);
         self.news_changed.remove(session_id);
+        self.passed_on.remove(session_id);
         self.dismissed_shells.remove(session_id);
         self.told_flags.remove(session_id);
         self.shown_shells.remove(session_id);

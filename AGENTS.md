@@ -285,6 +285,7 @@ it is read by every session, in every project.
 | Pool MCP instructions | `src/mcp/mod.rs` |
 | Plugin skills (`/pooltime:*`; `audit` checks projects against the fleet rule) | `plugins/pooltime/skills/` |
 | Notices of the fleet server (abandoned worktrees, idle sessions) | `about_worktrees`, `about_idle`, `src/fleet/server/notices.rs` |
+| A session whose user wrote to it while its flag is up | `about_flag`, `src/fleet/server/notices/flags.rs` |
 | An assistant's news | `text`, `src/fleet/server/lists/news.rs`; its lines there, in `src/fleet/list/news.rs` and `src/fleet/list/steps.rs` |
 | Move messages | `WIND_DOWN` (`src/fleet/agent/moves/source.rs`), `resume_note` (`moves/target.rs`) |
 | After a restart of the machine | `text`, `src/fleet/agent/resume/note.rs` |
