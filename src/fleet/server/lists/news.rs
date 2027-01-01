@@ -56,7 +56,7 @@ const KEEP: u64 = 30 * DAY;
 const STRAYS: &str = "off:";
 const KEEP_STRAYS: u64 = 365 * DAY;
 /// The `which` of something that is over: the next one is news of its own.
-const OVER: &str = "over";
+pub(super) const OVER: &str = "over";
 /// How long news waits for an assistant that was stopped before its owner hears of it.
 const STOPPED: u64 = 10 * 60 * 1000;
 
@@ -72,7 +72,7 @@ const MISSED: &str = "missed:";
 /// How late a run may be: Claude Code itself starts some a while after their time.
 const LATE: u64 = 3600 * 1000;
 /// How long the sessions of a machine that is away count as at work.
-const AWAY: u64 = DAY;
+pub(super) const AWAY: u64 = DAY;
 /// How long a request has to be seen with nobody on it.
 const SEEN: u64 = 3 * 60 * 1000;
 /// How long one that has ended counts as at work for something it named that it waits for.
@@ -121,7 +121,11 @@ struct Office {
     github: pulls::Known,
 }
 
-fn desk_of(tx: &Transaction<'_>, id: &str, now: u64) -> Result<(Desk, Option<String>), ListError> {
+pub(super) fn desk_of(
+    tx: &Transaction<'_>,
+    id: &str,
+    now: u64,
+) -> Result<(Desk, Option<String>), ListError> {
     let sql =
         "SELECT told_at, shown_at, unread, failed, tried_at, flag FROM list_desk WHERE list = ?1";
     let ms = |r: &rusqlite::Row<'_>, i| Ok::<_, rusqlite::Error>(r.get::<_, i64>(i)? as u64);
@@ -350,7 +354,7 @@ impl ListStore {
     }
 
     /// The machine that last had `session`.
-    fn last_on(&self, session: &str) -> Result<Option<String>, ListError> {
+    pub(super) fn last_on(&self, session: &str) -> Result<Option<String>, ListError> {
         let conn = self.conn();
         let sql = "SELECT machine FROM list_sessions WHERE session = ?1 ORDER BY at DESC LIMIT 1";
         Ok(conn.query_row(sql, [session], |r| r.get(0)).optional()?)
@@ -449,7 +453,7 @@ fn place(state: &FleetState, snap: &Snapshot, o: &Office) -> Place {
 }
 
 /// Whether `i` waits for something it named itself: an ended one not for ever.
-fn named(i: &SessionInfo, now: u64) -> bool {
+pub(super) fn named(i: &SessionInfo, now: u64) -> bool {
     let named = i.automated.as_ref().is_some_and(|a| a.waiting_on.is_some());
     let last = i.activity.as_ref().and_then(|a| a.since);
     let ended = (i.finished_at.or(last)).filter(|_| i.finished() || i.status.is_none());
@@ -462,7 +466,7 @@ pub(super) fn stopped(i: &SessionInfo) -> bool {
 }
 
 /// Whether something is still to come for `i` that it goes on with by itself.
-fn to_come(i: &SessionInfo, now: u64) -> bool {
+pub(super) fn to_come(i: &SessionInfo, now: u64) -> bool {
     let wakes = i.activity.as_ref().is_some_and(|a| a.wake.is_some());
     // Without its process only a repeating one says when it is to run ([`missed`]): a wake-up that is over
     // counts as set, and one to come goes with the process.
@@ -557,7 +561,7 @@ fn gather(
     let me = o.list.about.assistant.as_deref().unwrap_or_default();
     let listed = state.registry().listed(me, Instant::now());
     let mine = |id: &str| id == me || listed.as_ref().is_some_and(|s| s.info.is(id));
-    let mut out = of_the_owner(&o.list, mine);
+    let mut out = of_the_owner(&o.list, mine, now);
     let (mut over, mut keys) = (Vec::new(), HashSet::new());
     // The requests that are told of with their session.
     let mut told_with = HashSet::new();
@@ -913,7 +917,7 @@ fn text(items: &[&Item]) -> String {
 }
 
 /// Whether it is night where the owner is: by the machine they work at, else by the server's own clock.
-fn night(state: &FleetState, now: u64) -> bool {
+pub(super) fn night(state: &FleetState, now: u64) -> bool {
     let hours = state.lists.as_ref().and_then(|l| l.cfg.night());
     let offset = state.registry().owner_offset().unwrap_or_else(|| {
         let at = time::OffsetDateTime::from_unix_timestamp((now / 1000) as i64);

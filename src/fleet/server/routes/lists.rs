@@ -14,13 +14,15 @@ use super::{authorize, setup, ApiError, Shared};
 use crate::fleet::claude::peek::redact;
 use crate::fleet::list::checks::Fact;
 use crate::fleet::list::levels::{Area, Level, Said};
-use crate::fleet::list::open::{Kind, Open};
+use crate::fleet::list::state::Stood;
 use crate::fleet::list::takeover::Files;
 use crate::fleet::list::work::number;
 use crate::fleet::list::{About, Message, Running, Source, Whole, MAX_TEXT};
 use crate::fleet::proto::{capability, valid_github_project, FleetSession, SessionState};
 use crate::fleet::server::auth::{Principal, Role};
-use crate::fleet::server::lists::{runs_on, Head, ListError, ListStore, Wish};
+use crate::fleet::server::lists::{
+    asks, listed, runs_on, standing, Head, Known, ListError, ListStore, Wish,
+};
 use crate::fleet::server::push::watch::needs_input;
 use crate::util::now_ms;
 
@@ -47,6 +49,8 @@ impl From<ListError> for ApiError {
                  doesn't help"
                     .into(),
             ),
+            // As before it had a code: the phone app takes a 409 for a question that changed.
+            ListError::Read(why) => return ApiError::new(StatusCode::BAD_REQUEST, why).coded("read"),
             ListError::Bad(why) => (StatusCode::BAD_REQUEST, why),
             // Never what it says: it could be the owner's words.
             ListError::Failed(_) => (
@@ -155,6 +159,16 @@ fn stand(v: &mut Value, list: &Whole, here: &[FleetSession], now: u64) {
     }
 }
 
+/// Say of each request in `v` the one state it has ([`crate::fleet::list::state`]).
+fn add_states(v: &mut Value, states: &BTreeMap<u64, Stood>) {
+    for (n, s) in states {
+        let its = &mut v["requests"][format!("R{n}")]["stands"];
+        if let (Some(o), Value::Object(s)) = (its.as_object_mut(), json!(s)) {
+            o.extend(s);
+        }
+    }
+}
+
 /// The areas as their owner is shown them.
 pub(super) fn areas(list: &Whole) -> Value {
     Area::ALL.iter().map(|a| area(list, *a)).collect()
@@ -179,36 +193,29 @@ fn area(list: &Whole, a: Area) -> Value {
     })
 }
 
-/// What of `list` waits for the owner, as its assistant's row says it: how many questions are `open`, how
-/// many `changes`, the `first`, and `since` when the oldest waits, where that is known. Not what a session of their own asks: that has a row itself.
-fn asks(head: &Head, list: &Whole, here: &[FleetSession]) -> Value {
-    let mut all = list.open(&head.profile, &head.project, here);
-    all.retain(|o| !o.stands_itself);
-    let (questions, changes): (Vec<&Open>, Vec<&Open>) =
-        all.iter().partition(|o| o.kind == Kind::Question);
-    let first = questions.first().or(changes.first()).map(|o| &o.text);
-    let since = all.first().and_then(|o| o.at);
-    json!({ "open": questions.len(), "changes": changes.len(), "first": first, "since": since })
-}
-
 /// `GET /fleet/v1/lists`: which lists there are.
 pub(super) async fn all(
     State(state): State<Shared>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     owner(&state, &headers)?;
-    let all = with(&state, |l| {
+    let now = now_ms();
+    let snap = state.snapshot();
+    let there = listed(&snap);
+    let all = with(&state, move |l| {
         let goes = |a: &About| matches!(a.running, Running::On | Running::Paused);
         // One that can't be read is there all the same.
         let of = |(h, a): (Head, About)| {
-            let whole = goes(&a).then(|| l.read(&h.id).ok()).flatten();
-            (h, a, whole.map(|(_, w)| w))
+            let whole = goes(&a).then(|| {
+                let (_, whole) = l.read(&h.id).ok()?;
+                let known = l.known(&h.id, &whole, &there, now).ok()?;
+                Some((whole, known))
+            });
+            (h, a, whole.flatten())
         };
         Ok(l.all()?.into_iter().map(of).collect::<Vec<_>>())
     })
     .await?;
-    let now = now_ms();
-    let snap = state.snapshot();
     let here: HashSet<String> = {
         let ids = snap.sessions.iter().chain(&snap.offline_sessions);
         let ids = ids.map(|s| &s.info.session_id);
@@ -217,16 +224,18 @@ pub(super) async fn all(
             .cloned()
             .collect()
     };
-    let one = |(head, about, whole): (Head, About, Option<Whole>)| {
+    let one = |(head, about, whole): (Head, About, Option<(Whole, Known)>)| {
         let mut v = json!(head);
         v["about"] = about_shown(&about);
-        if let Some(whole) = whole {
+        if let Some((whole, known)) = whole {
             // Those that become the owner's when it is turned off.
             let its = whole.its_sessions();
             let mut its: Vec<&String> = its.intersection(&here).collect();
             its.sort();
             v["sessions"] = json!(its);
-            v["asks"] = asks(&head, &whole, &snap.sessions);
+            let stands = standing(&state, &snap, &head, &whole, &known, now, false);
+            v["asks"] = asks(&stands.open);
+            v["mark"] = json!(stands.mark);
         }
         if let Some(setup) = setup::in_short(&state, &head, &about, now) {
             v["setup"] = setup;
@@ -377,15 +386,23 @@ pub(super) async fn read(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     owner(&state, &headers)?;
-    let (head, list, machines, from, closed) = with(&state, move |l| {
+    let now = now_ms();
+    let snap = state.snapshot();
+    let there = listed(&snap);
+    let (head, list, known, machines, from, closed) = with(&state, move |l| {
         let (head, list) = l.read(&id)?;
-        let machines = l.machines(&id, now_ms())?;
+        let known = l.known(&id, &list, &there, now)?;
+        let machines = l.machines(&id, now)?;
         let (from, closed) = (l.taken_from(&id)?, l.closings(&id)?);
-        Ok((head, list, machines, from, closed))
+        Ok((head, list, known, machines, from, closed))
     })
     .await?;
     let mut v = shown(&head, &list);
-    stand(&mut v, &list, &state.snapshot().sessions, now_ms());
+    stand(&mut v, &list, &snap.sessions, now);
+    let stands = standing(&state, &snap, &head, &list, &known, now, true);
+    add_states(&mut v, &stands.states);
+    v["counts"] = json!(stands.counts);
+    v["mark"] = json!(stands.mark);
     // It takes the registry's lock itself.
     if let Some(s) = setup::shown(&state, &head, &list, now_ms()) {
         v["setup"] = s;
@@ -550,6 +567,9 @@ pub(super) struct Say {
     /// The request (`R12`) that it is about.
     #[serde(default)]
     about: Option<String>,
+    /// It says what is missing of that request, which is finished but for them: no yes to it.
+    #[serde(default)]
+    missing: bool,
 }
 
 /// `POST /fleet/v1/lists/{id}/messages`: the owner says something to the assistant.
@@ -572,6 +592,9 @@ pub(super) async fn say(
     }
     let about = req.about.as_deref().map(|r| number('R', r));
     let about = about.transpose().map_err(bad)?;
+    if req.missing && about.is_none() {
+        return Err(bad("say what it is missing of: `about`"));
+    }
     let now = now_ms();
     let said = Message {
         text: redact(text),
@@ -602,10 +625,13 @@ pub(super) async fn say(
             let text = said.text.clone();
             let (n, new) = list.hear(said);
             let kept = &list.messages[&n];
-            match kept.text == text && kept.about == about {
-                true => Ok((n, new)),
-                false => Err(ListError::Said),
+            if kept.text != text || kept.about != about {
+                return Err(ListError::Said);
             }
+            if let Some(r) = about.filter(|_| req.missing && new) {
+                list.say_missing(r, n, now);
+            }
+            Ok((n, new))
         })
     })
     .await?;
@@ -686,8 +712,12 @@ pub(super) async fn answer(
                 return Err(ListError::NotShown);
             }
             let own = words.as_deref();
+            let was_read = its.is_some_and(|q| q.taken_at.is_some() && q.settled_at.is_none());
             let done = list.answer(n, req.picked, own, Source::Pressed, now);
-            done.map_err(ListError::Bad)
+            done.map_err(match was_read {
+                true => ListError::Read,
+                false => ListError::Bad,
+            })
         })
     })
     .await?;
@@ -863,6 +893,55 @@ pub(super) async fn undo(
     let n = number('D', &decision).map_err(bad)?;
     let work = move |list: &mut Whole, _: &str, now| list.undo(n, now).map_err(ListError::Bad);
     pressed(&state, p, id, "took back", work).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Fine {
+    /// What the owner had before them: the request's `press`
+    /// ([`Press::shown`](crate::fleet::list::press::Press::shown)).
+    shown: Value,
+}
+
+/// `POST /fleet/v1/lists/{id}/requests/{request}/close`: the owner says that it is fine. Their own step
+/// passes, and where nothing else is left it is closed. Refused when it isn't just what they were shown.
+pub(super) async fn close_request(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((id, request)): Path<(String, String)>,
+    Json(req): Json<Fine>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let n = number('R', &request).map_err(bad)?;
+    let work = move |list: &mut Whole, _: &str, now| match list.say_fine(n, &req.shown, now) {
+        true => Ok(()),
+        false => Err(ListError::NotShown),
+    };
+    pressed(&state, p, id, "said it is fine", work).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Nothing {}
+
+/// `POST /fleet/v1/lists/{id}/requests/{request}/reopen`: the owner takes that back, as long as the
+/// assistant wasn't told.
+pub(super) async fn reopen_request(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((id, request)): Path<(String, String)>,
+    Json(Nothing {}): Json<Nothing>,
+) -> Result<Json<Value>, ApiError> {
+    let p = owner(&state, &headers)?;
+    let n = number('R', &request).map_err(bad)?;
+    let work = move |list: &mut Whole, _: &str, _| {
+        let told = list.told_fine(n);
+        list.unsay_fine(n).map_err(match told {
+            true => ListError::Read,
+            false => ListError::Bad,
+        })
+    };
+    pressed(&state, p, id, "took back that it is fine", work).await
 }
 
 #[derive(Deserialize)]
@@ -1177,6 +1256,9 @@ mod tests {
         let left = format!("/{id}/left");
         let end = format!("/{id}/checks/end");
         let back = format!("/{id}/changes/C1/back");
+        let close = format!("/{id}/requests/R1/close");
+        let reopen = format!("/{id}/requests/R1/reopen");
+        let missing = json!({"text": "x", "send_id": "2", "about": "R1", "missing": true});
         let calls = [
             ("GET", "", json!(null)),
             ("POST", "", shop()),
@@ -1186,6 +1268,9 @@ mod tests {
             ("POST", &left, json!({"at": 1})),
             ("POST", &end, json!({"name": "live"})),
             ("POST", &back, json!(null)),
+            ("POST", &close, json!({"shown": {}})),
+            ("POST", &reopen, json!({})),
+            ("POST", &say, missing),
             ("POST", "/take-over", json!({"files": files()})),
             // Refused before it is read.
             ("POST", "/take-over", json!("nonsense")),

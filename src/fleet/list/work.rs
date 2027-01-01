@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::Map;
 
-use super::levels::{named_areas, Decision};
+use super::levels::{named_areas, seen, Decision};
+use super::press::{Live, GRACE};
 use super::steps::{Due, Why};
 use super::{
-    left, stages_for, Answer, By, Choice, Group, Leaves, LeftOut, Message, Next, Passed, Picture,
+    stages_for, Answer, By, Choice, Group, Leaves, LeftOut, Message, Next, Passed, Picture,
     Question, Request, Source, Stage, ToRun, Who, Whole,
 };
 use crate::fleet::claude::pulls::item;
@@ -138,6 +139,8 @@ pub struct Set {
     pub kind: Option<String>,
     pub part_of: Option<String>,
     pub next: Option<Step>,
+    /// Where the owner finds what was done.
+    pub live: Option<String>,
 }
 
 /// What comes next, as the assistant says it.
@@ -145,6 +148,9 @@ pub struct Set {
 #[serde(default, deny_unknown_fields)]
 pub struct Step {
     pub what: String,
+    /// What it waits for, in words.
+    #[serde(rename = "for")]
+    pub waits_for: Option<String>,
     /// `4h`, `3d` or `2w` from now.
     pub look: Option<String>,
     pub after: Vec<String>,
@@ -295,6 +301,9 @@ impl Whole {
             passed: Default::default(),
             waiting: BTreeMap::new(),
             turned_down: Vec::new(),
+            live: None,
+            fine: None,
+            missing: None,
             closed_at: None,
             dropped: false,
             by_owner: false,
@@ -451,6 +460,8 @@ impl Whole {
                 ));
             }
         }
+        let live = set.live.as_deref().and_then(some);
+        let live = live.map(|l| seen("`live`", l, MAX_LINE)).transpose()?;
         many("links", set.links.as_deref().unwrap_or_default())?;
         if let Some(kind) = &kind {
             self.keeps_their_stages(n, kind.as_deref())?;
@@ -462,6 +473,14 @@ impl Whole {
         if let Some(l) = set.line {
             r.line = short("the line", &l, MAX_LINE)?;
             r.line_at = Some(now);
+        }
+        if let Some(text) = live {
+            let more = Map::new();
+            r.live = Some(Live {
+                text,
+                at: now,
+                more,
+            });
         }
         if let Some(links) = set.links.filter(|l| *l != r.links) {
             r.links = links;
@@ -497,7 +516,8 @@ impl Whole {
         let then = stages_for(&self.about.stages, kind);
         let asked = |s: &Stage| {
             let mut about = self.questions.values().filter(|q| q.request == Some(n));
-            about.any(|q| q.stage.as_ref() == Some(&s.name))
+            let asked = about.any(|q| q.stage.as_ref() == Some(&s.name));
+            asked || self.missing_around(n, &s.name).is_some()
         };
         let goes = stages_for(&self.about.stages, r.kind.as_deref())
             .into_iter()
@@ -568,6 +588,8 @@ impl Whole {
             return Ok(None);
         }
         let what = short("the next step", &step.what, MAX_LINE)?;
+        let waits_for = step.waits_for.as_deref().and_then(some);
+        let waits_for = waits_for.map(|w| seen("`for`", w, MAX_LINE)).transpose()?;
         many("things to wait for", &step.after)?;
         let mut after = Vec::new();
         for a in &step.after {
@@ -604,14 +626,31 @@ impl Whole {
                 None => return refuse(format!("`look` is 4h, 3d or 2w from now, not {l:?}")),
             },
         };
+        let waits_for = waits_for.or_else(|| self.named(&after));
         Ok(Some(Next {
             what,
+            waits_for,
             look: now + look,
             after,
             said_at: Some(now),
             over: Default::default(),
             more: Map::new(),
         }))
+    }
+
+    /// What a next step waits for, in words, where its assistant gave only the things themselves.
+    fn named(&self, after: &[String]) -> Option<String> {
+        let one = |a: &String| match item(a) {
+            Some((_, n)) => format!("#{n}"),
+            None if a == "release" => "the next release".into(),
+            None => {
+                let r = number('R', a).ok().and_then(|n| self.requests.get(&n));
+                r.map_or(a.clone(), |r| {
+                    format!("“{}”", super::checks::says(&r.title))
+                })
+            }
+        };
+        (!after.is_empty()).then(|| after.iter().map(one).collect::<Vec<_>>().join(", "))
     }
 
     /// The stage `name` that is for request `n`.
@@ -627,6 +666,11 @@ impl Whole {
     pub fn pass(&mut self, name: &str, stage: &str, proof: &str, now: u64) -> Done<u64> {
         let (n, _) = self.open_request(name)?;
         let s = self.stage_of(n, stage)?;
+        if self.closes_with(n, stage) {
+            return refuse(format!(
+                "{stage} is the owner's, and their page asks them by itself: don't ask them too"
+            ));
+        }
         if s.group == Group::Yours {
             return refuse(format!(
                 "{stage} is the owner's: ask them with list_ask, with `request`, `stage` and which \
@@ -682,6 +726,12 @@ impl Whole {
             if message.at <= at && message.to != Some(q) {
                 return refuse(format!("M{m} is older than their answer to Q{q}, no yes"));
             }
+        }
+        if self
+            .missing_around(n, stage)
+            .is_some_and(|at| message.at <= at)
+        {
+            return refuse(format!("M{m} is not newer than what they said is missing"));
         }
         let has = self.requests[&n].passed.get(stage).map(|p| p.by);
         if has.is_some_and(|by| by > By::Words) {
@@ -791,6 +841,12 @@ impl Whole {
         if pick.is_some() && some(&a.why).is_none() {
             return refuse("say in one line why you pick that: `why`");
         }
+        if let Some(r) = a.request.as_deref().and_then(some) {
+            let n = self.request(r)?;
+            if let Some(why) = self.just_answered(n) {
+                return refuse(format!("nothing was asked: {why}"));
+            }
+        }
         let request = match a.request.as_deref().and_then(some) {
             Some(r) if a.stage.as_deref().and_then(some).is_none() => Some(self.request(r)?),
             Some(r) => Some(self.open_request(r)?.0),
@@ -808,6 +864,22 @@ impl Whole {
                 "`stage` and `yes` go together, with `request`: the option `yes` passes that stage",
             ),
         };
+        let about = request.zip(stage.as_deref());
+        if let Some(why) = about.and_then(|(r, s)| self.asked_already(r, s, now)) {
+            return refuse(why);
+        }
+        if let Some((r, s)) = about {
+            let parts = self.parts_at(r, s);
+            if !parts.is_empty() {
+                return refuse(format!(
+                    "a yes to R{r} doesn't pass {s:?} for its parts, and they would be asked again: {}",
+                    match self.closes_with(r, s) || self.closes_with(number('R', &parts[0])?, s) {
+                        true => "their page asks them about all of it by itself".into(),
+                        false => format!("ask about {}", parts.join(", ")),
+                    }
+                ));
+            }
+        }
         many("pictures", &a.pictures)?;
         if a.pictures.iter().any(|p| !p.path.starts_with(['/', '~'])) {
             return refuse("give each picture's full path");
@@ -1145,7 +1217,7 @@ impl Whole {
     }
 
     /// An answer of the owner's about request `n` that nothing was done with yet.
-    fn unread(&self, n: u64) -> Option<String> {
+    pub(super) fn unread(&self, n: u64) -> Option<String> {
         self.asked_about(n).into_iter().find_map(|(q, x)| {
             let a = x.answer.as_ref()?;
             if x.taken_at.is_none() {
@@ -1175,13 +1247,31 @@ impl Whole {
         if let Some(why) = self.unread(n) {
             return Some(why);
         }
-        let (stages, r, parts) = (&self.about.stages, &self.requests[&n], self.parts(n));
-        let left = match parts.is_empty() {
-            true => left(stages, r, &[]),
-            false => super::its_own(stages, r, &parts),
-        };
+        let left = self.left_of(n);
         let left: Vec<_> = left.iter().map(|s| s.name.as_str()).collect();
         (!left.is_empty()).then(|| format!("it has not passed: {}", left.join(", ")))
+    }
+
+    /// Whether the next step of request `n` has come: why, and since when.
+    pub(super) fn next_over(&self, n: u64, now: u64) -> Option<(Why, u64)> {
+        let next = self.requests.get(&n)?.next.as_ref()?;
+        // When that was over; 0 for a request that is there no more.
+        let over = |a: &String| match next.over.get(a) {
+            Some(at) => Some(*at),
+            None => match self.requests.get(&number('R', a).ok()?) {
+                // One that the owner may still reopen isn't over.
+                Some(r) => {
+                    let sure = r.fine.as_ref().is_none_or(|f| f.told_at.is_some());
+                    r.closed_at.filter(|_| sure)
+                }
+                None => Some(0),
+            },
+        };
+        let over: Option<Vec<u64>> = next.after.iter().map(over).collect();
+        if let Some(last) = over.and_then(|all| all.into_iter().max()) {
+            return Some((Why::Happened, last));
+        }
+        (next.look <= now).then_some((Why::Time, next.look))
     }
 
     /// What the assistant has to do about request `n` now; `None`: it goes its way. `alive` says
@@ -1200,24 +1290,12 @@ impl Whole {
         }
         // With a next step it goes its way until then, whoever is on it.
         if let Some(next) = &r.next {
-            // When that was over; 0 for a request that is there no more.
-            let over = |a: &String| match next.over.get(a) {
-                Some(at) => Some(*at),
-                None => match self.requests.get(&number('R', a).ok()?) {
-                    Some(r) => r.closed_at,
-                    None => Some(0),
-                },
+            let (why, since) = self.next_over(n, now)?;
+            let text = match why {
+                Why::Happened => format!("what it waited for is over; next: {}", next.what),
+                _ => format!("it is time to look; next: {}", next.what),
             };
-            let over: Option<Vec<u64>> = next.after.iter().map(over).collect();
-            if let Some(last) = over.and_then(|all| all.into_iter().max()) {
-                let text = format!("what it waited for is over; next: {}", next.what);
-                return due(Why::Happened, text, last);
-            }
-            let text = || format!("it is time to look; next: {}", next.what);
-            return match next.look <= now {
-                true => due(Why::Time, text(), next.look),
-                false => None,
-            };
+            return due(why, text, since);
         }
         let moved = self.got_on(n);
         if self.keeps_open(n).is_none() && !self.about.stages.is_empty() {
@@ -1225,11 +1303,32 @@ impl Whole {
         }
         if let Some(s) = self.stage(n).filter(|s| s.group == Group::Yours) {
             // After a no it is worked on again, until something passed since.
-            let built = r.passed.values().map(|p| p.at).max().unwrap_or(0);
-            let again = self.turned_down(n, &s.name).filter(|(_, at)| *at >= built);
-            if again.is_none() {
-                let text = "it waits for the owner, and no question asks them";
-                return due(Why::Yours, text.into(), moved);
+            // Where a press closes it, the list's page asks them by itself, and nothing stands still.
+            if self.closes_with(n, &s.name) && !self.still_no_around(n, &s.name) {
+                return None;
+            }
+            if self.unread(n).is_none() && self.asked_already(n, &s.name, now).is_some() {
+                return None;
+            }
+            if self.step_to_ask(n, now).is_some() {
+                let text = format!(
+                    "it is at {:?}, the owner's, and no question asks them: list_ask, with `request`, \
+                     `stage` and `yes`",
+                    s.name
+                );
+                let said = r.live.as_ref().map_or(0, |l| l.at);
+                return due(Why::Step, text, moved.max(said));
+            }
+            if !self.still_no_around(n, &s.name) {
+                let text = match self.unread(n) {
+                    Some(why) => why,
+                    None => {
+                        "it waits for the owner, and no question asks them (list_ask), nor do they \
+                        know where to look (list_set, `live`)"
+                            .into()
+                    }
+                };
+                return due(Why::Yours, text, moved);
             }
         }
         if r.who.iter().any(|w| alive(&w.id)) {
@@ -1249,14 +1348,26 @@ impl Whole {
         due(Why::Nobody, text, moved)
     }
 
-    /// The assistant is told what came since: the owner can't change those answers any more.
+    /// The assistant is told what came since: the owner can't change or take back any of it any more.
     pub fn tell(&mut self, now: u64) {
         self.lower_after_answers(now);
         for q in self.questions.values_mut().filter(|q| q.answer.is_some()) {
             q.taken_at.get_or_insert(now);
         }
-        for r in self.requests.values_mut().filter(|r| r.by_owner) {
-            r.told_at.get_or_insert(now);
+        for r in self.requests.values_mut() {
+            if r.by_owner {
+                r.told_at.get_or_insert(now);
+            }
+            // Until then they can take it back.
+            if let Some(f) = r.fine.as_mut().filter(|f| now >= f.at + GRACE) {
+                f.told_at.get_or_insert(now);
+            }
+        }
+        for m in self.messages.values_mut().filter(|m| m.sorted_at.is_none()) {
+            // The rest of a longer one it has to ask for.
+            if m.text.chars().count() <= SHOWN {
+                m.read_at.get_or_insert(now);
+            }
         }
         for c in self.changes.values_mut().filter(|c| c.verdict.is_some()) {
             c.taken_at.get_or_insert(now);
@@ -1591,18 +1702,20 @@ mod tests {
         let mut l = list();
         let r = request(&mut l, "Cart", "screen");
         l.pass(&r, "building", "x", 19).unwrap();
-        for text in ["Like this?", "And like this?"] {
-            let q = Ask {
-                request: Some(r.clone()),
-                stage: Some("your look".into()),
-                yes: Some(1),
-                ..ask(text, &["Yes", "No"])
-            };
-            l.ask(q, 20).unwrap();
-        }
+        let again = |text: &str| Ask {
+            request: Some(r.clone()),
+            stage: Some("your look".into()),
+            yes: Some(1),
+            ..ask(text, &["Yes", "No"])
+        };
+        l.ask(again("Like this?"), 20).unwrap();
         let by = |l: &Whole| l.requests[&1].passed.get("your look").map(|p| p.question);
         let press = |l: &mut Whole, q, n, at| l.answer(q, Some(n), None, Source::Pressed, at);
         press(&mut l, 1, 1, 21).unwrap();
+        refused(l.ask(again("And like this?"), 21), "they answered Q1");
+        l.tell(21);
+        l.ask(again("And like this?"), 21).unwrap();
+        refused(l.ask(again("And now?"), 21), "Q2 asks them");
         press(&mut l, 2, 2, 22).unwrap();
         assert_eq!(by(&l), None);
         press(&mut l, 2, 1, 23).unwrap();
@@ -1628,7 +1741,8 @@ mod tests {
         assert_eq!(l.due(1, 28, |_| true), None);
         refused(l.close(&r, "x", Some("nothing"), 28), "your look");
         l.pass(&r, "building", "y", 29).unwrap();
-        assert_eq!(l.due(1, 30, |_| true).unwrap().why, Why::Yours);
+        assert_eq!(l.due(1, 30, |_| true), None);
+        assert!(l.press(1).is_some(), "the page asks them by itself");
         // Nor does another kind get past them, or past a check.
         let code = request(&mut l, "Fence", "code");
         let wording = Set {
@@ -1691,24 +1805,26 @@ mod tests {
         l.mark(2, "your look", By::Owner, "Q".into(), None, 13);
         l.pass("R2", "building", "x", 13).unwrap();
         l.close("R2", "built", Some("nothing"), 14).unwrap();
-        for text in ["All like this?", "And now?"] {
-            let q = Ask {
-                request: Some(r.clone()),
-                stage: Some("your look".into()),
-                yes: Some(1),
-                ..ask(text, &["Yes", "No"])
-            };
-            l.ask(q, 15).unwrap();
-        }
+        let again = |text: &str| Ask {
+            request: Some(r.clone()),
+            stage: Some("your look".into()),
+            yes: Some(1),
+            ..ask(text, &["Yes", "No"])
+        };
+        l.ask(again("All like this?"), 15).unwrap();
         let at = |l: &Whole| l.stage(1).map(|s| s.name.clone());
         l.answer(1, Some(2), None, Source::Pressed, 16).unwrap();
+        // Nor in the place of the no itself.
+        for source in [Source::Typed, Source::Relayed, Source::Start] {
+            refused(l.answer(1, Some(1), None, source, 16), "in a view");
+        }
+        l.tell(16);
+        l.ask(again("And now?"), 16).unwrap();
         for source in [Source::Typed, Source::Relayed, Source::Start] {
             l.answer(2, Some(1), None, source, 17).unwrap();
             assert_eq!(at(&l).as_deref(), Some("your look"), "{source:?}");
             assert_eq!(l.requests[&1].turned_down, ["your look"], "{source:?}");
             assert_eq!(l.turned_down(1, "your look"), Some((1, 16)), "{source:?}");
-            // Nor in the place of the no itself.
-            refused(l.answer(1, Some(1), None, source, 17), "in a view");
         }
         // A no that was typed holds it as well.
         l.answer(2, Some(2), None, Source::Typed, 18).unwrap();
@@ -1898,6 +2014,7 @@ mod tests {
         has(due(&l, 1, 20), "has ended");
         let step = |what: &str, look: Option<&str>, after: &[&str]| Set {
             next: Some(Step {
+                waits_for: None,
                 what: what.into(),
                 look: look.map(Into::into),
                 after: after.iter().map(|a| a.to_string()).collect(),
@@ -1927,7 +2044,7 @@ mod tests {
         has(due(&l, 1, 20 + 3 * HOUR), "time to look");
 
         l.pass(&b, "building", "x", 21).unwrap();
-        has(due(&l, 2, 22), "no question asks them");
+        assert_eq!(due(&l, 2, 22), None, "the page asks them by itself");
         let q = Ask {
             request: Some(b.clone()),
             stage: Some("your look".into()),
