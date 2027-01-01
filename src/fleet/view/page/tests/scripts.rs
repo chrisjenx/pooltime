@@ -454,13 +454,12 @@ fn a_yes_is_taken_back_in_the_frame_and_later() {
     // Another day, from the end of the page.
     let mut p = open(&l, less(&["Q2"]).1, (104, 60));
     p.quick(KeyCode::Esc);
-    p.has("How work gets done here   6 steps, 1 script");
-    at(&mut p, Spot::Ways);
-    p.key(KeyCode::Enter);
+    p.ctrl('x');
     p.has("planned → building → in review →");
     at(&mut p, Spot::Way("announced".into()));
     p.key(KeyCode::Enter);
-    p.has("a script, 5 lines   your yes today");
+    p.has("a script you approved: x");
+    p.has("5 lines, your yes today · 0 passed it, ");
     at(&mut p, Spot::ReadWay("announced".into()));
     p.key(KeyCode::Enter);
     p.has("The script for “announced”, 5 lines");
@@ -559,8 +558,7 @@ fn what_else_ends_with_a_script_is_said() {
     let open_step = |l: &Value| {
         let mut p = open(l, less(&["Q2"]).1, (104, 60));
         p.quick(KeyCode::Esc);
-        at(&mut p, Spot::Ways);
-        p.key(KeyCode::Enter);
+        p.ctrl('x');
         at(&mut p, Spot::Way("announced".into()));
         p.key(KeyCode::Enter);
         p

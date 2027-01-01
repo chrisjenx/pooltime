@@ -807,10 +807,9 @@ fn it_is_paused_resumed_and_turned_off_from_one_box() {
             if from_page {
                 w.key(KeyCode::Enter);
                 w.lists(&works("on"));
-                w.has("▸ Pause or turn off");
-                (0..3).for_each(|_| {
-                    w.key(KeyCode::PageDown);
-                });
+                w.ctrl('x');
+                w.has("▸ Pause it or turn it off…");
+                w.key(KeyCode::Up);
                 w.key(KeyCode::Enter);
             } else {
                 w.ctrl('x');
@@ -905,7 +904,7 @@ fn the_third_choice_leads_to_what_was_approved() {
         assert_eq!(w.wants(), None);
         assert!(w.app.on_page() && !w.app.on_start());
         w.lists(&works("on"));
-        w.has("When two of these apply, the stricter one counts.");
+        w.has("What it may decide by itself ──");
     }
 }
 

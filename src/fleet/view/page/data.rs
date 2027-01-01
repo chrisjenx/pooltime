@@ -103,6 +103,8 @@ pub struct Read {
     pub notes: BTreeMap<Area, String>,
     /// How far its set-up is, for one that was set up.
     pub setup: Option<super::setup::How>,
+    /// When they approved that.
+    pub approved_at: Option<u64>,
     /// Since when it reads, and what it looked at so far.
     pub reads_since: Option<u64>,
     pub looked: Option<Looked>,
@@ -206,6 +208,7 @@ impl Read {
             runs_on: Vec::deserialize(&v["runs_on"]).unwrap_or_default(),
             notes: notes(&v["areas"]),
             setup: super::setup::How::of(&v["setup"]),
+            approved_at: v["setup"]["approved_at"].as_u64(),
             reads_since: v["setup"]["started_at"].as_u64(),
             looked: Looked::deserialize(&v["setup"]["looked"]).ok(),
         })
@@ -377,6 +380,32 @@ pub fn on<'a>(app: &'a App, read: &Read, n: Option<u64>) -> Option<&'a FleetSess
     let parts = read.whole.parts(n);
     let who = r.who.iter().chain(parts.iter().flat_map(|p| &p.who));
     who.filter_map(|w| session(app, &w.id)).next()
+}
+
+/// The open request that session `s` is on, the whole rather than its part.
+pub fn works_on(read: &Read, s: &FleetSession) -> Option<u64> {
+    let open = read
+        .whole
+        .requests
+        .iter()
+        .filter(|(_, r)| r.closed_at.is_none());
+    let mut its = open.filter(|(_, r)| r.who.iter().any(|w| s.info.is(&w.id)));
+    its.next().map(|(n, r)| r.parent.unwrap_or(*n))
+}
+
+/// When a session last did something, as far as that is known.
+pub fn active_at(s: &FleetSession) -> Option<u64> {
+    let a = s.info.activity.as_ref().and_then(|a| a.since);
+    a.or_else(|| row_age(&s.info))
+}
+
+/// `40s ago`, or nothing where no time is known.
+pub fn ago(now: u64, at: Option<u64>) -> String {
+    match super::super::model::age(now, at).as_str() {
+        "" => String::new(),
+        "0s" => "now".into(),
+        a => format!("{a} ago"),
+    }
 }
 
 /// Whether a session is there and hasn't ended.

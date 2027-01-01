@@ -158,7 +158,7 @@ async fn an_assistants_row_says_what_of_its_list_waits_for_the_owner() {
     // One at a time: on the sessions `esc` ends the view.
     view.shows("esc closes the question").await;
     view.keys(b"\x1b");
-    view.shows("esc back to your sessions").await;
+    view.shows("esc: back to your sessions").await;
     view.keys(b"\x1b");
     view.shows("describe a task").await;
 
