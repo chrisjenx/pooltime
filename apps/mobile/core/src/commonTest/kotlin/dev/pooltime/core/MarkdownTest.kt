@@ -90,4 +90,26 @@ class MarkdownTest {
         )
         assertEquals(listOf(Span.Text("Wow! [not a link")), parseInline("Wow! [not a link"))
     }
+
+    /** Its end was taken for a start, and the rest of the message became code. */
+    @Test
+    fun aFenceMaySayMoreThanTheLanguage() {
+        val blocks = parseMarkdown("```ts title=\"a b.ts\"\nlet a = 1;\n```\nafter\n```py {1,3}\nx\n```")
+        assertEquals(listOf(MdBlock.Code("ts", "let a = 1;", true), MdBlock.Paragraph(listOf(Span.Text("after"))), MdBlock.Code("py", "x", true)), blocks)
+        assertEquals(listOf(MdBlock.Paragraph(listOf(Span.Code("npm test"), Span.Text(" runs them")))), parseMarkdown("```npm test``` runs them"))
+    }
+
+    @Test
+    fun aBarInATablesCellIsNoBorder() {
+        val row = parseMarkdown("| `a \\| b` | x \\| y |\n|---|---|\n| 1 | 2 |").first() as MdBlock.TableRow
+        assertEquals(listOf(listOf(Span.Code("a | b")), listOf(Span.Text("x | y"))), row.cells)
+    }
+
+    @Test
+    fun codeMayHaveBackticksAndAnAddressBrackets() {
+        assertEquals(listOf(Span.Text("use "), Span.Code("a `b` c"), Span.Text(" here")), parseInline("use `` a `b` c `` here"))
+        assertEquals(listOf(Span.Text("``` lone")), parseInline("``` lone"))
+        assertEquals(listOf(Span.Link("the page", "app/(shop)/page.tsx"), Span.Text(" (new)")), parseInline("[the page](app/(shop)/page.tsx) (new)"))
+        assertEquals(listOf(Span.Link("a", "b("), Span.Text(" c")), parseInline("[a](b() c"))
+    }
 }
