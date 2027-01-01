@@ -1390,7 +1390,7 @@ has them. That cache only holds PRs Claude Code looked up itself, and it can go 
 being written, so the agent also asks GitHub: one `gh api graphql` query per repository covers
 up to 50 PRs, and up to 4 queries run per background round. PRs not covered wait for the next
 round. Answers are asked again every 2 minutes for an open PR, every 10 minutes for a closed one
-and every hour for a merged one. GitHub's answer wins over the cache. While a PR's title and state
+and once a day for a merged one. GitHub's answer wins over the cache. While a PR's title and state
 are unknown the view shows a dim `…`. When the lookup fails it adds why: `gh not signed in`,
 `gh not installed`, `rate limited`, `not found` or `PR lookup failed`. A failed round pauses the
 lookups for 1 to 10 minutes, depending on the reason.
@@ -3770,10 +3770,20 @@ Linux) anywhere on the page or drop one, and press **Send** (`Cmd+Enter`). The s
 - 8 pictures at most, each up to 10 MB and 40 MB together: PNG, JPEG, GIF or WebP.
 - A question that changed is shown again and needs a new press. One that was answered elsewhere says that it is over; what you wrote stays, to copy.
 - Not on the page: permission prompts, a plan of which only the start is there, dialogs with previews, and a list's question that can't be undone. The page or the view says so.
-- It needs `pooltime view` open on the computer with the browser: the page can't send once the view ended.
+- It needs `pooltime view` open on the computer with the browser: the page can't send once the view ended. While you have a session open in the view, no new questions join.
+
+**It goes on to the next one.** A page that you opened from the assistant's page shows, once your answer is on its way, the next question that waits under *Needs you* there, in that order, until none is left.
+
+- A line at the top says who has your last answer, with **Change it** or **Take back** where that is possible, as above. If it didn't go after all, the line says so and leads back to it.
+- It says how many more wait. **Skip for now** leaves one waiting; the last screen offers it again.
+- What the page can't answer isn't shown in turn; the last screen names it.
+- One that was answered elsewhere is left out. The one on the screen says that it is over and waits for your **Next question**; nothing takes its place by itself. A new one joins behind.
+- The next question takes no answer for a moment after it came up, and nothing is chosen for you, so a double click or a held `Enter` does nothing.
+
+A page that a session's question or board opened has that one question.
 
 **Only your own press sends.** The page is a file that only your user can read, under `~/.pooltime/fleet` with a name that sessions are denied to read. It holds a
-key for this one question, and is deleted once it is shown. The view listens on a port of `127.0.0.1` that serves nothing and takes nothing without that key.
+key for this one question, or for those that wait on the assistant's page that it was opened from, and is deleted once it is shown. The view listens on a port of `127.0.0.1` that serves nothing and takes nothing without that key.
 A second page with the same key ends it. After a reload, open the question again from the view. What a session wrote is only ever drawn as text, under the name of the session that wrote it. A program that runs as your
 user can do what you can, here as in the terminal.
 
@@ -5460,8 +5470,10 @@ All sessions on all machines use one GitHub account, and with it its limits: 5,0
 takes two, `gh pr view` and `gh pr list` one or two), 5,000 calls an hour for REST, and 100 event subscriptions at a time.
 pooltime spends little of them:
 
-- **The agents' own lookups** (each session's pull requests, every other minute, and merged branches for the
-  [cleanup](#safe-worktree-auto-clean)) read REST with "only if it changed"; GitHub doesn't count an answer of "not modified".
+- **The agents' own lookups** read REST with "only if it changed"; GitHub doesn't count an answer of "not modified". How an open pull
+  request stands is asked every 2 minutes, where the answer changes with that one alone. Which pull requests a session's branch
+  has is asked every 2 minutes while there is none, which is free, and then every 10: that answer changes with every push to the
+  repository, and so mostly counts. The same goes for the [cleanup](#safe-worktree-auto-clean)'s look for merged ones.
 - **Waiting for checks:** `pooltime checks <PR URL>` (or `OWNER/REPO@REF`, for a branch, tag or commit) looks every 30 seconds in
   the same way, and asks `gh pr checks` once something failed or all are done. It prints that answer, and exits with 0 (none failed, or the pull request was merged), 1
   (one failed, none started within 10 minutes, the pull request was closed, or GitHub gave no answer) or 8 (still running after `--timeout` minutes, 300 by

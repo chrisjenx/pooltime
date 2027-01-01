@@ -25,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.pooltime.core.lists.Turn
 import dev.pooltime.core.vm.AssistantUi
 import dev.pooltime.core.vm.AssistantViewModel
 import dev.pooltime.ui.components.BackPress
@@ -133,6 +134,10 @@ class AssistantPart internal constructor(
     var viewing by viewing
 
     val waiting: Int get() = ui.own.size + ui.others.size
+
+    fun turn(list: String, to: Turn) {
+        vm.turn(list, to)
+    }
 
     /** A question has the screen, or its side of it. */
     val asking: Boolean get() = ui.asking
