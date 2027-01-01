@@ -1310,6 +1310,147 @@ async fn one_that_loses_a_later_message_is_told_again_too() {
     assert_eq!((taken.lock().unwrap().len(), m.starts(job)), (1, 2));
 }
 
+/// It may have arrived when the service gives no answer, or the agent ends in that moment: it is looked for
+/// before it goes again, though the session had been given it before.
+#[tokio::test]
+async fn one_that_may_have_got_it_the_second_time_is_not_told_again() {
+    let job = "aa000046";
+    for agent_ends in [false, true] {
+        let (m, a, taken) = resumed_with_a_message(job, false, QUICK).await;
+        let (sock, talk) = (m.f.root().join("s"), m.talk_of(job));
+        let rows = [asked(&message(&m, job)), answered("on it")];
+        let read_it = move || {
+            use std::io::Write;
+            let at = time::OffsetDateTime::now_utc();
+            let at = at.format(&time::format_description::well_known::Rfc3339);
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&talk)
+                .unwrap();
+            for mut v in rows.clone() {
+                v["timestamp"] = json!(at.as_ref().unwrap());
+                writeln!(f, "{v}").unwrap();
+            }
+        };
+        let given_it = match agent_ends {
+            true => {
+                loses_it(&m, &a, job, 9).await;
+                given(&m, job, 2).await;
+                let at = m.of(job).unwrap().tries[1];
+                drop(a);
+                read_it();
+                // As it was kept right before the message went.
+                m.edit(job, |r| (r.step, r.unsure) = (Step::Sending, Some(at)));
+                let a = m.agent();
+                m.look(&a).await;
+                a.r.reached();
+                m.until(&a, job, Step::Resumed).await;
+                m.wait().await;
+                taken
+            }
+            false => {
+                std::fs::remove_file(&sock).unwrap();
+                let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+                let log = taken.clone();
+                // It gives the session each message and hangs up.
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, BufReader};
+                    while let Ok((s, _)) = listener.accept().await {
+                        let mut line = String::new();
+                        let _ = BufReader::new(s).read_line(&mut line).await;
+                        if line.contains("\"reply\"") {
+                            read_it();
+                            log.lock().unwrap().push(line);
+                        }
+                    }
+                });
+                loses_it(&m, &a, job, 9).await;
+                given(&m, job, 2).await;
+                m.wait().await;
+                taken
+            }
+        };
+        let r = m.of(job).unwrap();
+        assert_eq!((r.step, r.tries.len()), (Step::Resumed, 2), "{r:?}");
+        assert_eq!(given_it.lock().unwrap().len(), 1, "{agent_ends}");
+    }
+}
+
+/// What it is given goes nowhere: after the last try it is given up, and not taken for one that goes on
+/// because its process sits there. Once the service is well again, it gets it.
+#[tokio::test]
+async fn one_that_cannot_be_told_again_is_given_up() {
+    let job = "aa000047";
+    let (m, a, taken) = resumed_with_a_message(job, false, QUICK).await;
+    std::fs::rename(m.f.root().join("s"), m.f.root().join("off")).unwrap();
+    loses_it(&m, &a, job, 9).await;
+    m.until(&a, job, Step::GaveUp).await;
+    for _ in 0..3 {
+        m.look(&a).await;
+        assert_eq!(m.step(job), Some((Step::GaveUp, Some(Reason::NotStarted))));
+    }
+    assert_eq!((taken.lock().unwrap().len(), m.starts(job)), (0, 1));
+
+    let patient = Timing {
+        again: Duration::from_secs(1),
+        ..QUICK
+    };
+    // Gone for one try; or a permission prompt can't be ruled out, as a file can't be read just then.
+    for doubt in [false, true] {
+        let (m, a, taken) = resumed_with_a_message(job, false, patient).await;
+        let (sock, off) = (m.f.root().join("s"), m.f.root().join("off"));
+        let odd = format!("sessions/{}.json", std::process::id());
+        let odd = m.f.dir(0).join(odd);
+        match doubt {
+            true => {
+                std::fs::create_dir_all(odd.parent().unwrap()).unwrap();
+                std::fs::write(&odd, "{").unwrap();
+            }
+            false => std::fs::rename(&sock, &off).unwrap(),
+        }
+        loses_it(&m, &a, job, 9).await;
+        for _ in 0..3000 {
+            if m.of(job).unwrap().detail.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let r = m.of(job).unwrap();
+        assert_eq!((r.step, r.tries.len()), (Step::Waiting, 2), "{r:?}");
+        match doubt {
+            true => std::fs::remove_file(odd).unwrap(),
+            false => std::fs::rename(&off, &sock).unwrap(),
+        }
+        given(&m, job, 3).await;
+        let all = taken.lock().unwrap().clone();
+        assert_eq!(all.len(), 1, "{doubt}");
+        assert!(!all[0].contains("told so once already"), "{all:?}");
+    }
+}
+
+/// While its new process is busy it may be at a turn, and isn't told; but not for ever, as a command in the
+/// background keeps it busy, too.
+#[tokio::test]
+async fn one_that_lost_its_message_and_is_busy_is_told_in_the_end() {
+    let job = "aa000048";
+    let timing = Timing {
+        settle: Duration::from_secs(6),
+        ..QUICK
+    };
+    let (m, a, taken) = resumed_with_a_message(job, false, timing).await;
+    runs_as(&m, job, Some(8), "running");
+    m.look(&a).await;
+    m.rows_as(job, Some(9), "busy", "working");
+    m.look(&a).await;
+    m.wait().await;
+    let r = m.of(job).unwrap();
+    assert_eq!((r.step, r.tries.len()), (Step::Waiting, 1), "{r:?}");
+    given(&m, job, 2).await;
+    let r = m.of(job).unwrap();
+    assert!(r.tries[1] - r.tries[0] >= 6_000, "{r:?}");
+    assert_eq!(taken.lock().unwrap().len(), 1);
+}
+
 /// Its user had answered it before pooltime's message went, which then only waited behind that turn.
 #[tokio::test]
 async fn an_answer_before_an_unread_message_counts_after_the_next_power_cut() {

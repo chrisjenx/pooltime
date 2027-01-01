@@ -1518,6 +1518,42 @@ async fn a_first_message_that_may_have_arrived_is_not_sent_again() {
     lock::clear_moving(&w.sid);
 }
 
+/// Its user writes to it before its lost message could go again: nothing goes into that turn, and the row
+/// says that the session never got it.
+#[tokio::test]
+async fn a_lost_first_message_is_told_of_when_the_session_is_at_work_by_then() {
+    let (w, ctx, taken) = resumed_as("running", true).await;
+    let mut ctx = clone_ctx(&ctx);
+    ctx.timing.first = Duration::from_secs(3);
+    let (ctx, id) = (Arc::new(ctx), w.move_id());
+    let listed = w.tgt.fake.join("agents.json");
+    let busy = std::fs::read_to_string(&listed).unwrap();
+    write(&listed, &busy.replace(r#""idle""#, r#""busy""#));
+    let file = w.tgt.cfg.join("jobs").join(&w.job).join("state.json");
+    target::go(&ctx, &id).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    // Each look that finds it lost lists the sessions.
+    loop {
+        let calls = std::fs::read_to_string(w.tgt.fake.join("calls.log")).unwrap_or_default();
+        let after = calls.split_once("|--bg").map_or("", |(_, l)| l);
+        if after.matches("|agents").count() >= 3 {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "{calls}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let said = std::fs::read_to_string(&file).unwrap();
+    write(&file, &said.replace("running", "working"));
+    while ctx.driving(&id) {
+        assert!(std::time::Instant::now() < until, "the driver never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rec = ctx.moves.get(&id).unwrap();
+    assert_eq!(rec.detail.as_deref(), Some(target::NOT_TOLD));
+    assert!(taken.lock().unwrap().is_empty());
+    lock::clear_moving(&w.sid);
+}
+
 /// Its user stops it while its first message waits for its turn to be sent again: it stays stopped.
 #[tokio::test]
 async fn a_session_stopped_before_its_message_goes_again_is_not_started() {

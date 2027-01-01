@@ -1390,8 +1390,11 @@ async fn first_message(
             .unwrap_or(Given::Unknown)
     };
     let mut deadline = tokio::time::Instant::now() + ctx.timing.first;
+    // Once it is: words of its user start a turn without it, and nothing tells the two apart any more.
+    let mut lost = false;
     while tokio::time::Instant::now() < deadline {
         let given = look().await;
+        lost |= given == Given::Lost;
         match given {
             Given::Read | Given::Stopped => return None,
             // Nothing is sent a third time.
@@ -1421,7 +1424,7 @@ async fn first_message(
     }
     match look().await {
         Given::Read | Given::Stopped => None,
-        Given::Unknown if !rec.told_again => {
+        Given::Unknown if !lost && !rec.told_again => {
             // A long conversation that takes its time to come up, say.
             tracing::warn!(move_id = %rec.id, "the moved session has not read its first message yet");
             None

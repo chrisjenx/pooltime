@@ -204,6 +204,9 @@ pub struct Resume {
     /// That one is gone, and with it the message, unless it had read it.
     #[serde(default, skip_serializing_if = "no")]
     pub lost: bool,
+    /// The message went then (Unix ms), or may have: kept before it goes, until it is known to have gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsure: Option<u64>,
     /// How often in a row it was started because Claude Code had ended it while it waited for something
     /// that ended with it, with nobody writing to it in between.
     #[serde(default, skip_serializing_if = "none")]
@@ -822,7 +825,10 @@ impl Resumer {
             if r.failed() {
                 match row {
                     // It has one since before that, and did nothing in it yet.
-                    Some((Some(_), _)) if r.lost && !took_up(r, &r.was, &self.machine, profiles) => {
+                    Some((Some(_), _))
+                        if (r.lost || r.unsure.is_some())
+                            && !took_up(r, &r.was, &self.machine, profiles) =>
+                    {
                         return true;
                     }
                     Some((Some(_), _)) => r.goes_on(None),
@@ -973,11 +979,15 @@ impl Resumer {
         restart.sessions.iter().find(due).cloned()
     }
 
-    /// Note that the message goes now, before it does.
-    fn claim(&self, r: &mut Resume) {
+    /// Note that it is started now, or the message goes unless `silent`, before it does.
+    fn claim(&self, r: &mut Resume, silent: bool) {
+        let now = now_ms();
         r.step = Step::Sending;
         (r.seen, r.first, r.lost) = (false, None, false);
-        r.tries.push(now_ms());
+        if !silent {
+            r.unsure.get_or_insert(now);
+        }
+        r.tries.push(now);
         self.put(r.clone());
     }
 
@@ -1076,12 +1086,15 @@ impl Resumer {
         if (seen.told || seen.went_on) && running {
             r.end(Step::Resumed, Reason::Already);
             (r.why, r.heard) = (None, true);
-            (r.first, r.lost) = (None, false);
+            (r.first, r.lost, r.unsure) = (None, false, None);
             return Some(r);
         }
         if running && r.lost {
+            let since = now_ms().saturating_sub(r.tries.last().copied().unwrap_or(0));
             match row.status {
                 Some(SessionStatus::Idle) => {}
+                // With nothing said for so long that is no turn, but a command in the background, say.
+                _ if since >= self.timing.settle.as_millis() as u64 => {}
                 // It asks its user something.
                 Some(SessionStatus::Waiting) => {
                     r.goes_on(Some(Reason::Already));
@@ -1119,7 +1132,7 @@ impl Resumer {
         let woken = r.was.asleep.is_some() && !r.rebooted && r.tries.is_empty();
         let theirs = r.was.what == What::Schedule || woken;
         let silent = seen.told || (theirs && !seen.missed);
-        self.claim(&mut r);
+        self.claim(&mut r, silent);
         let done = match (silent, running) {
             (true, true) => Ok(()),
             (true, false) => start(p, &r.session).await,
@@ -1129,7 +1142,7 @@ impl Resumer {
         };
         let Err(e) = done else {
             r.heard |= !silent || seen.told;
-            r.armed = Some(now_ms());
+            (r.armed, r.unsure) = (Some(now_ms()), None);
             r.end(
                 match r.heard {
                     true => Step::Resumed,
@@ -1141,7 +1154,10 @@ impl Resumer {
             return Some(r);
         };
         let e = format!("{e:#}");
-        if e == crate::fleet::proto::MOVED_ON || e == crate::fleet::proto::AT_PROMPT {
+        // The guard of a permission prompt also says so in doubt.
+        let asks =
+            e == crate::fleet::proto::AT_PROMPT && row.status == Some(SessionStatus::Waiting);
+        if e == crate::fleet::proto::MOVED_ON || asks {
             // It asks its user something already.
             r.goes_on(Some(Reason::Already));
             return Some(r);
@@ -1188,13 +1204,18 @@ impl Resumer {
             // Waits for its next start, whether or not a start was thought to have brought it.
             let waits = queued(&dir, &r.was.job, &first);
             let theirs = !waits && queued_by_others(&dir, &r.was.job);
-            // One that waited in a process that is gone went with that. An earlier try's may have been
-            // read: as in `took_up`, only what came after the last one counts.
-            let own = r.tries.last().filter(|_| r.lost).map(|at| {
-                let own = transcript.as_deref().map(|t| self::talk(t, *at, *at));
+            // An earlier try's may have been read: only what came after the last one counts, as in
+            // `took_up`, or after the first of those that may have arrived.
+            let since = r.unsure.or(r.tries.last().copied().filter(|_| r.lost));
+            let own = since.map(|at| {
+                let own = transcript.as_deref().map(|t| self::talk(t, at, at));
                 own.unwrap_or_default()
             });
-            let there = own.as_ref().map_or(&talk.said, |t| &t.read);
+            let there = match &own {
+                // One that waited in a process that is gone went with that.
+                Some(own) if r.lost => &own.read,
+                own => &own.as_ref().unwrap_or(&talk).said,
+            };
             let over = (transcript.as_deref()).is_some_and(|t| was::end_of(t).0 == was::End::Over);
             // With these its turn is over while there is more to come.
             let more = match r.was.what {
@@ -1203,8 +1224,8 @@ impl Resumer {
                 _ => false,
             };
             Seen {
-                told: waits || ((!r.heard || r.lost) && there.contains(&first)),
-                went_on: own.as_ref().is_some_and(|t| t.worked || t.spoken),
+                told: waits || ((!r.heard || own.is_some()) && there.contains(&first)),
+                went_on: r.lost && own.as_ref().is_some_and(|t| t.worked || t.spoken),
                 brought_back: own.as_ref().unwrap_or(&talk).said.contains(RESTARTED),
                 ended: talk.worked && over && !waits && !more,
                 to_come: transcript.as_deref().is_some_and(|t| due::to_come(t, to)),
@@ -1214,7 +1235,7 @@ impl Resumer {
                     down: r.down,
                     up: r.up,
                     rebooted: r.rebooted,
-                    again: r.heard && (!r.lost || talk.read.contains(&first)),
+                    again: r.heard && (own.is_none() || talk.read.contains(&first)),
                     spoken: talk.spoken || theirs,
                     ran_on: r.ran_on && !r.rebooted,
                     elsewhere: r.elsewhere.then_some(r.was.cwd.as_str()),
@@ -1552,6 +1573,7 @@ fn wakes(s: &SessionInfo, was: Was, at: u64, known: Option<&Resume>, dir: &Path)
         seen: false,
         first: None,
         lost: false,
+        unsure: None,
         rounds: before.unwrap_or(0) + usize::from(lost),
         ran_on,
         settled: false,
@@ -1647,6 +1669,7 @@ fn judge(f: Found, listed: bool) -> Resume {
         seen: false,
         first: None,
         lost: false,
+        unsure: None,
         rounds: 0,
         ran_on: false,
         settled: false,
