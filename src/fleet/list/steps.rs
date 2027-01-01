@@ -17,6 +17,8 @@ pub enum Why {
     Yours,
     /// Nobody is on it, and it has no next step.
     Nobody,
+    /// It is at a step of the owner's that their page shows, and no question tells them.
+    Step,
     /// All that its next step waited for is over.
     Happened,
     /// The time of its next step has come.
@@ -52,7 +54,7 @@ impl Why {
         match self {
             // It may change what they said no to.
             Why::Yours if on => DAY,
-            Why::Close | Why::Yours | Why::Nobody => HOUR,
+            Why::Close | Why::Yours | Why::Step | Why::Nobody => HOUR,
             Why::Happened | Why::Time | Why::Beside => 0,
         }
     }
@@ -61,7 +63,7 @@ impl Why {
     pub fn line(self) -> &'static str {
         match self {
             Why::Close => "everything passed, and it is still open",
-            Why::Yours => "it waits for your user, and no question asks them",
+            Why::Yours | Why::Step => "it waits for your user, and no question asks them",
             Why::Nobody => "no session is on it, and it has no next step",
             Why::Happened => "what it waited for is over",
             Why::Time => "it is time to look at it again",
@@ -92,6 +94,7 @@ impl Whole {
         let answered = |(_, q): (u64, &super::Question)| q.answer.as_ref().map(|a| a.at);
         (r.passed.values().map(|p| p.at))
             .chain(r.begun_at)
+            .chain(r.missing.as_ref().map(|m| m.at))
             .chain(self.asked_about(n).into_iter().filter_map(answered))
             .fold(r.asked_at, u64::max)
     }

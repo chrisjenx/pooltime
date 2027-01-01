@@ -1133,3 +1133,60 @@ async fn a_phone_without_questions_gets_a_move_as_it_is() {
         (&json!("moved"), &json!("A session"))
     );
 }
+
+/// The page, the assistant's row and the phone count the same things.
+#[tokio::test]
+async fn what_alerts_is_what_the_page_says() {
+    let board = |mut s: SessionInfo| {
+        s.board = Some(crate::fleet::proto::SessionBoard {
+            waiting: 2,
+            asks: Some("Which size?".into()),
+            live: true,
+            ..Default::default()
+        });
+        s
+    };
+    let cases = |id: &str| {
+        vec![
+            ("works", 0, working(id)),
+            ("dialog", 1, at_dialog(id, "t1")),
+            ("prompt", 1, at_prompt(id)),
+            ("in its text", 0, in_text(id)),
+            ("board", 1, board(working(id))),
+            ("board and dialog", 1, board(at_dialog(id, "t1"))),
+            ("board, and a guess by its text", 1, board(in_text(id))),
+        ]
+    };
+    for (who, asked) in [("s1", 0), ("s1", 1), (LEAD, 0), (LEAD, 1)] {
+        let mut all = cases(who);
+        if who == "s1" {
+            all.push(("flag", 1, working(who)));
+            all.push(("flag and board", 1, board(working(who))));
+        }
+        for (name, mut want, s) in all {
+            let rig = Rig::new().await;
+            rig.request(1, "s1", None);
+            if asked > 0 {
+                rig.asks(1, "Build the card like this?");
+            }
+            rig.report(vec![s.clone()]);
+            if name.starts_with("flag") {
+                let flag = rig.state.raise_flag(who, "Plug in your phone", false);
+                flag.unwrap();
+                rig.report(vec![s]);
+            }
+            // What the assistant only says is for its owner, unless a question on its list says it.
+            want = match (who, asked, name) {
+                (LEAD, 0, "in its text") => 1,
+                (LEAD, 1, "board" | "board, and a guess by its text") => 0,
+                _ => want,
+            };
+            let lists = crate::fleet::server::lists::asking::see(&rig.state).await;
+            let snap = rig.state.registry().snapshot(Instant::now());
+            let alerts = items(&lists[0], &snap, Instant::now()).len();
+            let open = (lists[0].whole).open("claude", "o/shop", &snap.sessions);
+            let case = format!("{who}, {name}, {asked} asked");
+            assert_eq!((alerts, open.len()), (want + asked, want + asked), "{case}");
+        }
+    }
+}

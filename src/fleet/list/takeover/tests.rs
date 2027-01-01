@@ -662,7 +662,7 @@ fn an_imported_answer_makes_no_wish_of_theirs() {
     rig.l
         .add(new(), None, Some("they said so there"), NOW)
         .unwrap();
-    let news = crate::fleet::list::news::of_the_owner(&rig.l, |_| false);
+    let news = crate::fleet::list::news::of_the_owner(&rig.l, |_| false, 0);
     let lines: Vec<_> = news.into_iter().map(|i| i.line).collect();
     assert_eq!(
         lines,
