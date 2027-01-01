@@ -262,26 +262,44 @@ pub(super) const READ_ONLY: &str = "pooltime-read-only.json";
 
 /// Note that job `job_id` can only read, with the flags `only`; without them, that it no longer is so.
 pub fn note_read_only(config_dir: &Path, job_id: &str, only: Option<&[String]>) -> Result<()> {
-    let file = job_dir(config_dir, job_id)?.join(READ_ONLY);
-    let done = match only {
-        Some(only) => crate::fsutil::atomic_write(&file, &serde_json::to_vec(only)?, 0o600),
-        None => match std::fs::remove_file(&file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        },
+    let file = job_path(config_dir, job_id).context("invalid job id")?;
+    let file = file.join(READ_ONLY);
+    let clear = || match std::fs::remove_file(&file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     };
-    done.context("noting whether the session can only read")
+    let is_link = || std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_symlink());
+    let done = match only {
+        None => clear(),
+        // Not through a link, to where that leads.
+        Some(_) if is_link() => clear(),
+        Some(_) => Ok(()),
+    };
+    let write = |only| crate::fsutil::atomic_write(&file, &serde_json::to_vec(only)?, 0o600);
+    done.and_then(|()| only.map_or(Ok(()), write))
+        .with_context(|| format!("noting in {} what the session can do", file.display()))
 }
 
-/// The flags that [`note_read_only`] noted; `None`: it isn't to be held to reading.
+/// The flags that [`note_read_only`] noted; `None`: there is no note, so the session isn't to be held to
+/// reading. An error is always of a note that is there: nothing else that goes wrong may hold a session.
 pub fn noted_read_only(config_dir: &Path, job_id: &str) -> Result<Option<Vec<String>>> {
-    let what = "reading whether the session can only read";
-    let job = job_path(config_dir, job_id).context("invalid job id")?;
-    match std::fs::read(job.join(READ_ONLY)) {
-        Ok(b) => serde_json::from_slice(&b).map(Some).context(what),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).context(what),
-    }
+    let file = job_path(config_dir, job_id).map(|d| d.join(READ_ONLY));
+    let Some(file) = file.filter(|f| std::fs::symlink_metadata(f).is_ok()) else {
+        return Ok(None);
+    };
+    let text = match crate::fsutil::read_own_file(&file) {
+        // Let work just now.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        text => text.map_err(anyhow::Error::from),
+    };
+    text.and_then(|t| Ok(serde_json::from_str(&t)?))
+        .map(Some)
+        .with_context(|| {
+            format!(
+                "the session may only read, by {}, and how can't be read there",
+                file.display()
+            )
+        })
 }
 
 /// Write `stateOrder`, the millisecond stamp Claude Code sorts a session by (highest first).

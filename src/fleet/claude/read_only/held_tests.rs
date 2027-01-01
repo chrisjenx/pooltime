@@ -186,6 +186,32 @@ async fn one_that_is_still_starting_is_stopped_too() {
 }
 
 #[tokio::test]
+async fn one_that_is_being_restarted_is_held_once_that_is_over() {
+    let f = Fake::new(AT_ONCE);
+    // A session of its own: the mark is the process's.
+    let sid = SID.replace("f1", "f2");
+    for name in [
+        "first",
+        "up.json",
+        "down.json",
+        &format!("cfg/jobs/{JOB}/state.json"),
+    ] {
+        let text = std::fs::read_to_string(f.path(name)).unwrap();
+        f.put(name, &text.replace(SID, &sid));
+    }
+    let restart = crate::fleet::claude::lock::restarting(&sid);
+    let cli = f.cli();
+    let hold = cli.set_read_only(&sid, Some(only()), None);
+    tokio::pin!(hold);
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut hold).await;
+    assert!(early.is_err(), "{early:?}");
+    assert_eq!(f.calls("stop"), 0);
+    drop(restart);
+    hold.await.unwrap();
+    assert!(Fake::only_reads(&f.state()), "{}", f.state());
+}
+
+#[tokio::test]
 async fn flags_lost_later_are_back_before_it_starts() {
     let f = Fake::new(AT_ONCE);
     f.hold().await.unwrap();
@@ -218,6 +244,30 @@ async fn it_is_not_said_to_be_held_while_the_flags_do_not_stay() {
 }
 
 #[tokio::test]
+async fn it_is_stopped_though_that_cannot_be_noted() {
+    let f = Fake::new(AT_ONCE);
+    // As a session could leave it while it had all its tools.
+    std::fs::create_dir(f.job().join(jobfiles::READ_ONLY)).unwrap();
+    assert!(f.hold().await.is_err(), "it is tried again");
+    assert!(!f.path("up").exists());
+    assert!(Fake::only_reads(&f.state()), "{}", f.state());
+    // A link is not followed, and a note that can't be read stops what runs.
+    std::fs::remove_dir(f.job().join(jobfiles::READ_ONLY)).unwrap();
+    f.put("elsewhere", "mine");
+    std::os::unix::fs::symlink(f.path("elsewhere"), f.job().join(jobfiles::READ_ONLY)).unwrap();
+    std::fs::copy(f.path("first"), f.job().join("state.json")).unwrap();
+    f.put("up", "");
+    assert!(f.cli().hold_again(SID).await.is_err());
+    assert!(!f.path("up").exists());
+    f.hold().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.path("elsewhere")).unwrap(),
+        "mine"
+    );
+    assert!(f.cli().before_start(JOB).await.is_ok());
+}
+
+#[tokio::test]
 async fn each_listing_sees_to_one_that_lost_them() {
     let f = Fake::new(AT_ONCE);
     f.hold().await.unwrap();
@@ -227,13 +277,18 @@ async fn each_listing_sees_to_one_that_lost_them() {
     let cli = f.cli();
     let rows = cli.list_without_prs().await.unwrap();
     assert!(!rows[0].read_only);
-    cli.hold_pass(&rows).unwrap().await.unwrap();
+    for seen_to in cli.hold_pass(&rows) {
+        seen_to.await.unwrap();
+    }
     assert!(Fake::only_reads(&f.state()), "{}", f.state());
     assert!(!f.path("up").exists(), "what ran with all its tools ended");
     // Let work since that listing, it is left alone.
     cli.set_read_only(SID, None, None).await.unwrap();
     let stops = f.calls("stop");
-    assert!(cli.hold_pass(&rows).is_none());
+    assert!(
+        cli.hold_pass(&rows).is_empty(),
+        "without a note it is the user's"
+    );
     cli.hold_again(SID).await.unwrap();
     assert!(!Fake::only_reads(&f.state()));
     assert_eq!(f.calls("stop"), stops);

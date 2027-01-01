@@ -244,6 +244,8 @@ impl ClaudeCli {
             args.push(e);
         }
         args.extend([APPROVE_PROJECT_MCP, "--", prompt]);
+        // None that can only read is moved: a note of an earlier stay here says nothing about it.
+        super::jobfiles::note_read_only(&self.resolved_config_dir(), &session_id[..8], None)?;
         let out = self.run(&args, Some(dir)).await?;
         let Some(job_id) = parse_backgrounded(&out) else {
             bail!(
@@ -333,9 +335,7 @@ impl ClaudeCli {
     /// repo's `.mcp.json` gained since would hold the restarted session on Claude Code's dialog.
     /// One that can only read doesn't start without its flags for that.
     pub(super) async fn respawn(&self, job_id: &str) -> Result<()> {
-        let (dir, job) = (self.resolved_config_dir(), job_id.to_owned());
-        let held = move || super::read_only::before_start(&dir, &job);
-        tokio::task::spawn_blocking(held).await??;
+        self.before_start(job_id).await?;
         let (dir, job) = (self.resolved_config_dir(), job_id.to_owned());
         let patched = tokio::task::spawn_blocking(move || {
             super::jobfiles::approve_project_mcp(&dir, &job).map(drop)

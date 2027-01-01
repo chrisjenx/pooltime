@@ -267,6 +267,8 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
             tracing::info!(job = %info.job_id, "its worktree is gone; it opens in its project's folder");
             cwd = project;
         }
+        // Opening it starts it.
+        p.cli.before_start(&info.job_id).await?;
         // A move may have begun meanwhile.
         refuse_moving(&[&start.session, &session, &info.session_id, &info.job_id])?;
     }

@@ -10,11 +10,12 @@
 //! puts them back when they are gone. A move starts the session anew without them, so one that can only
 //! read is not moved ([`REFUSES_MOVE`]).
 
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 use super::jobfiles::{self, valid_job_id};
@@ -109,31 +110,29 @@ const QUIET: Duration = Duration::from_secs(1);
 /// How often it is stopped and given its flags before that is given up.
 const TRIES: usize = 3;
 
-/// Before job `job` starts: one that is to be held to reading has the flags for it, put back when they
-/// got lost. Fails when that can't be told.
-pub(super) fn before_start(config_dir: &Path, job: &str) -> Result<()> {
-    let Some(only) = jobfiles::noted_read_only(config_dir, job)? else {
-        return Ok(());
-    };
-    let is_held = || state::read(config_dir, job).is_some_and(|s| is_on(&s.respawn_flags));
-    if is_held() {
-        return Ok(());
-    }
-    tracing::warn!(%job, "a session that can only read had lost the flags for it: put back before it starts");
-    jobfiles::set_read_only(config_dir, job, Some(&only))?;
-    if !is_held() {
-        bail!("the session may only read, and the flags for that don't stay: it is not started");
-    }
-    Ok(())
+/// How long a session that could not be held is left before the next try.
+const AGAIN: Duration = Duration::from_secs(60);
+
+/// The sessions [`ClaudeCli::hold_pass`] sees to, by profile folder.
+static LOST: LazyLock<Mutex<HashSet<(PathBuf, String)>>> = LazyLock::new(Default::default);
+
+fn seen_to() -> std::sync::MutexGuard<'static, HashSet<(PathBuf, String)>> {
+    LOST.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// A pass of [`ClaudeCli::hold_pass`] runs; over when it is dropped.
-struct Pass;
-static PASS: AtomicBool = AtomicBool::new(false);
+/// One of them, until it is dropped.
+struct Lost((PathBuf, String));
 
-impl Drop for Pass {
+impl Lost {
+    fn take(dir: &Path, session: &str) -> Option<Lost> {
+        let of = (dir.to_owned(), session.to_owned());
+        seen_to().insert(of.clone()).then_some(Lost(of))
+    }
+}
+
+impl Drop for Lost {
     fn drop(&mut self) {
-        PASS.store(false, Ordering::Release);
+        seen_to().remove(&self.0);
     }
 }
 
@@ -161,11 +160,13 @@ impl ClaudeCli {
     ) -> Result<()> {
         let key = self.canonical_id(session_id).await;
         super::lock::refuse_if_moving(&[session_id, &key])?;
+        let since = tokio::time::Instant::now();
         let _turn = super::lock::wait(&key).await?;
+        // A restart can outlast the answer that it was begun; its end is waited for with what is left of
+        // the same time, so that the server still gets its answer.
+        let left = super::lock::WAIT.saturating_sub(since.elapsed());
+        super::lock::wait_restarts(&key, left).await?;
         super::lock::refuse_if_moving(&[session_id, &key])?;
-        if super::lock::is_restarting(&key) {
-            bail!("the session is just being restarted: try again in a moment");
-        }
         let (row, running) = self.session_row(session_id).await?;
         let (job, on) = (row.job_id.clone(), only.is_some());
         if !valid_job_id(&job) {
@@ -173,13 +174,19 @@ impl ClaudeCli {
         }
         // First: whatever comes of the rest, it starts with all its tools only once it may.
         let (dir, j, o) = (self.resolved_config_dir(), job.clone(), only.clone());
-        tokio::task::spawn_blocking(move || jobfiles::note_read_only(&dir, &j, o.as_deref()))
-            .await??;
+        let note = move || jobfiles::note_read_only(&dir, &j, o.as_deref());
+        let noted = tokio::task::spawn_blocking(note).await?;
+        // One that is to be held is stopped all the same.
+        let noted = match on {
+            true => noted,
+            false => Ok(noted?),
+        };
         // Asked again, since the answer got lost: it works already.
         if !on && !row.read_only && running {
             return Ok(());
         }
-        self.stop_with(&row, running, only).await?;
+        self.stop_with(&row.session_id, &job, running, only).await?;
+        noted?;
         if !on {
             if let Some(text) = say {
                 let (dir, j, text) = (self.resolved_config_dir(), job.clone(), text.to_owned());
@@ -206,28 +213,29 @@ impl ClaudeCli {
     /// in between would be gone. So that is waited for, and a new listing has to show them.
     async fn stop_with(
         &self,
-        row: &SessionInfo,
+        session_id: &str,
+        job: &str,
         mut running: bool,
         only: Option<Vec<String>>,
     ) -> Result<()> {
-        let (job, dir) = (&row.job_id, self.resolved_config_dir());
+        let dir = self.resolved_config_dir();
         for _ in 0..TRIES {
             // One that is just starting has no process yet.
             let state = state::read(&dir, job).and_then(|s| s.state);
             if running || state.as_deref() != Some("stopped") {
                 self.stop(job).await?;
-                self.wait_ended(&row.session_id, job).await?;
+                self.wait_ended(session_id, job).await?;
             }
-            let (d, j, o) = (dir.clone(), job.clone(), only.clone());
+            let (d, j, o) = (dir.clone(), job.to_owned(), only.clone());
             tokio::task::spawn_blocking(move || jobfiles::set_read_only(&d, &j, o.as_deref()))
                 .await??;
-            let now = self.session_row(&row.session_id).await?;
+            let now = self.session_row(session_id).await?;
             running = now.1;
             if !running && now.0.read_only == only.is_some() {
                 return Ok(());
             }
             tracing::warn!(
-                session = %row.session_id, read_only = only.is_some(), running,
+                session = %session_id, read_only = only.is_some(), running,
                 "what a session can do was changed, and is not so: once more"
             );
         }
@@ -256,32 +264,50 @@ impl ClaudeCli {
         }
     }
 
+    /// Before job `job` starts: one that is to be held to reading has the flags for it, put back when they
+    /// got lost (and stopped first, should it run). Fails when it can't be told that it has them.
+    pub(crate) async fn before_start(&self, job: &str) -> Result<()> {
+        let (dir, j) = (self.resolved_config_dir(), job.to_owned());
+        let look = move || {
+            let only = jobfiles::noted_read_only(&dir, &j)?;
+            anyhow::Ok(only.map(|only| (only, state::read(&dir, &j))))
+        };
+        let Some((only, state)) = tokio::task::spawn_blocking(look).await?? else {
+            return Ok(());
+        };
+        let state = state.context("the session may only read, and its file can't be read")?;
+        if is_on(&state.respawn_flags) {
+            return Ok(());
+        }
+        tracing::warn!(%job, "a session that can only read had lost the flags for it: put back before it starts");
+        let id = state.session_id.unwrap_or_else(|| job.to_owned());
+        let running = self.session_row(&id).await?.1;
+        self.stop_with(&id, job, running, Some(only)).await
+    }
+
     /// With each listing: a session that is to be held to reading and isn't by its flags, which got lost
-    /// since, is stopped and gets them again. In the background, one pass at a time.
+    /// since, is stopped and gets them again, in the background.
     pub fn hold_pass<'a>(
         &self,
         sessions: impl IntoIterator<Item = &'a SessionInfo>,
-    ) -> Option<tokio::task::JoinHandle<()>> {
+    ) -> Vec<tokio::task::JoinHandle<()>> {
         let dir = self.resolved_config_dir();
-        let lost = |s: &&SessionInfo| {
-            !s.read_only
-                && valid_job_id(&s.job_id)
-                && !matches!(jobfiles::noted_read_only(&dir, &s.job_id), Ok(None))
+        let is_lost = |s: &&SessionInfo| {
+            !s.read_only && !matches!(jobfiles::noted_read_only(&dir, &s.job_id), Ok(None))
         };
-        let lost = sessions.into_iter().filter(lost);
-        let lost: Vec<String> = lost.map(|s| s.session_id.clone()).collect();
-        if lost.is_empty() || PASS.swap(true, Ordering::AcqRel) {
-            return None;
-        }
-        let (cli, pass) = (self.clone(), Pass);
-        Some(tokio::spawn(async move {
-            let _pass = pass;
-            for id in lost {
-                if let Err(e) = cli.hold_again(&id).await {
+        let lost = sessions.into_iter().filter(is_lost);
+        let lost = lost.filter_map(|s| Lost::take(&dir, &s.session_id));
+        let see_to = |lost: Lost| {
+            let cli = self.clone();
+            tokio::spawn(async move {
+                let id = &lost.0 .1;
+                if let Err(e) = cli.hold_again(id).await {
                     tracing::warn!(session = %id, "a session that can only read isn't held to that: {e:#}");
+                    tokio::time::sleep(AGAIN).await;
                 }
-            }
-        }))
+            })
+        };
+        lost.map(see_to).collect()
     }
 
     async fn hold_again(&self, session_id: &str) -> Result<()> {
@@ -293,13 +319,23 @@ impl ClaudeCli {
             return Ok(());
         }
         let (row, running) = self.session_row(session_id).await?;
-        // Its owner may have let it work since.
-        let only = jobfiles::noted_read_only(&self.resolved_config_dir(), &row.job_id)?;
-        if row.read_only || only.is_none() {
+        let (sid, job) = (&row.session_id, &row.job_id);
+        if row.read_only {
             return Ok(());
         }
-        tracing::warn!(session = %row.session_id, running, "a session that can only read had lost the flags for it: it is stopped and gets them again");
-        self.stop_with(&row, running, only).await
+        let only = match jobfiles::noted_read_only(&self.resolved_config_dir(), job) {
+            Ok(Some(only)) => only,
+            // Its owner let it work since.
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                if running {
+                    self.stop(job).await?;
+                }
+                return Err(e);
+            }
+        };
+        tracing::warn!(session = %sid, running, "a session that can only read had lost the flags for it: it is stopped and gets them again");
+        self.stop_with(sid, job, running, Some(only)).await
     }
 }
 
