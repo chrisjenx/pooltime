@@ -1136,8 +1136,16 @@ pub(super) fn link_path(uri: &[u8], cwd: &str) -> Option<(Vec<u8>, Option<u32>)>
     let line = uri
         .get(cut..)
         .and_then(|f| f.strip_prefix(b"#L"))
+        // Of `#L12-L20` and `#L12C3` the line it starts on.
+        .and_then(|n| n.split(|b| !b.is_ascii_digit()).next())
         .and_then(|n| std::str::from_utf8(n).ok()?.parse().ok());
-    let (body, line) = (&uri[..cut], line);
+    let (body, line) = match line_suffix(&uri[..cut]) {
+        // `src/a.rs:12`, and `a.rs:12`, which is no address with a scheme.
+        (at, Some(n)) if uri[..at].contains(&b'/') || named_file(&uri[..at]) => {
+            (&uri[..at], line.or(Some(n)))
+        }
+        _ => (&uri[..cut], line),
+    };
     let path = if let Some(rest) = body.strip_prefix(b"file://") {
         decode(&rest[rest.iter().position(|&b| b == b'/')?..])?
     } else if has_scheme(body) || body.starts_with(b"//") || body.is_empty() {
@@ -1150,6 +1158,12 @@ pub(super) fn link_path(uri: &[u8], cwd: &str) -> Option<(Vec<u8>, Option<u32>)>
         return None;
     };
     Some((normalize(&path), line))
+}
+
+/// Whether `name` ends as a file named without its folder may ([`NAMED_EXTS`]).
+fn named_file(name: &[u8]) -> bool {
+    let dot = name.iter().rposition(|&b| b == b'.').filter(|d| *d > 0);
+    dot.is_some_and(|d| named_ext(&name[d + 1..], false))
 }
 
 /// Whether paths can be from `cwd`: one that is whole, or in the home folder.

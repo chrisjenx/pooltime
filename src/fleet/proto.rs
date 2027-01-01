@@ -1027,8 +1027,9 @@ pub struct SessionInfo {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub only_shell: bool,
     /// Its tag is left out as it waits for its owner, whose it is as long as its assistant is paused:
-    /// news for them, also where it waited before. Within the server only.
-    #[serde(skip)]
+    /// news for them, also where it waited before. The server's to say: what an agent reports here is
+    /// ignored.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub handed_over: bool,
     /// Whether it set a schedule or wake-up that it hasn't cancelled (one that fired already may
     /// count), also while it sleeps, when its `activity` can't tell. `None`: not known, or an older

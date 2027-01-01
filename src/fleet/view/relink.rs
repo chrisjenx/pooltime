@@ -585,6 +585,28 @@ mod tests {
             raw(&osc8("~/notes/x.md", "x")),
             osc8(&at("/~/notes/x.md"), "x")
         );
+        // The line, as sessions write it too.
+        for (link, line) in [
+            ("src/a.rs:12", 12),
+            ("src/a.rs:12:5", 12),
+            ("/Users/me/app/src/a.rs:12", 12),
+            ("src/a.rs#L12-L20", 12),
+            ("src/a.rs#L12C3", 12),
+        ] {
+            let want = at(&format!("/Users/me/app/src/a.rs?line={line}#L{line}"));
+            assert_eq!(raw(&osc8(link, "a")), osc8(&want, "a"), "{link}");
+        }
+        let want = at("/Users/me/app/relay.rs?line=7#L7");
+        assert_eq!(raw(&osc8("relay.rs:7", "a")), osc8(&want, "a"));
+        for other in [
+            "tel:5551234",
+            "localhost:3000",
+            "example.com:8080",
+            "https://a.b:80",
+        ] {
+            let l = osc8(other, "a");
+            assert_eq!(raw(&l), l, "{other} is no file");
+        }
         let none = Target {
             base: Some(BASE.into()),
             cwd: String::new(),

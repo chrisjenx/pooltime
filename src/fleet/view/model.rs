@@ -151,7 +151,7 @@ pub fn offline_banner(machine: &str, local: Option<&str>) -> (String, bool) {
 /// What the list says above its rows about an update that failed, in `width` columns: what can go
 /// goes before the command does.
 pub fn update_banner(p: &UpdateProblem, local: Option<&str>, width: usize) -> String {
-    let len = |s: &str| s.chars().count();
+    let len = |s: &str| s.width();
     if p.offline && local == Some(p.machine.as_str()) {
         let end = format!(
             "not connected since its update to {} · run pooltime agent doctor",
@@ -284,8 +284,8 @@ pub fn board_note(info: &SessionInfo) -> Option<String> {
 /// `text` cut to `width`. Where that would leave nothing of what follows `note`, which it starts
 /// with, it ends there: `→ shop lead`, not `→ shop lead · …`.
 pub fn truncate_after(note: &str, text: &str, width: usize) -> String {
-    let (n, all) = (note.chars().count(), text.chars().count());
-    let bare = n + " · …".chars().count();
+    let (n, all) = (note.width(), text.width());
+    let bare = n + " · …".width();
     match n > 0 && all > width && (n..=bare).contains(&width) {
         true => note.to_owned(),
         false => truncate(text, width),
@@ -322,8 +322,8 @@ const WHAT_LEAST: usize = 20;
 /// which there is room then.
 pub fn fit_what(lead: &str, what: &str, working: bool, width: usize) -> (String, bool) {
     let text = format!("{lead}{what}");
-    let room = width.saturating_sub(STILL_WORKING.chars().count());
-    let fits = text.chars().count() <= room || room >= lead.chars().count() + WHAT_LEAST;
+    let room = width.saturating_sub(STILL_WORKING.width());
+    let fits = text.width() <= room || room >= lead.width() + WHAT_LEAST;
     let tail = working && fits;
     (truncate(&text, if tail { room } else { width }), tail)
 }
@@ -686,18 +686,7 @@ impl Filter {
             }
         }
         if let Some(want) = &self.state {
-            let g = state_group(&s.info);
-            let ok = match want.as_str() {
-                "needs" | "input" | "waiting" => g == Group::NeedsInput,
-                // Working means the Working group: not idle, scheduled or waiting ones.
-                w if "working".starts_with(w) => g == Group::Working,
-                w => {
-                    ("idle".starts_with(w) && g == Group::Idle)
-                        || ("scheduled".starts_with(w) && g == Group::Scheduled)
-                        || state_word(s.info.state).starts_with(w)
-                }
-            };
-            if !ok {
+            if !state_words(s).iter().any(|w| w.starts_with(want.as_str())) {
                 return false;
             }
         }
@@ -710,15 +699,30 @@ impl Filter {
     }
 }
 
-fn state_word(state: SessionState) -> &'static str {
-    match state {
-        SessionState::Working => "working",
-        SessionState::Blocked => "blocked",
-        SessionState::Done => "done",
-        SessionState::Failed => "failed",
-        SessionState::Stopped => "stopped",
-        SessionState::Unknown => "unknown",
-    }
+/// The words `s:` finds `s` by: those of its group's header, and its own state.
+fn state_words(s: &FleetSession) -> Vec<&'static str> {
+    let mut words: Vec<&str> = match state_group(&s.info) {
+        Group::NeedsInput => vec!["needs", "input", "waiting"],
+        // Working means the Working group: not idle, scheduled or waiting ones.
+        Group::Working => vec!["working"],
+        Group::Completed => vec!["completed"],
+        Group::Idle => vec!["idle"],
+        Group::Scheduled => vec!["scheduled"],
+        // Never a state.
+        Group::Assistants | Group::Pinned | Group::Automated | Group::Offline => Vec::new(),
+    };
+    words.extend(match s.info.state {
+        SessionState::Working => None,
+        SessionState::Blocked => Some("blocked"),
+        SessionState::Done => Some("done"),
+        SessionState::Failed => Some("failed"),
+        SessionState::Stopped => Some("stopped"),
+        SessionState::Unknown => Some("unknown"),
+    });
+    words.extend(s.info.pinned.then_some("pinned"));
+    words.extend(s.info.automated.is_some().then_some("automated"));
+    words.extend(s.offline_since.is_some().then_some("offline"));
+    words
 }
 
 /// The row's text: the question a waiting session asks, else what it is doing, led by why it
@@ -1250,22 +1254,14 @@ pub fn scroll_offset(selected: usize, last: usize, total: usize, height: usize) 
     at.max((last + 1).saturating_sub(height)).min(selected)
 }
 
+/// `s` in at most `width` columns, ended by `…` when cut.
 pub fn truncate(s: &str, width: usize) -> String {
-    let n = s.chars().count();
-    if n <= width {
-        return s.to_owned();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut out: String = s.chars().take(width - 1).collect();
-    out.push('…');
-    out
+    super::news::cut(s, width)
 }
 
+/// `s` followed by spaces up to `width` columns.
 pub fn pad(s: &str, width: usize) -> String {
-    let n = s.chars().count();
-    format!("{s}{}", " ".repeat(width.saturating_sub(n)))
+    format!("{s}{}", " ".repeat(width.saturating_sub(s.width())))
 }
 
 /// `text` broken into lines of at most `width` columns at spaces (a longer word is cut);
@@ -1434,8 +1430,13 @@ impl NewSession {
     pub fn parse(text: &str, t: &Targets) -> NewSession {
         let (mut machine, mut location, mut repo, mut subdir) = (None, None, None, None);
         let mut folder = false;
+        // Where each `@word` taken out of the prompt is, in bytes.
+        let mut taken: Vec<std::ops::Range<usize>> = Vec::new();
         let mut words = Vec::new();
+        let mut end = 0;
         for tok in text.split_whitespace() {
+            let start = end + text[end..].find(tok).unwrap_or_default();
+            end = start + tok.len();
             if let Some(w) = tok.strip_prefix('@') {
                 if machine.is_none() && location.is_none() {
                     match t.place(w) {
@@ -1444,21 +1445,24 @@ impl NewSession {
                         None => {}
                     }
                     if machine.is_some() || location.is_some() {
+                        taken.push(start..end);
                         continue;
                     }
                 }
                 if repo.is_none() {
                     if let Some((r, sub)) = t.repo(w) {
                         (repo, subdir) = (Some(r), sub);
+                        taken.push(start..end);
                         continue;
                     }
                 }
                 if !folder && home_word(w) {
                     folder = true;
+                    taken.push(start..end);
                     continue;
                 }
             }
-            words.push(tok);
+            words.push((start, tok));
         }
         // With a machine named, an `@owner/repo` no machine has is a repo to clone there: of
         // an owner some machine has a project of (else it may be a file), or any written
@@ -1474,12 +1478,11 @@ impl NewSession {
                 (valid_github_project(p) && (explicit || t.owners.iter().any(|o| o == owner)))
                     .then(|| p.to_owned())
             };
-            if let Some((i, p)) = words
+            if let Some((at, p)) = words
                 .iter()
-                .enumerate()
-                .find_map(|(i, w)| project(w).map(|p| (i, p)))
+                .find_map(|(at, w)| project(w).map(|p| (*at..at + w.len(), p)))
             {
-                words.remove(i);
+                taken.push(at);
                 repo = Some(p);
             }
         }
@@ -1489,7 +1492,7 @@ impl NewSession {
             repo,
             subdir,
             folder,
-            prompt: words.join(" "),
+            prompt: without(text, taken),
         }
     }
 
@@ -1520,6 +1523,27 @@ impl NewSession {
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+/// `text` without the words at `taken` (in bytes), and without the blanks around it. Each takes the
+/// blanks after it along, or those before it at the end of a line; all else stays as typed, lines and
+/// indents too.
+fn without(text: &str, mut taken: Vec<std::ops::Range<usize>>) -> String {
+    let blank = |c: char| c.is_whitespace() && c != '\n';
+    taken.sort_by_key(|at| at.start);
+    let (mut out, mut from) = (String::new(), 0);
+    for at in taken {
+        out.push_str(&text[from..at.start]);
+        let after = text[at.end..].trim_start_matches(blank);
+        from = text.len() - after.len();
+        if after.is_empty() || after.starts_with('\n') {
+            out.truncate(out.trim_end_matches(blank).len());
+            // A line it had to itself goes too.
+            from += usize::from(!after.is_empty() && (out.is_empty() || out.ends_with('\n')));
+        }
+    }
+    out.push_str(&text[from..]);
+    out.trim().to_owned()
 }
 
 /// The location `remote` or `local` (any case) names.
@@ -1639,8 +1663,8 @@ pub fn word_at(text: &str, cursor: usize) -> (usize, String) {
 }
 
 /// `@` completions: `@remote` / `@local` (while the online machines are at both, so there is a
-/// choice), repos (with the machines that have them) and machines, those whose name starts with
-/// `prefix` first, then those containing it.
+/// choice), repos (with the machines that have them) and machines, the one named `prefix` first, then
+/// those whose name starts with it, then those containing it.
 pub fn mention_suggestions(snap: &Snapshot, prefix: &str) -> Vec<Suggestion> {
     let p = prefix.to_lowercase();
     let online = snap.machines.iter().filter(|m| m.online).count();
@@ -1704,6 +1728,8 @@ pub fn mention_suggestions(snap: &Snapshot, prefix: &str) -> Vec<Suggestion> {
         .filter(|s| key(s).starts_with(&p))
         .cloned()
         .collect();
+    // Enter takes the first: written out, `@app` is not `@app-web`.
+    out.sort_by_key(|s| key(s) != p);
     out.extend(
         all.into_iter()
             .filter(|s| !key(s).starts_with(&p) && key(s).contains(&p)),
@@ -2276,6 +2302,42 @@ mod tests {
         assert!(Filter::parse("which").matches(&a));
         assert!(!Filter::parse("nothing").matches(&a));
         assert!(Filter::parse("s:work").matches(&w));
+    }
+
+    #[test]
+    fn a_state_is_found_by_the_word_over_its_group_from_its_first_letters() {
+        let blocked = sess("a", SessionState::Blocked, 1);
+        let working = sess("b", SessionState::Working, 1);
+        let done = sess("c", SessionState::Done, 1);
+        let failed = sess("d", SessionState::Failed, 1);
+        let mut pinned = sess("e", SessionState::Working, 1);
+        pinned.info.pinned = true;
+        let mut tagged = sess("f", SessionState::Working, 1);
+        tagged.info.automated = Some(Default::default());
+        let mut away = sess("g", SessionState::Done, 1);
+        away.offline_since = Some(1);
+        let all = [blocked, working, done, failed, pinned, tagged, away];
+        for (typed, want) in [
+            ("s:n", "a"),
+            ("s:need", "a"),
+            ("s:needs", "a"),
+            ("s:input", "a"),
+            ("s:blocked", "a"),
+            ("s:working", "bef"),
+            ("s:comp", "cdg"),
+            ("s:Completed", "cdg"),
+            ("s:done", "cg"),
+            ("s:failed", "d"),
+            ("s:pinned", "e"),
+            ("s:auto", "f"),
+            ("s:offline", "g"),
+            ("s:nonsense", ""),
+        ] {
+            let f = Filter::parse(typed);
+            let found = all.iter().filter(|s| f.matches(s));
+            let found: String = found.map(|s| s.info.name.as_str()).collect();
+            assert_eq!(found, want, "{typed}");
+        }
     }
 
     #[test]
