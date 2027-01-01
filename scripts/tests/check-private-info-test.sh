@@ -169,8 +169,8 @@ commit() {
 git init -q authors
 cd authors
 expect 'no identity' 1 staged
-says 'next commit: git has no configured author address (author)'
-says 'next commit: git has no configured committer address (author)'
+says 'next commit: git has no configured name or address for the author (author)'
+says 'next commit: git has no configured name or address for the committer (author)'
 says 'Set up a checkout'
 git config user.name Someone
 expect 'name only, address made up' 1 staged
@@ -183,9 +183,15 @@ git config user.email ''
 expect 'empty address' 1 staged
 git config --unset user.email
 expect 'author only' 1 staged GIT_AUTHOR_EMAIL=someone@contributor.example
-says 'no configured committer address'
+says 'address for the committer'
+if grep -q 'for the author' "$work/out"; then fail 'author only: author reported too'; fi
 expect 'addresses from the environment' 0 staged GIT_AUTHOR_EMAIL=someone@contributor.example \
     GIT_COMMITTER_EMAIL=someone@contributor.example
+git config author.email someone@contributor.example
+git config committer.email someone@contributor.example
+expect 'author.email and committer.email' 0 staged
+git config --unset author.email
+git config --unset committer.email
 git config user.email someone@contributor.example
 git config user.useConfigOnly true
 expect "a contributor's own address" 0 staged
@@ -207,6 +213,7 @@ try() { # NAME STATUS AUTHOR-ADDRESS [COMMITTER-ADDRESS]
 }
 try "the project's address, after an outside contribution" 0 owner@project.example
 try "the project's address, other case" 0 Owner@Project.example
+try "a part of the project's address" 1 owner@project.exam
 try "GitHub's noreply address" 0 1+someone@users.noreply.github.com
 try "a bot's commit" 0 '1+robot[bot]@users.noreply.github.com' noreply@github.com
 try 'an edit on the website' 0 owner@project.example noreply@github.com

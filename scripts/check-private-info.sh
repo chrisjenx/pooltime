@@ -109,8 +109,8 @@ if ! printf '%s\n' "$PRIVATE_TERMS" | grep -q '^[[:space:]]*[^#[:space:]]'; then
         echo "::warning::PRIVATE_TERMS is not available here (fork or Dependabot PR): private terms were not checked"
 fi
 
-# An address git was given for the next commit's $1 (AUTHOR or COMMITTER), not one it made up.
-# user.useConfigOnly makes git refuse $EMAIL, so `git var` has the last word.
+# Whether the next commit's $1 (AUTHOR or COMMITTER) has an address git was given, not one it made up.
+# user.useConfigOnly makes git refuse $EMAIL, and a missing name too: `git var` has the last word.
 has_address() {
     case $1 in
     AUTHOR) given=${GIT_AUTHOR_EMAIL:-$(git config author.email || true)} ;;
@@ -131,7 +131,7 @@ author_findings=0
 if [ "$mode" = staged ]; then
     for who in AUTHOR COMMITTER; do
         has_address "$who" ||
-            author_finding "next commit: git has no configured $(echo "$who" | tr '[:upper:]' '[:lower:]') address (author)"
+            author_finding "next commit: git has no configured name or address for the $(echo "$who" | tr '[:upper:]' '[:lower:]') (author)"
     done
 elif [ "$mode" = base ] && [ "${CHECK_AUTHORS:-}" = true ]; then
     # Only GitHub's own squash merges, `title (#N)`: their author is the address of a GitHub
