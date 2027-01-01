@@ -516,7 +516,8 @@ impl Whole {
         let then = stages_for(&self.about.stages, kind);
         let asked = |s: &Stage| {
             let mut about = self.questions.values().filter(|q| q.request == Some(n));
-            about.any(|q| q.stage.as_ref() == Some(&s.name))
+            let asked = about.any(|q| q.stage.as_ref() == Some(&s.name));
+            asked || self.missing_around(n, &s.name).is_some()
         };
         let goes = stages_for(&self.about.stages, r.kind.as_deref())
             .into_iter()
@@ -644,7 +645,9 @@ impl Whole {
             None if a == "release" => "the next release".into(),
             None => {
                 let r = number('R', a).ok().and_then(|n| self.requests.get(&n));
-                r.map_or(a.clone(), |r| format!("“{}”", r.title))
+                r.map_or(a.clone(), |r| {
+                    format!("“{}”", super::checks::says(&r.title))
+                })
             }
         };
         (!after.is_empty()).then(|| after.iter().map(one).collect::<Vec<_>>().join(", "))
@@ -663,6 +666,11 @@ impl Whole {
     pub fn pass(&mut self, name: &str, stage: &str, proof: &str, now: u64) -> Done<u64> {
         let (n, _) = self.open_request(name)?;
         let s = self.stage_of(n, stage)?;
+        if self.is_pressable(n, stage) {
+            return refuse(format!(
+                "{stage} is the owner's, and their page asks them by itself: don't ask them too"
+            ));
+        }
         if s.group == Group::Yours {
             return refuse(format!(
                 "{stage} is the owner's: ask them with list_ask, with `request`, `stage` and which \
@@ -719,7 +727,10 @@ impl Whole {
                 return refuse(format!("M{m} is older than their answer to Q{q}, no yes"));
             }
         }
-        if self.missing_at(n, stage).is_some_and(|at| message.at <= at) {
+        if self
+            .missing_around(n, stage)
+            .is_some_and(|at| message.at <= at)
+        {
             return refuse(format!("M{m} is not newer than what they said is missing"));
         }
         let has = self.requests[&n].passed.get(stage).map(|p| p.by);
@@ -1184,7 +1195,7 @@ impl Whole {
     }
 
     /// An answer of the owner's about request `n` that nothing was done with yet.
-    fn unread(&self, n: u64) -> Option<String> {
+    pub(super) fn unread(&self, n: u64) -> Option<String> {
         self.asked_about(n).into_iter().find_map(|(q, x)| {
             let a = x.answer.as_ref()?;
             if x.taken_at.is_none() {
@@ -1219,6 +1230,24 @@ impl Whole {
         (!left.is_empty()).then(|| format!("it has not passed: {}", left.join(", ")))
     }
 
+    /// Whether the next step of request `n` has come: why, and since when.
+    pub(super) fn next_over(&self, n: u64, now: u64) -> Option<(Why, u64)> {
+        let next = self.requests.get(&n)?.next.as_ref()?;
+        // When that was over; 0 for a request that is there no more.
+        let over = |a: &String| match next.over.get(a) {
+            Some(at) => Some(*at),
+            None => match self.requests.get(&number('R', a).ok()?) {
+                Some(r) => r.closed_at,
+                None => Some(0),
+            },
+        };
+        let over: Option<Vec<u64>> = next.after.iter().map(over).collect();
+        if let Some(last) = over.and_then(|all| all.into_iter().max()) {
+            return Some((Why::Happened, last));
+        }
+        (next.look <= now).then_some((Why::Time, next.look))
+    }
+
     /// What the assistant has to do about request `n` now; `None`: it goes its way. `alive` says
     /// whether a session is there and has not ended.
     pub fn due(&self, n: u64, now: u64, alive: impl Fn(&str) -> bool) -> Option<Due> {
@@ -1235,24 +1264,12 @@ impl Whole {
         }
         // With a next step it goes its way until then, whoever is on it.
         if let Some(next) = &r.next {
-            // When that was over; 0 for a request that is there no more.
-            let over = |a: &String| match next.over.get(a) {
-                Some(at) => Some(*at),
-                None => match self.requests.get(&number('R', a).ok()?) {
-                    Some(r) => r.closed_at,
-                    None => Some(0),
-                },
+            let (why, since) = self.next_over(n, now)?;
+            let text = match why {
+                Why::Happened => format!("what it waited for is over; next: {}", next.what),
+                _ => format!("it is time to look; next: {}", next.what),
             };
-            let over: Option<Vec<u64>> = next.after.iter().map(over).collect();
-            if let Some(last) = over.and_then(|all| all.into_iter().max()) {
-                let text = format!("what it waited for is over; next: {}", next.what);
-                return due(Why::Happened, text, last);
-            }
-            let text = || format!("it is time to look; next: {}", next.what);
-            return match next.look <= now {
-                true => due(Why::Time, text(), next.look),
-                false => None,
-            };
+            return due(why, text, since);
         }
         let moved = self.got_on(n);
         if self.keeps_open(n).is_none() && !self.about.stages.is_empty() {
@@ -1264,7 +1281,7 @@ impl Whole {
             if self.is_pressable(n, &s.name) {
                 return None;
             }
-            if !self.still_no(n, &s.name) {
+            if !self.still_no_around(n, &s.name) {
                 let text = "it waits for the owner, and no question asks them (list_ask), nor do they know \
                     where to look (list_set, `live`)";
                 return due(Why::Yours, text.into(), moved);

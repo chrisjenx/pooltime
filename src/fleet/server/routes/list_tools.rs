@@ -571,7 +571,7 @@ fn work(
             let show = move |l: &mut Whole| {
                 if let Some(r) = a.request {
                     let n = number('R', &r)?;
-                    return one(l, n).ok_or_else(|| format!("there is no R{n}"));
+                    return one(&l.as_told(), n).ok_or_else(|| format!("there is no R{n}"));
                 }
                 if let Some(m) = a.message {
                     let n = number('M', &m)?;
@@ -584,10 +584,10 @@ fn work(
                 if let Running::Paused | Running::Off = l.about.running {
                     let first =
                         "Your user paused you or turned you off: change nothing and start nothing.";
-                    return Ok(format!("{first}\n{}", overview(l, a.all, &look)));
+                    return Ok(format!("{first}\n{}", overview(&l.as_told(), a.all, &look)));
                 }
                 l.tell(now);
-                Ok(overview(l, a.all, &look))
+                Ok(overview(&l.as_told(), a.all, &look))
             };
             ("got the answers", Box::new(show))
         }
@@ -884,7 +884,7 @@ fn line(l: &Whole, n: u64, look: &Look) -> String {
             true => " · FINISHED: their page asks them to close it, so don't",
             false => " · their page asks them whether it is fine, so don't",
         });
-        if p.proof.is_none() {
+        if p.live().1.is_none() {
             out.push_str(" · TO DO: say where they find it (list_set, `live`)");
         }
     }
@@ -1545,7 +1545,7 @@ mod tests {
         assert!(said.contains("R1 Green CLOSED by the user"), "{said}");
         assert!(said.contains("Shop: w1 still on it"), "{said}");
         let (status, v) = rig.view("POST", "/ID/requests/R1/reopen", json!({})).await;
-        assert_eq!((status, &v["code"]), (409, &json!("read")));
+        assert_eq!((status, &v["code"]), (400, &json!("read")));
     }
 
     #[tokio::test]
@@ -1602,7 +1602,7 @@ mod tests {
         let said = rig.tool("list_show", json!({})).await.unwrap();
         assert!(said.contains("→ No") && !said.contains("→ Yes"), "{said}");
         let (status, v) = rig.view("POST", path, answer(1)).await;
-        assert_eq!((status, &v["code"]), (409, &json!("read")));
+        assert_eq!((status, &v["code"]), (400, &json!("read")));
         assert_eq!(
             rig.view("POST", path, answer(2)).await.0,
             200,
@@ -1759,7 +1759,7 @@ mod tests {
             .tool("list_pass", look)
             .await
             .unwrap_err()
-            .contains("list_ask"));
+            .contains("asks them by itself"));
 
         let ask = json!({"text": "Green like this?", "kind": "look", "request": "R1",
             "options": [{"label": "Yes"}, {"label": "No"}], "stage": "your look", "yes": 1, "areas": {},
@@ -1827,7 +1827,7 @@ mod tests {
         let again = show().await.unwrap();
         assert!(again.contains("Q1 answered 0m ago (R1): Green"), "{again}");
         let late = rig.view("POST", path, answer("Green like this?", 2)).await;
-        assert_eq!(late.0, 409);
+        assert_eq!(late.0, 400);
 
         let close = json!({"request": "R1", "note": "painted"});
         let why = rig.tool("list_close", close.clone()).await.unwrap_err();

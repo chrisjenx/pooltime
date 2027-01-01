@@ -3441,7 +3441,7 @@ that runs as your user on a machine with a view could use that view's token:
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about, missing}` | something you say to it, `about` a request (`R12`) or not, and with `missing` what is missing of one that is finished but for you: a no to it as it is. `read_at` on a message says when the assistant was given it; the same `send_id` with the same text again is the same message, so make it random |
 | `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it (`taken_at`); after that it is refused with the code `read` |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/close` `{shown}` | it is fine: your own step passes, and where nothing else is left it is closed, with its parts. `shown` is the request's `stands.press` as the list has it; anything else is refused (409) |
-| `POST /fleet/v1/lists/{id}/requests/{R12}/reopen` `{}` | takes that back, until the assistant was told, which is a minute later at the earliest; then it is refused with the code `read` |
+| `POST /fleet/v1/lists/{id}/requests/{R12}/reopen` `{}` | takes that back, until the assistant was told, which is a minute later at the earliest; then it is refused (400) with the code `read` |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/drop` `{why}` | you don't want it any more |
 | `POST /fleet/v1/lists/{id}/changes/{C2}/answer` `{shown, said, words}` | your answer to a change of how it works: `yes`, `no`, `never` (nor propose it again) or `words`. `shown` is the change as the list has it: `what`, `why`, `examples`, `counted`, `said`, `said_in` and, for a script, `reading`, those it has. Anything else is refused (409), but another `reading` only for a yes. A yes to a script is refused while it is [being read](#checks), for 5 minutes at most. A SHA-256 of the change as it is then is kept with your answer |
 | `POST /fleet/v1/lists/{id}/levels` `{area, level, from, does, limit}` | how much it decides in an [area](#how-much-an-assistant-decides). To raise one, `from` (the level it is at) and `does` (what the new one lets it do) have to be what the list's `areas` says |
@@ -3559,8 +3559,8 @@ The first that fits counts:
 |---|---|---|
 | `closed` | it is over | `live`: since when it is there, and where you find it |
 | `answer` | something about it waits for you: a question, a dialog or permission prompt of its session, a decision announced | `asks`: which (`Q7`, `dialog:…`). What a session asks stands at one request only |
-| `close` | every step but your own has passed: your press closes it | `live`, and `press`, which a view sends back with your press |
-| `pass` | your own step has come, more comes after it, and the assistant said where to look: your press passes only that step | as `close` |
+| `close` | every step but your own has passed: your press closes it | `live`, and `press`, which a view sends back with your press: each request it is to (`items`), with its title and where to find it |
+| `pass` | your own step has come, more comes after it, and the assistant said where to look: your press passes only that step, one at a time where several parts are at one | as `close` |
 | `finished` | every step has passed and none is yours: the assistant closes it | `live` |
 | `queued` | nobody has begun it | |
 | `working` | its session, or something that session started, is at work, or was less than 20 minutes ago | `who`: the session, when it was last active (`active_at`, left out: now), what it `says` |
@@ -3569,8 +3569,8 @@ The first that fits counts:
 
 - **With parts** it takes the state of those that are open: `stuck` before `working` before `waiting` before `queued`. Parts have a state too, marked `part`, and are
   not counted. `parts` says how many are done.
-- **`stuck` begins** when the assistant is told too: after 20 minutes without a sign of life. What it has to do itself gets an hour first: to take up
-  what you said, or a next step whose time has come, at night until the morning.
+- **`stuck` begins** about when the assistant is told too: after 20 minutes without a sign of life, 5 after its session ended. What the assistant has to do
+  itself gets an hour first, and is `waiting` for it until then: to take up what you said, a request that nobody is on, or a next step whose time has come (at night until the morning).
 - `ask` is a step of yours in the middle of the work where nobody asked you, or said where to look.
 
 ### The page of a list

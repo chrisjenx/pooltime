@@ -69,13 +69,14 @@ impl Rig {
                 .unwrap_or(Life::Still(Why::Gone, None)),
             says: Some("runs the tests".into()),
         };
-        self.l.states(&Look {
+        let look = Look {
             now: NOW,
             night: self.night,
             open: &self.open,
             told: &self.told,
             session: &session,
-        })
+        };
+        self.l.states(&look, true)
     }
 
     fn of(&self, n: u64) -> Stood {
@@ -363,4 +364,92 @@ fn a_view_reads_what_it_knows_of_a_newer_server() {
     assert_eq!(s.stuck.unwrap().why, Why::Unknown);
     let old = Stood::deserialize(&json!({"at": "still", "line": "l", "since": 1})).unwrap();
     assert_eq!(old, Stood::default());
+}
+
+#[test]
+fn what_is_missing_is_worked_on_by_who_is_on_the_part() {
+    let passed = json!({"by": "session", "proof": "p", "at": NOW - 9 * HOUR});
+    let done = json!({"building": passed, "live": passed});
+    let mut rig = Rig::new();
+    rig.add(1, json!({}));
+    for (n, id) in [(2, "s2"), (3, "s3")] {
+        let mut part = on(id);
+        part["parent"] = json!(1);
+        part["passed"] = done.clone();
+        rig.add(n, part);
+    }
+    rig.is("s2", Life::Works).is("s3", Life::Works);
+    assert_eq!(rig.of(1).state, Some(State::Close));
+    rig.l.say_missing(1, 7, NOW - 2 * HOUR);
+    let s = rig.of(1);
+    assert_eq!(
+        (s.state, s.who.unwrap().id.as_str()),
+        (Some(State::Working), "s2")
+    );
+}
+
+#[test]
+fn a_whole_whose_own_work_is_done_goes_by_its_parts() {
+    let passed = json!({"by": "session", "proof": "p", "at": NOW - 9 * HOUR});
+    let mut whole = on("s1");
+    whole["passed"] = json!({"building": passed, "live": passed});
+    let mut part = on("s2");
+    part["parent"] = json!(1);
+    let mut rig = Rig::new();
+    rig.add(1, whole).add(2, part.clone());
+    rig.is("s1", Life::Still(Why::Idle, Some(1)))
+        .is("s2", Life::Works);
+    assert_eq!(rig.of(1).state, Some(State::Working));
+    // Nor does a next step hold it whose time has passed.
+    let mut whole = json!({"begun_at": 1});
+    whole["next"] = json!({"what": "look", "look": NOW - 9 * HOUR});
+    rig.add(1, whole).is("s2", Life::Still(Why::Idle, Some(1)));
+    assert_eq!(rig.of(1).state, Some(State::Stuck));
+}
+
+#[test]
+fn the_assistant_has_time_before_something_counts_as_stuck() {
+    let mut rig = Rig::new();
+    rig.add(1, json!({"begun_at": NOW - 50 * MIN}));
+    assert_eq!(rig.of(1).state, Some(State::Waiting));
+    rig.add(1, json!({"begun_at": NOW - 60 * MIN}));
+    assert_eq!(rig.why(1).unwrap().0, Why::Nobody);
+    let ended = |ago: u64| Life::Still(Why::Ended, Some(NOW - ago));
+    rig.add(1, on("s1")).is("s1", ended(MIN));
+    assert_eq!(rig.of(1).state, Some(State::Waiting));
+    rig.told("ended:s1", NOW);
+    assert_eq!(rig.of(1).state, Some(State::Stuck), "told is told");
+    rig.told.clear();
+    rig.is("s1", ended(5 * MIN));
+    assert_eq!(rig.of(1).state, Some(State::Stuck));
+}
+
+/// The row of the assistant and the page count the same things.
+#[test]
+fn a_finished_request_with_a_dialog_is_one_thing_to_answer() {
+    use crate::fleet::proto::{FleetSession, SessionInfo, SessionState};
+    let passed = json!({"by": "session", "proof": "p", "at": NOW - 9 * HOUR});
+    let mut done = on("s1");
+    done["passed"] = json!({"building": passed, "live": passed});
+    let mut rig = Rig::new();
+    rig.add(1, done);
+    let asks = FleetSession {
+        machine: "m".into(),
+        info: SessionInfo {
+            session_id: "s1".into(),
+            profile: Some("p".into()),
+            state: SessionState::Blocked,
+            dialog: Some("t".into()),
+            ..SessionInfo::default()
+        },
+        placement: None,
+        offline_since: None,
+    };
+    for (sessions, answer, close) in [(vec![asks], 1, 0), (vec![], 0, 1)] {
+        rig.open = rig.l.all_open("p", "o/shop", &sessions, NOW);
+        let counts = rig.l.counts(&rig.states(), &rig.open);
+        assert_eq!((counts.answer, counts.close), (answer, close));
+        let listed = rig.open.iter().filter(|o| o.kind == Kind::Close).count();
+        assert_eq!(listed, close);
+    }
 }

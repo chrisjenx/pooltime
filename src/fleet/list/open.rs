@@ -143,16 +143,21 @@ impl Whole {
             let key = format!("D{n}");
             more(key, Kind::Announced, d.request, &d.what, Some(d.at))
         });
-        let steps = self.requests.keys().filter_map(|n| {
+        let mut all = self.open(profile, project, sessions);
+        all.extend(soon);
+        // One that something else is open about stands with that.
+        let asked = self.asks_by_request(&all);
+        let free = |n: &&u64| !self.open_family(**n).iter().any(|m| asked.contains_key(m));
+        let steps = self.requests.keys().filter(free).filter_map(|n| {
             let p = self.press(*n)?;
             let kind = match p.closes {
                 true => Kind::Close,
                 false => Kind::Step,
             };
-            Some(more(format!("R{n}"), kind, Some(*n), &p.title, p.since))
+            Some(more(format!("R{n}"), kind, Some(*n), &p.title, p.live().0))
         });
-        let mut all = self.open(profile, project, sessions);
-        all.extend(soon.chain(steps));
+        let steps: Vec<Open> = steps.collect();
+        all.extend(steps);
         all.sort_by_key(|o| o.at.unwrap_or(u64::MAX));
         all
     }

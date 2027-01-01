@@ -52,7 +52,7 @@ fn fine_closes_what_has_only_their_step_left_and_can_be_taken_back() {
     let was = l.clone();
     let p = l.press(1).unwrap();
     assert!(p.closes && p.passes(1, "you look"));
-    assert_eq!((p.since, p.proof.as_deref()), (Some(9), Some("#7 in v2.4")));
+    assert_eq!(p.live(), (Some(9), Some("#7 in v2.4")));
 
     assert!(press(&mut l, 1, 20));
     let r = &l.requests[&1];
@@ -137,7 +137,7 @@ fn a_step_of_theirs_in_the_middle_passes_alone_and_only_where_they_know_where_to
     assert_ne!(due(&l), Some(crate::fleet::list::steps::Why::Yours));
     let p = l.press(1).unwrap();
     assert!(!p.closes);
-    assert_eq!(p.proof.as_deref(), Some("the pictures in #7"));
+    assert_eq!(p.live().1, Some("the pictures in #7"));
     assert!(press(&mut l, 1, 20));
     assert_eq!(l.requests[&1].closed_at, None);
     assert_eq!(l.stage(1).unwrap().name, "live");
@@ -167,7 +167,7 @@ fn parts_go_with_the_whole() {
     let was = l.clone();
     let p = l.press(1).unwrap();
     assert!(p.closes && p.passes(2, "you look") && p.passes(3, "you look"));
-    assert_eq!(p.since, Some(12));
+    assert_eq!(p.live().0, Some(12));
     assert!(press(&mut l, 1, 20));
     assert!(l.requests.values().all(|r| r.closed_at == Some(20)));
     assert!(l.unsay_fine(2).is_err(), "not a part alone");
@@ -197,10 +197,7 @@ fn what_is_missing_is_a_no_until_something_new_is_there() {
 
     let set = serde_json::from_value(json!({"live": "now on the phone too"})).unwrap();
     l.set("R1", set, None, 30).unwrap();
-    assert_eq!(
-        l.press(1).unwrap().proof.as_deref(),
-        Some("now on the phone too")
-    );
+    assert_eq!(l.press(1).unwrap().live().1, Some("now on the phone too"));
     assert!(press(&mut l, 1, 40));
     // Words about what is over change nothing.
     let was = l.clone();
@@ -239,4 +236,150 @@ fn a_list_from_before_reads_and_is_written_back_the_same() {
     let v = serde_json::to_value(&l.requests[&1]).unwrap();
     assert_eq!(v["fine"]["passed"], json!(["you look"]));
     assert_eq!(v["passed"]["you look"]["by"], "owner");
+}
+
+fn says_missing(l: &mut Whole, n: u64, at: u64) -> u64 {
+    let said = json!({"text": "no day on the phone", "at": at, "source": "pressed", "about": n});
+    let (m, _) = l.hear(serde_json::from_value(said).unwrap());
+    l.say_missing(n, m, at);
+    m
+}
+
+fn set(l: &mut Whole, n: u64, more: Value, now: u64) -> Done<u64> {
+    l.set(
+        &format!("R{n}"),
+        serde_json::from_value(more).unwrap(),
+        None,
+        now,
+    )
+}
+
+/// A whole that only its parts were worked on, both finished.
+fn with_parts() -> Whole {
+    let mut l = list(true);
+    request(&mut l, 1, json!({"begun_at": null}));
+    for n in [2, 3] {
+        let mut part = finished();
+        part["parent"] = json!(1);
+        request(&mut l, n, part);
+    }
+    l
+}
+
+#[test]
+fn another_kind_or_place_gets_no_request_past_what_is_missing() {
+    let mut l = list(true);
+    l.about.stages[3].kinds = vec!["screen".into()];
+    l.about.stages[1].kinds = vec!["screen".into(), "code".into()];
+    request(&mut l, 1, finished());
+    says_missing(&mut l, 1, 20);
+    let no = set(&mut l, 1, json!({"kind": "code"}), 21).unwrap_err();
+    assert!(no.contains("the owner's"), "{no}");
+    assert!(l.close("R1", "done", Some("nothing"), 22).is_err());
+
+    let mut l = with_parts();
+    says_missing(&mut l, 1, 20);
+    assert!(
+        set(&mut l, 2, json!({"part_of": ""}), 21).is_err(),
+        "out of the whole"
+    );
+    l.about.stages[3].kinds = vec!["screen".into()];
+    l.about.stages[1].kinds = vec!["screen".into(), "code".into()];
+    assert!(set(&mut l, 2, json!({"kind": "code"}), 21).is_err());
+}
+
+#[test]
+fn what_is_missing_of_the_whole_is_over_once_any_of_it_is_new() {
+    for (n, more) in [
+        (1, json!({"live": "in 2.5"})),
+        (2, json!({"live": "in 2.5"})),
+    ] {
+        let mut l = with_parts();
+        says_missing(&mut l, 1, 20);
+        assert_eq!(l.press(1), None);
+        set(&mut l, n, more, 30).unwrap();
+        assert!(l.press(1).is_some_and(|p| p.closes), "R{n}");
+    }
+}
+
+#[test]
+fn a_press_is_to_each_thing_that_it_passes() {
+    let mut l = with_parts();
+    let shown = l.press(1).unwrap().shown();
+    for n in [1, 2, 3] {
+        let was = l.clone();
+        set(&mut l, n, json!({"live": "somewhere else"}), 20).unwrap();
+        assert!(!l.say_fine(1, &shown, 21), "R{n} says something else");
+        l = was.clone();
+        set(&mut l, n, json!({"title": "Delete all"}), 20).unwrap();
+        assert!(!l.say_fine(1, &shown, 21), "R{n} is called something else");
+        l = was;
+    }
+
+    // In the middle one after the other, each with its own proof.
+    let mut l = list(false);
+    request(&mut l, 1, json!({"begun_at": null}));
+    for n in [2, 3] {
+        request(
+            &mut l,
+            n,
+            json!({"parent": 1, "passed": {"building": built(5)}}),
+        );
+        set(&mut l, n, json!({"live": format!("pictures of {n}")}), 7).unwrap();
+    }
+    for n in [2, 3] {
+        let p = l.press(1).unwrap();
+        assert_eq!(p.live().1, Some(&*format!("pictures of {n}")));
+        assert!(p.is_on(n) && p.items.len() == 1);
+        assert!(press(&mut l, 1, 20 + n));
+    }
+    assert_eq!(l.press(1), None);
+}
+
+#[test]
+fn a_press_waits_until_their_answer_was_read() {
+    let mut l = list(true);
+    request(&mut l, 1, finished());
+    let ask = json!({"text": "Also on phones?", "kind": "look", "request": "R1", "areas": {},
+        "options": [{"label": "Yes"}]});
+    l.ask(serde_json::from_value(ask).unwrap(), 10).unwrap();
+    let pressed = super::super::Source::Pressed;
+    l.answer(1, Some(1), None, pressed, 11).unwrap();
+    assert_eq!(l.press(1), None);
+    l.tell(12);
+    assert!(l.press(1).is_some());
+}
+
+#[test]
+fn a_press_that_was_undone_is_not_taken_for_the_same() {
+    let mut l = list(false);
+    request(&mut l, 1, json!({"passed": {"building": built(5)}}));
+    set(&mut l, 1, json!({"live": "pictures"}), 7).unwrap();
+    let shown = l.press(1).unwrap().shown();
+    assert!(l.say_fine(1, &shown, 20));
+    l.requests.get_mut(&1).unwrap().passed.remove("you look");
+    set(&mut l, 1, json!({"live": "pictures"}), 30).unwrap();
+    assert!(!l.say_fine(1, &shown, 31), "the same words, said anew");
+    assert!(press(&mut l, 1, 32));
+    assert!(l.requests[&1].passed.contains_key("you look"));
+}
+
+#[test]
+fn what_is_missing_counts_though_a_question_came_up_meanwhile() {
+    let mut l = list(true);
+    request(&mut l, 1, finished());
+    let ask = json!({"text": "Also on phones?", "kind": "look", "request": "R1", "areas": {}});
+    l.ask(serde_json::from_value(ask).unwrap(), 10).unwrap();
+    says_missing(&mut l, 1, 20);
+    assert!(l.still_no(1, "you look"));
+}
+
+#[test]
+fn the_assistant_sees_no_press_that_can_still_be_taken_back() {
+    let mut l = with_parts();
+    let was = l.clone();
+    press(&mut l, 1, 20);
+    assert_eq!(l.as_told(), was);
+    l.tell(20 + GRACE);
+    assert_eq!(l.as_told(), l);
 }

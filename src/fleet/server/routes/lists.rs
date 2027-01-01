@@ -21,7 +21,7 @@ use crate::fleet::list::{About, Message, Running, Source, Whole, MAX_TEXT};
 use crate::fleet::proto::{capability, valid_github_project, FleetSession, SessionState};
 use crate::fleet::server::auth::{Principal, Role};
 use crate::fleet::server::lists::{
-    asks, runs_on, standing, Head, Known, ListError, ListStore, Wish,
+    asks, listed, runs_on, standing, Head, Known, ListError, ListStore, Wish,
 };
 use crate::fleet::server::push::watch::needs_input;
 use crate::util::now_ms;
@@ -49,7 +49,8 @@ impl From<ListError> for ApiError {
                  doesn't help"
                     .into(),
             ),
-            ListError::Read(why) => return ApiError::new(StatusCode::CONFLICT, why).coded("read"),
+            // As before it had a code: the phone app takes a 409 for a question that changed.
+            ListError::Read(why) => return ApiError::new(StatusCode::BAD_REQUEST, why).coded("read"),
             ListError::Bad(why) => (StatusCode::BAD_REQUEST, why),
             // Never what it says: it could be the owner's words.
             ListError::Failed(_) => (
@@ -199,13 +200,15 @@ pub(super) async fn all(
 ) -> Result<Json<Value>, ApiError> {
     owner(&state, &headers)?;
     let now = now_ms();
+    let snap = state.snapshot();
+    let there = listed(&snap);
     let all = with(&state, move |l| {
         let goes = |a: &About| matches!(a.running, Running::On | Running::Paused);
         // One that can't be read is there all the same.
         let of = |(h, a): (Head, About)| {
             let whole = goes(&a).then(|| {
                 let (_, whole) = l.read(&h.id).ok()?;
-                let known = l.known(&h.id, &whole, now).ok()?;
+                let known = l.known(&h.id, &whole, &there, now).ok()?;
                 Some((whole, known))
             });
             (h, a, whole.flatten())
@@ -213,7 +216,6 @@ pub(super) async fn all(
         Ok(l.all()?.into_iter().map(of).collect::<Vec<_>>())
     })
     .await?;
-    let snap = state.snapshot();
     let here: HashSet<String> = {
         let ids = snap.sessions.iter().chain(&snap.offline_sessions);
         let ids = ids.map(|s| &s.info.session_id);
@@ -231,7 +233,7 @@ pub(super) async fn all(
             let mut its: Vec<&String> = its.intersection(&here).collect();
             its.sort();
             v["sessions"] = json!(its);
-            let stands = standing(&state, &snap, &head, &whole, &known, now);
+            let stands = standing(&state, &snap, &head, &whole, &known, now, false);
             v["asks"] = asks(&stands.open);
             v["mark"] = json!(stands.mark);
         }
@@ -385,18 +387,19 @@ pub(super) async fn read(
 ) -> Result<Json<Value>, ApiError> {
     owner(&state, &headers)?;
     let now = now_ms();
+    let snap = state.snapshot();
+    let there = listed(&snap);
     let (head, list, known, machines, from, closed) = with(&state, move |l| {
         let (head, list) = l.read(&id)?;
-        let known = l.known(&id, &list, now)?;
+        let known = l.known(&id, &list, &there, now)?;
         let machines = l.machines(&id, now)?;
         let (from, closed) = (l.taken_from(&id)?, l.closings(&id)?);
         Ok((head, list, known, machines, from, closed))
     })
     .await?;
     let mut v = shown(&head, &list);
-    let snap = state.snapshot();
     stand(&mut v, &list, &snap.sessions, now);
-    let stands = standing(&state, &snap, &head, &list, &known, now);
+    let stands = standing(&state, &snap, &head, &list, &known, now, true);
     add_states(&mut v, &stands.states);
     v["counts"] = json!(stands.counts);
     v["mark"] = json!(stands.mark);

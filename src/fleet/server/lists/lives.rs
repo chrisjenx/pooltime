@@ -2,21 +2,19 @@
 //! by the same rules by which the assistant is told of them ([`super::news`]), so that a page never says
 //! "stuck" of one that the assistant hears nothing of.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use super::news::{desk_of, named, night, to_come, AWAY, OVER};
 use super::{Head, ListError, ListStore};
+use crate::fleet::list::checks::says;
 use crate::fleet::list::news::{Told, IDLE};
 use crate::fleet::list::open::{Kind, Open};
-use crate::fleet::list::state::{Counts, Life, Look, Session, Stood, Why};
+use crate::fleet::list::state::{Counts, Life, Look, Session, State, Stood, Why};
 use crate::fleet::list::{Who, Whole};
 use crate::fleet::proto::{ActivityKind, FleetSession, SessionState, SessionStatus, Snapshot};
 use crate::fleet::server::registry::Whereabouts;
 use crate::fleet::server::{covers, FleetState};
-
-/// Characters of what a session says it does.
-const MAX_SAYS: usize = 160;
 
 /// What of a list's surroundings the database has: what its assistant was told, and the machine that last
 /// had each session of an open request.
@@ -27,8 +25,14 @@ pub struct Known {
 }
 
 impl ListStore {
-    /// What is [`Known`] of `list`, by its id.
-    pub fn known(&self, id: &str, list: &Whole, now: u64) -> Result<Known, ListError> {
+    /// What is [`Known`] of `list`, by its id. Where the sessions in `listed` are needs no asking.
+    pub fn known(
+        &self,
+        id: &str,
+        list: &Whole,
+        listed: &HashSet<String>,
+        now: u64,
+    ) -> Result<Known, ListError> {
         let (desk, _) = {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
@@ -38,7 +42,8 @@ impl ListStore {
         told.retain(|_, t| t.which != OVER);
         let mut last_on = HashMap::new();
         let open = list.requests.values().filter(|r| r.closed_at.is_none());
-        for w in open.flat_map(|r| &r.who) {
+        let who = open.flat_map(|r| &r.who);
+        for w in who.filter(|w| !listed.contains(&w.id)) {
             if let Some(m) = self.last_on(&w.id)? {
                 last_on.insert(w.id.clone(), m);
             }
@@ -56,7 +61,13 @@ pub struct Standing {
     pub mark: String,
 }
 
-/// Work out how `list` stands, with what its sessions do now.
+/// The ids of the sessions in `snap`.
+pub fn listed(snap: &Snapshot) -> HashSet<String> {
+    let all = snap.sessions.iter().chain(&snap.offline_sessions);
+    all.map(|s| s.info.session_id.clone()).collect()
+}
+
+/// Work out how `list` stands, with what its sessions do now; of what is closed only with `closed`.
 pub fn standing(
     state: &FleetState,
     snap: &Snapshot,
@@ -64,6 +75,7 @@ pub fn standing(
     list: &Whole,
     known: &Known,
     now: u64,
+    closed: bool,
 ) -> Standing {
     let open = list.all_open(&head.profile, &head.project, &snap.sessions, now);
     let session = |w: &Who| {
@@ -71,7 +83,7 @@ pub fn standing(
         match all.into_iter().find(|s| s.info.is(&w.id)) {
             Some(s) => of(s, now),
             None => Session {
-                name: w.name.clone(),
+                name: says(&w.name),
                 life: unlisted(state, &w.id, known.last_on.get(&w.id)),
                 says: None,
             },
@@ -84,10 +96,12 @@ pub fn standing(
         told: &known.told,
         session: &session,
     };
-    let states = list.states(&look);
+    let states = list.states(&look, closed);
     let counts = list.counts(&states, &open);
-    // Not what a session says: that changes all the time, and the snapshot has it.
+    // Not what a session says: that changes all the time, and the snapshot has it. Nor what is closed: that
+    // changes only with the list.
     let mut said = states.clone();
+    said.retain(|_, s| s.state != Some(State::Closed));
     for w in said.values_mut().filter_map(|s| s.who.as_mut()) {
         w.says = None;
     }
@@ -109,15 +123,19 @@ pub fn asks(open: &[Open]) -> serde_json::Value {
     let its: Vec<&Open> = open.iter().filter(|o| !o.stands_itself).collect();
     let of = |kind: Kind| its.iter().filter(|o| o.kind == kind).count();
     let first = |kind: Kind| its.iter().find(|o| o.kind == kind).map(|o| &o.text);
+    // A view of the version before names only questions and changes: with one of these, the first and the
+    // oldest are of them.
+    let old = |o: &&&Open| matches!(o.kind, Kind::Question | Kind::Change);
+    let waits = |o: &&&Open| o.kind != Kind::Close;
     let order = [
         Kind::Question,
-        Kind::Announced,
         Kind::Change,
+        Kind::Announced,
         Kind::Step,
         Kind::Close,
     ];
-    let waits = its.iter().find(|o| o.kind != Kind::Close);
-    let since = waits.or(its.first()).and_then(|o| o.at);
+    let oldest = its.iter().find(old).or(its.iter().find(waits));
+    let since = oldest.or(its.first()).and_then(|o| o.at);
     serde_json::json!({
         "open": of(Kind::Question),
         "changes": of(Kind::Change),
@@ -149,12 +167,10 @@ fn unlisted(state: &FleetState, id: &str, machine: Option<&String>) -> Life {
 /// What `s` is at.
 fn of(s: &FleetSession, now: u64) -> Session {
     let i = &s.info;
-    let detail = i.detail.as_deref().map(crate::fleet::view::model::plain);
-    let detail = detail.filter(|d| !d.is_empty());
     Session {
-        name: i.name.clone(),
+        name: says(&i.name),
         life: life(s, now),
-        says: detail.map(|d| d.chars().take(MAX_SAYS).collect()),
+        says: i.detail.as_deref().map(says).filter(|d| !d.is_empty()),
     }
 }
 
@@ -194,7 +210,7 @@ fn life(s: &FleetSession, now: u64) -> Life {
     if to_come(i, now) {
         let what = match i.automated.as_ref().and_then(|a| a.waiting_on.as_ref()) {
             Some(on) if named(i, now) => {
-                format!("an answer from {}", crate::fleet::view::model::plain(on))
+                format!("an answer from {}", says(on))
             }
             _ => "the next run on its schedule".into(),
         };
@@ -217,7 +233,7 @@ fn life(s: &FleetSession, now: u64) -> Life {
         // An older agent doesn't say what it does.
         _ if i.status == Some(SessionStatus::Busy) || kind.is_none() => Life::Works,
         (_, Some(at)) if past(at) >= IDLE => Life::Still(Why::Idle, Some(at)),
-        (_, at) => Life::Lately(at.or(i.started_at).unwrap_or(now)),
+        (_, at) => at.or(i.started_at).map_or(Life::Works, Life::Lately),
     }
 }
 
