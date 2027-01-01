@@ -7,11 +7,11 @@ use serde_json::Value;
 
 use super::super::app::{within, Action, App};
 use super::super::model::plain;
-use super::super::refusal;
 use super::{data, Do, Open, Page, Read, Spot, TOO_SOON};
 use crate::fleet::list::state::{State, Stood};
 use crate::fleet::list::work::number;
 use crate::fleet::list::Group;
+use crate::fleet::retry;
 
 /// How long a row says that it was closed just now; and the most while the cursor is on it: after that
 /// the assistant may have been told, and then it can't be taken back.
@@ -178,6 +178,13 @@ impl Page {
         ]
     }
 
+    /// Whether they dealt with the finished request `n` here, which the list may not say yet: it is fine, or
+    /// they said what is missing.
+    pub(super) fn is_settled(&self, n: u64) -> bool {
+        let mut said = self.words.said.iter();
+        self.fine.contains_key(&n) || said.any(|s| s.missing && s.about == Some(n))
+    }
+
     pub(super) fn can_press(&self, app: &App, n: u64) -> bool {
         app.offers(n).is_some()
     }
@@ -246,7 +253,7 @@ impl App {
     /// What a press on request `n` does now.
     pub(super) fn offers(&self, n: u64) -> Option<Offer> {
         let (p, read) = (self.lists.page.as_ref()?, self.page_read()?);
-        if p.fine.contains_key(&n) || !data::stands_by_server(read) {
+        if p.is_settled(n) || !data::stands_by_server(read) {
             return None;
         }
         offer(read, n, data::states(self, read, read.now).get(&n)?)
@@ -259,7 +266,7 @@ impl App {
             return None;
         }
         let n = p.on_request()?;
-        if p.fine.contains_key(&n) && matches!(c, '1' | '2') {
+        if p.is_settled(n) && matches!(c, '1' | '2') {
             return Some(Action::None);
         }
         let state = data::states(self, self.page_read()?, self.page_read()?.now)
@@ -352,11 +359,17 @@ impl App {
     ) {
         self.lists_changed();
         let read = super::refused_as_read(&got);
-        let why = got.as_ref().err().map(refusal);
+        let why = got.as_ref().err().map(|e| match retry::refused(e) {
+            Some(r) => r.message.clone(),
+            None => "the fleet server doesn't answer".into(),
+        });
         let (Ask::Fine { list, n, .. } | Ask::Back { list, n, .. }) = ask;
         let text = match (ask, why) {
             (_, None) => None,
-            (Ask::Fine { .. }, Some(why)) => Some(format!("It is not closed: {why}.")),
+            (Ask::Fine { shown, .. }, Some(why)) => Some(match shown["closes"].as_bool() {
+                Some(false) => format!("Your yes was not taken: {why}."),
+                _ => format!("It is not closed: {why}."),
+            }),
             (Ask::Back { .. }, Some(_)) if read => Some(
                 "The assistant was told already that it is fine: say below what is different."
                     .into(),
@@ -401,7 +414,8 @@ impl App {
         };
         let rev = p.read.as_ref().map_or(0, |r| r.rev);
         let here = p.on_request();
-        let all: Vec<u64> = p.fine.keys().copied().collect();
+        let back = |f: &Fine| matches!(f.is, Is::Back(_));
+        let all: Vec<(u64, bool)> = p.fine.iter().map(|(n, f)| (*n, back(f))).collect();
         p.fine.retain(|n, f| match f.is {
             Is::Going | Is::Back(None) => true,
             Is::Back(Some(back)) => rev < back,
@@ -410,10 +424,11 @@ impl App {
                 rev < at || within(Some(f.at), now, shown)
             }
         });
-        for n in all {
+        for (n, back) in all {
             if !p.fine.contains_key(&n) {
                 p.unpin(n);
-                p.left = Some(now);
+                // One that was taken back stays where it is.
+                p.left = if back { p.left } else { Some(now) };
             }
         }
     }

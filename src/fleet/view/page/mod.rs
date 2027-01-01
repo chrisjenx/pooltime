@@ -56,8 +56,9 @@ const SELDOM: Duration = Duration::from_secs(30);
 const WATCHED: Duration = Duration::from_secs(5);
 /// How long an answer to a question takes at the most before another may be asked for.
 const GIVE_UP: Duration = Duration::from_secs(40);
-/// The second `enter` for what can't be undone isn't the first one held down.
-const SURE: Duration = Duration::from_millis(400);
+/// An `enter` within this long of the last one is that, held down: a keyboard waits so long at the most
+/// before it repeats a key.
+const HELD_DOWN: Duration = Duration::from_millis(700);
 /// How long a question's row says that whoever asked has the answer, before it leaves.
 const LEAVES: Duration = Duration::from_secs(5);
 /// How long until one that couldn't be handed over is tried again.
@@ -462,6 +463,8 @@ struct Page {
     missing: Option<u64>,
     /// An answer that can't be undone, with the question as it was shown: `enter` once more sends it.
     sure: Option<(Unsure, Instant)>,
+    /// When the last `enter` came.
+    entered: Option<Instant>,
     /// The requests on it, with their state, when the cursor came among them: none changes its place
     /// meanwhile.
     pinned: RefCell<Option<Vec<(u64, State)>>>,
@@ -550,6 +553,7 @@ impl Page {
             fine: BTreeMap::new(),
             missing: None,
             sure: None,
+            entered: None,
             pinned: RefCell::default(),
             setup: setup::State::default(),
             to_itself: false,
@@ -574,6 +578,7 @@ impl Page {
             self.digit = None;
         }
         self.open = None;
+        self.sure = None;
     }
 
     fn asks(&self, key: &Key) -> Option<&Asks> {
@@ -905,7 +910,11 @@ impl App {
                 }
                 (p.trouble, p.unread) = (None, None);
                 let there = |s: &Said| s.kept.is_some_and(|rev| rev <= read.rev);
+                let its = p.words.said.iter().filter(|s| there(s) && s.missing);
+                let lacks: Vec<u64> = its.filter_map(|s| s.about).collect();
                 p.words.said.retain(|s| !there(s));
+                // It is not among the finished any more, though the cursor is on it.
+                lacks.into_iter().for_each(|n| p.unpin(n));
                 let keys = read
                     .whole
                     .messages
@@ -1267,19 +1276,12 @@ impl App {
             words: words.map(str::to_owned),
         };
         let p = self.page();
-        match &p.sure {
-            Some((was, at)) if *was == it => {
-                let sure = now.saturating_duration_since(*at) >= SURE;
-                if sure {
-                    p.sure = None;
-                }
-                sure
-            }
-            _ => {
-                p.sure = Some((it, now));
-                false
-            }
-        }
+        let sure = p
+            .sure
+            .as_ref()
+            .is_some_and(|(was, at)| *was == it && now.saturating_duration_since(*at) >= HELD_DOWN);
+        p.sure = (!sure).then_some((it, now));
+        sure
     }
 
     /// Keep an answer to `key`, which was `shown`, until it is there.
@@ -1477,6 +1479,7 @@ impl App {
         let Some(i) = words.said.iter().position(|s| s.send_id == send_id) else {
             return;
         };
+        let lacks = words.said[i].about.filter(|_| words.said[i].missing);
         let why = match got {
             Ok(rev) if open && !has => {
                 words.said[i].kept = Some(rev);
@@ -1484,6 +1487,9 @@ impl App {
             }
             Ok(_) => {
                 words.said.remove(i);
+                if let (Some(p), Some(n)) = (&mut self.lists.page, lacks.filter(|_| open)) {
+                    p.unpin(n);
+                }
                 return;
             }
             Err(e) => match retry::refused(&e) {

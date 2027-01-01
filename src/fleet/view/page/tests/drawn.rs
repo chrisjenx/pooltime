@@ -138,7 +138,7 @@ pub(super) fn drawn() -> (Value, Snapshot) {
 }
 
 /// The page of `l`, as a server has it that says which sessions are the assistant's.
-fn shown(l: &Value, f: Snapshot, size: (u16, u16)) -> Page_ {
+pub(super) fn shown(l: &Value, f: Snapshot, size: (u16, u16)) -> Page_ {
     let mut p = open(l, f, size);
     let ids: Vec<String> = (p.app.snap.sessions.iter().skip(1))
         .map(|s| s.info.session_id.clone())
@@ -317,7 +317,7 @@ pub(super) fn listed() -> (Value, Snapshot) {
 }
 
 /// The page with the list of the pictures.
-fn list(size: (u16, u16)) -> Page_ {
+pub(super) fn list(size: (u16, u16)) -> Page_ {
     let (l, f) = listed();
     let mut p = shown(&l, f, size);
     p.app.page_begin(p.now);
@@ -573,7 +573,7 @@ fn the_top_row_counts_what_stands_below() {
 }
 
 /// The page with one request, of which the server says `stands`.
-fn one(stands: Value, size: (u16, u16)) -> Page_ {
+pub(super) fn one(stands: Value, size: (u16, u16)) -> Page_ {
     let (mut l, f) = drawn();
     let who = l["requests"]["R1"]["who"].clone();
     let passed = ["planned", "building", "in review", "merged", "live"];

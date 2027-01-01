@@ -120,7 +120,7 @@ impl Builder<'_> {
         if self.height >= LOW {
             self.gap();
         }
-        let left = its.iter().filter(|n| !self.page.fine.contains_key(n));
+        let left = its.iter().filter(|n| !self.page.is_settled(**n));
         let (sign, name, number) = match left.count() {
             0 => (green(), "Finished", String::new()),
             n => (amber(), "Finished: fine to close?", format!("  {n}")),
@@ -168,7 +168,7 @@ impl Builder<'_> {
     /// What the page shows of each, in the words of its groups: counted from its own rows, so that the
     /// two never disagree.
     pub(super) fn all_counts(&self) -> Counted {
-        let fine = |n: &u64| self.page.fine.contains_key(n);
+        let fine = |n: &u64| self.page.is_settled(*n);
         let its = || self.groups.iter().filter(|(n, _)| !fine(n));
         let of = |s: State| its().filter(|(_, x)| *x == s).count();
         let waits = |k: &super::Key| self.app.waits(k);

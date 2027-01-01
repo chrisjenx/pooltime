@@ -148,7 +148,7 @@ async fn an_answer_shows_in_the_open_view_and_one_from_there_in_the_browser() {
     })
     .await;
     view.shows("✓ Show the old price?  Only in the sale").await;
-    view.shows("waits for the assistant").await;
+    view.shows("not read yet").await;
     assert!(!view.screen.screen().contents().contains("1 Yes"));
 
     // Now the other way round.

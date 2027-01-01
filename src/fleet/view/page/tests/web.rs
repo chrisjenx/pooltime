@@ -71,7 +71,7 @@ fn a_question_answered_in_the_browser_shows_its_answer_from_the_press_on() {
     p.has(&format!("✓ {ASKS}  Yes"));
     p.come(&answered(6));
     p.has(&format!("✓ {ASKS}  Yes"));
-    p.has("waits for the assistant");
+    p.has("sent to the assistant · not read yet");
     assert!(p.app.lists.held.is_empty() && p.app.lists.web.is_empty());
 }
 

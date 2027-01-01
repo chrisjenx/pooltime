@@ -423,6 +423,8 @@ impl Page {
                 };
                 vec![label.into(), chat]
             }
+            // Its row has left.
+            Spot::Request(_) if self.index().is_none() => vec!["↑↓ to choose".into(), chat],
             Spot::Request(n) if self.fine.contains_key(n) => self.back_says(app, *n, short),
             Spot::Request(n)
                 if self.open == Some(Open::Request(*n)) && !self.can_press(app, *n) =>
@@ -737,6 +739,7 @@ impl App {
         self.prompt_before();
         self.typed_beside(now);
         let p = self.page();
+        p.sure = None;
         let own = matches!(p.typing(), Typing::Own(_));
         let digits = p.digit_over(!own);
         digits.chars().for_each(|d| p.input().insert(d));
@@ -798,6 +801,9 @@ impl App {
                     return Action::None;
                 };
                 let p = self.page();
+                if p.at != spot {
+                    p.sure = None;
+                }
                 if within(p.left, now, TOO_SOON) {
                     p.note("not done: the rows moved, click again", now);
                     return Action::None;
@@ -921,6 +927,8 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let width = self.page().view.size.get().0;
         let p = self.page();
+        // A second `enter` is one only right after the first.
+        let unsure = p.sure.take();
         if key.code == KeyCode::Char('c') && ctrl {
             return match p.typed().is_some() {
                 true => {
@@ -931,8 +939,6 @@ impl App {
             };
         }
         p.note = None;
-        // A second `enter` is one only right after the first.
-        let unsure = p.sure.take();
         match key.code {
             KeyCode::Enter => p.sure = unsure,
             KeyCode::Esc | KeyCode::Left if unsure.is_some() => return Action::None,
@@ -1148,6 +1154,18 @@ impl App {
     fn page_enter(&mut self, now: Instant) -> Action {
         let p = self.page();
         p.digit = None;
+        let again = within(p.entered.replace(now), now, super::HELD_DOWN);
+        // What the same `enter` just did isn't undone by it.
+        let p = self.lists.page.as_ref().expect("a page is open");
+        let done = match &p.at {
+            Spot::Question(k) => !self.waits(k),
+            Spot::Request(n) => p.fine.contains_key(n),
+            _ => false,
+        };
+        if again && done && !p.writes() {
+            return Action::None;
+        }
+        let p = self.page();
         if p.read.is_none() {
             (p.trouble, p.unread) = (None, None);
             self.lists.again = None;
@@ -1389,10 +1407,14 @@ impl App {
                 p.at = first.unwrap_or(Spot::Nowhere);
             }
             Spot::Fold(f) => self.page().toggle(f),
-            Spot::Request(n) => match self.press_back(n, now) {
-                Some(action) => return action,
-                None => self.enter_request(n),
-            },
+            Spot::Request(n) => {
+                // What was found is opened.
+                let finds = self.page().find.is_some();
+                match (!finds).then(|| self.press_back(n, now)).flatten() {
+                    Some(action) => return action,
+                    None => self.enter_request(n),
+                }
+            }
             Spot::Fine(n) => return self.press_fine(n, now),
             Spot::Missing(n) => self.say_missing(n),
             Spot::Tell(_) | Spot::Approve | Spot::Wrong => {}
@@ -1455,7 +1477,10 @@ impl App {
             let answered = |n: u64| self.question(n).is_some_and(|q| q.answer.is_some());
             let its = matches!(key, Key::Asked(n) if answered(n) || self.held(&key).is_some());
             if its {
-                let text = "the assistant has your answer: write below what is different";
+                let text = match self.held(&key) {
+                    Some(_) => "it is on its way: enter again",
+                    None => "the assistant has your answer: write below what is different",
+                };
                 self.page().note(text, now);
             }
             return;

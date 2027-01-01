@@ -156,7 +156,7 @@ fn a_short_script_is_read_in_its_frame_and_gets_a_yes() {
     assert!(p.app.lists.held.is_empty());
     let (mut p, _) = news((104, 48));
     yes(&mut p);
-    p.has("on your yes");
+    p.has("Your yes is on its way");
     let s = p.app.answers_due(p.now, false, false).remove(0);
     assert_eq!(s.said().unwrap(), Said::Yes);
     assert_eq!(s.shown["what"]["script"], NEWS);
