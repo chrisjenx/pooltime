@@ -1,6 +1,7 @@
 //! The fleet server: JSON over HTTPS under `/fleet/v1`, an in-memory registry of what the agents
 //! report, and the TLS accept loop.
 
+pub mod app;
 pub mod auth;
 pub mod automated;
 pub mod covers;
@@ -108,6 +109,9 @@ pub struct Settings {
     /// How this server updates its own host for `pooltime fleet update`. `None`: it can't
     /// (`POST /fleet/v1/update` answers `blocked`).
     pub update_starter: Option<remote_update::StarterRef>,
+    /// Where the phone app of this server's release comes from ([`app`]). `None`: phones are offered
+    /// no update.
+    pub app: Option<app::AppSource>,
     /// The fleet dir holding `moves.json` (sessions being moved between machines). `None`: kept
     /// in memory only.
     pub moves_dir: Option<PathBuf>,
@@ -274,6 +278,7 @@ impl Default for Settings {
             update_dir: None,
             first_turn_after: rollout::FIRST_AFTER,
             update_starter: None,
+            app: None,
             moves_dir: None,
             move_timing: moves::MoveTiming::default(),
             known_dir: None,
@@ -434,6 +439,8 @@ pub struct FleetState {
     fleet_starts: Mutex<peers::Starts>,
     /// `pooltime fleet update`: the host's update and the nudge.
     pub remote_update: Arc<remote_update::RemoteUpdate>,
+    /// The phone app of this server's release.
+    pub app: Arc<app::AppFiles>,
     /// Which machine may go to the fleet's version now.
     rollout: Mutex<rollout::Rollout>,
     /// When this server process started.
@@ -627,6 +634,7 @@ impl FleetState {
             settings.update_starter.as_ref().map(|s| s.0.clone()),
             crate::version::Version::parse(env!("CARGO_PKG_VERSION")).expect("own version"),
         ));
+        let app = Arc::new(app::AppFiles::new(settings.app.clone()));
         if let Some(known) = settings.known_dir.as_deref().and_then(load_known) {
             registry.restore(known, Instant::now());
         }
@@ -641,6 +649,7 @@ impl FleetState {
             rollout: Mutex::new(rollout),
             started: Instant::now(),
             remote_update,
+            app,
             moves: Mutex::new(moves),
             update_policy: Mutex::new(update_policy),
             versions: Mutex::new(versions),
@@ -1639,6 +1648,13 @@ impl Hosted {
                         remote_update::RealStarter::capture(&crate::config::Paths::under(home))
                     })
                     .map(remote_update::StarterRef),
+                app: match app::AppSource::official(fleet_dir.join("app")) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        tracing::warn!("no app updates for phones: {e:#}");
+                        None
+                    }
+                },
                 moves_dir: Some(fleet_dir.to_path_buf()),
                 known_dir: Some(fleet_dir.to_path_buf()),
                 keys_home: fleet_dir.parent().map(Path::to_path_buf),

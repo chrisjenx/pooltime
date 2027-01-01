@@ -75,6 +75,24 @@ can find something:
   last daily compat run passed. If that newest one shows as cancelled, re-run it: an older commit's
   re-run can take its place in the queue.
 
+### Review and merge
+
+Every pull request gets a fresh reviewer (a new agent given the diff, not your conclusions), and a security review too
+where it touches sign-ins, permissions or starting sessions. (A release pull request: "macOS in CI" and "Releasing".)
+
+- **Start all reviews at once, beside CI, as soon as the finished work is pushed**: the code, security where needed,
+  and the pictures ("UI changes", step 4), each by an agent of its own.
+- **Wait for all of them, then push all fixes together** and mark the pull request ready (at once if there is nothing
+  to fix). Each push starts CI anew, over 20 minutes for code.
+- **Every push of fixes gets a second look, at only what changed since the last one**, beside the new CI run; for
+  security too where the fixes touch that. Now push again only for what must not be merged as it is: a bug, a
+  security or privacy problem, something untrue. The rest goes into an issue and holds nothing up.
+- **Merge as soon as checks and reviews are good** and the owner has looked where they must ("UI changes", step 5).
+  If only checks are left, a background command may wait and merge: only the reviewed commit
+  (`gh pr merge N --squash --match-head-commit <sha> --subject "<title> (#N)"`), and only when every expected check passed, none missing or
+  cancelled. Not GitHub's auto-merge: no check is required on `main`, so it wouldn't wait.
+- Take `main` in only for a conflict or a change yours depends on.
+
 ### Leak check (this repository is public)
 
 `.github/workflows/leak-check.yml` runs on every PR and push to main:
@@ -200,8 +218,8 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
     unit tests), never from a `bind("127.0.0.1:0")` that is closed: another test gets that one.
   - Wait for what happens, not for a time: a child that waits for a file the test writes, a poll
     until the state is there. Never assert that something took less than so many seconds.
-  - A test that needs a pipe to be seen closing runs in a process of its own
-    (`crate::test_support::alone`): on macOS another test's child can hold a copy of its end.
+  - A test that needs a pipe to be seen closing, or a port it closed to be free at once, runs in a
+    process of its own (`crate::test_support::alone`): another test's child can hold a copy of it.
   - No short marker (`xyz`, `r1`) in "does not contain" checks on text with random names or ids.
   - Many cases that mostly wait run at once.
 - Never modify the developer's real Claude Code profiles (`~/.claude`, `~/.claude.json`,
@@ -222,8 +240,8 @@ For anything the user sees: the terminal view, the phone app.
    screen), and show the owner pictures
    (in the session or the app; pictures with real data never go in this public repo). A new or clearly changed screen is not built before they approve it.
 3. **Render the built screens** from the real code, in the same states and sizes as the design.
-4. **A fresh reviewer judges the pictures before reading the code**: what is said twice, what is cut or misaligned,
-   what looks tappable but isn't, what is missing to decide, what is untrue, what the old screen did that is gone, and
+4. **A fresh reviewer, beside the one for the code, judges the pictures before reading any code**: what is said
+   twice, what is cut or misaligned, what looks tappable but isn't, what is missing to decide, what is untrue, what the old screen did that is gone, and
    where it differs from the approved design. For anything that moves, a recording of the main action.
 5. **The owner looks before a product or feature change merges.** Fixes that change no design don't need it. Label the
    pull request with the outcome: `ux:no-feedback` when they had nothing to say, `ux:feedback` when they did, and

@@ -294,7 +294,8 @@ fn a_yes_in_a_small_window_takes_all_of_it_seen() {
 fn what_it_cannot_show_is_left_out() {
     let mut l = shop(&["Q7"]);
     l["changes"] = json!({
-        "C1": {"what": {"kind": "stages", "before": [], "stages": []}, "at": NOW},
+        "C1": {"what": {"kind": "stages", "before": [], "stages": [
+            {"name": "live", "group": "done", "of tomorrow": 1}]}, "at": NOW},
         "C2": {"what": {"kind": "check", "name": "live", "does": "x", "script": "x"}, "at": NOW},
         "C3": {"what": {"kind": "of tomorrow"}, "at": NOW}});
     let mut p = open(&l, less(&["Q7"]).1, (104, 40));

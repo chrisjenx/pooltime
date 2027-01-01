@@ -11,6 +11,7 @@ mod support;
 
 mod accounts_transfer;
 mod analytics;
+mod ask_page;
 mod attach;
 mod claude_code;
 mod claude_code_connect;
@@ -26,6 +27,7 @@ mod count_tokens;
 mod dialog_hook;
 mod docs;
 mod fleet_agent;
+mod fleet_app;
 mod fleet_launcher;
 mod fleet_list_page;
 mod fleet_list_take_over;

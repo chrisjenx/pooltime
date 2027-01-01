@@ -33,9 +33,13 @@ impl Rig {
         let id = lists.make("claude", "acme/shop", "Shop", 1).unwrap().id;
         let propose = |head: &mut Head, l: &mut crate::fleet::list::Whole| {
             head.machine = Some("a1".into());
+            let stages: Vec<_> = (0..scripts.len())
+                .map(|i| json!({"name": format!("live{i}"), "group": "done"}))
+                .collect();
+            l.about.stages = serde_json::from_value(json!(stages)).unwrap();
             for (i, script) in scripts.iter().enumerate() {
                 let p = json!({"why": "x",
-                    "check": {"name": format!("site{i}"), "does": "Is it live?", "script": script}});
+                    "check": {"step": format!("live{i}"), "does": "Is it live?", "script": script}});
                 l.propose(serde_json::from_value(p).unwrap(), 1).unwrap();
             }
             Ok(())

@@ -161,7 +161,7 @@ async fn start(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<
     if open > 0 {
         anyhow::bail!(
             "nothing was changed: {open} proposals wait for your yes or no on the list's page. Answer them, \
-             then run the take-over again without --start: the stages may come only then"
+             then run the take-over again without --start: the scripts come only after your yes to the stages"
         );
     }
     println!(

@@ -10,6 +10,7 @@ mod pulls;
 mod reads;
 mod takeover;
 
+pub(super) use checks::runs_on;
 pub use heard::{Deed, Pressed, Speaker, Told};
 pub(super) use news::{assistants, at_work};
 pub use takeover::{TakenOver, Wish};

@@ -33,6 +33,8 @@ pub struct Layout {
     pub(super) after: Vec<Row>,
     /// What of a set-up's page is in view.
     pub(super) saw: Option<super::setup::Saw>,
+    /// A script has the whole window: how many of the rows are the script's.
+    pub(super) reads: Option<usize>,
     /// The open prompt, as it is among them.
     pub(super) prompt: Option<Drawn>,
     pub(super) now: Instant,
@@ -48,6 +50,9 @@ fn server_time(page: &Page, now_ms: u64) -> u64 {
 /// The page in a window of `area`.
 pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout> {
     let page = app.lists.page.as_ref()?;
+    if let Some(r) = &page.scripts.reader {
+        return Some(read_script(app, page, r, area, now, now_ms));
+    }
     let (width, height) = (area.width as usize, area.height as usize);
     let at = server_time(page, now_ms);
     if let Some(how) = page.setting_up() {
@@ -107,6 +112,7 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
         spots,
         shown,
         rows,
+        reads: None,
         after: Vec::new(),
         saw: None,
         prompt,
@@ -114,9 +120,77 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     })
 }
 
+/// All of a script, over the whole window: its rows as far as they were scrolled to.
+fn read_script(
+    app: &App,
+    page: &Page,
+    r: &super::script::Reader,
+    area: Rect,
+    now: Instant,
+    now_ms: u64,
+) -> Layout {
+    let (width, height) = (area.width as usize, area.height as usize);
+    page.view.size.set((area.width, area.height));
+    let title = vec![
+        Span::styled(
+            format!("The script for “{}”", super::super::model::plain(&r.step)),
+            Style::new()
+                .fg(Color::White)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        ),
+        Span::styled(format!(", {} lines", r.lines()), grey()),
+    ];
+    let mut lines = vec![rows::ends(title, Vec::new(), width), Line::default()];
+    let room = height.saturating_sub(4);
+    let at = server_time(page, now_ms);
+    let (all, its) = match &page.read {
+        Some(read) => {
+            Builder::new(app, page, read, (width, room, height), now, at).all_of_script(r)
+        }
+        None => (Vec::new(), 0),
+    };
+    let top = r.top.get().min(all.len().saturating_sub(room));
+    r.top.set(top);
+    let end = (top + room).min(all.len());
+    r.ends.set(end == all.len());
+    lines.extend(all[top..end].iter().cloned());
+    lines.resize(height.saturating_sub(2), Line::default());
+    let rest = its.saturating_sub(end);
+    let below = match rest {
+        0 if end < all.len() => "its end".to_owned(),
+        0 => String::new(),
+        1 => "1 more row".to_owned(),
+        n => format!("{n} more lines"),
+    };
+    lines.push(rows::rule(width, &below));
+    let said = page.note.as_ref();
+    let said = said.filter(|(_, at)| within(Some(*at), now, SAID_FOR));
+    lines.push(match said {
+        Some((text, _)) => Line::styled(format!("  {text}"), Style::new().fg(Color::White)),
+        None => super::script::reader_foot(r, width),
+    });
+    Layout {
+        lines,
+        cursor: None,
+        spots: vec![None; height],
+        shown: (top, end),
+        rows: Vec::new(),
+        reads: Some(its),
+        after: Vec::new(),
+        saw: None,
+        prompt: None,
+        now,
+    }
+}
+
 /// Draw it, and note what was in view.
 pub fn paint(frame: &mut Frame, app: &App, l: Layout) {
     let area = frame.area();
+    if let (Some(its), Some(page)) = (l.reads, &app.lists.page) {
+        super::script::was_in_view(page, l.shown, its);
+        app.ask_drew(None, l.now);
+        return frame.render_widget(Paragraph::new(l.lines), area);
+    }
     if let Some((line, col)) = l.cursor.filter(|(line, _)| *line < area.height as usize) {
         let x = (area.x + col as u16).min(area.right().saturating_sub(1));
         frame.set_cursor_position((x, area.y + line as u16));
@@ -232,6 +306,7 @@ pub(super) fn open_of(spot: &Spot) -> Option<super::Open> {
             Some(Question(k.clone()))
         }
         Spot::Choice(k, _) | Spot::Step(k, _) | Spot::Read(k, _) => Some(Question(k.clone())),
+        Spot::Script(n) | Spot::Wrote(n) | Spot::New(n) => Some(Question(Key::Change(*n))),
         Spot::Request(n) | Spot::Tell(n) | Spot::On(n, _) | Spot::Link(n, _) => Some(Request(*n)),
         Spot::Drop(n) | Spot::DropYes(n) | Spot::DropNo(n) => Some(Request(*n)),
         Spot::Decision(n) | Spot::Undo(n) | Spot::UndoYes(n) | Spot::UndoNo(n) => {
@@ -302,8 +377,16 @@ fn below(app: &App, page: &Page, rows: &[Row], (top, end): (usize, usize)) -> St
     if rest.iter().any(|r| r.spot == Some(Spot::Decides)) {
         out.push("what it decides".into());
     }
+    if rest.iter().any(|r| r.spot == Some(Spot::Ways)) {
+        out.push("how work gets done".into());
+    }
     if rest.iter().any(|r| r.part == Part::Decides) {
-        out.push("more of what it decides".into());
+        let ways = page.behind.as_ref().is_some_and(|b| b.ways);
+        let what = match ways {
+            true => "more steps",
+            false => "more of what it decides",
+        };
+        out.push(what.into());
     }
     if has(Fold::Sessions)
         || rest
@@ -447,8 +530,12 @@ impl Page {
             | Spot::Read(k, _)
             | Spot::Choice(k, _) => match k {
                 Key::Asked(n) => on(read.whole.questions.get(n)?.request?),
+                Key::Change(n) => named(&read.whole.changes.get(n)?.by.as_ref()?.id),
                 k => named(k.session()?),
             },
+            Spot::Script(n) | Spot::Wrote(n) | Spot::New(n) => {
+                named(&read.whole.changes.get(n)?.by.as_ref()?.id)
+            }
             Spot::On(_, id) | Spot::Session(id) => named(id),
             Spot::Request(n) | Spot::Tell(n) | Spot::Link(n, _) | Spot::Drop(n) => on(*n),
             _ => None,

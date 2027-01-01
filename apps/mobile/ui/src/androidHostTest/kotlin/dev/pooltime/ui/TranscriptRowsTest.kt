@@ -229,11 +229,13 @@ class TranscriptRowsTest {
 
     /** Taps the middle of [sub] in this text node (a link span inside it). */
     private fun SemanticsNodeInteraction.clickOnText(sub: String) {
-        val layouts = mutableListOf<TextLayoutResult>()
-        fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts)
-        val layout = layouts.first()
-        val at = layout.layoutInput.text.text.indexOf(sub)
-        assertTrue("'$sub' in ${layout.layoutInput.text.text}", at >= 0)
+        fun layout() = mutableListOf<TextLayoutResult>().also { fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(it) }.first()
+        val shown = layout().layoutInput.text.text
+        val at = shown.indexOf(sub)
+        assertTrue("'$sub' in $shown", at >= 0)
+        // A code block shows its text at once, and gets its links from another thread.
+        rule.waitUntil("a link on '$sub'", 10_000) { layout().layoutInput.text.hasLinkAnnotations(at, at + sub.length) }
+        val layout = layout()
         val box = layout.getBoundingBox(at + sub.length / 2)
         performTouchInput { click(box.center) }
         rule.waitForIdle()

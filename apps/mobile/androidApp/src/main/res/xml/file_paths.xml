@@ -4,4 +4,5 @@
     <cache-path name="shared" path="shared/" />
     <!-- The app's own update, for Android's installer. -->
     <cache-path name="updates" path="updates/" />
+    <cache-path name="updates-own" path="updates-own/" />
 </paths>
