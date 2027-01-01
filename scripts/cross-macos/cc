@@ -4,7 +4,9 @@ tests there (`.github/workflows/tests.yml`). Never used for a release: those are
 
 It is `zig cc`, which brings macOS's C headers and libSystem. Apple's frameworks are linked through
 stubs made here: a stub holds only the framework's name, so the program loads the real one on the
-Mac and looks its symbols up there. A symbol that doesn't exist stops the program as it starts.
+Mac and looks its symbols up there. So linking here never fails for a missing system function: a
+program that calls one crashes at the call, or, if no test calls it, only the macOS job on main,
+which links on a Mac, says so.
 
 Called `c++`, it compiles C++."""
 

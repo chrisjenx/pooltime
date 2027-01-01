@@ -69,7 +69,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ env.ROOT }}
-          shared-key: tests-${{ inputs.macos && 'macos' || 'linux' }}
+          # With the compiler for the C code, whose output is in the cache.
+          shared-key: tests-${{ inputs.macos && format('macos-{0}', hashFiles('scripts/cross-macos/*')) || 'linux' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
         with:
