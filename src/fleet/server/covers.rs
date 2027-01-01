@@ -55,6 +55,19 @@ pub fn read_in_text(s: &SessionInfo) -> bool {
         && matches!(kind(s), Some(Wait::Text(_)))
 }
 
+/// Whether `s` waits for something that only its owner can settle. A question in its text isn't that for
+/// an assistant that looks after it: that one answers it, or asks it itself.
+pub fn only_for_owner(s: &SessionInfo) -> bool {
+    let asks = asks(s) && s.with.is_none() && !read_in_text(s);
+    let board = s.board.as_ref().is_some_and(|b| b.live && b.waiting > 0);
+    asks || board || s.needs_you.as_ref().is_some_and(|f| !f.ended)
+}
+
+/// Whether the assistant that looks after `s` is to answer what it asks ([`only_for_owner`]).
+pub fn for_assistant(s: &SessionInfo) -> bool {
+    s.alerts_with.is_some() && asks(s) && read_in_text(s)
+}
+
 /// The id of the dialog `s` waits at, by its transcript or by the hook that waits beside it. `None`
 /// while another one may be the one it shows: several are open, or the two name different ones (the
 /// transcript's may be of an older look).

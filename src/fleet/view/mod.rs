@@ -55,6 +55,7 @@ use crossterm::terminal::{
 use crossterm::{cursor, execute};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use serde::Deserialize;
 
 use self::app::{Action, App};
 use self::client::{Client, ViewConfig};
@@ -62,6 +63,7 @@ use self::model::RowId;
 use self::upgrade::{Newer, Tasks};
 use crate::config::Paths;
 use crate::fleet::agent::AgentConfig;
+use crate::fleet::list::levels::Area;
 use crate::fleet::proto::{CommandResult, FleetSession, MachineInfo};
 use crate::fleet::route;
 use crate::util::now_ms;
@@ -152,6 +154,8 @@ enum Msg {
         ask: page::PressAsk,
         got: anyhow::Result<u64>,
     },
+    /// What they set was not taken; `area`: whose level it was.
+    ListNotSet { area: Option<Area>, why: String },
     /// What came of the owner's word to the page of a set-up.
     SetupTold {
         list: String,
@@ -646,7 +650,10 @@ fn ui_turns(
                 io::stdout().write_all(relay::SYNC_BEGIN)?;
                 execute!(io::stdout(), Clear(ClearType::All))?;
             }
-            let size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
+            let mut size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
+            if app.land(now) {
+                size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
+            }
             paint_links(&hit.links)?;
             app.reading.drawn(&hit.news, Instant::now());
             app.page_shown(Instant::now());
@@ -715,7 +722,10 @@ fn ui_turns(
         if let Some((session_id, id)) = app.ask_wanted(now) {
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
-                let got = c.prompts(&session_id).await.map_err(|e| refusal(&e));
+                let got = c
+                    .prompts(&session_id)
+                    .await
+                    .map_err(|e| route::in_words(&e));
                 let _ = tx.send(Msg::PromptRead { id, got });
             });
         }
@@ -724,7 +734,9 @@ fn ui_turns(
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
                 let got = c.peek(&session, Some(0)).await;
-                let got = got.map(|(_, p)| Box::new(p)).map_err(|e| refusal(&e));
+                let got = got
+                    .map(|(_, p)| Box::new(p))
+                    .map_err(|e| route::in_words(&e));
                 let _ = tx.send(Msg::DialogRead {
                     session,
                     dialog,
@@ -849,7 +861,10 @@ fn ui_turns(
                     let r = c.session_action(&s.info.session_id, "respawn").await;
                     let (text, error) = match r {
                         Ok((_, r)) => (format!("{name}: {}", model::respawn_words(&r)), false),
-                        Err(e) => (format!("can't respawn {name}: {}", refusal(&e)), true),
+                        Err(e) => (
+                            format!("can't respawn {name}: {}", route::in_words(&e)),
+                            true,
+                        ),
                     };
                     let open = None;
                     let _ = tx.send(Msg::Done { text, error, open });
@@ -873,7 +888,7 @@ fn ui_turns(
                             open: None,
                         },
                         Err(e) => Msg::Done {
-                            text: format!("can't move {name}: {}", refusal(&e)),
+                            text: format!("can't move {name}: {}", route::in_words(&e)),
                             error: true,
                             open: None,
                         },
@@ -892,7 +907,10 @@ fn ui_turns(
                             open: None,
                         },
                         Err(e) => Msg::Done {
-                            text: format!("can't abort the move of {name}: {}", refusal(&e)),
+                            text: format!(
+                                "can't abort the move of {name}: {}",
+                                route::in_words(&e)
+                            ),
                             error: true,
                             open: None,
                         },
@@ -947,7 +965,9 @@ fn ui_turns(
                 let (c, tx) = (client.clone(), tx.clone());
                 answers.push(rt.spawn(async move {
                     let got = c.list_drop(&list, request).await;
-                    let why = got.err().map(|e| format!("Not dropped: {}.", refusal(&e)));
+                    let why = got
+                        .err()
+                        .map(|e| format!("Not dropped: {}.", route::in_words(&e)));
                     let _ = tx.send(Msg::ListTold(why));
                 }));
             }
@@ -959,9 +979,16 @@ fn ui_turns(
             }) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 answers.push(rt.spawn(async move {
+                    let area = Area::deserialize(&body["area"]).ok();
+                    let area = area.filter(|_| what == "levels");
                     let got = c.list_change(&list, &what, body).await;
-                    let why = got.err().map(|e| format!("{not}: {}.", refusal(&e)));
-                    let _ = tx.send(Msg::ListTold(why));
+                    let _ = tx.send(match got {
+                        Ok(_) => Msg::ListTold(None),
+                        Err(e) => {
+                            let why = format!("{not}: {}.", route::in_words(&e));
+                            Msg::ListNotSet { area, why }
+                        }
+                    });
                 }));
             }
             Action::Page(page::Do::Setup { list, ask }) => {
@@ -1148,7 +1175,7 @@ fn send_dismissal(
         let error = match c.dismiss_flag(&session_id, since).await {
             Ok((_, r)) if r.ok => None,
             Ok((m, r)) => Some(r.error.unwrap_or_else(|| format!("{m} refused it"))),
-            Err(e) => Some(format!("{e:#}")),
+            Err(e) => Some(route::in_words(&e)),
         };
         let _ = tx.send(Msg::Dismissed {
             session_id,
@@ -1232,7 +1259,7 @@ fn send_left(rt: &Tasks, client: &Client, left: page::Left) -> tokio::task::Join
     let c = client.clone();
     rt.spawn(async move {
         if let Err(e) = c.list_left(&left).await {
-            relay::debug_log(&format!("a list's page was left: {}", refusal(&e)));
+            relay::debug_log(&format!("a list's page was left: {e:#}"));
         }
     })
 }
@@ -1365,7 +1392,7 @@ fn finished(
             open: None,
         },
         Err(e) => Msg::Done {
-            text: format!("could not {what}: {e:#}"),
+            text: format!("could not {what}: {}", route::in_words(&e)),
             error: true,
             open: None,
         },
@@ -1392,8 +1419,8 @@ fn reply_end(name: &str, r: anyhow::Result<(String, CommandResult)>) -> replies:
             e if [REPLY_UNSURE, INTERRUPTED].iter().any(|w| e.contains(w)) => maybe(e),
             e => no(e),
         },
-        Err(e) if may_have_arrived(&e) => maybe(&refusal(&e)),
-        Err(e) => no(&refusal(&e)),
+        Err(e) if may_have_arrived(&e) => maybe(&route::in_words(&e)),
+        Err(e) => no(&route::in_words(&e)),
     }
 }
 
@@ -1405,11 +1432,6 @@ fn may_have_arrived(e: &anyhow::Error) -> bool {
     // An answer that can't be read is one.
     route::transport(e).any(|e| !e.is_connect() && !e.is_builder())
         || e.chain().any(|c| c.is::<serde_json::Error>())
-}
-
-/// What the server said when it refused, else the error.
-fn refusal(e: &anyhow::Error) -> String {
-    crate::fleet::retry::refused(e).map_or_else(|| format!("{e:#}"), |r| r.message.clone())
 }
 
 /// Send one session change; a refusal puts the session back as the fleet has it. Success is
@@ -1565,6 +1587,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
             Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got, now),
             Msg::ListTold(why) => app.page_told(why, now),
             Msg::ListPressed { ask, got } => app.pressed(&ask, got, now),
+            Msg::ListNotSet { area, why } => app.not_set(area, why, now),
             Msg::SetupTold { list, ask, got } => app.setup_told(&list, &ask, got, now),
             Msg::Start(came) => app.start_came(came, now),
             Msg::Web(ask_page::Tell::Trouble(text)) => app.set_status(text, true, now),

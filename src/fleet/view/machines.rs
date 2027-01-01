@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use super::app::App;
 use super::model::{age, pad, state_group, truncate, Group};
@@ -392,10 +393,10 @@ fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line
             .pooltime_version
             .as_ref()
             .map_or("this pooltime".to_owned(), |v| format!("pooltime {v}"));
-        return vec![Line::styled(
-            format!("{INDENT}what uses it is not reported by {by}: update this machine"),
-            grey(),
-        )];
+        let mut out = Vec::new();
+        let text = format!("what uses it is not reported by {by}: update this machine");
+        wrapped(&text, INDENT, grey(), width, &mut out);
+        return out;
     };
     if u.secs == 0 {
         return vec![Line::styled(
@@ -416,14 +417,27 @@ fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line
     if busy && !projects.is_empty() {
         let mut projects: Vec<_> = projects.into_iter().collect();
         projects.sort_by_key(|(_, (c, m))| (-tenths(*c), std::cmp::Reverse(m >> 27)));
-        let text: Vec<String> = projects
-            .iter()
-            .map(|(p, (c, m))| format!("{p} {} {}", cores_text(*c), human_bytes(*m, true)))
-            .collect();
-        out.push(Line::from(vec![
-            Span::styled(format!("{INDENT}by project  "), dark()),
-            Span::styled(text.join(" · "), grey()),
-        ]));
+        let mut lead = format!("{INDENT}by project  ");
+        let room = width.saturating_sub(lead.width());
+        // A project's numbers stay beside it, whole.
+        let text = projects.iter().map(|(p, (c, m))| {
+            let uses = format!(" {} {}", cores_text(*c), human_bytes(*m, true));
+            format!("{}{uses}", truncate(p, room.saturating_sub(uses.width())))
+        });
+        let mut lines: Vec<String> = Vec::new();
+        for t in text {
+            match lines.last_mut() {
+                Some(l) if l.width() + 3 + t.width() <= room => l.push_str(&format!(" · {t}")),
+                _ => lines.push(t),
+            }
+        }
+        for l in lines {
+            let blank = " ".repeat(lead.width());
+            out.push(Line::from(vec![
+                Span::styled(std::mem::replace(&mut lead, blank), dark()),
+                Span::styled(truncate(&l, room), grey()),
+            ]));
+        }
     }
     let mut rows = usage_rows(app, m, s.mem && !s.cpu);
     let mut calm_room = CALM_ROWS;
@@ -642,7 +656,7 @@ fn failed_lines(p: &UpdateProblem, local: bool, width: usize, out: &mut Vec<Line
     out.push(Line::styled(format!("{INDENT}{next}"), grey()));
 }
 
-/// ` · update to 1.84.0 on its way`, or what keeps it from coming, and whether that needs a look.
+/// `update to 1.84.0 on its way`, or what keeps it from coming, and whether that needs a look.
 fn update_text(u: &MachineUpdate) -> Option<(String, bool)> {
     if !u.auto_update {
         return None;
@@ -799,10 +813,14 @@ pub(super) fn restart_banner(app: &App, m: &MachineInfo, width: usize) -> Option
         1 => "1 session".to_owned(),
         n => format!("{n} sessions"),
     };
-    Some(format!(
-        "{}: {n} did not resume · ctrl+s to see the machines",
-        m.name
-    ))
+    // The list by folder comes before the machines.
+    let keys = match app.mode {
+        super::model::ViewMode::State => "ctrl+s twice",
+        _ => "ctrl+s",
+    };
+    let line = format!("{}: {n} did not resume · {keys}", m.name);
+    let all = format!("{line} to see the machines");
+    Some(if all.width() <= width { all } else { line })
 }
 
 /// `lost`: what is said once for the whole fleet, under the first machine it is about.
@@ -866,15 +884,23 @@ fn one_machine(
         spans.push(Span::raw(format!(" ({}%)", percent(share))));
     }
     // Only an update that is on its way or needs a look.
-    if let Some(p) = failed {
-        spans.push(Span::styled(format!(" · {}", failed_words(p)), amber));
+    let update = if let Some(p) = failed {
+        Some((failed_words(p), amber))
     } else if let Some(p) = problem.filter(|p| p.waiting.contains(&m.name)) {
-        spans.push(Span::styled(
-            format!(" · waits for {} to update", p.machine),
-            grey(),
-        ));
-    } else if let Some((text, look)) = m.update.as_ref().and_then(update_text) {
-        spans.push(Span::styled(format!(" · {text}"), amber_if(look)));
+        Some((format!("waits for {} to update", p.machine), grey()))
+    } else {
+        let text = m.update.as_ref().and_then(update_text);
+        text.map(|(text, look)| (text, amber_if(look)))
+    };
+    // Under the machine where its line has no room for all of it.
+    let mut under = None;
+    if let Some((text, style)) = update {
+        let used: usize = spans.iter().map(Span::width).sum();
+        if used + 3 + text.width() <= width {
+            spans.push(Span::styled(format!(" · {text}"), style));
+        } else {
+            under = Some((text, style));
+        }
     }
     let versions: Vec<String> = [
         m.cc_version.as_ref().map(|v| format!("Claude Code {v}")),
@@ -893,6 +919,9 @@ fn one_machine(
         spans.push(Span::styled(text, dark()));
     }
     out.push(Line::from(spans));
+    if let Some((text, style)) = under {
+        wrapped(&text, INDENT, style, width, out);
+    }
     if let Some(p) = failed {
         failed_lines(p, local, width, out);
     }
@@ -943,8 +972,8 @@ fn housekeeping(
         let total: u64 = r.worktrees.iter().filter_map(|w| w.bytes).sum();
         let removable: Vec<_> = r.worktrees.iter().filter(|w| w.removable).collect();
         let mut text = format!(
-            "{INDENT}{} worktrees ({})",
-            r.worktrees.len(),
+            "{} ({})",
+            counted(r.worktrees.len(), "worktree"),
             human_bytes(total, true)
         );
         if !removable.is_empty() {
@@ -961,7 +990,7 @@ fn housekeeping(
         if dirty > 0 {
             text.push_str(&format!(" · {dirty} with unsaved work"));
         }
-        out.push(Line::styled(text, grey()));
+        wrapped(&text, INDENT, grey(), width, out);
     }
     // Shells open on this machine through the fleet server, from whom and for how long.
     for sh in app.snap.ssh_sessions.iter().filter(|s| s.machine == m.name) {
@@ -1164,14 +1193,15 @@ fn share_lines(
     let role = if sh.seed { "seed" } else { "shared" };
     let (mut text, place) = if sh.server {
         let text = format!(
-            "claude files {role} via the fleet server · {} files",
-            sh.files
+            "claude files {role} via the fleet server · {}",
+            counted(sh.files as usize, "file")
         );
         (text, "on the server")
     } else {
         let text = format!(
-            "claude files {role} via {} · {} folders linked",
-            sh.dir, sh.linked
+            "claude files {role} via {} · {} linked",
+            sh.dir,
+            counted(sh.linked as usize, "folder")
         );
         (text, "in the share")
     };
@@ -1181,7 +1211,7 @@ fn share_lines(
         n => text.push_str(&format!(" · {n} conflicts kept {place}")),
     }
     let look = amber_if(!sh.conflicts.is_empty());
-    out.push(Line::styled(format!("{INDENT}{text}"), look));
+    wrapped(&text, INDENT, look, width, out);
     let under = format!("{INDENT}  ");
     // Agents write the command as for a machine that takes shells.
     let ssh = format!(": pooltime ssh {name} -- ");
@@ -1193,6 +1223,11 @@ fn share_lines(
         let more = sh.problems.len() - PROBLEMS_SHOWN;
         out.push(Line::styled(format!("{under}+ {more} more"), grey()));
     }
+}
+
+/// `1 file`, `2 files`.
+fn counted(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 /// `what is wrong · what to do`, as agents write a problem.

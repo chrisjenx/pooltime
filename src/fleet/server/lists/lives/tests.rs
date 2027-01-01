@@ -36,6 +36,15 @@ fn what_a_session_is_at() {
     let long = 3 * 60 * MIN;
     let still = |why| Life::Still(why, Some(NOW - long));
     let waits = |what: &str| Life::Waits(Some(what.into()), None);
+    // As its machine sends it: without any time.
+    let in_text = || {
+        session(|s| {
+            s.info.state = SessionState::Blocked;
+            s.info.needs = Some("Shall I do the footer too?".into());
+            s.info.status = None;
+            s.info.alerts_with = Some(Default::default());
+        })
+    };
     let cases = [
         (
             "active",
@@ -98,6 +107,17 @@ fn what_a_session_is_at() {
             Life::Asks,
         ),
         (
+            "asks in its text, and no assistant looks after it",
+            FleetSession {
+                info: SessionInfo {
+                    alerts_with: None,
+                    ..in_text().info
+                },
+                ..in_text()
+            },
+            Life::Asks,
+        ),
+        (
             "another asks for it",
             session(|s| {
                 s.info.state = SessionState::Blocked;
@@ -153,6 +173,98 @@ fn what_a_session_is_at() {
         ("an older agent", session(|_| {}), Life::Works),
     ];
     for (name, s, want) in cases {
-        assert_eq!(life(&s, NOW), want, "{name}");
+        assert_eq!(life(&s, None, NOW), want, "{name}");
     }
+    for (since, want) in [
+        (None, waits("an answer from the assistant")),
+        (Some(NOW - 19 * MIN), waits("an answer from the assistant")),
+        (
+            Some(NOW - 20 * MIN),
+            Life::Still(Why::Idle, Some(NOW - 20 * MIN)),
+        ),
+    ] {
+        assert_eq!(life(&in_text(), since, NOW), want, "{since:?}");
+    }
+}
+
+/// With what a machine really sends of a session that ended its turn with a question: no time at all.
+#[test]
+fn a_question_that_its_assistant_leaves_is_stuck_in_the_end() {
+    use crate::fleet::list::state::State;
+    use crate::fleet::proto::{AlertsWith, MachineReport};
+    use crate::fleet::server::{auth::FleetAuth, Settings};
+    let dir = tempfile::tempdir().unwrap();
+    let report = || MachineReport {
+        machine: "mini".into(),
+        sessions: vec![SessionInfo {
+            session_id: "s1".into(),
+            profile: Some("p".into()),
+            project: "o/shop".into(),
+            state: SessionState::Blocked,
+            needs: Some("Shall I do the footer too?".into()),
+            ..SessionInfo::default()
+        }],
+        ..MachineReport::default()
+    };
+    let server = || {
+        let auth = FleetAuth::open(&dir.path().join("fleet.db")).unwrap();
+        let state = FleetState::new(auth, Settings::default());
+        let mut reg = state.registry();
+        reg.report("mini", report(), Instant::now());
+        let alerts = HashMap::from([("s1".to_owned(), AlertsWith::default())]);
+        reg.set_alerts(alerts, HashSet::new(), |_| true);
+        drop(reg);
+        state
+    };
+    let head = Head {
+        id: "l".into(),
+        profile: "p".into(),
+        project: "o/shop".into(),
+        machine: None,
+        rev: 1,
+        made_at: 1,
+    };
+    let list: Whole = {
+        let r = serde_json::json!({"title": "a", "words": "b", "asked_at": 1, "begun_at": 1,
+            "who": [{"id": "s1", "name": "s1"}]});
+        let mut l = Whole::default();
+        l.requests.insert(1, serde_json::from_value(r).unwrap());
+        l
+    };
+    let at = |state: &FleetState, told: Option<u64>, now: u64| {
+        let told = told.map(|at| {
+            let (which, times) = (String::new(), 1);
+            ("waits:s1".to_owned(), Told { which, at, times })
+        });
+        let known = Known {
+            told: told.into_iter().collect(),
+            last_on: HashMap::new(),
+        };
+        let snap = state.registry().snapshot(Instant::now());
+        let all = standing(state, &snap, &head, &list, &known, now, false);
+        assert!(all.open.is_empty(), "it is not for the user to answer");
+        all.states[&1].state
+    };
+    let state = server();
+    let now = crate::util::now_ms();
+    assert_eq!(at(&state, None, now), Some(State::Waiting));
+    // The same question, reported again and again.
+    state.registry().report("mini", report(), Instant::now());
+    assert_eq!(at(&state, None, now + 19 * MIN), Some(State::Waiting));
+    assert_eq!(at(&state, None, now + 21 * MIN), Some(State::Stuck));
+    // Another question than the one it was told of before.
+    let idle = || {
+        let mut r = report();
+        r.sessions[0].state = SessionState::Working;
+        r
+    };
+    state.registry().report("mini", idle(), Instant::now());
+    state.registry().report("mini", report(), Instant::now());
+    let before = Some(now - 90 * MIN);
+    assert_eq!(at(&state, before, now), Some(State::Waiting));
+    // A server that just started knows when the assistant was told.
+    drop(state);
+    let state = server();
+    assert_eq!(at(&state, None, now + 2 * MIN), Some(State::Waiting));
+    assert_eq!(at(&state, Some(now - 21 * MIN), now), Some(State::Stuck));
 }

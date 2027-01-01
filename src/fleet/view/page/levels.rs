@@ -232,6 +232,7 @@ impl Page {
             open: self.open.take(),
             at: std::mem::replace(&mut self.at, first),
             top: self.view.top.replace(0),
+            trail: self.view.trail.take(),
         });
         (self.undoing, self.dropping) = (None, None);
         self.view.anchor.replace(None);
@@ -261,6 +262,7 @@ impl Page {
             at => at,
         };
         self.view.top.set(b.top);
+        self.view.trail.replace(b.trail);
         self.view.anchor.replace(None);
     }
 

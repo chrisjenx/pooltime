@@ -216,6 +216,10 @@ pub fn paint(frame: &mut Frame, app: &App, l: Layout) {
         }
         if let Some(i) = spots.iter().position(|(s, _)| *s == page.at) {
             page.view.index.set(i);
+            let (before, after) = (&spots[..i], &spots[i + 1..]);
+            let near = after.iter().chain(before.iter().rev()).map(|(s, _)| s);
+            let near = near.filter(|s| s.is_row()).cloned().collect();
+            page.view.trail.replace(near);
         }
         page.view.spots.replace(spots);
         levels::was_read(page, &l.rows, l.shown);

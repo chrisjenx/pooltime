@@ -13,8 +13,8 @@ use super::super::ui::input_room;
 use super::levels::SAYS;
 use super::rows::{first_of_more, Builder, NoTurn};
 use super::{
-    asked, attach, data, layout, pictures, Asks, Behind, Digit, Do, Fold, HeldState, Key, Open,
-    Page, Read, Said, Spot, Stroke, TOO_SOON,
+    asked, attach, data, pictures, Asks, Behind, Digit, Do, Fold, HeldState, Key, Open, Page, Read,
+    Said, Spot, Stroke, TOO_SOON,
 };
 use crate::fleet::list::levels::{Area, Level};
 use crate::fleet::list::state::State;
@@ -760,6 +760,9 @@ impl Page {
     /// Finding ends where it began.
     pub(super) fn found_nothing(&mut self) {
         self.find = None;
+        self.view
+            .trail
+            .replace(std::mem::take(&mut self.found_trail));
         let from = std::mem::replace(&mut self.found_from, Spot::Nowhere);
         // What it was in may be over, or closed.
         self.at = self.still(from);
@@ -1036,6 +1039,7 @@ impl App {
                         p.leave_behind();
                         p.find = Some(Input::default());
                         p.found_from = std::mem::replace(&mut p.at, Spot::Nowhere);
+                        p.found_trail = p.view.trail.take();
                     }
                 }
             }
@@ -1212,8 +1216,7 @@ impl App {
         match p.open.take() {
             Some(Open::Question(k)) => p.at = Spot::Question(k),
             Some(Open::Request(n)) => {
-                p.at = Spot::Request(n);
-                self.land(true, now);
+                (p.at, p.follow) = (Spot::Request(n), true);
             }
             Some(Open::Decision(n)) => {
                 p.at = Spot::Decision(n);
@@ -1236,43 +1239,58 @@ impl App {
         Action::None
     }
 
-    /// The request that the cursor is on may have no row of its own: it was found, stands with its question
-    /// now, or is over. Then the cursor goes to what stands for it, with `follow`, or stays at its height.
-    pub(super) fn land(&mut self, follow: bool, now: Instant) {
-        let Some(p) = &self.lists.page else { return };
-        let Spot::Request(n) = p.at else { return };
-        if p.open.is_some() || p.find.is_some() || p.behind.is_some() {
-            return;
+    /// After each frame: a cursor whose row isn't on the page any more goes on to one that is, so that `enter`
+    /// never does what the screen doesn't show. Whether it went. A question's row leaves by its own rule
+    /// ([`Page::step`]).
+    pub(in crate::fleet::view) fn land(&mut self, now: Instant) -> bool {
+        let Some(p) = &mut self.lists.page else {
+            return false;
+        };
+        let follow = std::mem::take(&mut p.follow);
+        let asks = matches!(p.at, Spot::Question(_));
+        let other = p.find.is_some() || p.scripts.reader.is_some() || p.setting_up().is_some();
+        if p.at == Spot::Nowhere || asks || other || p.read.is_none() {
+            return false;
         }
-        let Some(read) = &p.read else { return };
-        let (width, height) = p.view.size.get();
-        let (top, anchor) = (p.view.top.get(), p.view.anchor.take());
-        let marks = (p.view.jumped.get(), p.view.unfolds.get());
-        let area = ratatui::layout::Rect::new(0, 0, width, height.max(1000));
-        let all = layout(self, area, now, now_ms());
-        let mut all: Vec<Spot> =
-            all.map_or(Vec::new(), |l| l.spots.into_iter().flatten().collect());
-        all.dedup();
-        p.view.size.set((width, height));
-        p.view.top.set(top);
-        p.view.anchor.replace(anchor);
-        p.view.jumped.set(marks.0);
-        p.view.unfolds.set(marks.1);
-        if all.contains(&p.at) {
-            return;
+        let spots = p.view.spots.borrow();
+        let there = |s: &Spot| spots.iter().any(|(x, _)| x == s);
+        if spots.is_empty() || there(&p.at) {
+            return false;
         }
-        let asks = data::states(self, read, now_ms()).remove(&n);
-        let asks = asks.map(|s| s.asks).unwrap_or_default();
-        let question = p.rows.iter().find(|r| asks.contains(&data::called(&r.key)));
-        let question = question.map(|r| Spot::Question(r.key.clone()));
+        // Of what is still there, it stays in that.
+        let own = p.at.row().filter(|s| there(s));
+        let next = own.or_else(|| p.view.trail.borrow().iter().find(|s| there(s)).cloned());
+        let first = || (spots.iter().map(|(s, _)| s)).find(|s| s.is_row()).cloned();
+        let to = next.or_else(first).unwrap_or(Spot::Nowhere);
+        drop(spots);
+        let became = match p.at {
+            Spot::Request(n) if follow => self.became(n, now),
+            _ => None,
+        };
+        let p = self.page();
+        let became = became.filter(|s| p.view.spots.borrow().iter().any(|(x, _)| x == s));
+        let was = p.on_request();
+        p.at = became.unwrap_or(to);
+        if p.on_request() != was {
+            // A `1` from just now was for the row that left.
+            p.other = Some(now);
+        }
+        true
+    }
+
+    /// What stands for request `n` where it has no row of its own: its question, or what is finished.
+    fn became(&self, n: u64, now: Instant) -> Option<Spot> {
+        let p = self.lists.page.as_ref()?;
+        let read = p.read.as_ref()?;
+        let asks = data::states(self, read, now_ms()).remove(&n)?.asks;
+        let question = (p.rows.iter()).find(|r| asks.contains(&data::called(&r.key)));
+        if let Some(r) = question {
+            return Some(Spot::Question(r.key.clone()));
+        }
         let mut builder = Builder::new(self, p, read, (0, 0, 0), now, now_ms());
         builder.counts();
-        let finished =
-            (builder.finished_since().contains(&n)).then_some(Spot::Fold(Fold::Finished));
-        let to = question.or(finished).filter(|s| follow && all.contains(s));
-        let last = all.len().saturating_sub(1);
-        let to = to.or_else(|| all.get(p.view.index.get().min(last)).cloned());
-        self.page().at = to.unwrap_or(Spot::Nowhere);
+        let finished = builder.finished_since().contains(&n);
+        finished.then_some(Spot::Fold(Fold::Finished))
     }
 
     fn page_enter(&mut self, now: Instant) -> Action {
@@ -1565,7 +1583,7 @@ impl App {
                     Some(action) => return action,
                     None => {
                         self.enter_request(n);
-                        self.land(true, now);
+                        self.page().follow = true;
                     }
                 }
             }
@@ -1603,9 +1621,8 @@ impl App {
                     return Action::None;
                 }
                 (p.dropping, p.open) = (None, None);
-                p.at = Spot::Request(n);
+                (p.at, p.follow) = (Spot::Request(n), true);
                 let list = p.list.clone();
-                self.land(true, now);
                 return Action::Page(Do::Drop { list, request: n });
             }
             Spot::DropNo(n) => {

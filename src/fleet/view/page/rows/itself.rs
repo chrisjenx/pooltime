@@ -73,11 +73,11 @@ enum Is {
 }
 
 /// How `s` is; `asked`: a question on the list is about what it works on.
-fn is(s: &FleetSession, asked: bool) -> Is {
+fn is(read: &data::Read, s: &FleetSession, asked: bool) -> Is {
     if s.offline_since.is_some() {
         return Is::Offline;
     }
-    if data::asks(s) {
+    if data::asks(Some(read), s) {
         return Is::Asks;
     }
     match work_group(&s.info) {
@@ -670,7 +670,11 @@ impl<'a> Builder<'a> {
     fn is(&self, s: &FleetSession) -> Is {
         let l = &self.read.whole;
         let asked = |n: u64| l.asked_about(n).iter().any(|(_, q)| q.open());
-        is(s, data::works_on(self.read, s).is_some_and(asked))
+        is(
+            self.read,
+            s,
+            data::works_on(self.read, s).is_some_and(asked),
+        )
     }
 
     /// The first of its sessions, as they stand there.

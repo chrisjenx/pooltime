@@ -213,7 +213,9 @@ fn more_of_what_it_decided_leaves_the_cursor_on_the_first_of_it() {
     at(&mut p, Spot::Fold(Fold::More(Area::Merge)));
     p.key(KeyCode::Enter);
     assert_eq!(p.page().at, Spot::Decision(4));
-    p.has("❯");
+    let screen = p.screen();
+    let row = screen.lines().find(|l| l.contains("Merged #240"));
+    assert!(row.is_some_and(|l| l.contains('❯')), "{screen}");
 }
 
 /// The server keeps what is so already without a word.
@@ -255,6 +257,13 @@ fn two_areas_are_set_one_after_the_other() {
     }
     assert_eq!(set(&mut p, Area::Merge), Action::None);
     p.has("is still on its way");
+    // One that is refused, or anything else that fails, says nothing of the others.
+    let now = p.now;
+    p.app
+        .not_set(Some(Area::Release), "Not changed: no.".into(), now);
+    p.app.page_told(Some("Not dropped: no.".into()), now);
+    let left: Vec<Area> = p.page().setting.keys().copied().collect();
+    assert_eq!(left, [Area::Merge]);
     let all = json!({"area": "merge", "from": "some", "to": "all", "at": NOW, "by": "owner"});
     l["about"]["moves"].as_array_mut().unwrap().push(all);
     l["rev"] = json!(6);

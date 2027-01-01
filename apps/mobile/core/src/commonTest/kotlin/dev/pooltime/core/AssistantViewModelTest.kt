@@ -5,6 +5,8 @@ import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.lists.ListAnswers
 import dev.pooltime.core.lists.Lists
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.proto.AlertsWith
+import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.ProfileInfo
 import dev.pooltime.core.proto.ServerCapability
@@ -246,6 +248,19 @@ class AssistantViewModelTest {
         assertFalse(vm.pick(vm.option(1)))
         settled()
         assertTrue(vm.pick(vm.option(1)))
+    }
+
+    /** What the alert counts beside the list's questions: each of its sessions that waits, the longest first. */
+    @Test
+    fun whatItsSessionsWaitForIsThereToo() = runTest {
+        val f = Fleet(this)
+        fun session(id: String, since: Long, list: String = "shop", waits: Boolean = true) =
+            FleetSession(machine = "box", sessionId = id, alertsWith = AlertsWith(list, "$list-1", waits, since))
+        f.state.value = f.state.value.let { s ->
+            s.copy(snapshot = s.snapshot!!.copy(sessions = listOf(session("late", 9), session("first", 3), session("shop-1", 1), session("works", 2, waits = false), session("other", 2, "blog"), FleetSession(machine = "box", sessionId = "own"))))
+        }
+        assertEquals(listOf("first", "late"), f.screen("shop-1").ui.value.others.map { it.sessionId })
+        assertEquals(listOf("other"), f.screen("blog-1").ui.value.others.map { it.sessionId })
     }
 
     /** The app was ended, and starts where there is no connection. */

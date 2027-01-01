@@ -219,6 +219,46 @@ pub enum Spot {
     Turn,
 }
 
+impl Spot {
+    /// The row that a line in something open belongs to.
+    fn row(&self) -> Option<Spot> {
+        use Spot::*;
+        Some(match self {
+            Back(n) => Question(Key::Change(*n)),
+            On(n, _) | Link(n, _) | Tell(n) | Drop(n) | DropYes(n) | DropNo(n) => Request(*n),
+            Fine(n) | Missing(n) => Request(*n),
+            Undo(n) | UndoYes(n) | UndoNo(n) | Again(n, _) => Decision(*n),
+            ReadWay(s) | EndWay(s) => Way(s.clone()),
+            EndRule(n) => Rule(*n),
+            Level(a, _) | HowTo(a) => Area(*a),
+            _ => match draw::open_of(self)? {
+                Open::Question(k) => Question(k),
+                _ => return None,
+            },
+        })
+    }
+
+    /// Whether it is the row of something, on which `enter` only opens, folds or leads on.
+    fn is_row(&self) -> bool {
+        use Spot::*;
+        matches!(
+            self,
+            Question(_)
+                | Request(_)
+                | Fold(_)
+                | Decision(_)
+                | Message(_)
+                | Session(_)
+                | Assistant
+                | Area(_)
+                | Rule(_)
+                | Way(_)
+                | Steps
+                | Turn
+        )
+    }
+}
+
 /// The one thing that is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Open {
@@ -239,6 +279,7 @@ struct Behind {
     open: Option<Open>,
     at: Spot,
     top: usize,
+    trail: Vec<Spot>,
 }
 
 /// An answer that the assistant doesn't have yet.
@@ -477,6 +518,10 @@ struct Page {
     copied: Option<(Key, String)>,
     note: Option<(String, Instant)>,
     esc: Option<Instant>,
+    /// They closed the request that the cursor is on: it goes to what stands for that ([`App::land`]).
+    follow: bool,
+    /// The rows around the cursor as finding began.
+    found_trail: Vec<Spot>,
     /// They had this page open before.
     was_here: bool,
     /// When they last did something here.
@@ -530,6 +575,9 @@ struct View {
     spots: RefCell<Vec<(Spot, bool)>>,
     /// Which of them the cursor was on last.
     index: Cell<usize>,
+    /// The rows after that one then, and the ones before it, the nearest first: where the cursor goes when its
+    /// own row is gone.
+    trail: RefCell<Vec<Spot>>,
     /// The sorted messages that were in view.
     seen: RefCell<BTreeSet<u64>>,
     /// Which rows of the open change were in view, of how many at which width, and whether all were.
@@ -579,6 +627,8 @@ impl Page {
             copied: None,
             note: None,
             esc: None,
+            follow: false,
+            found_trail: Vec::new(),
             was_here: false,
             keyed: None,
             dropping: None,
@@ -1000,8 +1050,19 @@ impl App {
                     p.open_itself();
                 }
                 p.is_set(now);
-                // The request under the cursor may stand with its question now, or be over.
-                self.land(false, now);
+                // What was asked about one that is over by now isn't asked any more.
+                let over = |n: u64| {
+                    let all = p.read.as_ref().map(|r| &r.whole.requests);
+                    all.and_then(|a| a.get(&n))
+                        .is_none_or(|r| r.closed_at.is_some())
+                };
+                if p.dropping.is_some_and(over) {
+                    p.dropping = None;
+                    // Only from there: they may be writing somewhere else by now.
+                    if let Spot::Drop(n) | Spot::DropYes(n) | Spot::DropNo(n) = p.at {
+                        (p.digit, p.at) = (None, Spot::Request(n));
+                    }
+                }
             }
         }
     }
@@ -1673,12 +1734,19 @@ impl App {
         }
     }
 
+    /// Something that they set was not taken; `area`: whose level it was.
+    pub(super) fn not_set(&mut self, area: Option<Area>, why: String, now: Instant) {
+        if let (Some(a), Some(p)) = (area, &mut self.lists.page) {
+            p.setting.remove(&a);
+        }
+        self.page_told(Some(why), now);
+    }
+
     /// What came of something else that was asked for: nothing is said of what went well.
     pub(super) fn page_told(&mut self, why: Option<String>, now: Instant) {
         self.lists_changed();
         match (why, &mut self.lists.page) {
             (Some(why), Some(p)) => {
-                p.setting.clear();
                 p.words.failed = Some(why);
             }
             (Some(why), None) => self.set_status(why, true, now),

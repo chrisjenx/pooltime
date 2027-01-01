@@ -666,7 +666,7 @@ impl Whole {
     pub fn pass(&mut self, name: &str, stage: &str, proof: &str, now: u64) -> Done<u64> {
         let (n, _) = self.open_request(name)?;
         let s = self.stage_of(n, stage)?;
-        if self.is_pressable(n, stage) {
+        if self.closes_with(n, stage) {
             return refuse(format!(
                 "{stage} is the owner's, and their page asks them by itself: don't ask them too"
             ));
@@ -841,6 +841,12 @@ impl Whole {
         if pick.is_some() && some(&a.why).is_none() {
             return refuse("say in one line why you pick that: `why`");
         }
+        if let Some(r) = a.request.as_deref().and_then(some) {
+            let n = self.request(r)?;
+            if let Some(why) = self.just_answered(n) {
+                return refuse(format!("nothing was asked: {why}"));
+            }
+        }
         let request = match a.request.as_deref().and_then(some) {
             Some(r) if a.stage.as_deref().and_then(some).is_none() => Some(self.request(r)?),
             Some(r) => Some(self.open_request(r)?.0),
@@ -858,6 +864,22 @@ impl Whole {
                 "`stage` and `yes` go together, with `request`: the option `yes` passes that stage",
             ),
         };
+        let about = request.zip(stage.as_deref());
+        if let Some(why) = about.and_then(|(r, s)| self.asked_already(r, s, now)) {
+            return refuse(why);
+        }
+        if let Some((r, s)) = about {
+            let parts = self.parts_at(r, s);
+            if !parts.is_empty() {
+                return refuse(format!(
+                    "a yes to R{r} doesn't pass {s:?} for its parts, and they would be asked again: {}",
+                    match self.closes_with(r, s) || self.closes_with(number('R', &parts[0])?, s) {
+                        true => "their page asks them about all of it by itself".into(),
+                        false => format!("ask about {}", parts.join(", ")),
+                    }
+                ));
+            }
+        }
         many("pictures", &a.pictures)?;
         if a.pictures.iter().any(|p| !p.path.starts_with(['/', '~'])) {
             return refuse("give each picture's full path");
@@ -1281,9 +1303,21 @@ impl Whole {
         }
         if let Some(s) = self.stage(n).filter(|s| s.group == Group::Yours) {
             // After a no it is worked on again, until something passed since.
-            // Where they can press that it is fine, the list's page asks them by itself.
-            if self.is_pressable(n, &s.name) {
+            // Where a press closes it, the list's page asks them by itself, and nothing stands still.
+            if self.closes_with(n, &s.name) && !self.still_no_around(n, &s.name) {
                 return None;
+            }
+            if self.unread(n).is_none() && self.asked_already(n, &s.name, now).is_some() {
+                return None;
+            }
+            if self.step_to_ask(n, now).is_some() {
+                let text = format!(
+                    "it is at {:?}, the owner's, and no question asks them: list_ask, with `request`, \
+                     `stage` and `yes`",
+                    s.name
+                );
+                let said = r.live.as_ref().map_or(0, |l| l.at);
+                return due(Why::Step, text, moved.max(said));
             }
             if !self.still_no_around(n, &s.name) {
                 let text = match self.unread(n) {
@@ -1668,18 +1702,20 @@ mod tests {
         let mut l = list();
         let r = request(&mut l, "Cart", "screen");
         l.pass(&r, "building", "x", 19).unwrap();
-        for text in ["Like this?", "And like this?"] {
-            let q = Ask {
-                request: Some(r.clone()),
-                stage: Some("your look".into()),
-                yes: Some(1),
-                ..ask(text, &["Yes", "No"])
-            };
-            l.ask(q, 20).unwrap();
-        }
+        let again = |text: &str| Ask {
+            request: Some(r.clone()),
+            stage: Some("your look".into()),
+            yes: Some(1),
+            ..ask(text, &["Yes", "No"])
+        };
+        l.ask(again("Like this?"), 20).unwrap();
         let by = |l: &Whole| l.requests[&1].passed.get("your look").map(|p| p.question);
         let press = |l: &mut Whole, q, n, at| l.answer(q, Some(n), None, Source::Pressed, at);
         press(&mut l, 1, 1, 21).unwrap();
+        refused(l.ask(again("And like this?"), 21), "they answered Q1");
+        l.tell(21);
+        l.ask(again("And like this?"), 21).unwrap();
+        refused(l.ask(again("And now?"), 21), "Q2 asks them");
         press(&mut l, 2, 2, 22).unwrap();
         assert_eq!(by(&l), None);
         press(&mut l, 2, 1, 23).unwrap();
@@ -1769,24 +1805,26 @@ mod tests {
         l.mark(2, "your look", By::Owner, "Q".into(), None, 13);
         l.pass("R2", "building", "x", 13).unwrap();
         l.close("R2", "built", Some("nothing"), 14).unwrap();
-        for text in ["All like this?", "And now?"] {
-            let q = Ask {
-                request: Some(r.clone()),
-                stage: Some("your look".into()),
-                yes: Some(1),
-                ..ask(text, &["Yes", "No"])
-            };
-            l.ask(q, 15).unwrap();
-        }
+        let again = |text: &str| Ask {
+            request: Some(r.clone()),
+            stage: Some("your look".into()),
+            yes: Some(1),
+            ..ask(text, &["Yes", "No"])
+        };
+        l.ask(again("All like this?"), 15).unwrap();
         let at = |l: &Whole| l.stage(1).map(|s| s.name.clone());
         l.answer(1, Some(2), None, Source::Pressed, 16).unwrap();
+        // Nor in the place of the no itself.
+        for source in [Source::Typed, Source::Relayed, Source::Start] {
+            refused(l.answer(1, Some(1), None, source, 16), "in a view");
+        }
+        l.tell(16);
+        l.ask(again("And now?"), 16).unwrap();
         for source in [Source::Typed, Source::Relayed, Source::Start] {
             l.answer(2, Some(1), None, source, 17).unwrap();
             assert_eq!(at(&l).as_deref(), Some("your look"), "{source:?}");
             assert_eq!(l.requests[&1].turned_down, ["your look"], "{source:?}");
             assert_eq!(l.turned_down(1, "your look"), Some((1, 16)), "{source:?}");
-            // Nor in the place of the no itself.
-            refused(l.answer(1, Some(1), None, source, 17), "in a view");
         }
         // A no that was typed holds it as well.
         l.answer(2, Some(2), None, Source::Typed, 18).unwrap();

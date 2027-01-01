@@ -94,6 +94,26 @@ Three pictures from the built page, sent to the assistant "Pooltime Assistant", 
 The built page beside the approved pictures, state by state, at the three sizes: done by the builder for all three parts, by cells with their colours (`design.py` makes the approved ones, `write_them` the built ones; with `TZ=Etc/GMT-3` the clock times are
 the same). A fresh agent did the same with only the two sets of pictures, and what it found is fixed or in the lists below.
 
+## What is left for the first two parts
+
+Both are built, and nothing in them is known to be wrong. Fresh agents read both up to the commits named here, and what they found is fixed.
+
+**#809, the assistant's own page** (at 9e122b61):
+
+- Not read yet: 9e122b61, the merge of main. `src/fleet/view/mod.rs` was settled by hand there: `Msg::ListNotSet` stays, with main's `route::in_words`.
+- Checks: all passed on GitHub for that commit. They have to pass again if main is taken in once more.
+
+**#835, the list in four parts:**
+
+- Not read yet:
+  - 408b8763, the answer to the last review: the cursor stays with what its line was in, and a drop that is over moves no words.
+  - 0b90f90f: what waits for the user is what the server says waits (`Whole::waits_at`, which `data::asks` uses).
+  - What was settled by hand in two merges: the export lines of `src/fleet/server/lists.rs` (3f56ef94), and in 5bf64748 `lives::of`, which the page calls without a time. With a server of
+    the version before, a question left to the assistant is therefore `waiting` and never `stuck`.
+  - The merges of #807 up to 1207e3f9 (6ed941e9, 5bf64748, 0110b8dd) brought its code as it is; that is reviewed there.
+- Checks: the tests of the fleet, lint and docs passed on a Mac with #807 as of 1207e3f9. GitHub still has to run them on the newest commit, with Linux.
+- Comparing pictures of the real view with the approved ones is done with part 3, for all three.
+
 ## Where the built page differs from the pictures
 
 Of the first part:
@@ -103,9 +123,14 @@ Of the first part:
 - *Others*, one line under the sessions: sessions of the project that are not the assistant's.
 - The band of what it may decide says how often its pick was the owner's, as the page did before.
 - A few words are longer at 80 columns than in the picture.
-- *Its sessions*, once unfolded, stay so until the list is left; no row folds them again (the page before had one).
-- How many requests passed a step and how many wait there stands only in an opened step with a script, no longer beside each step.
-- One area or step is open at a time. Until a level that was set is on the list, that area takes no other.
+
+What the owner can't do any more on that page, for them to hear:
+
+- **Fold the sessions again.** Once *Its sessions* is unfolded it stays so until they leave the list, as the approved picture has no row for it. Nothing stands below the sessions but *Others*.
+- **See beside each step how many requests passed it and how many wait there.** The step now says what shows that it is done, which the picture has in that place. The numbers still stand in a step with a script, once it is opened.
+- **Have an area and a step open at the same time.** Both are on one page now, and `Esc` has to close the one they look at. Opening one closes the other; what was typed there is kept.
+
+Until a level that was set is on the list, that area takes no other.
 
 Of the second part:
 

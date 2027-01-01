@@ -18,6 +18,7 @@ mod allow;
 mod edges;
 mod flags;
 mod lists;
+mod looks;
 mod news;
 mod plans;
 mod replies;

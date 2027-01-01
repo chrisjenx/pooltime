@@ -217,7 +217,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "list_ask",
-            "Ask the user something that only they decide. They answer from what they see here and nothing else, so bring all of it: the decision first, in 140 characters at most; pictures for anything that has a look; what they are to run, whole. It can't be changed once it is asked. Their answer comes with list_show. Never ask whether something may be closed: a request with only their own stage left stands on their page under \"Finished: fine to close?\" by itself, with your `live` (list_set). What a session wants to know in its own dialog stands on the list without you; list_close_dialog closes one whose question is over.",
+            "Ask the user something that only they decide. They answer from what they see here and nothing else, so bring all of it: the decision first, in 140 characters at most; pictures for anything that has a look; what they are to run, whole. It can't be changed once it is asked. Their answer comes with list_show. A request that comes to a stage of the user's with more after it stands still, and only your question reaches their phone: ask at once, with `request`, `stage` and `yes`. Never ask whether something may be closed: a request with only their own stage left stands on their page under \"Finished: fine to close?\" by itself, with your `live` (list_set). What a session wants to know in its own dialog stands on the list without you; list_close_dialog closes one whose question is over.",
             json!({
                 "text": { "type": "string", "description": "The question" },
                 "options": {
@@ -658,10 +658,20 @@ fn work(
                 p.session.get_or_insert_with(|| me.info.session_id.clone());
             }
             let ask = move |l: &mut Whole| {
+                let about = ask.request.as_deref().and_then(|r| number('R', r).ok());
+                let step = about
+                    .and_then(|r| l.step_in_the_middle(r))
+                    .map(str::to_owned);
                 let n = l.ask(ask, now)?;
-                Ok(format!(
-                    "Q{n} is on their list. Say nothing of it in the chat."
-                ))
+                let mut said = format!("Q{n} is on their list. Say nothing of it in the chat.");
+                if let Some(s) = step.filter(|_| l.questions[&n].stage.is_none()) {
+                    let _ = write!(
+                        said,
+                        " The answer doesn't pass {s:?}. If it is to, take Q{n} back (list_settle) and \
+                         ask with `stage` and `yes`: they are asked once."
+                    );
+                }
+                Ok(said)
             };
             ("asked", Box::new(ask))
         }
@@ -879,11 +889,8 @@ fn line(l: &Whole, n: u64, look: &Look) -> String {
         }
         out.push(')');
     }
-    if let Some(p) = l.press(n) {
-        out.push_str(match p.closes {
-            true => " · FINISHED: their page asks them to close it, so don't",
-            false => " · their page asks them whether it is fine, so don't",
-        });
+    if let Some(p) = l.press(n).filter(|p| p.closes) {
+        out.push_str(" · FINISHED: their page asks them to close it, so don't");
         if p.live().1.is_none() {
             out.push_str(" · TO DO: say where they find it (list_set, `live`)");
         }
@@ -896,8 +903,18 @@ fn line(l: &Whole, n: u64, look: &Look) -> String {
             m.message
         );
     }
-    if let Some(due) = l.due(n, look.now, |id| look.there.contains(id)) {
-        let _ = write!(out, " · TO DO: {due}");
+    match (
+        l.due(n, look.now, |id| look.there.contains(id)),
+        l.step_to_ask(n, look.now),
+    ) {
+        (Some(due), _) => {
+            let _ = write!(out, " · TO DO: {due}");
+        }
+        // Its next step or its parts go their way, and this stands still beside them.
+        (None, Some(stage)) => {
+            let _ = write!(out, " · {stage:?} is the user's, and no question asks them");
+        }
+        (None, None) => {}
     }
     out
 }
@@ -1554,6 +1571,86 @@ mod tests {
         rig.change(|l| *l.requests.get_mut(&1).unwrap().closed_at.as_mut().unwrap() += 1);
         let said = rig.tool("list_show", json!({})).await.unwrap();
         assert!(!said.contains("CLOSED"), "{said}");
+    }
+
+    /// A step of theirs in the middle: by the question or by the press, whichever is first, and never both.
+    #[tokio::test]
+    async fn a_step_in_the_middle_is_asked_once() {
+        let rig = Rig::new().await;
+        rig.finish_one().await;
+        rig.change(|l| {
+            l.about.stages.swap(2, 3);
+            l.requests.get_mut(&1).unwrap().passed.remove("live");
+        });
+        let said = rig.tool("list_show", json!({})).await.unwrap();
+        assert!(said.contains("TO DO: it is at \"you look\""), "{said}");
+        let v = rig.list().await;
+        let (stands, counts) = (&v["requests"]["R1"]["stands"], &v["counts"]);
+        assert_eq!(
+            (&stands["state"], &counts["answer"]),
+            (&json!("pass"), &json!(1))
+        );
+        let body = json!({"shown": stands["press"]});
+
+        // First the press: the question that comes a moment later is refused, and says why.
+        let close = "/ID/requests/R1/close";
+        assert_eq!(rig.view("POST", close, body.clone()).await.0, 200);
+        let ask = json!({"text": "Good like this?", "kind": "look", "request": "R1", "areas": {},
+            "stage": "you look", "yes": 1, "options": [{"label": "Yes"}, {"label": "No"}]});
+        let why = rig.tool("list_ask", ask.clone()).await.unwrap_err();
+        assert!(why.contains("on their page just now"), "{why}");
+        assert_eq!(rig.list().await["counts"]["answer"], 0);
+
+        // First the question: the press is gone, also one on its way.
+        let reopen = "/ID/requests/R1/reopen";
+        assert_eq!(rig.view("POST", reopen, json!({})).await.0, 200);
+        rig.tool("list_ask", ask.clone()).await.unwrap();
+        let v = rig.list().await;
+        let (stands, counts) = (&v["requests"]["R1"]["stands"], &v["counts"]);
+        assert_eq!(
+            (&stands["state"], &stands["press"]),
+            (&json!("answer"), &json!(null))
+        );
+        assert_eq!(counts["answer"], 1, "one thing, once");
+        assert_eq!(rig.view("POST", close, body).await.0, 409);
+        let said = rig.tool("list_show", json!({})).await.unwrap();
+        assert!(!said.contains("TO DO"), "{said}");
+        // And their answer settles both.
+        let q = &v["questions"]["Q1"];
+        let mut shown = q.clone();
+        let o = shown.as_object_mut().unwrap();
+        o.retain(|k, _| !["kind", "at", "open", "answered"].contains(&k.as_str()));
+        let yes = json!({"shown": shown, "picked": 1});
+        let (status, v) = rig.view("POST", "/ID/questions/Q1/answer", yes).await;
+        assert_eq!(status, 200, "{v}");
+        rig.tool("list_show", json!({})).await.unwrap();
+        let v = rig.list().await;
+        assert_eq!(v["requests"]["R1"]["passed"]["you look"]["question"], 1);
+        let counts = &v["counts"];
+        assert_eq!(counts["answer"], 0, "one thing, once");
+    }
+
+    /// One that can't pass the step says so, as they would be asked again after it.
+    #[tokio::test]
+    async fn a_question_without_the_stage_says_what_it_leaves_open() {
+        for (middle, known) in [(true, true), (true, false), (false, true)] {
+            let rig = Rig::new().await;
+            rig.finish_one().await;
+            rig.change(|l| {
+                let r = l.requests.get_mut(&1).unwrap();
+                if middle {
+                    r.passed.remove("live");
+                    l.about.stages.swap(2, 3);
+                }
+                // Also before it said where to look.
+                r.live = r.live.take().filter(|_| known);
+            });
+            let ask = json!({"text": "Also in blue?", "kind": "look", "request": "R1", "areas": {},
+                "options": [{"label": "Yes"}, {"label": "No"}]});
+            let said = rig.tool("list_ask", ask).await.unwrap();
+            let says = said.contains("The answer doesn't pass \"you look\"");
+            assert_eq!(says, middle, "{said}");
+        }
     }
 
     #[tokio::test]

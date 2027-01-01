@@ -736,6 +736,22 @@ class FleetApi(
         (FleetJson.parseToJsonElement(text) as? JsonObject)?.get("prefs") as? JsonObject
     }.getOrNull()
 
+    /** The app is open on its screen, or ([open] false) was just left. Only to servers with [dev.pooltime.core.proto.ServerCapability.APP_PRESENCE]. */
+    suspend fun inUse(id: String, open: Boolean): Unit = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, "/presence")
+            timeout { requestTimeoutMillis = SNAPSHOT_TIMEOUT }
+            contentType(ContentType.Application.Json)
+            setBody(buildJsonObject {
+                put("focused", open)
+                put("idle_ms", 0)
+                put("view", id)
+                put("app", true)
+            }.toString())
+        }
+        checked(resp)
+    }
+
     suspend fun pushUnregister(token: String): Unit = call {
         val body = kotlinx.serialization.json.buildJsonObject { put("token", kotlinx.serialization.json.JsonPrimitive(token)) }.toString()
         val resp = http.request {

@@ -29,9 +29,9 @@ use super::placement::{self, Candidate, PlacementError, Weights};
 use super::push::watch::info_busy;
 use super::told_news::{Doing, Told};
 use crate::fleet::proto::{
-    capability, server_capability, ActivityKind, Automated, Command, CommandResult, FlagSource,
-    FleetSession, Job, MachineInfo, MachineReport, Moving, NeedsYou, PeerEntry, Placement,
-    QueuedCommand, SessionInfo, ShellWait, Snapshot, StartOn, With,
+    capability, server_capability, ActivityKind, AlertsWith, Automated, Command, CommandResult,
+    FlagSource, FleetSession, Job, MachineInfo, MachineReport, Moving, NeedsYou, PeerEntry,
+    Placement, QueuedCommand, SessionInfo, ShellWait, Snapshot, StartOn, With,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
@@ -323,6 +323,10 @@ pub struct Registry {
     automated: HashMap<String, Automated>,
     /// The sessions of assistants that are paused, by session id ([`Registry::set_paused`]).
     paused: HashSet<String>,
+    /// Whose alert tells of what a session waits for, by session id ([`Registry::set_alerts`]).
+    alerts: HashMap<String, AlertsWith>,
+    /// The sessions of assistants that were stopped ([`Registry::set_alerts`]).
+    let_go: HashSet<String>,
     /// The flags agents raised for their sessions, by session id.
     needs_you: HashMap<String, NeedsYou>,
     /// What the sessions told their owner, by session id.
@@ -343,6 +347,8 @@ pub struct Registry {
     shown_shells: HashMap<String, String>,
     /// The dialogs open in sessions, by session id.
     dialogs: HashMap<String, OpenDialog>,
+    /// What sessions wait for an answer to, by session id.
+    asking: HashMap<String, Asked>,
     /// The fleet's order of pinned sessions ([`super::pin_order`]).
     pin_order: Vec<String>,
     /// Sessions' moves, by session id.
@@ -366,6 +372,14 @@ struct OpenDialog {
     id: Option<String>,
     needs: Option<String>,
     since: Option<Instant>,
+}
+
+/// What a session waits for an answer to, and since when (Unix ms) where that was seen.
+struct Asked {
+    what: (covers::Wait, Option<String>),
+    at: Option<u64>,
+    /// When this server first saw it.
+    seen: u64,
 }
 
 /// A session's row in the report of an online machine.
@@ -468,6 +482,8 @@ impl Registry {
             placements: HashMap::new(),
             automated: HashMap::new(),
             paused: HashSet::new(),
+            alerts: HashMap::new(),
+            let_go: HashSet::new(),
             needs_you: HashMap::new(),
             news: HashMap::new(),
             jobs: HashMap::new(),
@@ -477,6 +493,7 @@ impl Registry {
             delayed_shells: HashMap::new(),
             shown_shells: HashMap::new(),
             dialogs: HashMap::new(),
+            asking: HashMap::new(),
             pin_order: Vec::new(),
             moves: HashMap::new(),
             arrived: HashSet::new(),
@@ -646,6 +663,37 @@ impl Registry {
             self.version = self.version.wrapping_add(1);
         }
         changed
+    }
+
+    /// `alerts`: the sessions whose waits an assistant's alert tells of. `let_go`: those that none does any
+    /// more, as their assistant was stopped. They stay so while they are `asking`: whoever pushes may look
+    /// later than that. Whether that changed.
+    pub fn set_alerts(
+        &mut self,
+        alerts: HashMap<String, AlertsWith>,
+        mut let_go: HashSet<String>,
+        asking: impl Fn(&str) -> bool,
+    ) -> bool {
+        let still = self.let_go.iter().filter(|id| asking(id));
+        let_go.extend(still.filter(|id| !alerts.contains_key(*id)).cloned());
+        let changed = (&self.alerts, &self.let_go) != (&alerts, &let_go);
+        if changed {
+            (self.alerts, self.let_go) = (alerts, let_go);
+            self.version = self.version.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// The sessions whose waits the alerts of `which` lists tell of.
+    pub fn alerts_of(&self, which: impl Fn(&str) -> bool) -> Vec<String> {
+        let its = self.alerts.iter().filter(|(_, a)| which(&a.list));
+        its.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Whose alert tells of what `session_id` waits for, where it is a session that an assistant looks
+    /// after: not the assistant itself.
+    pub fn looked_after(&self, session_id: &str) -> Option<&AlertsWith> {
+        (self.alerts.get(session_id)).filter(|a| a.session != session_id)
     }
 
     /// `session_id`'s agent needs the owner, or (`None`) no longer does.
@@ -887,8 +935,23 @@ impl Registry {
         let for_owner = (covers::asks(info) && info.with.is_none()) || info.needs_you.is_some();
         let is_theirs = for_owner && self.paused.contains(&info.session_id);
         let tag = self.automated(&info.session_id);
-        info.automated = tag.filter(|_| !is_theirs).cloned();
         info.handed_over = is_theirs && tag.is_some();
+        info.automated = tag.filter(|_| !is_theirs).cloned();
+        info.own_again = is_theirs || (for_owner && self.let_go.contains(&info.session_id));
+        info.alerts_with = self.alerts.get(&info.session_id).cloned();
+        // What the assistant itself only wrote is its owner's to answer.
+        let itself = |a: &AlertsWith| a.session == info.session_id;
+        let settles = covers::only_for_owner(info)
+            || (for_owner && info.alerts_with.as_ref().is_some_and(itself));
+        // What it stands at comes before its flag, and that before what it only wrote.
+        let since = match covers::asks(info) && !covers::read_in_text(info) {
+            true => self.asking.get(&info.session_id).and_then(|a| a.at),
+            false => info.needs_you.as_ref().map(|f| f.since),
+        };
+        if let Some(a) = info.alerts_with.as_mut().filter(|_| settles) {
+            a.waits = true;
+            a.since = since;
+        }
         info.job = self.jobs.get(&info.session_id).cloned();
         let told = self.news.get(&info.session_id);
         info.news = told.filter(|_| tag.is_none()).and_then(Told::shown);
@@ -900,6 +963,12 @@ impl Registry {
         if let Some(f) = agents {
             f.blocked |= alone;
         }
+    }
+
+    /// Since when this server sees session `id` wait for the answer that it waits for (Unix ms), and
+    /// whether it saw that begin.
+    pub fn asks_since(&self, id: &str) -> Option<(u64, bool)> {
+        self.asking.get(id).map(|a| (a.seen, a.at.is_some()))
     }
 
     /// The flag `s` shows with these shell waits: its agent's, or else its shells'. One of its
@@ -1174,6 +1243,7 @@ impl Registry {
             all.any(|s| s.session_id == *id)
         };
         self.dialogs.retain(|id, _| listed(id));
+        self.asking.retain(|id, _| listed(id));
         if let Some(e) = self.machines.get(name) {
             self.recent.note(name, &e.report.peers, now);
         }
@@ -1193,6 +1263,18 @@ impl Registry {
             })
             .collect();
         for (session, wait, needs) in seen {
+            match &wait {
+                None => drop(self.asking.remove(&session)),
+                Some(w) => {
+                    let what = (w.clone(), needs.clone());
+                    if self.asking.get(&session).is_none_or(|a| a.what != what) {
+                        let seen = crate::util::now_ms();
+                        let at = since.map(|_| seen);
+                        let asked = Asked { what, at, seen };
+                        self.asking.insert(session.clone(), asked);
+                    }
+                }
+            }
             let Some(covers::Wait::Dialog(id)) = wait else {
                 self.dialogs.remove(&session);
                 continue;
@@ -2931,6 +3013,47 @@ mod tests {
         s.needs = Some("answer: Which one?".into());
         s.dialog = id.map(str::to_owned);
         rep
+    }
+
+    /// What a session that an assistant looks after waits for, and since when: where that was seen.
+    #[test]
+    fn whose_alert_tells_of_a_session_says_whether_it_waits() {
+        let t0 = Instant::now();
+        let now = crate::util::now_ms();
+        let mut r = Registry::new(Duration::from_secs(1000));
+        let with = AlertsWith {
+            list: "shop".into(),
+            session: "lead".into(),
+            ..AlertsWith::default()
+        };
+        let set = |r: &mut Registry, on: bool, let_go: bool| {
+            let alerts = on.then(|| ("s1".to_owned(), with.clone()));
+            let let_go = let_go.then(|| "s1".to_owned()).into_iter().collect();
+            r.set_alerts(alerts.into_iter().collect(), let_go, |_| true)
+        };
+        let s1 = |r: &Registry| r.snapshot(t0).sessions[0].info.clone();
+        r.report("a", at_dialog(Some("d1")), t0);
+        assert!(set(&mut r, true, false) && !set(&mut r, true, false));
+        let a = s1(&r).alerts_with.unwrap();
+        assert!(
+            a.waits && a.since.is_none(),
+            "it was there before the server"
+        );
+        r.report("a", report(&["s1"]), t0);
+        assert_eq!(s1(&r).alerts_with, Some(with.clone()));
+        r.report("a", at_dialog(None), t0);
+        let a = s1(&r).alerts_with.unwrap();
+        assert!(a.waits && a.since.is_some_and(|at| at >= now));
+        assert!(r.looked_after("s1").is_some() && !s1(&r).own_again);
+        // Nobody else tells of it: that holds as long as it asks, and no longer once it is looked after.
+        set(&mut r, false, true);
+        set(&mut r, false, false);
+        assert!(s1(&r).own_again && s1(&r).alerts_with.is_none());
+        // It has no tag to take off: the view would offer that.
+        assert!(!s1(&r).handed_over);
+        set(&mut r, true, false);
+        set(&mut r, false, false);
+        assert!(!s1(&r).own_again);
     }
 
     /// `lead` on `b`, with a live board that looks after `s1` and has these waits.

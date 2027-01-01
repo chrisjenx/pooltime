@@ -606,15 +606,8 @@ impl App {
         });
         // One that was taken back stays where it is.
         let left = |(n, back): &(u64, bool)| !back && !p.words.fine.contains_key(n);
-        if !all.iter().any(left) {
-            return;
-        }
-        p.left = Some(now);
-        self.land(false, now);
-        let p = self.page();
-        if p.on_request() != here {
-            // What is pressed now was for the row that left.
-            p.other = Some(now);
+        if all.iter().any(left) {
+            p.left = Some(now);
         }
     }
 }

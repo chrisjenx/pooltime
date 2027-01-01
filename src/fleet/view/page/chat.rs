@@ -15,7 +15,7 @@ use super::super::newest::Newest;
 use super::super::ui::AMBER;
 use super::levels::here;
 use super::rows::ends;
-use super::{data, questions_of, Key, Page, Read};
+use super::{data, questions_of, Head, Key, NotRead, Page, Read};
 use crate::fleet::list::state::State;
 use crate::fleet::proto::{FleetSession, Snapshot};
 
@@ -87,6 +87,29 @@ impl App {
     }
 }
 
+/// The list as it was asked for last: another is read only once its head says something else.
+pub(super) struct Known {
+    pub rev: u64,
+    pub mark: Option<String>,
+}
+
+impl Known {
+    pub fn is_behind(&self, h: &Head) -> bool {
+        // A head without a mark says nothing of how its requests stand.
+        h.rev > self.rev || (h.mark.is_some() && h.mark != self.mark)
+    }
+
+    /// What came for `h` is as new as that says, or newer. One that can't be read isn't asked for again
+    /// either, until it is another.
+    pub fn came(&mut self, h: Head, got: &Result<Read, NotRead>) {
+        let (rev, mark) = match got {
+            Ok(read) => (read.rev, read.mark.clone()),
+            Err(e) => (e.rev.unwrap_or(h.rev), None),
+        };
+        (self.rev, self.mark) = (rev, h.mark.or(mark));
+    }
+}
+
 impl Chat {
     /// Read the list again and again, until this is dropped or stopped.
     pub(in crate::fleet::view) fn follow(
@@ -96,8 +119,10 @@ impl Chat {
         let (list, slot) = (self.list.clone(), self.read.clone());
         let page = self.app.lists.page.as_ref();
         let read = page.and_then(|p| p.read.as_ref());
-        let mut rev = read.map_or(0, |r| r.rev);
-        let mut mark = read.and_then(|r| r.mark.clone());
+        let mut known = Known {
+            rev: read.map_or(0, |r| r.rev),
+            mark: read.and_then(|r| r.mark.clone()),
+        };
         async move {
             loop {
                 tokio::time::sleep(EVERY).await;
@@ -105,21 +130,16 @@ impl Chat {
                 let Some(h) = heads.into_iter().find(|h| h.id == list) else {
                     continue;
                 };
-                let stands = h.mark.is_some() && h.mark != mark;
-                if h.rev <= rev && !stands {
+                if !known.is_behind(&h) {
                     continue;
                 }
                 let Ok(got) = client.list(&list).await else {
                     continue;
                 };
-                match Read::of(&got, crate::util::now_ms()) {
-                    Ok(read) => {
-                        // As new as what the head says, or newer: it isn't read for that again.
-                        (rev, mark) = (read.rev, h.mark.or(read.mark.clone()));
-                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
-                    }
-                    // One that can't be read is not asked for again and again.
-                    Err(e) => (rev, mark) = (e.rev.unwrap_or(h.rev), h.mark),
+                let got = Read::of(&got, crate::util::now_ms());
+                known.came(h, &got);
+                if let Ok(read) = got {
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
                 }
             }
         }

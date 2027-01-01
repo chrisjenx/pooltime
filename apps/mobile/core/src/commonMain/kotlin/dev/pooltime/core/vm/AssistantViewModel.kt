@@ -45,6 +45,8 @@ data class AssistantUi(
     val board: BoardUi = BoardUi(),
     /** Those of them that are [shown]'s and wait. */
     val own: List<BoardItem> = emptyList(),
+    /** The sessions it looks after that wait for something only their owner can settle, the longest first: each is answered in its session. */
+    val others: List<FleetSession> = emptyList(),
     /** When the lists were read (Unix ms), while the newest can't be had. */
     val old: Long? = null,
     /** Nothing can be sent now: it waits on this phone. */
@@ -214,6 +216,7 @@ class AssistantViewModel(
                 asker = current?.question?.from?.session?.let(::session),
             ),
             own = items.filter { it.waits && it.id.substringBeforeLast('/') == shown?.list?.id },
+            others = shown?.others.orEmpty(),
             old = read.at.takeIf { !live || error },
             offline = fleet.value.link.let { it is Link.Reconnecting || it is Link.Failed },
             told = told.filter { it.list == shown?.list?.id },

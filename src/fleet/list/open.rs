@@ -6,7 +6,7 @@ use super::stands::plain;
 use super::Whole;
 use crate::fleet::proto::{FleetSession, SessionInfo};
 use crate::fleet::server::covers;
-use crate::fleet::server::push::watch::needs_input;
+use crate::fleet::server::push::watch::{needs_input, on_board};
 use crate::fleet::view::allow::{at_a_plan, at_a_prompt, only_there};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,16 +108,28 @@ impl Whole {
         let mut all: Vec<Open> = asked.chain(changes).collect();
         for s in sessions.iter().filter(|s| s.offline_since.is_none()) {
             let assistant = self.is_assistant(&s.info);
-            // The assistant's own flag is its session's, not the list's: it has its own words and push.
-            let flag = s.info.needs_you.is_some() && !assistant;
-            if (assistant || self.has_session(profile, project, &s.info))
-                && (needs_input(s) || flag)
-            {
-                all.extend(self.waits_of(s, assistant));
+            if !assistant && !self.has_session(profile, project, &s.info) {
+                continue;
+            }
+            if let Some(asks) = self.waits_at(s) {
+                all.extend(self.waits_of(s, asks, assistant));
             }
         }
         all.sort_by_key(|o| o.at.unwrap_or(u64::MAX));
         all
+    }
+
+    /// Whether `s`, a session of this list, waits for the owner, and then whether with a question of its own:
+    /// the same as what alerts their phone. What the assistant says beside its questions is about them.
+    pub fn waits_at(&self, s: &FleetSession) -> Option<bool> {
+        let assistant = self.is_assistant(&s.info);
+        let listed = self.questions.values().any(|q| q.open());
+        let beside = assistant && listed;
+        let for_assistant = covers::for_assistant(&s.info) && (!assistant || listed);
+        let asks = needs_input(s) && !for_assistant;
+        // The assistant's own flag is its session's, not the list's: it has its own words and push.
+        let flag = s.info.needs_you.as_ref().is_some_and(|f| !f.ended) && !assistant;
+        (asks || flag || (on_board(s) && !beside)).then_some(asks)
     }
 
     /// [`Whole::open`], and what else they can press: a no to what is announced, and each request that is at
@@ -162,9 +174,10 @@ impl Whole {
         all
     }
 
-    /// What `s` waits for: each permission prompt, its dialog, or only that it waits.
-    fn waits_of(&self, s: &FleetSession, assistant: bool) -> Vec<Open> {
-        let (asks, s) = (needs_input(s), &s.info);
+    /// What `s` waits for: each permission prompt, its dialog, or only that it waits, as with a flag or
+    /// questions on its board.
+    fn waits_of(&self, s: &FleetSession, asks: bool, assistant: bool) -> Vec<Open> {
+        let s = &s.info;
         let id = &s.session_id;
         let prompts = s.prompt_hooks.iter().filter(|_| asks);
         let mut keys: Vec<String> = prompts.map(|p| format!("prompt:{id}:{p}")).collect();
@@ -197,7 +210,10 @@ impl Whole {
         let asked = s.asked.as_ref().map(|a| plain(&a.text));
         let flag = s.needs_you.as_ref().map(|f| plain(&f.what));
         let needs = s.needs.as_deref().filter(|_| asks).map(plain);
-        let said = asked.or(flag).or(needs).filter(|t| !t.is_empty());
+        let board = s.board.as_ref().filter(|b| b.live && b.waiting > 0);
+        let board = board.and_then(|b| b.asks.as_deref()).map(plain);
+        let said = asked.or(flag).or(needs).or(board);
+        let said = said.filter(|t| !t.is_empty());
         said.unwrap_or_else(|| format!("{name} waits for you"))
     }
 }

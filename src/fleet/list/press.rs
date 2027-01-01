@@ -253,16 +253,23 @@ impl Whole {
     /// whether that closes it all. Of several in the middle one goes at a time, so that the owner sees what
     /// they pass.
     fn pressable(&self, n: u64) -> Option<(bool, Steps)> {
-        let r = self.requests.get(&n)?;
-        if r.closed_at.is_some() || r.parent.is_some() {
+        self.requests.get(&n)?;
+        // What they were asked about it comes first, and what the assistant makes of their answer.
+        let busy = |m: &u64| self.is_asked(*m) || self.unread(*m).is_some();
+        if self.open_family(n).iter().any(busy) {
             return None;
         }
-        // What they were asked about it comes first, and what the assistant makes of their answer.
-        let busy = |m: &u64| {
-            let asked = self.asked_about(*m).iter().any(|(_, q)| q.open());
-            asked || self.unread(*m).is_some()
-        };
-        if self.open_family(n).iter().any(busy) {
+        self.at_theirs(n)
+    }
+
+    fn is_asked(&self, n: u64) -> bool {
+        self.asked_about(n).iter().any(|(_, q)| q.open())
+    }
+
+    /// [`Whole::pressable`], whatever they are asked meanwhile.
+    fn at_theirs(&self, n: u64) -> Option<(bool, Steps)> {
+        let r = self.requests.get(&n)?;
+        if r.closed_at.is_some() || r.parent.is_some() {
             return None;
         }
         let (closes, mut steps) = self.their_steps(n);
@@ -299,14 +306,90 @@ impl Whole {
         steps.iter().any(|(m, _)| *m == n).then_some(closes)
     }
 
-    /// Whether a press passes `stage` of request `n`, now or once those before it are through.
-    pub(super) fn is_pressable(&self, n: u64, stage: &str) -> bool {
-        let Some(r) = self.requests.get(&n) else {
+    /// The step of request `n` itself that they know where to look for, with more after it, and that nothing
+    /// asks them about. Their page alone doesn't reach them, and it stands still: the assistant asks.
+    pub fn step_to_ask(&self, n: u64, now: u64) -> Option<&str> {
+        let (closes, steps) = self.at_theirs(self.requests.get(&n)?.parent.unwrap_or(n))?;
+        let (_, its) = steps.into_iter().find(|(m, _)| *m == n && !closes)?;
+        let stage = self.about.stages.iter().find(|s| its.contains(&s.name))?;
+        let asked = self.is_asked(n) || self.unread(n).is_some();
+        let asked = asked || self.asked_already(n, &stage.name, now).is_some();
+        (!asked).then_some(&stage.name)
+    }
+
+    /// The step of the owner's that request `n` is at, with more after it.
+    pub fn step_in_the_middle(&self, n: u64) -> Option<&str> {
+        let open = self.requests.get(&n)?.closed_at.is_none();
+        let s = self.stage(n).filter(|s| open && s.group == Group::Yours)?;
+        (!self.closes_with(n, &s.name)).then_some(&s.name)
+    }
+
+    /// Whether only the press that closes it passes `stage` of request `n`, now or after what came of a no.
+    pub(super) fn closes_with(&self, n: u64, stage: &str) -> bool {
+        let Some(r) = self.requests.get(&n).filter(|r| r.closed_at.is_none()) else {
             return false;
         };
-        let steps = self.pressable(r.parent.unwrap_or(n));
+        let (closes, steps) = self.their_steps(r.parent.unwrap_or(n));
         let passes = |(m, s): &(u64, Vec<String>)| *m == n && s.iter().any(|s| s == stage);
-        steps.is_some_and(|(_, steps)| steps.iter().any(passes))
+        closes && steps.iter().any(passes)
+    }
+
+    /// What has the owner's answer on `stage` of request `n` already, or is to get it, in words for the
+    /// assistant: of that, its whole or a part of it. They are asked once.
+    pub(super) fn asked_already(&self, n: u64, stage: &str, now: u64) -> Option<String> {
+        let parent = |n: u64| self.requests.get(&n).and_then(|r| r.parent);
+        let near = |m: Option<u64>| {
+            m.is_some_and(|m| m == n || parent(m) == Some(n) || parent(n) == Some(m))
+        };
+        let same = |r: Option<u64>, s: &Option<String>| near(r) && s.as_deref() == Some(stage);
+        let mut questions = (self.questions.iter()).filter(|(_, q)| same(q.request, &q.stage));
+        if let Some((q, x)) = questions.find(|(_, q)| q.open() || q.unread()) {
+            return Some(match x.open() {
+                true => format!(
+                    "Q{q} asks them about that stage already: take it back first (list_settle)"
+                ),
+                false => format!(
+                    "they answered Q{q} about that stage: read it with list_show, without `request`"
+                ),
+            });
+        }
+        let mut decisions = self.decisions.iter();
+        let waits = |d: &super::levels::Decision| same(d.request, &d.stage) && d.waits(now);
+        let d = decisions.find(|(_, d)| waits(d))?.0;
+        Some(format!(
+            "D{d} is announced to them for that stage: call it off first (list_settle)"
+        ))
+    }
+
+    /// The open parts of request `n` that have `stage` before them: a yes to the whole doesn't pass it for
+    /// them, and they would be asked about each again.
+    pub(super) fn parts_at(&self, n: u64, stage: &str) -> Vec<String> {
+        let has = |m: &u64| *m != n && self.left_of(*m).iter().any(|s| s.name == stage);
+        let parts = self.open_family(n).into_iter().filter(has);
+        parts.map(|m| format!("R{m}")).collect()
+    }
+
+    /// Why nothing is asked about request `n` now: the owner answered about it, its whole or a part of that
+    /// on their page, and the assistant doesn't know yet. What it is, it hears once it can't be taken back.
+    pub(super) fn just_answered(&self, n: u64) -> Option<String> {
+        let top = self.requests.get(&n).and_then(|r| r.parent).unwrap_or(n);
+        let its = (self.requests.iter()).filter(|(m, r)| **m == top || r.parent == Some(top));
+        let unsorted = |m: u64| self.messages.get(&m).is_some_and(|m| m.sorted_at.is_none());
+        for (m, r) in its {
+            if r.fine.as_ref().is_some_and(|f| f.told_at.is_none()) {
+                return Some(format!(
+                    "the owner is at R{m} on their page just now. Look with list_show, without \
+                     `request`, in a minute, and ask then only what is still open"
+                ));
+            }
+            if let Some(x) = r.missing.as_ref().filter(|x| unsorted(x.message)) {
+                return Some(format!(
+                    "the owner said what is missing of R{m} (M{}): sort that first (list_sort)",
+                    x.message
+                ));
+            }
+        }
+        None
     }
 
     /// Whether what the owner pressed on request `n` is still so.
@@ -343,6 +426,11 @@ impl Whole {
         let Some(press) = self.press(n).filter(|p| p.shown() == *shown) else {
             return false;
         };
+        // What is announced about it stands in its place, as a question does.
+        let mut steps = (press.items.iter()).flat_map(|i| i.stages.iter().map(|s| (i.request, s)));
+        if steps.any(|(m, s)| self.asked_already(m, s, now).is_some()) {
+            return false;
+        }
         for i in &press.items {
             for stage in &i.stages {
                 self.mark(i.request, stage, By::Owner, PRESSED.to_owned(), None, now);
@@ -459,6 +547,7 @@ impl Whole {
             return;
         }
         let (closes, steps) = self.their_steps(n);
+        let family = self.open_family(n);
         // Of a finished one they speak of the whole; else of the one that they had before them.
         let on: Vec<(u64, Vec<String>)> = match (closes, self.press(n)) {
             (true, _) => {
@@ -468,9 +557,36 @@ impl Whole {
                 vec![(n, all)]
             }
             (false, Some(p)) => p.items.into_iter().map(|i| (i.request, i.stages)).collect(),
-            (false, None) => steps.into_iter().filter(|(_, s)| !s.is_empty()).collect(),
+            // What they are asked meanwhile changes nothing of what they had before them.
+            (false, None) => match self.at_theirs(n) {
+                Some((_, steps)) => steps.into_iter().take(1).collect(),
+                None => steps.into_iter().filter(|(_, s)| !s.is_empty()).collect(),
+            },
         };
         for (m, stages) in on {
+            // That answers what they were asked about it meanwhile.
+            let its =
+                |r: Option<u64>| r == Some(m) || (closes && r.is_some_and(|r| family.contains(&r)));
+            for q in self
+                .questions
+                .values_mut()
+                .filter(|q| q.open() && its(q.request))
+            {
+                if q.stage.as_ref().is_some_and(|s| stages.contains(s)) {
+                    q.settled_at = Some(now);
+                    q.settled = Some(format!("you said what is missing (M{message})"));
+                }
+            }
+            for d in self
+                .decisions
+                .values_mut()
+                .filter(|d| d.waits(now) && its(d.request))
+            {
+                if d.stage.as_ref().is_some_and(|s| stages.contains(s)) {
+                    d.off_at = Some(now);
+                    d.off = Some(format!("the owner said what is missing (M{message})"));
+                }
+            }
             let r = self.requests.get_mut(&m).expect("it is open");
             for s in &stages {
                 if !r.turned_down.contains(s) {
