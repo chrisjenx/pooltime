@@ -1309,9 +1309,9 @@ impl App {
     /// `→` opens what is folded under the cursor, and goes into its session once that is open.
     fn page_right(&mut self, now: Instant) -> Action {
         let p = self.lists.page.as_ref().expect("a page is open");
-        if within(p.arrow, now, super::HELD_DOWN) {
+        if within(p.arrow.map(|(at, _)| at), now, super::HELD_DOWN) {
             // The one that opened it, held down.
-            self.page().arrow = Some(now);
+            self.page().arrow = Some((now, false));
             return Action::None;
         }
         if !p.folded(self) {
@@ -1320,7 +1320,7 @@ impl App {
         }
         let at = p.at.clone();
         let p = self.page();
-        (p.digit, p.arrow) = (None, Some(now));
+        (p.digit, p.arrow) = (None, Some((now, false)));
         match at {
             Spot::Question(key) => self.enter_question(key, now),
             Spot::Request(n) => {

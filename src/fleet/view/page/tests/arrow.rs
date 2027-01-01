@@ -323,3 +323,21 @@ fn the_bottom_line_says_what_it_does_next() {
         assert!(p.says().starts_with(folded), "{size:?} {}", p.says());
     }
 }
+
+/// A terminal that is slow to take what opened: the keys that waited meanwhile are still the same press.
+#[test]
+fn held_down_in_a_slow_terminal_it_only_opens() {
+    let mut p = Page_::open(&day(), (120, 60));
+    at(&mut p, Spot::Request(8));
+    for _ in 0..3 {
+        assert_eq!(p.quick(KeyCode::Right), Action::None);
+        p.now += 2 * HELD_DOWN;
+        p.app.page_shown(p.now);
+    }
+    // Frames go on without a key, and don't put it off.
+    for _ in 0..8 {
+        p.now += Duration::from_millis(100);
+        p.app.page_shown(p.now);
+    }
+    assert_eq!(into(p.quick(KeyCode::Right)), "s-coupons");
+}
