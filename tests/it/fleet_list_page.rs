@@ -176,7 +176,7 @@ async fn what_other_sessions_wait_for_is_answered_on_the_page() {
     let told = std::sync::Arc::default();
     let serve = machine_of(&f, &m, &report, std::sync::Arc::clone(&told));
     let owner = async {
-        let mut view = the_page(&f, 3, "2 to answer").await;
+        let mut view = the_page(&f, "2 to answer").await;
         view.shows("1 of 2").await;
         view.shows("Mails").await;
         let a_while = || tokio::time::sleep(std::time::Duration::from_secs(2));
@@ -305,30 +305,35 @@ pub(super) async fn the_view(f: &Fleet) -> View {
     View::start_by(cmd, home, &f.base)
 }
 
-/// The built view with the assistant's page open, which shows `shows`; it is
-/// `down` rows from the first session.
-async fn the_page(f: &Fleet, down: usize, shows: &str) -> View {
+/// The built view with the assistant's page open, which shows `shows`.
+async fn the_page(f: &Fleet, shows: &str) -> View {
     let mut view = the_view(f).await;
     view.shows("Shop: assistant").await;
-    for _ in 0..down {
-        view.keys(b"\x1b[B");
-    }
-    // Until the view knows of the list this tries to open the session, which no machine here has.
-    crate::support::until(
-        "the page",
-        std::time::Duration::from_secs(60),
-        std::time::Duration::from_secs(2),
-        async || {
-            view.read();
-            let there = view.screen.screen().contents().contains(shows);
-            if !there {
+    let mut now = String::new();
+    for _ in 0..120 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        view.read();
+        now = view.screen.screen().contents();
+        if now.contains(shows) {
+            return view;
+        }
+        // Its row goes to the top once the view knows of the list, so look where it and the cursor are.
+        let row = now.lines().position(|l| l.contains("Shop: assistant"));
+        let cursor = now.lines().position(|l| l.starts_with('❯'));
+        let (Some(row), Some(cursor)) = (row, cursor) else {
+            continue;
+        };
+        match cursor.cmp(&row) {
+            std::cmp::Ordering::Less => view.keys(b"\x1b[B"),
+            std::cmp::Ordering::Greater => view.keys(b"\x1b[A"),
+            std::cmp::Ordering::Equal => {
+                // Until it knows, this tries to open the session, which no machine here has.
                 view.keys(b"\r");
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             }
-            there.then_some(())
-        },
-    )
-    .await;
-    view
+        }
+    }
+    panic!("the page never showed {shows:?}:\n{now}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -348,7 +353,7 @@ async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
         "options": [{"label": "Yes"}, {"label": "Only in the sale"}]});
     tool(&f, &m, "list_ask", ask).await;
 
-    let mut view = the_page(&f, 0, "1 to answer").await;
+    let mut view = the_page(&f, "1 to answer").await;
     view.shows("1 to answer").await;
     view.shows("2 Only in the sale").await;
     // Not taken as an answer within 1.5 seconds.
@@ -427,7 +432,7 @@ async fn an_answered_question_leaves_the_page_once_the_assistant_has_read_the_an
     }
 
     let a_while = || tokio::time::sleep(std::time::Duration::from_secs(2));
-    let mut view = the_page(&f, 0, "3 to answer").await;
+    let mut view = the_page(&f, "3 to answer").await;
     for (left, key) in [("2 to answer", b"1"), ("1 to answer", b"2")] {
         a_while().await;
         view.keys(key);

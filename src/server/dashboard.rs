@@ -249,4 +249,16 @@ mod tests {
         assert!(FAVICON.body.starts_with("<svg") && FAVICON.body.len() < 2048);
         assert!(CSP.starts_with("default-src 'self'"));
     }
+
+    /// The dashboard's script, in Node where there is one (as on every runner of the checks).
+    #[test]
+    fn the_page_s_script_keeps_what_the_user_does() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.test.mjs");
+        let Ok(out) = std::process::Command::new("node").arg(file).output() else {
+            assert!(std::env::var_os("CI").is_none(), "no node here");
+            return;
+        };
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+    }
 }

@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 use time::OffsetDateTime;
 
 use super::{
-    bad, blocking, identity_json, internal, ok, parse_id, parse_provider, read_object, ts,
-    SIGNIN_RETENTION,
+    bad, blocking, identity_json, internal, ok, parse_id, parse_provider, read_object,
+    taken_message, ts, SIGNIN_RETENTION,
 };
 use crate::accounts::{AccountId, AccountMeta, Identity};
 use crate::providers::anthropic::anthropic_error;
@@ -175,8 +175,12 @@ pub(crate) async fn login(
     let hint = body.get("hint").and_then(Value::as_str).map(str::to_owned);
 
     let (a, rid) = (app.clone(), id.clone());
-    let existing = match blocking(move || a.registry.get(&rid)).await {
-        Ok(m) => m,
+    let found = blocking(move || (a.registry.get(&rid), a.registry.taken(&rid))).await;
+    let existing = match found {
+        Ok((None, true)) => {
+            return anthropic_error(409, "invalid_request_error", &taken_message(&id))
+        }
+        Ok((m, _)) => m,
         Err(r) => return r,
     };
     let provider = match (&existing, requested) {
