@@ -230,7 +230,12 @@ fun SessionDetailScreen(
     var menu by remember { mutableStateOf(false) }
     // An assistant's menu is a sheet: what pausing it and turning it off do stands there.
     val turnBox = assistant?.ui?.turnBox
-    LaunchedEffect(turnBox?.list) { menu = false }
+    // Turning off is for good: it asks once more, of the list whose menu was used.
+    var confirmOff by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(turnBox?.list) {
+        menu = false
+        confirmOff = null
+    }
     var renaming by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(false) }
@@ -690,8 +695,11 @@ fun SessionDetailScreen(
                                     Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = Spacing.s)) {
                                         TurnRows(turnBox) { to ->
                                             menu = false
-                                            haptics.confirm()
-                                            assistant.turn(turnBox.list, to)
+                                            if (to == Turn.Off) confirmOff = turnBox.list
+                                            else {
+                                                haptics.confirm()
+                                                assistant.turn(turnBox.list, to)
+                                            }
                                         }
                                         if (s != null) HorizontalDivider(Modifier.padding(vertical = Spacing.xs))
                                         // In line with the choices above: an item has 12dp of its own.
@@ -870,6 +878,21 @@ fun SessionDetailScreen(
     }
     rewind.error?.let { err ->
         RewindErrorDialog(err, onCopy = { clipboard.setText(AnnotatedString(it)) }, onDismiss = vm.rewind::dismissError, uncertain = rewind.uncertain)
+    }
+    if (turnBox != null && turnBox.list == confirmOff && turnBox.going == null) {
+        AlertDialog(
+            onDismissRequest = { confirmOff = null },
+            title = { Text("Turn off the assistant for ${turnBox.title}?") },
+            text = { Text(turnBox.offAsks) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmOff = null
+                    haptics.confirm()
+                    assistant.turn(turnBox.list, Turn.Off)
+                }) { Text("Turn off", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmOff = null }) { Text("Cancel") } },
+        )
     }
     if (renaming && s != null) {
         var name by remember { mutableStateOf(s.name) }

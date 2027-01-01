@@ -127,6 +127,8 @@ class TurnsTest {
         val none = one.copy(sessions = 0, atWork = 0)
         assertEquals("It starts, merges and removes nothing until you resume.", none.does(Turn.Pause))
         assertEquals("It ends. Open pull requests stay open for you to merge. Nothing is deleted, and its list is kept.", none.does(Turn.Off))
+        assertEquals("It ends: its session becomes yours, open pull requests stay open for you to merge, and nothing is deleted.", one.offAsks)
+        assertEquals("It ends: open pull requests stay open for you to merge, and nothing is deleted.", none.offAsks)
         val paused = one.copy(paused = true)
         assertEquals(listOf(Turn.Resume, Turn.Off), paused.choices)
         assertEquals("It goes on where it was, with what you said and answered meanwhile.", paused.does(Turn.Resume))

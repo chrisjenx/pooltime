@@ -10,6 +10,7 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasStateDescription
 import androidx.compose.ui.test.hasTestTag
@@ -282,6 +283,7 @@ class AssistantsTest {
         open("shop")
         menu()
         rule.onNodeWithText("Turn off").performClick()
+        confirm()
         shown("Turning it off…")
         rule.onNodeWithTag(ASSISTANT_PAGE).assertIsDisplayed()
         server.turnGate!!.complete(Unit)
@@ -291,6 +293,35 @@ class AssistantsTest {
         rule.onNodeWithTag(assistantRowTag("shop")).assertDoesNotExist()
         drawn()
         shot("turn-off")
+    }
+
+    /** It asks once more, and neither Cancel nor back does anything. */
+    @Test
+    fun turningOffAsksOnceMore() {
+        setUp()
+        show()
+        open("shop")
+        for (away in listOf<() -> Unit>(
+            { rule.onNodeWithText("Cancel").performClick() },
+            { rule.runOnUiThread { (org.robolectric.shadows.ShadowDialog.getLatestDialog() as androidx.activity.ComponentDialog).onBackPressedDispatcher.onBackPressed() } },
+        )) {
+            menu()
+            rule.onNodeWithText("Turn off").performClick()
+            shown("Turn off the assistant for shop?")
+            rule.onNodeWithText("It ends: its 2 sessions become yours, open pull requests stay open for you to merge, and nothing is deleted.").assertIsDisplayed()
+            drawn()
+            shot("turn-off-asks")
+            away()
+            until("no question") { rule.onAllNodesWithText("Turn off the assistant", substring = true).fetchSemanticsNodes().isEmpty() }
+            rule.onNodeWithTag(ASSISTANT_PAGE).assertIsDisplayed()
+        }
+        assertEquals(emptyList<String>(), server.sent.filter { it.startsWith("/lists/shop ") })
+    }
+
+    /** The second press, in the question. */
+    private fun confirm() {
+        shown("Turn off the assistant for shop?")
+        rule.onNode(hasText("Turn off") and hasClickAction()).performClick()
     }
 
     @Test

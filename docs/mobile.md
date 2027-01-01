@@ -460,7 +460,7 @@ over. **Something is wrong…** takes your words, and the assistant corrects the
 menu of the page stops it. Without a connection nothing here is kept to go out later: a yes goes at once, or not at all.
 
 Once it is approved, **⋮** on its screen has **Pause** (**Resume** while it is paused) and **Turn off**, each with what it does, above what
-the menu has for every session. The screen keeps what it showed until the server answers, up to a minute, and says so when its machine
+the menu has for every session. **Turn off** asks once more before it does it. The screen keeps what it showed until the server answers, up to a minute, and says so when its machine
 couldn't do it. Turned off, you are back on the list. An older fleet server has no such choices.
 
 ## Questions a session keeps for you

@@ -42,6 +42,16 @@ data class TurnBox(
 ) {
     val choices: List<Turn> get() = listOf(if (paused) Turn.Resume else Turn.Pause, Turn.Off)
 
+    /** What the question says before it is turned off. */
+    val offAsks: String get() {
+        val its = when (sessions) {
+            0 -> ""
+            1 -> "its session becomes yours, "
+            else -> "its $sessions sessions become yours, "
+        }
+        return "It ends: ${its}open pull requests stay open for you to merge, and nothing is deleted."
+    }
+
     fun does(turn: Turn): String = when (turn) {
         Turn.Pause -> {
             val work = when (atWork) {
