@@ -542,6 +542,25 @@ class AssistantsTest {
         rule.waitForIdle()
     }
 
+    /** They write to the assistant, in the page's own field and then in the chat beside it: no other one takes its place. */
+    @Test
+    @Config(qualifiers = "w884dp-h1104dp-xhdpi")
+    fun aQuestionThatGoesLeavesThemWhereTheyWrite() {
+        server.lists["shop"] = list("shop", mapOf("Q1" to cards), shopWants)
+        show()
+        rule.onNodeWithText("Answer 2 questions").performClick()
+        tagged(QUESTION_PANE)
+        rule.onNodeWithTag(TELL_FIELD).performClick().performTextInput("Gift cards")
+        server.closes("shop", "Q1")
+        gone(QUESTION_PANE)
+        shown("I look after the shop.")
+        rule.onNodeWithText("shop assistant").assertExists()
+        rule.onNodeWithTag(COMPOSER_FIELD).performClick().performTextInput("And")
+        rule.waitForIdle()
+        rule.onNodeWithTag(COMPOSER_FIELD).assertIsFocused()
+        rule.onNodeWithText("Publish the post about the move on Monday?").assertDoesNotExist()
+    }
+
     /** With the keyboard up a tap on an answer only puts it away, whichever field had it. */
     @Test
     @Config(qualifiers = "w884dp-h1104dp-xhdpi")

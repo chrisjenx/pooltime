@@ -118,6 +118,8 @@ class AssistantPart internal constructor(
     /** The own-words field's, and that of the field for the assistant. */
     private val focus: ComposerFocus,
     private val tellFocus: ComposerFocus,
+    /** That of the chat's. */
+    internal val chatFocus: ComposerFocus,
     private val reading: Reading,
     private val about: MutableState<String?>,
     private val beside: MutableState<Boolean>,
@@ -253,8 +255,9 @@ private fun rememberAssistantPart(vm: AssistantViewModel, ui: AssistantUi, tab: 
     val about = rememberSaveable { mutableStateOf<String?>(null) }
     val focus = rememberComposerFocus()
     val tellFocus = rememberComposerFocus()
+    val chatFocus = rememberComposerFocus()
     val haptics = rememberHaptics()
-    val stays = tab.value == BoardTab.Chat || tellFocus.focused
+    val stays = tab.value == BoardTab.Chat || tellFocus.focused || chatFocus.focused
     LaunchedEffect(vm, stays) { vm.stay(stays) }
     val actions = remember(vm, picture) {
         fun taken(it: Boolean) = it.also { if (it) haptics.confirm() }
@@ -282,5 +285,5 @@ private fun rememberAssistantPart(vm: AssistantViewModel, ui: AssistantUi, tab: 
             onOpenSession = onOpenSession,
         )
     }
-    return AssistantPart(vm, ui, tab, wide, picture, actions, focus, tellFocus, reading, about, beside, onFile, onOpenSession)
+    return AssistantPart(vm, ui, tab, wide, picture, actions, focus, tellFocus, chatFocus, reading, about, beside, onFile, onOpenSession)
 }

@@ -271,7 +271,7 @@ fun SessionDetailScreen(
     // Its machine is offline (or back, reconnecting): shown, nothing sent, live again by itself.
     val offline = ui.offline
     val offlineText = offline?.let { offlineMessage(it, nowMs()) }
-    val focus = rememberComposerFocus()
+    val focus = assistant?.chatFocus ?: rememberComposerFocus()
     val scope = rememberCoroutineScope()
     // The questions it keeps for its owner, when it has a board: they come first, its chat is beside.
     val boardVm: BoardViewModel = koinViewModel(key = "board:$sessionId") { parametersOf(sessionId) }
