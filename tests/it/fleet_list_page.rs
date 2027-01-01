@@ -384,3 +384,100 @@ async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
     assert!(shown.contains("the receipt should show the day"), "{shown}");
     assert!(shown.contains("Only in the sale"), "{shown}");
 }
+
+/// The page stays open all the time: an answered question says that the assistant hasn't read the answer
+/// yet, also after the page was left, and goes by itself once it has. Their own words then stand where
+/// other words for the assistant do until they are sorted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answered_question_leaves_the_page_once_the_assistant_has_read_the_answer() {
+    let f = start_in(|dir| Settings {
+        fleet_db: Some(dir.join("fleet.db")),
+        stale_after: std::time::Duration::from_secs(3600),
+        ..Settings::default()
+    })
+    .await;
+    let m = f.join(Role::Machine, "mini").await;
+    f.report(&m, &the_assistants_machine()).await;
+    let v = f.join(Role::View, "owner").await;
+    a_list(&f, &v).await;
+    let request = json!({"title": "Sale price", "words": "show the sale price",
+        "own": "seen in the shop"});
+    tool(&f, &m, "list_add", request).await;
+    for (text, request) in [
+        ("Show the old price?", Some("R1")),
+        ("Release on a Friday?", None),
+        ("Which colour for the banner?", None),
+    ] {
+        let mut ask = json!({"text": text, "kind": "look", "areas": {},
+            "options": [{"label": "Yes, do it"}, {"label": "Better not"}]});
+        if let Some(r) = request {
+            ask["request"] = json!(r);
+        }
+        tool(&f, &m, "list_ask", ask).await;
+    }
+
+    let a_while = || tokio::time::sleep(std::time::Duration::from_secs(2));
+    let mut view = the_page(&f, 0, "3 to answer").await;
+    for (left, key) in [("2 to answer", b"1"), ("1 to answer", b"2")] {
+        a_while().await;
+        view.keys(key);
+        view.shows("enter to answer: ").await;
+        view.keys(b"\r");
+        view.shows(left).await;
+    }
+    a_while().await;
+    view.keys(b"3");
+    view.shows("type your answer, then enter").await;
+    view.keys(b"light green");
+    view.keys(b"\r");
+    view.shows("✓ Which colour for the banner?").await;
+    // All three are there, and nobody has read them.
+    let waits = |view: &mut View| {
+        view.read();
+        let screen = view.screen.screen().contents();
+        screen.matches("waits for the assistant").count()
+    };
+    until_it("three that wait", &mut view, |v| waits(v) == 3).await;
+    view.keys(b"\x1b");
+    view.shows("Shop: assistant").await;
+    view.keys(b"\r");
+    until_it("they still wait", &mut view, |v| waits(v) == 3).await;
+
+    let shown = tool(&f, &m, "list_show", json!({})).await;
+    assert!(shown.contains("light green"), "{shown}");
+    let gone = |view: &mut View| {
+        view.read();
+        let screen = view.screen.screen().contents();
+        ![
+            "Show the old price?",
+            "Release on a Friday?",
+            "✓ Which colour",
+        ]
+        .iter()
+        .any(|q| screen.contains(q))
+    };
+    until_it("they leave by themselves", &mut view, gone).await;
+    view.shows("being sorted").await;
+    view.shows("light green").await;
+    let sort =
+        json!({"message": "M1", "requests": [{"title": "Banner colour", "words": "light green"}]});
+    tool(&f, &m, "list_sort", sort).await;
+    until_it("only the request is left of it", &mut view, |v| {
+        v.read();
+        let screen = v.screen.screen().contents();
+        !screen.contains("light green") && screen.contains("Banner colour")
+    })
+    .await;
+    view.keys(&[0x1a]);
+}
+
+/// Wait until `is` of the `view`, without a key.
+async fn until_it(what: &str, view: &mut View, mut is: impl FnMut(&mut View) -> bool) {
+    let most = std::time::Duration::from_secs(30);
+    let end = std::time::Instant::now() + most;
+    while !is(view) {
+        let screen = view.screen.screen().contents();
+        assert!(std::time::Instant::now() < end, "never: {what}\n{screen}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
