@@ -1635,8 +1635,8 @@
     return h("span", { class: "msg row-msg" + (m ? (m.ok ? " ok" : " err") : ""), text: m ? m.text : "" });
   }
   function setMsg(key, ok, text, lasts) {
-    ui.msgs[key] = { ok, text };
-    if (ok || lasts) setTimeout(() => { if (ui.msgs[key] && ui.msgs[key].text === text) { delete ui.msgs[key]; render(); } }, lasts || 4000);
+    const msg = ui.msgs[key] = { ok, text };
+    if (ok || lasts) setTimeout(() => { if (ui.msgs[key] === msg) { delete ui.msgs[key]; render(); } }, lasts || 4000);
   }
   // `say` reads the answer where it can be one that saved nothing: [done, text, how long it shows].
   async function mutate(key, method, path, body, say) {
@@ -1711,7 +1711,8 @@
   async function profileAction(kind, names) {
     const body = names === null ? { all: true } : { profiles: names.filter((n) => n.trim()) };
     if (body.profiles && !body.profiles.length) { setMsg("profiles", false, "enter a profile id or directory"); render(); return; }
-    if (await mutate("profiles", "POST", "/api/v1/profiles/" + kind, body, profilesSaid) && (ui.msgs.profiles || {}).ok) delete ui.drafts.profiles;
+    const out = await mutate("profiles", "POST", "/api/v1/profiles/" + kind, body, profilesSaid);
+    if (out && profilesSaid(out)[0]) delete ui.drafts.profiles;
     render();
   }
   async function copyFrom(input, msg) {
@@ -1772,9 +1773,11 @@
   function recheckSaid(out) {
     if (!out) return [true, "Checked"];
     if (out.status === "billing") return [false, "Checked: still a billing problem", 15000];
+    // The pool lifts the block before it asks; only the answer to that says whether billing is fine.
     const why = out.refresh && out.refresh !== "ok" ? out.refresh : out.poll;
-    return !why || why === "ok" || why === "not_supported" ? [true, "Checked"]
-      : [false, "Checked, but its usage could not be read (" + why + ")", 15000];
+    if (!why || why === "ok") return [true, "Checked"];
+    return why === "not_supported" ? [true, "Billing block lifted; not checked (usage checks are off)", 15000]
+      : [false, "Billing block lifted, but its usage could not be read (" + why + ")", 15000];
   }
   function recheck(id) { mutate("acct:" + id, "POST", "/api/v1/accounts/" + encodeURIComponent(id) + "/recheck", {}, recheckSaid); }
 

@@ -334,7 +334,15 @@ const tests = {
     await page.press(page.button('Connect'));
     assert.match(page.text(), /Not all was written for work/);
     assert.equal(page.labelled('profile to connect').value, '/long/path', 'there to try again');
-    pool['POST /api/v1/profiles/disconnect'] = { ok: true, profiles: [{ id: 'work', outcome: 'written' }] };
+    pool['POST /api/v1/profiles/connect'] = pool['POST /api/v1/profiles/disconnect'] = { ok: true, profiles: [{ id: 'work', outcome: 'written' }] };
+    const [slow, go] = later();
+    pool[STATUS] = () => slow;
+    page.button('Connect').fire('click');
+    await page.settle();
+    await page.wait(6000);
+    go(status({ profiles: [{ id: 'work', settings_dir: '/x' }] }));
+    await page.settle();
+    assert.equal(page.labelled('profile to connect').value, '', 'saved, so emptied');
     await page.press(page.button('Disconnect'));
     assert.match(page.text(), /Saved/);
 
@@ -342,8 +350,17 @@ const tests = {
     const cards = await open(blocked, { hash: '#accounts' });
     await cards.press(cards.button('Recheck billing'));
     assert.match(cards.text(), /still a billing problem/);
-    await cards.wait(20000);
+    await cards.wait(12000);
+    await cards.press(cards.button('Recheck billing'));
+    await cards.wait(12000);
+    assert.match(cards.text(), /still a billing problem/, 'the second one has its own time');
+    await cards.wait(8000);
     assert.doesNotMatch(cards.text(), /still a billing problem/);
+    for (const [poll, said] of [['ok', /Checked/], ['not_supported', /lifted; not checked/], ['transport:timeout', /lifted, but.*transport:timeout/]]) {
+      blocked['POST /api/v1/accounts/alpha/recheck'] = { ok: true, status: 'ready', poll, refresh: null };
+      await cards.press(cards.button('Recheck billing'));
+      assert.match(cards.text(), said);
+    }
   },
 
   async 'a load that failed does not say "Loading…" too'() {
