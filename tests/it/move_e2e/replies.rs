@@ -481,6 +481,42 @@ async fn pass_on(rig: &Rig, sid: &str, answers: Value) -> (bool, String) {
     (r["result"]["isError"] == true, text)
 }
 
+/// The answer passed on was taken. If not, whether it got lost or only its confirmation: what the agent
+/// did, how the question ended, and whether the model has the answer after all.
+async fn took(rig: &Rig, sid: &str, failed: bool, said: &str) {
+    if !failed && said.contains("took the answer") {
+        return;
+    }
+    let (since, mut model) = (Instant::now(), None);
+    while model.is_none() && since.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        model = answered(rig).map(|a| (since.elapsed(), a));
+    }
+    let log = rig::read(&rig.laptop.log);
+    let about = [
+        ": reply ",
+        "answer to a dialog",
+        "no text to the dialog",
+        "WARN",
+    ];
+    let log = log.lines().filter(|l| about.iter().any(|a| l.contains(a)));
+    let t = rig::read(&rig.laptop.transcript(sid).unwrap());
+    let rows = (t.lines()).filter_map(|l| serde_json::from_str::<Value>(l).ok());
+    let rows = rows.skip_while(|r| !r["message"]["content"].to_string().contains(DIALOG));
+    let rows = rows.map(|r| {
+        let (kind, at) = (&r["type"], &r["timestamp"]);
+        format!(
+            "{at} {kind} {} {}",
+            r["message"]["content"], r["toolUseResult"]
+        )
+    });
+    panic!(
+        "{said}\n--- the model got, after that: {model:?}\n--- the agent\n{}\n--- the session\n{}",
+        log.collect::<Vec<_>>().join("\n"),
+        rows.collect::<Vec<_>>().join("\n"),
+    );
+}
+
 /// A session at its open question, with nothing in front of it.
 async fn at_a_question(rig: &Rig, question_hook: bool) -> rig::Session {
     ask_first(&rig.laptop, question_hook);
@@ -528,7 +564,7 @@ async fn e2e_a_question_is_answered_after_the_agent_restarted() {
     .await;
     let blue = json!([{"question": QUESTION, "picked": ["Blue"], "note": "a dark one"}]);
     let (failed, said) = pass_on(&rig, &s.sid, blue).await;
-    assert!(!failed && said.contains("took the answer"), "{said}");
+    took(&rig, &s.sid, failed, &said).await;
     let got = rig
         .wait("the answer", rig::SESSION_WAIT, async |r| answered(r))
         .await;
@@ -689,7 +725,7 @@ async fn e2e_an_answer_passed_on_needs_no_hook_for_one_question() {
     let s = at_a_question(&rig, false).await;
     let blue = json!([{"question": QUESTION, "picked": ["Blue"], "note": "a dark one"}]);
     let (failed, said) = pass_on(&rig, &s.sid, blue).await;
-    assert!(!failed && said.contains("took the answer"), "{said}");
+    took(&rig, &s.sid, failed, &said).await;
     let got = rig
         .wait("the answer", rig::SESSION_WAIT, async |r| answered(r))
         .await;
