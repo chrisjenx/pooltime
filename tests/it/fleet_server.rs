@@ -4226,14 +4226,14 @@ async fn a_permission_prompt_is_allowed_or_denied_end_to_end() {
     std::fs::create_dir_all(&agents).unwrap();
     std::fs::write(&transcript, "").unwrap();
     std::fs::create_dir_all(profile.join("sessions")).unwrap();
-    // What Claude Code's process says of the session.
+    // What Claude Code's process says of the session: this one's, as it has to run.
+    let own = profile.join(format!("sessions/{}.json", std::process::id()));
     let status = |v: Value| {
         let mut all = json!({"sessionId": sid, "unwatched": true});
         for (k, v) in v.as_object().unwrap() {
             all[k] = v.clone();
         }
-        let at = profile.join("sessions/4242.json");
-        std::fs::write(at, all.to_string()).unwrap();
+        std::fs::write(&own, all.to_string()).unwrap();
     };
     let mut cfg = m.join(&f, "mini", &[".claude-personal"]).await;
     cfg.prompts.answers = true;
@@ -4284,7 +4284,7 @@ async fn a_permission_prompt_is_allowed_or_denied_end_to_end() {
         // Claude Code: it goes on, or tells Claude that it may not.
         let session = tokio::task::spawn_blocking({
             let (transcript, agents) = (transcript.clone(), agents.clone());
-            let at = profile.join("sessions/4242.json");
+            let at = own.clone();
             let busy = json!({"sessionId": sid, "status": "busy", "unwatched": true});
             move || {
                 let out = hook.wait_with_output().unwrap();
