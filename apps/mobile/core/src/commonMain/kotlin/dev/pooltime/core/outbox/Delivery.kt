@@ -39,8 +39,11 @@ sealed interface WaitsOn {
     data object Connection : WaitsOn
     data class Machine(val name: String) : WaitsOn
 
-    /** The session asks a question by now, which this must not answer. */
-    data object Question : WaitsOn
+    /**
+     * The session asks a question by now, which this must not answer: [text] as far as it is known here. [refused]: its
+     * owner said to send it, and the session's machine found the question open.
+     */
+    data class Question(val text: String? = null, val refused: Boolean = false) : WaitsOn
 
     /** An answer, until the conversation shows that its question is still open. */
     data object Conversation : WaitsOn
@@ -122,7 +125,7 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
         val new = m.tries == 0 && !m.maybe
         when {
             at.offline != null -> waits(WaitsOn.Machine(at.offline.machine))
-            m.card == null && at.session?.let { heldByQuestion(m, it, at.now) } == true -> waits(WaitsOn.Question)
+            m.card == null && at.session?.let { heldByQuestion(m, it, at.now) } == true -> waits(WaitsOn.Question())
             new && at.link == Link.Connecting -> Delivery.Sending
             at.link is Link.Failed -> waits(WaitsOn.Access(at.link.error.message ?: "the server refuses this phone"))
             m.why == Outbox.LOCKED -> waits(WaitsOn.Access("this phone's access was revoked"))

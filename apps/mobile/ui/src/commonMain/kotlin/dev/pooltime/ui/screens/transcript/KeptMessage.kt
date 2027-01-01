@@ -122,7 +122,14 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
         is Delivery.Waiting -> (if (d.maybe) (if (many) "${k.count} messages not confirmed yet" else "Not confirmed yet") else notYet) to when (val on = d.on) {
             WaitsOn.Connection -> "no connection, $sends when you're back online"
             is WaitsOn.Machine -> "$sends when ${on.name} is back online"
-            WaitsOn.Question -> "$sends after you answer Claude's question"
+            is WaitsOn.Question -> {
+                val asks = on.text?.let(::cutQuestion)
+                when {
+                    on.refused -> "Claude would take $it as your answer to ${asks ?: "its open question"}"
+                    asks == null -> "$sends after you answer Claude's question"
+                    else -> "$sends after you answer $asks"
+                }
+            }
             WaitsOn.Conversation -> "$sends once this conversation shows its question is still open"
             WaitsOn.Board -> "$sends once the list of questions is seen to ask this still"
             WaitsOn.Turn -> if (many) "send after the message before them" else "sends after the message before it"
@@ -150,10 +157,19 @@ fun keptWords(k: KeptUi): Pair<String, String?> {
     }
 }
 
+/** A question in the line under a message, in quotes: where it is long, the sentence that asks, cut between words. */
+private fun cutQuestion(text: String): String {
+    val one = text.trim().replace(Regex("""\s+"""), " ")
+    val asks = if (one.length <= QUESTION_MAX) one else one.split(Regex("""(?<=[.!?:])\s""")).lastOrNull { it.endsWith("?") } ?: one
+    return "“" + (if (asks.length <= QUESTION_MAX) asks else asks.take(QUESTION_MAX - 1).substringBeforeLast(' ') + "…") + "”"
+}
+
+private const val QUESTION_MAX = 90
+
 private fun toneOf(d: Delivery): Tone = when (d) {
     is Delivery.Refused -> Tone.Failed
     is Delivery.Unsure, Delivery.NotSeen -> Tone.Yours
-    is Delivery.Waiting -> if (d.on == WaitsOn.Question) Tone.Yours else Tone.Calm
+    is Delivery.Waiting -> if (d.on is WaitsOn.Question) Tone.Yours else Tone.Calm
     is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval || d.by is HeldBy.Machine) Tone.Yours else Tone.Calm
     else -> Tone.Calm
 }
@@ -186,7 +202,10 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
     val edit = Act(if (k.answer && d is Delivery.Waiting) "Change answer" else "Edit") { actions?.onEdit?.invoke(k.id) }
     fun again(label: String) = Act(label) { actions?.onAgain?.invoke(k.id) }
     val buttons = when {
-        actions == null || !d.stuck -> emptyList()
+        actions == null -> emptyList()
+        // Whatever is known of the question here: its machine says whether it is open.
+        d is Delivery.Waiting && d.on is WaitsOn.Question -> if (k.count == 0) emptyList() else listOf(again(if ((d.on as WaitsOn.Question).refused) "Send as my answer" else "Send now"))
+        !d.stuck -> emptyList()
         d == Delivery.Ended || (d is Delivery.Unsure && d.gone) || (d is Delivery.Refused && d.why == Why.Gone) -> listOf(delete, copy)
         d is Delivery.Refused && d.why == Why.QuestionOver -> listOf(delete, edit, again("Send as a message"))
         // Sent as it is, it could be taken as the answer to another question by now.
@@ -204,7 +223,7 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
     }
     val (verdict, rest) = keptWords(k)
     val said = if (rest == null) verdict else "$verdict · $rest"
-    val question = actions?.onQuestion?.takeIf { d == Delivery.Held(HeldBy.Question) || (d is Delivery.Waiting && d.on == WaitsOn.Question) }
+    val question = actions?.onQuestion?.takeIf { d == Delivery.Held(HeldBy.Question) || (d is Delivery.Waiting && d.on is WaitsOn.Question) }
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalAlignment = Alignment.End) {
         Box {
@@ -287,7 +306,10 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
             }
         }
         if (buttons.isNotEmpty()) {
-            KeptButtons(buttons, item.text.ifBlank { if (item.images == 1) "1 image" else "${item.images} images" })
+            // The line above keeps the height of a thing to tap, and that is room enough.
+            Box(if (question == null) Modifier else Modifier.offset(y = (-12).dp)) {
+                KeptButtons(buttons, item.text.ifBlank { if (item.images == 1) "1 image" else "${item.images} images" })
+            }
         }
     }
 }
@@ -298,7 +320,7 @@ private fun Mark(d: Delivery, color: Color, size: Dp) {
         Delivery.Sending -> return CircularProgressIndicator(Modifier.size(size * 0.85f), color = color, strokeWidth = 1.5.dp)
         is Delivery.Waiting -> when (d.on) {
             is WaitsOn.Machine -> return OfflineGlyph(size = (size.value * 0.7f).toInt())
-            WaitsOn.Question -> return Dot(color, size * 0.65f)
+            is WaitsOn.Question -> return Dot(color, size * 0.65f)
             else -> Icons.Default.Refresh
         }
         is Delivery.Held -> if (d.by == HeldBy.Question || d.by is HeldBy.Approval) return Dot(color, size * 0.65f) else if (d.by is HeldBy.Machine) Icons.Default.Info else Icons.Default.Check

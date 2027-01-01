@@ -121,7 +121,7 @@ class KeptMessagesTest {
         kept("Also rename the tab", Delivery.Held(HeldBy.Work)),
         kept("And bump the version", Delivery.Held(HeldBy.Question)),
         kept("Start with the login page", Delivery.Held(HeldBy.Approval("approve Bash"))),
-        kept("Keep the old endpoint", Delivery.Waiting(WaitsOn.Question)),
+        kept("Keep the old endpoint", Delivery.Waiting(WaitsOn.Question())),
     )
     private val long = "Before you merge, three things. First, rename the flag to match the docs. Second, the migration has to run before the deploy, not after, " +
         "so move that step up. Third, leave the old endpoint in for one more release and log a warning when it is called."
@@ -132,6 +132,17 @@ class KeptMessagesTest {
         kept(long, Delivery.Unsure(), id = "long"),
         kept("Are you done?", Delivery.NotSeen),
     )
+
+    @Test
+    fun aMessageThatWaitsForAQuestionNamesItAndCanGo() {
+        val ask = "Which branch should this go on?"
+        bubbles(
+            kept("Keep the old endpoint", Delivery.Waiting(WaitsOn.Question(ask))),
+            kept("And bump the version", Delivery.Waiting(WaitsOn.Question(ask, refused = true))),
+            kept("Skip the slow tests", Delivery.Waiting(WaitsOn.Question("The migration has to run before the deploy, and the old endpoint still has callers. Should it stay for one more release, or go now?"))),
+        )
+        shot("question")
+    }
 
     /** The session's machine keeps it, as the session didn't start: nothing says that it was sent. */
     @Test

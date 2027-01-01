@@ -157,7 +157,7 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
             is Delivery.Waiting -> Where(AnswerStep.Waiting, maybe = d.maybe, why = when (val on = d.on) {
                 WaitsOn.Connection -> "once this phone is connected again"
                 is WaitsOn.Machine -> "once ${on.name} is back"
-                WaitsOn.Question -> "once its own question is answered"
+                is WaitsOn.Question -> "once its own question is answered"
                 WaitsOn.Board -> "once its newest list is read"
                 WaitsOn.Turn -> "after your message before it"
                 is WaitsOn.Access -> "once this phone has access again"
