@@ -35,6 +35,7 @@ impl Row {
             line,
             spot: None,
             part: super::Part::Questions,
+            group: 0,
             cursor: None,
             seen: None,
             heads: false,
@@ -184,6 +185,7 @@ impl Builder<'_> {
 
     /// A heading, with `says` at its end; what has no room there, for under it.
     fn heads(&mut self, title: &str, says: &str) -> Option<String> {
+        self.begins();
         let left = vec![Span::styled(title.to_owned(), bold())];
         let says = plain(says);
         let fits = title.width() + 3 + says.width() <= self.width;
@@ -326,6 +328,7 @@ impl Builder<'_> {
             self.titled(name, says);
             return true;
         }
+        self.begins();
         let spot = Spot::Fold(f);
         let open = self.unfolded(f);
         let sign = if open { "▾ " } else { "▸ " };
@@ -454,6 +457,7 @@ impl Builder<'_> {
     }
 
     pub(in super::super) fn setup_answers(mut self) -> Vec<Row> {
+        self.part = super::Part::Rest;
         let spot = Spot::Approve;
         let text = Span::styled("1. Approve and start", self.style(&spot, Style::new()));
         self.push(vec![self.lead(&spot, 0, 2), text], Some(spot));

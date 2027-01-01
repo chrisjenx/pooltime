@@ -718,6 +718,7 @@ impl Builder<'_> {
         if l.stages.is_empty() {
             return;
         }
+        self.begins();
         let spot = Spot::Ways;
         let mut line = self.sign(&spot, "▸", grey());
         let title = Span::styled("How work gets done here", self.style(&spot, grey()));
@@ -748,6 +749,7 @@ impl Builder<'_> {
     }
 
     fn step(&mut self, x: &Stage, col: usize) {
+        self.begins();
         let l = &self.read.whole;
         let check = l
             .about
