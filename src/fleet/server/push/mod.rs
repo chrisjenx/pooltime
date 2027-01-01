@@ -1087,6 +1087,10 @@ pub fn spawn(state: &Arc<FleetState>) {
                     dispatcher.standing = alerts.standing();
                     for id in alerts.told_of(&look) {
                         detector.told_question(id);
+                        // As the server before this one knew.
+                        if dispatcher.shown.is_wait_left(id) {
+                            dispatcher.asked.insert(id.to_owned());
+                        }
                     }
                     dispatcher.forget_answered(&needs);
                     dispatcher
@@ -1304,22 +1308,26 @@ fn take_up(state: &FleetState, sender: &mut Sender) {
     let Sender {
         dispatcher, alerts, ..
     } = sender;
-    let asks = alerts.standing();
-    let mut left: Vec<(String, Shown)> = (asks.into_keys()).map(|id| (id, Shown::Asks)).collect();
-    if dispatcher.shown.is_first() {
-        let reg = state.registry();
-        let told = alerts.sessions_told().into_iter();
-        // News since took its place, and stays.
-        let up = told.filter(|(id, at)| reg.news_at(id).is_none_or(|news| news / 1000 < *at));
-        left.extend(up.map(|(id, _)| (id, Shown::Waiting)));
+    let shown = &mut dispatcher.shown;
+    // A view may have been revoked since.
+    if let Ok(all) = state.auth.push_tokens(None) {
+        shown.drop_where(|(t, _), _| !all.iter().any(|d| d.token == *t));
     }
-    if left.is_empty() {
+    let reg = state.registry();
+    shown.flags_known(|id| reg.needs_you(id).is_some());
+    if !shown.is_first() {
         return;
     }
+    let asks = alerts.standing().into_keys();
+    let mut left: Vec<(String, Shown)> = asks.map(|id| (id, Shown::Asks)).collect();
+    // News may have taken its place, however long ago it was told, and stays.
+    let told = alerts.sessions_told().into_iter();
+    let up = told.filter(|id| reg.news_at(id).is_none());
+    left.extend(up.map(|id| (id, Shown::Waiting)));
+    drop(reg);
     for token in clear_devices(&state.auth) {
         for (id, kind) in &left {
-            let key = (token.clone(), id.clone());
-            dispatcher.shown.left_by_older(key, *kind);
+            shown.left_by_older((token.clone(), id.clone()), *kind);
         }
     }
 }

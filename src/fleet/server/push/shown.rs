@@ -109,11 +109,21 @@ impl Shades {
         self.first
     }
 
-    /// A server before this one left `kind` there, unless more is known of it.
+    /// A server that kept nothing left `kind` there.
     pub fn left_by_older(&mut self, key: Key, kind: Shown) {
         if !self.shown.contains_key(&key) {
             self.stored(|s| s.insert(&key, kind));
             self.leave(key, kind);
+        }
+    }
+
+    /// The flags of sessions that `knows` is false of are scripts', which only their machines know: each goes
+    /// once its session is there and needs nobody, as a question does.
+    pub fn flags_known(&mut self, knows: impl Fn(&str) -> bool) {
+        for (key, kind) in &mut self.shown {
+            if *kind == Shown::Flag && !knows(&key.1) {
+                *kind = Shown::Waiting;
+            }
         }
     }
 
@@ -145,6 +155,12 @@ impl Shades {
     /// Whether `key` shows what a server before this one sent.
     pub fn is_left(&self, key: &Key) -> bool {
         self.left.contains(key)
+    }
+
+    /// Whether a phone shows what a server before this one sent of a wait of `session` itself.
+    pub fn is_wait_left(&self, session: &str) -> bool {
+        let wait = |k: &Key| matches!(self.get(k), Some(Shown::Waiting | Shown::Flag));
+        self.left.iter().any(|k| k.1 == session && wait(k))
     }
 
     pub fn get(&self, key: &Key) -> Option<Shown> {

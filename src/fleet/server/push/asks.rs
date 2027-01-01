@@ -330,21 +330,10 @@ impl Alerts {
         out
     }
 
-    /// The sessions whose owner was told of something they wait for, and when last (Unix milliseconds).
-    pub fn sessions_told(&self) -> HashMap<String, u64> {
-        let all = self.store.as_ref().map(Store::told_at);
-        let all = all.unwrap_or_else(|| Ok(Vec::new()));
-        let mut out = HashMap::new();
-        match all {
-            Ok(all) => {
-                for (k, at) in all.into_iter().filter(|(k, _)| !k.is_listed()) {
-                    let last = out.entry(k.of).or_insert(at);
-                    *last = at.max(*last);
-                }
-            }
-            Err(e) => tracing::warn!("what the phones show from before is not known: {e:#}"),
-        }
-        out
+    /// The sessions whose owner was told of something they wait for.
+    pub fn sessions_told(&self) -> HashSet<String> {
+        let all = self.told.iter().filter(|k| !k.is_listed());
+        all.map(|k| k.of.clone()).collect()
     }
 
     fn knows(&self, k: &Key) -> bool {
@@ -584,15 +573,12 @@ impl Store {
     }
 
     fn load(&self) -> anyhow::Result<Vec<Key>> {
-        Ok(self.told_at()?.into_iter().map(|(k, _)| k).collect())
-    }
-
-    /// What was told of and when (Unix milliseconds), the oldest first.
-    fn told_at(&self) -> anyhow::Result<Vec<(Key, u64)>> {
-        let mut q = (self.conn).prepare("SELECT what, at FROM push_asks ORDER BY at")?;
-        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
-        let rows = rows.collect::<Result<Vec<(String, u64)>, _>>()?;
-        let read = |(k, at): (String, u64)| Some((serde_json::from_str(&k).ok()?, at));
+        let mut q = self
+            .conn
+            .prepare("SELECT what FROM push_asks ORDER BY at")?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        let rows = rows.collect::<Result<Vec<_>, _>>()?;
+        let read = |k: String| serde_json::from_str(&k).ok();
         Ok(rows.into_iter().filter_map(read).collect())
     }
 

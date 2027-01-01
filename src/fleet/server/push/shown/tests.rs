@@ -7,10 +7,14 @@ use super::super::fake::{fake_fcm, register_phone_with, FakeFcm};
 use super::super::{news, PushPrefs};
 use super::*;
 use crate::config::PushCfg;
-use crate::fleet::proto::{MachineReport, SessionBoard, SessionInfo, SessionState, SessionStatus};
+use crate::fleet::proto::{
+    MachineReport, SessionBoard, SessionInfo, SessionState, SessionStatus, ShellWait,
+};
 use crate::fleet::server::auth::FleetAuth;
 use crate::fleet::server::{FleetState, Settings};
 
+/// The session whose flag says that the push loop runs.
+const FIRST: &str = "first";
 const PLUG: &str = "Plug in your iPhone";
 
 /// A fleet server that keeps its `fleet.db`, and a phone that pushes reach.
@@ -37,6 +41,7 @@ fn open(dir: &Path, fake: &FakeFcm) -> Arc<FleetState> {
     let settings = Settings {
         push,
         fleet_db: Some(db),
+        known_dir: Some(dir.to_owned()),
         ..Settings::default()
     };
     FleetState::new(auth, settings)
@@ -71,6 +76,20 @@ fn asks(id: &str) -> SessionInfo {
     }
 }
 
+/// At work, with a script that waits for its owner.
+fn script_waits(id: &str) -> SessionInfo {
+    let wait = ShellWait {
+        shell_id: "b1".into(),
+        what: PLUG.into(),
+        since: 1,
+        ..ShellWait::default()
+    };
+    SessionInfo {
+        shell_waits: vec![wait],
+        ..working(id)
+    }
+}
+
 /// At work, with a question on its board.
 fn on_board(id: &str, live: bool) -> SessionInfo {
     board(id, live, 1)
@@ -101,9 +120,14 @@ impl Rig {
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let state = open(dir.path(), &fake);
         let rig = Rig { state, fake, dir };
-        rig.report(ids.iter().map(|id| working(id)).collect());
+        let all = ids.iter().chain(&[FIRST]);
+        rig.report(all.map(|id| working(id)).collect());
         rig.state.start_push();
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        // What a machine says first is no news, so the push loop has to have seen it: once it told of this.
+        rig.flag(FIRST);
+        rig.fake.wait_for(1).await;
+        rig.settle(FIRST);
+        rig.fake.wait_for(2).await;
         rig
     }
 
@@ -140,6 +164,22 @@ impl Rig {
         self.state.bump();
     }
 
+    /// What the server saves of its machines now and then: so what they report since is not in it.
+    fn save_known(&self) {
+        let saved = crate::fleet::server::KnownSaved::default();
+        let (_, bytes) = self.state.known_due(&saved, Instant::now()).unwrap();
+        let file = self.dir.path().join(crate::fleet::server::KNOWN_FILE);
+        std::fs::write(file, bytes).unwrap();
+    }
+
+    /// As if the server had started [`EARLY`] ago.
+    async fn long_up(&self) {
+        let mut sender = self.state.push.sender.as_ref().unwrap().lock().await;
+        if let Some((since, _)) = sender.dispatcher.shown.unheard.as_mut() {
+            *since -= EARLY;
+        }
+    }
+
     fn flag(&self, id: &str) {
         self.state.raise_flag(id, PLUG, false).unwrap();
         self.state.bump();
@@ -150,10 +190,11 @@ impl Rig {
         self.state.bump();
     }
 
-    /// `(session, event)` of each push so far.
+    /// `(session, event)` of each push so far, but for those of [`FIRST`].
     fn sent(&self) -> Vec<(String, String)> {
         let all = self.fake.messages();
-        let all = all.iter().filter(|m| m["data"]["scope"] != "finished");
+        let all = (all.iter())
+            .filter(|m| m["data"]["scope"] != "finished" && m["data"]["session"] != FIRST);
         let said = |v: &Value| v.as_str().unwrap_or_default().to_owned();
         all.map(|m| (said(&m["data"]["session"]), said(&m["data"]["event"])))
             .collect()
@@ -283,7 +324,9 @@ async fn what_took_the_place_of_a_wait_stays_after_a_restart() {
         assert_eq!(rig.all(5).await, pushes(&all), "older: {older}");
         let without = |db: &Connection| {
             if older {
-                db.execute_batch("DROP TABLE push_shown").unwrap();
+                // The news waited behind the push of the question, so that is the newer one here.
+                db.execute_batch("DROP TABLE push_shown; UPDATE push_asks SET at = at + 600000")
+                    .unwrap();
             }
         };
         let rig = rig.updated(without).await;
@@ -355,11 +398,7 @@ async fn a_session_that_is_gone_goes_after_a_while_and_once() {
         let rig = rig.updated(without).await;
         rig.report(vec![working("here")]);
         assert_eq!(rig.all(1).await, pushes(&[told]), "older: {older}");
-        {
-            let mut sender = rig.state.push.sender.as_ref().unwrap().lock().await;
-            let (since, _) = sender.dispatcher.shown.unheard.as_mut().unwrap();
-            *since -= EARLY;
-        }
+        rig.long_up().await;
         let all = pushes(&[told, ("gone", CLEAR)]);
         assert_eq!(rig.all(2).await, all, "older: {older}");
         let rig = rig.restarted().await;
@@ -376,4 +415,60 @@ fn each_kind_is_read_as_it_was_written() {
         assert_eq!((kind.name(), Shown::named(name)), (name, kind));
     }
     assert_eq!(Shown::named("of a later version"), Shown::Other);
+}
+
+/// What the server saved of the session is from before its script waited, and says nothing of that.
+#[tokio::test]
+async fn a_scripts_flag_stays_until_its_machine_says_that_it_is_over() {
+    let rig = Rig::new(&["s0"]).await;
+    rig.save_known();
+    rig.report(vec![script_waits("s0")]);
+    let told = ("s0", ASKS);
+    assert_eq!(rig.all(1).await, pushes(&[told]));
+    let rig = rig.restarted().await;
+    let offline = rig.state.snapshot().offline_sessions;
+    assert!(offline.iter().any(|s| s.info.session_id == "s0"));
+    assert_eq!(rig.all(1).await, pushes(&[told]), "its machine is not back");
+    rig.long_up().await;
+    assert_eq!(rig.all(1).await, pushes(&[told]), "nor after a while");
+    rig.report(vec![script_waits("s0")]);
+    assert_eq!(rig.all(1).await, pushes(&[told]));
+    rig.report(vec![working("s0")]);
+    assert_eq!(rig.all(2).await, pushes(&[told, ("s0", CLEAR)]));
+}
+
+/// As without a restart: the push of the question stands for the flag too, and goes with the last of both.
+#[tokio::test]
+async fn a_flag_raised_after_a_restart_leaves_the_question_there() {
+    let rig = Rig::new(&["s0"]).await;
+    rig.report(vec![asks("s0")]);
+    let told = ("s0", ASKS);
+    assert_eq!(rig.all(1).await, pushes(&[told]));
+    let rig = rig.restarted().await;
+    rig.report(vec![asks("s0")]);
+    assert_eq!(rig.all(1).await, pushes(&[told]));
+    rig.flag("s0");
+    assert_eq!(rig.all(1).await, pushes(&[told]));
+    rig.settle("s0");
+    assert_eq!(rig.all(1).await, pushes(&[told]), "the question stands");
+    rig.report(vec![working("s0")]);
+    assert_eq!(rig.all(2).await, pushes(&[told, ("s0", CLEAR)]));
+}
+
+/// Of a phone whose view was revoked nothing is kept.
+#[tokio::test]
+async fn a_phone_that_is_gone_is_forgotten() {
+    let rig = Rig::new(&["s0"]).await;
+    let other = |db: &Connection| {
+        let row = "INSERT INTO push_shown (token, session, kind) VALUES ('gone', 's0', 'finished')";
+        db.execute_batch(row).unwrap();
+    };
+    let rig = rig.updated(other).await;
+    rig.report(vec![working("s0")]);
+    assert_eq!(rig.all(0).await, pushes(&[]));
+    let db = Connection::open(rig.dir.path().join("fleet.db")).unwrap();
+    let left = db.query_row("SELECT COUNT(*) FROM push_shown", [], |r| {
+        r.get::<_, i64>(0)
+    });
+    assert_eq!(left.unwrap(), 0);
 }
