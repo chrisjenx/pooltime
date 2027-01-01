@@ -29,7 +29,12 @@ impl Builder<'_> {
         if !asked && steps.is_empty() && finished.is_empty() && !unknown {
             return self.nothing();
         }
-        let style = amber().add_modifier(Modifier::BOLD);
+        // Amber says that something waits: not where all that stands here is over.
+        let c = self.all_counts();
+        let style = match c.answer + c.close + usize::from(unknown) {
+            0 => bold(),
+            _ => amber().add_modifier(Modifier::BOLD),
+        };
         let label = match self.width {
             NARROW.. => "who asks · since",
             _ => "since",
@@ -126,6 +131,22 @@ pub struct Counted {
     pub queued: usize,
 }
 
+impl Counted {
+    /// The columns of all of it in the longest words.
+    fn long(&self) -> usize {
+        let all = [
+            (self.answer, "to answer"),
+            (self.close, "to close"),
+            (self.stuck, "stuck"),
+            (self.working, "being worked on"),
+            (self.waiting, "waiting"),
+            (self.queued, "queued"),
+        ];
+        let its = all.iter().filter(|(n, _)| *n > 0);
+        its.map(|(n, what)| format!("{n} {what} · ").width()).sum()
+    }
+}
+
 impl Builder<'_> {
     /// What the page shows of each, in the words of its groups: counted from its own rows, so that the
     /// two never disagree.
@@ -163,18 +184,26 @@ pub fn head(page: &super::Page, read: &data::Read, c: Counted, columns: usize) -
         return ends(name, Vec::new(), columns);
     }
     let long = columns >= 120;
+    if !named && (long || width(&name) + of.width() + 2 + c.long() <= columns) {
+        name.push(of);
+    }
     if long {
-        if !named {
-            name.push(of);
-        }
         let is = match read.whole.about.running {
             crate::fleet::list::Running::On => "on",
             crate::fleet::list::Running::Paused => "paused",
             crate::fleet::list::Running::Off => "off",
             crate::fleet::list::Running::SettingUp => "being set up",
         };
-        let text = format!("   {is} · ctrl+x: its settings, pause");
-        name.push(Span::styled(text, grey()));
+        // The numbers matter more than the key's words.
+        let need = 2 + c.long();
+        let ways = [
+            format!("   {is} · ctrl+x: its settings, pause"),
+            format!("   {is} · ctrl+x: settings"),
+            format!("   {is}"),
+        ];
+        let fits = |t: &String| width(&name) + t.width() + need <= columns;
+        let way = ways.into_iter().find(fits).unwrap_or_default();
+        name.push(Span::styled(way, grey()));
     }
     let red = Style::new().fg(super::RED);
     let theirs = amber().add_modifier(Modifier::BOLD);

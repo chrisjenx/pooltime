@@ -28,6 +28,9 @@ pub struct Head {
     pub id: String,
     pub profile: String,
     pub rev: u64,
+    /// Another one once a request stands otherwise, which a session alone can do: the list keeps its `rev`
+    /// then. None from a server before this.
+    pub mark: Option<String>,
     pub assistant: Option<String>,
     /// `owner/repo`, with a folder in it where the list is for that.
     pub project: String,
@@ -48,6 +51,12 @@ pub struct Waits {
     pub questions: u64,
     /// Changes of how the assistant works, for them to approve.
     pub changes: u64,
+    /// What it will do for good unless they say no.
+    pub announced: u64,
+    /// Requests at a step of theirs with more after it.
+    pub steps: u64,
+    /// What is finished and only wants their yes: nothing stands still for that.
+    pub close: u64,
     /// What the first one is.
     pub first: String,
     /// Since when the oldest of them waits, where that is known.
@@ -56,7 +65,12 @@ pub struct Waits {
 
 impl Waits {
     pub fn any(&self) -> bool {
-        self.questions + self.changes > 0
+        self.to_answer() > 0
+    }
+
+    /// What the page calls "to answer".
+    pub fn to_answer(&self) -> u64 {
+        self.questions + self.changes + self.announced + self.steps
     }
 }
 
@@ -88,6 +102,7 @@ pub struct Read {
     pub profile: String,
     pub project: String,
     pub rev: u64,
+    pub mark: Option<String>,
     pub made_at: u64,
     /// The server's clock when it was read, and this computer's.
     pub now: u64,
@@ -140,6 +155,7 @@ pub fn heads(v: &Value) -> Vec<Head> {
             id: v["id"].as_str()?.into(),
             profile: v["profile"].as_str()?.into(),
             rev: v["rev"].as_u64()?,
+            mark: v["mark"].as_str().map(str::to_owned),
             assistant: v["about"]["assistant"].as_str().map(str::to_owned),
             project: v["project"].as_str().unwrap_or_default().into(),
             title: seen(&v["about"]["title"]),
@@ -149,6 +165,9 @@ pub fn heads(v: &Value) -> Vec<Head> {
             asks: Waits {
                 questions: v["asks"]["open"].as_u64().unwrap_or(0),
                 changes: v["asks"]["changes"].as_u64().unwrap_or(0),
+                announced: v["asks"]["announced"].as_u64().unwrap_or(0),
+                steps: v["asks"]["steps"].as_u64().unwrap_or(0),
+                close: v["asks"]["close"].as_u64().unwrap_or(0),
                 first: seen(&v["asks"]["first"]),
                 since: v["asks"]["since"].as_u64(),
             },
@@ -214,6 +233,7 @@ impl Read {
             profile: its.profile,
             project: its.project,
             rev: its.rev,
+            mark: v["mark"].as_str().map(str::to_owned),
             made_at: its.made_at,
             now: its.now.unwrap_or(at),
             at,

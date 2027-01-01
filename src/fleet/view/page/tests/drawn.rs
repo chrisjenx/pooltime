@@ -516,3 +516,168 @@ fn all_of_the_own_page_can_be_reached_in_a_small_window() {
         assert!(matches!(p.page().at, Spot::Fold(_)), "{:?}", p.page().at);
     }
 }
+
+/// The numbers of the top row, and how many rows there are of each.
+#[test]
+fn the_top_row_counts_what_stands_below() {
+    for from_server in [true, false] {
+        let (mut l, f) = listed();
+        if !from_server {
+            // One from before there were states: they are worked out here.
+            for (_, r) in l["requests"].as_object_mut().unwrap() {
+                r.as_object_mut().unwrap().remove("stands");
+            }
+        }
+        let mut p = shown(&l, f, (140, 120));
+        p.key(KeyCode::Esc);
+        at(&mut p, Spot::Fold(Fold::Queued));
+        p.key(KeyCode::Enter);
+        let s = p.screen();
+        let rows: Vec<&str> = s.lines().collect();
+        let under = |head: &str| {
+            let from = rows.iter().position(|r| r.contains(head));
+            let from = from.unwrap_or_else(|| panic!("{head} is not in\n{s}"));
+            let its = rows[from + 1..].iter();
+            its.take_while(|r| r.starts_with("   ") && !r.trim().is_empty())
+                .count()
+        };
+        let asked = rows.iter().filter(|r| r.starts_with(" ? ")).count();
+        let n = [
+            (asked, "to answer"),
+            (under("Finished: fine to close?"), "to close"),
+            (under(" ! stuck"), "stuck"),
+            (under(" ● being worked on"), "being worked on"),
+            (under(" ◷ waiting"), "waiting"),
+            (under("▾ queued"), "queued"),
+        ];
+        for (n, what) in n {
+            assert!(rows[0].contains(&format!("{n} {what}")), "{n} {what}\n{s}");
+        }
+        // Each request has one row at most.
+        for (_, r) in l["requests"].as_object().unwrap() {
+            if r["parent"].is_u64() {
+                continue;
+            }
+            let title = format!("{} ", r["title"].as_str().unwrap());
+            let its = rows.iter().filter(|r| r.contains(&title)).count();
+            assert!(its <= 1, "{title}: {its}\n{s}");
+        }
+        for t in ["Coupons can be combined", "Search by colour", "Gift cards"] {
+            assert_eq!(s.matches(t).count(), 1, "{t}\n{s}");
+        }
+    }
+}
+
+/// The page with one request, of which the server says `stands`.
+fn one(stands: Value, size: (u16, u16)) -> Page_ {
+    let (mut l, f) = drawn();
+    let who = l["requests"]["R1"]["who"].clone();
+    let passed = ["planned", "building", "in review", "merged", "live"];
+    let mut r = request("Postcode check", &passed, "", 2 * DAY);
+    r["who"] = who;
+    r["stands"] = stands;
+    l["requests"] = json!({"R1": r});
+    l["questions"] = json!({});
+    let mut p = shown(&l, f, size);
+    // Of the sessions only the assistant's asks nothing.
+    p.app.snap.sessions.truncate(2);
+    p.app.page_sync();
+    p.app.page_begin(p.now);
+    p.screen();
+    p
+}
+
+/// Why a request is stuck, in every way a server can say it.
+#[test]
+fn a_stuck_one_says_why() {
+    let who = json!({"id": "gone", "name": "Shop: sizes"});
+    for (why, says) in [
+        ("nobody", "nobody is on it"),
+        ("ended", "nobody is on it: its session ended 3h ago"),
+        ("failed", "nobody is on it: its session failed 3h ago"),
+        ("gone", "nobody is on it: its session is gone"),
+        ("idle", "its session sizes did nothing for 3h"),
+        (
+            "offline",
+            "the machine of its session sizes is offline for 3h",
+        ),
+        ("overdue", "it was due 3h ago, and nobody took it up"),
+        ("ask", "it is at a step of yours, and nobody asked you"),
+        ("of tomorrow", "nothing moves it"),
+    ] {
+        let stuck = json!({"why": why, "at": NOW - 3 * HOUR});
+        let stands = json!({"state": "stuck", "who": who, "stuck": stuck});
+        let mut p = one(stands.clone(), (140, 40));
+        p.has(" ! stuck  1");
+        p.has(says);
+        // The assistant wasn't told yet.
+        p.has("it was told");
+        p.has(" not yet\n");
+        let mut p = one(stands, (50, 30));
+        let s = p.screen().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(s.contains(says), "{s}");
+    }
+}
+
+/// A state that only a newer server knows still has a row, and what is finished without a step of theirs
+/// wants nothing.
+#[test]
+fn other_states_have_their_place_too() {
+    let mut p = one(json!({"state": "of tomorrow"}), (140, 40));
+    p.has(" ◷ waiting  1");
+    p.has(" ❯ Postcode check");
+    let live = json!({"since": NOW - HOUR, "proof": "release 2.4"});
+    let mut p = one(json!({"state": "finished", "live": live}), (140, 40));
+    p.hasnt("to close");
+    p.has("▸ finished  1   Postcode check");
+    p.hasnt("Finished: fine to close?");
+    // An answer that nothing on the page asks: its machine is away, say.
+    let mut p = one(
+        json!({"state": "answer", "asks": ["session:gone"]}),
+        (140, 40),
+    );
+    p.has("for your answer");
+}
+
+/// Their step in the middle of a request is a question like the others.
+#[test]
+fn a_step_of_theirs_with_more_after_it_is_a_question() {
+    let (mut l, f) = drawn();
+    l["about"]["stages"] = json!([
+        {"name": "building", "group": "moving"},
+        {"name": "on the test shop", "group": "moving"},
+        {"name": "you look", "group": "yours"},
+        {"name": "released", "group": "moving"}]);
+    let mut r = request("Postcode check", &["building", "on the test shop"], "", DAY);
+    r["stands"] = json!({"state": "pass", "live": {"since": NOW - 2 * HOUR},
+        "press": {"title": "Postcode check", "closes": false}});
+    l["requests"] = json!({"R1": r});
+    l["questions"] = json!({});
+    let mut p = shown(&l, f, (140, 40));
+    p.has(" ? Postcode check: fine to go on?   then: released · on the test shop since ");
+    p.has("the assistant    2h");
+    p.has("2 to answer");
+    at(&mut p, Spot::Request(1));
+    p.key(KeyCode::Enter);
+    p.has("❯▾ Postcode check");
+    p.has("How far");
+}
+
+/// What was sent stands in one line over the field, and then only where it went to.
+#[test]
+fn what_was_sent_stands_over_the_field_until_it_is_sorted() {
+    let (mut l, f) = listed();
+    l["messages"]["M9"] = json!({"text": "gift wrapping should cost 2 euro", "at": NOW,
+        "source": "pressed"});
+    let mut p = shown(&l, f, (140, 40));
+    p.app.snap.sessions[0].info.state = SessionState::Done;
+    p.app.snap.sessions[0].info.status = None;
+    let tray =
+        " sent just now: “gift wrapping should cost 2 euro”   it becomes work, or is answered \
+        under Since you were here\n❯ a wish";
+    p.has(tray);
+    l["messages"]["M9"]["sorted_at"] = json!(NOW);
+    l["rev"] = json!(7);
+    p.come(&l);
+    p.hasnt("gift wrapping should cost");
+}

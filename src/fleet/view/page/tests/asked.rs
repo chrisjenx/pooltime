@@ -637,7 +637,8 @@ fn a_prompt_is_allowed_only_by_going_there() {
 ";
     p.has(want);
     assert!(
-        p.says().starts_with("↓ to choose · → opens images"),
+        p.says()
+            .starts_with("↓ to choose · → opens the session images"),
         "{}",
         p.says()
     );

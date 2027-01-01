@@ -181,7 +181,7 @@ fn a_yes_goes_with_the_page_as_it_came() {
     l["setup"] = json!({"state": "approved", "waits": "mini-1 is offline"});
     l["rev"] = json!(6);
     p.come(&l);
-    p.has("shop assistant");
+    p.has("2 to answer");
     p.has("? Which line for the empty cart?");
     p.has("The assistant hasn't started yet: mini-1 is offline.");
     p.hasnt("Approve and start");

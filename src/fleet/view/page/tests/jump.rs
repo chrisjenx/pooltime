@@ -42,9 +42,8 @@ fn cursor_row(p: &mut Page_) -> usize {
 fn groups() -> Vec<Spot> {
     vec![
         Spot::Fold(Fold::Finished),
-        Spot::Request(6),
         Spot::Request(8),
-        Spot::Request(13),
+        Spot::Request(9),
         Spot::Request(17),
         Spot::Fold(Fold::Queued),
         Spot::Assistant,
@@ -70,9 +69,11 @@ fn it_stops_at_every_group_and_stays_at_both_ends() {
 #[test]
 fn up_goes_to_the_start_of_its_own_group_first() {
     let mut p = Page_::open(&day(), (104, 36));
-    on(&mut p, Spot::Request(10));
-    assert_eq!(jump(&mut p, KeyCode::Up), Spot::Request(8));
-    assert_eq!(jump(&mut p, KeyCode::Up), Spot::Request(6));
+    on(&mut p, Spot::Request(17));
+    p.quick(KeyCode::Down);
+    p.quick(KeyCode::Down);
+    assert_eq!(jump(&mut p, KeyCode::Up), Spot::Request(17));
+    assert_eq!(jump(&mut p, KeyCode::Up), Spot::Request(9));
     // An unfolded group is passed over as a whole, and its own line is where it starts.
     on(&mut p, Spot::Fold(Fold::Queued));
     p.key(KeyCode::Enter);
@@ -93,10 +94,13 @@ fn what_it_lands_on_is_in_sight_with_its_heading_and_rows_of_its_group() {
         let row = cursor_row(&mut p);
         let s = p.screen();
         let rows: Vec<&str> = s.lines().collect();
-        assert!(rows[row - 1].contains("building  "), "{size:?}\n{s}");
+        assert!(
+            rows[row - 1].contains("● being worked on  "),
+            "{size:?}\n{s}"
+        );
         // As in the session list, it stands no lower than the middle while more follows.
         assert!(row <= 2 + usize::from(size.1) / 2, "{size:?}\n{s}");
-        assert!(rows[row + 1].contains("Refund without"), "{size:?}\n{s}");
+        assert!(rows[row].contains("Refund without"), "{size:?}\n{s}");
     }
 }
 
@@ -120,7 +124,7 @@ fn a_question_that_is_open_and_words_that_are_typed_stay() {
     // And with words in the field, which stay there.
     p.write("a wish");
     assert_eq!(jump(&mut p, KeyCode::Down), Spot::Fold(Fold::Finished));
-    assert_eq!(jump(&mut p, KeyCode::Down), Spot::Request(6));
+    assert_eq!(jump(&mut p, KeyCode::Down), Spot::Request(8));
     assert_eq!(p.page().words.field.text, "a wish");
 }
 
@@ -182,19 +186,23 @@ fn on_a_set_up_page_it_goes_by_its_parts_to_the_answers() {
 #[test]
 fn what_is_taller_than_the_window_comes_with_its_heading() {
     let mut l = day();
-    // All they asked for came in one message: a long row, first under "Since yesterday".
+    // Twenty questions in one message: a long row under "Since you were here".
     l["messages"]["M1"] = json!({"text": "all of it", "at": NOW - HOUR, "source": "pressed",
-        "sorted_at": NOW - HOUR});
+        "sorted_at": NOW - HOUR,
+        "left_out": (0..20).map(|n| json!({"quote": format!("is {n} so?"), "why": "Yes."}))
+            .collect::<Vec<_>>()});
     let mut p = Page_::open(&l, (80, 24));
     // Not `jump`, which draws: how it is drawn the first time counts, and that it stays so.
     let key = KeyEvent::new(KeyCode::Down, KeyModifiers::ALT);
     p.app.handle_key(key, p.now);
+    p.screen();
+    assert_eq!(p.page().at, Spot::Fold(Fold::Finished));
+    p.app
+        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), p.now);
     let first = p.screen();
     assert_eq!(p.page().at, Spot::Message(1));
     let top: Vec<&str> = first.lines().skip(2).take(3).collect();
-    assert!(top.concat().contains("Since yesterday"), "{first}");
-    assert!(top.concat().contains("Delivery day"), "{first}");
-    assert!(!first.contains("What you asked for"), "{first}");
+    assert!(top.concat().contains("you asked: "), "{first}");
     assert_eq!(p.screen(), first);
 }
 
@@ -215,7 +223,7 @@ fn a_small_window_shows_the_same_when_it_is_drawn_again() {
 
 #[test]
 fn a_jump_away_from_a_prompt_and_back_allows_nothing() {
-    let mut f = fleet();
+    let mut f = asked::able();
     asked::at_prompts(&mut f, "images", &["p1"]);
     let mut p = asked::page_of(f, (104, 40));
     p.read_prompt(asked::install("p1"));

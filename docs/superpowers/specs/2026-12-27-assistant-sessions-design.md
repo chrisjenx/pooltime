@@ -583,6 +583,9 @@ Made for the try-out or because of it, and of use without an assistant:
 
 ## The list's page in the view (#660)
 
+**Redrawn on 31 December** ([its design](2026-12-31-assistant-page-redesign-design.md)): what stands where on the page, its top and bottom rows and the
+assistant's own page are as there. What is said here of questions, answers, changes and scripts still holds where the redesign doesn't say otherwise.
+
 **Decided:** the owner approved pictures 1 to 10 on 30 December, with the chat over the whole window, and 11 to 14 right after. The pictures are the
 design; the text says what they can't show. The project in them is made up. After the yes, the names of levels and areas were brought in line with
 the set-up's, and one example was replaced; the layout is the approved one. Built: 1 to 13. Left: 14 (the phone), what else needs a yes (15 to 21,

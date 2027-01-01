@@ -626,7 +626,7 @@ impl<'a> Builder<'a> {
             Some(q) => self.asked_by_list(&r.key, &q, start, rest),
             None => self.asked_by_session(&r.key, &head, start),
         }
-        if self.height >= SMALL {
+        if self.height >= LOW {
             self.gap();
         }
     }
@@ -825,8 +825,9 @@ impl<'a> Builder<'a> {
                 self.lead(&spot, 1, 3),
                 Span::styled(label, self.style(&spot, Style::new())),
             ];
-            if self.width > 80 {
-                line.push(Span::styled("   in your browser", grey()));
+            let more = Span::styled("   in your browser", grey());
+            if width(&line) + more.width() <= self.width {
+                line.push(more);
             }
             self.push(Line::from(fit(line, self.width)), Some(spot));
         }

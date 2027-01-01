@@ -4,14 +4,19 @@ The design: [the redesign](../specs/2026-12-31-assistant-page-redesign-design.md
 #807, described in `docs/fleet.md`, "The state of a request" on its branch.
 
 Three pull requests, each on top of the one before and each usable by itself. They merge together, in one go, once the last one is green, so
-that no release has a half-redrawn page. #807 merges first.
+that no release has a half-redrawn page. #802 merges first, then #807.
+
+Each is merged by `gh pr merge --squash` with a subject and a body of its own: the state comment on #807 says why GitHub's default text must not be used.
 
 ## 1. The assistant's own page (built)
 
 `Ctrl+X` on the page, or the list's last line, leads to what it may decide, how work gets done and its sessions (`src/fleet/view/page/rows/itself.rs`).
 What is open there is `Behind` in `mod.rs`; the actions are in `levels.rs`. #799 and #800 are in it.
 
-## 2. The list in four parts
+## 2. The list in four parts (built)
+
+In `src/fleet/view/page/rows/`: `needs.rs` (with the top row and its counts), `since.rs` (with the line over the field), `work.rs` (with an opened request). `data::states` takes what the
+server says of each request, or works it out with the server's own code. A finished request only opens so far: the press comes with part 3.
 
 - **Needs you**: "who asks · since" in the band. Questions, permission prompts, changes of what it decides (as plain questions), what it will do unless they say no, steps that only they
   pass, and "✓ Finished: fine to close?" as one line with a number. The top row's count counts these things, each once.
@@ -22,17 +27,17 @@ What is open there is `Behind` in `mod.rs`; the actions are in `levels.rs`. #799
 - The bottom line says only what is so at the cursor. `Tab` is always the chat. Jumps go over the new parts. What is done is no part; `Ctrl+F` finds it.
 - The list is read again when a head's `rev` is higher or its `mark` differs.
 - A server without `list_states`: states are worked out from stages and sessions, and closing says that it needs a newer server.
-- The assistant's row in the session list also says what waits to be closed (`asks.close`, `steps`, `announced`).
-- Also a pointer from the older design of the page (`2026-12-27-assistant-sessions-design.md`), "The page", to the redesign.
+- The assistant's row in the session list also says what waits to be closed (`asks.close`, `steps`, `announced`); what only wants to be closed doesn't make it amber.
 
 ## 3. Answers at once, and closing
 
 - An answer goes at once and can be changed until it was read: "on its way", "sent to the assistant · not read yet", "the assistant has read it". The row names who really reads it.
-  Too late is a 409 with the code `read`: "it has read your answer already: say below what is different". A session's own dialog counts as read once it took the answer.
+  Too late is a 400 with the code `read` (go by the code): "it has read your answer already: say below what is different". A session's own dialog counts as read once it took the answer.
   `HeldState::Holding`, `HOLD` and `HOLD_FOR_GOOD` go; `Lists.held`, `Sending`, `Waiting`, `Sent`, `answer_sent`, `dialog_sent` and `given` stay, the answers in the browser build on them.
 - A second `Enter` only when the question is `for_good` and the picked option is `yes`, or `yes` isn't set, or the words are their own.
 - Permission prompts go at once, and only once all of them was in view.
 - `1` closes a finished request; for a few seconds "closed just now" is green and `Enter` takes it back (`reopen`, until the assistant was told). `2` is "something is missing", with words.
+- `reopen` goes to the request in `press.items[0].request`, which for `pass` can be a part. `items` has all that a press passes, with their titles: say "with its 3 parts".
 - `press` goes back to the server as the JSON it came as (`shown`), never through a struct.
 - The owner's step in the middle of a request (`state` `pass`) is a row under Needs you:
   `? Postcode check: fine to go on?   then: released · on the test shop since 18:10          the assistant    2h`, white the question, grey the rest.
@@ -55,3 +60,14 @@ Of the first part:
 - The band of what it may decide says how often its pick was the owner's, as the page did before.
 - "only you", without "“fine, close it” on the list": comes with part 3.
 - A few words are longer at 80 columns than in the picture.
+
+Of the second part:
+
+- "live since yesterday 18:10 · release 2.4" where the picture has "live in the shop since …": the first words are the name of the last step that passed, the last ones what the assistant says.
+- A permission prompt says "images wants your permission" until it was opened once: only then does the view read what it is for. After that it says "images wants to run a command".
+- What the assistant proposes is asked in words that fit every proposal: "May it go by a new rule? Merging: …".
+- "in 20h" for a look later the same day, and "tomorrow, 08:00" for the next.
+- At 120 columns the top row says "ctrl+x: settings" where the longer text has no room beside all numbers.
+- *Finished* under "Since you were here", one line for what was closed or is done without a step of theirs; the assistant wanted this, no picture has it.
+- Titles get more room in windows wider than 140 columns.
+- An opened request scrolls only as far as it has to, so more of the page stands above it than in the picture.

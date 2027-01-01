@@ -9,7 +9,7 @@ use super::super::super::app::App;
 use super::super::super::model::{plain, work_group, Group as Work};
 use super::super::super::news::cut;
 use super::super::super::ui::grey;
-use super::super::{data, Fold, Page, Spot};
+use super::super::{data, Fold, Key, Page, Spot};
 use super::{bold, closed_by, ends, fit, width, Builder, Part, NARROW, WIDE};
 use crate::fleet::list::closing::Closing;
 use crate::fleet::list::levels::{Moved, Mover};
@@ -252,7 +252,15 @@ pub fn tray(app: &App, page: &Page, columns: usize, at: u64) -> Option<Line<'sta
     let read = page.read.as_ref().filter(|_| page.behind.is_none())?;
     let its = read.whole.messages.values().filter(|m| {
         let own = m.source == Source::Pressed && m.session.is_none();
-        own && m.sorted_at.is_none() && (m.to, m.about, m.change) == (None, None, None)
+        // An answer in their own words stands on its question's row as long as there is one.
+        let here = match m.to {
+            None => m.about.is_none() && m.change.is_none(),
+            Some(q) => {
+                let row = page.rows.iter().any(|r| r.key == Key::Asked(q));
+                !row && read.whole.questions.get(&q).is_some_and(|q| q.taken())
+            }
+        };
+        own && m.sorted_at.is_none() && here
     });
     let said = page.words.said.iter().filter(|s| s.about.is_none());
     let mut all: Vec<(&str, Option<u64>)> = its.map(|m| (m.text.as_str(), Some(m.at))).collect();

@@ -791,7 +791,11 @@ impl App {
                     (_, Some(h)) if p.unread == Some(h.rev) => false,
                     (None, None) => p.trouble.is_none(),
                     (None, Some(_)) => true,
-                    (Some(r), h) => h.is_some_and(|h| h.rev > r.rev) || p.setup_asks(now),
+                    (Some(r), h) => {
+                        let other =
+                            |h: &Head| h.rev > r.rev || (h.mark != r.mark && h.rev == r.rev);
+                        h.is_some_and(other) || p.setup_asks(now)
+                    }
                 };
                 new.then(|| Want::List(p.list.clone()))
             }
@@ -857,6 +861,11 @@ impl App {
             // Two answers can pass each other.
             Ok(read) if p.read.as_ref().is_some_and(|r| r.rev > read.rev) => {}
             Ok(read) => {
+                // What came is as new as what the heads say, or newer: it isn't read for that again.
+                let heads = self.lists.heads.iter_mut();
+                for h in heads.filter(|h| h.id == id && h.rev <= read.rev) {
+                    h.mark.clone_from(&read.mark);
+                }
                 let first = p.read.is_none();
                 if first {
                     p.opened = read.now;

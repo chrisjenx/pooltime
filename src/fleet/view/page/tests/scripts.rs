@@ -534,13 +534,13 @@ fn no_window_gives_a_yes_to_what_it_cut() {
 fn no_number_is_named_without_its_yes() {
     let mut l = steps(&["Q2"]);
     let mut p = asked(&mut l, proposal("live", &live("a")), (104, 48));
-    p.has("2–4 to choose");
+    p.has("2–4, then enter, to answer");
     at(&mut p, Spot::Question(Key::Change(1)));
-    p.has("2–4 or ↓ to choose, then enter");
+    p.has("2–4, then enter, to answer");
     yes(&mut p);
     p.has("not sent: read all of the script first");
     let (mut p, _) = news((104, 48));
-    p.has("1–4 or ↓ to choose, then enter");
+    p.has("1–4, then enter, to answer");
     p.size = (22, 90);
     p.screen();
     assert!(p.page().view.cut.get());

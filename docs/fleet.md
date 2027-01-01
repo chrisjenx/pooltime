@@ -3576,9 +3576,19 @@ The first that fits counts:
 
 ### The page of a list
 
-`Enter` on an assistant in `pooltime view` opens its list over the whole window: what waits for your answer, what happened since you
-were last there, what you asked for by stage, and the field at the bottom. `Tab` opens the chat, `←` there on an empty line brings you back. An
+`Enter` on an assistant in `pooltime view` opens its list over the whole window, in four parts, and the field at the bottom. `Tab` opens the chat, `←` there on an empty line brings you back. An
 assistant without a list opens as any session. The bottom line always says what `Enter` does. The phone app has [a shorter page](mobile.md#your-assistants), and the questions of all assistants in one run.
+
+| Part | What stands there |
+|---|---|
+| **Needs you** | only what you can press: questions, permission prompts, what the assistant proposes, what it will do for good unless you say no, a step that only you pass, and what is *Finished: fine to close?* |
+| **Since you were here** | what it decided without you, what it says to what you asked, and what is finished |
+| **Work** | every other open request once: `!` *stuck* with the reason and when the assistant was told, `●` *being worked on* with its session, when that was last active and what it says, `◷` *waiting* with for what and when somebody looks next, `▸` *queued*, which `Enter` unfolds |
+| **The assistant** | one line, which leads to [its own page](#the-assistants-own-page) |
+
+The top row counts what stands below, in the same words. A request about which something waits for you has no row of its own under *Work*: it stands with its question.
+`Enter` on a request opens it in place: what you asked for, how far it is, its parts, who is on it, what you wrote about it, and what you can do. What is closed is not on the page; `Ctrl+F` finds it.
+The server [works out how each request stands](#the-state-of-a-request). With one older than this, `pooltime view` does it, and can't say when the assistant was told that something is stuck.
 
 | Key | Does |
 |---|---|
@@ -3587,7 +3597,6 @@ assistant without a list opens as any session. The bottom line always says what 
 | a number, then `Enter` | answers the open question. `Enter` alone never does, nor within 1.5 seconds after the question came up |
 | the last number | answers in your own words |
 | type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |
-| `Tab` with text in the field and a question open | makes the text your answer to it; `Esc` puts it back |
 | `→` on an empty field | opens the session of that row |
 | `Ctrl+F` | finds, also in what is done |
 | `Ctrl+X` | opens [the assistant's own page](#the-assistants-own-page): what it may decide, how work gets done, its sessions, pause or turn off |
@@ -3596,7 +3605,7 @@ assistant without a list opens as any session. The bottom line always says what 
 | `←` with nothing typed where the cursor is | one step back, as `Esc`: closes what is open, then goes back to the sessions. In text it moves the cursor |
 
 An answer goes out after 5 seconds, 10 for what can't be undone; until then, and until the assistant has read it, `Enter` on it opens it again. Its row says that it waits for the assistant and since when,
-and leaves by itself 5 seconds after that has read it. An answer in your own words then stands under *Just now* until it is sorted. A question that ended without
+and leaves by itself 5 seconds after that has read it. A wish or question that you typed stands in a line over the field until the assistant has sorted it: then it is under *Work*, or is answered under *Since you were here*. A question that ended without
 you keeps its row, with the reason, until you leave the page. A click within 1.5 seconds after a row left does nothing. Leaving the page
 doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. An answer still held then goes at once. While the fleet server can't be reached it is tried again
 every few seconds as long as the view runs. Pictures of a question that waits open [with it in your browser](#answering-in-the-browser), where you can answer it too; those of one that is done open as one page from a private temporary folder. Nothing a session
@@ -3622,12 +3631,12 @@ project. You answer it there, and the answer goes straight to that session, not 
 **The chat** has a row of pooltime's on top: the project, how many questions wait for you, and the way back, which a click on the row
 is too, if the session takes the mouse. The session gets a window that is one row lower.
 
-**When the assistant proposes to decide more by itself**, or a new rule, that stands apart under the questions with `⇄`, and is counted by itself (`1 change`). It never opens
+**When the assistant proposes to decide more by itself**, or a new rule, that is a question like the others: *May it decide more by itself?* It never opens
 by itself. Opened, it is in a frame: what it does today, what from now on, and why, with answers of yours and what would have happened instead (that last is the assistant's word, as is all after *It says*). A number and `Enter` answer it;
 in a small window a yes counts only once all of it was in view. A yes goes out after 10 seconds. The frame then says what holds and since when, and *Take it back*
 undoes it, until you leave the page.
 
-**When it proposes a script** that tells whether a stage is done, or other stages, that stands there too (`How work gets done: …`). The frame of a script says that it would run by itself, why, what it does,
+**When it proposes a script** that tells whether a stage is done, or other stages, that is a question there too. The frame of a script says that it would run by itself, why, what it does,
 on which machines, and what the [automatic check](#checks) found, or that nothing checked it. Then the script itself: in the frame where it has room, else behind *Read the script*, over the whole window.
 
 - **A yes is to the text you had in view.** Until all of the script was, `1` is grey and says so, and so it is while the check reads it. Lines that seem to delete are red, and the yes counts them.
@@ -3635,8 +3644,8 @@ on which machines, and what the [automatic check](#checks) found, or that nothin
 - **When it changes while you have it open**, nothing moves: `1` turns grey, and *See what is new* leads to the new one. When it changed before your yes got there, the frame says *Not approved*.
 - "*Why*" and "*What it does*" are the words of whoever wrote it, which *Who wrote it* says. Only *Checked* is pooltime's.
 
-**What it decided without you** since you were last there is one line under "Since …", and so is each level that changed, with who changed it. `Enter` on a decision offers to undo
-it, and says first what that takes, or to be asked again. What can't be undone stands openly under the questions for the 24 hours before it is done, with a way to say no.
+**What it decided without you** since you were last there is one line under *Since you were here*. Where it asks you more again, because you undid something or chose otherwise, that stands there too; what you set yourself is on its own page. `Enter` on a decision offers to undo
+it, and says first what that takes, or to be asked again. What can't be undone stands under *Needs you* for the 24 hours before it is done, with a way to say no.
 
 #### The assistant's own page
 

@@ -124,8 +124,8 @@ fn a_change_stands_apart_and_never_opens_by_itself() {
     let mut l = shop(&["Q7"]);
     l["changes"]["C1"] = change();
     let mut p = open(&l, less(&["Q7"]).1, (104, 40));
-    p.has("1 to answer · 1 change");
-    p.has("⇄ What it decides: Releases   ●○○ ask me → ●●○ ask about some");
+    p.has("2 to answer");
+    p.has(" ? May it decide more by itself? Releases: “ask about some” instead of “ask me”");
     // The last question is answered: nothing opens.
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
@@ -178,7 +178,7 @@ fn a_yes_is_taken_back_before_and_after() {
     assert_eq!(p.page().at, Spot::Back(1));
     p.key(KeyCode::Enter);
     assert!(p.app.lists.held.is_empty());
-    p.has("1 change");
+    p.has("3 to answer");
 
     l["changes"]["C1"]["verdict"] = json!({"said": "yes", "at": NOW, "digest": "", "view": "me"});
     l["about"]["moves"] = json!([
@@ -260,7 +260,7 @@ fn no_and_own_words_go_as_they_are() {
 fn a_yes_in_a_small_window_takes_all_of_it_seen() {
     let (_, mut l) = proposed((56, 16));
     l["changes"]["C1"]["why"] =
-        json!("you said yes to it each time and changed nothing. ".repeat(6));
+        json!("you said yes to it each time and changed nothing. ".repeat(12));
     let small = || {
         let mut p = open(&l, less(&["Q2", "Q7"]).1, (56, 16));
         p.quick(KeyCode::Esc);
@@ -392,8 +392,9 @@ fn undoing_says_first_what_it_takes() {
     let mut l = shop(&[]);
     decided(&mut l);
     let mut p = open(&l, less(&[]).1, (104, 40));
-    p.has("decided without you  2");
-    p.has("⇄ Releases   ●○○ ask me → ●●○ ask about some   your yes,");
+    p.has("▸ it decided without you  2   ");
+    // What they set themselves stands on its own page.
+    p.hasnt("your yes,");
     at(&mut p, Spot::Fold(Fold::Decided));
     p.key(KeyCode::Enter);
     at(&mut p, Spot::Decision(2));
@@ -441,7 +442,7 @@ fn what_cannot_be_undone_is_said_openly_with_a_no() {
     let mut p = open(&l, less(&["Q7"]).1, (104, 40));
     p.has("! Delete the 340 test orders");
     p.has("in 23h unless you say no");
-    p.has("1 to answer · 1 can't be undone");
+    p.has("2 to answer");
     at(&mut p, Spot::Decision(9));
     p.key(KeyCode::Enter);
     p.key(KeyCode::Char('1'));
