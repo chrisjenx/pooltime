@@ -1342,6 +1342,9 @@ acme/shop
 | `Ctrl+C` | clear typed text, in a quick reply, the find box and a name too; on an empty prompt press it twice to quit |
 | `Ctrl+Z`, `/exit`, `/quit` | quit |
 
+While a task is typed the list shows no cursor, so the keys for one session (`Ctrl+X`, `Ctrl+T`, `Ctrl+R`, `Ctrl+L`,
+`Ctrl+G`, `Ctrl+P`, `Opt+A`, `Opt+D`) do nothing and say so.
+
 Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
 `Opt+F`). When the prompt or a quick reply spans more than one row on screen, whether from new lines
 or wrapping, `↑`/`↓` move the cursor up or down a row, keeping its column where the row is long
@@ -1452,6 +1455,8 @@ why it can't go on, such as an unknown session or a move), or after 2 minutes wi
 the link back, enough for a server update and a pool handover. The list then says why. A
 machine that refuses a session you are opening (at its limit of attach streams, say) ends it at
 once with its reason; one you already had open is asked again until the 2 minutes run out.
+While a session opens, a server that can't be reached is tried for 10 seconds; what you typed meanwhile goes to the
+session.
 
 A lost link ends only the attach client, never the session. An agent that hangs up its
 `claude attach` processes before it restarts onto an update doesn't report that as the

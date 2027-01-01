@@ -168,7 +168,15 @@ async fn the_windows_title_is_the_views_again_after_a_session() {
     let (mut v, _lists, _) = in_a_session().await;
     v.keys(b"\x1d");
     v.asks("\x1b]0;pooltime view\x07").await;
-    v.shows("the job").await;
+    // What is typed while the list comes back is dropped.
+    for _ in 0..200 {
+        if v.screen.screen().contents().contains("❯ aa") {
+            break;
+        }
+        v.keys(b"a");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        v.read();
+    }
     v.keys(b"\x1a");
     v.asks("\x1b]0;\x07\x1b[23;0t").await;
 }

@@ -550,8 +550,11 @@ esac
             .env_remove("TERM_PROGRAM")
             .env_remove("TERM_PROGRAM_VERSION")
             .envs(env.iter().copied())
-            .args(["view", "attach-pty", "--machine", "laptop"])
+            .args(["view", "attach-pty"])
             .args(args);
+        if !args.contains(&"--machine") {
+            cmd.args(["--machine", "laptop"]);
+        }
         let child = pty::spawn_in_pty(&mut cmd, slave).unwrap();
         // `cmd` holds the slave as stdio: release it so the master sees the helper's end.
         drop(cmd);
@@ -777,8 +780,7 @@ esac
         let mut h = helper_by(&r.f, Some(port), &args, &[]).await;
         assert_eq!(h.exit_code().await, Some(1));
         assert!(
-            h.output()
-                .contains("the connection to the fleet server broke off"),
+            h.output().contains("the fleet server can't be reached"),
             "{}",
             h.output()
         );

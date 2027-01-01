@@ -976,13 +976,12 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
         let text = if !app.connected {
             "  connecting to the fleet server…"
         } else if app.filter().is_empty() {
-            let mut online = app.snap.machines.iter().filter(|m| m.online).peekable();
-            if online.peek().is_none() {
+            if !app.snap.machines.iter().any(|m| m.online) {
                 NO_MACHINE
-            } else if online.any(takes_tasks) {
-                "  no sessions yet: describe a task below to start one"
-            } else {
+            } else if app.placeable().is_empty() {
                 "  no sessions yet: no machine that is online takes new ones"
+            } else {
+                "  no sessions yet: describe a task below to start one"
             }
         } else {
             "  nothing matches"

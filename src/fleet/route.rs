@@ -991,8 +991,7 @@ pub fn transport(e: &anyhow::Error) -> impl Iterator<Item = &reqwest::Error> {
 }
 
 /// [`in_words`] of a certificate that isn't trusted here.
-pub const NOT_TRUSTED: &str =
-    "the fleet server's certificate isn't one that this machine trusts";
+pub const NOT_TRUSTED: &str = "the fleet server's certificate isn't one that this machine trusts";
 
 /// What `e` of a request or a stream ([`crate::fleet::tunnel::client::Dialer`]) to the fleet
 /// server means to whoever made it: what the server said, or in plain words why there is no answer.

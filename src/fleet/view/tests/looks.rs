@@ -11,10 +11,9 @@ fn empty(machines: bool) -> App {
     let mut a = app();
     let mut snap = a.snap.clone();
     snap.sessions.clear();
-    if !machines {
-        for m in &mut snap.machines {
-            m.online = false;
-        }
+    for m in &mut snap.machines {
+        m.online = machines;
+        m.capabilities = vec!["dispatch".into()];
     }
     a.set_snapshot(snap);
     a

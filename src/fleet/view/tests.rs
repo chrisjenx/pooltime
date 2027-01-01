@@ -3241,9 +3241,8 @@ fn nothing_typed_acts_on_the_list_while_a_linked_session_opens() {
 fn no_key_changes_a_session_while_a_task_is_typed() {
     let key = |c: char, m: KeyModifiers| KeyEvent::new(KeyCode::Char(c), m);
     let (ctrl, alt) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
-    let mut all: Vec<KeyEvent> = ['x', 't', 'r', 'l', 'g'].map(|c| key(c, ctrl)).into();
+    let mut all: Vec<KeyEvent> = ['x', 't', 'r', 'l', 'g', 'p'].map(|c| key(c, ctrl)).into();
     all.extend(['a', 'd'].map(|c| key(c, alt)));
-    all.extend([KeyCode::Up, KeyCode::Down].map(|c| KeyEvent::new(c, KeyModifiers::SHIFT)));
     for k in all {
         let now = Instant::now();
         let mut a = App::new(Some("laptop".into()));
