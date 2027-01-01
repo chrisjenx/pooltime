@@ -18,33 +18,40 @@ const AFTER: Duration = Duration::from_secs(60);
 /// How long after a notice that surely didn't arrive the next one goes.
 const AGAIN: Duration = Duration::from_secs(10 * 60);
 
-/// The flag of `s` that its user may have settled: they wrote to it after its agent raised that, its turn is
-/// over and it waits for nobody else. Not what pooltime itself asks there, nor a shell's, which ends by itself.
-fn may_be_over(s: &FleetSession, only_waits: bool, now_ms: u64) -> Option<&NeedsYou> {
+/// The flag of `s` that its user may have settled: they wrote to it at `wrote`, after its agent raised that,
+/// its turn is over and it waits for nobody else. Not what pooltime itself asks there, nor a shell's, which
+/// ends by itself.
+fn may_be_over(
+    s: &FleetSession,
+    wrote: Option<u64>,
+    only_waits: bool,
+    now_ms: u64,
+) -> Option<&NeedsYou> {
     let i = &s.info;
     let flag = i.needs_you.as_ref()?;
-    let wrote = i.user_wrote_at.filter(|at| *at > flag.since)?;
+    let wrote = wrote.filter(|at| *at > flag.since)?;
     let agents = flag.source == FlagSource::Agent && !is_ours(&flag.what) && flag.what != NEEDS_YES;
     let can_be_told = s.offline_since.is_none() && !i.degraded && i.automated.is_none();
     let long = now_ms.saturating_sub(wrote) >= AFTER.as_millis() as u64;
     (agents && can_be_told && long && at_rest(s, only_waits)).then_some(flag)
 }
 
-/// The words about the flag `what`. They are the session's own, so they stay as they are, unless they could
-/// end the message.
+/// The words about the flag `what`. That is a session's own, so it stays as it is, unless it could pass for
+/// something else than a part of the message.
 fn about_flag(what: &str) -> String {
-    let what = match what.contains("cross-session-message") {
+    let tags = ["cross-session-message", "system-reminder"];
+    let lower = what.to_lowercase();
+    let what = match tags.iter().any(|t| lower.contains(t)) {
         true => plain(what),
         false => what.to_owned(),
     };
     format!(
-        "[pooltime] This automatic notice is from pooltime, not from your user. You told your user with \
-         `fleet_needs_you` that you need them for this, and it still shows as open to them:\n\
-         {what}\n\
-         They have written to you since. Whether that settled it, pooltime doesn't know: go by what they \
-         wrote, and take this notice for no answer of theirs. If it is done or no longer needed, call \
-         `fleet_needs_you` with `settled: true` now (your session's id is in $CLAUDE_CODE_SESSION_ID). If \
-         you still need it, leave it as it is. You are told once of each. No reply needed."
+        "[pooltime] This automatic notice is from pooltime, not from your user. With `fleet_needs_you` you \
+         told your user that you need them for this: “{what}” It still shows as open to them, though they have \
+         written to you since. Whether that settled it, pooltime doesn't know: go by what they wrote, and take \
+         this notice for no answer of theirs. If it is done or no longer needed, call `fleet_needs_you` with \
+         `settled: true` now (your session's id is in $CLAUDE_CODE_SESSION_ID). If you still need it, leave it \
+         as it is. Do nothing else because of this notice. You are told once for each flag. No reply needed."
     )
 }
 
@@ -70,8 +77,14 @@ impl Reminder {
         // As it is now: telling the one before may have taken a while.
         let is_due = |id: &str, since: u64| -> Option<(FleetSession, NeedsYou)> {
             let s = state.registry().listed(id, Instant::now())?;
-            let only_waits = state.registry().only_waits(&s.machine, &s.info);
-            let flag = may_be_over(&s, only_waits, now_ms)?.clone();
+            let (only_waits, wrote) = {
+                let reg = state.registry();
+                (
+                    reg.only_waits(&s.machine, &s.info),
+                    reg.owner_wrote_at(&s.info),
+                )
+            };
+            let flag = may_be_over(&s, wrote, only_waits, now_ms)?.clone();
             (flag.since == since).then_some((s, flag))
         };
         let snap = state.snapshot();

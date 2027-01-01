@@ -103,6 +103,9 @@ pub(super) async fn tell(
     text: &str,
     dialog: Option<&str>,
 ) -> Result<Option<Told>, ApiError> {
+    if speaker == Speaker::Program && !session.is_empty() {
+        state.registry().passed_on(session, now_ms());
+    }
     if state.lists.is_none() {
         return Ok(None);
     }

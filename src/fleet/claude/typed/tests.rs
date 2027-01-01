@@ -442,17 +442,16 @@ fn when_the_owner_wrote_is_told_from_a_row() {
         at(&queued("m2", "Done")),
         parse_iso_ms("2026-01-01T09:59:00.000Z")
     );
-    let command = "<command-name>/go</command-name><command-args>on with it</command-args>";
-    assert_eq!(
-        at(&with(typed("m3", command), "promptSource", Value::Null)),
-        t
-    );
     let peer = json!({"kind": "peer", "from": "uds:/x"});
     let none = [
         with(typed("n1", "hi"), "origin", peer),
         with(typed("n2", "hi"), "isSidechain", true.into()),
         with(typed("n3", "a summary"), "isCompactSummary", true.into()),
         typed("n4", "<command-name>/model</command-name>"),
+        typed(
+            "n7",
+            "<command-name>/compact</command-name><command-args>keep the plan</command-args>",
+        ),
         typed("n5", "<bash-input>ls</bash-input>"),
         with(answer.clone(), "isSidechain", true.into()),
         answers("q2", &color(), json!({}), json!({})),
