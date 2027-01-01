@@ -2431,7 +2431,7 @@ a 60-second lease on its agent (renewed every 20 s); the agent checks the sessio
 file (and its subagents' files) every 250 ms on its own disk and posts what is new. When the
 last view closes, the lease runs out and the agent stops reading. Pass `?after=` (the `after` of
 the last page or batch) to resume after a reconnect without gaps.
-While no machine lists the session (a move can leave it so for a moment), the stream answers 503,
+While no machine lists the session, online or offline (a move can leave it so for a moment), the stream answers 503,
 so that views ask again.
 
 `GET /fleet/v1/sessions/{id}/transcript_page?before=` pages back through older messages

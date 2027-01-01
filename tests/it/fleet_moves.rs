@@ -1001,3 +1001,30 @@ async fn a_conversation_asked_for_between_two_machines_is_asked_for_again() {
     assert_eq!(f.report(&laptop, &old).await.status(), 200);
     assert_eq!(get(&f, &view, &path).await.0, 409);
 }
+
+#[tokio::test]
+async fn a_conversation_on_an_offline_machine_is_still_said_to_be_so() {
+    let f = crate::fleet_server::start(Settings {
+        stale_after: std::time::Duration::from_millis(200),
+        ..Settings::default()
+    })
+    .await;
+    let laptop = f.join(Role::Machine, "laptop").await;
+    let view = f.join(Role::View, "phone").await;
+    assert_eq!(
+        f.report(&laptop, &mover("laptop", true)).await.status(),
+        200
+    );
+    crate::support::eventually("the laptop to be offline", async || {
+        !snapshot(&f, &view).await.offline_sessions.is_empty()
+    })
+    .await;
+    // The app knows this by the 404 and these words, and waits for the machine.
+    let path = format!("/fleet/v1/sessions/{SID}/transcript");
+    let (code, out) = get(&f, &view, &path).await;
+    assert_eq!(code, 404, "{out}");
+    assert!(
+        out["error"].as_str().unwrap().contains(" is offline"),
+        "{out}"
+    );
+}
