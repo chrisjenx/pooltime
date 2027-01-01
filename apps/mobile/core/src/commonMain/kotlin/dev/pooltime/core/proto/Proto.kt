@@ -402,12 +402,27 @@ data class FleetSession(
     val news: SessionNews? = null,
     /** The questions it keeps for its owner; null when it publishes no board, and from older agents. */
     val board: dev.pooltime.core.board.BoardInfo? = null,
+    /** An assistant looks after it, or it is that assistant: whose alert tells of what it waits for. Null from older servers. */
+    @SerialName("alerts_with") val alertsWith: AlertsWith? = null,
     /** The flag taken off [needsYou] because it was dismissed here, while the server still lists it. */
     @Transient val dismissed: NeedsYou? = null,
     /** What Claude Code read in its text, taken off [needs] as it is only a guess ([guessed]). */
     @Transient val guess: String? = null,
     /** It shows a reply just sent from here as taken up, before its agent says what became of that. */
     @Transient val unsettled: Boolean = false,
+)
+
+/** Whose alert tells of what a session waits for, so that it sends none itself (`proto::AlertsWith`). */
+@Serializable
+data class AlertsWith(
+    /** The assistant's list. */
+    val list: String = "",
+    /** The assistant's session. */
+    val session: String = "",
+    /** It waits for something now that only its owner can settle; or it is the assistant, and a question of its list is open. */
+    val waits: Boolean = false,
+    /** Since when that session waits for it (Unix ms); null where nobody saw it begin. */
+    val since: Long? = null,
 )
 
 /**
@@ -744,6 +759,12 @@ object ServerCapability {
 
     /** Keeps the assistants' lists (`/fleet/v1/lists`). */
     const val LISTS = "lists"
+
+    /**
+     * Pushes one alert for what waits at an assistant, and holds it while the app says that it is open on its screen
+     * (`POST /fleet/v1/presence` with `app`; an older one takes that for a view). Not from a server without push.
+     */
+    const val APP_PRESENCE = "app_presence"
 
     /** Sets assistants up, and says what is missing for one (`/fleet/v1/assistants/check`). */
     const val ASSISTANT_CHECK = "assistant_check"

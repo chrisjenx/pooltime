@@ -424,6 +424,8 @@ pub struct FleetState {
     pub sync: Option<sync::SyncStore>,
     /// The assistants' lists; `None` without a `fleet.db`.
     pub lists: Option<Arc<lists::ListStore>>,
+    /// The lists that are on, as last read.
+    asking: lists::asking::Known,
     /// The MCP sign-in broker; `None` when off or `mcp.db` can't be opened.
     pub mcp: Option<mcp::Broker>,
     /// The update policy, re-read when its file changes.
@@ -647,6 +649,10 @@ impl FleetState {
         registry.advertise(crate::fleet::proto::server_capability::MOVE);
         registry.advertise(crate::fleet::proto::server_capability::MOVE_CHECK);
         registry.advertise(crate::fleet::proto::server_capability::PROMPT_ANSWERS);
+        let push = push::Push::from_cfg(&settings.push).keep_in(settings.fleet_db.as_deref());
+        if push.tells_of_waits() {
+            registry.advertise(crate::fleet::proto::server_capability::APP_PRESENCE);
+        }
         let state = Arc::new(FleetState {
             rollout: Mutex::new(rollout),
             started: Instant::now(),
@@ -658,7 +664,7 @@ impl FleetState {
             auth,
             pool,
             uploads,
-            push: push::Push::from_cfg(&settings.push).keep_news_in(settings.fleet_db.as_deref()),
+            push,
             presence: Default::default(),
             registry: Mutex::new(registry),
             removals: Mutex::new(removals),
@@ -677,6 +683,7 @@ impl FleetState {
             sampled: Default::default(),
             sync,
             lists,
+            asking: Default::default(),
             mcp,
             peer_sends: Mutex::default(),
             #[cfg(test)]
