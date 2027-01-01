@@ -625,7 +625,8 @@ class Store:
                 over = next((q for q in asked if q.get("key") == key and settled_here(q)), None)
                 if over:
                     return over["id"], False  # the assistant settled it, and the session still shows its dialog: the same question, not a new one
-            lost = next((q for q in reversed(asked) if key and q.get("key") == key and q.get("given") and in_dialog({"who": who, "key": key})), None)
+            lost = next((q for q in reversed(asked) if key and q.get("key") == key and in_dialog({"who": who, "key": key})), None)
+            lost = lost if lost and lost.get("given") else None
             if lost:  # answered here before, and still open there: that answer goes once more, the owner isn't asked twice
                 more = {**(more or {}), "held": lost["answer"], "again": lost.get("again", 0) + 1}
                 if more.get("stuck") is not False or more["again"] > (1 if lost.get("sent") else 3):  # a dialog that takes none, or sent and not taken: the long way
@@ -831,8 +832,17 @@ class Store:
     def hold(self, qid, answer):
         with self.lock():
             asked = self.read("questions.json", [])
-            next(q for q in asked if q["id"] == qid and q["open"])["held"] = answer
+            q = next(q for q in asked if q["id"] == qid and q["open"])
+            q["held"] = answer
+            for x in self.older(asked, q):
+                x["given"] = None  # they said it to the newer one: only that counts
             self.write("questions.json", asked)
+
+    @staticmethod
+    def older(asked, q):
+        """The entries of the same question of the same session that this one took the place of."""
+        sid = (q.get("key") or "").split(":")[0]
+        return [x for x in asked[:asked.index(q)] if sid and (x.get("key") or "").startswith(f"{sid}:") and squash(x["text"]) == squash(q["text"])]
 
     def hand_over(self, qid):
         """What takes the kept answers of a dialog to its session, once none of its questions lacks one: sent in parts, the rest would never be asked."""
@@ -885,7 +895,8 @@ class Store:
             if q.get("given") and not q["open"] and q.get("sent", True) is None and in_dialog(q) and of[0] in known and now() - q["answered_at"] < 86400:
                 its.setdefault(":".join(of) + ":", []).append(q)
         waits = [q["key"] for q in asked if q["open"] and q.get("key")]  # with a question still open there, the call would be refused
-        return next((x for of, x in its.items() if not any(k.startswith(of) for k in waits)), [])
+        over = {x["id"] for q in asked for x in self.older(asked, q)}
+        return next((x for of, x in its.items() if not any(k.startswith(of) for k in waits) and not any(q["id"] in over for q in x)), [])
 
     def not_taken(self, sid, dialog):
         """pooltime refused a handed answer, though its dialog may still be open: kept again, to go in at its turn. Three times at most: then the
@@ -913,6 +924,8 @@ class Store:
             if in_dialog(q) and not (there and dialog in there.get("dialogs", [])):
                 raise Refused(f"{q['who']} doesn't stand at that question any more, so the answer may have reached it. Tell it at once that the owner didn't mean it, and ask with `asks question`.")
             q.update(open=True, **{k: None for k in ("answer", "answered_at", "given", "held", "pressed", "settled", "freed")})
+            for x in self.older(asked, q):
+                x["given"] = None  # or what they took back would come again from there
             self.write("questions.json", asked)
             return q
 

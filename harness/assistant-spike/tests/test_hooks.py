@@ -477,6 +477,25 @@ class Hooks(unittest.TestCase):
         self.assertEqual(run(call), "")
         self.assertNotEqual(stop.reason(self.s, False, None)[0], ["Q1"])
 
+    def test_an_older_entry_that_still_counts_as_given_is_never_taken_up_again(self):
+        """As a collector with the code before this leaves it: it runs on after the files are new."""
+        for how, left in (("reopen", []), ("hold", ["Q2"])):
+            self.s.write("questions.json", [])
+            self.unarrived("Which colour?")
+            self.change(lambda q: q.update(given=True, sent=None), "Q1")
+            self.change(lambda q: q.update(key="c3:t2:0"), "Q2")  # asked anew in another dialog
+            self.assertEqual(self.s.unsent(), [])
+            self.change(lambda q: q.update(key="c3:t1:0"), "Q2")
+            self.s.reopen("Q2") if how == "reopen" else self.s.hold("Q2", "A")
+            self.assertEqual([q["id"] for q in self.s.held()], left)
+            self.assertFalse(any(q.get("given") for q in self.s.read("questions.json", [])))  # so the old code finds nothing either
+        self.s.write("questions.json", [])
+        self.unarrived("Which colour?")
+        self.change(lambda q: q.update(given=True), "Q1")
+        self.change(lambda q: q.update(open=False, held=None, settled="no longer asked there"), "Q2")
+        self.assertEqual(self.s.ask("Which colour?", ["A", "B"], who="check", key="c3:t1:0", more={"stuck": True}), ("Q3", True))
+        self.assertEqual(self.s.held(), [])
+
     def test_an_answer_whose_dialog_is_closed_is_done_or_goes_as_a_message(self):
         import refused
         self.s.write("settings.json", {**self.s.settings(), "answers": True})
