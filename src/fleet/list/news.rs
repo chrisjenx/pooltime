@@ -310,11 +310,12 @@ pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool, now: u64) -> Ve
     });
     for (n, r, f) in fine {
         let line = match r.closed_at {
-            Some(_) => format!("R{n}: your user is fine with it, and it is closed"),
+            Some(_) if f.closed(r) => format!("R{n}: your user is fine with it, and it is closed"),
+            Some(_) => format!("R{n}: your user is fine with it"),
             None => format!("R{n}: your user is fine with it, and it goes on"),
         };
         out.push(item(
-            format!("fine:{n}"),
+            format!("fine:{n}:{}", f.at),
             f.at.to_string(),
             Kind::Said,
             f.at + GRACE,
@@ -398,7 +399,7 @@ pub fn waits(l: &Whole, n: u64) -> bool {
         .questions
         .values()
         .any(|q| q.request == Some(n) && q.open());
-    asked || l.waits_for_press(n) || l.requests.get(&n).is_some_and(|r| r.next.is_some())
+    asked || l.waits_for_press(n).is_some() || l.requests.get(&n).is_some_and(|r| r.next.is_some())
 }
 
 /// Since when each thing in `now` is so, as far as this server saw: kept while it is there.
@@ -777,7 +778,7 @@ mod tests {
             ..Desk::default()
         };
         let items = of_the_owner(&l, |_| false, at);
-        assert_eq!(tell(&items, &mut desk, at), ["fine:1"]);
+        assert_eq!(tell(&items, &mut desk, at), [format!("fine:1:{NOW}")]);
     }
 
     /// A part waits with its whole.

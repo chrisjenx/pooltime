@@ -370,8 +370,11 @@ fn a_view_reads_what_it_knows_of_a_newer_server() {
 fn what_is_missing_is_worked_on_by_who_is_on_the_part() {
     let passed = json!({"by": "session", "proof": "p", "at": NOW - 9 * HOUR});
     let done = json!({"building": passed, "live": passed});
+    let mut whole = on("s1");
+    whole["passed"] = done.clone();
     let mut rig = Rig::new();
-    rig.add(1, json!({}));
+    let idle = || Life::Still(Why::Idle, Some(NOW - 8 * HOUR));
+    rig.add(1, whole).is("s1", idle());
     for (n, id) in [(2, "s2"), (3, "s3")] {
         let mut part = on(id);
         part["parent"] = json!(1);
@@ -386,6 +389,44 @@ fn what_is_missing_is_worked_on_by_who_is_on_the_part() {
         (s.state, s.who.unwrap().id.as_str()),
         (Some(State::Working), "s2")
     );
+    // The others rest, and that is no matter as long as one works on it.
+    rig.is("s3", idle());
+    assert_eq!(rig.of(1).state, Some(State::Working));
+    // But one that isn't built yet, with nobody at it, is stuck all the same.
+    let mut part = on("s4");
+    part["parent"] = json!(1);
+    rig.add(4, part).is("s4", idle());
+    let s = rig.of(1);
+    assert_eq!(
+        (s.state, s.who.unwrap().id.as_str()),
+        (Some(State::Stuck), "s4")
+    );
+    rig.l.requests.remove(&4);
+    rig.is("s2", idle());
+    assert_eq!(rig.of(1).state, Some(State::Stuck));
+}
+
+#[test]
+fn a_part_that_waits_for_the_press_on_its_whole_says_so() {
+    let passed = json!({"by": "session", "proof": "p", "at": NOW - 9 * HOUR});
+    let mut rig = Rig::new();
+    rig.l.about.stages.swap(2, 3);
+    rig.add(1, json!({}));
+    for (n, id) in [(2, "s2"), (3, "s3")] {
+        let mut part = on(id);
+        part["parent"] = json!(1);
+        part["passed"] = json!({"building": passed});
+        part["live"] = json!({"text": "pictures", "at": 7});
+        rig.add(n, part).is(id, Life::Still(Why::Idle, Some(1)));
+    }
+    for n in [1, 2, 3] {
+        let s = rig.of(n);
+        assert_eq!(
+            (s.state, s.press.is_some()),
+            (Some(State::Pass), n == 1),
+            "R{n}"
+        );
+    }
 }
 
 #[test]
@@ -410,17 +451,23 @@ fn a_whole_whose_own_work_is_done_goes_by_its_parts() {
 #[test]
 fn the_assistant_has_time_before_something_counts_as_stuck() {
     let mut rig = Rig::new();
-    rig.add(1, json!({"begun_at": NOW - 50 * MIN}));
+    rig.add(1, json!({"begun_at": NOW - 64 * MIN}));
     assert_eq!(rig.of(1).state, Some(State::Waiting));
-    rig.add(1, json!({"begun_at": NOW - 60 * MIN}));
+    rig.add(1, json!({"begun_at": NOW - 65 * MIN}));
     assert_eq!(rig.why(1).unwrap().0, Why::Nobody);
     let ended = |ago: u64| Life::Still(Why::Ended, Some(NOW - ago));
     rig.add(1, on("s1")).is("s1", ended(MIN));
     assert_eq!(rig.of(1).state, Some(State::Waiting));
-    rig.told("ended:s1", NOW);
-    assert_eq!(rig.of(1).state, Some(State::Stuck), "told is told");
+    rig.is("s1", ended(6 * MIN));
+    assert_eq!(rig.of(1).state, Some(State::Waiting), "not told yet");
+    rig.told("ended:s1", NOW - 4 * MIN);
+    assert_eq!(rig.of(1).state, Some(State::Waiting), "it was just told");
+    rig.told("ended:s1", NOW - 5 * MIN);
+    assert_eq!(rig.of(1).state, Some(State::Stuck));
+    rig.is("s1", ended(9 * HOUR)).told("ended:s1", NOW);
+    assert_eq!(rig.of(1).state, Some(State::Stuck), "told once more");
     rig.told.clear();
-    rig.is("s1", ended(5 * MIN));
+    rig.is("s1", ended(10 * MIN));
     assert_eq!(rig.of(1).state, Some(State::Stuck));
 }
 

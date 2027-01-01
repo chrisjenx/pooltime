@@ -188,8 +188,8 @@ pub struct Look<'a> {
 const READS: &str = "the assistant, which has yet to act on what you said";
 /// And until it has seen that nobody is on it any more.
 const SEES: &str = "the assistant, which has it next";
-/// So long the assistant has before something that its session left counts as stuck: it is told of that
-/// within these.
+/// So long the assistant has for what a session left before that counts as stuck: until it is told, and
+/// again from then.
 const SOON: u64 = 5 * 60 * 1000;
 
 impl Stood {
@@ -319,26 +319,40 @@ impl Whole {
                 })
             };
         }
+        // A part says that it waits for the press on its whole.
+        if let Some(closes) = self.waits_for_press(n) {
+            return Stood::is(if closes { State::Close } else { State::Pass });
+        }
         let staged = !self.about.stages.is_empty();
         let passed = |m: &u64| staged && self.left_of(*m).is_empty();
         if its.iter().all(passed) {
             return Stood::is(State::Finished);
         }
-        // One whose own work is over holds nothing up, unless they said that something is missing; and the
-        // whole counts beside its parts only with work of its own.
+        // One whose own work is over holds nothing up; and the whole counts beside its parts only with
+        // somebody on it, or a next step to come.
         let over = |m: u64| {
-            let over =
-                |s: &&super::Stage| s.group == Group::Yours && !self.still_no_around(m, &s.name);
-            staged && self.left_of(m).iter().all(over)
+            let theirs = |s: &&super::Stage| s.group == Group::Yours;
+            staged && self.left_of(m).iter().all(theirs)
         };
         let r = &self.requests[&n];
         let pending = r.next.is_some() && self.next_over(n, look.now).is_none();
         let own = its.len() == 1 || !r.who.is_empty() || pending;
-        let some = its.iter().filter(|m| match **m == n {
-            true => own && (its.len() == 1 || !over(n)),
-            false => !over(**m),
+        let some = its.iter().filter(|m| own || **m != n);
+        let (rest, some): (Vec<u64>, Vec<u64>) = some.partition(|m| over(**m));
+        let mut all: Vec<Stood> = some.iter().map(|m| self.alone(*m, n, look)).collect();
+        // After a no of theirs any of it may be worked on again, and nobody says which.
+        let no = its.iter().any(|m| {
+            let mut left = self.left_of(*m).into_iter();
+            left.any(|s| s.group == Group::Yours && self.still_no_around(*m, &s.name))
         });
-        let mut all: Vec<Stood> = some.map(|m| self.alone(*m, n, look)).collect();
+        if no {
+            let rest: Vec<Stood> = rest.iter().map(|m| self.alone(*m, n, look)).collect();
+            let works = |s: &&Stood| s.state == Some(State::Working);
+            all.extend(rest.iter().filter(works).cloned());
+            if all.is_empty() {
+                all = rest;
+            }
+        }
         if all.is_empty() {
             all.push(self.alone(n, n, look));
         }
@@ -424,14 +438,17 @@ impl Whole {
             }
             None => self.stuck(n, Why::Nobody, Some(self.got_on(n)), look),
         };
-        // Until the assistant was told, or should have been.
+        // Until the assistant should have been told, and a while to take it up once it was.
         let has = s.stuck.as_ref().is_some_and(|x| {
             let time = match x.why {
                 Why::Ask | Why::Nobody => HOUR,
                 Why::Ended | Why::Failed => SOON,
-                _ => 0,
+                _ => return false,
             };
-            x.told_at.is_none() && x.at.is_some_and(|at| look.now.saturating_sub(at) < time)
+            let Some(told) = x.at.map(|at| at + time) else {
+                return false;
+            };
+            look.now < x.told_at.map_or(told, |at| at.min(told)) + SOON
         });
         match has {
             true => Stood::waits(Some(SEES.into()), None),

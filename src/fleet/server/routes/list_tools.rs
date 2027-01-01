@@ -1069,6 +1069,9 @@ fn overview(l: &Whole, all: bool, look: &Look) -> String {
     out.extend(gone.map(|(n, r)| dropped(*n, r, look)));
     let pressed = l.requests.iter().filter_map(|(n, r)| {
         let f = r.fine.as_ref().filter(|f| lately(f.told_at))?;
+        // One that the assistant closed since is no news to it.
+        let news = r.closed_at.is_none() || f.closed(r);
+        news.then_some(())?;
         Some(fine(*n, r, f.at, look))
     });
     out.extend(pressed);
@@ -1538,14 +1541,19 @@ mod tests {
         );
         assert_eq!(rig.view("POST", close, body).await.0, 200);
         rig.change(|l| {
-            let f = l.requests.get_mut(&1).unwrap().fine.as_mut().unwrap();
-            f.at -= crate::fleet::list::press::GRACE;
+            let r = l.requests.get_mut(&1).unwrap();
+            r.fine.as_mut().unwrap().at -= crate::fleet::list::press::GRACE;
+            r.closed_at = r.fine.as_ref().map(|f| f.at);
         });
         let said = rig.tool("list_show", json!({})).await.unwrap();
         assert!(said.contains("R1 Green CLOSED by the user"), "{said}");
         assert!(said.contains("Shop: w1 still on it"), "{said}");
         let (status, v) = rig.view("POST", "/ID/requests/R1/reopen", json!({})).await;
         assert_eq!((status, &v["code"]), (400, &json!("read")));
+        // What the assistant closed later isn't told as closed by the user.
+        rig.change(|l| *l.requests.get_mut(&1).unwrap().closed_at.as_mut().unwrap() += 1);
+        let said = rig.tool("list_show", json!({})).await.unwrap();
+        assert!(!said.contains("CLOSED"), "{said}");
     }
 
     #[tokio::test]
