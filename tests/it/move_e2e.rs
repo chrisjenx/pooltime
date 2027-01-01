@@ -23,13 +23,15 @@
 //! started, there and back (`e2e_a_cleared_session_moves_and_comes_home`).
 //!
 //! The same rig tries replies to a session ([`replies`]), and sessions that go on after a power cut
-//! ([`resume`]), an assistant that is started for its news ([`news`]), and one that is set up ([`setup`]).
+//! ([`resume`]), an assistant that is started for its news ([`news`]), one that is set up ([`setup`])
+//! and one for a list that was taken over ([`take_over`]).
 
 mod news;
 mod replies;
 mod resume;
 mod rig;
 mod setup;
+mod take_over;
 
 use std::path::{Path, PathBuf};
 

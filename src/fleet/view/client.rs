@@ -926,6 +926,26 @@ impl Client {
             .await
     }
 
+    /// `POST /assistants`: start an assistant; its machine may clone the project first, and then has to let
+    /// it work.
+    pub async fn assistant_start(&self, body: Value) -> anyhow::Result<Value> {
+        self.write_within(
+            reqwest::Method::POST,
+            "/assistants",
+            Some(body),
+            DISPATCH_TIMEOUT + 2 * COMMAND_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Turn the assistant of list `id` off: why its machine hasn't done so yet.
+    pub async fn assistant_off(&self, id: &str) -> anyhow::Result<Option<String>> {
+        let path = format!("/lists/{}", crate::cli::client::seg(id));
+        let body = json!({ "running": "off" });
+        let got: Value = self.write(reqwest::Method::POST, &path, Some(body)).await?;
+        Ok(got["waits"].as_str().map(str::to_owned))
+    }
+
     /// `DELETE /lists/{id}`: a list and all that is on it.
     pub async fn list_delete(&self, id: &str) -> anyhow::Result<()> {
         let path = format!("/lists/{}", crate::cli::client::seg(id));
@@ -1071,9 +1091,20 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> anyhow::Result<T> {
+        self.write_within(method, path, body, COMMAND_TIMEOUT).await
+    }
+
+    /// [`Self::write`], whose answer may take `within`.
+    async fn write_within<T: serde::de::DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        within: Duration,
+    ) -> anyhow::Result<T> {
         let body = body.map(|b| serde_json::to_vec(&b)).transpose()?;
         retry_rate_limited(|| async {
-            let mut req = self.request(method.clone(), path).timeout(COMMAND_TIMEOUT);
+            let mut req = self.request(method.clone(), path).timeout(within);
             if let Some(b) = &body {
                 req = req
                     .header("content-type", "application/json")
