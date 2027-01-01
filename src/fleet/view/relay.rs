@@ -3587,7 +3587,8 @@ mod tests {
     fn what_still_waits_when_a_session_is_left_reaches_it_all_the_same() {
         let dir = tempfile::tempdir().unwrap();
         let (go, got) = (dir.path().join("go"), dir.path().join("got"));
-        let n = 20_000;
+        // More than a pty holds, on Linux too.
+        let n = 100_000;
         let script = format!(
             "stty raw -echo; printf READY; while [ ! -e {go} ]; do sleep 0.05; done; \
              head -c {n} | tr -cd '\\r' | wc -c > {got}.part; mv {got}.part {got}; sleep 1",
@@ -3603,7 +3604,8 @@ mod tests {
         let mut paste = vec![b'x'; n - 1];
         paste.push(b'\r');
         write_all_fd(input.w.as_raw_fd(), &paste).unwrap();
-        std::thread::sleep(Duration::from_secs(1));
+        // Well past the wait for one that takes nothing, so the key is read by itself.
+        std::thread::sleep(Duration::from_secs(2));
         write_all_fd(input.w.as_raw_fd(), b"\x1d").unwrap();
         assert!(matches!(joined(h).unwrap(), End::Detached));
         std::fs::write(&go, "").unwrap();
