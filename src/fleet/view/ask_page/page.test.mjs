@@ -363,6 +363,22 @@ const tests = {
     assert.match(r.main.textContent, /has your answer.*Yes/s);
     assert.ok(!r.button('Change it'));
   },
+  async 'the yes to a plan goes alone'() {
+    const now = asks('v1', 'A plan');
+    Object.assign(now.ask.questions[0], { alone: true });
+    const p = await open({ now: () => now, answer: () => ({ state: 'sent' }) });
+    assert.equal(p.main.querySelector('textarea').placeholder, 'Or write what should be different');
+    p.pick(0);
+    assert.ok(!p.main.querySelector('.send').disabled);
+    p.write('and test it');
+    assert.ok(p.main.querySelector('.send').disabled);
+    assert.match(p.main.textContent, /goes alone/);
+    p.write('');
+    assert.ok(!p.main.querySelector('.send').disabled);
+    p.wait(2000);
+    await p.send();
+    assert.equal(p.sent().length, 1);
+  },
   async 'no text takes long'() {
     const p = await open({ now: () => asks('v1', '?', { wrote: '`'.repeat(40000) + '['.repeat(40000) + '[a]('.repeat(9000) }) });
     const t = performance.now();
