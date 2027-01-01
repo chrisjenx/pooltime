@@ -541,7 +541,8 @@ fn what_it_had_before_is_gone_on_with_only_when_they_say_so() {
     v["before"] = json!({"list": "l0", "open": 4});
     let mut w = Way::about(v.clone(), (80, 24));
     println!("{}", w.screen());
-    w.has("shop had an assistant before. Its list is kept, with 4 open things.");
+    w.has("shop had an assistant before, with 4 open things on its list.");
+    w.has("Starting with an empty list deletes that one.");
     w.has("❯ 1. Go on with that list 2. Start with an empty list");
     w.key(KeyCode::Enter);
     assert_eq!(w.begins()["keep"], json!(true));
@@ -566,6 +567,7 @@ fn a_start_says_what_it_costs_and_each_choice_what_it_does() {
     println!("{}", w.screen());
     w.has("2. Trust the folder and go on with that list without GitHub");
     w.has("3. Trust the folder and start with an empty list without GitHub");
+    w.has("Starting with an empty list deletes that one.");
     for found in [all, lacks("trust"), lacks("github"), checked()] {
         for height in 4..30 {
             let mut w = Way::about(found.clone(), (80, height));

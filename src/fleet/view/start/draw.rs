@@ -471,11 +471,15 @@ fn about(t: &mut Text, app: &App, s: &Screen, here: &Here, choices: &[Row], now:
         t.gap();
         if let Some(open) = c.before {
             let open = match open {
-                0 => "with nothing open on it".to_owned(),
-                1 => "with 1 open thing".to_owned(),
-                n => format!("with {n} open things"),
+                0 => "nothing open".to_owned(),
+                1 => "1 open thing".to_owned(),
+                n => format!("{n} open things"),
             };
-            let says = format!("{name} had an assistant before. Its list is kept, {open}.");
+            // Said here and not beside the choice, where a narrow window drops it.
+            let says = format!(
+                "{name} had an assistant before, with {open} on its list. \
+                 Starting with an empty list deletes that one."
+            );
             t.say("", &says, Style::new().fg(Color::White), Weight::Must);
             t.gap();
         }

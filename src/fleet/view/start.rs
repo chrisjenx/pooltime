@@ -619,11 +619,7 @@ impl App {
                     let keep = Choice::Begin(Some(true));
                     out.push(row_of(keep, says("go on with that list"), ""));
                     let fresh = Choice::Begin(Some(false));
-                    out.push(row_of(
-                        fresh,
-                        says("start with an empty list"),
-                        "that one goes",
-                    ));
+                    out.push(row_of(fresh, says("start with an empty list"), ""));
                 }
             }
         }
