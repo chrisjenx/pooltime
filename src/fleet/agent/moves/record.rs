@@ -366,6 +366,10 @@ pub(super) fn remove(dir: &Path, id: &str) -> Vec<PathBuf> {
         return Vec::new();
     };
     let _ = std::fs::remove_file(path);
+    // What a start that never came to be was to have.
+    for ext in ["manifest.json", super::target::NOTE] {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.{ext}")));
+    }
     let _ = std::fs::remove_file(dir.join(format!("{id}.deps.journal")));
     let _ = std::fs::remove_file(dir.join(format!("{id}.{}", super::target::TREE_JOURNAL)));
     // An older version's list of the home folders it carried.

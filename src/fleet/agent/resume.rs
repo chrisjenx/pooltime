@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use super::profiles::{ProfileCli, ProfileSet};
 use crate::fleet::claude::transcript::is_task_notification;
 use crate::fleet::claude::{actions::REPLY_QUEUED, board, jobfiles, lock, state};
-use crate::fleet::proto::{NotResumed, RestartResult, SessionInfo, SessionState};
+use crate::fleet::proto::{NotResumed, RestartResult, SessionInfo, SessionState, SessionStatus};
 use crate::util::now_ms;
 use ended::Ended;
 use was::{Running, Was, What};
@@ -432,6 +432,8 @@ struct Inner {
     rows: HashMap<String, (Option<u32>, SessionState)>,
     /// Since when a resumed session has no process.
     gone: HashMap<String, Instant>,
+    /// Since when one that lost its message has another process.
+    anew: HashMap<String, Instant>,
     /// The profiles that could not be listed last time.
     away: Vec<String>,
 }
@@ -803,6 +805,7 @@ impl Resumer {
             restart,
             rows,
             gone,
+            anew,
             running,
             ..
         } = inner;
@@ -818,6 +821,10 @@ impl Resumer {
             let row = rows.get(&r.session);
             if r.failed() {
                 match row {
+                    // It has one since before that, and did nothing in it yet.
+                    Some((Some(_), _)) if r.lost && !took_up(r, &r.was, &self.machine, profiles) => {
+                        return true;
+                    }
                     Some((Some(_), _)) => r.goes_on(None),
                     // Removed since.
                     None if r.why != Some(Reason::ProfileGone) => {
@@ -843,6 +850,7 @@ impl Resumer {
             let another = pid.is_some() && r.first.is_some() && pid != r.first;
             if r.step == Step::Resumed && !r.lost && (between || another) {
                 (r.lost, changed) = (true, true);
+                anew.remove(&r.session);
             }
             if !r.lost && r.first.is_none() && pid.is_some() {
                 (r.first, changed) = (pid, true);
@@ -857,10 +865,15 @@ impl Resumer {
                 Some((_, SessionState::Done)) if went_on(r) => true,
                 Some((Some(_), _)) if r.lost && !between && pid != r.first && !went_on(r) => {
                     gone.remove(&r.session);
+                    // One that was cut off in a turn is told to go on by Claude Code itself, which writes
+                    // that down once the process is up.
+                    let since = *anew.entry(r.session.clone()).or_insert_with(Instant::now);
+                    if since.elapsed() < self.timing.ended && in_a_turn(r, profiles) {
+                        return true;
+                    }
+                    anew.remove(&r.session);
                     changed = true;
                     tracing::warn!(session = %r.session, "its process ended before it had read what it was resumed with");
-                    // Looked for in its conversation once more, right before it is sent again.
-                    r.heard = false;
                     match r.tries.len() >= TRIES {
                         true => r.end(Step::GaveUp, Reason::Ended),
                         false => r.end(Step::Waiting, Reason::Later),
@@ -1060,10 +1073,23 @@ impl Resumer {
             r.goes_on(Some(Reason::Already));
             return Some(r);
         }
-        if seen.told && running {
+        if (seen.told || seen.went_on) && running {
             r.end(Step::Resumed, Reason::Already);
             (r.why, r.heard) = (None, true);
+            (r.first, r.lost) = (None, false);
             return Some(r);
+        }
+        if running && r.lost {
+            match row.status {
+                Some(SessionStatus::Idle) => {}
+                // It asks its user something.
+                Some(SessionStatus::Waiting) => {
+                    r.goes_on(Some(Reason::Already));
+                    return Some(r);
+                }
+                // At something by now. What that is, its conversation says soon.
+                _ => return later(r, Reason::Later, None),
+            }
         }
         if !running && seen.ended {
             // Somebody started it meanwhile, and it came to its end.
@@ -1097,12 +1123,8 @@ impl Resumer {
         let done = match (silent, running) {
             (true, true) => Ok(()),
             (true, false) => start(p, &r.session).await,
-            // Into the process it has, unless it asks its user something by now.
-            (false, true) => {
-                p.cli
-                    .reply_to_dialog(&r.session, &seen.text, Some(""))
-                    .await
-            }
+            // Into the process it has, unless it asks its user something by now, or was stopped.
+            (false, true) => p.cli.reply_if_running(&r.session, &seen.text).await,
             (false, false) => p.cli.reply_session(&r.session, &seen.text).await,
         };
         let Err(e) = done else {
@@ -1119,7 +1141,7 @@ impl Resumer {
             return Some(r);
         };
         let e = format!("{e:#}");
-        if e == crate::fleet::proto::MOVED_ON {
+        if e == crate::fleet::proto::MOVED_ON || e == crate::fleet::proto::AT_PROMPT {
             // It asks its user something already.
             r.goes_on(Some(Reason::Already));
             return Some(r);
@@ -1166,8 +1188,13 @@ impl Resumer {
             // Waits for its next start, whether or not a start was thought to have brought it.
             let waits = queued(&dir, &r.was.job, &first);
             let theirs = !waits && queued_by_others(&dir, &r.was.job);
-            // One that waited in a process that is gone went with that.
-            let there = if r.lost { &talk.read } else { &talk.said };
+            // One that waited in a process that is gone went with that. An earlier try's may have been
+            // read: as in `took_up`, only what came after the last one counts.
+            let own = r.tries.last().filter(|_| r.lost).map(|at| {
+                let own = transcript.as_deref().map(|t| self::talk(t, *at, *at));
+                own.unwrap_or_default()
+            });
+            let there = own.as_ref().map_or(&talk.said, |t| &t.read);
             let over = (transcript.as_deref()).is_some_and(|t| was::end_of(t).0 == was::End::Over);
             // With these its turn is over while there is more to come.
             let more = match r.was.what {
@@ -1176,8 +1203,9 @@ impl Resumer {
                 _ => false,
             };
             Seen {
-                told: waits || (!r.heard && there.contains(&first)),
-                brought_back: talk.said.contains(RESTARTED),
+                told: waits || ((!r.heard || r.lost) && there.contains(&first)),
+                went_on: own.as_ref().is_some_and(|t| t.worked || t.spoken),
+                brought_back: own.as_ref().unwrap_or(&talk).said.contains(RESTARTED),
                 ended: talk.worked && over && !waits && !more,
                 to_come: transcript.as_deref().is_some_and(|t| due::to_come(t, to)),
                 missed: !missed.is_empty(),
@@ -1186,7 +1214,7 @@ impl Resumer {
                     down: r.down,
                     up: r.up,
                     rebooted: r.rebooted,
-                    again: r.heard,
+                    again: r.heard && (!r.lost || talk.read.contains(&first)),
                     spoken: talk.spoken || theirs,
                     ran_on: r.ran_on && !r.rebooted,
                     elsewhere: r.elsewhere.then_some(r.was.cwd.as_str()),
@@ -1207,6 +1235,8 @@ const RESTARTED: &str = "this session was automatically restarted after its proc
 struct Seen {
     /// The message is in its conversation, or waits for its start.
     told: bool,
+    /// It lost the message, and has done something since.
+    went_on: bool,
     /// Claude Code started it again, with a turn.
     brought_back: bool,
     /// It has worked since its machine is back, and that is over.
@@ -1548,6 +1578,13 @@ fn took_up(r: &Resume, was: &Was, machine: &str, profiles: &ProfileSet) -> bool 
         let first = note::first_line(machine, r.down, r.up, r.rebooted);
         talk.worked || talk.spoken || talk.read.contains(&first)
     })
+}
+
+/// Whether the conversation of `r` ends in the middle of a turn.
+fn in_a_turn(r: &Resume, profiles: &ProfileSet) -> bool {
+    let p = profiles.get(&r.was.profile);
+    let t = p.and_then(|p| transcript_of(p.dir.as_path(), &r.was.job, &r.session));
+    t.is_some_and(|t| was::end_of(&t).0 != was::End::Over)
 }
 
 /// Whether the process of `r` ended by itself and Claude Code has yet to start another, which it does

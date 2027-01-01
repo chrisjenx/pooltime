@@ -25,6 +25,8 @@ impl Drop for Agent {
     }
 }
 
+type Taken = Arc<Mutex<Vec<String>>>;
+
 struct Machine {
     f: FakeProfiles,
     set: Arc<ProfileSet>,
@@ -48,6 +50,19 @@ impl Machine {
         }
         m.list();
         m
+    }
+
+    /// Its Claude Code gives words to a session while that has a process. What it gave.
+    fn serves(&mut self) -> Taken {
+        let (sock, file) = (self.f.root().join("s"), self.f.dir(0).join("agents.json"));
+        let taken = crate::fleet::claude::reply::fake_service(&sock, move |job, _| {
+            let rows: Vec<Value> = read(&file).unwrap_or_default();
+            rows.iter().any(|r| r["id"] == job && r["pid"].is_number())
+        });
+        let mut cli = self.f.base();
+        cli.set_control_socket(sock);
+        self.set = Arc::new(ProfileSet::new(&self.f.cfg(), &cli, &self.f.home()).unwrap());
+        taken
     }
 
     fn dir(&self) -> PathBuf {
@@ -164,7 +179,11 @@ impl Machine {
     }
 
     fn agent_that_is(&self, on: bool) -> Agent {
-        let r = Resumer::start(&self.dir(), "mini-1", on, &self.set, QUICK);
+        self.agent_with(on, QUICK)
+    }
+
+    fn agent_with(&self, on: bool, timing: Timing) -> Agent {
+        let r = Resumer::start(&self.dir(), "mini-1", on, &self.set, timing);
         let (it, set) = (r.clone(), self.set.clone());
         let task = tokio::spawn(async move { it.drive(&set).await });
         Agent { r, task }
@@ -1074,18 +1093,71 @@ fn runs_as(m: &Machine, job: &str, pid: Option<u32>, state: &str) {
     std::fs::write(file, v.to_string()).unwrap();
 }
 
-/// A session in a turn at a power cut, resumed: the message went to its process, 8.
-async fn resumed_with_a_message(job: &str) -> (Machine, Agent) {
+/// A session at work in the background at a power cut, or `cut_off` in a turn, started again with a
+/// message. And what its later processes are given.
+async fn resumed_with_a_message(
+    job: &str,
+    cut_off: bool,
+    timing: Timing,
+) -> (Machine, Agent, Taken) {
     let mut m = Machine::new(&[job]);
-    m.look(&m.agent()).await;
+    let taken = m.serves();
     let old = now_ms() - 3_600_000;
-    m.talked(job, &[(old, asked("go"))]);
+    if cut_off {
+        m.look(&m.agent()).await;
+        m.talked(job, &[(old, asked("go"))]);
+    } else {
+        m.talked(job, &[(old, asked("go")), (old, answered("it runs"))]);
+        m.at_work(job, "local_bash", Some(7));
+        m.look(&m.agent()).await;
+    }
     m.reboot();
-    let a = m.agent();
+    let a = m.agent_with(true, timing);
     m.look(&a).await;
     m.until(&a, job, Step::Resumed).await;
     m.started(job, 1).await;
-    (m, a)
+    (m, a, taken)
+}
+
+/// More of what was said, after what there is.
+fn talked_on(m: &Machine, job: &str, rows: &[Value]) {
+    let file = m.talk_of(job);
+    let before = std::fs::read_to_string(&file).unwrap();
+    m.talked(
+        job,
+        &rows
+            .iter()
+            .map(|r| (now_ms(), r.clone()))
+            .collect::<Vec<_>>(),
+    );
+    let now = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(file, before + &now).unwrap();
+}
+
+/// How pooltime's message to `job` begins.
+fn message(m: &Machine, job: &str) -> String {
+    let r = m.of(job).unwrap();
+    note::first_line("mini-1", r.down, r.up, true)
+}
+
+/// The process of `job` ended before it had read what it was given, and it has another one, `pid`.
+async fn loses_it(m: &Machine, a: &Agent, job: &str, pid: u32) {
+    runs_as(m, job, Some(pid - 1), "running");
+    m.look(a).await;
+    runs_as(m, job, Some(pid), "running");
+    m.look(a).await;
+}
+
+/// `job` was given its message for the `n`th time.
+async fn given(m: &Machine, job: &str, n: usize) {
+    for _ in 0..3000 {
+        let r = m.of(job).unwrap();
+        if r.tries.len() == n && r.step == Step::Resumed {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{:?}", m.of(job));
 }
 
 /// Its process ended before it had read its message, and Claude Code started another without it, as it
@@ -1095,12 +1167,11 @@ async fn one_whose_message_went_with_its_process_is_told_again() {
     let job = "aa000041";
     // The agent saw the one process and the other; or Claude Code's file between them.
     for seen in [true, false] {
-        let (m, a) = resumed_with_a_message(job).await;
+        let (m, a, taken) = resumed_with_a_message(job, false, QUICK).await;
         // It may have been noted in that process's queue.
-        let r = m.of(job).unwrap();
-        let first = note::first_line("mini-1", r.down, r.up, true);
+        let first = message(&m, job);
         let noted = json!({"type": "queue-operation", "operation": "enqueue", "content": first});
-        m.talked(job, &[(now_ms(), noted)]);
+        talked_on(&m, job, &[noted]);
         match seen {
             true => runs_as(&m, job, Some(8), "running"),
             false => runs_as(&m, job, Some(8), "crashed"),
@@ -1110,22 +1181,18 @@ async fn one_whose_message_went_with_its_process_is_told_again() {
         assert_eq!(m.of(job).unwrap().tries.len(), 1, "it may still read it");
         runs_as(&m, job, Some(9), "running");
         m.look(&a).await;
-        m.until(&a, job, Step::Resumed).await;
-        for _ in 0..300 {
-            if m.of(job).unwrap().tries.len() == 2 && m.step(job).unwrap().0 == Step::Resumed {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let r = m.of(job).unwrap();
-        assert_eq!((r.step, r.tries.len()), (Step::Resumed, 2), "{r:?}");
+        given(&m, job, 2).await;
+        let all = taken.lock().unwrap().clone();
+        assert_eq!(all.len(), 1);
+        assert!(all[0].starts_with(&first), "{all:?}");
+        assert!(!all[0].contains("told so once already"), "{all:?}");
         // In the process it has now, it reads it: nothing more goes.
-        let first = note::first_line("mini-1", r.down, r.up, true);
-        m.talked(job, &[(now_ms(), asked(&first))]);
+        talked_on(&m, job, &[asked(&first)]);
         runs_as(&m, job, Some(9), "working");
         m.look(&a).await;
         m.wait().await;
         assert_eq!(m.of(job).unwrap().tries.len(), 2);
+        assert_eq!((taken.lock().unwrap().len(), m.starts(job)), (1, 1));
     }
 }
 
@@ -1134,14 +1201,12 @@ async fn one_whose_message_went_with_its_process_is_told_again() {
 async fn one_that_may_have_its_message_is_not_told_again() {
     let job = "aa000042";
     for case in ["read", "same", "stopped"] {
-        let (m, a) = resumed_with_a_message(job).await;
+        let (m, a, taken) = resumed_with_a_message(job, false, QUICK).await;
         runs_as(&m, job, Some(8), "running");
         m.look(&a).await;
-        let r = m.of(job).unwrap();
-        let first = note::first_line("mini-1", r.down, r.up, true);
         match case {
             "read" => {
-                m.talked(job, &[(now_ms(), asked(&first))]);
+                talked_on(&m, job, &[asked(&message(&m, job))]);
                 runs_as(&m, job, Some(9), "running");
             }
             "same" => runs_as(&m, job, Some(8), "running"),
@@ -1153,8 +1218,96 @@ async fn one_that_may_have_its_message_is_not_told_again() {
         m.look(&a).await;
         m.wait().await;
         assert_eq!(m.of(job).unwrap().tries.len(), 1, "{case}");
-        assert_eq!(m.starts(job), 1, "{case}");
+        assert_eq!(
+            (taken.lock().unwrap().len(), m.starts(job)),
+            (0, 1),
+            "{case}"
+        );
     }
+}
+
+/// Its user stops it while the message waits for its turn to be sent again: it stays stopped.
+#[tokio::test]
+async fn one_stopped_before_it_is_told_again_is_not_started() {
+    let job = "aa000043";
+    let (m, a, taken) = resumed_with_a_message(job, false, QUICK).await;
+    // As `stop_session` does: the lock, its own note of it, then `claude stop`.
+    let turn = lock::wait(&sid(job)).await.unwrap();
+    loses_it(&m, &a, job, 9).await;
+    m.until(&a, job, Step::Sending).await;
+    jobfiles::set_stopped(&m.f.dir(0), job);
+    runs_as(&m, job, None, "stopped");
+    m.rows_as(job, None, "", "stopped");
+    drop(turn);
+    assert_eq!(m.until(&a, job, Step::Left).await, Some(Reason::Stopped));
+    assert_eq!((taken.lock().unwrap().len(), m.starts(job)), (0, 1));
+}
+
+/// Claude Code itself tells one that was cut off in a turn to go on, and a slow machine takes a while to
+/// get there: nothing else goes before that. Nor is it waited for without end.
+#[tokio::test]
+async fn one_cut_off_in_a_turn_is_left_to_claude_code_for_a_while() {
+    let job = "aa000044";
+    let slow = Timing {
+        ended: Duration::from_secs(3600),
+        ..QUICK
+    };
+    let (m, a, taken) = resumed_with_a_message(job, true, slow).await;
+    loses_it(&m, &a, job, 9).await;
+    for _ in 0..3 {
+        m.look(&a).await;
+        m.wait().await;
+    }
+    assert_eq!(m.of(job).unwrap().tries.len(), 1);
+    let by_itself = asked(&format!("Go on. Note: {RESTARTED}"));
+    talked_on(&m, job, &[by_itself, answered("done")]);
+    m.look(&a).await;
+    m.wait().await;
+    let r = m.of(job).unwrap();
+    assert_eq!((r.step, r.tries.len()), (Step::Resumed, 1));
+    assert!(taken.lock().unwrap().is_empty());
+
+    let (m, a, taken) = resumed_with_a_message(job, true, QUICK).await;
+    loses_it(&m, &a, job, 9).await;
+    given(&m, job, 2).await;
+    assert_eq!(taken.lock().unwrap().len(), 1);
+}
+
+/// The first try's message was read, the second's went with its process. What the first had said is no
+/// reason to take the second for read, again at each look.
+#[tokio::test]
+async fn one_that_loses_a_later_message_is_told_again_too() {
+    let job = "aa000045";
+    let (m, a, taken) = resumed_with_a_message(job, false, QUICK).await;
+    let first = message(&m, job);
+    talked_on(&m, job, &[asked(&first)]);
+    runs_as(&m, job, Some(8), "working");
+    let file = m.job_dir(job).join("state.json");
+    let mut v: Value = read(&file).unwrap();
+    v["tempo"] = json!("active");
+    std::fs::write(&file, v.to_string()).unwrap();
+    m.look(&a).await;
+    // It ends in that turn, and stays away.
+    m.rows_as(job, None, "", "working");
+    m.look(&a).await;
+    given(&m, job, 2).await;
+    m.started(job, 2).await;
+    loses_it(&m, &a, job, 11).await;
+    given(&m, job, 3).await;
+    let all = taken.lock().unwrap().clone();
+    assert_eq!(all.len(), 1);
+    assert!(all[0].contains("told so once already"), "{all:?}");
+
+    // Lost for the third time: that is said, also while the process sits there, until it goes on.
+    loses_it(&m, &a, job, 13).await;
+    for _ in 0..3 {
+        m.look(&a).await;
+        assert_eq!(m.step(job), Some((Step::GaveUp, Some(Reason::Ended))));
+    }
+    talked_on(&m, job, &[asked("and?"), answered("on it")]);
+    m.look(&a).await;
+    assert_eq!(m.step(job).unwrap().0, Step::Resumed);
+    assert_eq!((taken.lock().unwrap().len(), m.starts(job)), (1, 2));
 }
 
 /// Its user had answered it before pooltime's message went, which then only waited behind that turn.

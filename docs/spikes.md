@@ -538,7 +538,9 @@ and may change in a release.
 22. (2027-01-01, 2.1.358, with a scripted model, for #871.) The end of a turn is in `state.json` only once the model has
     answered a request of Claude Code's own, which asks what to call the session (`done`, `working`, `blocked` or
     `failed`; asked again once if the answer isn't JSON). With that answer held back, `claude agents` says `busy` for
-    60 s, then `idle`, and `state.json` keeps `tempo` `active` and the `inFlight` of the turn's start, until the next turn.
+    60 s, then `idle`, and `state.json` keeps `tempo` `active` until the next turn. Where a command that ended had woken
+    the session, `queued` is 1 from the start of that turn and would stay so, too. What a turn starts is in `inFlight` all
+    the same: with a `Monitor`, `kinds` was `["monitor"]` at once, and the session stayed `busy` (looked at for 90 s).
     Nothing else says that the answer is missing.
 23. (2027-01-01, 2.1.358, in a sandbox profile, for #860.) The process of a session killed right after its start, by `claude --bg
     --resume <id> -- <message>` or by `claude respawn` with a `queuedPrompt`:

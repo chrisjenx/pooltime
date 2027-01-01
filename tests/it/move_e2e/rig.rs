@@ -442,15 +442,16 @@ impl Machine {
         let all = std::fs::read_dir(self.config.join("sessions")).ok()?;
         all.flatten().find_map(|e| {
             let v: Value = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
-            let pid = i32::try_from(v["pid"].as_i64()?).ok()?;
+            // Never 0 or less, which would be more than one process to a `kill`.
+            let pid = i32::try_from(v["pid"].as_i64()?).ok().filter(|p| *p > 1)?;
             (v["sessionId"] == sid).then_some(pid)
         })
     }
 
     /// End the next process of the session `sid` as soon as it is there: a crash, mostly before it has read
-    /// what it was started with.
+    /// what it was started with. A whole move may come before that process.
     pub fn crash_next(&self, sid: &str) {
-        let until = Instant::now() + SESSION_WAIT;
+        let until = Instant::now() + MOVE_WAIT;
         loop {
             if let Some(pid) = self.process_of(sid) {
                 // SAFETY: a plain kill(2) of the process that this profile's own file names.
@@ -463,7 +464,7 @@ impl Machine {
     }
 
     /// The processes that run with this profile as their `CLAUDE_CONFIG_DIR`, and all under them.
-    pub fn processes(&self) -> Vec<i32> {
+    fn processes(&self) -> Vec<i32> {
         let mark = format!("CLAUDE_CONFIG_DIR={}", self.config.display());
         // `(pid, parent, whether it has the mark)`.
         let all: Vec<(i32, i32, bool)> = if cfg!(target_os = "macos") {

@@ -674,9 +674,10 @@ async fn wind_down(
 /// Whether the session, which [`turn_over`] has still at work after its handover, only lacks Claude Code's
 /// own word that it isn't. After each turn Claude Code asks the model what to call the session, and only
 /// then writes to the job's file that the turn is over. With no answer for 60 s, such as from a pool with
-/// nothing left, its process goes idle and the file says `active`, or that a message is queued, until the
-/// next turn (docs/spikes.md). While a turn, a shell, a subagent or a hook of it runs, that process is
-/// not idle. What the file names as running is believed.
+/// nothing left, its process goes idle and the file says `active` until the next turn, and `queued` where a
+/// command that ended had begun this one (docs/spikes.md). A message that waits is in its conversation.
+/// While a turn, a shell, a subagent or a hook of it runs, that process is not idle. What the file names as
+/// running is believed.
 fn only_unsaid(row: &SessionInfo, job: Option<&JobState>, ended: bool) -> bool {
     let named = |j: &JobState| {
         j.in_flight.as_ref().is_none_or(InFlight::works) || !j.shells.is_empty() || j.others_run

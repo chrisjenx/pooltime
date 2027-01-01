@@ -36,6 +36,8 @@ mod setup;
 mod take_over;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -562,6 +564,8 @@ async fn e2e_a_move_goes_on_while_claude_code_waits_for_the_sessions_label() {
     let Some(_turn) = gate().await else { return };
     let rig = Rig::new(Setup::default()).await;
     let handover = rig.handover();
+    let held_back = Arc::new(AtomicUsize::new(0));
+    let held = held_back.clone();
     rig.fake.route("/v1/messages", move |r: &Recorded, _| {
         let body = r.json();
         let stream = body["stream"].as_bool().unwrap_or(false);
@@ -569,7 +573,10 @@ async fn e2e_a_move_goes_on_while_claude_code_waits_for_the_sessions_label() {
         let of_the_handover = said.contains("Current state:") && said.contains(&handover);
         let reply = rig::answer(&rig::reply_text(&body, &handover), stream);
         match of_the_handover {
-            true => reply.delay_headers(Duration::from_secs(600)),
+            true => {
+                held.fetch_add(1, Ordering::Relaxed);
+                reply.delay_headers(Duration::from_secs(600))
+            }
             false => reply,
         }
     });
@@ -578,6 +585,11 @@ async fn e2e_a_move_goes_on_while_claude_code_waits_for_the_sessions_label() {
     let s = rig.start_session(&wt).await;
     rig.add_wip(&s);
     let id = move_done(&rig, &s, "mini-1").await;
+    // Else this says nothing: Claude Code may word that request in another way by now.
+    assert!(
+        held_back.load(Ordering::Relaxed) > 0,
+        "no label was asked for"
+    );
     let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
     rig.has_wip(&there);
     rig.records_closed(&id).await;

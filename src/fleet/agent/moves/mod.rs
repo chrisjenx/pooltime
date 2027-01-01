@@ -1143,15 +1143,20 @@ mod tests {
         for d in ["m-done-old.in/home", "m-done-old.replaced"] {
             std::fs::create_dir_all(dir.path().join("moves").join(d)).unwrap();
         }
+        // What its start was to have: what the session had said is in both.
+        for f in ["m-done-old.manifest.json", "m-done-old.note"] {
+            std::fs::write(dir.path().join("moves").join(f), "{}").unwrap();
+        }
         for m in [&done, &fresh, &stuck] {
             moves.put(m).unwrap();
         }
         moves.prune(KEEP_FINISHED, now);
         let ids: Vec<String> = moves.progress().into_iter().map(|p| p.move_id).collect();
         assert_eq!(ids, ["m-done-new", "m-stuck"]);
-        for f in ["m-done-old.json", "m-done-old.in", "m-done-old.replaced"] {
-            assert!(!dir.path().join("moves").join(f).exists(), "{f}");
-        }
+        let left = std::fs::read_dir(dir.path().join("moves")).unwrap();
+        let left = left.map(|e| e.unwrap().file_name().into_string().unwrap());
+        let left: Vec<String> = left.filter(|f| f.starts_with("m-done-old")).collect();
+        assert!(left.is_empty(), "{left:?}");
 
         // Loading prunes too (a record left by an agent stopped for a week).
         let mut older = source("m-done-older", "moves-test-prune-4", MoveStep::Aborted);
