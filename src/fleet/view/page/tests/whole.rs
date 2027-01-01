@@ -645,6 +645,11 @@ fn a_question_of_a_machine_that_went_offline_stays() {
     p.ctrl('u');
     p.quick(KeyCode::Esc);
     p.has("? Which layout for the cart?  mini-1 is offline");
+    // `→` opens what is closed, here too, and nobody gets into a session on a machine that is offline.
+    p.has("→ or enter opens it");
+    assert_eq!(p.key(KeyCode::Right), Action::None);
+    p.has("mini-1 is offline. You can answer here once it is back.");
+    p.quick(KeyCode::Esc);
     // Once it is back, it is answered as ever.
     of(&mut f, "sale").offline_since = None;
     p.app.set_snapshot(f);

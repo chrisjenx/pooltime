@@ -6,6 +6,7 @@ use ratatui::buffer::Buffer;
 use ratatui::Terminal;
 use serde_json::{json, Value};
 
+mod arrow;
 mod asked;
 mod at_once;
 mod behind;

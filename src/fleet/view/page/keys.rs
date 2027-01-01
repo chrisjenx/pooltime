@@ -233,7 +233,9 @@ impl Page {
                 choose(k),
             ]),
             Spot::Choice(Key::Prompt(_, id), _) => with(app.ask_says(id)),
-            Spot::Question(Key::Prompt(_, id)) if self.open_question().is_some() => {
+            Spot::Question(Key::Prompt(_, id))
+                if self.open_question().is_some() && !self.folded(app) =>
+            {
                 match app.ask_says(id) {
                     says if says.is_empty() => with(Vec::new()),
                     says => with(says),
@@ -323,7 +325,10 @@ impl Page {
             Spot::Question(k @ Key::Change(_))
                 if app.waits(k) && self.open_question() != Some(k) =>
             {
-                vec![say("enter to see what would change", "enter: see it"), chat]
+                vec![
+                    say("→ or enter to see what would change", "→ or enter: see it"),
+                    chat,
+                ]
             }
             Spot::Read(..) => vec!["↓ for the rest of it".into(), chat],
             Spot::Back(_) => vec!["enter to take it back".into(), chat],
@@ -472,9 +477,7 @@ impl Page {
             Spot::Request(n) if self.can_press(app, *n) => self.press_says(app, *n, short),
             Spot::Request(_) => {
                 let part = say("opt+↑↓ next part", "opt+↑↓ part");
-                let opens = opens.clone().filter(|_| !short);
-                let all = [Some("enter opens it".into()), opens, Some(part), Some(chat)];
-                all.into_iter().flatten().collect()
+                vec!["→ or enter opens it".into(), part, chat]
             }
             Spot::On(..) => vec!["enter to open the session".into(), chat],
             Spot::Link(..) => vec!["enter to open it in your browser".into(), chat],
@@ -494,7 +497,7 @@ impl Page {
                 };
                 vec![says.into(), chat]
             }
-            Spot::Question(_) => with(vec!["enter opens it".into()]),
+            Spot::Question(_) => vec!["→ or enter opens it".into(), chat],
             Spot::Fold(f) => {
                 let says = match self.unfolded.contains(f) {
                     true => "enter closes it",
@@ -575,6 +578,22 @@ impl Page {
                 None => say("← or esc: back to your sessions", "← esc: sessions"),
             },
         }
+    }
+
+    /// Whether the cursor is on a question or request that `→` opens first. What they answered or closed
+    /// is none: `enter` takes that back.
+    pub(super) fn folded(&self, app: &App) -> bool {
+        let open = match &self.at {
+            Spot::Question(k) if app.waits(k) => Open::Question(k.clone()),
+            Spot::Request(n) if !self.words.fine.contains_key(n) => {
+                let read = self.read.as_ref();
+                let parent = read.and_then(|r| r.whole.requests.get(n)?.parent);
+                Open::Request(parent.unwrap_or(*n))
+            }
+            _ => return false,
+        };
+        // What was found is none of it open.
+        self.find.is_some() || self.open != Some(open)
     }
 
     /// Whether the open request `n` has a line that leads to the session `→` opens.
@@ -821,7 +840,7 @@ impl App {
         self.prompt_before();
         self.typed_beside(now);
         let p = self.page();
-        (p.sure, p.entered) = (None, None);
+        (p.sure, p.entered, p.arrow) = (None, None, None);
         let own = matches!(p.typing(), Typing::Own(_));
         let digits = p.digit_over(!own);
         digits.chars().for_each(|d| p.input().insert(d));
@@ -884,7 +903,7 @@ impl App {
                     return Action::None;
                 };
                 let p = self.page();
-                (p.stroke, p.began) = (Stroke::Click, None);
+                (p.stroke, p.began, p.arrow) = (Stroke::Click, None, None);
                 if p.at != spot {
                     p.sure = None;
                 }
@@ -1017,6 +1036,9 @@ impl App {
             // After another key the next `enter` is none that is held down.
             p.entered = None;
         }
+        if key.code != KeyCode::Right {
+            p.arrow = None;
+        }
         // A second `enter` is one only right after the first.
         let unsure = p.sure.take();
         if key.code == KeyCode::Char('c') && ctrl {
@@ -1134,13 +1156,7 @@ impl App {
             KeyCode::Esc => return self.page_esc(twice, now),
             KeyCode::Left if !typed && !ctrl && !alt => return self.page_esc(twice, now),
             KeyCode::Enter => return self.page_enter(now),
-            KeyCode::Right if !typed => {
-                let to = self.lists.page.as_ref().and_then(|p| p.leads_to(self));
-                return match to {
-                    Some((id, _)) => self.attach_there(&id, now),
-                    None => Action::None,
-                };
-            }
+            KeyCode::Right if !typed => return self.page_right(now),
             KeyCode::Char(c) if !ctrl && !alt => {
                 let began = began.filter(|_| !typed);
                 if began.clone().is_some_and(|b| p.began_to_say(b, c, now)) {
@@ -1305,6 +1321,39 @@ impl App {
             p.other = Some(now);
         }
         true
+    }
+
+    /// Was it `→` that opened the page, it goes into no session while it is held down.
+    pub(in crate::fleet::view) fn arrow_opened_page(&mut self, now: Instant) {
+        if let Some(p) = &mut self.lists.page {
+            p.arrow = Some((now, false));
+        }
+    }
+
+    /// `→` opens what is folded under the cursor, and goes into its session once that is open.
+    fn page_right(&mut self, now: Instant) -> Action {
+        let p = self.lists.page.as_ref().expect("a page is open");
+        if within(p.arrow.map(|(at, _)| at), now, super::HELD_DOWN) {
+            // The one that opened it, held down.
+            self.page().arrow = Some((now, false));
+            return Action::None;
+        }
+        if !p.folded(self) {
+            let to = p.leads_to(self);
+            return to.map_or(Action::None, |(id, _)| self.attach_there(&id, now));
+        }
+        let at = p.at.clone();
+        let p = self.page();
+        (p.digit, p.arrow) = (None, Some((now, false)));
+        match at {
+            Spot::Question(key) => self.enter_question(key, now),
+            Spot::Request(n) => {
+                self.enter_request(n);
+                self.page().follow = true;
+            }
+            _ => {}
+        }
+        Action::None
     }
 
     /// Open the session that the cursor leads to, but not with a key that was for a row that just went.

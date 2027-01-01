@@ -3637,7 +3637,7 @@ The server [works out how each request stands](#the-state-of-a-request). With on
 | `1` on what is finished | *fine, close it*: it is closed at once, with its parts. On *fine to go on?* only your step passes, and it goes on. `Enter` on the row takes it back. Words that begin so close nothing: type on within a second, and `1. fix the cart` is text. An `Enter` within 1.5 seconds after the `1` takes nothing back |
 | `2` there | something is missing: write what, and `Enter` tells the assistant |
 | type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |
-| `→` on an empty field | opens the session of that row |
+| `→` on an empty field | on a closed question or request opens it, as `Enter` does; once that is open, the next `→` goes into its session, if it has one. Held down it only opens. On what you answered or closed there is nothing to open: it goes into the session at once, and takes nothing back |
 | `Ctrl+F` | finds, also in what is done |
 | `Ctrl+X` | opens [the assistant's own page](#the-assistants-own-page): what it may decide, how work gets done, its sessions, pause or turn off |
 | `Ctrl+P` | opens the open question [in your browser](#answering-in-the-browser), to answer it there |
@@ -3680,7 +3680,7 @@ project, each question it only wrote in its text, and each *Needs you*. You answ
   the same answer goes again under the same id, and is taken once.
 - A question in text that its session still waits with a minute after your answer stands there again.
 - **What can't be answered there** still shows what it is about, and says why: pooltime on that machine or on the fleet server is too old, or it has more to it than can be
-  shown, such as an option with a preview. `→` opens the session. One whose machine went offline stays while the page is open, isn't counted, and is answered once the machine is back.
+  shown, such as an option with a preview. Once it is open, `→` goes into the session. One whose machine went offline stays while the page is open, isn't counted, and is answered once the machine is back.
 - What is hidden because it looks like a password or key says so (`•••`).
 
 **The chat** has a row of pooltime's on top: the project, how many questions wait for you, and the way back, which a click on the row
