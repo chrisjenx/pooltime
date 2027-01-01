@@ -2736,14 +2736,26 @@ pub fn debug_log(line: &str) {
     }
 }
 
+/// The last line written, whole: a line the terminal wrapped is on several rows.
 fn last_line(screen: &vt100::Screen) -> String {
     let (_, cols) = screen.size();
-    screen
-        .rows(0, cols.into())
-        .map(|r| r.trim().to_owned())
-        .filter(|r| !r.is_empty())
-        .last()
-        .unwrap_or_default()
+    let mut last = String::new();
+    let mut line = String::new();
+    for (row, text) in (0..).zip(screen.rows(0, cols.into())) {
+        line.push_str(&text);
+        if screen.row_wrapped(row) {
+            continue;
+        }
+        if !line.trim().is_empty() {
+            last = line.trim().to_owned();
+        }
+        line.clear();
+    }
+    // The bottom row can be one that wrapped.
+    match line.trim() {
+        "" => last,
+        cut => cut.to_owned(),
+    }
 }
 
 static WINCH: AtomicBool = AtomicBool::new(false);
@@ -3521,6 +3533,30 @@ mod tests {
         assert_eq!(
             std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
             0o700
+        );
+    }
+
+    #[test]
+    fn what_a_session_that_did_not_open_said_is_whole_however_narrow_the_terminal() {
+        let said = "Couldn't wake aaaa1111 — Workspace not trusted. \
+                    /Users/me/app/.claude/worktrees/fix could not be resolved on disk.";
+        for cols in [20, 41, 80, 90, 113, 114, 115, 200] {
+            for (before, after) in [("", ""), ("Waking session aaaa1111…\r\n", "\r\n")] {
+                let mut p = vt100::Parser::new(dim(12, 12), dim(cols, 80), 0);
+                p.process(format!("{before}{said}{after}").as_bytes());
+                assert_eq!(last_line(p.screen()), said, "{cols} columns");
+            }
+        }
+        let mut p = vt100::Parser::new(dim(2, 2), dim(10, 10), 0);
+        p.process(b"0123456789abcdefghijKLMNOPQRST");
+        assert_eq!(
+            last_line(p.screen()),
+            "abcdefghijKLMNOPQRST",
+            "its top has scrolled off"
+        );
+        assert_eq!(
+            last_line(vt100::Parser::new(dim(5, 5), dim(5, 5), 0).screen()),
+            ""
         );
     }
 

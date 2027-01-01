@@ -207,6 +207,7 @@ async fn real_claude_code_matches_what_the_agent_reads() {
     a_new_project_mcp_server_blocks_no_session(&cli, &config, &mcp_repo, &mcp).await;
     respawns_an_idle_session(&cli, &config, &d.session_id).await;
     attach_leaves_on_left_arrow(&config, &repo, &d.job_id);
+    a_session_whose_worktree_is_gone_opens_in_its_project(&cli, &config, &repo).await;
     agent_view_shows_what_the_view_mirrors(&config, &repo);
     slash_commands_match_cc_commands_json(&config, &repo);
 
@@ -271,6 +272,51 @@ async fn a_new_project_mcp_server_blocks_no_session(
         cli.stop_session(sid).await.expect("stop");
         cli.remove_session(sid).await.expect("remove");
     }
+}
+
+/// Claude Code doesn't start a session again whose folder is gone, and does once its job names the
+/// project's folder: same session, same conversation.
+async fn a_session_whose_worktree_is_gone_opens_in_its_project(
+    cli: &ClaudeCli,
+    config: &Path,
+    repo: &Path,
+) {
+    use pooltime::fleet::claude::jobfiles::leave_gone_folder;
+    let tree = repo.join(".claude/worktrees/gone");
+    std::fs::create_dir_all(&tree).unwrap();
+    let d = cli
+        .dispatch(&tree, "gone", "say ok in a worktree")
+        .await
+        .expect("claude --bg in a worktree");
+    until("the session in the worktree to answer", async || {
+        let rows = cli.list().await.ok()?;
+        rows.into_iter()
+            .find(|s| s.session_id == d.session_id && s.detail.as_deref() == Some("ok"))
+    })
+    .await;
+    cli.stop_session(&d.session_id).await.expect("stop");
+    until("it to stop", async || {
+        let rows = cli.list().await.ok()?;
+        rows.into_iter()
+            .find(|s| s.session_id == d.session_id && s.pid.is_none())
+    })
+    .await;
+    std::fs::remove_dir_all(&tree).unwrap();
+
+    let mut refused = Term::start(config, repo, &["attach", &d.job_id]);
+    match refused.ended(60) {
+        Some(End::Exited(said)) => assert!(said.contains(&d.job_id), "cut short: {said}"),
+        end => panic!("Claude Code starts it without its folder now: {end:?}"),
+    }
+    let to = leave_gone_folder(config, &d.job_id).expect("the job's new folder");
+    assert_eq!(to.as_deref(), Some(repo));
+    let t = Term::start(config, repo, &["attach", &d.job_id]);
+    t.wait("its conversation, and a prompt", 60, |s| {
+        s.contents().contains("say ok in a worktree") && relay::prompt_is_empty(s)
+    });
+    t.close();
+    cli.stop_session(&d.session_id).await.expect("stop");
+    cli.remove_session(&d.session_id).await.expect("remove");
 }
 
 /// The session's row says which version its process runs, and `claude respawn` (asked for, and by
