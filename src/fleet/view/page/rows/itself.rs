@@ -262,7 +262,7 @@ impl<'a> Builder<'a> {
         }
         // What the row has no room for.
         let count = Some(decisions(its.len())).filter(|c| !c.is_empty() && self.width < COUNT);
-        let who = Some(who).filter(|_| self.width < WHO);
+        let who = (self.width < WHO).then_some(who);
         let more: Vec<_> = who.into_iter().chain(count).collect();
         if !more.is_empty() {
             self.text(&more.join(" · "), 5, grey(), Some(Spot::Area(a)));

@@ -540,7 +540,10 @@ impl Page {
             let s = data::on(app, read, Some(n))?;
             named(&s.info.session_id)
         };
+        let there = |k: &Key| self.rows.iter().any(|r| r.key == *k);
         match &self.at {
+            // Its row has left: nothing on the screen says where it would lead.
+            Spot::Question(k) if !matches!(k, Key::Change(_)) && !there(k) => None,
             Spot::Question(k)
             | Spot::Pictures(k)
             | Spot::All(k)

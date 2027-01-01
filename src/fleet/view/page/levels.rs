@@ -307,7 +307,7 @@ impl Page {
 
     /// What is so from now on with `a` at `level`, where this version has the words for what the server
     /// offers.
-    pub(super) fn from_now(&self, a: Area, level: Level) -> Option<&'static str> {
+    pub(super) fn what_now(&self, a: Area, level: Level) -> Option<&'static str> {
         let does = &self.read.as_ref()?.does(a, level)?.does;
         a.from_now(level).filter(|_| a.does(level) == Some(does))
     }
@@ -319,7 +319,7 @@ impl Page {
             return;
         }
         self.setting = None;
-        let says = match self.from_now(a, l) {
+        let says = match self.what_now(a, l) {
             Some(t) => format!("Set: from now on {t}."),
             None => format!("Set: {} is at “{}” now.", a.name(), l.name()),
         };

@@ -315,7 +315,7 @@ impl Page {
                     Area::Money => "↑↓ move".to_owned(),
                     _ => format!("↑↓ or 1–{n} move"),
                 };
-                match (is, self.from_now(*a, *l)) {
+                match (is, self.what_now(*a, *l)) {
                     (true, _) => vec![moves, "enter sets the one at ❯".into()],
                     (false, Some(t)) if !short => {
                         vec![format!("enter sets it: from now on {t}")]
