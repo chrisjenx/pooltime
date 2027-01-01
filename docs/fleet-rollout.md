@@ -200,8 +200,9 @@ The headless agent runs without a login session, so the login Keychain stays loc
   that user, e.g. a deploy key): a passphrase kept in the Keychain (`UseKeychain`) and the login
   ssh-agent are not available to it.
 - Claude Code must use the pool (step 5), not a `/login` kept in the Keychain. MCP servers
-  signed in with OAuth on the mini itself keep their tokens in the Keychain and won't work in agent
-  sessions: sign them in [for every machine](fleet.md#mcp-servers-that-sign-in-oauth).
+  signed in with OAuth at the mini's own screen keep their tokens in the Keychain and won't work in
+  agent sessions: sign them in
+  [once for every machine, or on the mini over SSH](fleet.md#mcp-servers-that-sign-in-oauth).
 
 ## 2. Install pooltime
 
@@ -405,9 +406,10 @@ they keep working with the laptop off.
    lists the github plugin's server as connected, and a memory written in a session on the mini
    shows up on the laptop for the same repo within half a minute.
 
-A fleet server inside `pooltime serve` also gives every machine the pooltime MCP server, read-only
-([The pool's MCP server on every machine](fleet.md#the-pools-mcp-server-on-every-machine)); with a
-standalone one it stays on the pool's machine.
+A fleet server inside `pooltime serve` also gives the pooltime MCP server, read-only, to every machine
+that joined with a `--trust system` code
+([The pool's MCP server on every machine](fleet.md#the-pools-mcp-server-on-every-machine)). With a
+pinned or a standalone server it stays on the pool's machine.
 
 ## Upgrades
 

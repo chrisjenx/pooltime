@@ -579,7 +579,8 @@ pooltime unlock                           # on mini-1, or here once remote manag
 
 Something outside the fleet, such as a CI job that runs Claude Code, uses the pool with a **client
 key**: it buys inference and nothing else (no management, no fleet), has its own name and usage, and
-ends the moment it is removed. Only Claude Code gets answers with it: Anthropic refuses other requests.
+ends the moment it is removed. Use it with Claude Code: Anthropic refuses requests for Claude models that
+don't come from it.
 
 ```sh
 pooltime keys add ci-app | gh secret set POOLTIME_KEY --repo me/app   # the key goes only to the pipe

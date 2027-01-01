@@ -121,6 +121,9 @@ pooltime service install                   # when no pool runs here yet: connect
 pooltime connect default                   # each Claude Code profile to point at it, or --all
 ```
 
+If `connect` says "pooltime is not running", the service is still starting: run it again after a few
+seconds.
+
 **Never two live pools with the same accounts.** Refresh tokens rotate: when one machine refreshes
 an account's sign-in, the copy on the other machine stops working (and the other way round), so
 two pools sharing accounts log each other out. And a running pool refreshes even when idle (its

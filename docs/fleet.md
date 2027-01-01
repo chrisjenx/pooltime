@@ -75,9 +75,8 @@ it and the URL into that machine's Claude Code `settings.json` (no `agent setup`
 machine's agent then carries that profile's inference to the pool through the fleet server, over
 its TLS: see [Inference over the fleet server's TLS](#inference-over-the-fleet-servers-tls). The
 journal records which machine sent each request (`client`), and `pooltime server revoke NAME`
-takes the key away with the token. After a restart or upgrade the
-fleet server lists each machine's last known sessions as offline until that machine's agent reports
-again.
+takes the key away with the token. After a restart or upgrade the fleet server lists each machine's
+last known sessions as offline until that machine's agent reports again.
 
 The pool itself can then stay on loopback (`host = "127.0.0.1"`, the default): only machines that
 don't relay need its own port on the network (machines outside the fleet, and agents older than
@@ -513,8 +512,8 @@ anything the agent runs that keeps its secret there fails:
   `ANTHROPIC_AUTH_TOKEN` in `settings.json`, which Claude Code prefers over a Keychain login.
   A machine signed in with `/login` instead has its login in the Keychain and can't use it; set up
   the pool, or sign in over SSH (with the Keychain locked, Claude Code stores the login in
-  `.credentials.json` in its config dir). MCP servers that signed in with OAuth keep their tokens
-  in the Keychain too and fail the same way.
+  `.credentials.json` in its config dir). MCP servers that signed in with OAuth at the machine's own
+  screen keep their tokens in the Keychain too and fail the same way.
 - **gh** keeps its token in the Keychain by default. Store it in gh's config file instead (once,
   over SSH): `gh auth login --insecure-storage`, or `gh auth token | gh auth login --with-token
   --insecure-storage` to move an existing login. `gh auth status` shows where it is kept.
@@ -541,7 +540,7 @@ printed. Background sessions read the gateway only from this `env` block, not fr
 The base URL (never the token) is also remembered in `~/.pooltime/fleet/setup-endpoints.json`, so
 the agent reports a profile using it as pooled; restart a running agent to pick it up.
 
-The other `agent.toml` settings; where one has a flag, its comment names it, else edit the file:
+The other `agent.toml` settings. Use the flag from the table above where there is one, else edit the file:
 
 ```toml
 auto_update = true                # agent set --auto-update: keep pooltime on the fleet's version
@@ -6793,12 +6792,14 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
     the account; `pooltime accounts login NAME` does the same on a machine whose pooled
     profiles all use this pool through the relay). An admin can also
     read the pool's usage, list, make and remove its client keys, and send messages through it (the
-    phone app's chat); no other call reaches the pool. In the fleet, an admin can make join codes for
-    machines (`pooltime fleet onboard` does) and rename machines. Everything else about tokens is done
+    phone app's chat); no other call reaches the pool. In the fleet, an admin can also make join codes
+    for machines (`pooltime fleet onboard` does), rename machines, update the fleet, set project weights
+    and where sessions start, and manage brokered MCP sign-ins. Everything else about tokens is done
     with `pooltime server` on the server host.
   A view token can't report. A machine token can't use the view's routes, but the sessions on
   that machine can list machines, and start, stop, move and remove sessions of their profile on any
-  machine, through the `pooltime-fleet` tools.
+  machine, answer their questions and change their model, through the `pooltime-fleet` tools. It can
+  also open shells on other machines ([SSH](#ssh-to-any-fleet-machine)).
 - **Bind address.** The server binds 127.0.0.1 unless you pass `--bind`. Prefer a private network
   or overlay (Tailscale, WireGuard) over the open internet. [Remote access](remote-access.md)
   covers Tailscale and reverse proxies step by step.
@@ -6880,13 +6881,12 @@ command's program name, length and a short hash, never its arguments, input or o
 
 Text you type in a view does travel: a new session's prompt and a peek reply go view → server →
 agent, because that is how they reach the session. The server keeps them in memory only until the
-agent confirms or answers the command; the machines' last known sessions are also saved on the server, in `sessions.json`
-beside `fleet.db`, for up to 7 days.
+agent confirms or answers the command; the machines' last known sessions are also saved on the
+server, in `sessions.json` beside `fleet.db`, for up to 7 days.
 
 A **move's pack** is the exception to "never sent on its own": it holds the session's whole transcript,
-its git work in progress, and the ignored files it carries (never `.env*` files, nor others that hold a secret it
-recognises). It goes from
-the source agent through the fleet server's disk to the target agent. The server stores it 0600 and
+its git work in progress, and the ignored files it carries (never `.env*` files, nor others that hold
+a secret it recognises). It goes from the source agent through the fleet server's disk to the target agent. The server stores it 0600 and
 never logs its name or content, and deletes it when the move commits or aborts, else 2 hours after the
 upload completes. Anyone with the server's disk has it until then. When the files go with rsync over
 fleet SSH instead, they cross the server only inside the SSH connection's encryption, and its disk
@@ -6969,8 +6969,8 @@ cd ~/git/app && pooltime view
 
 **5. Check:** both machines' sessions listed with live states; open and return (`←`, `Ctrl+]`) on
 both; start a session with placement, then with `@mini-1`; peek and reply; stop and remove; restart
-the server (agents and view recover); stop the worker's agent (after 15 s its
-sessions move to **Offline**, and are live again when it restarts).
+the server (agents and view recover); stop the worker's agent (after 15 s its sessions move to
+**Offline**, and are live again when it restarts).
 
 ## Known limits
 
@@ -6983,16 +6983,15 @@ sessions move to **Offline**, and are live again when it restarts).
 - **One active server.** There is no high availability. To move the server, stop it and start it
   elsewhere with the same `~/.pooltime/fleet/` (`fleet.db` and `tls/`), reachable at the same
   address, so tokens and the pinned certificate stay valid. Agents and views keep one server URL
-  and reconnect on their own; the session list shows the last known
-  sessions (`sessions.json`, in the same folder) until the next reports.
+  and reconnect on their own; the session list shows the last known sessions (`sessions.json`, in the
+  same folder) until the next reports.
 - **Claude Code internals.** Row summaries, questions, PRs, pins, order, rename and replies use
   Claude Code's internal files and its background service. If a Claude Code release changes them,
   rows fall back to the documented fields (name, state, age) and those actions may fail.
 - **Workspace trust.** A new session can't start in a folder Claude Code doesn't trust on that
   machine yet: run `pooltime agent trust NAME` there.
 - **Moving a session** doesn't carry running processes, MCP tasks, stashes, other local branches or build
-  output, and a code rewind that needs an earlier copy of
-  a file that held a secret is refused (see [Moving a session](#moving-a-session)).
+  output, and a code rewind that needs an earlier copy of a file that held a secret is refused (see [Moving a session](#moving-a-session)).
   The server's disk holds a pack, up to 200 MiB, while a move runs (only the manifest when the
   files go with rsync over fleet SSH, up to 10 GiB in all). Bulk moves ("everything on the
   laptop") aren't built: move sessions one at a time.

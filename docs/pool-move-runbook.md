@@ -232,7 +232,9 @@ running Claude sessions.
 - **Check:** `pooltime doctor` shows `remote pool ...: ... key accepted; used by claude-personal`;
   a new `claude` session in that profile answers; its status line (if wrapped) reads
   `pool N/M · remote`.
-- **Rollback, after the host has served (under 2 minutes):**
+- **Rollback, after the host has served (under 2 minutes).** If the host already runs the fleet
+  server (step 6), its `[fleet]` settings come back with the import: remove them from the laptop's
+  `~/.pooltime/config.toml` after the `import` line and before `pooltime service install`.
 
   ```sh
   ssh -t pool-host 'pooltime accounts export ~/back.age --transfer --with-history'
@@ -243,9 +245,7 @@ running Claude sessions.
   ```
 
   If `connect` says "pooltime is not running", the service is still starting: run it again after a
-  few seconds. If the host already runs the fleet server (step 6), its `[fleet]` settings came back
-  with the import: remove them from the laptop's `~/.pooltime/config.toml` before
-  `pooltime service install`.
+  few seconds.
 
   If the host is unreachable: `pooltime accounts reclaim`, `pooltime service install`,
   `pooltime connect --local claude-personal`; any account that shows `needs login` was refreshed

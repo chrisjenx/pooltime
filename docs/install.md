@@ -276,10 +276,10 @@ Everything lives in `~/.pooltime` (override with `POOLTIME_HOME`), mode 0700:
 ```sh
 pooltime agent service uninstall     # only on a fleet machine
 pooltime server service uninstall    # only where the fleet server runs as its own service
-pooltime connect --direct            # lists your profiles and where each points
-pooltime connect --direct <profile>  # each one that uses a pool on another machine
+pooltime connect --direct            # lists the ~/.claude* profiles and where each points
+pooltime connect --direct <profile>  # each one that uses a pool on another machine (elsewhere: its path)
 pooltime service uninstall           # restores every profile on this machine's pool, removes the service
 pooltime disconnect                  # (if you ran without the service) restore profiles
-brew uninstall --force pooltime      # every version updates kept; or delete the binary from ~/.local/bin
+brew uninstall --force pooltime      # the older versions that updates kept too; or delete the binary from ~/.local/bin
 rm -rf ~/.pooltime                   # removes accounts, history and this machine's fleet sign-in
 ```
