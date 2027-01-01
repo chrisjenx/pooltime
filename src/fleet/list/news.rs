@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::press::GRACE;
 use super::{Source, Whole};
 
 const SECOND: u64 = 1000;
@@ -224,7 +225,7 @@ pub fn told(item: &Item, t: Option<&Told>, now: u64) -> Told {
 }
 
 /// What the owner said that nothing came of yet. `assistant` are the ids of its session.
-pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool) -> Vec<Item> {
+pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool, now: u64) -> Vec<Item> {
     let mut out = Vec::new();
     let item = |about: String, which: String, kind, since, line| Item {
         about,
@@ -241,7 +242,16 @@ pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool) -> Vec<Item> {
             continue;
         }
         let (kind, line) = match (m.source, m.session.as_deref()) {
-            (Source::Pressed, None) => (Kind::Said, format!("M{n}: your user wrote to you")),
+            (Source::Pressed, None) => {
+                let says = |r: &super::Request| r.missing.as_ref().is_some_and(|x| x.message == *n);
+                let missing = l.requests.values().any(says);
+                let line = match m.about {
+                    Some(r) if missing => format!("M{n}: your user says what is missing of R{r}"),
+                    Some(r) => format!("M{n}: your user wrote to you about R{r}"),
+                    None => format!("M{n}: your user wrote to you"),
+                };
+                (Kind::Said, line)
+            }
             (Source::Start, _) => (
                 Kind::Heard,
                 format!("M{n}: a session was started with words that may be your user's"),
@@ -289,6 +299,27 @@ pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool) -> Vec<Item> {
         let line = format!("D{n}: your user took back what you decided");
         let about = format!("undone:{n}");
         out.push(item(about, String::new(), Kind::Said, at, line));
+    }
+    // Not while they can still take it back.
+    let fine = l.requests.iter().filter_map(|(n, r)| {
+        let f = r
+            .fine
+            .as_ref()
+            .filter(|f| f.with.is_none() && f.told_at.is_none());
+        f.filter(|f| now >= f.at + GRACE).map(|f| (n, r, f))
+    });
+    for (n, r, f) in fine {
+        let line = match r.closed_at {
+            Some(_) => format!("R{n}: your user is fine with it, and it is closed"),
+            None => format!("R{n}: your user is fine with it, and it goes on"),
+        };
+        out.push(item(
+            format!("fine:{n}"),
+            f.at.to_string(),
+            Kind::Said,
+            f.at,
+            line,
+        ));
     }
     let dropped = |r: &super::Request| r.by_owner && r.told_at.is_none();
     for (n, r) in l.requests.iter().filter(|(_, r)| dropped(r)) {
