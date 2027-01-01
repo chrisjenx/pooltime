@@ -825,3 +825,123 @@ async fn a_list_that_is_shut_can_be_deleted() {
     assert_ne!(rig.view("GET", &at, json!({})).await.0, 200);
     assert_eq!(rig.view("DELETE", &at, json!({})).await.0, 204);
 }
+
+impl Rig {
+    /// A list that was taken over, with nothing but a request on it: its id and its areas.
+    async fn taken_over(&self) -> (String, Value) {
+        let now = now_ms() / 1000;
+        let files = json!({
+            "profile": "claude", "project": "acme/shop", "title": "Shop",
+            "messages": [{"id": "M1", "text": "Paint it", "at": now, "source": "chat"}],
+            "requests": [{"id": "R1", "title": "Paint", "words": "Paint it", "from": "M1", "at": now}],
+        });
+        let over = async |body: Value| {
+            let (status, v) = self.view("POST", "/lists/take-over", body).await;
+            assert_eq!(status, 200, "{v}");
+            v
+        };
+        let shown = over(json!({"files": files})).await["digest"].clone();
+        let done = over(json!({"files": files, "shown": shown})).await;
+        let id = done["id"].as_str().unwrap().to_owned();
+        let areas = self.list(&id).await["areas"].clone();
+        (id, areas)
+    }
+}
+
+/// It works at once within the levels its owner was shown, is held like any other, and another can take
+/// the list on.
+#[tokio::test]
+async fn a_list_that_was_taken_over_gets_an_assistant_that_works() {
+    let rig = Rig::new().await;
+    let (id, areas) = rig.taken_over().await;
+    let (status, v) = rig.begin(json!({"taken_over": areas})).await;
+    assert_eq!(
+        (status, &v["id"], &v["waits"]),
+        (200, &json!(id), &Value::Null),
+        "{v}"
+    );
+    let s = v["session"].as_str().unwrap().to_owned();
+    // Its machine starts it as one that only reads, and lets it work once the list names it.
+    let seen = rig.seen();
+    assert!(
+        matches!(
+            &seen[0],
+            Command::Dispatch {
+                read_only: true,
+                ..
+            }
+        ),
+        "{seen:?}"
+    );
+    let Some(Command::ReadOnly {
+        on: false,
+        say: Some(say),
+        ..
+    }) = seen.last()
+    else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(say, ON_TAKEN);
+    assert_eq!(rig.read_only(&s), Some(false));
+    let list = rig.list(&id).await;
+    assert_eq!(list["about"]["running"], "on");
+    assert_eq!(list["about"]["assistant"], json!(s));
+    assert_eq!(list["setup"]["state"], "approved");
+    let said = rig.tool(&s, false, SHOW, json!({})).await.unwrap();
+    assert!(
+        said.contains("You hand work out") && said.contains("R1"),
+        "{said}"
+    );
+
+    // One at a time.
+    assert_eq!(rig.begin(json!({"taken_over": areas})).await.0, 409);
+    assert_eq!(rig.turn(&id, "off").await.0, 200);
+    assert_eq!(rig.read_only(&s), Some(true));
+    let no = rig.tool(&s, false, "fleet_start", json!({})).await;
+    assert!(no.unwrap_err().contains("turned this assistant off"));
+
+    let (status, v) = rig.begin(json!({"taken_over": areas})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_ne!(v["session"], json!(s));
+    let list = rig.list(&id).await;
+    assert_eq!(list["about"]["assistant"], v["session"]);
+    assert_eq!(list["requests"]["R1"]["title"], "Paint", "its list is kept");
+
+    assert_eq!(rig.turn(&id, "off").await.0, 200);
+    let gone = rig.view("DELETE", &format!("/lists/{id}"), json!({})).await;
+    assert_eq!(gone.0, 204);
+}
+
+/// Without a page it starts only for such a list, kept, and with the levels as its owner saw them.
+#[tokio::test]
+async fn nothing_else_starts_without_a_page() {
+    let rig = Rig::new().await;
+    let (status, v) = rig.begin(json!({"taken_over": []})).await;
+    assert_eq!(status, 400, "no list: {v}");
+    let made = json!({"profile": "claude", "project": "acme/shop", "title": "Shop"});
+    let id = rig.view("POST", "/lists", made).await.1["id"].clone();
+    let at = format!("/lists/{}", id.as_str().unwrap());
+    let areas = rig.view("GET", &at, json!({})).await.1["areas"].clone();
+    let (status, v) = rig.begin(json!({"taken_over": areas})).await;
+    assert_eq!(status, 400, "a list of its own: {v}");
+    assert_eq!(rig.view("DELETE", &at, json!({})).await.0, 204);
+
+    let (id, areas) = rig.taken_over().await;
+    let before = rig.list(&id).await;
+    let mut other = areas.clone();
+    other[0]["level"] = json!("all");
+    assert_eq!(rig.begin(json!({"taken_over": other})).await.0, 409);
+    let (status, _) = rig.begin(json!({"taken_over": areas, "keep": false})).await;
+    assert_eq!(status, 400);
+    assert!(rig.seen().is_empty(), "nothing reached a machine");
+
+    // One that did not start leaves the list as it was.
+    rig.mini.lock().unwrap().fails = Some("no room");
+    assert_eq!(rig.begin(json!({"taken_over": areas})).await.0, 502);
+    let after = rig.list(&id).await;
+    assert_eq!(
+        (&after["about"], &after["requests"]),
+        (&before["about"], &before["requests"])
+    );
+    assert!(after.get("setup").is_none(), "{after}");
+}

@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use super::fleet_mcp::{find_session, split_project, text, tool_error, REMOTE};
 use super::list_tools::{ago, mask, read, tool, Assistant};
-use super::lists::{bad, finish, owner, title, with};
+use super::lists::{areas, bad, finish, owner, title, with};
 use super::{words, ApiError, Shared, StartOrigin, StartRequest, CLONE_WAIT};
 use crate::fleet::claude::peek::redact;
 use crate::fleet::claude::read_only::HEADER;
@@ -70,6 +70,10 @@ fn first(project: &str) -> String {
     )
 }
 
+/// The first message of one for a list that was taken over: what it is there for comes with its tools.
+const FIRST_ON_TAKEN: &str = "pooltime starts you as the assistant of a project, for your user. You get your tools in a \
+    moment, and are told then what to do. Read nothing and do nothing now: answer with the one word ready.";
+
 /// What an assistant is there for, for one that was set up: before its list each time it looks at it, since
 /// that also comes back after its conversation was compacted.
 pub(super) const ROLE: &str = "You are this project's assistant. You hand work out and do none yourself: one session for \
@@ -84,6 +88,11 @@ const APPROVED: &str = "pooltime: your user approved the page. You have all your
     list_show says. Call it. Then ask them with list_ask which of the things you found to start with, with \
     the one you would take as your pick; start none of them before unless your level for starting \
     work lets you. What they asked for themselves starts at once.";
+const ON_TAKEN: &str = "pooltime: your user started you as the assistant of this project, with the list that another \
+    assistant kept in files before you. You have all your tools now and work within what list_show says. \
+    Call it. What came from the files says how it was there, and is no yes: what your user answered or \
+    passed before counts for nothing that needs their yes now, so ask them again with list_ask. Look at what is \
+    under way before you start anything, so that nothing is done twice.";
 const RESUMED: &str =
     "pooltime: your user lets you go on after a pause. Call list_show: what they answered \
     and said meanwhile is there.";
@@ -528,6 +537,10 @@ pub(super) struct Start {
     /// Once more, for one that is being set up: its session goes.
     #[serde(default)]
     again: bool,
+    /// For a list that was taken over from a try-out ([`super::lists::take_over`]): it works at once and keeps
+    /// the list, without a page. This is the `areas` of that list as its owner had them before them.
+    #[serde(default)]
+    taken_over: Option<Value>,
 }
 
 /// What becomes of the list when the session doesn't start.
@@ -536,7 +549,10 @@ enum Undo {
     Restore(Box<(Head, Whole)>),
 }
 
-/// `POST /fleet/v1/assistants`: start an assistant for a project. It only reads.
+const NOT_TAKEN: &str = "this project has no list that was taken over";
+
+/// `POST /fleet/v1/assistants`: start an assistant for a project. It only reads, but for a list that was
+/// taken over.
 pub(super) async fn start(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -593,14 +609,20 @@ async fn begin(
     let short = project.rsplit('/').next().unwrap_or(&project).to_owned();
     let title = title(req.title.as_deref().unwrap_or(&short))?;
     let who = format!("view {view}");
+    let by = view.clone();
     let (profile, its, w) = (req.profile.clone(), project.clone(), who.clone());
     let before = with(state, |l| l.all()).await?;
     let before = (before.into_iter()).find(|(h, _)| h.profile == profile && h.project == its);
+    if before.is_none() && req.taken_over.is_some() {
+        return Err(bad(NOT_TAKEN));
+    }
     let gone = match before {
         Some((head, _)) => session_is_gone(state, &head.id).await?,
         None => false,
     };
     let began = now_ms();
+    let (taken, again, keep) = (req.taken_over.clone(), req.again, req.keep);
+    let keep = keep.or(taken.is_some().then_some(true));
     let (id, undo, old) = with(state, move |l| {
         let now = began;
         let all = l.all()?;
@@ -614,21 +636,27 @@ async fn begin(
             return Ok((head.id, Undo::Delete, None));
         };
         let was = l.read(&head.id)?;
-        let taken = |why: &str| Err(ListError::Bad(why.into()));
+        let refused = |why: &str| Err(ListError::Bad(why.into()));
+        if taken.is_some() && (keep != Some(true) || l.taken_from(&head.id)?.is_none()) {
+            return Err(ListError::Bad(NOT_TAKEN.into()));
+        }
         let begun = l.change(&head.id, (&w, "began a set-up"), now, |head, list| {
             let mut made = false;
+            if taken.is_some_and(|shown| shown != areas(list)) {
+                return Err(ListError::NotShown);
+            }
             refuse_unheld(list, gone)?;
             match (list.about.running, &list.about.setup) {
                 (Running::On | Running::Paused, _) => return Err(ListError::Taken),
-                (Running::SettingUp, Some(_)) if !req.again => {
-                    return taken("an assistant is being set up for this project already");
+                (Running::SettingUp, Some(_)) if !again => {
+                    return refused("an assistant is being set up for this project already");
                 }
                 (Running::SettingUp, Some(s)) => made = s.made,
                 (Running::SettingUp, None) if list.about.assistant.is_some() => {
                     return Err(ListError::Taken);
                 }
                 (Running::SettingUp, None) => {}
-                (Running::Off, _) => match req.keep {
+                (Running::Off, _) => match keep {
                     Some(true) => {}
                     Some(false) => {
                         *list = Whole {
@@ -643,7 +671,7 @@ async fn begin(
                         made = true;
                     }
                     None => {
-                        return taken(
+                        return refused(
                             "this project had an assistant, and its list is still there: say whether to \
                              `keep` it",
                         )
@@ -699,6 +727,9 @@ async fn begin(
         }
     };
     let (its, on, sid) = (id.clone(), machine.clone(), session.clone());
+    let shown = req.taken_over.as_ref();
+    let digest = shown.map(|v| crate::release::sha256_hex(v.to_string().as_bytes()));
+    let works = digest.is_some();
     let named = with(state, move |l| {
         l.change(
             &its,
@@ -711,16 +742,31 @@ async fn begin(
                 }
                 head.machine = Some(on);
                 list.about.assistant = Some(sid);
-                Ok(())
+                match digest {
+                    Some(d) => list
+                        .start_on_taken(&view, d, now_ms())
+                        .map_err(ListError::Bad),
+                    None => Ok(()),
+                }
             },
         )
     });
-    if let Err(e) = named.await {
-        remove(state, &session).await;
-        return Err(e);
-    }
-    tracing::info!(%view, list = %id, %machine, session = %session, "an assistant is being set up");
-    Ok(json!({ "id": id, "machine": machine, "session": session }))
+    let rev = match named.await {
+        Ok(((), rev)) => rev,
+        Err(e) => {
+            remove(state, &session).await;
+            return Err(e);
+        }
+    };
+    tracing::info!(view = %by, list = %id, %machine, session = %session, works, "an assistant was started");
+    let mut v = match works {
+        true => changed(state, &id, rev).await,
+        false => json!({}),
+    };
+    v["id"] = json!(id);
+    v["machine"] = json!(machine);
+    v["session"] = json!(session);
+    Ok(v)
 }
 
 /// Whether the list still waits for the session of the set-up that began at `began`.
@@ -739,7 +785,10 @@ async fn start_reader(
     subdir: Option<String>,
     name: &str,
 ) -> Result<(String, String), ApiError> {
-    let prompt = first(project);
+    let prompt = match req.taken_over {
+        Some(_) => FIRST_ON_TAKEN.to_owned(),
+        None => first(project),
+    };
     let told = words::tell(state, Speaker::Program, "", &prompt, None).await?;
     let start = StartRequest {
         repo,
@@ -1027,6 +1076,8 @@ fn due(about: &About, row: &FleetSession) -> Option<Option<&'static str>> {
     let setup = about.setup.as_ref()?;
     match about.running {
         Running::On => match setup.goes_on {
+            // Only one for a list that was taken over works without a page.
+            Some(GoesOn::Approved) if setup.page.is_none() => Some(Some(ON_TAKEN)),
             Some(GoesOn::Approved) => Some(Some(APPROVED)),
             Some(GoesOn::Resumed) => Some(Some(RESUMED)),
             None => row.info.read_only.then_some(None),
