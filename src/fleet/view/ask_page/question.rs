@@ -1,6 +1,7 @@
 //! The question that a page shows: where it is read, and how its answer goes there. A page never says what
 //! its owner was shown: that is what was read here.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -11,7 +12,7 @@ use sha2::Digest;
 
 use super::super::client::Client;
 use super::super::links::Links;
-use super::super::page::{self, Came};
+use super::super::page::{self, Came, FromWeb, Key};
 use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::dialog::{odd, DialogAnswer, Shown, ShownOption};
 use crate::fleet::proto::{
@@ -53,6 +54,16 @@ pub struct Ask {
     pub run: Option<Run>,
     pub pictures: Vec<Look>,
     pub questions: Vec<One>,
+    /// The answer that a question of a list has by now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Had>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Had {
+    /// From 1.
+    pub picked: Option<usize>,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -134,6 +145,8 @@ pub enum Read {
     Open(Box<Loaded>),
     /// It can be read here, and not answered; why.
     OnlyThere(Box<Loaded>, String),
+    /// It has an answer that can't be changed here; whether its assistant has read that.
+    Answered(Box<Loaded>, bool),
     /// It waits for nobody any more; why.
     Over(String),
 }
@@ -229,7 +242,9 @@ impl Loaded {
             .map(|(p, f)| (&p.caption, f.as_ref().map(|(_, s, path)| (s, path))))
             .collect();
         let by = ask.by.as_ref().map(|b| &b.who);
-        let all = json!([ask.who, by, ask.wrote, ask.run, looks, ask.questions]);
+        // Sent over another answer than the one that was shown, this one would replace it unseen.
+        let had = ask.answer.as_ref().map(|a| (a.picked, &a.text));
+        let all = json!([ask.who, by, ask.wrote, ask.run, looks, ask.questions, had]);
         hash.update(all.to_string());
         hash.update(match &to {
             // A dialog may get its real id meanwhile. Another one with the same words is over by its id.
@@ -274,26 +289,47 @@ fn belonging(
     (said.join("\n\n"), shown)
 }
 
-/// Read what `of` asks now. An error is one that may pass.
-pub async fn read(client: &Client, links: &Links, of: &mut Of) -> anyhow::Result<Read> {
-    let snap = client.snapshot().await?;
+/// Whether `of` is a dialog that its session doesn't have open any more, by `snap`.
+pub fn is_over(snap: &Snapshot, of: &To) -> bool {
+    let To::Dialog {
+        session, dialog, ..
+    } = of
+    else {
+        return false;
+    };
+    self::session(snap, session).is_none_or(|s| !asks(&s.info, dialog))
+}
+
+/// Read what `of` asks now, with the fleet's sessions as they are `listed`, else as the server says. An
+/// error is one that may pass.
+pub async fn read(
+    client: &Client,
+    links: &Links,
+    listed: Option<Arc<Snapshot>>,
+    of: &mut Of,
+) -> anyhow::Result<Read> {
+    let snap = match listed {
+        Some(s) => s,
+        None => Arc::new(client.snapshot().await?),
+    };
+    let snap = &*snap;
     match of.clone() {
-        Of::List { list, n } => list_question(client, links, &snap, list, n).await,
+        Of::List { list, n } => list_question(client, links, snap, list, n).await,
         Of::Dialog {
             session,
             dialog,
             of: board,
         } => {
             // One that can't be read just now is no board that is gone. A dialog that is over is that without it.
-            let asked = self::session(&snap, &session)
+            let asked = self::session(snap, &session)
                 .is_some_and(|s| is_stand_in(&dialog) || asks(&s.info, &dialog));
-            let its = match board.as_ref().filter(|(s, _)| asked && has_board(&snap, s)) {
-                Some((s, id)) => Some(board_question(client, &snap, s, Some(id)).await?),
+            let its = match board.as_ref().filter(|(s, _)| asked && has_board(snap, s)) {
+                Some((s, id)) => Some(board_question(client, snap, s, Some(id)).await?),
                 None => None,
             };
             let on_board = its.and_then(|(b, q)| Some((b, q?)));
             let (read, id) =
-                dialog_question(client, links, &snap, &session, &dialog, on_board).await?;
+                dialog_question(client, links, snap, &session, &dialog, on_board).await?;
             *of = Of::Dialog {
                 session,
                 dialog: id,
@@ -302,13 +338,13 @@ pub async fn read(client: &Client, links: &Links, of: &mut Of) -> anyhow::Result
             Ok(read)
         }
         Of::Board { session: s, id } => {
-            let (board, q) = board_question(client, &snap, &s, id.as_deref()).await?;
+            let (board, q) = board_question(client, snap, &s, id.as_deref()).await?;
             let Some(q) = q else {
                 return Ok(Read::Over("It is not on the list any more.".into()));
             };
             // From here on it is this one, whatever comes up before it.
             let Some(id) = q.id.clone() else {
-                return Ok(on_board(links, &snap, board, q));
+                return Ok(on_board(links, snap, board, q));
             };
             *of = Of::Board {
                 session: s.clone(),
@@ -321,10 +357,10 @@ pub async fn read(client: &Client, links: &Links, of: &mut Of) -> anyhow::Result
                     None => "It was answered already.".into(),
                 }));
             }
-            if let Some((asker, dialog)) = board.dialog_of(&q, &snap, &s) {
+            if let Some((asker, dialog)) = board.dialog_of(&q, snap, &s) {
                 let on_board = Some((board, q));
                 let (read, dialog) =
-                    dialog_question(client, links, &snap, &asker, &dialog, on_board).await?;
+                    dialog_question(client, links, snap, &asker, &dialog, on_board).await?;
                 *of = Of::Dialog {
                     session: asker,
                     dialog,
@@ -332,7 +368,7 @@ pub async fn read(client: &Client, links: &Links, of: &mut Of) -> anyhow::Result
                 };
                 return Ok(read);
             }
-            Ok(on_board(links, &snap, board, q))
+            Ok(on_board(links, snap, board, q))
         }
     }
 }
@@ -349,16 +385,7 @@ async fn list_question(
     let Some(q) = read.whole.questions.get(&n) else {
         return Ok(Read::Over("It is not on the list any more.".into()));
     };
-    if let Some(a) = &q.answer {
-        let label = a.picked.and_then(|p| q.options.get(p.checked_sub(1)?));
-        let words = a.message.and_then(|m| read.whole.messages.get(&m));
-        let said = label.map(|o| &o.label).or(words.map(|m| &m.text));
-        return Ok(Read::Over(match said {
-            Some(t) => format!("You answered it: “{}”.", visible(t)),
-            None => "You answered it already.".into(),
-        }));
-    }
-    if !q.open() {
+    if q.settled_at.is_some() {
         let why = q.settled.as_deref().map(visible);
         return Ok(Read::Over(match why {
             Some(w) => format!("Your assistant took it back: {w}"),
@@ -390,6 +417,11 @@ async fn list_question(
         options: q.options.iter().map(option).collect(),
         ..One::default()
     }];
+    ask.answer = q.answer.as_ref().map(|a| Had {
+        picked: a.picked,
+        text: visible(&read.whole.answered(q).unwrap_or_default()),
+    });
+    let (fixed, answered) = (q.for_good || q.taken(), ask.answer.is_some());
     let pictures = q.pictures.iter().map(|p| {
         let s = p.session.as_deref().or(assistant);
         let s = s.and_then(|id| session(snap, id));
@@ -404,9 +436,10 @@ async fn list_question(
         assistant: own.map(|s| s.info.session_id.clone()),
     };
     let it = Box::new(Loaded::new(ask, pictures.collect(), to, links));
-    Ok(match q.for_good {
-        true => Read::OnlyThere(it, FOR_GOOD.into()),
-        false => Read::Open(it),
+    Ok(match (fixed, answered) {
+        (true, true) => Read::Answered(it, q.taken()),
+        (true, false) => Read::OnlyThere(it, FOR_GOOD.into()),
+        (false, _) => Read::Open(it),
     })
 }
 
@@ -728,6 +761,17 @@ fn as_words(labels: &[String], given: &Given, tags: &[String]) -> String {
 }
 
 impl Loaded {
+    /// What it is on the view's own page, with the list that it is on. `None` for a board's.
+    pub fn key(&self) -> Option<(Option<&str>, Key)> {
+        match &self.to {
+            To::List { list, n, .. } => Some((Some(list), Key::Asked(*n))),
+            To::Dialog {
+                session, dialog, ..
+            } => Some((None, Key::Dialog(session.clone(), dialog.clone()))),
+            To::Message { .. } => None,
+        }
+    }
+
     /// Why `given` is no answer to this.
     pub fn refuses(&self, given: &[Given]) -> Option<&'static str> {
         let all = &self.ask.questions;
@@ -795,16 +839,10 @@ impl Loaded {
         Ok(())
     }
 
-    /// Hand the answer over, once. Every picture is there by now ([`Loaded::bring`]).
-    pub async fn send(
-        &self,
-        client: &Client,
-        given: &[Given],
-        pictures: &[Picture],
-        way: &Way,
-    ) -> Result<(), Came> {
+    /// What stands in an answer's words for its pictures, for each question: where they are by now.
+    fn tags(given: &[Given], way: &Way) -> Vec<Vec<String>> {
         let mut n = 0;
-        let tags: Vec<Vec<String>> = (given.iter())
+        (given.iter())
             .map(|g| {
                 let one = |_: &String| {
                     n += 1;
@@ -815,26 +853,28 @@ impl Loaded {
                 };
                 g.pictures.iter().map(one).collect()
             })
-            .collect();
-        let tried: Option<Duration> = way.tried.map(|t| t.elapsed());
+            .collect()
+    }
+
+    /// The answer as the view's own page keeps one on its way. `None` for a board's question, which that
+    /// page doesn't have.
+    pub fn answer(&self, given: &[Given], way: &Way) -> Option<FromWeb> {
+        let tags = Self::tags(given, way);
         let plain = |g: &Given| g.words.trim().is_empty() && g.pictures.is_empty();
         match &self.to {
             To::List {
-                list,
-                n,
-                shown,
-                labels,
-                ..
+                list, n, labels, ..
             } => {
                 let g = &given[0];
-                let body = match plain(g) {
-                    true => json!({"shown": shown, "picked": g.picked.first()}),
-                    false => json!({"shown": shown, "words": as_words(labels, g, &tags[0])}),
-                };
-                let got = client.list_answered(list, *n, body).await;
-                got.map(drop).map_err(|e| match page::not_taken(&e) {
-                    Some(why) => Came::Refused(why),
-                    None => Came::Later { maybe: true },
+                let picked = g.picked.first().copied().filter(|_| plain(g));
+                Some(FromWeb {
+                    id: way.send_id.clone(),
+                    list: Some(list.clone()),
+                    key: Key::Asked(*n),
+                    words: picked.is_none().then(|| as_words(labels, g, &tags[0])),
+                    picked,
+                    reply: None,
+                    questions: Vec::new(),
                 })
             }
             To::Dialog {
@@ -865,6 +905,11 @@ impl Loaded {
                     }
                 };
                 let answers: Vec<_> = given.iter().zip(questions).zip(&tags).map(answer).collect();
+                let said = answers.iter().map(|a: &DialogAnswer| {
+                    let all = a.picked.iter().chain(&a.words).map(String::as_str);
+                    all.collect::<Vec<_>>().join(", ")
+                });
+                let text = said.collect::<Vec<_>>().join("; ");
                 let option = |o: &pooltime_plugin::QuestionOption| ShownOption {
                     label: o.label.clone(),
                     description: o.description.clone(),
@@ -880,10 +925,49 @@ impl Loaded {
                     send_id: way.send_id.clone(),
                     answers,
                     shown: questions.iter().map(shown).collect(),
-                    text: "Answered on its page.".into(),
+                    text,
                 };
+                Some(FromWeb {
+                    id: way.send_id.clone(),
+                    list: None,
+                    key: Key::Dialog(session.clone(), dialog.clone()),
+                    picked: None,
+                    words: None,
+                    reply: Some(reply),
+                    questions: questions.clone(),
+                })
+            }
+            To::Message { .. } => None,
+        }
+    }
+
+    /// Hand the answer over, once. Every picture is there by now ([`Loaded::bring`]). The `rev` of the list
+    /// that has it, for a question on one.
+    pub async fn send(
+        &self,
+        client: &Client,
+        given: &[Given],
+        pictures: &[Picture],
+        way: &Way,
+    ) -> Result<u64, Came> {
+        let tried: Option<Duration> = way.tried.map(|t| t.elapsed());
+        let not_here = || Came::Refused("it can't be answered from here".into());
+        let answer = self.answer(given, way);
+        match &self.to {
+            To::List { list, n, shown, .. } => {
+                let a = answer.ok_or_else(not_here)?;
+                let body = json!({"shown": shown, "picked": a.picked, "words": a.words});
+                let got = client.list_answered(list, *n, body).await;
+                got.map_err(|e| match page::not_taken(&e) {
+                    Some(why) => Came::Refused(why),
+                    None => Came::Later { maybe: true },
+                })
+            }
+            To::Dialog { .. } => {
+                let reply = answer.and_then(|a| a.reply);
+                let reply = reply.ok_or_else(not_here)?;
                 let got = client.answer_dialog(&reply, tried).await;
-                got.map_err(|e| page::came(&e))
+                got.map(|()| 0).map_err(|e| page::came(&e))
             }
             To::Message {
                 session,
@@ -891,7 +975,7 @@ impl Loaded {
                 text,
                 labels,
             } => {
-                let said = as_words(labels, &given[0], &tags[0]);
+                let said = as_words(labels, &given[0], &Self::tags(given, way)[0]);
                 // The number alone could come to mean something else.
                 let text = format!("{id}: {said}\n\n(To the question: “{text}”)");
                 use base64::Engine;
@@ -903,7 +987,7 @@ impl Loaded {
                 let images: Vec<_> = pictures.iter().enumerate().map(image).collect();
                 let got = client.reply_once(session, &text, &images, &way.send_id, tried);
                 match got.await {
-                    Ok(None) => Ok(()),
+                    Ok(None) => Ok(0),
                     Ok(Some(why)) => Err(Came::Refused(why)),
                     Err(e) => Err(page::came(&e)),
                 }
