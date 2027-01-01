@@ -245,6 +245,8 @@ struct Held {
     state: HeldState,
     /// To the task that sends it, while a session is open.
     go: Option<watch::Sender<Go>>,
+    /// The id of one from a page in the browser, which sends it.
+    web: Option<String>,
 }
 
 /// What an answer that is on its way by itself is to do.
@@ -334,8 +336,8 @@ pub struct Lists {
     just: HashMap<String, (Instant, Option<String>)>,
     /// The answers to prompts on their way, by the prompt's id.
     prompts: HashMap<String, Pressed>,
-    /// Those of `held` that come from a page in the browser, by the answer's id: list and question.
-    web: HashMap<String, (String, Key)>,
+    /// The answers on their way from the browser, by their ids, whose dialogs are among `given` only for them.
+    web: HashSet<String>,
 }
 
 /// An answer to a permission prompt on its way.
@@ -1250,6 +1252,7 @@ impl App {
             due: now + if for_good { HOLD_FOR_GOOD } else { HOLD },
             state: HeldState::Holding,
             go: None,
+            web: None,
         });
     }
 
@@ -1270,7 +1273,7 @@ impl App {
     /// view ends.
     pub(super) fn answers_due(&mut self, now: Instant, all: bool, at_once: bool) -> Vec<Send> {
         let mut out = Vec::new();
-        for h in &mut self.lists.held {
+        for h in self.lists.held.iter_mut().filter(|h| h.web.is_none()) {
             // One that went by itself while a session was open.
             if let Some(go) = h.go.take() {
                 let (tell, back) = match at_once {
@@ -1379,11 +1382,10 @@ impl App {
 
     /// The answers that the server did not confirm, for the end of the view.
     pub(super) fn answers_unsent(&self) -> Vec<String> {
-        let gone = |h: &&Held| !matches!(h.state, HeldState::Sent(_));
+        // A page in the browser says it of its own.
+        let gone = |h: &&Held| !matches!(h.state, HeldState::Sent(_)) && h.web.is_none();
         let mut out = Vec::new();
-        // Of those from a page in the browser that says it itself.
-        let all = self.lists.held.iter().filter(gone).count();
-        match all.saturating_sub(self.lists.web.len()) {
+        match self.lists.held.iter().filter(gone).count() {
             0 => {}
             1 => out
                 .push("An answer on your assistant's list may not have arrived: look at it again."),

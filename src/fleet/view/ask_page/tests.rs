@@ -27,8 +27,11 @@ struct Fake {
     list: Arc<Mutex<Value>>,
     /// Each write, with where it went.
     got: Arc<Mutex<Vec<(String, Value)>>>,
-    /// How long a reply takes.
+    /// How long a reply takes, and to read a dialog.
     slow: Arc<Mutex<Duration>>,
+    slow_read: Arc<Mutex<Duration>>,
+    /// The next answer to a list is taken, and nothing is heard of it.
+    lost: Arc<Mutex<bool>>,
     /// What a reply is refused with.
     refuses: Arc<Mutex<Option<(u16, Value)>>>,
 }
@@ -84,6 +87,8 @@ impl Fake {
         let snapshot = async move || Json(f.snapshot.lock().unwrap().clone());
         let f = self.clone();
         let peek = async move |Path(id): Path<String>| {
+            let slow = *f.slow_read.lock().unwrap();
+            tokio::time::sleep(slow).await;
             let q =
                 json!({"tool_use_id": "toolu_1", "questions": f.dialog.lock().unwrap().clone()});
             let belongs = f.belongs.lock().unwrap().clone();
@@ -109,7 +114,10 @@ impl Fake {
         let f = self.clone();
         let answer = async move |Path((id, q)): Path<(String, String)>, Json(b): Json<Value>| {
             f.got.lock().unwrap().push((format!("list {id} {q}"), b));
-            Json(json!({"rev": 2}))
+            match std::mem::take(&mut *f.lost.lock().unwrap()) {
+                true => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                false => Json(json!({"rev": 2})).into_response(),
+            }
         };
         let f = self.clone();
         let status = |state: &str| {
@@ -290,6 +298,16 @@ impl Tab {
     }
 }
 
+async fn until(is: impl Fn() -> bool) {
+    let all = async {
+        while !is() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let got = tokio::time::timeout(Duration::from_secs(20), all).await;
+    got.expect("in time");
+}
+
 #[tokio::test]
 async fn an_answer_with_a_pasted_picture_reaches_the_dialog_that_was_shown() {
     let f = Fake::new();
@@ -451,8 +469,12 @@ async fn a_key_is_for_one_question_and_one_page() {
         .to_str()
         .unwrap()
         .starts_with(".page.tmp-"));
-    // None so soon: where somebody else has the file too, the second page ends the key before that.
+    // None so soon: where a browser had read the file already, its page ends the key before that.
     let version = t.version().await;
+    for p in t.pages.all().values() {
+        // However long this took.
+        p.now().came_up = Some(Instant::now());
+    }
     let body = json!({"version": version, "answers": [{"picked": [1]}]});
     let (status, why) = t.call("answer", body.clone()).await;
     assert_eq!(
@@ -531,11 +553,169 @@ async fn an_answer_that_waits_can_be_taken_back() {
     let (_, v) = t.call("back", json!({})).await;
     assert_eq!(v["state"], "open");
     // The view hears of it without waiting for the next try.
-    let told = || matches!(&t.told.lock().unwrap()[..], [Tell::Goes(_), Tell::Back(_)]);
-    while !told() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let told = || {
+        let told = t.told.lock().unwrap();
+        matches!(&told[..], [Tell::Goes(a), Tell::Waits { id, back: true }, Tell::Back(_)] if a.id == *id)
+    };
+    until(told).await;
     assert_eq!(f.sent().len(), 1);
+
+    // And in the view, also when its page is closed.
+    let t = Tab::dialog(&f).await;
+    t.answer(json!({"picked": [1]})).await;
+    let Tell::Goes(goes) = t.told.lock().unwrap()[0].clone() else {
+        panic!("it goes");
+    };
+    assert!(t.pages.take_back(&goes.id) && !t.pages.going());
+    assert!(!t.pages.take_back(&goes.id), "it waits no more");
+    assert_eq!(t.now().await["state"], "open");
+    until(|| matches!(t.told.lock().unwrap().last(), Some(Tell::Back(_)))).await;
+    assert_eq!(f.sent().len(), 2);
+}
+
+/// Nothing is heard of a list's answer: the next try never takes the place of one given since.
+#[tokio::test]
+async fn a_lists_answer_tried_again_replaces_no_later_one() {
+    for (given, has, sends) in [
+        // It had arrived.
+        (json!({"picked": [2]}), json!({"picked": 2}), false),
+        (
+            json!({"picked": [2], "words": " in\u{200b} green "}),
+            json!({"words": "No — in\u{200b} green"}),
+            false,
+        ),
+        // Another one was given since.
+        (json!({"picked": [2]}), json!({"picked": 1}), false),
+        (json!({"picked": [2]}), json!({"words": "No, wait"}), false),
+        // It had not.
+        (json!({"picked": [2]}), Value::Null, true),
+    ] {
+        let f = Fake::new();
+        *f.list.lock().unwrap() = a_list(false);
+        *f.lost.lock().unwrap() = true;
+        let t = Tab::list(&f).await;
+        let (_, waits) = t.answer(given.clone()).await;
+        assert_eq!(
+            (&waits["state"], &waits["back"]),
+            (&json!("waiting"), &json!(false))
+        );
+        let ours = has.is_null() || {
+            let a = &f.sent()[0].1;
+            a["picked"] == has["picked"]
+                && a["words"].as_str().map(str::trim) == has["words"].as_str()
+        };
+        if !has.is_null() {
+            let mut list = f.list.lock().unwrap();
+            let mut a = has.clone();
+            (a["at"], a["source"]) = (json!(2), json!("pressed"));
+            // Words are a message of the list's.
+            if let Some(words) = a.as_object_mut().unwrap().remove("words") {
+                list["messages"]["M1"] = json!({"text": words, "at": 2, "source": "pressed"});
+                a["message"] = json!(1);
+            }
+            list["questions"]["Q7"]["answer"] = a;
+            list["rev"] = json!(9);
+        }
+        // The page hears of it, whatever it reads next.
+        let version = waits["ask"]["version"].clone();
+        let mut is = waits.clone();
+        is.as_object_mut().unwrap().remove("ask");
+        let mut heard = Vec::new();
+        for _ in 0..4 {
+            let (_, mut now) = t.call("now", json!({"version": version, "is": is})).await;
+            let now_ = now.as_object_mut().unwrap();
+            let (ask, note) = (now_.remove("ask"), now_.remove("note"));
+            heard.push((now["state"].clone(), note.is_some()));
+            is = now;
+            if ask.is_some() || heard.last().unwrap().0 == "sent" {
+                break;
+            }
+        }
+        let last = if ours {
+            ("sent", false)
+        } else {
+            ("open", true)
+        };
+        assert_eq!(
+            heard.last(),
+            Some(&(json!(last.0), last.1)),
+            "{given} {has}"
+        );
+        assert_eq!(f.sent().len(), 1 + usize::from(sends), "{given} {has}");
+        until(|| t.told.lock().unwrap().len() >= 4).await;
+        let told = t.told.lock().unwrap();
+        let [Tell::Goes(_), Tell::Waits { back: false, .. }, Tell::Again { .. }, end] = &told[..]
+        else {
+            panic!("{told:?}");
+        };
+        let rev = match end {
+            Tell::Arrived { rev, .. } => Some(*rev),
+            _ => None,
+        };
+        assert_eq!(
+            rev,
+            ours.then_some(if sends { 2 } else { 9 }),
+            "{given} {has}"
+        );
+    }
+}
+
+/// Whatever was on its way when a second page ended the key.
+#[tokio::test]
+async fn nothing_brings_an_ended_key_back() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let f = Fake::new();
+    let slow = Duration::from_millis(300);
+    let other = async |t: &Tab| {
+        tokio::time::sleep(slow / 3).await;
+        let mut h = t.headers();
+        h.insert(WHO, "page-two".parse().unwrap());
+        assert_eq!(t.send("now", h, "{}").await.0, 403);
+    };
+    // The question is being read.
+    *f.slow_read.lock().unwrap() = slow;
+    let t = Tab::dialog(&f).await;
+    let page = t.pages.all().values().next().unwrap().clone();
+    let ((status, _), ()) = tokio::join!(t.call("now", json!({})), other(&t));
+    assert_eq!(status, 403);
+    assert!(page.now().it.is_none() && page.now().is != Is::Open);
+
+    // An answer is half here.
+    *f.slow_read.lock().unwrap() = Duration::ZERO;
+    let t = Tab::dialog(&f).await;
+    let body = json!({"version": t.version().await, "answers": [{"picked": [1]}]}).to_string();
+    t.settled();
+    let head = format!(
+        "POST /answer HTTP/1.1\r\nhost: 127.0.0.1:{}\r\norigin: null\r\n{KEY}: {}\r\n{WHO}: {}\r\n\
+         connection: close\r\ncontent-length: {}\r\n\r\n",
+        t.port,
+        t.key,
+        t.who,
+        body.len()
+    );
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", t.port))
+        .await
+        .unwrap();
+    s.write_all(format!("{head}{}", &body[..9]).as_bytes())
+        .await
+        .unwrap();
+    other(&t).await;
+    s.write_all(&body.as_bytes()[9..]).await.unwrap();
+    let mut got = String::new();
+    s.read_to_string(&mut got).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 403"), "{got}");
+    assert!(f.sent().is_empty());
+
+    // It is out: the page is not told that it isn't.
+    *f.slow.lock().unwrap() = slow;
+    let t = Tab::dialog(&f).await;
+    let given = json!({"picked": [1]});
+    let ((status, _), ()) = tokio::join!(t.answer(given), other(&t));
+    assert_eq!(status, 403);
+    until(|| f.sent().len() == 1).await;
+    let told = t.told.lock().unwrap();
+    let says = |t: &Tell| matches!(t, Tell::Trouble(t) if t.contains("an answer may be out"));
+    assert!(told.iter().any(says), "{told:?}");
 }
 
 #[tokio::test]
@@ -607,6 +787,7 @@ async fn the_page_hears_at_once_what_became_of_its_question() {
             list: None,
             key,
             said: said.into(),
+            arrived: true,
         }
     };
     // Answered in the view, and taken back there.
@@ -639,6 +820,19 @@ async fn the_page_hears_at_once_what_became_of_its_question() {
         json!({"state": "there", "said": "No", "last": true})
     );
     assert!(f.sent().is_empty());
+
+    // One of the view's that was not used is no answer.
+    let f = Fake::new();
+    let t = Tab::dialog(&f).await;
+    t.version().await;
+    let mut late = here("No");
+    late.arrived = false;
+    t.pages.here(|| vec![late]);
+    assert_eq!(t.now().await["state"], "there");
+    f.session(0, "dialog", Value::Null);
+    f.session(0, "dialog_hook", Value::Null);
+    t.pages.here(Vec::new);
+    assert_eq!(t.now().await["state"], "over");
 
     // Answered on the phone: the view hears that from the fleet.
     let f = Fake::new();
@@ -900,9 +1094,7 @@ async fn the_view_ends_only_when_nothing_is_on_its_way() {
     t.settled();
     let body = json!({"version": version, "answers": [{"picked": [1]}]});
     tokio::join!(t.call("answer", body), async {
-        while !t.pages.going() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        until(|| t.pages.going()).await;
         assert!(!t.pages.settled(Instant::now()));
         t.pages.end().await;
         assert_eq!(f.sent().len(), 1);

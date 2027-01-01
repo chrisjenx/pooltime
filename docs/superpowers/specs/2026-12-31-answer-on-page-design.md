@@ -35,7 +35,8 @@ click is Claude Code's and opens the file as today; the key works there too.
    the session's machine compares that with what is asked now. For a message to a board's session the view reads the board again right before. A question that changed is shown anew and needs a new press.
 2. It goes at once. Choosing and **Send** are two presses already, and the owner waited for the 5 seconds in which it was held to be taken back. From the press on
    the view shows the question as answered, and takes no other answer to it. A list's answer can be changed until it is read: the version of a question has the answer that is there, so a press
-   replaces only the one that the page showed. While it can't be handed over it can be taken back.
+   replaces only the one that the page showed, as far as the view can tell: it compares right before it sends, and the server takes the later of two. An answer that is tried again, because nothing was heard of it, first
+   looks whether it or a later one is there by now. While it can't be handed over it can be taken back, on the page or in the view; once it may have arrived it can't.
 3. Then the pictures go to the machine of the session that gets the answer (`POST /sessions/{id}/uploads`, which exists), under names the view makes, and the words
    say where each landed: `[Image #1: .pooltime-uploads/answer-1.png]`. If one doesn't arrive, no answer goes, and all is tried again.
 4. The page says "sent" once the fleet server or the session took it.
@@ -52,7 +53,8 @@ board's `send` or `own_words`, which could say something else. An answer goes th
 
 1. The owner's key press or click in the view writes the page as a file only their user can read, in pooltime's own folder, under a name that sessions are denied to read
    (`~/.pooltime/fleet/.page.tmp-….html`), and opens it. The process list and the browser's history show that name.
-2. The key in it is good for that one question and one page. When a second page comes with it, two had the file: the key ends, and page and view say so. The view takes no answer within 1.5 seconds after the first page came up, so that the second one is there by then.
+2. The key in it is good for that one question and one page. When a second page comes with it, two had the file: the key ends, and page and view say so. The view takes no answer within 1.5 seconds after the first page came up, which gives the second one a moment to end the key. That is no more than a moment: a browser that only starts then can take longer.
+   An answer that the first page has sent by the time the key ends may be out, and view and page say so; nothing else that was on its way with the key counts.
 3. The file is deleted once the page is up. Where none comes up within a minute, the key ends and the file goes too; a view that ends deletes those that didn't come up, and one that starts those that another left behind more than 5 minutes ago.
    The key is never in an address, a cookie or the browser's storage. After a reload the question is opened again from the view; the page warns before it is left with something written.
 4. The page asks for nothing and shows nothing when it is in a frame or was opened by another page. At the port, a browser's question before the call (`OPTIONS`), which can't carry the key,
@@ -84,7 +86,7 @@ terminal for it. A dialog and a board have no such mark, so a merge or a delete 
 | answered in `pooltime view` | that at once, with the answer, also while it is on its way from there. Taken back there, it is open again |
 | left open for hours | the same: the view tells it what is new, and reads the question every 2 seconds. Nothing stale can be sent, as it is compared once more |
 | the view is gone | that it can't send any more, or, with an answer on its way, that this may not have arrived. It asks no more, since another program could have the port by then. Words and pictures stay |
-| the session's machine is away | that the answer waits in `pooltime view` |
+| the session's machine is away | that the answer waits, and for what. `pooltime view` says it too, and takes it back also when the page is closed |
 
 Answered on the page and in the terminal at the same moment, both are the owner's: a dialog takes the first, a list the later one, as today. The view doesn't update itself while an answer or
 a picture is on its way, or something was written in the last 10 minutes. While something is written, no assistant closes the dialog (`begun.rs`).

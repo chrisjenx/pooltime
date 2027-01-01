@@ -13,6 +13,7 @@ use sha2::Digest;
 use super::super::client::Client;
 use super::super::links::Links;
 use super::super::page::{self, Came, FromWeb, Key};
+use crate::fleet::claude::peek::redact;
 use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::dialog::{odd, DialogAnswer, Shown, ShownOption};
 use crate::fleet::proto::{
@@ -113,6 +114,8 @@ pub struct Loaded {
     pub ask: Ask,
     pub from: Vec<Option<From>>,
     pub to: To,
+    /// Of the list that it is on.
+    pub rev: u64,
     /// The machine that gets the answer.
     machine: String,
 }
@@ -259,6 +262,7 @@ impl Loaded {
             ask,
             from,
             to,
+            rev: 0,
         }
     }
 }
@@ -435,7 +439,10 @@ async fn list_question(
         labels: q.options.iter().map(|o| o.label.clone()).collect(),
         assistant: own.map(|s| s.info.session_id.clone()),
     };
-    let it = Box::new(Loaded::new(ask, pictures.collect(), to, links));
+    let it = Box::new(Loaded {
+        rev: read.rev,
+        ..Loaded::new(ask, pictures.collect(), to, links)
+    });
     Ok(match (fixed, answered) {
         (true, true) => Read::Answered(it, q.taken()),
         (true, false) => Read::OnlyThere(it, FOR_GOOD.into()),
@@ -939,6 +946,18 @@ impl Loaded {
             }
             To::Message { .. } => None,
         }
+    }
+
+    /// Whether the answer that the list has is this one.
+    pub fn is_answer(&self, given: &[Given], way: &Way, had: &Had) -> bool {
+        let Some(a) = self.answer(given, way) else {
+            return false;
+        };
+        // The server keeps no secret that is in an answer.
+        let words = a.words.map(|w| visible(redact(&w).trim()));
+        words.map_or(a.picked == had.picked, |w| {
+            had.picked.is_none() && had.text == w
+        })
     }
 
     /// Hand the answer over, once. Every picture is there by now ([`Loaded::bring`]). The `rev` of the list

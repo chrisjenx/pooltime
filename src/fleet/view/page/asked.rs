@@ -728,6 +728,7 @@ impl App {
             due: now + HOLD,
             state: HeldState::Holding,
             go: None,
+            web: None,
         });
         self.close_answered(key, true, now);
     }

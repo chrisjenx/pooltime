@@ -52,12 +52,16 @@ async function open(view, { opener = null, framed = false } = {}) {
     poll: async () => { for (const f of timers.splice(0)) f(); await settle(); },
     send: isTrusted => press(main.querySelector('.send'), isTrusted),
     pick: n => { const i = main.querySelectorAll('input').filter(i => i.type !== 'file'); i[n].checked = true; i[n].on.click[0](); },
+    write: text => { const t = main.querySelector('textarea'); t.value = text; t.on.input[0](); },
+    button: text => main.querySelectorAll('button').find(b => b.textContent === text),
+    leaves: () => { let warns = false; for (const f of on.beforeunload) f({ preventDefault: () => (warns = true) }); return warns; },
     paste: async (files, types = [], plain = '') => { for (const f of on.paste) f({ isTrusted: true, target: main, preventDefault() {}, clipboardData: { files, types, getData: () => plain } }); await settle(); },
     sent: () => calls.filter(([w]) => w === 'answer').map(([, b]) => b),
   };
 }
 const asks = (version, text, more = {}) => ({ state: 'open', ask: { version, who: 'Shop: cards', project: 'acme/shop', machine: 'mini-1', wrote: '', pictures: [],
   questions: [{ text, more: '', several: false, pick: null, why: '', options: [{ label: 'Yes', text: '' }, { label: 'No', text: '' }] }], ...more } });
+const has = (picked, text) => ({ answer: { picked, text } });
 const png = { type: 'image/png', size: 9, name: 'a.png' };
 
 const tests = {
@@ -165,31 +169,135 @@ const tests = {
     }
   },
   async 'an answer that nobody read can be changed, and says which one that is'() {
-    const answer = (picked, text) => ({ answer: { picked, text } });
     let now = asks('v1', 'Build it?');
     const p = await open({ now: () => now, answer: () => ({ state: 'sent' }) });
     p.pick(0);
     p.wait(2000);
     await p.send();
-    now = asks('v2', 'Build it?', answer(1, 'Yes'));
+    now = asks('v2', 'Build it?', has(1, 'Yes'));
     await p.poll();
-    const button = text => p.main.querySelectorAll('button').find(b => b.textContent === text);
+    const { button } = p;
     assert.match(p.main.textContent, /has your answer.*Change it.*Yes/s);
     await p.press(button('Change it'));
-    assert.match(p.main.textContent, /This changes your answer “Yes”/);
-    await p.press(button('Keep it'));
+    assert.match(p.main.textContent, /You answered “Yes”\. Send replaces that\./);
+    assert.ok(p.main.querySelector('.send').disabled, 'nothing is another yet');
+    await p.press(button('Keep my old answer'));
     assert.equal(p.main.querySelector('.send'), null);
     await p.press(button('Change it'));
+    p.pick(1);
     await p.send();
     assert.equal(p.sent().length, 1, 'a second press that came too soon');
     // Meanwhile it is changed elsewhere: the press would replace another answer than the one that was shown.
-    now = asks('v3', 'Build it?', answer(null, 'Later\n[Image #1: .pooltime-uploads/answer-1.png]'));
+    now = asks('v3', 'Build it?', has(null, 'Later\n[Image #1: .pooltime-uploads/answer-1.png]'));
     await p.poll();
-    assert.match(p.main.textContent, /This changes your answer “Later”.*The question changed: look at it again/s);
+    assert.match(p.main.textContent, /You answered “Later” with a picture\. Send replaces that: add the picture again to keep it\..*You gave another answer meanwhile: look at it again/s);
     now = { state: 'answered', read: true, last: true };
     await p.poll();
-    assert.match(p.main.textContent, /has read your answer.*Later.*with a picture/s);
+    assert.match(p.main.textContent, /has read your answer.*Later.*with a picture.*Too late to change: the assistant has read it\. Your change was not sent:.*No/s);
     assert.ok(!button('Change it') && !button('Send'));
+  },
+  async 'an edit that is given up, or comes too late, is never shown as the answer'() {
+    let now = asks('v1', 'Build it?');
+    const p = await open({ now: () => now, drop: () => ({}), picture: () => ({ id: 'p1' }), answer: () => ({ state: 'sent' }) });
+    p.pick(0);
+    await p.paste([png]);
+    p.wait(2000);
+    await p.send();
+    now = asks('v2', 'Build it?', has(null, 'Yes\n[Image #1: .pooltime-uploads/answer-1.png]'));
+    await p.poll();
+    const card = () => p.main.querySelector('.card');
+    const is = () => [card().textContent, card().querySelectorAll('img').length];
+    const was = is();
+    assert.match(was[0], /has your answer.*Yes/s);
+    assert.equal(was[1], 1);
+    await p.press(p.button('Change it'));
+    assert.match(p.main.textContent, /You answered “Yes” with a picture\. Send replaces that\./);
+    p.pick(1);
+    p.write('but green');
+    await p.press(p.main.querySelector('.added').querySelector('button'));
+    await p.press(p.button('Keep my old answer'));
+    assert.deepEqual(is(), was);
+    // It is read while it is changed.
+    await p.press(p.button('Change it'));
+    p.write('but green');
+    now = { state: 'answered', read: true, last: true };
+    await p.poll();
+    assert.match(card().textContent, /has read your answer.*Yes.*Too late to change.*Yes\nbut green/s);
+    assert.ok(p.button('Copy text'));
+  },
+  async 'what was sent from here is never called unsent, and another answer in its place is shown'() {
+    for (const same of [false, true]) {
+      let now = asks('v1', 'Build it?');
+      const p = await open({ now: () => now, answer: () => ({ state: 'sent' }) });
+      p.pick(0);
+      p.wait(2000);
+      await p.send();
+      now = asks('v2', 'Build it?', has(1, 'Yes'));
+      await p.poll();
+      if (same) {
+        // The same once more: its version stays.
+        await p.press(p.button('Change it'));
+        p.write('x');
+        p.write('');
+        assert.ok(p.main.querySelector('.send').disabled);
+        now = { state: 'open' };
+        await p.press(p.button('Keep my old answer'));
+        await p.poll();
+      }
+      now = asks('v3', 'Build it?', has(2, 'No'));
+      await p.poll();
+      assert.match(p.main.textContent, /has your answer.*No/s);
+      assert.ok(!/Yes|Not sent/.test(p.main.textContent), p.main.textContent);
+      await p.press(p.button('Change it'));
+      assert.match(p.main.textContent, /You answered “No”/);
+      assert.deepEqual(p.main.querySelectorAll('input').map(i => !!i.checked), [false, true, false]);
+      assert.ok(!p.leaves());
+    }
+    // Another one came before the page heard of its own.
+    let now = asks('v1', 'Build it?');
+    const p = await open({ now: () => now, answer: () => ({ state: 'sent' }) });
+    p.pick(0);
+    p.wait(2000);
+    await p.send();
+    now = asks('v2', 'Build it?', has(2, 'No'));
+    await p.poll();
+    assert.match(p.main.textContent, /has your answer.*No/s);
+    assert.ok(!/Yes|Not sent/.test(p.main.textContent));
+  },
+  async 'a change that had to wait is said to have arrived'() {
+    let now = asks('v2', 'Build it?', has(1, 'Yes')), waits = { state: 'waiting', why: 'Away.', back: true };
+    const p = await open({ now: () => now, answer: () => (now = waits) });
+    await p.press(p.button('Change it'));
+    p.pick(1);
+    p.wait(2000);
+    await p.send();
+    assert.match(p.main.textContent, /Not there yet, trying again.*Take back.*Away\..*No/s);
+    now = { state: 'waiting', why: 'No reply.', back: false };
+    await p.poll();
+    assert.match(p.main.textContent, /Checking whether it arrived.*No reply\./s);
+    assert.ok(!p.button('Take back'));
+    now = { state: 'sent' };
+    await p.poll();
+    assert.match(p.main.textContent, /✓ Shop: cards has your answer.*No/s);
+    now = asks('v3', 'Build it?', has(2, 'No'));
+    await p.poll();
+    assert.match(p.main.textContent, /✓ Shop: cards has your answer.*Change it.*No/s);
+    assert.ok(!/Not sent|Send/.test(p.main.textContent));
+  },
+  async 'one that can be changed by nobody says so'() {
+    const p = await open({ now: () => ({ ...asks('v1', 'Delete it?', has(1, 'Yes')), state: 'answered', read: false, last: true }) });
+    assert.match(p.main.textContent, /has your answer.*Yes.*This one can’t be changed\./s);
+    assert.ok(!p.button('Change it'));
+  },
+  async 'closing it warns while something is not sent, its pictures too'() {
+    const p = await open({ now: () => asks('v1', 'Build it?'), picture: () => new Promise(() => {}) });
+    assert.ok(!p.leaves());
+    await p.paste([png]);
+    assert.ok(p.leaves());
+    p.wait(2000);
+    await p.send();
+    assert.match(p.main.textContent, /Sending …/);
+    assert.ok(p.leaves(), 'the picture is still on its way to the view');
   },
   async 'an answer given in the terminal is shown, and what was written here stays'() {
     let now = asks('v1', 'Build it?');
@@ -209,13 +317,15 @@ const tests = {
     const gone = () => { throw new TypeError('Failed to fetch'); };
     for (const [view, says] of [
       [{}, /can no longer send.*Not sent:/s],
-      [{ answer: gone }, /may not have arrived/],
+      [{ answer: gone }, /may not have arrived.*but later.*Copy text/s],
+      [{ answer: () => ({ status: 403 }) }, /may not have arrived/],
       [{ answer: () => ({ state: 'sending' }) }, /may not have arrived/],
       [{ answer: () => ({ state: 'sent' }) }, /has your answer/],
     ]) {
       const all = { now: () => asks('v1', 'Build it?'), ...view };
       const p = await open(all);
       p.pick(0);
+      p.write('but later');
       p.wait(2000);
       if (view.answer) await p.send();
       all.now = gone;
@@ -223,6 +333,26 @@ const tests = {
       assert.match(p.main.textContent, says);
       if (view.answer) assert.ok(!/Not sent/.test(p.main.textContent));
     }
+  },
+  async 'without the view what was written can still be copied'() {
+    let now = asks('v1', 'Build it?');
+    const p = await open({ now: () => now });
+    p.write('but later');
+    now = { state: 'there', said: 'No' };
+    await p.poll();
+    now = { status: 403 };
+    await p.poll();
+    assert.match(p.main.textContent, /You answered it in pooltime view/);
+    assert.ok(p.button('Copy text'));
+    // What only the view can do is no longer there.
+    const q = await open({ now: () => now });
+    assert.match(q.main.textContent, /can no longer send/);
+    now = asks('v2', 'Build it?', has(1, 'Yes'));
+    const r = await open({ now: () => now });
+    now = { status: 403 };
+    await r.poll();
+    assert.match(r.main.textContent, /has your answer.*Yes/s);
+    assert.ok(!r.button('Change it'));
   },
   async 'no text takes long'() {
     const p = await open({ now: () => asks('v1', '?', { wrote: '`'.repeat(40000) + '['.repeat(40000) + '[a]('.repeat(9000) }) });

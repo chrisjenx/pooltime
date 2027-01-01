@@ -69,10 +69,14 @@ fn a_question_answered_in_the_browser_shows_its_answer_from_the_press_on() {
     p.app
         .web_arrived("Shop", Some(to_list(Some(1), None)), 6, p.now);
     p.has(&format!("✓ {ASKS}  Yes"));
+    assert!(
+        p.app.answered_here().is_empty(),
+        "nor while the list is read"
+    );
     p.come(&answered(6));
     p.has(&format!("✓ {ASKS}  Yes"));
     p.has("waits for the assistant");
-    assert!(p.app.lists.held.is_empty() && p.app.lists.web.is_empty());
+    assert!(p.app.lists.held.is_empty());
 }
 
 #[test]
@@ -132,12 +136,72 @@ fn a_dialog_answered_in_the_browser_shows_its_answer() {
     p.hasnt("no longer waits");
 }
 
+/// It can't be handed over: the view says so, and takes it back if nobody can have it.
+#[test]
+fn an_answer_from_the_browser_that_waits_can_be_taken_back_here() {
+    let mut p = Page_::open(&day(), (104, 60));
+    p.app
+        .web_goes(to_list(None, Some("Yes — in green\n[Image #1]")));
+    p.app.web_waits("w1", true);
+    p.has("waits for");
+    p.has("enter to change it");
+    assert!(p.app.answers_due(p.now + 2 * HOLD, true, true).is_empty());
+    p.app.web_again("w1");
+    p.has("on its way");
+    p.app.web_waits("w1", false);
+    p.has("not confirmed yet, tried again");
+    p.app.lists.page.as_mut().unwrap().at = Spot::Question(Key::Asked(1));
+    p.key(KeyCode::Enter);
+    assert_eq!(p.page().open_question(), None);
+
+    p.app.web_waits("w1", true);
+    p.key(KeyCode::Enter);
+    assert_eq!(p.page().open_question(), Some(&Key::Asked(1)));
+    assert!(p.app.lists.held.is_empty());
+    assert_eq!(p.page().words.own[&Key::Asked(1)].text, "Yes — in green");
+    // What its page says of it then changes nothing.
+    p.app.web_waits("w1", true);
+    p.app.web_back(&to_list(None, None));
+    assert_eq!(p.page().open_question(), Some(&Key::Asked(1)));
+}
+
+/// The id that a dialog has until its call is written is another one later.
+#[test]
+fn a_dialog_that_goes_by_another_id_by_now_is_the_same() {
+    for back in [true, false] {
+        let mut f = able();
+        at_dialog(&mut f, "sale", "unwritten:1", COLOUR, 5 * MINUTE);
+        let mut p = page_of(f.clone(), (104, 52));
+        p.read(vec![colour()]);
+        let mut a = to_dialog();
+        a.key = Key::Dialog("s-sale".into(), "unwritten:1".into());
+        p.app.web_goes(a.clone());
+        at_dialog(&mut f, "sale", "d1", COLOUR, 5 * MINUTE);
+        p.app.set_snapshot(f);
+        p.has(&format!("✓ {COLOUR}  Green"));
+        assert!(p.app.answered_here().is_empty());
+        match back {
+            true => p.app.web_back(&a),
+            false => p.app.web_arrived("sale", Some(a), 0, p.now),
+        }
+        assert!(p.app.lists.held.is_empty());
+        let waits = p.app.waits(&Key::Dialog("s-sale".into(), "d1".into()));
+        assert_eq!(waits, back);
+    }
+}
+
 #[test]
 fn without_the_page_the_view_says_who_has_the_answer() {
     let mut f = able();
     at_dialog(&mut f, "sale", "d1", COLOUR, 5 * MINUTE);
     let mut p = page_of(f.clone(), (104, 52));
     p.app.leave_page();
+    // It is on its way, and not to be given twice.
+    let key = to_dialog().key;
+    p.app.web_goes(to_dialog());
+    assert!(!p.app.waits(&key));
+    p.app.web_back(&to_dialog());
+    assert!(p.app.waits(&key));
     p.app.web_goes(to_dialog());
     p.app.web_arrived("sale", Some(to_dialog()), 0, p.now);
     p.has("sale has your answer");
@@ -168,18 +232,25 @@ fn the_browser_hears_what_was_answered_here() {
     let mut p = Page_::open(&day(), (104, 60));
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
-    let here = |key: Key, list: Option<&str>, said: &str| Here {
+    let here = |key: Key, list: Option<&str>, said: &str, arrived: bool| Here {
         list: list.map(str::to_owned),
         key,
         said: said.into(),
+        arrived,
     };
-    let one = here(Key::Asked(1), Some("l1"), "Yes");
-    assert_eq!(p.app.answered_here(), [one.clone()]);
+    let one = here(Key::Asked(1), Some("l1"), "Yes", false);
+    assert_eq!(p.app.answered_here(), std::slice::from_ref(&one));
     assert!(one.is(Some("l1"), &Key::Asked(1)) && !one.is(Some("l2"), &Key::Asked(1)));
     // Until the list has it.
     let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
     p.app.answer_sent(&sent, Ok(6), p.now);
-    assert_eq!(p.app.answered_here(), [one]);
+    assert_eq!(
+        p.app.answered_here(),
+        [Here {
+            arrived: true,
+            ..one
+        }]
+    );
     p.come(&answered(6));
     assert!(p.app.answered_here().is_empty());
 
@@ -190,13 +261,19 @@ fn the_browser_hears_what_was_answered_here() {
     p.key(KeyCode::Char('2'));
     p.key(KeyCode::Enter);
     let key = Key::Dialog("s-sale".into(), "d1".into());
-    let one = here(key, None, "Green");
-    assert_eq!(p.app.answered_here(), [one.clone()]);
+    let one = here(key, None, "Green", false);
+    assert_eq!(p.app.answered_here(), std::slice::from_ref(&one));
     // Until the fleet has it.
     let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
     p.app.answer_sent(&sent, Ok(0), p.now);
     p.app.set_snapshot(f.clone());
-    assert_eq!(p.app.answered_here(), [one]);
+    assert_eq!(
+        p.app.answered_here(),
+        [Here {
+            arrived: true,
+            ..one
+        }]
+    );
     goes_on(&mut f, "sale");
     p.app.set_snapshot(f);
     assert!(p.app.answered_here().is_empty());

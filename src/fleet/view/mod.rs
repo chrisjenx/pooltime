@@ -1539,6 +1539,8 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
             Msg::Start(came) => app.start_came(came, now),
             Msg::Web(ask_page::Tell::Trouble(text)) => app.set_status(text, true, now),
             Msg::Web(ask_page::Tell::Goes(a)) => app.web_goes(a),
+            Msg::Web(ask_page::Tell::Waits { id, back }) => app.web_waits(&id, back),
+            Msg::Web(ask_page::Tell::Again { id }) => app.web_again(&id),
             Msg::Web(ask_page::Tell::Back(a)) => app.web_back(&a),
             Msg::Web(ask_page::Tell::Arrived { who, answer, rev }) => {
                 app.web_arrived(&who, answer, rev, now);
