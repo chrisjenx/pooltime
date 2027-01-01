@@ -20,11 +20,14 @@ first: they are the deliberate differences the checklist refers to.
   the network or with a 5xx answers like a failed DNS lookup: 502 `api_error` with
   `x-should-retry: true` and `x-pool-retryable-transport: 1` (a mapped request may hop to the other
   provider). A refused refresh gives way to the latest 429 or 5xx an earlier account of the same
-  request got, and to the first provider's answer after a hop. With nothing better before it in the
-  same request, it is a 401 as before, and so is any other refresh failure (an answer that can't be
+  request got, and to the first provider's answer after a hop. If an account of
+  the provider was benched for its limit before the request, the answer is the 503 `overloaded_error`
+  the next request would get, which finds no usable account (so a mapped request may hop). With
+  none of these, it is a 401 as before, and so is any other refresh failure (an answer that can't be
   read, a 4xx). The account's state, its errors and the journal's attempts are recorded as before.
   Tests: `passing_refresh_failure_is_a_retryable_502`, `refused_refresh_alone_is_still_a_401`,
   `refused_refresh_never_hides_an_earlier_limit`,
+  `refused_refresh_never_hides_a_limit_from_an_earlier_request`,
   `refused_refresh_of_the_other_provider_never_hides_the_first_answer`.
 - **Codex pre-commit holds `message_start`** (changed vs bro): the stream commits on the first
   content frame (or the 64 KiB cap / a forced `message_start`), not on `message_start`, so an
