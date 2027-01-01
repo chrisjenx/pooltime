@@ -17,6 +17,7 @@ until you run one of them.
 | `pooltime view` | wherever you work | a terminal screen that copies Claude Code's `claude agents` view, with every machine's sessions in it |
 | `pooltime fleet` | wherever you joined as an admin view | manages the fleet: `onboard` sets up a machine over SSH, `update` updates every machine, `move` and `respawn` act on sessions |
 | `pooltime ssh` | any fleet machine | a shell, a command, `scp` or `rsync` on another fleet machine, through the fleet server |
+| `pooltime checks` | any machine with `gh` signed in | waits for a pull request's checks, next to free for [GitHub's hourly limits](#githubs-hourly-limits) |
 | `pooltime assistant` | a repository's folder | sets up an assistant for that repository, or opens its page |
 
 One machine can be server, agent and view at once.
@@ -4360,7 +4361,7 @@ hand:
 
 | Tier | Test | Idle limit |
 |------|------|------------|
-| merged | HEAD is in the remote default branch, or a merged pull request's head commit is exactly HEAD (a squash merge leaves no ancestry; `gh pr list --head <branch> --state merged`, the SHA not the branch name, which may be reused) | `worktree_idle_hours` (24) |
+| merged | HEAD is in the remote default branch, or a merged pull request's head commit is exactly HEAD (a squash merge leaves no ancestry; asked of GitHub with `gh`, the SHA not the branch name, which may be reused) | `worktree_idle_hours` (24) |
 | upstream gone | its branch's upstream was deleted and nothing is unpushed | `worktree_idle_hours` |
 | on a remote | HEAD is on some remote branch, not merged (an open pull request) | `on_remote_days` (30) |
 | subagent | a folder named `agent-<17 hex>` (a Claude Code subagent's), never pushed | `subagent_days` (2) |
@@ -5389,6 +5390,24 @@ pooltime agent credentials adopt --auto off   # stop (what was published stays: 
   be read is skipped, never taken as signed out): `pooltime server secret rm GH_TOKEN` does, and
   the laptop doesn't publish that same value again. A new sign-in there (a different token) is
   published as usual.
+
+### GitHub's hourly limits
+
+All sessions on all machines use one GitHub account, and with it its limits: 5,000 points an hour for GraphQL (`gh pr checks`
+takes two, `gh pr view` and `gh pr list` one or two), 5,000 calls an hour for REST, and 100 event subscriptions at a time.
+pooltime spends little of them:
+
+- **The agents' own lookups** (each session's pull requests, every other minute, and merged branches for the
+  [cleanup](#safe-worktree-auto-clean)) read REST with "only if it changed"; GitHub doesn't count an answer of "not modified".
+- **Waiting for checks:** `pooltime checks <PR URL>` (or `OWNER/REPO@REF`, for a branch, tag or commit) looks every 30 seconds in
+  the same way, and asks `gh pr checks` once something failed or all are done. It prints that answer, and exits with 0 (none failed, or the pull request was merged), 1
+  (one failed, none started within 10 minutes, the pull request was closed, or GitHub gave no answer) or 8 (still running after `--timeout` minutes, 300 by
+  default). The fleet rule tells every session to wait with it.
+- **Event subscriptions:** `gh event listen` leaves its own behind for a day. While 50 or more are taken, the agents delete those
+  of pull requests that are merged or closed, also one that is still listened to, every half hour (not with `[cleanup] gh = false`, nor with the cleanup off).
+
+GitHub answers from two counters per limit, each with its own reset time, and may refuse when one is full. `gh api rate_limit` can
+show the other one: go by the `x-ratelimit-used` header of a real request (`gh api -i …`).
 
 ### MCP servers that sign in (OAuth)
 

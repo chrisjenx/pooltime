@@ -63,6 +63,8 @@ static RESULT_SENDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 const WORKTREE_SCAN_EVERY: Duration = Duration::from_secs(120);
 /// Full re-measure of every worktree's size (a disk walk).
 const SIZE_EVERY: Duration = Duration::from_secs(30 * 60);
+/// How often event subscriptions on GitHub that nobody needs are looked for.
+const SUBSCRIPTIONS_EVERY: Duration = Duration::from_secs(30 * 60);
 /// What else takes the disk's space is measured this often (a long walk).
 const DISK_USE_EVERY: Duration = Duration::from_secs(3 * 3600);
 /// First automatic cleanup after the agent starts, so restarts don't postpone it forever.
@@ -3135,6 +3137,7 @@ async fn resource_loop(
     let (mut next_others, mut other_worktrees) = (start, Vec::new());
     let mut next_size = start + SIZE_EVERY;
     let mut next_clean = start + FIRST_CLEANUP_AFTER;
+    let mut next_subscriptions = start + FIRST_CLEANUP_AFTER;
     let clean_every = Duration::from_secs(cfg.cleanup.interval_minutes.max(1) * 60);
     let mut last_clean: Option<Instant> = None;
     let mut moved = moves.finished();
@@ -3350,6 +3353,18 @@ async fn resource_loop(
         if recover_at.is_some_and(|at| Instant::now() >= at) {
             recover_at = None;
             let _ = tokio::task::spawn_blocking(cleanup::temp::recover_left).await;
+        }
+        if cfg.cleanup.enabled && gh.is_some() && Instant::now() >= next_subscriptions {
+            // Up to a hundred calls: on a thread of its own, which nothing waits for.
+            std::thread::spawn(|| match cleanup::subscriptions::tidy(Path::new("gh")) {
+                Ok(0) => {}
+                Ok(n) => {
+                    tracing::info!("cleanup: {n} event subscriptions of closed pull requests")
+                }
+                // Not every account has them.
+                Err(why) => tracing::debug!("event subscriptions: {why}"),
+            });
+            next_subscriptions = Instant::now() + SUBSCRIPTIONS_EVERY;
         }
         if cfg.cleanup.enabled && Instant::now() >= next_clean {
             // An update restarts the agent: not while entries are set aside.
