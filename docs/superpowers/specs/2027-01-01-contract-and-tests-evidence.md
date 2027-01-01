@@ -163,10 +163,9 @@ as GitHub's Macs have 3 cores:
 | Of it pooltime's own code | 902 s | 238 s |
 | Size of the program | 49.5 MB | 61.7 MB |
 
-- **Estimate:** at the same rate the Mac build goes from 24–38 min to 8–12, and the Linux ones from 17 to 6.
-  A release would then take about 15 min, plus what it waits for a Mac.
-- **Memory and speed**, measured later the same day at c381e185, all three built at once on a busy machine, so the
-  times count only against each other:
+- **Estimate:** at the same rate the Mac build goes from 24–38 min to 8–12, and the Linux ones from 17 to 6;
+  with the smaller gain of the second trial (below) to 16–25 and 11. A release would then take about 15 min, or up to 25, plus what it waits for a Mac.
+- **Memory and speed**, measured later the same day at c381e185, one build each, all three at once on a busy machine:
 
   | Parts | Build | Most memory one compiler step takes | Size | Added delay per request, median | Memory with 50 open answers |
   |---|---|---|---|---|---|
@@ -174,7 +173,10 @@ as GitHub's Macs have 3 cores:
   | 4 | 744 s | 8.7 GB | 56.1 MB | not run | not run |
   | 16 | 723 s | 6.7 GB | 61.9 MB | 0.22–0.33 ms (4 runs) | 35–36 MB |
 
-  The differences in delay are noise. GitHub's Macs have 7 GB, less than today's setting wants, which may be why
+  Here 16 parts saved a third of the time, against two thirds in the trial above. The work was the same (about 990 s
+  of processor time against 960), but on the crowded machine it got 1.4 cores of its 3. So the first trial says more about a
+  machine of its own, and the gain on GitHub may still be smaller. The differences in delay are noise (`harness bench`,
+  whose output wasn't kept). GitHub's Macs have 7 GB, less than today's setting wants, which may be why
   their builds take so long. That is a guess until it is tried there.
 - **How to try it without releasing:** the Release workflow started by hand without a tag builds everything and
   publishes nothing.

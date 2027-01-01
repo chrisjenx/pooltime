@@ -1,7 +1,7 @@
 # A message contract and better tests: the proposal
 
-**Accepted on 1 January 2027:** all four, one after the other, the faster releases first. The work is in a pull request
-of its own for 1, and in the issues [#949](https://github.com/chrisjenx/pooltime/issues/949) for 2, [#950](https://github.com/chrisjenx/pooltime/issues/950) for 3 and [#951](https://github.com/chrisjenx/pooltime/issues/951) for 4.
+**Accepted on 1 January 2027,** as the project's assistant passed on: all four, one after the other, the faster
+releases first. 1 gets a pull request of its own; the others are the issues [#949](https://github.com/chrisjenx/pooltime/issues/949) for 2, [#950](https://github.com/chrisjenx/pooltime/issues/950) for 3 and [#951](https://github.com/chrisjenx/pooltime/issues/951) for 4.
 
 Written before any of it was built. Numbers, sources and doubts: [the evidence](2027-01-01-contract-and-tests-evidence.md).
 
@@ -30,7 +30,7 @@ them. So finish that, and test the real app and a real server together.
 
 | | Today | After (estimate) |
 |---|---|---|
-| A release, once it is started | 37 min; the last one 55 | about 15, plus any wait for a Mac |
+| A release, once it is started | 37 min; the last one 55 | about 15, perhaps 25, plus any wait for a Mac |
 | Checks of a pull request that uses Macs | 17 min, of which 7 waiting for a Mac | about 9 for half of them, the others wait less |
 | Added by 3 | – | seconds |
 | Added by 4 | – | nothing, it runs at night |
