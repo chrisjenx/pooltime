@@ -236,18 +236,25 @@ fn pem_der(text: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(b64).ok()
 }
 
-/// The release tarball of `version` for `target`, checked against the release's `SHA256SUMS`
-/// after that list's signatures check against `keys`. A list without both signatures, or whose
-/// signatures don't check, is refused, and so is a tarball whose sum differs or that the list
-/// doesn't name.
-pub async fn download_verified(
+/// `pooltime-1.2.3-android.apk`: the phone app that belongs to a release.
+pub fn app_asset_name(version: &Version) -> String {
+    format!("pooltime-{version}-android.apk")
+}
+
+/// The SHA-256 of the certificate the phone app is signed with, as Android names a signer.
+pub fn app_signer() -> String {
+    const CRT: &str = include_str!("../packaging/android/app-signing.crt");
+    sha256_hex(&pem_der(CRT).expect("the app's certificate is PEM"))
+}
+
+/// The `SHA256SUMS` of `version`, once both its signatures check against `keys`. A list without
+/// both signatures, or whose signatures don't check, is refused.
+pub async fn signed_sums(
     fetch: &dyn Fetch,
     base: &str,
     keys: &ReleaseKeys,
     version: &Version,
-    target: &str,
-) -> anyhow::Result<Vec<u8>> {
-    let asset = asset_name(version, target);
+) -> anyhow::Result<String> {
     let sums = fetch
         .get(&format!("{base}/v{version}/{SUMS}"))
         .await
@@ -266,18 +273,42 @@ pub async fn download_verified(
     keys.verify(&sums, &sigs[0], &sigs[1]).with_context(|| {
         format!("{SUMS} of {version} is not signed by pooltime; not installing")
     })?;
-    let sums = String::from_utf8_lossy(&sums);
-    let want = listed_sum(&sums, &asset)
-        .ok_or_else(|| anyhow!("{SUMS} of {version} does not list {asset}; not installing"))?;
-    let tarball = fetch
+    Ok(String::from_utf8_lossy(&sums).into_owned())
+}
+
+/// `asset` of `version`, refused when its sum is not `want` (from [`signed_sums`]).
+pub async fn download_listed(
+    fetch: &dyn Fetch,
+    base: &str,
+    version: &Version,
+    asset: &str,
+    want: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let bytes = fetch
         .get(&format!("{base}/v{version}/{asset}"))
         .await
         .with_context(|| format!("downloading {asset}"))?;
-    let got = sha256_hex(&tarball);
+    let got = sha256_hex(&bytes);
     if got != want {
         bail!("checksum mismatch for {asset} (expected {want}, got {got}); not installing");
     }
-    Ok(tarball)
+    Ok(bytes)
+}
+
+/// The release tarball of `version` for `target`, checked against the release's `SHA256SUMS`
+/// ([`signed_sums`]). A tarball whose sum differs or that the list doesn't name is refused.
+pub async fn download_verified(
+    fetch: &dyn Fetch,
+    base: &str,
+    keys: &ReleaseKeys,
+    version: &Version,
+    target: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let asset = asset_name(version, target);
+    let sums = signed_sums(fetch, base, keys, version).await?;
+    let want = listed_sum(&sums, &asset)
+        .ok_or_else(|| anyhow!("{SUMS} of {version} does not list {asset}; not installing"))?;
+    download_listed(fetch, base, version, &asset, &want).await
 }
 
 /// What `pooltime --version` says a binary is ([`probe_version`] runs it).

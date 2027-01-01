@@ -2350,6 +2350,18 @@ Machines list the capability `uploads` and the server lists `uploads` in the sna
 `server_capabilities`; the app offers File only when both do. `[uploads] enabled = false` in a
 machine's `agent.toml` turns uploads off there (it then refuses any it is sent).
 
+## The phone app's updates
+
+The server hands the phones joined to it the app of its own release ([mobile.md](mobile.md)):
+fetched from the GitHub release when a phone first asks, checked against the release's signed
+`SHA256SUMS` as its own updates are, and kept in `fleet/app/` until the server moves to another release.
+
+- `GET /fleet/v1/app` (views): the phone app of the server's release, `{"app": {"version": "1.90.0",
+  "code": 1090000, "size": 11000000, "signer": "<its certificate's SHA-256>"}, "preparing": false}`. The first
+  question has the server fetch it (`preparing`: ask again shortly); `app` is null while there is none.
+- `GET /fleet/v1/app/{version}?offset=&len=` (views): at most 4 MiB of it, the whole size in `x-pooltime-size`;
+  `404` once the server has another version.
+
 ## Session transcripts
 
 A view can read a session's whole conversation, live (the phone app does; see `docs/mobile.md`).
