@@ -48,6 +48,8 @@ pub struct Waits {
     pub changes: u64,
     /// What the first one is.
     pub first: String,
+    /// Since when the oldest of them waits.
+    pub since: Option<u64>,
 }
 
 impl Waits {
@@ -142,6 +144,7 @@ pub fn heads(v: &Value) -> Vec<Head> {
                 questions: v["asks"]["open"].as_u64().unwrap_or(0),
                 changes: v["asks"]["changes"].as_u64().unwrap_or(0),
                 first: seen(&v["asks"]["first"]),
+                since: v["asks"]["since"].as_u64(),
             },
         })
     };

@@ -1847,7 +1847,7 @@ impl Whole {
                     "their last answer about {stage} was no yes (Q{q}): ask them again"
                 ));
             }
-            if self.no_at(n, stage).is_some() {
+            if self.missing_at(n, stage).is_some() {
                 return refuse(format!(
                     "they said what is missing of R{n}: {stage} is theirs to pass now"
                 ));

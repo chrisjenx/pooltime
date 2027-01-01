@@ -37,7 +37,8 @@ pub struct Open {
     pub request: Option<u64>,
     /// The session that waits, for what isn't on the list itself.
     pub session: Option<String>,
-    /// That is a session of the owner's own: it has its row under *Needs input*, and its own push.
+    /// That session has an amber row of its own in the session list, as it isn't folded away with the
+    /// automated ones. The assistant's own has none: that is this list's.
     pub stands_itself: bool,
     /// What it asks, in a line.
     pub text: String,
@@ -86,7 +87,7 @@ impl Whole {
 
     /// What waits for the owner, the oldest first: the questions and proposals of this list of `profile`
     /// and `project`, and what those of `sessions` that belong to it wait for. One whose machine is
-    /// offline can't be answered.
+    /// offline can't be answered. Not a flag of the assistant's own session.
     pub fn open(&self, profile: &str, project: &str, sessions: &[FleetSession]) -> Vec<Open> {
         let own = |key, kind, text: &str, at| Open {
             key,
@@ -105,11 +106,10 @@ impl Whole {
         let changes = self.changes.iter().filter(|(_, c)| c.open());
         let changes = changes.map(|(n, c)| own(format!("C{n}"), Kind::Change, &c.in_short(), c.at));
         let mut all: Vec<Open> = asked.chain(changes).collect();
-        let listed = !all.is_empty();
         for s in sessions.iter().filter(|s| s.offline_since.is_none()) {
             let assistant = self.is_assistant(&s.info);
-            // A flag of the assistant's beside that only points at what is on its list.
-            let flag = s.info.needs_you.is_some() && !(assistant && listed);
+            // The assistant's own flag is its session's, not the list's: it has its own words and push.
+            let flag = s.info.needs_you.is_some() && !assistant;
             if (assistant || self.has_session(profile, project, &s.info))
                 && (needs_input(s) || flag)
             {
@@ -174,7 +174,7 @@ impl Whole {
             kind: Kind::Question,
             request: None,
             session: Some(id.clone()),
-            stands_itself: !assistant && s.automated.is_none(),
+            stands_itself: !assistant && (s.automated.is_none() || s.pinned),
             at: row_age(s),
         };
         keys.into_iter().map(of).collect()
@@ -189,10 +189,7 @@ impl Whole {
                 false => format!("{name} wants your permission"),
             };
         }
-        let asked = s.asked.as_ref().map(|a| match a.more {
-            0 => plain(&a.text),
-            n => format!("{} (and {n} more)", plain(&a.text)),
-        });
+        let asked = s.asked.as_ref().map(|a| plain(&a.text));
         let flag = s.needs_you.as_ref().map(|f| plain(&f.what));
         let needs = s.needs.as_deref().filter(|_| asks).map(plain);
         let said = asked.or(flag).or(needs).filter(|t| !t.is_empty());
@@ -320,32 +317,31 @@ mod tests {
         let open = l.open("p", "x/shop", &all);
         let itself: Vec<bool> = open.iter().map(|o| o.stands_itself).collect();
         assert_eq!(itself, [false, false, false, true, false]);
+        // Pinned, it isn't folded away.
+        let mut pinned = session("pinned", "x/shop");
+        pinned.info.pinned = true;
+        assert!(l.open("p", "x/shop", &[pinned])[0].stands_itself);
         assert_eq!(open[1].text, "prompts wants your permission");
         assert_eq!(open[4].text, "elsewhere waits for you");
     }
 
     #[test]
-    fn a_flag_of_the_assistants_beside_its_list_counts_no_second_time() {
-        let mut l = list();
+    fn a_dialog_of_the_assistants_counts_and_its_flag_does_not() {
+        let l = list();
         let mut a = session("a", "x/shop");
         a.info.state = SessionState::Working;
         a.info.automated = None;
         a.info.needs_you = Some(NeedsYou {
-            what: "five questions".into(),
+            what: "plug the phone in".into(),
             since: 45,
             ..NeedsYou::default()
         });
-        let of = |l: &Whole, a: &FleetSession| keys(l, std::slice::from_ref(a));
-        assert_eq!(of(&l, &a), ["Q3", "C1", "Q2"]);
-        // A dialog of its own does.
+        let of = |a: &FleetSession| keys(&l, std::slice::from_ref(a));
+        assert_eq!(of(&a), ["Q3", "C1", "Q2"]);
         a.info.state = SessionState::Blocked;
         a.info.dialog = Some("t1".into());
-        assert_eq!(of(&l, &a), ["Q3", "C1", "Q2", "dialog:a:t1"]);
-        a.info.state = SessionState::Working;
-        l.questions.clear();
-        l.changes.clear();
+        assert_eq!(of(&a), ["Q3", "C1", "Q2", "dialog:a:t1"]);
         let open = l.open("p", "x/shop", &[a]);
-        assert_eq!(open[0].text, "five questions");
-        assert!(!open[0].stands_itself);
+        assert!(!open[3].stands_itself);
     }
 }

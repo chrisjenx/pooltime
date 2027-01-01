@@ -1253,6 +1253,9 @@ mod tests {
         let left = format!("/{id}/left");
         let end = format!("/{id}/checks/end");
         let back = format!("/{id}/changes/C1/back");
+        let close = format!("/{id}/requests/R1/close");
+        let reopen = format!("/{id}/requests/R1/reopen");
+        let missing = json!({"text": "x", "send_id": "2", "about": "R1", "missing": true});
         let calls = [
             ("GET", "", json!(null)),
             ("POST", "", shop()),
@@ -1262,6 +1265,9 @@ mod tests {
             ("POST", &left, json!({"at": 1})),
             ("POST", &end, json!({"name": "live"})),
             ("POST", &back, json!(null)),
+            ("POST", &close, json!({"shown": {}})),
+            ("POST", &reopen, json!({})),
+            ("POST", &say, missing),
             ("POST", "/take-over", json!({"files": files()})),
             // Refused before it is read.
             ("POST", "/take-over", json!("nonsense")),

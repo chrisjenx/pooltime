@@ -70,23 +70,11 @@ pub fn standing(
         let all = snap.sessions.iter().chain(&snap.offline_sessions);
         match all.into_iter().find(|s| s.info.is(&w.id)) {
             Some(s) => of(s, now),
-            None => {
-                let at = known.last_on.get(&w.id).map_or("", String::as_str);
-                let reg = state.registry();
-                // On its way to another machine, or its machine has not reported yet.
-                let away = !matches!(
-                    reg.whereabouts(&w.id, at, Instant::now()),
-                    Whereabouts::Gone
-                );
-                Session {
-                    name: w.name.clone(),
-                    life: match away {
-                        true => Life::Waits(Some("its machine, which is away".into()), None),
-                        false => Life::Still(Why::Gone, None),
-                    },
-                    says: None,
-                }
-            }
+            None => Session {
+                name: w.name.clone(),
+                life: unlisted(state, &w.id, known.last_on.get(&w.id)),
+                says: None,
+            },
         }
     };
     let look = Look {
@@ -114,8 +102,9 @@ pub fn standing(
     }
 }
 
-/// How much of `open` the assistant's row says: what waits for an answer by kind, what is to close, and
-/// the first of all. Not what a session of the owner's own asks: that has a row itself.
+/// How much of `open` the assistant's row says: what waits for an answer by kind, what is to close, the
+/// first of all, and `since` when the oldest waits (nothing stands still for what is to close, so that
+/// counts only alone). Not what a session of the owner's own asks: that has a row itself.
 pub fn asks(open: &[Open]) -> serde_json::Value {
     let its: Vec<&Open> = open.iter().filter(|o| !o.stands_itself).collect();
     let of = |kind: Kind| its.iter().filter(|o| o.kind == kind).count();
@@ -127,6 +116,8 @@ pub fn asks(open: &[Open]) -> serde_json::Value {
         Kind::Step,
         Kind::Close,
     ];
+    let waits = its.iter().find(|o| o.kind != Kind::Close);
+    let since = waits.or(its.first()).and_then(|o| o.at);
     serde_json::json!({
         "open": of(Kind::Question),
         "changes": of(Kind::Change),
@@ -134,7 +125,25 @@ pub fn asks(open: &[Open]) -> serde_json::Value {
         "steps": of(Kind::Step),
         "close": of(Kind::Close),
         "first": order.into_iter().find_map(first),
+        "since": since,
     })
+}
+
+/// What a session is at that no machine lists, which was last seen on `machine`.
+fn unlisted(state: &FleetState, id: &str, machine: Option<&String>) -> Life {
+    let (reg, now) = (state.registry(), Instant::now());
+    let moved = reg.moved_to(id).map(str::to_owned);
+    let Some(at) = moved.as_ref().or(machine) else {
+        return Life::Still(Why::Gone, None);
+    };
+    if let Whereabouts::Gone = reg.whereabouts(id, at, now) {
+        return Life::Still(Why::Gone, None);
+    }
+    // On its way to another machine, or its machine is away.
+    match reg.unheard_for(at, now) {
+        Some(d) if d.as_millis() as u64 >= AWAY => Life::Still(Why::Offline, None),
+        _ => Life::Waits(Some(format!("its machine, {at}, which is offline")), None),
+    }
 }
 
 /// What `s` is at.

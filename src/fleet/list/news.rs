@@ -391,14 +391,14 @@ pub fn jobs(l: &Whole) -> HashMap<String, u64> {
     out
 }
 
-/// Whether request `n` goes its way though its session does nothing: it waits for an answer of the
-/// owner's, or for its next step.
+/// Whether request `n` goes its way though its session does nothing: it waits for an answer or a press of
+/// the owner's, or for its next step.
 pub fn waits(l: &Whole, n: u64) -> bool {
     let asked = l
         .questions
         .values()
         .any(|q| q.request == Some(n) && q.open());
-    asked || l.requests.get(&n).is_some_and(|r| r.next.is_some())
+    asked || l.press(n).is_some() || l.requests.get(&n).is_some_and(|r| r.next.is_some())
 }
 
 /// Since when each thing in `now` is so, as far as this server saw: kept while it is there.
@@ -694,7 +694,7 @@ mod tests {
             json!({"title": "x", "words": "x", "asked_at": 1, "closed_at": 7, "by_owner": true});
         l.requests.insert(2, serde_json::from_value(r).unwrap());
         let of = |l: &Whole| -> Vec<(String, Kind)> {
-            let all = of_the_owner(l, |s| s == "me");
+            let all = of_the_owner(l, |s| s == "me", NOW);
             assert!(all.iter().all(|i| !i.line.contains("secret")));
             all.into_iter().map(|i| (i.about, i.kind)).collect()
         };
@@ -725,7 +725,7 @@ mod tests {
         let d = json!({"what": "a", "why": "b", "areas": {}, "at": 1, "gone_at": 1});
         l.decisions.insert(3, serde_json::from_value(d).unwrap());
         let about = |l: &Whole| -> Vec<String> {
-            let all = of_the_owner(l, |_| false).into_iter();
+            let all = of_the_owner(l, |_| false, NOW).into_iter();
             all.map(|i| i.about).collect()
         };
         assert_eq!(about(&l), ["C2"]);
@@ -733,5 +733,34 @@ mod tests {
         assert_eq!(about(&l), ["C2", "undone:3"]);
         l.tell(7);
         assert!(about(&l).is_empty());
+    }
+
+    /// A press that something is fine is told only once it can't be taken back in passing; and words about a
+    /// request say which.
+    #[test]
+    fn a_press_and_words_about_a_request_are_told_as_that() {
+        let mut l = Whole::default();
+        let r =
+            json!({"title": "a", "words": "b", "asked_at": 1, "closed_at": 5, "fine": {"at": 5}});
+        l.requests.insert(1, serde_json::from_value(r).unwrap());
+        let of = |l: &Whole, now: u64| -> Vec<String> {
+            let all = of_the_owner(l, |_| false, now).into_iter();
+            all.map(|i| i.line).collect()
+        };
+        assert!(of(&l, 5 + GRACE - 1).is_empty());
+        l.tell(5 + GRACE - 1);
+        assert_eq!(
+            of(&l, 5 + GRACE),
+            ["R1: your user is fine with it, and it is closed"]
+        );
+        l.tell(5 + GRACE);
+        assert!(of(&l, NOW).is_empty());
+
+        let m = json!({"text": "x", "at": 9, "source": "pressed", "about": 1});
+        l.messages.insert(1, serde_json::from_value(m).unwrap());
+        assert_eq!(of(&l, NOW), ["M1: your user wrote to you about R1"]);
+        let missing = json!({"message": 1, "at": 9, "stages": ["look"]});
+        l.requests.get_mut(&1).unwrap().missing = serde_json::from_value(missing).unwrap();
+        assert_eq!(of(&l, NOW), ["M1: your user says what is missing of R1"]);
     }
 }

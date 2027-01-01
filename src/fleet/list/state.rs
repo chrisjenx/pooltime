@@ -246,7 +246,11 @@ impl Whole {
     /// one that it is on, so that nothing stands twice.
     fn asks_by_request(&self, open: &[Open]) -> HashMap<u64, Vec<String>> {
         let mut out: HashMap<u64, Vec<String>> = HashMap::new();
-        for o in open {
+        // A step of theirs is a state of its own.
+        for o in open
+            .iter()
+            .filter(|o| !matches!(o.kind, Kind::Step | Kind::Close))
+        {
             let about = match &o.session {
                 Some(s) => {
                     let on = |r: &Request| r.who.iter().any(|w| w.id == *s);
@@ -439,3 +443,6 @@ impl Whole {
         said.chain(answers).chain(fine).max()
     }
 }
+
+#[cfg(test)]
+mod tests;

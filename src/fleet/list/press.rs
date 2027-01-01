@@ -106,12 +106,17 @@ impl Whole {
         }
     }
 
-    /// When the owner last said no to `stage` of request `n`: by an answer, or by what is missing.
-    pub(super) fn no_at(&self, n: u64, stage: &str) -> Option<u64> {
+    /// When the owner last said what is missing for `stage` of request `n`.
+    pub(super) fn missing_at(&self, n: u64, stage: &str) -> Option<u64> {
         let missing = self.requests[&n].missing.as_ref();
         let missing = missing.filter(|m| m.stages.iter().any(|s| s == stage));
+        missing.map(|m| m.at)
+    }
+
+    /// When they last said no to it: by an answer, or by what is missing.
+    fn no_at(&self, n: u64, stage: &str) -> Option<u64> {
         let answered = self.turned_down(n, stage).map(|(_, at)| at);
-        answered.max(missing.map(|m| m.at))
+        answered.max(self.missing_at(n, stage))
     }
 
     /// Whether the owner said no to `stage` of request `n`, and nothing came of it since.
@@ -132,7 +137,7 @@ impl Whole {
         for (m, r) in its {
             let stages = self.stages_of(*m).into_iter();
             let done = stages.filter(|s| !matches!(s.group, Group::Yours | Group::Waiting));
-            last.extend(done.filter_map(|s| r.passed.get(&s.name)).last());
+            last.extend(done.rev().find_map(|s| r.passed.get(&s.name)));
         }
         let last = last.into_iter().max_by_key(|p| p.at);
         let said = self.requests[&n].live.as_ref().map(|l| l.text.clone());
@@ -297,3 +302,6 @@ impl Whole {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

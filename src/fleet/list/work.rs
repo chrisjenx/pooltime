@@ -719,7 +719,7 @@ impl Whole {
                 return refuse(format!("M{m} is older than their answer to Q{q}, no yes"));
             }
         }
-        if self.no_at(n, stage).is_some_and(|at| message.at <= at) {
+        if self.missing_at(n, stage).is_some_and(|at| message.at <= at) {
             return refuse(format!("M{m} is not newer than what they said is missing"));
         }
         let has = self.requests[&n].passed.get(stage).map(|p| p.by);
@@ -1261,7 +1261,10 @@ impl Whole {
         if let Some(s) = self.stage(n).filter(|s| s.group == Group::Yours) {
             // After a no it is worked on again, until something passed since.
             // Where they can press that it is fine, the list's page asks them by itself.
-            if !self.still_no(n, &s.name) && !self.is_pressable(n, &s.name) {
+            if self.is_pressable(n, &s.name) {
+                return None;
+            }
+            if !self.still_no(n, &s.name) {
                 let text = "it waits for the owner, and no question asks them (list_ask), nor do they know \
                     where to look (list_set, `live`)";
                 return due(Why::Yours, text.into(), moved);
@@ -1675,7 +1678,8 @@ mod tests {
         assert_eq!(l.due(1, 28, |_| true), None);
         refused(l.close(&r, "x", Some("nothing"), 28), "your look");
         l.pass(&r, "building", "y", 29).unwrap();
-        assert_eq!(l.due(1, 30, |_| true).unwrap().why, Why::Yours);
+        assert_eq!(l.due(1, 30, |_| true), None);
+        assert!(l.press(1).is_some(), "the page asks them by itself");
         // Nor does another kind get past them, or past a check.
         let code = request(&mut l, "Fence", "code");
         let wording = Set {
@@ -1945,6 +1949,7 @@ mod tests {
         has(due(&l, 1, 20), "has ended");
         let step = |what: &str, look: Option<&str>, after: &[&str]| Set {
             next: Some(Step {
+                waits_for: None,
                 what: what.into(),
                 look: look.map(Into::into),
                 after: after.iter().map(|a| a.to_string()).collect(),
@@ -1974,7 +1979,7 @@ mod tests {
         has(due(&l, 1, 20 + 3 * HOUR), "time to look");
 
         l.pass(&b, "building", "x", 21).unwrap();
-        has(due(&l, 2, 22), "no question asks them");
+        assert_eq!(due(&l, 2, 22), None, "the page asks them by itself");
         let q = Ask {
             request: Some(b.clone()),
             stage: Some("your look".into()),

@@ -81,17 +81,40 @@ async fn an_assistants_row_says_what_of_its_list_waits_for_the_owner() {
         tool(&f, &m, "list_ask", ask).await;
     }
     // Idle or asleep, at work, or over.
-    for state in [
+    for (n, state) in [
         SessionState::Done,
         SessionState::Working,
         SessionState::Stopped,
         SessionState::Failed,
         SessionState::Done,
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         report.sessions[0].state = state;
+        // Once the view shows this one's name it has the report.
+        let beside = format!("beside {state:?} {n}");
+        report.sessions.truncate(1);
+        report.sessions.push(SessionInfo {
+            session_id: "s1".into(),
+            name: beside.clone(),
+            profile: Some("claude".into()),
+            state: SessionState::Working,
+            started_at: Some(1),
+            ..SessionInfo::default()
+        });
         f.report(&m, &report).await;
-        row(&mut view, "2 questions · May I close issue 1?", true, 1).await;
+        view.shows(&beside).await;
+        let over = match state {
+            SessionState::Stopped => "stopped · ",
+            SessionState::Failed => "failed · ",
+            _ => "",
+        };
+        let says = format!("{over}2 questions · May I close issue 1?");
+        row(&mut view, &says, true, 1).await;
     }
+    report.sessions.truncate(1);
+    f.report(&m, &report).await;
     answer(&f, &list, &v, 1).await;
     row(&mut view, "1 question · May I close issue 2?", true, 1).await;
     answer(&f, &list, &v, 2).await;
