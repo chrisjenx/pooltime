@@ -505,7 +505,9 @@ async fn e2e_what_runs_in_the_background_ends_before_the_move() {
                 .lines()
                 .filter_map(|l| serde_json::from_str::<Value>(l).ok());
             let last = rows.rfind(|r| r["type"] == "assistant")?;
-            (job.at_rest() && last["message"]["stop_reason"] == "end_turn").then_some(())
+            // Nor does anything Claude Code writes after a turn look like more to come.
+            let over = pooltime::fleet::claude::last::end_of(&said, |_| true)?.over;
+            (job.at_rest() && last["message"]["stop_reason"] == "end_turn" && !over).then_some(())
         },
     )
     .await;

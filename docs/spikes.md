@@ -529,7 +529,7 @@ and may change in a release.
     |---|---|---|---|
     | a background shell runs | `busy` (`shell` in `sessions/`) | `tempo` `idle`, `local_bash` in `inFlight` | looks over |
     | a subagent runs | `busy` | `tempo` `active`, `local_agent` in `inFlight` | looks over |
-    | one of them ended and wakes the session | `busy` a few ms later | `queued` 1, then `tempo` `active` | `enqueue` |
+    | one of them ended and wakes the session | `busy` (`idle` for a few ms in `sessions/`) | `queued` 1, then `tempo` `active` | `enqueue` |
     | a Stop hook runs | `busy` | `idle`, nothing in flight | looks over |
     | a message waits for the end of the turn | `busy` until the turn ends | `queued` stays 0 | `enqueue` without its `dequeue` |
 
