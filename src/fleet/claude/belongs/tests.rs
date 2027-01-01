@@ -345,7 +345,9 @@ fn of_a_message_right_before_the_dialog_the_summary_that_is_left_is_with_the_que
         opens("m9"),
     ]
     .concat();
-    let left = format!("{ONLY_A_SUMMARY}\n\n{LOST}");
+    let left = format!(
+        "Only this summary of its message is left. The whole text and its links were not kept.\n\n{LOST}"
+    );
     for ask in [POINTS, ASK_PRICES, "Is the tone right?"] {
         assert_eq!(message(&rows, ask), left, "{ask}");
     }
@@ -373,8 +375,28 @@ fn thinking_and_a_note_before_another_tool_are_not_the_message_before_the_dialog
     let mut reasoned = update(LOST, "m9");
     reasoned[1]["thinkingDisplay"] = json!("summarized");
     let noted = [update(LOST, "m8"), works().to_vec()].concat();
-    for before in [reasoned, noted] {
+    // Two tools in one message, and the note is for the first.
+    let mut beside = update(LOST, "m9");
+    beside.push(works()[0].clone());
+    beside[2]["message"]["id"] = json!("m9");
+    for before in [reasoned, noted, beside] {
         let rows = [vec![owner("go")], before, opens("m9")].concat();
         assert_eq!(message(&rows, POINTS), "");
     }
+}
+
+#[test]
+fn a_credential_in_a_summary_is_hidden() {
+    let key = format!("sk-ant-api03-{}", "a1B2".repeat(12));
+    let rows = [
+        vec![owner("go")],
+        update(&format!("The key of the shop is {key} now."), "m9"),
+        opens("m9"),
+    ]
+    .concat();
+    let said = message(&rows, "Is the tone right?");
+    assert!(
+        said.contains("The key of the shop") && !said.contains(&key),
+        "{said}"
+    );
 }

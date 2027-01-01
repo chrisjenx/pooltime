@@ -22,9 +22,10 @@ use crate::fleet::transcript::Block;
 const NOTE: usize = 400;
 /// The most pictures and files with a question.
 const MAX_SHOWN: usize = 30;
-/// Said above a summary: it may speak of pictures "linked here" that are not there.
+/// Said above a summary: it may speak of pictures "linked here" that are not there. Plain, as no view
+/// draws `*this*`.
 const ONLY_A_SUMMARY: &str =
-    "*Only this summary of its message is left. The whole text and its links were not kept.*";
+    "Only this summary of its message is left. The whole text and its links were not kept.";
 /// How much of a transcript's end is read, until the owner's last word is in it.
 const FAR: [u64; 3] = [2 << 20, 16 << 20, 48 << 20];
 
@@ -317,10 +318,12 @@ fn since(
         }
         let line = String::from_utf8_lossy(&line);
         // Most rows are what tools were given and gave back.
+        // After a summary each counts: it is for the tool that comes next.
         let speaks = line.contains("\"assistant\"")
-            && ["\"text\"", "\"updates\"", TOOL]
-                .iter()
-                .any(|t| line.contains(t));
+            && (left.is_some()
+                || ["\"text\"", "\"updates\"", TOOL]
+                    .iter()
+                    .any(|t| line.contains(t)));
         let owners_own = line.contains("\"human\"") || line.contains("\"answers\"");
         if !speaks && !owners_own {
             continue;
@@ -349,7 +352,6 @@ fn since(
         for c in content.into_iter().flatten() {
             if !dialog.is_empty() && c.get("id").and_then(Value::as_str) == Some(dialog) {
                 let id = row.pointer("/message/id").and_then(Value::as_str);
-                // One of an earlier message was a note on the tool that it used then.
                 said.extend(left.filter(|(of, _)| id == Some(of)).map(|(_, m)| m));
                 return Ok((said, whole));
             }
@@ -362,6 +364,10 @@ fn since(
                     .unwrap_or_default()
                     .to_owned(),
             };
+            if c.get("type").and_then(Value::as_str) == Some("tool_use") {
+                // It was a note on this tool, not on the dialog.
+                left = None;
+            }
             if let Some((of, text)) = update(&row, c) {
                 left = Some((of, message(&text, true)));
                 continue;
