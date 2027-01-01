@@ -1,6 +1,12 @@
 package dev.pooltime.core.vm
 
 import dev.pooltime.core.lists.Assistant
+import dev.pooltime.core.lists.Begun
+import dev.pooltime.core.lists.ListsState
+import dev.pooltime.core.lists.SetUpsState
+import dev.pooltime.core.lists.SettingUp
+import dev.pooltime.core.repo.AppSettings
+import dev.pooltime.core.repo.SettingsRepository
 import dev.pooltime.core.lists.Given
 import dev.pooltime.core.lists.ListAnswers
 import dev.pooltime.core.model.modelPill
@@ -58,6 +64,12 @@ import kotlinx.coroutines.launch
 data class SessionsUi(
     /** The assistants of the profile shown, over everything else and in none of [sections]. */
     val assistants: List<Assistant> = emptyList(),
+    /** Assistants that aren't approved yet. */
+    val settingUp: List<SettingUp> = emptyList(),
+    /** An assistant that is being started and has no list yet. */
+    val begun: List<Begun> = emptyList(),
+    /** Under them: to set one up. */
+    val offer: SetUpOffer? = null,
     val sections: List<Section> = emptyList(),
     /** The counts of the sessions shown (the profile filter's). */
     val counts: Counts = Counts(),
@@ -117,7 +129,22 @@ class SessionsViewModel(
     outbox: Outbox? = null,
     assistants: StateFlow<List<Assistant>> = MutableStateFlow(emptyList()),
     private val answers: ListAnswers? = null,
+    lists: StateFlow<ListsState> = MutableStateFlow(ListsState()),
+    settingUp: StateFlow<List<SettingUp>> = MutableStateFlow(emptyList()),
+    setUps: StateFlow<SetUpsState> = MutableStateFlow(SetUpsState()),
+    private val settings: SettingsRepository? = null,
 ) : ViewModel() {
+    /** What is known of assistants. */
+    private data class Known(val every: List<Assistant>, val lists: ListsState, val up: List<SettingUp>, val set: SetUpsState, val offers: Boolean)
+
+    private val known = combine(assistants, lists, settingUp, setUps, settings?.settings ?: MutableStateFlow(AppSettings())) { a, l, u, s, p -> Known(a, l, u, s, p.offersAssistant) }
+
+    /** The list no longer offers to set one up; the settings bring it back. */
+    fun hideOffer() {
+        settings?.setOffersAssistant(false)
+        _messages.tryEmit("Hidden. Settings can show it again.")
+    }
+
     /** What each session's row says of messages sent to it that this device still keeps. */
     val kept: StateFlow<Map<String, KeptNote>> = (outbox?.messages ?: MutableStateFlow(emptyList()))
         .map(::keptNotes).stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
@@ -141,14 +168,16 @@ class SessionsViewModel(
     private var shown: List<Section> = emptyList()
     private var shownFor: ListKey? = null
 
-    val ui: StateFlow<SessionsUi> = combine(combine(repo.state, assistants, ::Pair), prefs, holding, profileFilter.filter, updateNotice.dismissed) { (s, every), p, hold, chosen, dismissed ->
+    val ui: StateFlow<SessionsUi> = combine(combine(repo.state, known, ::Pair), prefs, holding, profileFilter.filter, updateNotice.dismissed) { (s, known), p, hold, chosen, dismissed ->
+        val every = known.every
         val all = s.snapshot
         val profiles = all?.let(::profileCounts).orEmpty()
         val filter = effectiveFilter(chosen, profiles)
         val snap = all?.let { it.copy(sessions = it.sessions.filter(filter::matches), offlineSessions = it.offlineSessions.filter(filter::matches)) }
         val mine = every.filter { filter.matches(it.list.profile) }
+        val up = known.up.filter { filter.matches(it.list.profile) }
         val search = Filter.parse(p.query)
-        val fresh = snap?.let { sections(it, search, p.mode, hidden = mine.mapTo(HashSet()) { a -> a.id }) }.orEmpty()
+        val fresh = snap?.let { sections(it, search, p.mode, hidden = mine.mapTo(HashSet()) { a -> a.id }.apply { up.mapTo(this) { u -> u.id } }) }.orEmpty()
         // Rows never move under the finger: frozen, the shown layout stays and only row data updates.
         // A change the user made (grouping, search, profile) always applies at once.
         val key = ListKey(p.mode, p.query, p.collapsed, filter)
@@ -157,8 +186,12 @@ class SessionsViewModel(
         shownFor = key
         // A search looks inside the Automated group, folded or not.
         val folds = if (Filter.parse(p.query).isEmpty) p.collapsed else p.collapsed - AUTOMATED_KEY
+        fun finds(title: String, session: FleetSession?) = search.isEmpty || session?.let { search.matches(it) } == true || (search.state == null && title.lowercase().contains(search.name ?: search.text))
         SessionsUi(
-            assistants = mine.filter { a -> search.isEmpty || a.session?.let { search.matches(it) } == true || (search.state == null && a.list.title.lowercase().contains(search.name ?: search.text)) },
+            settingUp = up.filter { finds(it.list.title, it.session) },
+            begun = known.set.begun.values.filter { b -> search.isEmpty && filter.matches(b.profile) && up.none { it.list.project == b.project } },
+            offer = setUpOffer(all, known.lists.lists, filter).takeIf { known.offers && search.isEmpty && known.lists.loaded },
+            assistants = mine.filter { finds(it.list.title, it.session) },
             sections = secs,
             counts = snap?.let { counts(it, mine) } ?: Counts(),
             allCounts = all?.let { counts(it, every) } ?: Counts(),

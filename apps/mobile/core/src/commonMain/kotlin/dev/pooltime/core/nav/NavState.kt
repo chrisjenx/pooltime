@@ -25,6 +25,9 @@ sealed interface Route {
     /** What all assistants ask, one question after the other. */
     @Serializable data object Answers : Route
 
+    /** Setting up an assistant for [project]; empty: one is to be chosen. */
+    @Serializable data class SetUp(val project: String = "") : Route
+
     @Serializable data object NewSession : Route
 
     @Serializable data object Settings : Route
@@ -96,6 +99,9 @@ data class NavState(
         val at = cur.indexOf(r)
         return copy(tab = Tab.Sessions, stacks = stacks + (Tab.Sessions to if (at >= 0) cur.take(at + 1) else cur + r))
     }
+
+    /** What [r] leads to, in its place. */
+    fun replace(r: Route, by: Route): NavState = copy(stacks = stacks.mapValues { (_, s) -> if (by in s) s - r else s.map { if (it == r) by else it } })
 
     /** Tap on a tab: switch to it, or pop it to its root when it is already shown. */
     fun select(t: Tab): NavState =

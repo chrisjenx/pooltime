@@ -410,6 +410,28 @@ class FleetApi(
     suspend fun tellAssistant(id: String, text: String, sendId: String, about: String? = null): Long =
         onList(id, "/messages", ListMessageRequest(text, sendId, about), ListMessageRequest.serializer())
 
+    /** What starting an assistant would do and what is missing for it ([dev.pooltime.core.lists.parseChecked]). It starts and changes nothing. */
+    suspend fun checkAssistant(body: JsonObject): String = post("/assistants/check", body, COMMAND_TIMEOUT)
+
+    /** Start an assistant; the server answers once its session is there. That goes on when this call doesn't. */
+    suspend fun startAssistant(body: JsonObject): String = post("/assistants", body, START_TIMEOUT)
+
+    /** Something its owner does to the assistant of list [id]: `/setup/approve`, `/setup/wrong`, or what it is turned to. */
+    suspend fun setUp(id: String, path: String, body: JsonObject): String = post("/lists/${seg(id)}$path", body, COMMAND_TIMEOUT)
+
+    private suspend fun post(path: String, body: JsonObject, timeoutMs: Long): String = call {
+        val resp = http.request {
+            fleet(HttpMethod.Post, path)
+            timeout {
+                requestTimeoutMillis = timeoutMs
+                if (timeoutMs > COMMAND_TIMEOUT) socketTimeoutMillis = timeoutMs
+            }
+            contentType(ContentType.Application.Json)
+            setBody(body.toString())
+        }
+        checked(resp).bodyAsText()
+    }
+
     private suspend fun <T> onList(id: String, path: String, body: T, s: kotlinx.serialization.KSerializer<T>): Long = call {
         val resp = http.request {
             fleet(HttpMethod.Post, "/lists/${seg(id)}$path")

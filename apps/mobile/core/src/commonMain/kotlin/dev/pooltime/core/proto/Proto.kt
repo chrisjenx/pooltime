@@ -744,6 +744,9 @@ object ServerCapability {
 
     /** Keeps the assistants' lists (`/fleet/v1/lists`). */
     const val LISTS = "lists"
+
+    /** Sets assistants up, and says what is missing for one (`/fleet/v1/assistants/check`). */
+    const val ASSISTANT_CHECK = "assistant_check"
 }
 
 /** An image sent with a new session's prompt or a reply; `[Image #id]` in the text refers to it. */

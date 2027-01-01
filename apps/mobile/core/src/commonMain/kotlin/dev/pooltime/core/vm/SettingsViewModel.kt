@@ -24,6 +24,7 @@ class SettingsViewModel(
     private val boards: dev.pooltime.core.board.Boards,
     private val lists: dev.pooltime.core.lists.Lists,
     private val listAnswers: dev.pooltime.core.lists.ListAnswers,
+    private val setUps: dev.pooltime.core.lists.SetUps,
 ) : ViewModel() {
     val push: StateFlow<dev.pooltime.core.push.PushStatus> = pushRegistrar.status
 
@@ -37,6 +38,7 @@ class SettingsViewModel(
     fun setTheme(t: ThemeMode) = settingsRepo.setTheme(t)
     fun setHaptics(on: Boolean) = settingsRepo.setHaptics(on)
     fun setNotifications(on: Boolean) = settingsRepo.setNotifications(on)
+    fun setOffersAssistant(on: Boolean) = settingsRepo.setOffersAssistant(on)
     fun setNotify(p: dev.pooltime.core.repo.NotificationPrefs) = settingsRepo.setNotify(p)
     fun setVoice(v: dev.pooltime.core.repo.VoiceInput) = settingsRepo.setVoice(v)
     fun setScriptsAlways(machine: String, on: Boolean) = settingsRepo.setScriptsAlways(machine, on)
@@ -53,6 +55,7 @@ class SettingsViewModel(
                 chat.clearAll()
                 boards.clearAll()
                 listAnswers.clearAll()
+                setUps.clearAll()
                 lists.clearAll()
                 drafts.clearAll()
                 outbox.clearAll()
