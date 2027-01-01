@@ -173,7 +173,8 @@ fn a_found_request_leaves_the_cursor_on_a_row() {
         l["requests"][format!("R{n}")]["closed_at"] = json!(NOW - ago);
         stands(&mut l, &[(n, json!({"state": "closed"}))]);
     }
-    for (n, title) in [(1, "Coupons"), (2, "footer")] {
+    let ways = [KeyCode::Esc, KeyCode::Enter].into_iter();
+    for (back, (n, title)) in ways.flat_map(|b| [(b, (1, "Coupons")), (b, (2, "footer"))]) {
         let mut p = open(&l, less(&[]).1, (120, 60));
         p.ctrl('f');
         p.write(title);
@@ -181,7 +182,7 @@ fn a_found_request_leaves_the_cursor_on_a_row() {
         p.key(KeyCode::Enter);
         assert_eq!(p.page().at, Spot::Request(n));
         p.has("closes it");
-        p.key(KeyCode::Esc);
+        p.key(back);
         assert!(p.page().open.is_none());
         p.has("❯▸");
         if n == 1 {
@@ -215,11 +216,62 @@ fn in_a_small_window_the_rule_names_what_is_out_of_sight_and_never_nothing() {
     let mut p = open(&l, less(&[]).1, (80, 24));
     p.has("↓ the assistant ──");
     // Only the rest of a part: then that is said.
-    let end = |p: &mut Page_| p.screen().contains("↓ ");
-    while end(&mut p) {
-        let was = p.page().at.clone();
+    let rule = |p: &mut Page_| -> Option<String> {
+        let screen = p.screen();
+        let mut all = screen
+            .lines()
+            .filter(|l| l.starts_with('─') && l.contains("↓ "));
+        all.next().map(str::to_owned)
+    };
+    let mut steps = 0;
+    while let Some(says) = rule(&mut p) {
+        let more = says.contains("more work") || says.contains("the assistant");
+        assert!(more, "{says}");
         p.quick(KeyCode::Down);
-        assert_ne!(p.page().at, was, "nothing more, and it says that there is");
+        steps += 1;
+        assert!(steps < 80, "{says}");
     }
+    assert!(steps > 10);
     p.has("The assistant ──");
+}
+
+/// The row under the cursor goes: it is on another at the same height, never on none.
+#[test]
+fn a_request_that_goes_from_under_the_cursor_leaves_it_on_a_row() {
+    for over in [false, true] {
+        let mut l = few();
+        let mut p = open(&l, less(&[]).1, (120, 60));
+        at(&mut p, Spot::Request(1));
+        p.key(KeyCode::Down);
+        assert_eq!(p.page().at, Spot::Request(2));
+        if over {
+            l["requests"]["R2"]["closed_at"] = json!(NOW);
+            stands(&mut l, &[(2, json!({"state": "closed"}))]);
+        } else {
+            l["questions"]["Q50"] = question("Which dark?", 0, &["Yes", "No"]);
+            l["questions"]["Q50"]["request"] = json!(2);
+            stands(&mut l, &[(2, json!({"state": "answer", "asks": ["Q50"]}))]);
+        }
+        again(&mut p, &mut l, 6);
+        p.has("❯");
+        assert!(
+            matches!(p.page().at, Spot::Request(1 | 3)),
+            "{:?}",
+            p.page().at
+        );
+    }
+}
+
+/// Another view says meanwhile that they were here: not before this page was opened.
+#[test]
+fn since_when_stays_what_it_was_as_the_page_opened() {
+    let mut l = few();
+    l["about"].as_object_mut().unwrap().remove("left_at");
+    l["requests"]["R1"]["closed_at"] = json!(NOW - HOUR);
+    stands(&mut l, &[(1, json!({"state": "closed"}))]);
+    let mut p = open(&l, less(&[]).1, (120, 60));
+    l["about"]["left_at"] = json!(NOW);
+    again(&mut p, &mut l, 6);
+    p.has(" Since ");
+    p.hasnt("Since you were here");
 }

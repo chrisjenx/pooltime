@@ -40,7 +40,7 @@ impl Builder<'_> {
 
     /// The requests that are finished since then, the newest first: not those that only want their yes,
     /// nor what they closed themselves.
-    fn finished_since(&self) -> Vec<u64> {
+    pub(in super::super) fn finished_since(&self) -> Vec<u64> {
         let l = &self.read.whole;
         let its = self.groups.iter().filter(|(n, state)| {
             let r = &l.requests[n];
@@ -82,10 +82,9 @@ impl Builder<'_> {
         }
         self.part_gap();
         let when = data::when(since, self.at, None);
-        let before = self.read.whole.about.left_at.is_some();
         let name = match (self.width, when.contains(", ")) {
             // They were never here.
-            _ if !before => format!("Since {when}"),
+            _ if !self.page.was_here => format!("Since {when}"),
             (WIDE.., true) => format!("Since you were here {when}"),
             (_, true) => format!("Since you were here ({})", when.replace(", ", " ")),
             (_, false) if when.contains(':') => format!("Since you were here at {when}"),

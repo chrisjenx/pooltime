@@ -432,6 +432,8 @@ struct Page {
     copied: Option<(Key, String)>,
     note: Option<(String, Instant)>,
     esc: Option<Instant>,
+    /// They had this page open before.
+    was_here: bool,
     /// When they last did something here.
     keyed: Option<Instant>,
     dropping: Option<u64>,
@@ -519,6 +521,7 @@ impl Page {
             copied: None,
             note: None,
             esc: None,
+            was_here: false,
             keyed: None,
             dropping: None,
             pinned: RefCell::default(),
@@ -880,6 +883,7 @@ impl App {
                 if first {
                     p.opened = read.now;
                     p.since = read.whole.about.left_at.unwrap_or(read.made_at);
+                    p.was_here = read.whole.about.left_at.is_some();
                 }
                 (p.trouble, p.unread) = (None, None);
                 let there = |s: &Said| s.kept.is_some_and(|rev| rev <= read.rev);
@@ -919,6 +923,8 @@ impl App {
                     p.open_itself();
                 }
                 p.is_set(now);
+                // The request under the cursor may stand with its question now, or be over.
+                self.land(false, now);
             }
         }
     }
