@@ -1717,11 +1717,11 @@ pub(crate) mod tests {
         };
         assert_eq!(why(), (false, None));
         // Neither does one that isn't ignored, and it goes with the worktree.
-        std::fs::write(wt.join("My App/.DS_Store"), "x").unwrap();
+        std::fs::write(wt.join("My App/.metadata_never_index"), "x").unwrap();
         assert_eq!(why(), (false, None));
         let left = leftover::find(&wt, &wt).unwrap();
         leftover::remove(&left).unwrap();
-        assert!(!wt.join("My App/.DS_Store").exists());
+        assert!(!wt.join("My App/.metadata_never_index").exists());
         std::fs::write(build.join(".env"), "KEY=abc").unwrap();
         assert_eq!(why(), (false, Some(IGNORED_HOLDS)));
         std::fs::remove_file(build.join(".env")).unwrap();
