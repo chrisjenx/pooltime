@@ -58,6 +58,18 @@ class PlanWordsTest {
         assertEquals(written, now())
     }
 
+    /** The phone may be too full to keep the answer. */
+    @Test
+    fun theyStayWhenTheyAreSent() {
+        show()
+        write()
+        val sent = ArrayList<String>()
+        rule.runOnIdle { words!!.send { sent += it } }
+        assertEquals(listOf("No, keep planning: Not the lamp"), sent)
+        assertEquals(written.copy(open = false), now())
+        assertEquals(now(), saved)
+    }
+
     @Test
     fun theyAreNeverAnotherPlans() {
         show()

@@ -157,6 +157,19 @@ class NextCardTest {
     }
 
     @Test
+    fun severalQuestionsInOne() {
+        show(ask("q1", questions = 3))
+        rule.onNodeWithText("Yes", substring = true).performClick()
+        rule.onNodeWithText("Next question").performClick()
+        rule.onNodeWithText("Go on with q1, 2?").assertIsDisplayed()
+        killed(ask("q2", questions = 3))
+        // At its first, which has no answer.
+        rule.onNodeWithText("Go on with q2, 1?").assertIsDisplayed()
+        nothingIsPicked()
+        rule.onNodeWithText("Submit (0/3)").assertIsDisplayed()
+    }
+
+    @Test
     fun theSameQuestionKeepsItsPicks() {
         show(ask("q1"))
         pick("Yes")
@@ -182,6 +195,16 @@ class NextCardTest {
     }
 
     @Test
+    fun aFoldedQuestionThatWasAwayForAMomentStaysFolded() {
+        show(ask("q1"))
+        rule.onNodeWithContentDescription("Hide the question").performClick()
+        comes(null)
+        comes(ask("q1"))
+        rule.onNodeWithTag(COMPOSER_FIELD).assertIsDisplayed()
+        rule.onAllNodesWithTag(QUESTION_SUBMIT).assertCountEquals(0)
+    }
+
+    @Test
     fun anotherQuestionThanTheFoldedOneIsOpen() {
         show(ask("q1"))
         rule.onNodeWithContentDescription("Hide the question").performClick()
@@ -189,8 +212,8 @@ class NextCardTest {
         rule.onAllNodesWithTag(COMPOSER_FIELD).assertCountEquals(0)
     }
 
-    private fun ask(id: String, multi: Boolean = false) = ToolCall(
-        id, "AskUserQuestion",
-        Json.parseToJsonElement("""{"questions": [{"question": "Go on with $id?", "multiSelect": $multi, "options": [{"label": "Yes"}, {"label": "No"}]}]}""") as JsonObject, null,
-    )
+    private fun ask(id: String, multi: Boolean = false, questions: Int = 1): ToolCall {
+        val all = (1..questions).joinToString(",") { n -> """{"question": "Go on with $id, $n?", "multiSelect": $multi, "options": [{"label": "Yes"}, {"label": "No"}]}""" }
+        return ToolCall(id, "AskUserQuestion", Json.parseToJsonElement("""{"questions": [$all]}""") as JsonObject, null)
+    }
 }

@@ -159,9 +159,14 @@ fun AskOrReply(
     composer: @Composable (showField: Boolean, top: @Composable () -> Unit) -> Unit,
 ) {
     val card = question ?: plan
-    // By key, here and below: a card's saved state is no other's, and waits for its card after the app
-    // was killed. The inputs of rememberSaveable are not looked at when it is restored.
-    val fold = key(card?.id) { rememberSaveable { mutableStateOf(startFolded) } }
+    // Which card is folded, not whether this one is: there is none yet when the app is back from being
+    // killed, and another may be there then. The inputs of rememberSaveable are not looked at when it is
+    // restored, and under a key of its own the state was lost on a device.
+    val folded = rememberSaveable { mutableStateOf<String?>(null) }
+    val fold = remember(card?.id) {
+        if (startFolded && card != null) folded.value = card.id
+        Fold(folded, card?.id)
+    }
     val open = card != null && !fold.value
     val asked = remember { unfold }
     if (unfold > asked) LaunchedEffect(unfold) { fold.value = false }
@@ -174,6 +179,7 @@ fun AskOrReply(
         prompt?.invoke()
         when {
             promptOpen -> {}
+            // A card's own saved state is no other's: what is picked comes back from [savedPicks].
             question != null -> key(question.id) {
                 QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply.takeUnless { takesNoText }, savedPicks = savedPicks, onPicks = onPicks, onlyInSession = onlyInSession) { text, answers -> onAnswer(question.id, text, answers) }
             }
@@ -184,6 +190,18 @@ fun AskOrReply(
     }
     // After the field is composed again, so it can take the focus.
     if (replyAsked > 0 && !open && !promptOpen) LaunchedEffect(replyAsked) { onReplyInChat() }
+}
+
+/** Whether card [id] is the one in [folded]. */
+private class Fold(private val folded: MutableState<String?>, private val id: String?) : MutableState<Boolean> {
+    override var value: Boolean
+        get() = id != null && folded.value == id
+        set(on) {
+            folded.value = id.takeIf { on }
+        }
+
+    override fun component1() = value
+    override fun component2(): (Boolean) -> Unit = { value = it }
 }
 
 /**
@@ -530,6 +548,12 @@ internal class PlanWords(first: PlanDraft, private val onWords: (PlanDraft) -> U
         now = now.copy(text = text, open = open)
         onWords(now)
     }
+
+    /** They go with their plan, not here: until then the answer can fail to be kept, or be taken back. */
+    fun send(onAnswer: (String) -> Unit) {
+        change(open = false)
+        onAnswer(PLAN_REFUSED + now.text)
+    }
 }
 
 @Composable
@@ -583,11 +607,7 @@ fun PlanCard(
             title = { Text("What should change?") },
             text = { OutlinedTextField(words.now.text, { words.change(text = it) }, minLines = 3, modifier = Modifier.fillMaxWidth()) },
             confirmButton = {
-                TextButton(enabled = words.now.text.isNotBlank(), onClick = {
-                    // They go with their plan: until then the answer can fail to be kept, or be taken back.
-                    words.change(open = false)
-                    onAnswer(PLAN_REFUSED + words.now.text, emptyList())
-                }) { Text("Send") }
+                TextButton(enabled = words.now.text.isNotBlank(), onClick = { words.send { onAnswer(it, emptyList()) } }) { Text("Send") }
             },
             dismissButton = { TextButton(onClick = { words.change(open = false) }) { Text("Cancel") } },
         )
