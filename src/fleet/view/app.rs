@@ -1629,7 +1629,7 @@ impl App {
             }),
             End::Exited(_) | End::Ended(_) => None,
         };
-        if *end == End::Returned && self.linked.is_none() {
+        if *end == End::Returned {
             self.left_led_here(Instant::now());
         }
     }

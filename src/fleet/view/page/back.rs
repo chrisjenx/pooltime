@@ -1,6 +1,5 @@
 //! `←` goes a step back with each tap, and held down only once. A terminal sends a held key as the same key
-//! again and again: after a while first, and then fast. When the second of them comes, it can be a tap too;
-//! what follows it says which.
+//! again and again: after a while first, and then fast. One that can be either waits for what follows it.
 
 use std::time::{Duration, Instant};
 
@@ -9,12 +8,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::super::app::App;
 use super::HELD_DOWN;
 
-/// A second one between these is a tap: no keyboard begins to repeat so soon, and what comes sooner was
-/// held up on its way.
-const TAPS: std::ops::Range<Duration> = Duration::from_millis(40)..Duration::from_millis(150);
-/// A held key comes again within this long, and nobody taps so fast. At the usual settings a keyboard repeats every
-/// 20 to 90 ms.
+/// A second one between these is a tap: keyboards begin to repeat later, and what comes sooner was held up
+/// on its way.
+const TAPS: std::ops::Range<Duration> = Duration::from_millis(40)..Duration::from_millis(120);
+/// A held key comes again within this long: at the usual settings a keyboard repeats every 20 to 90 ms.
 const AGAIN: Duration = Duration::from_millis(110);
+/// So many of them, each that soon after the other, are a held key. Two can be quick taps.
+const HELD: u8 = 3;
 
 /// The last `←` that was for a step back.
 #[derive(Clone, Copy, Debug)]
@@ -31,8 +31,8 @@ enum Was {
     Step,
     /// It came out of a session to this page, and may be held down still.
     Out,
-    /// A tap, or the same one held down: that is known once the next one comes, or doesn't.
-    Open,
+    /// So many taps, or the same one held down: that is known once more come, or don't.
+    Open(u8),
     /// The same one, held down.
     Held,
 }
@@ -69,8 +69,9 @@ impl Back {
         match self.was {
             _ if stood >= HELD_DOWN => Does::Goes,
             Was::Step if TAPS.contains(&gap) => Does::Goes,
-            Was::Open | Was::Held if stood <= AGAIN => Does::Is(Was::Held),
-            _ => Does::Is(Was::Open),
+            Was::Open(n) if stood <= AGAIN && n + 1 < HELD => Does::Is(Was::Open(n + 1)),
+            Was::Open(_) | Was::Held if stood <= AGAIN => Does::Is(Was::Held),
+            _ => Does::Is(Was::Open(1)),
         }
     }
 }
@@ -120,20 +121,25 @@ impl App {
         }
     }
 
-    /// The tap that waits to be told from a held key goes now. Whether there was one.
+    /// The taps that wait to be told from a held key go now. Whether there was one.
     pub(in crate::fleet::view) fn left_waiting_goes(&mut self, now: Instant) -> bool {
         let back = self.lists.page.as_ref().and_then(|p| p.back);
-        let Some(back) = back.filter(|b| b.was == Was::Open) else {
+        let Some((back, Was::Open(taps))) = back.map(|b| (b, b.was)) else {
             return false;
         };
-        if self.left_is_for_text() {
-            self.page().back = None;
-            return false;
+        for _ in 0..taps {
+            // What one led to may be text, or the sessions, where it does nothing.
+            if !self.on_page() || self.left_is_for_text() {
+                break;
+            }
+            self.left_goes(back.at, now);
         }
-        self.left_goes(back.at, now);
-        if let Some(Back { shown, .. }) = self.lists.page.as_mut().and_then(|p| p.back.as_mut()) {
+        if let Some(p) = &mut self.lists.page {
             // For the next one it counts from when it came.
-            *shown = back.shown;
+            p.back = Some(Back {
+                was: Was::Step,
+                ..back
+            });
         }
         true
     }
@@ -148,7 +154,7 @@ impl App {
         let back = self.lists.page.as_ref()?.back?;
         // Just past it, as one that comes at the very end is the same still.
         let most = AGAIN + Duration::from_millis(1);
-        (back.was == Was::Open).then(|| most.saturating_sub(back.stood(now)))
+        matches!(back.was, Was::Open(_)).then(|| most.saturating_sub(back.stood(now)))
     }
 
     /// A `←` led out of a session to this page.

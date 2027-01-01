@@ -153,6 +153,7 @@ fn held_down_at_the_repeat_settings_of_keyboards_it_is_one_step() {
         (500, 30),
         (600, 40),
         (200, 20),
+        (150, 30),
     ] {
         for late in [0, 15] {
             let mut p = Page_::open(&day(), (120, 60));
@@ -187,10 +188,10 @@ fn a_second_tap_is_not_late() {
     for (gap, late) in [
         (60, 0),
         (100, 0),
-        (149, 0),
-        (150, 120),
-        (300, 120),
-        (600, 120),
+        (119, 0),
+        (120, 125),
+        (300, 125),
+        (600, 125),
         (701, 0),
     ] {
         let mut p = Page_::open(&day(), (120, 60));
@@ -233,6 +234,55 @@ fn a_tap_that_waited_is_not_lost_to_the_next() {
         p.app.left_due(p.now);
         assert!(!p.app.on_page(), "{gap}");
     }
+}
+
+/// Two taps are two steps also where the first has to wait, and with a third after them.
+#[test]
+fn fast_taps_are_not_taken_for_a_held_key() {
+    for gap in (0..400).step_by(10) {
+        let mut p = Page_::open(&day(), (120, 60));
+        p.returns(&End::Returned);
+        assert_eq!(
+            steps(&mut p, [150, 150 + gap]),
+            2,
+            "out of a session, {gap}"
+        );
+        // The same, after the key was held there.
+        let mut p = Page_::open(&day(), (120, 60));
+        p.returns(&End::Returned);
+        let mut all = held(375, 30, 0).split_off(1);
+        let last = *all.last().unwrap();
+        all.extend([last + 180, last + 180 + gap]);
+        assert_eq!(steps(&mut p, all), 2, "after it was held, {gap}");
+    }
+    for first in (80..320).step_by(20) {
+        for second in (80..320).step_by(20) {
+            let mut p = Page_::open(&day(), (120, 60));
+            let all = [0, first, first + second];
+            assert_eq!(steps(&mut p, all), 2, "{first} {second}");
+        }
+    }
+}
+
+/// The first `←` is read late, by a view that was busy: what is left of the delay is no tap's.
+#[test]
+fn held_down_in_a_busy_view_it_is_one_step() {
+    for busy in [0, 30, 60, 100] {
+        let mut p = Page_::open(&day(), (120, 60));
+        let all = held(225, 30, 0).into_iter().map(|t| t.max(busy) - busy);
+        assert_eq!(steps(&mut p, all), 1, "{busy}");
+    }
+}
+
+/// The session it would go back to, over a clicked link, is gone: it led here all the same.
+#[test]
+fn held_down_out_of_a_linked_session_it_stays_too() {
+    let mut p = Page_::open(&day(), (120, 60));
+    let s = p.app.snap.sessions[0].clone();
+    p.app.follow(&s, &End::Returned, vec!["gone".into()]);
+    assert_eq!(p.app.open_linked(p.now), Action::None);
+    p.app.page_shown(p.now);
+    assert_eq!(steps(&mut p, held(375, 30, 0).split_off(1)), 0);
 }
 
 /// Another key doesn't overtake a tap that waits: it is for what that leads to.
