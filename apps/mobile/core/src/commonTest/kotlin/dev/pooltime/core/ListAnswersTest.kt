@@ -122,6 +122,25 @@ class ListAnswersTest {
         assertEquals(listOf("Q1"), f.list("blog").questions.map { it.question.id })
     }
 
+    /** Answered without a connection, and the question was taken back before it arrived. */
+    @Test
+    fun wordsForAQuestionThatIsGoneAreInTheAssistantsField() = runTest {
+        val f = Fleet(this)
+        f.link(Link.Reconnecting(null))
+        f.answers.type("shop", "", "one more thing")
+        f.answers.type("shop", "Q1", "only the brass one")
+        assertTrue(f.answers.say("shop", f.q("shop", "Q1"), "only the brass one"))
+        f.answers.sendNow()
+        f.open.getValue("shop") -= "Q1"
+        f.rev["shop"] = 2
+        f.refuses = 400 to "Q1 was taken back"
+        f.link(Link.Live)
+        runCurrent()
+        assertNull(f.answers.state.value.of("shop", "Q1"))
+        assertEquals("one more thing\nonly the brass one", f.answers.typed("shop"))
+        assertEquals("", f.answers.typed("shop", "Q1"))
+    }
+
     @Test
     fun takenBackNothingGoes() = runTest {
         val f = Fleet(this)

@@ -268,7 +268,13 @@ class ListAnswers(
         if (!s.loaded || (s.error != null && s.old.isEmpty())) return
         val lists = s.lists.associateBy { it.id }
         change { all ->
-            all.copy(given = all.given.filter { g ->
+            // Their own words to a question that is gone: they stand in the assistant's field, like those typed for one that goes while it is open.
+            val left = all.given.filter { it.step == GivenStep.Failed && it.words != null && it.list !in s.old && lists[it.list]?.question(it.question) == null && it.list in lists }
+            val typed = left.fold(all.typed) { t, g ->
+                val at = "${g.list}/"
+                t - "${g.list}/${g.question}" + (at to listOfNotNull(t[at]?.ifBlank { null }, g.words).joinToString("\n"))
+            }
+            all.copy(typed = typed, given = all.given.filter { g ->
                 if (g.list in s.old) return@filter true
                 val list = lists[g.list]
                 when (g.step) {
