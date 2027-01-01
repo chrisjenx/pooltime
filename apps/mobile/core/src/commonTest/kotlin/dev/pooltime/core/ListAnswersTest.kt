@@ -264,8 +264,9 @@ class ListAnswersTest {
         assertEquals("", f.answers.typed("blog"))
         val told = f.answers.state.value.told.single()
         assertEquals("too long", told.why)
+        f.answers.type("blog", "", "And the price")
         f.answers.untell(told)
-        assertEquals("Write about the cart", f.answers.typed("blog"))
+        assertEquals("And the price\nWrite about the cart", f.answers.typed("blog"))
     }
 
     @Test

@@ -110,6 +110,56 @@ pub fn forget_worktree(config_dir: &Path, job_id: &str) -> Result<()> {
     .map(drop)
 }
 
+/// Make a job that has no process able to start again when the folder Claude Code recorded for it is
+/// gone: Claude Code refuses that, though the conversation is whole. A removed worktree
+/// (`<project>/.claude/worktrees/<name>`, which a moved session is recorded in, and removes once its
+/// work is done) gives way to the project's folder: that is recorded, and returned. Any other folder
+/// is an error that says what to do. `None`: nothing stands in the way, as far as can be told.
+pub fn leave_gone_folder(config_dir: &Path, job_id: &str) -> Result<Option<PathBuf>> {
+    let recorded = super::state::read(config_dir, job_id).and_then(|s| s.cwd);
+    let Some(cwd) = recorded.filter(|c| is_gone(Path::new(c))) else {
+        return Ok(None);
+    };
+    let Some(project) = project_left(&cwd) else {
+        bail!(
+            "its folder is gone. Make it again on the session's machine, then open it: mkdir -p {}",
+            crate::util::shell_quote(&cwd)
+        );
+    };
+    patch_state_if(config_dir, job_id, |obj| {
+        if obj.get("cwd").and_then(Value::as_str) != Some(cwd.as_str()) {
+            return false;
+        }
+        for key in ["cwd", "originCwd"] {
+            let at = obj.get(key).and_then(Value::as_str);
+            if at.is_some_and(|at| is_gone(Path::new(at))) {
+                obj.insert(key.into(), Value::String(project.to_owned()));
+            }
+        }
+        true
+    })?;
+    Ok(Some(project.into()))
+}
+
+/// Whether nothing is at `folder`. One that can't be looked at (no permission) is not known gone.
+pub(crate) fn is_gone(folder: &Path) -> bool {
+    folder.is_absolute()
+        && std::fs::metadata(folder).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The nearest folder still there that the worktree `cwd` is (in) was made in: a worktree can itself
+/// be in another's folder.
+fn project_left(cwd: &str) -> Option<&str> {
+    let mut at = cwd;
+    while let Some((project, _)) = at.rsplit_once("/.claude/worktrees/") {
+        if Path::new(project).is_dir() {
+            return Some(project);
+        }
+        at = project;
+    }
+    None
+}
+
 /// Give the session the colour `/color NAME` would (`color` in `state.json`, which the agent
 /// view tints the name with and the session's prompt bar uses), unless it already has one: a
 /// colour the user picked is never replaced. Whether it was written.
@@ -437,5 +487,67 @@ mod tests {
         // Nothing to forget: not written.
         forget_worktree(dir.path(), "abc").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
+    }
+
+    #[test]
+    fn a_job_whose_folder_is_gone_goes_to_its_project_or_says_what_to_do() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_str().unwrap();
+        std::fs::create_dir_all(tmp.path().join("app/.claude/worktrees/kept")).unwrap();
+        let app = format!("{root}/app");
+        // The recorded folder; where the job goes: `None` left alone, `Some(None)` can't be told.
+        let cases = [
+            (app.clone(), None),
+            (format!("{app}/.claude/worktrees/kept"), None),
+            (
+                format!("{app}/.claude/worktrees/gone"),
+                Some(Some(app.clone())),
+            ),
+            (
+                format!("{app}/.claude/worktrees/gone/web"),
+                Some(Some(app.clone())),
+            ),
+            (
+                format!("{app}/.claude/worktrees/kept/.claude/worktrees/gone"),
+                Some(Some(format!("{app}/.claude/worktrees/kept"))),
+            ),
+            (
+                format!("{app}/.claude/worktrees/gone/.claude/worktrees/x"),
+                Some(Some(app.clone())),
+            ),
+            (format!("{root}/no such/.claude/worktrees/x"), Some(None)),
+            (format!("{root}/gone wt"), Some(None)),
+        ];
+        for (cwd, want) in cases {
+            for origin in [None, Some(&cwd), Some(&app)] {
+                let mut job = serde_json::json!({"cwd": cwd, "name": "fix", "futureField": 1});
+                if let Some(o) = origin {
+                    job["originCwd"] = Value::String(o.clone());
+                }
+                let dir = config_with_state(&job.to_string());
+                let got = leave_gone_folder(dir.path(), "abc");
+                match &want {
+                    None => assert_eq!(got.unwrap(), None, "{cwd}"),
+                    Some(Some(to)) => {
+                        assert_eq!(got.unwrap(), Some(to.into()), "{cwd}");
+                        job["cwd"] = Value::String(to.clone());
+                        if origin == Some(&cwd) {
+                            job["originCwd"] = Value::String(to.clone());
+                        }
+                    }
+                    Some(None) => {
+                        let why = got.unwrap_err().to_string();
+                        assert!(why.starts_with("its folder is gone. "), "{why}");
+                        assert!(why.ends_with(&format!("mkdir -p '{cwd}'")), "{why}");
+                    }
+                }
+                assert_eq!(state(dir.path()), job, "{cwd}");
+            }
+        }
+        // No such job, or one that can't be read: Claude Code's to say.
+        let none = tempfile::tempdir().unwrap();
+        assert_eq!(leave_gone_folder(none.path(), "abc").unwrap(), None);
+        let odd = config_with_state("[]");
+        assert_eq!(leave_gone_folder(odd.path(), "abc").unwrap(), None);
     }
 }

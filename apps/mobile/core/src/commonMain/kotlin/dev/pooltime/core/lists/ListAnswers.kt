@@ -67,7 +67,7 @@ data class Given(
 
 /** Something said to an assistant that hasn't arrived. */
 @Serializable
-data class Told(val list: String, val text: String, val id: String, /** Why it was refused. */ val why: String? = null)
+data class Told(val list: String, val text: String, val id: String, /** Why it was refused. */ val why: String? = null, /** The request it is about (`R12`). */ val about: String? = null)
 
 @Serializable
 data class OnLists(
@@ -182,10 +182,10 @@ class ListAnswers(
         s.copy(typed = if (words.isEmpty()) s.typed - "$list/$question" else s.typed + ("$list/$question" to words))
     }
 
-    /** Say [text] to the assistant of [list]. */
-    fun tell(list: String, text: String): Boolean {
+    /** Say [text] to the assistant of [list], perhaps [about] one of its requests. */
+    fun tell(list: String, text: String, about: String? = null): Boolean {
         val said = text.trim().ifEmpty { return false }
-        change { s -> s.copy(told = s.told + Told(list, said, Uuid.random().toString()), typed = s.typed - "$list/") }
+        change { s -> s.copy(told = s.told + Told(list, said, Uuid.random().toString(), about = about), typed = s.typed - "$list/") }
         go()
         return true
     }
@@ -196,12 +196,12 @@ class ListAnswers(
         go()
     }
 
-    /** What was refused isn't to be said any more: its words are in the field again when that is empty. */
+    /** What was refused isn't to be said any more: its words are in the field again, after what is there. */
     fun untell(told: Told) = change { s ->
         // One that may be on its way could arrive all the same.
         if (s.told.none { it.id == told.id && it.why != null }) return@change s
         val at = "${told.list}/"
-        s.copy(told = s.told.filterNot { it.id == told.id }, typed = if (s.typed[at].isNullOrBlank()) s.typed + (at to told.text) else s.typed)
+        s.copy(told = s.told.filterNot { it.id == told.id }, typed = s.typed + (at to listOfNotNull(s.typed[at]?.ifBlank { null }, told.text).joinToString("\n")))
     }
 
     /** Send all that waits, one after the other; what failed before is tried again at once. */
@@ -239,7 +239,7 @@ class ListAnswers(
     }) { why -> change { s -> s.copy(given = s.given.map { if (it == g) g.copy(step = GivenStep.Failed, why = why) else it }) } }
 
     private suspend fun send(to: FleetApi, t: Told): Boolean = attempt({
-        to.tellAssistant(t.list, t.text, t.id)
+        to.tellAssistant(t.list, t.text, t.id, t.about)
         change { it.copy(told = it.told - t) }
     }) { why -> change { s -> s.copy(told = s.told.map { if (it.id == t.id) it.copy(why = why) else it }) } }
 
@@ -292,7 +292,7 @@ class ListAnswers(
 
         /** For what can't be undone. */
         const val HOLD_FOR_GOOD_MS = 10_000L
-        const val CHANGED = "the question has changed: look at it again"
+        const val CHANGED = "the question has changed meanwhile"
         private val AGAIN_MS = listOf(1_000L, 3_000L, 10_000L, 30_000L)
     }
 }

@@ -1,5 +1,6 @@
 package dev.pooltime.core.sessions
 
+import dev.pooltime.core.lists.Assistant
 import dev.pooltime.core.board.boardAsks
 import dev.pooltime.core.board.boardLine
 import dev.pooltime.core.proto.Activity
@@ -194,7 +195,9 @@ data class Counts(
     val news: Int = 0,
 )
 
-fun counts(snap: Snapshot): Counts {
+/** [assistants] count as waiting for what is on their lists; where one's session isn't there, for that alone. */
+fun counts(snap: Snapshot, assistants: List<Assistant> = emptyList()): Counts {
+    val at = assistants.associateBy { it.id }
     var b = 0
     var w = 0
     var c = 0
@@ -202,11 +205,11 @@ fun counts(snap: Snapshot): Counts {
     var sc = 0
     var auto = 0
     for (s in snap.sessions) {
-        if (groupOf(s) == Group.Automated) {
+        if (groupOf(s) == Group.Automated && s.sessionId !in at) {
             auto++
             continue
         }
-        when (stateGroup(s)) {
+        when (at[s.sessionId]?.let { if (it.waits) Group.NeedsInput else workGroup(s) } ?: stateGroup(s)) {
             Group.NeedsInput -> b++
             Group.Working, Group.Pinned -> w++
             Group.Idle -> i++
@@ -216,6 +219,8 @@ fun counts(snap: Snapshot): Counts {
             Group.Automated, Group.Offline -> {}
         }
     }
+    val here = snap.sessions.mapTo(HashSet()) { it.sessionId }
+    b += assistants.count { it.asks.isNotEmpty() && it.id !in here }
     return Counts(b, w, c, i, sc, auto, news = (snap.sessions + snap.offlineSessions).count { it.automated == null && it.news?.seen == false })
 }
 

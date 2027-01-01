@@ -4,7 +4,7 @@
 
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use tokio_tungstenite::WebSocketStream;
 use super::frame::{plain_session_id, plain_term, plain_word, Control};
 use super::pty;
 use crate::fleet::agent::profiles::ProfileSet;
-use crate::fleet::claude::ClaudeCli;
+use crate::fleet::claude::{jobfiles, ClaudeCli};
 use crate::fleet::tunnel::client::{Dialer, Ws};
 
 /// Attach streams open at once on one agent: the server's per-machine limit.
@@ -258,7 +258,19 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
         &info.job_id,
     ]);
     refuse_moving(&[&info.session_id, &info.job_id])?;
-    let mut cmd = attach_command(&p.cli, &info.job_id, Path::new(&info.cwd), &start.view);
+    let mut cwd = PathBuf::from(&info.cwd);
+    // Asleep: Claude Code starts it again only in a folder that is there.
+    if info.pid.is_none() {
+        let (dir, job) = (p.cli.resolved_config_dir(), info.job_id.clone());
+        let left = tokio::task::spawn_blocking(move || jobfiles::leave_gone_folder(&dir, &job));
+        if let Some(project) = left.await.context("looking for its folder")?? {
+            tracing::info!(job = %info.job_id, "its worktree is gone; it opens in its project's folder");
+            cwd = project;
+        }
+        // A move may have begun meanwhile.
+        refuse_moving(&[&start.session, &session, &info.session_id, &info.job_id])?;
+    }
+    let mut cmd = attach_command(&p.cli, &info.job_id, &cwd, &start.view);
     let size = pty::winsize(start.cols, start.rows);
     // Every descriptor is made before the child is spawned: nothing after it can fail and
     // leave it running unguarded.
@@ -752,6 +764,53 @@ mod tests {
         assert!(open.is_ok(), "{:?}", open.err());
         assert_eq!(set.prompts().list(sid).len(), 1);
         assert_eq!(set.prompts().list("another").len(), 1);
+    }
+
+    /// Claude Code doesn't start a session again whose folder is gone: a removed worktree gives way
+    /// to its project, and any other folder is told of instead of trying.
+    #[tokio::test]
+    async fn a_session_whose_folder_is_gone_opens_in_its_project_or_says_why() {
+        let fp = FakeProfiles::new(&[".claude-a"]);
+        let app = fp.root().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let gone = app.join(".claude/worktrees/gone").display().to_string();
+        let lost = fp.root().join("lost").display().to_string();
+        let sid = |job: &str| format!("{job}-0000-0000-0000-000000000001");
+        let jobs = [("60e10001", &gone), ("60e10002", &lost)];
+        for (job, cwd) in jobs {
+            let dir = fp.dir(0).join("jobs").join(job);
+            std::fs::create_dir_all(&dir).unwrap();
+            let state = serde_json::json!({"sessionId": sid(job), "state": "done", "cwd": cwd});
+            std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+        }
+        let sids = jobs.map(|(job, _)| sid(job));
+        fp.sessions(
+            0,
+            &[("60e10001", &sids[0], &gone), ("60e10002", &sids[1], &lost)],
+        );
+        let set = fp.set();
+        let start = |session: &str| Start {
+            session: session.into(),
+            cols: 80,
+            rows: 24,
+            view: ViewTerm {
+                term: "xterm".into(),
+                ..ViewTerm::default()
+            },
+        };
+        let opened = spawn(&set, &start(&sids[0]))
+            .await
+            .map_err(|e| e.to_string());
+        let mut opened = opened.unwrap();
+        // What the fake answers doesn't matter, only that it ran to its end.
+        (&mut opened.exited).await.unwrap().unwrap();
+        let calls = std::fs::read_to_string(fp.root().join("calls.log")).unwrap();
+        let attached = format!("|{}|attach 60e10001", app.display());
+        assert!(calls.contains(&attached), "{calls}");
+        let why = spawn(&set, &start(&sids[1])).await.map(drop).unwrap_err();
+        assert!(why.to_string().starts_with("its folder is gone. "), "{why}");
+        let calls = std::fs::read_to_string(fp.root().join("calls.log")).unwrap();
+        assert!(!calls.contains("attach 60e10002"), "{calls}");
     }
 
     #[tokio::test]

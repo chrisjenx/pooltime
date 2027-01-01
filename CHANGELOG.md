@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.91.0](https://github.com/chrisjenx/pooltime/compare/v1.90.0...v1.91.0) (2027-01-01)
+
+
+### Features
+
+* **app:** your assistants' questions and how far everything is, without opening a chat ([#770](https://github.com/chrisjenx/pooltime/issues/770)) ([fe457a0](https://github.com/chrisjenx/pooltime/commit/fe457a0f307c1878fcf0cf833c2e76eb431e8217))
+* **app:** your own words are the last answer to a question, and the chat stays in reach while you type ([#768](https://github.com/chrisjenx/pooltime/issues/768)) ([71814eb](https://github.com/chrisjenx/pooltime/commit/71814ebbdde80098c4199a77e1b09a6016278051))
+* **view:** an assistant is found on top of the session list, and set up with one key ([#747](https://github.com/chrisjenx/pooltime/issues/747)) ([60af928](https://github.com/chrisjenx/pooltime/commit/60af928ffa3782d5da03df57700a1f2d07924601))
+
+
+### Bug Fixes
+
+* **app:** opening an assistant's session no longer crashes now and then ([#773](https://github.com/chrisjenx/pooltime/issues/773)) ([7730fbc](https://github.com/chrisjenx/pooltime/commit/7730fbc2ed74db592df71f8e97ea853a3c5bc312))
+* **view:** a question whose message was kept only as a summary has that summary ([#766](https://github.com/chrisjenx/pooltime/issues/766)) ([8e02c1e](https://github.com/chrisjenx/pooltime/commit/8e02c1e346e9ad86bf93e70bebfa6504f53c3684))
+
 ## [1.90.0](https://github.com/chrisjenx/pooltime/compare/v1.89.0...v1.90.0) (2027-01-01)
 
 

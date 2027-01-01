@@ -566,13 +566,13 @@ fun NewsBars(ui: BoardUi, actions: AnswerActions, modifier: Modifier = Modifier,
             val now = rememberNow(counting = true)
             Bar(modifier.testTag(HOLD_BAR), spoken = false) {
                 CircularProgressIndicator(
-                    progress = { ((a.at - now).toFloat() / BoardAnswers.HOLD_MS).coerceIn(0f, 1f) },
+                    progress = { ((a.at - now).toFloat() / held.holds).coerceIn(0f, 1f) },
                     modifier = Modifier.size(18.dp),
                     strokeWidth = 2.5.dp,
                     trackColor = Color.Transparent,
                 )
                 // Read out once, not each second.
-                BarText(standLine(held, ui.name, now).orEmpty(), spoken = "${quoted(a.label)} goes to ${goesTo(held, ui.name)} in ${BoardAnswers.HOLD_MS / 1000} seconds")
+                BarText(standLine(held, ui.name, now).orEmpty(), spoken = if (a.why != null) null else "${quoted(a.label)} goes to ${goesTo(held, ui.name)} in ${held.holds / 1000} seconds")
                 TextButton(onClick = actions.onUndo) { Text("Undo", maxLines = 1) }
             }
         }

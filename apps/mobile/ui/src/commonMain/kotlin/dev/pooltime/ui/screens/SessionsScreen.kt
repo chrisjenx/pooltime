@@ -1,5 +1,13 @@
 package dev.pooltime.ui.screens
 
+import dev.pooltime.ui.screens.board.rememberNow
+import dev.pooltime.core.vm.AssistantViewModel
+import dev.pooltime.core.lists.underWay
+import dev.pooltime.core.lists.questions
+import dev.pooltime.core.lists.ListAnswers
+import dev.pooltime.core.lists.Assistant
+import dev.pooltime.core.board.secondsLeft
+import dev.pooltime.core.board.quoted
 import dev.pooltime.core.machines.needLook
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -159,6 +167,8 @@ import org.koin.compose.viewmodel.koinViewModel
 fun SessionsScreen(
     selectedId: String? = null,
     onOpen: (FleetSession) -> Unit,
+    /** Answer what the assistants ask, one after the other. */
+    onAnswer: () -> Unit = {},
     onNew: () -> Unit,
     onSettings: () -> Unit,
     vm: SessionsViewModel = koinViewModel(),
@@ -227,6 +237,7 @@ fun SessionsScreen(
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
                 LinkBanner(ui.link, vm::reconnect)
+                HeldAnswer(vm, ui.assistants)
                 kept.values.filter { it.stuck }.takeIf { it.isNotEmpty() }?.let { notes ->
                     KeptBar(notes) { haptics.tap(); onOpen(dev.pooltime.core.proto.FleetSession(sessionId = it.session, name = it.name)) }
                 }
@@ -295,13 +306,13 @@ fun SessionsScreen(
                             vm::reconnect,
                         )
                     !ui.loaded -> CenteredMessage("Connecting…", loading = true)
-                    ui.sections.isEmpty() && ui.query.isNotEmpty() -> CenteredMessage("No matches", "Nothing matches “${ui.query}”.")
-                    ui.sections.isEmpty() ->
+                    ui.sections.isEmpty() && ui.assistants.isEmpty() && ui.query.isNotEmpty() -> CenteredMessage("No matches", "Nothing matches “${ui.query}”.")
+                    ui.sections.isEmpty() && ui.assistants.isEmpty() ->
                         CenteredMessage(
                             "No sessions yet",
                             "${ui.machinesOnline} of ${ui.machinesTotal} machines online. Start one with New session.",
                         )
-                    else -> SessionList(ui, kept, now, selectedId, onOpen, vm, bottomContentPadding(pad, Spacing.fabClearance))
+                    else -> SessionList(ui, kept, now, selectedId, onOpen, onAnswer, vm, bottomContentPadding(pad, Spacing.fabClearance))
                 }
             }
         }
@@ -511,7 +522,7 @@ private fun Counts(ui: SessionsUi, modifier: Modifier) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, selectedId: String?, onOpen: (FleetSession) -> Unit, vm: SessionsViewModel, contentPadding: PaddingValues) {
+private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, selectedId: String?, onOpen: (FleetSession) -> Unit, onAnswer: () -> Unit, vm: SessionsViewModel, contentPadding: PaddingValues) {
     // Push-to-screen latency: logged when the list composes a new snapshot.
     val shown = ui.updatedAt
     SideEffect { shown?.let { debugLog("composed snapshot of $it at ${nowMs()} (+${nowMs() - it} ms)") } }
@@ -523,10 +534,18 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
     val clear = remember(floats) { { listEnd - floats } }
     // News on a row listed here needs no banner over it.
     val reader = LocalNewsReader.current
-    val listed = remember(ui.sections, ui.collapsed) { ui.sections.filter { it.key !in ui.collapsed }.flatMapTo(HashSet()) { sec -> sec.sessions.map { it.sessionId } } }
+    val listed = remember(ui.sections, ui.assistants, ui.collapsed) {
+        ui.sections.filter { it.key !in ui.collapsed }.flatMapTo(HashSet()) { sec -> sec.sessions.map { it.sessionId } }.apply { if (ASSISTANTS_KEY !in ui.collapsed) ui.assistants.mapTo(this) { it.id } }
+    }
     DisposableEffect(reader, listed) {
         reader?.listed = listed
         onDispose { reader?.listed = emptySet() }
+    }
+    // The assistants are read after the sessions: their group comes in at the top, not out of sight over it.
+    val had = remember { BooleanArray(1) }
+    if (ui.assistants.isNotEmpty() != had[0]) {
+        had[0] = ui.assistants.isNotEmpty()
+        if (had[0] && !list.canScrollBackward) list.requestScrollToItem(0)
     }
     var touching by remember { mutableStateOf(false) }
     val interacting = touching || list.isScrollInProgress
@@ -546,6 +565,15 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
         },
         contentPadding = contentPadding,
     ) {
+        if (ui.assistants.isNotEmpty()) {
+            val folded = ASSISTANTS_KEY in ui.collapsed
+            item(key = ASSISTANTS_KEY) { AssistantsHeader(folded) { vm.toggle(ASSISTANTS_KEY) } }
+            if (!folded) {
+                val waiting = if (ui.query.isEmpty()) ui.assistants.sumOf { it.asks.size } else 0
+                if (waiting > 0) item(key = "answer") { AnswerButton(waiting, onAnswer) }
+                items(ui.assistants, key = { "a:${it.list.id}" }) { a -> AssistantRow(a, ui.offline[a.id], now, a.id == selectedId, kept[a.id], clear) { onOpen(a.session ?: FleetSession(sessionId = a.id, name = a.list.title)) } }
+            }
+        }
         for (sec in ui.sections) {
             val folded = sec.key in ui.collapsed
             item(key = "h:${sec.key}") {
@@ -593,6 +621,80 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
                 }
             }
         }
+    }
+}
+
+/** Test tags of the assistants' group: the button over them, and an assistant's row. */
+const val ANSWER_BUTTON = "assistants-answer"
+const val HELD_ANSWER = "assistants-held"
+fun assistantRowTag(list: String) = "assistant:$list"
+
+private const val ASSISTANTS_KEY = "h:assistants"
+
+@Composable
+private fun AssistantsHeader(folded: Boolean, onClick: () -> Unit) =
+    Row(Modifier.fillMaxWidth().combinedClickable(onClick = onClick).padding(start = 12.dp, end = 16.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(if (folded) Icons.AutoMirroredKeyboardArrowRight else Icons.Default.KeyboardArrowDown, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(4.dp))
+        Text("Assistants", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+    }
+
+/** To what all of them ask, one question after the other. */
+@Composable
+private fun AnswerButton(n: Int, onClick: () -> Unit) {
+    val color = LocalStatusColors.current.needsInput
+    androidx.compose.material3.Surface(
+        onClick = onClick, shape = MaterialTheme.shapes.large, color = color.copy(alpha = 0.14f), contentColor = color,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.edge, vertical = Spacing.xs).testTag(ANSWER_BUTTON),
+    ) {
+        Row(Modifier.heightIn(min = 48.dp).padding(horizontal = Spacing.l, vertical = Spacing.m), verticalAlignment = Alignment.CenterVertically) {
+            Text(AssistantViewModel.answer(n), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+            Icon(Icons.Default.KeyboardArrowRight, null, Modifier.size(22.dp))
+        }
+    }
+}
+
+/** An assistant: what it waits for, else what it has under way. */
+@Composable
+private fun AssistantRow(a: Assistant, offline: OfflineMark?, now: Long, selected: Boolean, kept: KeptNote?, clear: () -> Float, onOpen: () -> Unit) {
+    val s = a.session
+    val c = MaterialTheme.colorScheme
+    val needs = LocalStatusColors.current.needsInput
+    val line = with(LocalDensity.current) { MaterialTheme.typography.bodyLarge.lineHeight.toDp() }
+    val glyph = Modifier.padding(top = ((line - 12.dp) / 2).coerceAtLeast(0.dp))
+    Column(Modifier.testTag(assistantRowTag(a.list.id))) {
+        Row(
+            Modifier.fillMaxWidth().background(if (selected) LocalStatusColors.current.selected else androidx.compose.ui.graphics.Color.Transparent)
+                .then(if (s != null) Modifier.sessionColorBar(sessionColor(s)) else Modifier)
+                .combinedClickable(onClick = onOpen).padding(start = SessionColorBarWidth + 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
+        ) {
+            if (a.asks.isNotEmpty()) Box(glyph.size(12.dp).background(needs, androidx.compose.foundation.shape.CircleShape))
+            else if (s == null || offline != null) OfflineGlyph(glyph) else StateGlyph(s, glyph)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(a.list.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val own = s?.takeIf { a.stuck }?.let { it.needsYou?.what ?: summary(it) }?.ifBlank { null }
+                Text(
+                    if (a.asks.isNotEmpty()) questions(a.asks.size) else own ?: if (offline != null) "${offlineNote(offline, now)} · ${underWay(a.list)}" else underWay(a.list),
+                    style = MaterialTheme.typography.bodyMedium, color = if (a.waits) needs else c.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+                // What it last told its owner, until they have seen it.
+                s?.let { newsLine(it, ViewMode.State, away = offline != null) }?.takeIf { it.unseen }?.let { NewsText(s, it, clear) }
+                kept?.let { KeptLine(it) }
+            }
+        }
+        HorizontalDivider(Modifier.padding(start = 40.dp), color = c.outlineVariant.copy(alpha = 0.5f))
+    }
+}
+
+/** The answer given last, after which its questions were over: it can still be taken back. */
+@Composable
+private fun HeldAnswer(vm: SessionsViewModel, all: List<Assistant>) {
+    val given by vm.held.collectAsStateWithLifecycle()
+    val held = given ?: return
+    val now = rememberNow(counting = true)
+    dev.pooltime.ui.components.ActionBar(MaterialTheme.colorScheme.primary, Modifier.testTag(HELD_ANSWER), content = MaterialTheme.colorScheme.onSurface, actions = { TextButton(onClick = vm::undoAnswer) { Text("Undo", maxLines = 1) } }) {
+        Text("${quoted(held.label)} goes to ${all.firstOrNull { it.list.id == held.list }?.list?.title ?: "the assistant"} in ${secondsLeft(held.goes, now, ListAnswers.HOLD_FOR_GOOD_MS)} s", style = MaterialTheme.typography.bodyMedium)
     }
 }
 

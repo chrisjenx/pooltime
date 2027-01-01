@@ -11,10 +11,10 @@
 pub const ENV: &str = "POOLTIME_ATTACH_MARKS";
 const LEAD: &[u8] = b"\x1b_pooltime-attach;";
 const ST: &[u8] = b"\x1b\\";
-/// Longest text a mark carries; longer is cut.
-const TEXT_MAX: usize = 300;
+/// Longest text a mark carries; longer is cut. A reason can name a whole path, twice as long quoted.
+const TEXT_MAX: usize = 2500;
 /// A mark not closed within this many bytes is no mark: what was held back goes on as output.
-const MARK_MAX: usize = 1024;
+const MARK_MAX: usize = 4 * TEXT_MAX + 256;
 
 /// What the helper says.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,6 +238,16 @@ mod tests {
         newer.extend_from_slice(TOKEN.as_bytes());
         newer.extend_from_slice(b";ping\x1b\\x");
         assert_eq!(s.scan(&newer), vec![Piece::Data(b"x".to_vec())]);
+    }
+
+    /// The longest path there is, every character of it four bytes.
+    #[test]
+    fn a_reason_with_a_long_path_comes_whole() {
+        let fail = Mark::Fail {
+            message: format!("make it again: mkdir -p '/{}'", "𝄞".repeat(2000)),
+        };
+        let got = Scanner::new(TOKEN).scan(&encode(TOKEN, &fail));
+        assert_eq!(got, vec![Piece::Mark(fail)]);
     }
 
     #[test]

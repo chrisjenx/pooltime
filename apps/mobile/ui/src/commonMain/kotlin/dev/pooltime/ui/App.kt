@@ -1,5 +1,7 @@
 package dev.pooltime.ui
 
+import dev.pooltime.ui.screens.AssistantScreen
+import dev.pooltime.core.sessions.counts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -69,7 +71,6 @@ import dev.pooltime.core.chat.ChatRepository
 import dev.pooltime.core.drafts.DraftKeys
 import dev.pooltime.core.withShared
 import dev.pooltime.core.board.boardOf
-import dev.pooltime.core.board.waitingSessions
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.nav.NavState
 import dev.pooltime.core.nav.Route
@@ -283,15 +284,21 @@ private fun Main() {
 
     // The switcher's badge: how many sessions wait for you.
     val sessionsState by sessions.state.collectAsStateWithLifecycle()
-    val needsInput = remember(sessionsState.snapshot) { sessionsState.snapshot?.let(::waitingSessions) ?: 0 }
     // Sessions with a board have the whole window: their list and question stand side by side there.
     // One a snapshot doesn't have (its machine is away) stays as it was.
     val lastBoards = remember { arrayOf(emptySet<String>()) }
-    val boards = remember(sessionsState.snapshot) {
+    val assistants by koinInject<dev.pooltime.core.lists.Assistants>().state.collectAsStateWithLifecycle()
+    val lists = koinInject<dev.pooltime.core.lists.Lists>()
+    LifecycleStartEffect(lists) {
+        lists.watch(list = false)
+        onStopOrDispose { lists.unwatch(list = false) }
+    }
+    val boards = remember(sessionsState.snapshot, assistants) {
         val all = sessionsState.snapshot?.let { it.sessions + it.offlineSessions }.orEmpty()
         val ids = all.mapTo(HashSet()) { it.sessionId }
-        (lastBoards[0].filter { it !in ids } + all.filter { boardOf(it) != null }.map { it.sessionId }).toSet().also { lastBoards[0] = it }
+        (lastBoards[0].filter { it !in ids } + all.filter { boardOf(it) != null }.map { it.sessionId } + assistants.map { it.id }).toSet().also { lastBoards[0] = it }
     }
+    val needsInput = remember(sessionsState.snapshot, assistants) { sessionsState.snapshot?.let { counts(it, assistants).blocked } ?: 0 }
     fun select(t: Tab) {
         nav = nav.select(t)
     }
@@ -302,17 +309,24 @@ private fun Main() {
                 SessionsScreen(
                     selectedId = nav.openSessionId,
                     onOpen = { go(Route.Session(it.sessionId)) },
+                    onAnswer = { go(Route.Answers) },
                     onNew = { go(Route.NewSession) },
                     onSettings = { go(Route.Settings) },
                 )
             }
         }
         entry<Route.Session>(metadata = { r -> if (r.id in boards) emptyMap() else Panes.session }) { r ->
-            SessionDetailScreen(
-                r.id,
-                onBack = ::back,
-                onOpenFile = { machine, path, session -> go(Route.File(machine, path, session, over = if (session == r.id) "" else r.id)) },
-                onOpenPort = { machine, port -> go(Route.Browser(machine, r.id, port)) },
+            val onFile = { machine: String, path: String, session: String -> go(Route.File(machine, path, session, over = if (session == r.id) "" else r.id)) }
+            val onPort = { machine: String, port: Int -> go(Route.Browser(machine, r.id, port)) }
+            val onSession = { id: String -> nav = nav.openSessionFrom(id) }
+            if (assistants.any { it.goesBy(r.id) }) AssistantScreen(r.id, answering = false, ::back, onFile, onPort, onSession)
+            else SessionDetailScreen(r.id, ::back, onFile, onPort, onSession)
+        }
+        entry<Route.Answers> {
+            AssistantScreen(
+                "", answering = true, ::back,
+                onOpenFile = { machine, path, session -> go(Route.File(machine, path, session)) },
+                onOpenPort = { machine, port -> go(Route.Browser(machine, "", port)) },
                 onOpenSession = { nav = nav.openSessionFrom(it) },
             )
         }
