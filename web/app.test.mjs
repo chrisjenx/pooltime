@@ -51,6 +51,7 @@ class El extends Node {
   querySelectorAll(sel) { return this.all(sel); }
   querySelector(sel) { return this.all(sel)[0] ?? null; }
   focus() { this.doc.activeElement = this; } blur() { this.doc.activeElement = this.doc.body; }
+  scrollIntoView() { this.doc.shown = this; }
   setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }
   showModal() { this.open = true; } close() { this.open = false; this.fire('close'); }
   fire(what, more = {}) { for (const f of this.on[what] ?? []) f({ target: this, preventDefault() {}, ...more }); }
@@ -275,6 +276,64 @@ const tests = {
     await page.settle();
     assert.equal(page.byId('relogin-link').href, 'of-beta');
     assert.deepEqual(page.tabs.map((t) => t.closed), [true, false], 'its tab goes too');
+  },
+
+  async 'a time on another day has its date, also when it is only hours ago'() {
+    const at = (d, h) => new Date(2027, 0, d, h, 5);
+    const times = [at(1, 0), at(0, 22), new Date(2025, 10, 22, 8, 5)];
+    const pool = { [STATUS]: status({ now: at(1, 1).toISOString() }), 'GET /api/v1/requests': { requests: times.map((t, i) => request('r' + i, { time: t.toISOString() })) } };
+    const page = await open(pool, { hash: '#requests' });
+    const [today, yesterday, old] = page.view().all('tr.clickable').map((r) => r.all('td')[0].textContent);
+    assert.match(today, /^00:05$/);
+    assert.match(yesterday, /31.*22:05/);
+    assert.doesNotMatch(yesterday, /2026/);
+    assert.match(old, /2025/);
+  },
+
+  async 'an account that cannot be used shows no usage in any view'() {
+    const blocked = account('alpha', { status: 'billing', windows: [{ key: '7d', utilization: 0.3, reset: null }], seven_day_used: 0.3 });
+    for (const hash of ['', '#accounts']) {
+      const page = await open({ [STATUS]: status({ accounts: [blocked] }) }, { hash });
+      assert.doesNotMatch(page.text(), /30% used/, hash);
+    }
+  },
+
+  async 'what was not saved is not called saved'() {
+    const pool = { [STATUS]: status({ profiles: [{ id: 'work', settings_dir: '/x' }] }), 'POST /api/v1/profiles/disconnect': { ok: true, profiles: [{ id: 'work', outcome: 'gave_up' }] } };
+    const page = await open(pool, { hash: '#settings' });
+    await page.press(page.button('Disconnect'));
+    assert.match(page.text(), /Not changed: work/);
+    pool['POST /api/v1/profiles/disconnect'] = { ok: true, profiles: [{ id: 'work', outcome: 'written' }] };
+    await page.press(page.button('Disconnect'));
+    assert.match(page.text(), /Saved/);
+
+    const blocked = { [STATUS]: status({ accounts: [account('alpha', { status: 'billing' })] }), 'POST /api/v1/accounts/alpha/recheck': { ok: true, status: 'billing', poll: 'ok', refresh: null } };
+    const cards = await open(blocked, { hash: '#accounts' });
+    await cards.press(cards.button('Recheck billing'));
+    assert.match(cards.text(), /still a billing problem/);
+  },
+
+  async 'a load that failed does not say "Loading…" too'() {
+    const failed = { status: 500, message: 'no journal' };
+    for (const hash of ['#requests', '#events']) {
+      const page = await open({ [STATUS]: status(), 'GET /api/v1/requests': failed, 'GET /api/v1/timeline': failed }, { hash });
+      assert.match(page.text(), /no journal/);
+      assert.doesNotMatch(page.text(), /Loading/);
+    }
+  },
+
+  async 'one is one, and billions are billions'() {
+    const page = await open({ [STATUS]: status({ accounts: [account('alpha')], pool: { accounts: 1, available: 1 } }) });
+    assert.match(page.text(), /of 1 subscription used this week/);
+    assert.match(page.text(), /1 of 1 account ready/);
+    const totals = { requests: 1, tokens: 6565300000, input_tokens: 999000000, output_tokens: 1, cache_read: 1, cache_write: 1 };
+    const projects = await open({ [STATUS]: status(), 'GET /api/v1/analytics/projects': { range: '24h', totals, projects: [], sessions: [] } }, { hash: '#projects' });
+    assert.match(projects.text(), /6\.6B tokens \(999M in/);
+  },
+
+  async 'the tab of the view opened is scrolled to'() {
+    const page = await open({ [STATUS]: status() }, { hash: '#settings' });
+    assert.equal(page.doc.shown.dataset.view, 'settings');
   },
 };
 

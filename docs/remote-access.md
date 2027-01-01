@@ -579,7 +579,8 @@ pooltime unlock                           # on mini-1, or here once remote manag
 
 Something outside the fleet, such as a CI job that runs Claude Code, uses the pool with a **client
 key**: it buys inference and nothing else (no management, no fleet), has its own name and usage, and
-ends the moment it is removed.
+ends the moment it is removed. The client has to run Claude Code: a program that calls the Messages
+API by itself gets through the pool, but Anthropic refuses it.
 
 ```sh
 pooltime keys add ci-app | gh secret set POOLTIME_KEY --repo me/app   # the key goes only to the pipe
@@ -622,6 +623,9 @@ In GitHub Actions, with `anthropics/claude-code-action`:
   standalone `pooltime server run` takes the keys of the pool that shares its pooltime home only.
 - A client that gets `401` with "unknown or was removed" has a wrong or removed key. A rejected key
   belongs to no name, so it doesn't show in `keys list`.
+- A client that gets `429` with the header `x-pool-upstream-rejected: 1` has a good key, but
+  Anthropic refused the request itself, mostly because it doesn't come from Claude Code. It counts
+  as an error of the key; no account is short of quota, and trying again doesn't help.
 
 ### What a key uses
 
