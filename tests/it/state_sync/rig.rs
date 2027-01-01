@@ -89,7 +89,7 @@ impl Fleet {
                 };
                 let rows: Vec<&str> = s.rows.iter().map(|r| r.uuid.as_str()).collect();
                 let v = json!({"machine": s.machine, "at": at, "call": call, "n": n, "hook": hook,
-                               "rows": rows, "given": s.given, "away": s.away});
+                               "rows": rows, "texts": s.texts(), "given": s.given, "away": s.away});
                 (id, v)
             })
             .collect();
@@ -116,6 +116,8 @@ impl Fleet {
             "work" => w.work(&s),
             "stop" => w.stop(&s),
             "schedule" => drop(w.with(&s, |s| s.scheduled = on)),
+            "quiet" => w.state().quiet = on,
+            "stale_hook" => drop(w.with(&s, |s| s.stale_hook = on)),
             "says" => drop(w.with(&s, |s| s.says("Something new."))),
             "move" => {
                 let (to, gap) = (text("to"), ms("gap_ms"));

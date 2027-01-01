@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use pooltime::fleet::dialog::DialogAnswer;
 use pooltime::fleet::proto::{
-    capability, Activity, ActivityKind, Command, CommandResult, MachineReport, MoveStep, Moving,
-    PermissionPrompt, QueuedCommand, SessionInfo, SessionState, SessionStatus, ANSWERED_FIRST,
-    AT_PROMPT, MOVED_ON, NO_HOOK, PROTOCOL_VERSION, VERSION_HEADER,
+    capability, Activity, ActivityKind, Command, CommandResult, Load, MachineReport, MoveStep,
+    Moving, PermissionPrompt, QueuedCommand, SessionInfo, SessionState, SessionStatus,
+    ANSWERED_FIRST, AT_PROMPT, MOVED_ON, NO_HOOK, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use pooltime::fleet::server::auth::{JoinCode, Role};
 use pooltime::fleet::tls;
@@ -69,6 +69,8 @@ pub(crate) struct Session {
     pub scheduled: bool,
     /// Off every list for now (between the machines of a move).
     pub away: bool,
+    /// Its machine goes on reporting a hook for a question that is over.
+    pub stale_hook: bool,
 }
 
 #[derive(Default)]
@@ -81,6 +83,9 @@ pub(crate) struct State {
     /// Which conversations each machine was asked to follow, and up to where it told of them.
     watched: BTreeMap<(String, String), usize>,
     calls: u64,
+    reports: u64,
+    /// Its machines' load stays the same, so nothing but the sessions changes the list.
+    pub quiet: bool,
 }
 
 pub(crate) struct World {
@@ -103,6 +108,18 @@ pub(crate) fn question(i: usize) -> String {
 }
 
 impl Session {
+    /// What was said in it, as a screen shows it.
+    pub(crate) fn texts(&self) -> Vec<&str> {
+        let blocks = self.rows.iter().flat_map(|r| &r.blocks);
+        blocks
+            .filter_map(|b| match b {
+                Block::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .filter(|t| !t.starts_with("[Request interrupted"))
+            .collect()
+    }
+
     fn row(&mut self, role: &str, blocks: Vec<Block>, queued: bool) {
         let n = self.rows.len() as u64;
         self.rows.push(TranscriptEntry {
@@ -255,6 +272,9 @@ impl Session {
                 s.prompt_hooks = vec![id.clone()];
             }
         }
+        if self.stale_hook {
+            (s.dialog_hook).get_or_insert_with(|| "toolu_over".into());
+        }
         s
     }
 }
@@ -296,6 +316,7 @@ impl World {
             given: Vec::new(),
             scheduled: false,
             away: false,
+            stale_hook: false,
         };
         s.hears("Do the task", false);
         s.says("On it.");
@@ -316,7 +337,16 @@ impl World {
         format!("{what}{}", s.calls)
     }
 
-    pub(crate) fn ask(&self, id: &str, n: usize, hook: bool, written: bool) -> String {
+    /// It works or is done: it can ask something, one thing at a time.
+    fn free(&self, id: &str) -> bool {
+        let st = self.state();
+        (st.sessions.get(id)).is_some_and(|s| matches!(s.at, At::Working | At::Done) && !s.away)
+    }
+
+    pub(crate) fn ask(&self, id: &str, n: usize, hook: bool, written: bool) -> Option<String> {
+        if !self.free(id) {
+            return None;
+        }
         let call = self.call_id(if written { "toolu_" } else { "unwritten:" });
         self.with(id, |s| {
             if written {
@@ -329,10 +359,13 @@ impl World {
                 written,
             };
         });
-        call
+        Some(call)
     }
 
-    pub(crate) fn plan(&self, id: &str) -> String {
+    pub(crate) fn plan(&self, id: &str) -> Option<String> {
+        if !self.free(id) {
+            return None;
+        }
         let call = self.call_id("toolu_plan");
         self.with(id, |s| {
             let block = Block::ToolUse {
@@ -344,13 +377,16 @@ impl World {
             s.row("assistant", vec![block], false);
             s.at = At::Plan { id: call.clone() };
         });
-        call
+        Some(call)
     }
 
-    pub(crate) fn prompt(&self, id: &str) -> String {
+    pub(crate) fn prompt(&self, id: &str) -> Option<String> {
+        if !self.free(id) {
+            return None;
+        }
         let call = self.call_id("prompt");
         self.with(id, |s| s.at = At::Prompt { id: call.clone() });
-        call
+        Some(call)
     }
 
     /// What it stands at is answered in the session itself.
@@ -395,7 +431,12 @@ impl World {
     }
 
     pub(crate) fn stop(&self, id: &str) {
-        self.with(id, |s| s.at = At::Stopped);
+        self.with(id, |s| {
+            if !matches!(s.at, At::Working | At::Done | At::Stopped) {
+                s.over("It was stopped.", true);
+            }
+            s.at = At::Stopped;
+        });
     }
 
     /// Take the session to `to`, as a move does: its row says so, it is gone for a moment, and is back
@@ -433,7 +474,8 @@ impl World {
     }
 
     fn report(&self, machine: &str) -> MachineReport {
-        let s = self.state();
+        let mut s = self.state();
+        s.reports += u64::from(!s.quiet);
         let caps = [
             capability::REPLY,
             capability::REPLY_ONCE,
@@ -451,6 +493,10 @@ impl World {
         MachineReport {
             protocol: PROTOCOL_VERSION,
             machine: machine.into(),
+            load: Load {
+                load1: Some(s.reports as f64),
+                ..Default::default()
+            },
             capabilities: caps.iter().map(|c| c.to_string()).collect(),
             sessions: s
                 .sessions
