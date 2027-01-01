@@ -5,7 +5,8 @@ name: Leak check
 #   rules plus `.gitleaks.toml` (pooltime keys, allowlisted test fixtures).
 # - leak check: the lines a PR adds, checked by `scripts/check-private-info.sh` for private
 #   addresses, home paths, emails, MAC addresses, JWTs, random-looking strings and the owner's
-#   private terms (the `PRIVATE_TERMS` secret, one term per line). Run it locally with
+#   private terms (the `PRIVATE_TERMS` secret, one term per line), and who the PR's commits are by:
+#   GitHub's addresses and the project's only, no made-up one. Run it locally with
 #   `scripts/check-private-info.sh --staged`.
 on:
   push:
@@ -71,6 +72,10 @@ jobs:
           # Secrets reach pushes and same-repository PRs, so a missing PRIVATE_TERMS fails there.
           # Fork and Dependabot PRs get no secrets: they warn and run the generic checks only.
           REQUIRE_TERMS: ${{ github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
+          # Not for forks, whose authors publish their own address, nor for main, where the squash of
+          # such a PR has that address too. A variable, not a flag: this workflow also runs with the
+          # script of older branches, which don't know it.
+          CHECK_AUTHORS: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             BASE="$HEAD~1"

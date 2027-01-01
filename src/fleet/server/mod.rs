@@ -1616,8 +1616,14 @@ pub struct Hosted {
     pool: Arc<std::sync::OnceLock<Pool>>,
     /// Set to true by [`Hosted::linger`]: requests still being served end.
     ended: Arc<watch::Sender<bool>>,
-    /// Set to true by [`Hosted::end_waits`].
+    /// Set to true by [`Hosted::hand_over`].
     waits: Waits,
+    /// Set to true by [`Hosted::hand_over`], after `waits`.
+    follows: Follows,
+    /// Set to true by [`Hosted::leave`].
+    leaving: Arc<watch::Sender<bool>>,
+    /// Done once [`Hosted::hand_over`] has.
+    handed_over: Arc<tokio::sync::OnceCell<()>>,
 }
 
 /// On every request, for those that only wait for news: each holds a receiver, which turns true
@@ -1630,6 +1636,45 @@ impl Waits {
         self.0.subscribe()
     }
 }
+
+/// On every request, for the streams a client follows for as long as it likes (the list, a
+/// conversation).
+#[derive(Clone)]
+pub(super) struct Follows(Arc<watch::Sender<bool>>);
+
+impl Follows {
+    /// Resolves when the stream of a request with `follows` is to end, so that its client opens
+    /// it again on a newer generation: each at its own time within [`HAND_OVER_SPREAD`], so they
+    /// don't all arrive there at once. Call it while handling the request, and hold it for as long
+    /// as the stream lasts.
+    pub(super) fn ending(
+        follows: Option<axum::Extension<Follows>>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let ended = follows.map(|axum::Extension(f)| f.0.subscribe());
+        async move {
+            if let Some(mut ended) = ended {
+                let told = ended.wait_for(|e| *e).await.is_ok();
+                if told {
+                    let spread = HAND_OVER_SPREAD.as_millis() as u64;
+                    tokio::time::sleep(Duration::from_millis(rand::random_range(0..spread))).await;
+                    return;
+                }
+            }
+            std::future::pending().await
+        }
+    }
+}
+
+/// How long after the agents' polls were answered the followed streams end: time for each machine
+/// to report to the newer server. A client that got there sooner would be told its machines are
+/// offline, or that a session it has open is unknown.
+const HAND_OVER_SETTLE: Duration = Duration::from_secs(5);
+
+/// The time over which the followed streams then end.
+const HAND_OVER_SPREAD: Duration = Duration::from_secs(2);
+
+/// How long a process that is exiting still waits for the newer generation's fleet server.
+const LEAVE_WAIT: Duration = Duration::from_secs(5);
 
 impl Hosted {
     /// Open `fleet.db` and the certificate under `fleet_dir` (made on first use).
@@ -1697,6 +1742,9 @@ impl Hosted {
             pool: Arc::default(),
             ended: Arc::new(watch::channel(false).0),
             waits: Waits(Arc::new(watch::channel(false).0)),
+            follows: Follows(Arc::new(watch::channel(false).0)),
+            leaving: Arc::new(watch::channel(false).0),
+            handed_over: Arc::default(),
         })
     }
 
@@ -1752,11 +1800,26 @@ impl Hosted {
         &self.settings.pairings
     }
 
-    /// Before this process exits for a newer generation: answer the command polls that wait here,
-    /// which the exit would cut (a proxy in front makes that a 500). Only once the newer
-    /// generation listens, or the agents' next polls would find nobody: for at most `max`.
-    pub async fn end_waits(&self, max: Duration) {
-        if self.waits.0.receiver_count() == 0 {
+    /// After [`Hosted::run`]'s task was dropped for a newer generation: send what this one still
+    /// holds to that. It hears from no machine any more, while its process may stay for minutes
+    /// (requests of the pool still being answered). Only once the newer generation listens, or
+    /// the clients would find nobody: then the agents' waiting command polls are answered, and
+    /// [`HAND_OVER_SETTLE`] later the list and conversation streams end. Runs once; whoever
+    /// calls meanwhile waits for it.
+    pub async fn hand_over(&self) {
+        self.handed_over.get_or_init(|| self.send_on()).await;
+    }
+
+    /// [`Hosted::hand_over`], by a process about to exit (which would cut those polls: a proxy in
+    /// front makes that a 500): it waits [`LEAVE_WAIT`] at most for the newer generation.
+    pub async fn leave(&self) {
+        self.leaving.send_replace(true);
+        self.hand_over().await;
+    }
+
+    async fn send_on(&self) {
+        let (waits, follows) = (&self.waits.0, &self.follows.0);
+        if waits.receiver_count() == 0 && follows.receiver_count() == 0 {
             return;
         }
         let mut at = self.addr;
@@ -1766,19 +1829,25 @@ impl Hosted {
                 SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
             });
         }
-        let _ = tokio::time::timeout(max, async {
-            while tokio::net::TcpStream::connect(at).await.is_err() {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await;
-        self.waits.0.send_replace(true);
-        let _ = tokio::time::timeout(Duration::from_secs(1), async {
-            while self.waits.0.receiver_count() > 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
+        let mut leaving = self.leaving.subscribe();
+        tokio::select! {
+            () = async {
+                while tokio::net::TcpStream::connect(at).await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            } => {}
+            () = async {
+                let _ = leaving.wait_for(|l| *l).await;
+                tokio::time::sleep(LEAVE_WAIT).await;
+            } => {}
+        }
+        waits.send_replace(true);
+        dropped(waits, Duration::from_secs(1)).await;
+        if follows.receiver_count() > 0 {
+            tokio::time::sleep(HAND_OVER_SETTLE).await;
+            follows.send_replace(true);
+            dropped(follows, HAND_OVER_SPREAD + Duration::from_secs(1)).await;
+        }
         // The answers are made; let them leave.
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -1849,7 +1918,9 @@ impl Hosted {
         if let Some(p) = &state.settings.local_pool {
             tokio::spawn(p.clone().watch());
         }
-        let router = router(state).layer(axum::Extension(self.waits));
+        let router = router(state)
+            .layer(axum::Extension(self.waits))
+            .layer(axum::Extension(self.follows));
         serve_until_ended(listener, self.tls, router, self.ended.subscribe()).await
     }
 
@@ -1874,6 +1945,16 @@ impl Hosted {
             tracing::warn!(error = %e, "fleet server stopped");
         }
     }
+}
+
+/// Wait, at most `max`, until nobody holds a receiver of `news` any more.
+async fn dropped(news: &watch::Sender<bool>, max: Duration) {
+    let _ = tokio::time::timeout(max, async {
+        while news.receiver_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
 }
 
 /// Set on every accepted socket: terminal keystrokes and their echo are tiny frames that Nagle's
@@ -2167,7 +2248,7 @@ mod tests {
         let _ = serving.await;
         let ending = {
             let hosted = hosted.clone();
-            tokio::spawn(async move { hosted.end_waits(Duration::from_secs(60)).await })
+            tokio::spawn(async move { hosted.hand_over().await })
         };
         let early = tokio::time::timeout(Duration::from_millis(500), poll.as_mut()).await;
         assert!(early.is_err(), "its next poll would be refused");

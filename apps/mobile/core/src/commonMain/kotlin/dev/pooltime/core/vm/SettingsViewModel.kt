@@ -25,6 +25,7 @@ class SettingsViewModel(
     private val lists: dev.pooltime.core.lists.Lists,
     private val listAnswers: dev.pooltime.core.lists.ListAnswers,
     private val setUps: dev.pooltime.core.lists.SetUps,
+    private val turns: dev.pooltime.core.lists.Turns,
 ) : ViewModel() {
     val push: StateFlow<dev.pooltime.core.push.PushStatus> = pushRegistrar.status
 
@@ -56,6 +57,7 @@ class SettingsViewModel(
                 boards.clearAll()
                 listAnswers.clearAll()
                 setUps.clearAll()
+                turns.clearAll()
                 lists.clearAll()
                 drafts.clearAll()
                 outbox.clearAll()

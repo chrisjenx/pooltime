@@ -3,7 +3,7 @@
 //!
 //! | Route | Answer |
 //! |---|---|
-//! | `GET /api/v1/keys` | `{keys, base_url, pool}`, keys oldest first |
+//! | `GET /api/v1/keys` | `{keys, base_url, pool, recorded_since}`, keys oldest first |
 //! | `POST /api/v1/keys {"name"}` | the new entry with `key`, the only time it is ever answered; 409 when the name is taken |
 //! | `DELETE /api/v1/keys/{name}` | `{removed}`; 404 when there is none |
 //!
@@ -14,6 +14,8 @@
 //! [`crate::analytics::projects::client_quota`]); `null` when no account's usage was sampled then.
 //! `pool` is the same for everything the pool served, `{accounts, last_24h, last_7d, last_30d}`
 //! with `accounts` its size. `last_used` is `null` when the journal holds none of its requests.
+//! `recorded_since` is the time of the journal's oldest request (`null`: it is empty): a window that
+//! begins before it holds, and estimates, only what came after.
 //! `base_url` is what a client sets as `ANTHROPIC_BASE_URL`, `null` when the pool has no public
 //! address with a trusted certificate ([`crate::fleet::server::Hosted::client_base_url`]).
 //!
@@ -96,6 +98,7 @@ pub(super) async fn keys_list(State(app): State<Arc<AppState>>) -> Response {
         } else {
             client_quota(&a.store, now, &clients, &since)?
         };
+        let oldest = a.store.read(journal::oldest)?;
         let entries = a.store.read(|c| {
             keys.iter()
                 .enumerate()
@@ -109,7 +112,8 @@ pub(super) async fn keys_list(State(app): State<Arc<AppState>>) -> Response {
         for (w, (name, _)) in WINDOWS.iter().enumerate() {
             pool[*name] = json!({ "est_subs": quota.get(w).and_then(|q| q.pool).map(round4) });
         }
-        anyhow::Ok(json!({ "keys": entries, "pool": pool }))
+        let recorded_since = oldest.and_then(time_of);
+        anyhow::Ok(json!({ "keys": entries, "pool": pool, "recorded_since": recorded_since }))
     });
     match read.await {
         Ok(Ok(mut v)) => {

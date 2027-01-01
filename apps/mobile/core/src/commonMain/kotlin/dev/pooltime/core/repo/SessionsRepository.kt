@@ -41,6 +41,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.milliseconds
+
+/** The pause before following again after the server ended a stream that had answered. */
+internal val AGAIN_AFTER_END = 200.milliseconds
 
 /** How the live stream to the fleet server stands. */
 sealed interface Link {
@@ -149,15 +153,20 @@ class SessionsRepository(
 
     private suspend fun follow() {
         var wait = backoffMin
+        // The server ended a stream it had served: a newer one has taken over.
+        var ended = false
         while (true) {
             val api = connection.api() ?: run {
                 _state.update { it.copy(link = Link.Idle) }
                 return
             }
-            _state.update { if (it.link is Link.Reconnecting) it else it.copy(link = Link.Connecting) }
+            if (!ended) _state.update { if (it.link is Link.Reconnecting) it else it.copy(link = Link.Connecting) }
+            ended = false
             var error: ApiError? = null
+            var heard = false
             try {
                 api.events().collect { snap ->
+                    heard = true
                     wait = backoffMin
                     onServerSnapshot(snap)
                 }
@@ -167,6 +176,12 @@ class SessionsRepository(
                 error = e
             } catch (e: Exception) {
                 error = FleetApi.mapNetworkError(e)
+            }
+            // Asked again at once, and nothing is said of it.
+            if (error == null && heard) {
+                ended = true
+                delay(AGAIN_AFTER_END)
+                continue
             }
             if (error.isFatal()) {
                 _state.update { it.copy(link = Link.Failed(error!!)) }

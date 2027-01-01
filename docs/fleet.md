@@ -121,7 +121,11 @@ pool's host).
   so. Never `529`: repeated overloaded answers make Claude Code switch to a fallback model. When
   the pool hands off to a newer generation, the old fleet server finishes the requests it is
   serving and takes no new ones, so the next request reaches the new generation; the old
-  generation waits for those relayed answers as for its own (up to its 10-minute drain). A pool
+  generation waits for those relayed answers as for its own (up to its 10-minute drain). What
+  follows it moves to the new generation meanwhile: once that one's fleet server listens, the old
+  one answers the agents' waiting polls, and a few seconds later (when the machines have reported
+  to the new one) ends the list and conversation streams of views and phones, which connect again
+  by themselves. SSH connections and port tunnels stay where they are. A pool
   that stops (no handoff) has its fleet server refuse new relayed requests with a `503` from the
   moment the drain begins, so steady traffic can't hold the drain open; the machine's relay tries
   such a refusal again for 15 seconds, like a refused connection. A
@@ -1386,7 +1390,7 @@ has them. That cache only holds PRs Claude Code looked up itself, and it can go 
 being written, so the agent also asks GitHub: one `gh api graphql` query per repository covers
 up to 50 PRs, and up to 4 queries run per background round. PRs not covered wait for the next
 round. Answers are asked again every 2 minutes for an open PR, every 10 minutes for a closed one
-and every hour for a merged one. GitHub's answer wins over the cache. While a PR's title and state
+and once a day for a merged one. GitHub's answer wins over the cache. While a PR's title and state
 are unknown the view shows a dim `…`. When the lookup fails it adds why: `gh not signed in`,
 `gh not installed`, `rate limited`, `not found` or `PR lookup failed`. A failed round pauses the
 lookups for 1 to 10 minutes, depending on the reason.
@@ -2134,6 +2138,10 @@ options of one, look the same because what differs is hidden. An agent brings th
 it starts and once a day (see [Through the fleet server](#through-the-fleet-server)); a session
 that runs already keeps the hooks it started with until it is restarted or you type
 `/reload-plugins` there.
+
+**When a dialog or a plan is over**, its hook is let go and the session has no `dialog_hook` or `plan` any more. Two signs say so,
+either of them enough: the session's transcript has the answer, or Claude Code says that the session does nothing (`idle`) for 5 seconds.
+At a dialog it says `waiting`. The second sign doesn't count for a dialog of a subagent, whose session may do nothing meanwhile.
 
 **When the agent restarts**, as it does for every update, the waiting hooks stay and go to the next agent,
 which has them within seconds. So does the hook of a dialog that opened while no agent was there. A hook
@@ -3764,10 +3772,20 @@ Linux) anywhere on the page or drop one, and press **Send** (`Cmd+Enter`). The s
 - 8 pictures at most, each up to 10 MB and 40 MB together: PNG, JPEG, GIF or WebP.
 - A question that changed is shown again and needs a new press. One that was answered elsewhere says that it is over; what you wrote stays, to copy.
 - Not on the page: permission prompts, a plan of which only the start is there, dialogs with previews, and a list's question that can't be undone. The page or the view says so.
-- It needs `pooltime view` open on the computer with the browser: the page can't send once the view ended.
+- It needs `pooltime view` open on the computer with the browser: the page can't send once the view ended. While you have a session open in the view, no new questions join.
+
+**It goes on to the next one.** A page that you opened from the assistant's page shows, once your answer is on its way, the next question that waits under *Needs you* there, in that order, until none is left.
+
+- A line at the top says who has your last answer, with **Change it** or **Take back** where that is possible, as above. If it didn't go after all, the line says so and leads back to it.
+- It says how many more wait. **Skip for now** leaves one waiting; the last screen offers it again.
+- What the page can't answer isn't shown in turn; the last screen names it.
+- One that was answered elsewhere is left out. The one on the screen says that it is over and waits for your **Next question**; nothing takes its place by itself. A new one joins behind.
+- The next question takes no answer for a moment after it came up, and nothing is chosen for you, so a double click or a held `Enter` does nothing.
+
+A page that a session's question or board opened has that one question.
 
 **Only your own press sends.** The page is a file that only your user can read, under `~/.pooltime/fleet` with a name that sessions are denied to read. It holds a
-key for this one question, and is deleted once it is shown. The view listens on a port of `127.0.0.1` that serves nothing and takes nothing without that key.
+key for this one question, or for those that wait on the assistant's page that it was opened from, and is deleted once it is shown. The view listens on a port of `127.0.0.1` that serves nothing and takes nothing without that key.
 A second page with the same key ends it. After a reload, open the question again from the view. What a session wrote is only ever drawn as text, under the name of the session that wrote it. A program that runs as your
 user can do what you can, here as in the terminal.
 
@@ -4428,10 +4446,11 @@ Whatever the tier, a worktree is removed only when all of these hold:
   removes the worktree;
 - it has no uncommitted changes and no untracked files, and no git-ignored files that hold the
   machine's own setup (`.env*`, `CLAUDE.local.md`, `.claude/settings.local.json`,
-  `local.properties`) at any depth, and no git-ignored folder that holds a repo or worktree of its
+  `local.properties`) at any depth, and no git-ignored folder that holds a repo (a bare one too) or worktree of its
   own. What tools make again doesn't count: a `local.properties` that names only SDK folders,
-  `.env.example` and the like, such files inside `node_modules`, and clones whose remotes, on other
-  machines, have all there is in them (no change, stash or commit of their own), nor the checkouts of
+  `.env.example` and the like, such files inside `node_modules`, a copy that a build packed of one
+  further up in the same worktree (that one counts by itself), and clones whose remotes, on other
+  machines, have all there is in them (no change, stash or commit of their own), nor the checkouts and copies of
   Swift's package manager. Nor does a setup file that the main checkout has too, byte for byte, at the
   same place. The search
   doesn't follow symlinks, and a folder it can't read, or ignored folders too big to search, over a
@@ -4444,8 +4463,13 @@ Whatever the tier, a worktree is removed only when all of these hold:
   keeps it: whether that is worth something a person or an agent has to say;
 - it isn't in the middle of a rebase, merge, cherry-pick, revert or bisect (its files can be clean
   then), and no file in it is marked `skip-worktree` or `assume-unchanged`, whose changes git doesn't show;
-- it holds no checked-out submodule (git doesn't remove such a worktree);
-- it has a `.git` of its own, and no other worktree inside it (a worktree made from inside another
+- it holds no checked-out submodule and no file in the folder of one that isn't checked out, and no folder with tracked files has
+  a repo of its own in it (`git status` of the worktree shows neither);
+- every file in it is one that git knows: tracked, ignored or listed as untracked (sockets and named pipes aside);
+- git keeps a history of what was checked out in it (`core.logAllRefUpdates` isn't off);
+- it has no refs of its own (`refs/worktree/…`, which git deletes with it);
+- it has a `.git` of its own, which is the one that the project's repo made for it (not another repo's, as after
+  `rm .git && git init`: git would answer for that one), and no other worktree inside it (a worktree made from inside another
   goes first);
 - nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
   no process of this user has its working directory inside it (the process list must show the
@@ -4462,8 +4486,15 @@ Whatever the tier, a worktree is removed only when all of these hold:
 - it has been untouched for its limit (above).
 
 Each worktree is checked again from fresh git state, and the machine is sampled again, just before
-removal. Removal is `git worktree remove` (which refuses a dirty tree; its build output goes with
-it), then `git branch -d` for its branch unless that is the default branch (git refuses it for
+removal. Then the agent puts it aside: it renames the folder, in one step, to
+`<name>.removing-<pid>-<random>` beside its place, where nobody finds it any more. There it looks once more whether somebody is in it,
+whether it still holds nothing of its own and whether the same commit and branch are checked out. If not, the folder goes back, with
+git's own files and its idle time as they were. Should something else be in its place by then, it stays aside, `git worktree list` shows it
+there, nobody removes it, it is reported as an abandoned worktree, and it goes back once its place is free. When the agent ends in
+between, the next look at the project's worktrees puts it back. Should somebody let git forget it while it is aside and make a new worktree in
+its place, the new one is left alone, and the one aside counts as a folder git no longer knows (below).
+
+Removal deletes the folder, its build output with it, and git's record of it (`git worktree remove`), then `git branch -d` for its branch unless that is the default branch (git refuses it for
 unmerged work, so that branch stays too, and so does one whose log names commits nothing else has,
 amended or dropped by a reset, as the log goes with the branch).
 
@@ -4474,7 +4505,8 @@ after `stale_days` when a session has it or that can't be told, when nothing use
 but files in `build`, `target`, `.build`, `.gradle`, `.kotlin`, `DerivedData`, `node_modules` or `__pycache__`
 folders, or an IDE's `.idea/*.xml` and `*.iml`, when git's ignore rules in the main checkout (your own for every repo too) cover every one of them and none is a
 `.env` or the like. One with any other file in it stays whole, and is reported as an abandoned worktree (below). One that
-is itself a git repository, or a worktree of another, is left alone, and so is a `.claude/worktrees` that is
+is itself a git repository, or a worktree of another, is left alone (but one whose `.git` names a
+worktree that is somewhere else counts as unknown), and so is a `.claude/worktrees` that is
 a link.
 
 **When a session is done with it.** The agent also removes a session's worktree at once, without
@@ -4671,7 +4703,7 @@ reflog, and they are in the default branch; or its upstream was deleted with not
 has no changes to tracked files; nothing changed its tracked files or index for at least an hour;
 and no session or process has its working directory inside it or names it on its command line.
 Only folders that git lists as untracked and ignored go, at any depth, that hold no tracked file,
-no git checkout anywhere inside, and nothing written in the last hour. Just before deleting,
+no git checkout and no file of this machine's own (a `.env` and the like, as above) anywhere inside, and nothing written in the last hour. Just before deleting,
 the agent lists sessions and processes again and re-reads git; any doubt keeps the folders. Its
 sources stay until the worktree's own rule removes it.
 
@@ -4732,7 +4764,7 @@ what is older than a day goes too:
   environments and projects can link into those, nor the packages `npx` runs (`~/.npm/_npx`): a running
   one can't always be told;
 - the build output of linked worktrees on that disk, merged or not, with changed files or not: a
-  `target/` or `build/` folder that git ignores, with no tracked file or git checkout inside, once no
+  `target/` or `build/` folder that git ignores, with no tracked file, git checkout or file of this machine's own inside, once no
   session or process uses the worktree. This covers every repo the machine offers, not only `--repo`
   ones. Sources, notes and commits stay, and a main checkout keeps its builds.
 
@@ -5440,8 +5472,10 @@ All sessions on all machines use one GitHub account, and with it its limits: 5,0
 takes two, `gh pr view` and `gh pr list` one or two), 5,000 calls an hour for REST, and 100 event subscriptions at a time.
 pooltime spends little of them:
 
-- **The agents' own lookups** (each session's pull requests, every other minute, and merged branches for the
-  [cleanup](#safe-worktree-auto-clean)) read REST with "only if it changed"; GitHub doesn't count an answer of "not modified".
+- **The agents' own lookups** read REST with "only if it changed"; GitHub doesn't count an answer of "not modified". How an open pull
+  request stands is asked every 2 minutes, where the answer changes with that one alone. Which pull requests a session's branch
+  has is asked every 2 minutes while there is none, which is free, and then every 10: that answer changes with every push to the
+  repository, and so mostly counts. The same goes for the [cleanup](#safe-worktree-auto-clean)'s look for merged ones.
 - **Waiting for checks:** `pooltime checks <PR URL>` (or `OWNER/REPO@REF`, for a branch, tag or commit) looks every 30 seconds in
   the same way, and asks `gh pr checks` once something failed or all are done. It prints that answer, and exits with 0 (none failed, or the pull request was merged), 1
   (one failed, none started within 10 minutes, the pull request was closed, or GitHub gave no answer) or 8 (still running after `--timeout` minutes, 300 by
