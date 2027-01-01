@@ -573,3 +573,15 @@ fn a_step_that_needs_their_yes_no_longer_says_so() {
     p.has("live: counts as in work then, no longer needs your yes, done when a session says so");
     p.has("announced: counts as in work then, done when a session says so");
 }
+
+#[test]
+fn a_step_that_goes_says_what_goes_with_it() {
+    let mut l = steps(&["Q2"]);
+    approved(&mut l, "live", NEWS, 70, DAY);
+    l["about"]["stages"][5]["group"] = json!("yours");
+    let mut c = more_steps(&l);
+    c["what"]["stages"].as_array_mut().unwrap().truncate(4);
+    let mut p = asked(&mut l, c, (104, 48));
+    p.has("live: goes away, and with it its check");
+    p.has("announced: goes away, and with it your yes");
+}

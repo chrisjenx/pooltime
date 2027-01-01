@@ -618,7 +618,12 @@ impl Builder<'_> {
             }
         }
         for x in before.iter().filter(|x| !there(stages, &x.name)) {
-            lines.push((format!("{}: goes away", plain(&x.name)), Style::new()));
+            let (with, style) = match (x.group, &x.check) {
+                (Group::Yours, _) => (", and with it your yes", amber()),
+                (_, Some(_)) => (", and with it its check", amber()),
+                _ => ("", Style::new()),
+            };
+            lines.push((format!("{}: goes away{with}", plain(&x.name)), style));
         }
         self.labelled("", lines, head);
         self.gap();

@@ -1204,7 +1204,11 @@ impl Whole {
         if words(quote).len() < 3 || uncovered(&m.text, &[quote]).is_err() {
             return refuse(format!("quote them exactly: these words are not in M{n}"));
         }
-        let quote = in_its_sentence(&m.text, quote);
+        let Some(quote) = in_its_sentence(&m.text, quote) else {
+            return refuse(format!(
+                "quote them exactly, with each sign and capital: these words are not in M{n} like that"
+            ));
+        };
         Ok((n, seen("`said`", &quote, 2 * MAX_LINE)?))
     }
 
@@ -2207,22 +2211,20 @@ fn same(a: &What, b: &What) -> bool {
     }
 }
 
-/// `quote` with the rest of the sentence of `text` that it is from: a part can say the opposite of the whole.
-fn in_its_sentence(text: &str, quote: &str) -> String {
+/// `quote` with the rest of the sentence of `text` that it is from, and `…` where `text` has more: a part can
+/// say the opposite of the whole. `None`: it isn't in there just so.
+fn in_its_sentence(text: &str, quote: &str) -> Option<String> {
     let quote = quote.trim();
-    let Some(at) = text.find(quote) else {
-        return format!("…{quote}…");
-    };
+    let at = text.find(quote)?;
     let end = at + quote.len();
-    let ends = |c: char| matches!(c, '.' | '!' | '?' | '\n');
     // A dot in a name or a number ends nothing.
     let stops = |(i, c): &(usize, char)| {
         let next = text[i + c.len_utf8()..].chars().next();
-        ends(*c) && next.is_none_or(char::is_whitespace)
+        *c == '\n' || matches!(c, '.' | '!' | '?') && next.is_none_or(char::is_whitespace)
     };
     let from = text[..at].char_indices().rfind(stops);
     let from = from.map_or(0, |(i, c)| i + c.len_utf8());
-    let to = match quote.ends_with(ends) {
+    let to = match quote.ends_with(['.', '!', '?']) {
         true => end,
         false => {
             let mut rest = text[end..].char_indices().map(|(i, c)| (end + i, c));
@@ -2230,11 +2232,19 @@ fn in_its_sentence(text: &str, quote: &str) -> String {
                 .map_or(text.len(), |(i, c)| i + c.len_utf8())
         }
     };
-    let whole = text[from..to].trim();
-    match whole.chars().count() <= 2 * MAX_LINE {
-        true => whole.to_owned(),
-        false => format!("…{quote}…"),
-    }
+    let (from, to) = match text[from..to].chars().count() < 2 * MAX_LINE - 1 {
+        true => (from, to),
+        false => (at, end),
+    };
+    let more = |rest: &str| if rest.trim().is_empty() { "" } else { "…" };
+    let said = text[from..to]
+        .trim()
+        .replace(crate::fleet::proto::hides, "");
+    Some(format!(
+        "{}{said}{}",
+        more(&text[..from]),
+        more(&text[to..])
+    ))
 }
 
 /// Whether `new` can only stand in the place of `was`: a script for the same step, or stages, of which
@@ -2960,13 +2970,16 @@ mod tests {
         for (quote, want) in [
             (
                 "check by a script whether it is out",
-                "Never check by a script whether it is out!",
+                "…Never check by a script whether it is out!…",
             ),
-            ("Paint it, v1", "Paint it, v1.2 too."),
-            ("Thanks", "Thanks"),
+            ("Paint it, v1", "Paint it, v1.2 too.…"),
+            ("Thanks", "…Thanks"),
         ] {
-            assert_eq!(in_its_sentence(text, quote), want);
+            assert_eq!(in_its_sentence(text, quote).as_deref(), Some(want));
         }
+        assert_eq!(in_its_sentence(text, "Check by a script"), None);
+        let emoji = in_its_sentence("is it out 👩\u{200d}👧\nno", "is it out");
+        assert_eq!(emoji.as_deref(), Some("is it out 👩👧…"));
     }
 
     #[test]

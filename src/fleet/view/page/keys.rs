@@ -198,6 +198,11 @@ impl Page {
                 n => format!("1–{n} to choose"),
             }
         };
+        // Without the yes while there is none.
+        let answers = |n: &u64| match self.scripts.no_yes.get() {
+            Some(_) => "2–4 to choose".to_owned(),
+            None => choose(&Key::Change(*n)),
+        };
         match &self.at {
             Spot::Pictures(k) => with(vec![
                 say("enter to see the pictures", "enter: pictures"),
@@ -258,18 +263,14 @@ impl Page {
                 } else {
                     "enter to see what is new"
                 };
-                let from = match self.scripts.no_yes.get() {
-                    Some(_) => "2–4 to choose".to_owned(),
-                    None => choose(&Key::Change(*n)),
-                };
-                with(vec![first.into(), from])
+                with(vec![first.into(), answers(n)])
             }
             Spot::Wrote(n) => {
                 let who = match self.unfolded.contains(&Fold::Wrote) {
                     true => "enter closes it",
                     false => "enter to see who",
                 };
-                with(vec![who.into(), choose(&Key::Change(*n))])
+                with(vec![who.into(), answers(n)])
             }
             Spot::Way(s)
                 if self
