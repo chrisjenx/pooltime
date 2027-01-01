@@ -363,6 +363,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         shell_waits: Vec::new(),
         only_shell: false,
         handed_over: false,
+        own_again: false,
         // Whether it has none, its transcript says ([`super::prs::PrScanner::apply`]).
         scheduled: (job.as_ref().and_then(|j| j.in_flight.as_ref()))
             .is_some_and(|f| f.kinds.iter().any(|k| activity::is_wake_kind(k)))
@@ -371,6 +372,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         compacted_at: None,
         runs_at: None,
         job: None,
+        alerts_with: None,
         session_id,
         other_ids: Vec::new(),
         pinned: pin_order.is_some(),

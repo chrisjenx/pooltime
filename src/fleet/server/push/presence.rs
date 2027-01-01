@@ -40,6 +40,9 @@ pub struct Report {
     /// are kept apart; `None` from older views.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
+    /// It is the phone app, which is open on its screen (`focused`) or was just left.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +50,8 @@ struct View {
     /// When it last saw input; `None` when that was longer ago than [`IDLE_MAX`].
     last_input: Option<Instant>,
     focused: Option<bool>,
+    /// The phone app: only assistants' alerts wait for it ([`Presence::looks`]).
+    app: bool,
     /// When it first reported losing focus (while it still has not regained it).
     focus_lost: Option<Instant>,
     heard: Instant,
@@ -111,6 +116,7 @@ impl Presence {
             View {
                 last_input,
                 focused: r.focused,
+                app: r.app,
                 focus_lost,
                 heard: now,
             },
@@ -132,14 +138,23 @@ impl Presence {
     }
 
     /// The latest moment the owner was active at any view; `None` without reports (or none
-    /// with input in the last day).
+    /// with input in the last day). The phone app is no view.
     pub fn activity_at(&self, now: Instant) -> Option<Instant> {
         let _ = now; // Stale views need no special case: their activity is never refreshed.
-        self.lock()
-            .views
-            .values()
-            .filter_map(View::activity_at)
-            .max()
+        self.last(|v| !v.app)
+    }
+
+    fn last(&self, which: impl Fn(&View) -> bool) -> Option<Instant> {
+        let inner = self.lock();
+        let views = inner.views.values().filter(|v| which(v));
+        views.filter_map(View::activity_at).max()
+    }
+
+    /// Whether the owner seems to be looking: [`Presence::active`], or the phone app is open on its
+    /// screen, or was less than `idle_after` ago.
+    pub fn looks(&self, now: Instant, idle_after: Duration) -> bool {
+        let lately = |at: Instant| now.saturating_duration_since(at) < idle_after;
+        !idle_after.is_zero() && self.last(|_| true).is_some_and(lately)
     }
 
     /// Whether the owner is active: some view saw input less than `idle_after` ago (cut at when
@@ -157,7 +172,7 @@ impl Presence {
         self.lock()
             .views
             .values()
-            .any(|v| v.last_input.is_some_and(|i| i > t))
+            .any(|v| !v.app && v.last_input.is_some_and(|i| i > t))
     }
 
     /// [`Presence::active`], and whether that differs from what this last answered: the caller
@@ -186,6 +201,7 @@ mod tests {
             focused,
             idle_ms: ago_ms,
             view: None,
+            app: false,
         }
     }
 
@@ -294,6 +310,38 @@ mod tests {
         let r: Report =
             serde_json::from_str(r#"{"focused": null, "idle_ms": 0, "view": "ab12"}"#).unwrap();
         assert_eq!(r.view.as_deref(), Some("ab12"));
+    }
+
+    /// The phone app counts as a look, but is no view: what sessions alert themselves doesn't wait for it.
+    #[test]
+    fn the_phone_app_is_looked_at_but_is_no_view() {
+        let p = Presence::default();
+        let t0 = Instant::now();
+        let app = |open| Report {
+            app: true,
+            ..from("app-1", 0, Some(open))
+        };
+        assert!(!p.looks(t0, IDLE));
+        p.report("phone", &app(true), t0, IDLE);
+        assert!(p.looks(t0 + secs(299), IDLE));
+        assert!(!p.looks(t0 + secs(300), IDLE), "it stopped saying so");
+        assert!(!p.looks(t0, Duration::ZERO));
+        assert!(!p.active(t0, IDLE));
+        assert!(!p.input_after(t0 - secs(10)));
+        assert_eq!(p.activity_at(t0), None);
+        // Left: the time runs from then.
+        p.report("phone", &app(false), t0 + secs(60), IDLE);
+        assert!(p.looks(t0 + secs(359), IDLE));
+        assert!(!p.looks(t0 + secs(360), IDLE));
+        // A view is looked at as well.
+        p.report("laptop", &typed(0, None), t0 + secs(400), IDLE);
+        assert!(p.looks(t0 + secs(400), IDLE) && p.active(t0 + secs(400), IDLE));
+        // As it is sent, and by one that doesn't know of it.
+        let sent = r#"{"focused": true, "idle_ms": 0, "view": "app-1", "app": true}"#;
+        assert_eq!(serde_json::from_str::<Report>(sent).unwrap(), app(true));
+        assert!(!serde_json::to_string(&typed(0, None))
+            .unwrap()
+            .contains("app"));
     }
 
     fn from(view: &str, ago_ms: u64, focused: Option<bool>) -> Report {

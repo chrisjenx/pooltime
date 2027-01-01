@@ -225,6 +225,8 @@ private fun Main() {
         push.start()
         sessions.state.map { it.link == dev.pooltime.core.repo.Link.Live }.distinctUntilChanged().collect { if (it) push.retry() }
     }
+    val inUse = koinInject<dev.pooltime.core.push.InUse>()
+    LaunchedEffect(inUse) { inUse.start() }
     LaunchedEffect(settings.notifications) { if (settings.notifications) askPermission() }
     // A tapped notification opens its session over the list (back returns to the list, D48).
     val openSession by DeepLinks.session.collectAsStateWithLifecycle()

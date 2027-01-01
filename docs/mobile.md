@@ -423,7 +423,7 @@ stops following it and a button jumps back to the latest.
 ## Your assistants
 
 [Assistants](fleet.md#assistants-lists) that are on (or paused) stand on top of the session list, in a group of their own: each
-with how many questions it has for you, or else what it has under way ("5 under way, 1 stands still"). Their sessions aren't
+with how many questions it has for you (with what [its sessions wait for](push.md#one-alert-for-an-assistant), as many as the alert says), or else what it has under way ("5 under way, 1 stands still"). Their sessions aren't
 listed again below, and the counts take one with questions as waiting for you.
 
 - **Answer 3 questions** leads through what all of them ask, the oldest first, and back to the list after the last one. Over each
@@ -439,6 +439,9 @@ listed again below, and the counts take one with questions as waiting for you.
 - **Without a connection** the last lists show with their time, also after the app was closed. What you answer or write is kept
   on the phone and goes out when the connection is back. An answer goes only to the question as you saw it: when that has changed
   meanwhile, it comes back and says so. Words typed for a question that is no longer asked move into the field for its assistant.
+
+Under its questions stands what the sessions it looks after wait for that only you can settle: *Wants to run a command*, a question dialog, a
+flag. A tap opens that session. The phone [alerts once](push.md#one-alert-for-an-assistant) for all of it, and the alert opens this page.
 
 What other sessions ask by themselves, and their approvals, stay under **Needs input**. What an assistant came across by
 itself, how much it decides later on, and its scripts are in `pooltime view` only. On a wide window the page stands beside the open question or the chat.
