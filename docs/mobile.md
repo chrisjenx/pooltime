@@ -423,7 +423,7 @@ stops following it and a button jumps back to the latest.
 ## Your assistants
 
 [Assistants](fleet.md#assistants-lists) that are on (or paused) stand on top of the session list, in a group of their own: each
-with how many questions it has for you, or else what it has under way ("5 under way, 1 stands still"). Their sessions aren't
+with how many questions it has for you (with what [its sessions wait for](push.md#one-alert-for-an-assistant), as many as the alert says), or else what it has under way ("5 under way, 1 stands still"). Their sessions aren't
 listed again below, and the counts take one with questions as waiting for you.
 
 - **Answer 3 questions** leads through what all of them ask, the oldest first, and back to the list after the last one. Over each
@@ -439,6 +439,9 @@ listed again below, and the counts take one with questions as waiting for you.
 - **Without a connection** the last lists show with their time, also after the app was closed. What you answer or write is kept
   on the phone and goes out when the connection is back. An answer goes only to the question as you saw it: when that has changed
   meanwhile, it comes back and says so. Words typed for a question that is no longer asked move into the field for its assistant.
+
+Under its questions stands what the sessions it looks after wait for that only you can settle: *Wants to run a command*, a question dialog, a
+flag. A tap opens that session. The phone [alerts once](push.md#one-alert-for-an-assistant) for all of it, and the alert opens this page.
 
 What other sessions ask by themselves, and their approvals, stay under **Needs input**. What an assistant came across by
 itself, how much it decides later on, and its scripts are in `pooltime view` only. On a wide window the page stands beside the open question or the chat.
@@ -686,7 +689,8 @@ and outlined, and the line under it says where it is; what it says first is whet
 | Not sent yet · sends once this conversation shows its question is still open | an answer that waited, where the machine can't say itself which question or plan is open: open the session and it goes, or says that it is too late |
 | Not confirmed yet · … | it may have arrived; the app asks again by itself, which delivers it only once |
 | Not sent yet · sends after you answer Claude's question | a question opened before it went, which it would have answered: it goes after your answer |
-| Sent · … | the session has it (or its machine, until the session starts), and reads it at its next step, or after you answered its question or an approval in a terminal |
+| Not delivered yet · … | the session's machine keeps it, as the session could not be started: it gets the message when it starts. Open it in `pooltime view` to see why it doesn't |
+| Sent · … | the session has it, and reads it at its next step, or after you answered its question or an approval in a terminal |
 | Not delivered · … | it can't be delivered, and why: **Send again**, **Edit** or **Delete** (**Copy** where the session is gone) |
 | Can't tell if it arrived · … | the connection broke while it was sent, or the machine reported an error, and nothing can say whether it got there: **Send again** or **Delete** |
 | Sent, but it never showed up here · … | the session took it 30 seconds ago, does nothing else and doesn't show it: **Send again** or **Delete**. A slash command may leave nothing to show |

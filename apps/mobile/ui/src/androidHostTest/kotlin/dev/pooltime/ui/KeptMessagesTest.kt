@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.longClick
@@ -34,9 +35,12 @@ import dev.pooltime.core.outbox.OutState
 import dev.pooltime.core.outbox.Outbox
 import dev.pooltime.core.outbox.WaitsOn
 import dev.pooltime.core.outbox.Why
+import dev.pooltime.core.proto.AskedOption
+import dev.pooltime.core.proto.AskedQuestion
 import dev.pooltime.core.proto.Block
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.OpenQuestion
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
@@ -53,6 +57,7 @@ import dev.pooltime.ui.screens.transcript.KeptBubble
 import dev.pooltime.ui.screens.transcript.LocalKeptActions
 import dev.pooltime.ui.screens.transcript.QUESTION_CARD
 import dev.pooltime.ui.screens.transcript.QUESTION_SUBMIT
+import dev.pooltime.ui.screens.transcript.keptWords
 import dev.pooltime.ui.theme.PooltimeTheme
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -127,6 +132,17 @@ class KeptMessagesTest {
         kept(long, Delivery.Unsure(), id = "long"),
         kept("Are you done?", Delivery.NotSeen),
     )
+
+    /** The session's machine keeps it, as the session didn't start: nothing says that it was sent. */
+    @Test
+    fun whatItsMachineKeepsIsNotCalledSent() {
+        val d = Delivery.Held(HeldBy.Machine("the reply is queued: the session could not be started. Open it in pooltime view to see why; it gets the reply when it starts"))
+        bubbles(kept("Start with the login page", d))
+        rule.onNodeWithText("Not delivered yet · the reply is queued: the session could not be started. Open it in pooltime view to see why; it gets the reply when it starts").assertIsDisplayed()
+        shot("machine-keeps")
+        assertEquals("2 messages not delivered yet", keptWords(KeptUi("m", d, count = 2, machine = "mini-2")).first)
+        assertEquals("Sent", keptWords(KeptUi("m", Delivery.Held(HeldBy.Work), machine = "mini-2")).first)
+    }
 
     @Test
     fun whereAMessageIsWhenItGoesByItself() {
@@ -265,6 +281,31 @@ class KeptMessagesTest {
         }
         rule.onNodeWithText("Message · read after the approval in a terminal").assertIsDisplayed()
         screen("answer-kept")
+    }
+
+    /** "Send as the answer" is for the question that was open then. */
+    @Test
+    fun aMessageMeantForOneQuestionDoesNotAnswerTheNext() {
+        fun asking(id: String, question: String) = fleet.copy(
+            sessions = fleet.sessions.map { s -> if (s.sessionId == "done") s.copy(state = SessionState.Blocked, status = SessionStatus.Waiting, question = OpenQuestion(id, listOf(AskedQuestion(question, options = listOf(AskedOption("Yes"), AskedOption("No")))))) else s },
+        )
+        server.push(asking("unwritten:1", "Keep the old endpoint?"))
+        start(open = "api refactor")
+        shown("Keep the old endpoint?")
+        rule.onNodeWithText("Reply in chat").performClick()
+        rule.onNode(hasSetTextAction()).performTextInput("Yes, until spring")
+        rule.onNodeWithContentDescription("Send").performClick()
+        shown("Send as the answer")
+        server.push(asking("unwritten:2", "Delete the backups?"))
+        rule.waitUntil("it is asked no more", 10_000) { rule.onAllNodesWithText("Send as the answer").fetchSemanticsNodes().isEmpty() }
+        assertEquals(emptyList<String>(), server.sent.toList())
+        // It is asked again, for the new one (folded, as they are typing), and then goes to that.
+        rule.onNode(hasSetTextAction()).assertTextContains("Yes, until spring")
+        rule.onNodeWithContentDescription("Send").performClick()
+        rule.onNodeWithText("Send as the answer").performClick()
+        shown("Your answer")
+        until("the answer sent") { server.sent.isNotEmpty() }
+        assertTrue("${server.sent}", "\"dialog\":\"unwritten:2\"" in server.sent.single())
     }
 
     @Test

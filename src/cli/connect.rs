@@ -160,7 +160,7 @@ pub async fn disconnect(paths: &Paths, profiles: Vec<String>) -> anyhow::Result<
             return Ok(0);
         }
         client::Located::Absent { addr, probe } => eprintln!(
-            "warning: no pooltime answers on {addr} ({probe:?}); restoring the profiles offline"
+            "warning: no pooltime answers on {addr} ({probe}); restoring the profiles offline"
         ),
     }
     // No pool to ask: restore from the files directly.

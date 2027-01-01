@@ -204,8 +204,9 @@ fn initialize(params: &Value) -> Value {
             Use pool_health for account states and login expiry, pool_usage for this week's usage and headroom, \
             weekly burn and the runway forecast, usage_by_project for which projects and \
             sessions use it, recent_errors/explain_request to see why a request failed, \
-            start_relogin for a sign-in link, set_weight to steer routing (optionally until a \
-            time, after which it reverts by itself).",
+            explain_routing for where a request would go. Only when your tool list has them (not \
+            in a fleet session by default): start_relogin for a sign-in link, set_weight to steer \
+            routing (optionally until a time, after which it reverts by itself).",
     })
 }
 

@@ -62,10 +62,12 @@ pub async fn run(paths: &Paths, cmd: ModelsCmd) -> anyhow::Result<i32> {
 /// only with at least one signed-in ChatGPT account (`codex.accounts > 0`).
 fn refresh_report(v: &serde_json::Value) -> (Vec<String>, Vec<String>, bool) {
     let mut lines = vec![format!(
-        "refreshed: {} live Claude models, {} listed; {} connected profiles re-synced",
+        "refreshed: {} live Claude model{}, {} listed; {} connected profile{} re-synced",
         v["live"],
+        if v["live"] == 1 { "" } else { "s" },
         v["models"].as_array().map_or(0, Vec::len),
-        v["profiles_synced"]
+        v["profiles_synced"],
+        if v["profiles_synced"] == 1 { "" } else { "s" },
     )];
     let mut warnings = Vec::new();
     let live_failed = match v["live_error"].as_str() {
@@ -149,7 +151,7 @@ mod tests {
         let (lines, w, failed) = refresh_report(&ok);
         assert_eq!(
             lines,
-            vec!["refreshed: 2 live Claude models, 3 listed; 1 connected profiles re-synced"]
+            vec!["refreshed: 2 live Claude models, 3 listed; 1 connected profile re-synced"]
         );
         assert!(w.is_empty() && !failed);
         let bad = json!({"live": 2, "models": [], "profiles_synced": 0,

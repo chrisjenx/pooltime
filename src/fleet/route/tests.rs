@@ -912,3 +912,56 @@ async fn a_path_that_keeps_breaking_is_left_alone_for_longer() {
     }
     assert!(breaks(false) <= 600.0);
 }
+
+#[tokio::test]
+async fn why_there_is_no_answer_is_said_in_plain_words() {
+    use anyhow::Context;
+    let ask = |port: u16| async move {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let sent = http.get(format!("http://127.0.0.1:{port}/fleet/v1/x"));
+        let sent = sent.timeout(Duration::from_millis(300)).send().await;
+        in_words(&sent.context("reach the fleet server").unwrap_err())
+    };
+    // Nothing can listen on port 0.
+    assert_eq!(ask(0).await, "the fleet server can't be reached");
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    assert_eq!(ask(port).await, "the fleet server didn't answer in time");
+    let cut = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = cut.local_addr().unwrap().port();
+    tokio::spawn(async move { while cut.accept().await.is_ok() {} });
+    let said = ask(port).await;
+    assert_eq!(said, "the connection to the fleet server broke off");
+    // What is no transport error keeps its words.
+    let own = anyhow::anyhow!("no such machine").context("rename it");
+    assert_eq!(in_words(&own), "rename it: no such machine");
+}
+
+/// The server was reached, so nobody should look at the network; the same by either way to it.
+#[tokio::test]
+async fn a_certificate_that_is_not_trusted_is_named_and_so_is_a_stream_that_gets_nowhere() {
+    use crate::fleet::tunnel::client::Dialer;
+    use anyhow::Context;
+    let (ca, dir) = (TestCa::new(), tempfile::tempdir().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = crate::fleet::tls::server_config(&ca.leaf(&["localhost"])).unwrap();
+    tokio::spawn(crate::fleet::server::serve(listener, cfg, Router::new()));
+    let other = dir.path().join("other.pem");
+    std::fs::write(&other, &ca.leaf(&["localhost"]).cert_pem).unwrap();
+    let pem = std::fs::read_to_string(&other).unwrap();
+    let wrong = "the fleet server's certificate isn't one that this machine trusts";
+
+    let http = crate::fleet::tls::pinned_client(&pem).unwrap();
+    let sent = http.get(format!("https://localhost:{port}/x")).send().await;
+    let e = sent.context("reach the fleet server").unwrap_err();
+    assert_eq!(in_words(&e), wrong, "{e:#}");
+
+    let dial = |port: u16| {
+        let url = format!("https://localhost:{port}");
+        let d = Dialer::new(&url, Trust::Pinned, &other, "token").unwrap();
+        async move { in_words(&d.dial("/x").await.err().unwrap()) }
+    };
+    assert_eq!(dial(port).await, wrong);
+    assert_eq!(dial(0).await, "the fleet server can't be reached");
+}

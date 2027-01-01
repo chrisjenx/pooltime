@@ -200,7 +200,10 @@ pub enum Inbound {
     },
 }
 
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcError>>>>>;
+type Waiting = HashMap<String, oneshot::Sender<Result<Value, RpcError>>>;
+
+/// The calls that wait for an answer; `None` once the connection has ended.
+type Pending = Arc<Mutex<Option<Waiting>>>;
 
 /// One end of a JSON-RPC connection. Cheap to clone; every clone shares the connection.
 #[derive(Clone)]
@@ -300,7 +303,8 @@ impl Peer {
     {
         let (out, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (in_tx, in_rx) = mpsc::channel(1024);
-        let pending: Pending = Arc::default();
+        let pending: Pending = Arc::new(Mutex::new(Some(Waiting::new())));
+        let unwritten = pending.clone();
         let queued = Arc::new(AtomicUsize::new(0));
         let written = queued.clone();
         tokio::spawn(async move {
@@ -310,6 +314,8 @@ impl Peer {
                     writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err();
                 written.fetch_sub(n, Ordering::Relaxed);
                 if failed {
+                    // Nobody reads the questions any more, so no answer comes either.
+                    *lock(&unwritten) = None;
                     break;
                 }
             }
@@ -336,7 +342,8 @@ impl Peer {
                 };
                 match msg {
                     Ok(Message::Response { id, result }) => {
-                        if let Some(tx) = lock(&pending).remove(&key(&id)) {
+                        let waiting = lock(&pending).as_mut().and_then(|p| p.remove(&key(&id)));
+                        if let Some(tx) = waiting {
                             let _ = tx.send(result);
                         }
                     }
@@ -362,8 +369,9 @@ impl Peer {
                     }),
                 }
             }
-            // Fail every call still waiting: dropping the senders wakes them with `Closed`.
-            lock(&pending).clear();
+            // Fail every call still waiting (dropping the senders wakes them with `Closed`), and
+            // those made from now on.
+            *lock(&pending) = None;
         });
         (peer, in_rx)
     }
@@ -394,18 +402,28 @@ impl Peer {
     pub async fn call_raw(&self, method: &str, params: Value) -> Result<Value, Error> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let id = Value::from(id);
+        let bytes = Message::Request {
+            id: id.clone(),
+            method: method.to_owned(),
+            params,
+        }
+        .encode();
+        // The other side would drop it without knowing whose call it was.
+        let n = bytes.len() - 1;
+        if n > MAX_LINE {
+            let why = format!("the call is {n} bytes, over the {MAX_LINE} byte limit of a message");
+            return Err(Error::Rpc(RpcError::new(codes::LIMIT, why)));
+        }
         let (tx, rx) = oneshot::channel();
-        lock(&self.pending).insert(key(&id), tx);
-        let sent = self.enqueue(
-            Message::Request {
-                id: id.clone(),
-                method: method.to_owned(),
-                params,
-            }
-            .encode(),
-        );
+        match lock(&self.pending).as_mut() {
+            Some(p) => p.insert(key(&id), tx),
+            None => return Err(Error::Closed),
+        };
+        let sent = self.enqueue(bytes);
         if sent != Ok(true) {
-            lock(&self.pending).remove(&key(&id));
+            if let Some(p) = lock(&self.pending).as_mut() {
+                p.remove(&key(&id));
+            }
             return Err(match sent {
                 Ok(_) => Error::Rpc(RpcError::new(
                     codes::LIMIT,
@@ -441,9 +459,26 @@ impl Peer {
         });
     }
 
-    /// Answer a request from the other side.
+    /// Answer a request from the other side. An answer longer than it takes in one line
+    /// ([`MAX_LINE`]) would be dropped there and leave the call waiting for good: it gets an error
+    /// that says so.
     pub fn respond(&self, id: Value, result: Result<Value, RpcError>) {
-        self.send(&Message::Response { id, result });
+        let answer = Message::Response {
+            id: id.clone(),
+            result,
+        };
+        let bytes = answer.encode();
+        // Without its newline.
+        let n = bytes.len() - 1;
+        if n <= MAX_LINE {
+            let _ = self.enqueue(bytes);
+            return;
+        }
+        let why = format!("the answer is {n} bytes, over the {MAX_LINE} byte limit of a message");
+        self.send(&Message::Response {
+            id,
+            result: Err(RpcError::new(codes::LIMIT, why)),
+        });
     }
 
     /// Whether the writer still runs (the other side may still read).
@@ -596,5 +631,40 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         drop(b_io);
         assert!(matches!(call.await.unwrap(), Err(Error::Closed)));
+    }
+
+    #[tokio::test]
+    async fn a_call_after_the_other_side_closed_fails_at_once() {
+        let (a_io, b_io) = tokio::io::duplex(1 << 16);
+        let (ar, aw) = tokio::io::split(a_io);
+        let (a, mut a_in) = Peer::spawn(ar, aw);
+        drop(b_io);
+        assert_eq!(a_in.recv().await, None);
+        let limit = std::time::Duration::from_secs(20);
+        for _ in 0..2 {
+            let r = tokio::time::timeout(limit, a.call_raw("m", Value::Null)).await;
+            assert!(matches!(r.expect("no wait"), Err(Error::Closed)));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_too_long_for_a_line_is_an_error_for_its_call() {
+        let (a_io, b_io) = tokio::io::duplex(1 << 16);
+        let (ar, aw) = tokio::io::split(a_io);
+        let (br, bw) = tokio::io::split(b_io);
+        let (a, _a_in) = Peer::spawn(ar, aw);
+        let (b, mut b_in) = Peer::spawn(br, bw);
+        tokio::spawn(async move {
+            while let Some(Inbound::Request { id, .. }) = b_in.recv().await {
+                b.respond(id, Ok(Value::from("x".repeat(MAX_LINE))));
+            }
+        });
+        let limit = std::time::Duration::from_secs(20);
+        let r = tokio::time::timeout(limit, a.call_raw("files.read", Value::Null)).await;
+        assert_eq!(r.expect("no wait").unwrap_err().code(), Some(codes::LIMIT));
+        // So is a call that is too long itself.
+        let long = Value::from("x".repeat(MAX_LINE));
+        let r = tokio::time::timeout(limit, a.call_raw("files.read", long)).await;
+        assert_eq!(r.expect("no wait").unwrap_err().code(), Some(codes::LIMIT));
     }
 }

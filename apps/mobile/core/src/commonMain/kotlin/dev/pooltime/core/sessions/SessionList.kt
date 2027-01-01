@@ -210,7 +210,7 @@ fun counts(snap: Snapshot, assistants: List<Assistant> = emptyList()): Counts {
             auto++
             continue
         }
-        when (at[s.sessionId]?.let { if (it.waits) Group.NeedsInput else workGroup(s) } ?: stateGroup(s)) {
+        when (at[s.sessionId]?.let { if (it.counts || it.stuck) Group.NeedsInput else workGroup(s) } ?: stateGroup(s)) {
             Group.NeedsInput -> b++
             Group.Working, Group.Pinned -> w++
             Group.Idle -> i++
@@ -221,7 +221,7 @@ fun counts(snap: Snapshot, assistants: List<Assistant> = emptyList()): Counts {
         }
     }
     val here = snap.sessions.mapTo(HashSet()) { it.sessionId }
-    b += assistants.count { it.asks.isNotEmpty() && it.id !in here }
+    b += assistants.count { it.counts && it.id !in here }
     return Counts(b, w, c, i, sc, auto, news = (snap.sessions + snap.offlineSessions).count { it.automated == null && it.news?.seen == false })
 }
 

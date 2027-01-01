@@ -837,7 +837,7 @@ them.
 | a wake-up or schedule to come | started without a message: that arms them again |
 | a wake-up or schedule that fell due while the machine was down | told to do it now, once, however often it was missed |
 | finished or idle | left asleep, as it was |
-| stopped or removed, moved away, or its folder is gone | left |
+| stopped or removed, moved away, or its folder is gone (for a removed worktree: its project's folder too) | left |
 | an assistant that a keeper of its own starts on this machine (`assistant keep`) | left to that, so that it isn't started twice |
 
 The message says when the machine went down and came back, and that every process the session had is
@@ -1414,8 +1414,10 @@ session through the server. You get the real Claude Code screen. `←` on an emp
 the list; `Ctrl+]` leaves from anywhere. Neither stops the session.
 
 Claude Code doesn't start a session again whose folder is gone. One whose worktree was removed
-(`.claude/worktrees/<name>`, once its work was merged, say) therefore opens in its project's folder, with
-its whole conversation, and stays there. For any other folder the view says which one to make again. (Over
+(`.claude/worktrees/<name>`, once its work was merged, say) therefore goes on in its project's folder, with
+its whole conversation, and stays there, whatever starts it: you open it, a reply, a message from another session,
+a schedule or a restart of the machine. Where only a folder in the worktree is gone, it goes on in the worktree.
+For any other folder, opening it or replying tells you which one to make again. (Over
 ssh, to an older machine, the view shows what Claude Code said instead.)
 
 For a machine whose agent reports the `attach` capability, the view needs only its own token: no ssh
@@ -1978,14 +1980,20 @@ Where both the server (`server_capabilities`) and the session's machine (`capabi
 
 | Answer | What it means for a reply with a `send_id` |
 |---|---|
-| `409`, `code: "try_again"` (`404` while its machine is offline) | not delivered, for a reason that passes: a permission prompt, a move, a rewind, a machine that is away |
+| `409`, `code: "try_again"` (`404` while its machine is offline) | not delivered, for a reason that passes: a permission prompt, a move, a rewind, a session whose start takes longer than the reply can wait, a machine that is away |
 | `409`, `code: "refused"` (`413` for a request over 64 MB) | not delivered, and the same again would be refused again: an image of a kind that isn't taken, broken or too large |
 | `409`, any other | not delivered, and it won't be |
 | `504` | nobody knows yet whether the session has it: send it again with the same id. Also in place of `try_again` for one with `tried_ms_ago` that its machine can't look for now |
 | `200`, with `ok: false` in the result | not delivered, for the reason in `error`, which may pass or not |
 
+A reply to a session that is just being started (another session's message woke it, say) waits until the
+session takes it (`try_again` when that takes too long), and isn't queued meanwhile: Claude Code clears the
+queue as it starts.
+
 With a `send_id`, a reply that the machine has queued for a session it could not start is `ok`, with
-that as a note in the result's `error`: it goes when the session next starts.
+that as a note in the result's `error`: it goes when the session next starts. A session whose folder is gone
+[goes on in its project's folder](#opening-a-session); where there is none to go on in, nothing is queued, and the answer is
+`refused` with what to do about it.
 
 #### Each question of a dialog its own answer
 
@@ -3633,8 +3641,11 @@ with what each means, your rules (type one, or remove one) and the decisions. Fo
 open question of [a list's page](#the-page-of-a-list). There you see its pictures, pick an option or write, paste a screenshot with `Cmd+V` (`Ctrl+V` on
 Linux) anywhere on the page or drop one, and press **Send** (`Cmd+Enter`). The session that asked gets your words, and your pictures in its folder.
 
-- The answer waits 5 seconds with **Take back**, then goes the way one from the terminal does: into the very dialog you saw or nowhere,
+- The answer goes at once, the way one from the terminal does: into the very dialog you saw or nowhere,
   to the list, or as a message to the board's session. Where a board's `covers` names the dialog of a session in its profile, it goes straight into that dialog.
+  The page says who has it once they do. While it can't be handed over the page says so, tries again and offers **Take back**; `Enter` on the question on its open list's page does the same. Once it may have arrived it can't be taken back.
+- The page of a list that is open in `pooltime view` shows your answer from the press on; without one the view says who has it once they do. And what you answer there or on the phone shows on the page. It takes no other answer then, except to change one of a list.
+- An answer to a list's question can be changed until the assistant has read it, with **Change it**, and the page says which answer that replaces. One to a session's own question can't: the session goes on with it.
 - An option with words or pictures added goes as words that begin with the option: "Yes, but ..." is never a plain yes.
 - 8 pictures at most, each up to 10 MB and 40 MB together: PNG, JPEG, GIF or WebP.
 - A question that changed is shown again and needs a new press. One that was answered elsewhere says that it is over; what you wrote stays, to copy.
