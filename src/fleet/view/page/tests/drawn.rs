@@ -197,7 +197,7 @@ pub(super) fn listed() -> (Value, Snapshot) {
         r["asked_at"] = json!(NOW - 40 * DAY + n * HOUR);
     }
     let passed = ["planned", "building", "in review", "merged", "live"];
-    let yesterday = NOW - 17 * HOUR;
+    let yesterday = NOW - 17 * HOUR + 10 * MINUTE;
     for (i, (title, at)) in [
         ("Postcode check", yesterday),
         ("Faster search", yesterday),
@@ -221,7 +221,7 @@ pub(super) fn listed() -> (Value, Snapshot) {
     r["stands"] = json!({"state": "stuck", "stuck":
         {"why": "ended", "at": NOW - 6 * HOUR, "told_at": NOW - 40 * MINUTE}});
     all.push(r);
-    let morning = NOW + 20 * HOUR;
+    let morning = NOW + 21 * HOUR;
     for (title, what, look) in [
         (
             "Cart remembers you",
@@ -231,7 +231,7 @@ pub(super) fn listed() -> (Value, Snapshot) {
         (
             "Fewer steps to pay",
             "the checks of #238",
-            NOW + 51 * MINUTE,
+            NOW + 50 * MINUTE + 1,
         ),
         ("Dark footer", "a review of #246", NOW + 2 * HOUR),
         (
@@ -304,8 +304,8 @@ pub(super) fn listed() -> (Value, Snapshot) {
     l["changes"] = json!({"C1": c});
     l["about"]["left_at"] = json!(NOW - 24 * HOUR);
     l["messages"] = json!({
-        "M1": {"text": "all of it", "at": NOW - 50 * DAY, "source": "imported",
-            "sorted_at": NOW - 49 * DAY},
+        "M1": {"text": "all of it", "at": NOW - 50 * DAY, "source": "pressed",
+            "sorted_at": NOW - 49 * DAY, "seen_at": NOW - 49 * DAY},
         "M2": {"text": "can people pick a saturday?", "at": NOW - 5 * HOUR, "source": "pressed",
             "sorted_at": NOW - 4 * HOUR, "left_out": [{"quote": "can people pick a saturday?",
                 "why": "Not today: the delivery service has it for 2 € more per parcel, but it is \
@@ -400,9 +400,16 @@ fn at_their_step(size: (u16, u16)) -> Page_ {
     let (mut l, f) = listed();
     l["about"]["stages"] = json!([
         {"name": "planned", "group": "waiting"}, {"name": "building", "group": "moving"},
-        {"name": "on the test shop", "group": "moving"},
-        {"name": "you look", "group": "yours"}, {"name": "released", "group": "moving"}]);
+        {"name": "on the test shop", "group": "moving", "kinds": ["code"]},
+        {"name": "you look", "group": "yours", "kinds": ["code"]},
+        {"name": "released", "group": "moving", "kinds": ["code"]},
+        {"name": "live", "group": "moving", "kinds": ["screen"]},
+        {"name": "you look at it", "group": "yours", "kinds": ["screen"]}]);
+    for other in ["R21", "R22"] {
+        l["requests"][other]["kind"] = json!("screen");
+    }
     let r = &mut l["requests"]["R20"];
+    r["kind"] = json!("code");
     r["passed"] = request("", &["planned", "building", "on the test shop"], "", 0)["passed"].take();
     r["stands"] = json!({"state": "pass", "live": {"since": NOW - 2 * HOUR},
         "press": {"title": "Postcode check", "closes": false,

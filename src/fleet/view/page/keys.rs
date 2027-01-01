@@ -136,10 +136,11 @@ impl Page {
             });
             let what = label.or_else(|| it.words.as_deref().map(plain));
             let what = what.unwrap_or_default();
-            let what = super::super::model::truncate(&what, if short { 24 } else { 60 });
-            return vec![format!(
-                "can't be undone: enter once more to answer “{what}”"
-            )];
+            let cut = |most| super::super::model::truncate(&what, most);
+            return vec![match short {
+                true => format!("can't be undone: enter again for “{}”", cut(24)),
+                false => format!("can't be undone: enter once more to answer “{}”", cut(60)),
+            }];
         }
         match self.typing() {
             Typing::Find => return vec!["↑↓ to choose, enter to open".into()],

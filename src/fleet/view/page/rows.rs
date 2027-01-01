@@ -28,6 +28,7 @@ use super::super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
 use super::data::{self, Read};
 use super::{asked::Reading, message, Fold, Held, HeldState, Key, Page, Spot};
 use crate::fleet::list::closing::Closing;
+use crate::fleet::list::levels::Area;
 use crate::fleet::list::state::{State, Stood};
 use crate::fleet::list::{Question, Running, Source};
 
@@ -88,6 +89,11 @@ pub struct Row {
     pub seen: Option<u64>,
     /// It only says what the rows under it are.
     pub heads: bool,
+}
+
+/// The name of a group within a part, which stands back behind the part's.
+fn group_name() -> Style {
+    Style::new().add_modifier(Modifier::BOLD)
 }
 
 pub(super) fn bold() -> Style {
@@ -544,7 +550,8 @@ impl<'a> Builder<'a> {
         let beside = width(&right).max(most) + 2;
         let one = 3 + title.width() + 2 + how.width() + beside <= self.width;
         let room = self.width.saturating_sub(3 + width(&right) + 2);
-        left.push(Span::styled(cut(title, room), self.style(spot, grey())));
+        // What is over stays grey, also under the cursor.
+        left.push(Span::styled(cut(title, room), grey()));
         if one {
             left.push(Span::styled(format!("  {how}"), style));
         }
@@ -751,8 +758,13 @@ impl<'a> Builder<'a> {
             _ => shown,
         };
         let more = detail.len() - shown + folded;
+        let white = Style::new().fg(Color::White);
         for l in detail.into_iter().take(shown) {
-            let line = [vec![Span::raw("   ")], l].concat();
+            let l = l.into_iter().map(|mut s| {
+                s.style = white.patch(s.style);
+                s
+            });
+            let line: Vec<_> = [Span::raw("   ")].into_iter().chain(l).collect();
             self.push(line, Some(head.clone()));
         }
         if more > 0 {
@@ -775,9 +787,12 @@ impl<'a> Builder<'a> {
 
     /// What the yes to `q` lets the assistant do, beside what it asks.
     fn leave(&mut self, q: &Question, head: &Spot) {
-        let areas: Vec<_> = q.areas.keys().map(|a| a.name()).collect();
+        // That it can't be undone stands beside its title.
+        let said = |a: &&Area| q.for_good && **a == Area::Irreversible;
+        let areas = q.areas.keys().filter(|a| !said(a));
+        let areas: Vec<_> = areas.map(|a| a.name()).collect();
         if let Some(n) = q.yes.filter(|_| !areas.is_empty()) {
-            let text = format!("{n} counts as your yes for: {}", areas.join(", "));
+            let text = format!("With {n} you also say yes to: {}", areas.join(", "));
             self.text(&text, 3, grey(), Some(head.clone()));
         }
     }

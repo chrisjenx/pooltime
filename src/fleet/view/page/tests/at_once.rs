@@ -225,3 +225,17 @@ fn the_cursor_stays_on_the_answer() {
     p.key(KeyCode::Down);
     assert_ne!(p.page().at, Spot::Choice(Key::Asked(2), 1));
 }
+
+/// Under its title a question has only one line that begins with a number, and says once what can't be undone.
+#[test]
+fn what_the_yes_is_to_is_said_without_a_number_before_it() {
+    let mut p = for_good(
+        json!({"yes": 1, "areas": {"irreversible": "ask"}}),
+        (104, 52),
+    );
+    p.hasnt("you also say yes");
+    p.hasnt("Can't be undone");
+    let its = json!({"yes": 1, "areas": {"irreversible": "ask", "look": "some"}});
+    let mut p = for_good(its, (104, 52));
+    p.has("   With 1 you also say yes to: Visible changes\n");
+}

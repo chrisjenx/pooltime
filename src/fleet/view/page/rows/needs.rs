@@ -9,7 +9,7 @@ use super::super::super::model::{plain, wrap};
 use super::super::super::news::cut;
 use super::super::super::ui::{grey, AMBER};
 use super::super::{data, press, Open, Spot};
-use super::{bold, ends, green, width, Builder, Part, LOW, NARROW};
+use super::{bold, ends, green, group_name, width, Builder, Part, LOW, NARROW};
 use crate::fleet::list::state::State;
 
 fn amber() -> Style {
@@ -87,7 +87,7 @@ impl Builder<'_> {
             let mut left = self.sign(&spot, "✓", green());
             let room = self.width.saturating_sub(width(&left) + width(&says) + 3);
             let title = cut(&plain(&r.title), room);
-            left.push(Span::styled(title, self.style(&spot, Style::new())));
+            left.push(Span::styled(title, grey()));
             left.push(Span::raw("   "));
             return self.push([left, says].concat(), Some(spot));
         }
@@ -129,7 +129,7 @@ impl Builder<'_> {
             Span::raw(" "),
             Span::styled("✓", sign),
             Span::raw(" "),
-            Span::styled(name, bold()),
+            Span::styled(name, group_name()),
             Span::styled(number, grey()),
         ];
         self.heading(Line::from(line));

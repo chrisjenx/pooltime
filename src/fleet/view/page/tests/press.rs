@@ -442,3 +442,38 @@ fn it_can_be_told_in_a_narrow_window() {
     press(p.key(KeyCode::Char('1')));
     p.has("✓ Postcode check   passed just now");
 }
+
+/// On the own page: where more comes after a step of theirs, the press there only goes on.
+#[test]
+fn the_steps_say_which_press_passes_them() {
+    let mut p = at_a_step(1);
+    p.ctrl('x');
+    p.has("only you: “fine, go on” on the list");
+    let (l, f) = drawn();
+    let mut p = drawn::shown(&l, f, (140, 40));
+    p.ctrl('x');
+    p.has("only you: “fine, close it” on the list");
+}
+
+#[test]
+fn in_a_small_window_the_keys_are_said_too() {
+    let mut p = on_it((80, 24));
+    let says = p.says();
+    assert!(
+        says.starts_with("1 fine, close it · 2 something missing"),
+        "{says}"
+    );
+    press(p.key(KeyCode::Char('1')));
+    assert!(p.says().starts_with("enter takes it back"));
+    let mut p = list((80, 24));
+    at_spot(&mut p, Spot::Question(Key::Asked(2)));
+    p.key(KeyCode::Enter);
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    let says = p.says();
+    assert!(
+        says.starts_with("can't be undone: enter again for “Delete the 340")
+            && says.ends_with("esc: not yet"),
+        "{says}"
+    );
+}

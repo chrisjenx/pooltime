@@ -171,7 +171,7 @@ impl Page {
         };
         vec![
             format!("{fine}{more}"),
-            say("2 something is missing", "2 not yet"),
+            say("2 something is missing", "2 something missing"),
             opens,
             say("opt+↑↓ next part", "opt+↑↓ part"),
             say("tab for the chat", "tab: chat"),

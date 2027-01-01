@@ -13,7 +13,8 @@ use super::super::super::ui::{grey, GREEN, RED};
 use super::super::{data, press, Fold, Open, Spot};
 use super::decides::fill;
 use super::{
-    bold, ends, fit, green, link_of, on_day, width, Builder, Part, LOW, NARROW, SMALL, WIDE,
+    bold, ends, fit, green, group_name, link_of, on_day, width, Builder, Part, LOW, NARROW, SMALL,
+    WIDE,
 };
 use crate::fleet::list::state::{Parts, State, Stood, Stuck, Why};
 use crate::fleet::list::{By, Group, Request, Source};
@@ -207,7 +208,7 @@ impl Builder<'_> {
             Span::raw(" "),
             Span::styled(sign, style),
             Span::raw(" "),
-            Span::styled(name.to_owned(), bold()),
+            Span::styled(name.to_owned(), group_name()),
             Span::styled(format!("  {n}"), grey()),
         ];
         if !more.is_empty() && self.width >= NARROW {
@@ -226,7 +227,7 @@ impl Builder<'_> {
         let open = self.unfolded(Fold::Queued);
         self.begins();
         let mut line = self.sign(&spot, if open { "▾" } else { "▸" }, grey());
-        line.push(Span::styled("queued", self.style(&spot, bold())));
+        line.push(Span::styled("queued", self.style(&spot, group_name())));
         line.push(Span::styled(format!("  {}", its.len()), grey()));
         let found = |n: &&u64| self.read.whole.requests[n].own.is_some();
         let found = its.iter().filter(found).count();
@@ -274,10 +275,13 @@ impl Builder<'_> {
         let r = &self.read.whole.requests[&n];
         let s = self.stood(n);
         let title = plain(&r.title);
-        let style = self.style(&spot, Style::new());
+        let fine = self.page.fine.contains_key(&n);
+        let style = match fine {
+            true => grey(),
+            false => self.style(&spot, Style::new()),
+        };
         let lead = self.lead(&spot, 1, 3);
         let (says, right) = self.says_of(n, r, &s);
-        let fine = self.page.fine.contains_key(&n);
         if self.width < NARROW {
             let left = vec![lead, Span::styled(title, style)];
             self.push(ends(left, right, self.width), Some(spot.clone()));
