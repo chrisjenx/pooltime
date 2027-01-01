@@ -97,7 +97,7 @@ class AppUpdateBarTest {
 
     @Test
     fun failed() {
-        show("failed", offered.copy(step = Step.Failed, wanted = true), theme = ThemeMode.Dark)
+        show("failed", offered.copy(step = Step.Failed(), wanted = true), theme = ThemeMode.Dark)
         rule.onNodeWithText("Couldn't get pooltime 1.90.0").assertIsDisplayed()
     }
 

@@ -206,7 +206,8 @@ with the copies of files handed to other apps when the phone leaves the fleet.
 When the fleet server's release carries a newer app than the one installed, a line above the session
 list says so, such as **pooltime 1.90.0 is ready**. **Update** downloads it (about 11 MB) and opens
 Android's own installer, which always asks; you stay joined. The first time, Android also wants
-**Allow from this source** switched on for pooltime: the line opens that setting. **✕** puts the line
+**Allow from this source** switched on for pooltime: the line opens that setting. Google Play Protect may offer to scan an app it hasn't seen (**More
+details**, **Install without scanning** goes on without). **✕** puts the line
 away until the next version; Settings still has **Update to 1.90.0** beside the app's version.
 
 The app comes from the fleet server, never from elsewhere: the server takes it from its own release,

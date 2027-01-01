@@ -55,10 +55,10 @@ class AppUpdateOffer(
 
 /**
  * The app's own update for the screen it is called on, which also opens Android's installer when the
- * file is there: only while this screen is in front and [here], never over something else.
+ * file is there: only while this screen is in front, never over something else.
  */
 @Composable
-fun rememberAppUpdate(installer: AppInstaller?, here: Boolean = true): AppUpdateOffer? {
+fun rememberAppUpdate(installer: AppInstaller?): AppUpdateOffer? {
     val koin = getKoin()
     val update = remember(koin) { koin.getOrNull<AppUpdate>() } ?: return null
     installer ?: return null
@@ -68,9 +68,11 @@ fun rememberAppUpdate(installer: AppInstaller?, here: Boolean = true): AppUpdate
     var afterSetting by rememberSaveable { mutableStateOf(false) }
     LifecycleResumeEffect(installer) {
         allowed = installer.allowed()
+        // Back without it: nothing goes on by itself when it is switched on some other time.
+        if (!allowed) afterSetting = false
         onPauseOrDispose {}
     }
-    val front = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value == Lifecycle.State.RESUMED && here
+    val front = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value == Lifecycle.State.RESUMED
     // Away in the setting is not elsewhere: the file is waited for.
     val waits = front || afterSetting
     DisposableEffect(update, waits) {
@@ -86,13 +88,13 @@ fun rememberAppUpdate(installer: AppInstaller?, here: Boolean = true): AppUpdate
             update.update()
         } else if (u.wanted && allowed && u.step is Step.Ready) {
             afterSetting = false
-            update.takeInstall()?.let { installer.install(it.path) }
+            update.takeInstall()?.let { if (!installer.install(it.path)) update.notOpened() }
         }
     }
     u ?: return null
     return AppUpdateOffer(
         u,
-        needsSetting = u.wanted && !allowed && u.step != Step.Failed,
+        needsSetting = u.wanted && !allowed && u.step !is Step.Failed,
         onUpdate = update::update,
         onSetting = {
             afterSetting = true
@@ -114,7 +116,7 @@ fun AppUpdateBar(o: AppUpdateOffer, modifier: Modifier = Modifier) {
     val words = @Composable { text: String -> Text(text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium) }
     when {
         o.needsSetting -> ActionBar(amber, m, SETTING, o.onSetting) { words(NEEDS_OK) }
-        step == Step.Failed -> ActionBar(amber, m, "Try again", o.onUpdate) { words("Couldn't get $name") }
+        step is Step.Failed -> ActionBar(amber, m, "Try again", o.onUpdate) { words(if (step.opening) NOT_OPENED else "Couldn't get $name") }
         step is Step.Getting || step is Step.Ready -> Box(m) {
             ActionBar(scheme.onSurfaceVariant, content = scheme.onSurface, actions = {}) {
                 Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) { words("$name · ${progress(o.ui)}") }
@@ -150,8 +152,8 @@ fun AppVersionLine(o: AppUpdateOffer?) {
                 say("$mine · $NEEDS_OK")
                 TextButton(onClick = o.onSetting) { Text(SETTING) }
             }
-            step == Step.Failed -> {
-                say("$mine · couldn't get $version")
+            step is Step.Failed -> {
+                say("$mine · ${if (step.opening) NOT_OPENED else "Couldn't get $version"}")
                 TextButton(onClick = o.onUpdate) { Text("Try again") }
             }
             step is Step.Getting || step is Step.Ready -> say("$mine · getting $version, ${progress(o.ui)}")
@@ -164,6 +166,7 @@ fun AppVersionLine(o: AppUpdateOffer?) {
 }
 
 private const val NEEDS_OK = "Android needs your OK once"
+private const val NOT_OPENED = "Android's installer didn't open"
 private const val SETTING = "Open the setting"
 
 private fun got(ui: AppUpdateUi): Long = (ui.step as? Step.Getting)?.got ?: ui.app.size

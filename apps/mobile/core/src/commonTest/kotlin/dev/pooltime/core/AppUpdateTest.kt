@@ -144,7 +144,7 @@ class AppUpdateTest {
             u.shown(true)
             u.update()
             advanceUntilIdle()
-            assertEquals(Step.Failed, u.ui.value?.step, "$says")
+            assertEquals(Step.Failed(), u.ui.value?.step, "$says")
             assertNull(u.takeInstall())
             assertEquals(emptySet(), packages.files.keys, "it is deleted")
         }
@@ -157,13 +157,54 @@ class AppUpdateTest {
         instead = { req -> if (req.url.parameters["offset"] == "0") { val n = req.url.parameters["len"]!!.toInt(); respond(apk.copyOf(n), HttpStatusCode.OK, headersOf(FleetApi.FILE_SIZE_HEADER, "${apk.size}")) } else json("""{"error":"busy"}""", HttpStatusCode.ServiceUnavailable) }
         u.update()
         advanceUntilIdle()
-        assertEquals(Step.Failed, u.ui.value?.step)
+        assertEquals(Step.Failed(), u.ui.value?.step)
         instead = null
         asked.clear()
         u.update()
         advanceUntilIdle()
         assertContentEquals(apk, packages.files[assertNotNull(u.takeInstall()).name])
         assertEquals("app/1.87.0 ${AppDownload.PART}", asked.first())
+    }
+
+    @Test
+    fun aServerThatRestartedIsWaitedFor() = runTest {
+        val u = update()
+        u.shown(true)
+        var refused = 2
+        instead = { req ->
+            val from = req.url.parameters["offset"]!!.toInt()
+            val len = req.url.parameters["len"]!!.toInt()
+            if (from > 0 && refused-- > 0) {
+                json("""{"error":"gone"}""", HttpStatusCode.NotFound)
+            } else {
+                respond(apk.copyOfRange(from, from + len), HttpStatusCode.OK, headersOf(FleetApi.FILE_SIZE_HEADER, "${apk.size}"))
+            }
+        }
+        u.update()
+        advanceUntilIdle()
+        assertContentEquals(apk, packages.files[assertNotNull(u.takeInstall()).name])
+        // On another release by now: that one is offered instead.
+        update().let {
+            packages.files.clear()
+            it.shown(true)
+            instead = { json("""{"error":"gone"}""", HttpStatusCode.NotFound) }
+            answer = offer("1.88.0", 1_088_000)
+            it.update()
+            advanceUntilIdle()
+            assertEquals(AppUpdateUi(assertNotNull(it.ui.value).app), it.ui.value)
+            assertEquals("1.88.0", it.ui.value?.app?.version)
+        }
+    }
+
+    @Test
+    fun putAwayWhileItComesNothingOpens() = runTest {
+        val u = update()
+        u.shown(true)
+        u.update()
+        u.hide()
+        advanceUntilIdle()
+        assertNull(u.takeInstall())
+        assertEquals(true, u.ui.value?.hidden)
     }
 
     @Test

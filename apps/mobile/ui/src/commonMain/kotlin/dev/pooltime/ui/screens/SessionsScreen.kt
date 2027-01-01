@@ -231,8 +231,7 @@ fun SessionsScreen(
                     KeptBar(notes) { haptics.tap(); onOpen(dev.pooltime.core.proto.FleetSession(sessionId = it.session, name = it.name)) }
                 }
                 ui.updateProblem?.let { UpdateBar(it, onDismiss = { vm.dismissUpdate(it) }) }
-                // Beside an open session (a wide window) the installer never opens by itself: it may be typed in.
-                val update = rememberAppUpdate(rememberAppInstaller(), here = selectedId == null)
+                val update = rememberAppUpdate(rememberAppInstaller())
                 if (update != null && (ui.link == Link.Live || update.ui.wanted)) AppUpdateBar(update)
             }
         },

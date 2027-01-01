@@ -46,7 +46,9 @@ data class AppUpdateUi(
 
         /** On the phone and checked. */
         data class Ready(val file: ApkFile) : Step
-        data object Failed : Step
+
+        /** [opening]: it is here, but Android's installer didn't open. */
+        data class Failed(val opening: Boolean = false) : Step
     }
 }
 
@@ -114,9 +116,11 @@ class AppUpdate(
         _ui.value = null
     }
 
-    fun hide() = change {
-        prefs.set(HIDDEN, it.app.version)
-        it.copy(hidden = true)
+    fun hide() {
+        val u = _ui.value ?: return
+        job?.cancel()
+        prefs.set(HIDDEN, u.app.version)
+        _ui.value = AppUpdateUi(u.app, hidden = true)
     }
 
     /** Gets it, or what a try before got, to be installed next ([takeInstall]). */
@@ -142,6 +146,9 @@ class AppUpdate(
         return ready.file
     }
 
+    /** What [takeInstall] gave couldn't be handed over. */
+    fun notOpened() = change { it.copy(step = AppUpdateUi.Step.Failed(opening = true)) }
+
     private fun change(to: (AppUpdateUi) -> AppUpdateUi) {
         _ui.value = _ui.value?.let(to)
     }
@@ -154,7 +161,7 @@ class AppUpdate(
             val apk = (verdict as? ApkVerdict.Update)?.apk
             if (apk == null || apk.code != app.code) {
                 drop()
-                change { it.copy(step = AppUpdateUi.Step.Failed) }
+                change { it.copy(step = AppUpdateUi.Step.Failed()) }
                 return
             }
             prefs.set(KEPT, "${app.version} ${whole.name}")
@@ -163,7 +170,7 @@ class AppUpdate(
         } catch (e: Exception) {
             coroutineContext.ensureActive()
             // What came stays, and the next try goes on from there.
-            change { it.copy(step = AppUpdateUi.Step.Failed) }
+            change { it.copy(step = AppUpdateUi.Step.Failed()) }
         }
     }
 
@@ -208,6 +215,13 @@ class AppUpdate(
             try {
                 return block()
             } catch (e: ApiError.Unreachable) {
+                delay(wait)
+            } catch (e: ApiError.Server) {
+                if (e.status != 404) throw e
+                // The server was restarted: it checks the app it has before it hands it out again, or
+                // has another one by now, which ends this download.
+                ask()
+                coroutineContext.ensureActive()
                 delay(wait)
             } catch (e: CancellationException) {
                 // This download, or only the connection under it.
