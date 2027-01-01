@@ -336,6 +336,7 @@ pub(super) fn open_of(spot: &Spot) -> Option<super::Open> {
         Spot::Script(n) | Spot::Wrote(n) | Spot::New(n) => Some(Question(Key::Change(*n))),
         Spot::Request(n) | Spot::Tell(n) | Spot::On(n, _) | Spot::Link(n, _) => Some(Request(*n)),
         Spot::Drop(n) | Spot::DropYes(n) | Spot::DropNo(n) => Some(Request(*n)),
+        Spot::Fine(n) | Spot::Missing(n) => Some(Request(*n)),
         Spot::Decision(n) | Spot::Undo(n) | Spot::UndoYes(n) | Spot::UndoNo(n) => {
             Some(Decision(*n))
         }
@@ -530,6 +531,7 @@ impl Page {
             }
             Spot::On(_, id) | Spot::Session(id) => named(id),
             Spot::Request(n) | Spot::Tell(n) | Spot::Link(n, _) | Spot::Drop(n) => on(*n),
+            Spot::Fine(n) | Spot::Missing(n) => on(*n),
             _ => None,
         }
     }

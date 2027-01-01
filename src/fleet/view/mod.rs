@@ -147,6 +147,11 @@ enum Msg {
     },
     /// What came of something else done on a list's page; none: it went well.
     ListTold(Option<String>),
+    /// A request was said to be fine, or that no more.
+    ListPressed {
+        ask: page::PressAsk,
+        got: anyhow::Result<u64>,
+    },
     /// What came of the owner's word to the page of a set-up.
     SetupTold {
         list: String,
@@ -928,11 +933,20 @@ fn ui_turns(
                 text,
                 send_id,
                 about,
+                missing,
             }) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 answers.push(rt.spawn(async move {
-                    let got = c.list_say(&list, &text, &send_id, about).await;
+                    let got = c.list_say(&list, &text, &send_id, about, missing).await;
                     let _ = tx.send(Msg::ListSaid { list, send_id, got });
+                }));
+            }
+            Action::Page(page::Do::Press(ask)) => {
+                let (c, tx) = (client.clone(), tx.clone());
+                answers.push(rt.spawn(async move {
+                    let (list, what, body) = ask.call();
+                    let got = c.list_change(list, &what, body).await;
+                    let _ = tx.send(Msg::ListPressed { ask, got });
                 }));
             }
             Action::Page(page::Do::Drop { list, request }) => {
@@ -1016,6 +1030,7 @@ fn ui_turns(
             answers.push(send_dismissal(rt, client, tx, s));
         }
         app.answers_leave(now);
+        app.fine_leaves(now);
         for s in app.answers_due(now, attach.is_some(), false) {
             answers.push(send_answer(rt, client, tx, s));
         }
@@ -1535,6 +1550,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
             } => app.dialog_read(&session, &dialog, got.map(|p| *p), now),
             Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got, now),
             Msg::ListTold(why) => app.page_told(why, now),
+            Msg::ListPressed { ask, got } => app.pressed(&ask, got, now),
             Msg::SetupTold { list, ask, got } => app.setup_told(&list, &ask, got, now),
             Msg::Start(came) => app.start_came(came, now),
             Msg::Web(ask_page::Tell::Trouble(text)) => app.set_status(text, true, now),

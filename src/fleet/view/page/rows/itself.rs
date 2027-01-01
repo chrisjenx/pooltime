@@ -493,7 +493,7 @@ impl<'a> Builder<'a> {
         match (x.group, x.check.as_deref().and_then(Fact::of)) {
             (Group::Yours, _) => match x.area.filter(|a| l.level(*a) > Level::Ask) {
                 Some(a) => format!("you, or it decides by itself ({})", a.name()),
-                None => "only you".into(),
+                None => "only you: “fine, close it” on the list".into(),
             },
             (_, Some(Fact::Merged)) => "GitHub says the pull request is merged".into(),
             (_, Some(Fact::Green)) => "GitHub says all checks are green".into(),

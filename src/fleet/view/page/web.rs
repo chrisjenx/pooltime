@@ -66,7 +66,6 @@ impl App {
             reply: a.reply,
             asks,
             tried: None,
-            for_good: false,
             due: Instant::now(),
             state: HeldState::Sending,
             go: None,

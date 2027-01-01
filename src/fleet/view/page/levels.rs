@@ -73,12 +73,6 @@ impl Held {
     pub(super) fn is_yes(&self) -> bool {
         matches!(self.key, Key::Change(_)) && self.picked == Some(1)
     }
-
-    /// The seconds until it goes.
-    pub(super) fn left(&self, now: Instant) -> u128 {
-        let left = self.due.saturating_duration_since(now);
-        left.as_millis().div_ceil(1000)
-    }
 }
 
 impl Send {
@@ -194,7 +188,7 @@ impl Page {
                 Spot::Question(k.clone())
             }
             Spot::DropYes(n) if self.dropping == Some(*n) => Spot::DropNo(*n),
-            Spot::DropYes(n) => Spot::Request(*n),
+            Spot::DropYes(n) | Spot::Fine(n) => Spot::Request(*n),
             Spot::Back(n) => Spot::Question(Key::Change(*n)),
             Spot::Level(a, _) => Spot::Area(*a),
             Spot::UndoYes(n) if self.undoing == Some(*n) => Spot::UndoNo(*n),
@@ -401,7 +395,7 @@ impl App {
             let p = self.page();
             return p.note("not sent: it changed just now, look again", now);
         }
-        self.hold(key.clone(), shown, picked, words, yes, now);
+        self.hold(key.clone(), shown, picked, words, now);
         self.close_answered(&key, false, now);
     }
 

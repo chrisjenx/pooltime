@@ -8,10 +8,9 @@ use unicode_width::UnicodeWidthStr;
 use super::super::super::model::{plain, wrap};
 use super::super::super::news::cut;
 use super::super::super::ui::{grey, AMBER};
-use super::super::{data, Open, Spot};
-use super::{bold, ends, width, Builder, Part, LOW, NARROW};
+use super::super::{data, press, Open, Spot};
+use super::{bold, ends, green, width, Builder, Part, LOW, NARROW};
 use crate::fleet::list::state::State;
-use crate::fleet::list::Group;
 
 fn amber() -> Style {
     Style::new().fg(AMBER)
@@ -82,6 +81,16 @@ impl Builder<'_> {
         let spot = Spot::Request(n);
         let (l, s) = (&self.read.whole, self.stood(n));
         let r = &l.requests[&n];
+        if let Some(f) = self.page.fine.get(&n) {
+            let (done, rest) = f.says(self.now);
+            let says = vec![Span::styled(done, green()), Span::styled(rest, grey())];
+            let mut left = self.sign(&spot, "✓", green());
+            let room = self.width.saturating_sub(width(&left) + width(&says) + 3);
+            let title = cut(&plain(&r.title), room);
+            left.push(Span::styled(title, self.style(&spot, Style::new())));
+            left.push(Span::raw("   "));
+            return self.push([left, says].concat(), Some(spot));
+        }
         let right = self.who("the assistant", s.live.as_ref().and_then(|l| l.since));
         let mut left = self.sign(&spot, "?", amber());
         let asks = ": fine to go on?";
@@ -90,17 +99,20 @@ impl Builder<'_> {
             .saturating_sub(width(&left) + asks.width() + width(&right) + 2);
         let asks = format!("{}{asks}", cut(&plain(&r.title), room));
         left.push(Span::styled(asks, self.style(&spot, Style::new())));
-        let stages = l.stages_of(n).into_iter();
-        let mut later =
-            stages.skip_while(|x| x.group != Group::Yours || r.passed.contains_key(&x.name));
-        let then = later.nth(1).map(|x| format!("then: {}", plain(&x.name)));
+        let (part, then) = match press::offer(self.read, n, &s) {
+            Some(o) => (o.part, o.then),
+            None => (None, press::next(self.read, n)),
+        };
+        let part = part.map(|p| format!("its part {p}"));
+        let then = part.into_iter().chain(then.map(|t| format!("then: {t}")));
         let live = Some(self.is_live(n, r, &s)).filter(|t| !t.is_empty());
-        let more: Vec<String> = then.into_iter().chain(live).collect();
+        let more: Vec<String> = then.chain(live).collect();
         let more = Span::styled(format!("   {}", more.join(" · ")), grey());
         if self.width >= NARROW {
             left.push(more);
         }
         self.push(ends(left, right, self.width), Some(spot));
+        self.missing(n);
     }
 
     /// What only their yes is missing for.
@@ -108,12 +120,17 @@ impl Builder<'_> {
         if self.height >= LOW {
             self.gap();
         }
+        let left = its.iter().filter(|n| !self.page.fine.contains_key(n));
+        let (sign, name, number) = match left.count() {
+            0 => (green(), "Finished", String::new()),
+            n => (amber(), "Finished: fine to close?", format!("  {n}")),
+        };
         let line = vec![
             Span::raw(" "),
-            Span::styled("✓", amber()),
+            Span::styled("✓", sign),
             Span::raw(" "),
-            Span::styled("Finished: fine to close?", bold()),
-            Span::styled(format!("  {}", its.len()), grey()),
+            Span::styled(name, bold()),
+            Span::styled(number, grey()),
         ];
         self.heading(Line::from(line));
         self.requests(its);
@@ -151,7 +168,9 @@ impl Builder<'_> {
     /// What the page shows of each, in the words of its groups: counted from its own rows, so that the
     /// two never disagree.
     pub(super) fn all_counts(&self) -> Counted {
-        let of = |s: State| self.groups.iter().filter(|(_, x)| *x == s).count();
+        let fine = |n: &u64| self.page.fine.contains_key(n);
+        let its = || self.groups.iter().filter(|(n, _)| !fine(n));
+        let of = |s: State| its().filter(|(_, x)| *x == s).count();
         let waits = |k: &super::Key| self.app.waits(k);
         let rows = self.page.rows.iter().filter(|r| waits(&r.key)).count();
         let changes = self.page.changes.iter();
