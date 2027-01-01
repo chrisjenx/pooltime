@@ -746,8 +746,8 @@ impl ClaudeCli {
             // Why is in the log: its user reads this.
             Ok(done) => done.map_err(Into::into).flatten().map_err(|_| {
                 anyhow::anyhow!(
-                    "{REPLY_QUEUED}: the session could not be started. Open it to see why; it gets \
-                     the reply when it starts"
+                    "{REPLY_QUEUED}: the session could not be started. Open it in pooltime view to \
+                     see why; it gets the reply when it starts"
                 )
             }),
             // Still restarting; it delivers the reply when it is up.
@@ -1630,8 +1630,8 @@ esac
         };
         assert_eq!(
             said,
-            "the reply is queued: the session could not be started. Open it to see why; it gets the \
-             reply when it starts"
+            "the reply is queued: the session could not be started. Open it in pooltime view to see \
+             why; it gets the reply when it starts"
         );
         assert_eq!(json(&file)["queuedPrompt"], "go on", "once");
     }
