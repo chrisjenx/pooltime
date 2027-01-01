@@ -14,6 +14,8 @@ import org.koin.core.context.GlobalContext
 import dev.pooltime.core.push.PushConfig
 import dev.pooltime.core.push.PushProvider
 import dev.pooltime.core.push.PushTokens
+import dev.pooltime.core.push.draws
+import dev.pooltime.core.repo.SettingsRepository
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
@@ -62,8 +64,10 @@ class PooltimeMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         val data = message.data
         if (data.isEmpty()) return
-        val notifier = GlobalContext.getOrNull()?.getOrNull<Notifier>() as? AndroidNotifier ?: return
-        if (data["event"] != "clear" && AppForeground.visible.value) return
+        val koin = GlobalContext.getOrNull() ?: return
+        val notifier = koin.getOrNull<Notifier>() as? AndroidNotifier ?: return
+        val on = koin.getOrNull<SettingsRepository>()?.settings?.value?.notifications != false
+        if (!draws(data["event"], AppForeground.visible.value, on)) return
         notifier.remote(data)
     }
 }
