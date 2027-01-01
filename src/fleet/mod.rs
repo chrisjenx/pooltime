@@ -37,3 +37,4 @@ pub mod transcript;
 pub mod tunnel;
 pub mod view;
 pub mod words;
+pub mod wrote;

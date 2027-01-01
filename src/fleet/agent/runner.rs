@@ -4859,15 +4859,18 @@ async fn handle(
                 peek.shown = checked(cfg, profiles, p, session_id, peek.shown).await;
             }
             let p = routed.unwrap_or(default);
-            let each = peek.belongs.iter_mut().filter(|b| !b.shown.is_empty());
-            let each = each.map(|b| async move {
-                let shown = std::mem::take(&mut b.shown);
-                b.shown = checked(cfg, profiles, p, session_id, shown).await;
+            let each = peek.belongs.iter_mut().map(|b| &mut b.shown);
+            let each = each.chain(peek.last.iter_mut().map(|l| &mut l.shown));
+            let each = each.filter(|its| !its.is_empty()).map(|its| async move {
+                *its = checked(cfg, profiles, p, session_id, std::mem::take(its)).await;
                 // Only what opens is offered.
-                b.shown.retain(|s| s.wont.is_none());
+                its.retain(|s| s.wont.is_none());
             });
             futures_util::future::join_all(each).await;
             profiles.dialogs().fill(&mut peek.question);
+            if *shown {
+                peek.plan = profiles.dialogs().plans.whole(session_id);
+            }
             peek.machine = cfg.machine.clone();
             Ok(CommandResult {
                 ok: true,
@@ -6647,6 +6650,11 @@ esac
                 ),
             ];
             std::fs::write(&file, rows.concat()).unwrap();
+            // Its plan is too long for the list of sessions, and another session has one too.
+            let long = format!("{}the end", "- a step\n".repeat(2000));
+            let plans = &t.set.dialogs().plans;
+            plans.hold(SA, "p1", &long);
+            plans.hold(SB, "p2", "another");
             for shown in [true, false] {
                 let cmd = Command::Peek {
                     session_id: SA.into(),
@@ -6654,7 +6662,16 @@ esac
                     shown,
                 };
                 let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
-                let got = r.peek.unwrap().shown;
+                let peek = r.peek.unwrap();
+                let plan = peek
+                    .plan
+                    .map(|p| (p.id, p.cut, p.text.ends_with("the end")));
+                assert_eq!(plan, shown.then(|| ("p1".into(), false, true)));
+                // With its last message goes what opens of that.
+                let last: Vec<_> = peek.last.iter().flat_map(|l| &l.shown).collect();
+                assert_eq!(last.len(), usize::from(shown), "{last:?}");
+                assert!(last.iter().all(|s| s.target.ends_with("/cart.png")));
+                let got = peek.shown;
                 if !shown {
                     assert_eq!(got, []);
                     continue;

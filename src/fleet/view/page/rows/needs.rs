@@ -192,7 +192,9 @@ impl Builder<'_> {
         let fine = |n: &u64| self.page.is_settled(*n) || self.only_stays(*n);
         let its = || self.groups.iter().filter(|(n, _)| !fine(n));
         let of = |s: State| its().filter(|(_, x)| *x == s).count();
-        let waits = |k: &super::Key| self.app.waits(k);
+        // What can't be answered before its machine is back isn't asked of them now.
+        let away = |k: &super::Key| matches!(self.app.shut_now(k), Some(super::Shut::Offline(_)));
+        let waits = |k: &super::Key| self.app.waits(k) && !away(k);
         let rows = self.page.rows.iter().filter(|r| waits(&r.key)).count();
         let changes = self.page.changes.iter();
         let changes = changes.filter(|n| waits(&super::Key::Change(**n))).count();
