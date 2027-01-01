@@ -111,6 +111,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -328,6 +329,8 @@ class SessionDetailViewModel(
             Built(items, rows, subs, md, backgroundWork(items), entries)
         }
         .flowOn(compute)
+        // Made once for all who read it.
+        .shareIn(viewModelScope, SharingStarted.Eagerly, replay = 1)
 
     val transcript: StateFlow<TranscriptUi> = combine(transcriptRepo.state, built, outbox.messages, repo.state, tick) { t, b, all, sessions, _ ->
         // Offline: what it was doing is not known now, so nothing runs and no card or chip is offered.

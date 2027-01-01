@@ -60,6 +60,8 @@ import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import dev.pooltime.ui.components.focusOnShow
@@ -458,7 +460,7 @@ private fun ChatComposer(
                 },
                 end = {
                     if (streaming) {
-                        FilledIconButton(onClick = onStop, modifier = Modifier.size(40.dp)) { Box(Modifier.size(14.dp).padding(1.dp)) { Surface(color = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.fillMaxSize()) {} } }
+                        FilledIconButton(onClick = onStop, modifier = Modifier.size(40.dp).semantics { contentDescription = "Stop" }) { Box(Modifier.size(14.dp).padding(1.dp)) { Surface(color = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.fillMaxSize()) {} } }
                     } else {
                         FilledIconButton(onClick = onSend, enabled = canSend, modifier = Modifier.size(40.dp)) { Icon(Icons.AutoMirrored.Filled.Send, "Send", Modifier.size(20.dp)) }
                     }
