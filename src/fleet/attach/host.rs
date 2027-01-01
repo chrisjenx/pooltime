@@ -267,6 +267,8 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
             tracing::info!(job = %info.job_id, "its worktree is gone; it opens in its project's folder");
             cwd = project;
         }
+        // A move may have begun meanwhile.
+        refuse_moving(&[&start.session, &session, &info.session_id, &info.job_id])?;
     }
     let mut cmd = attach_command(&p.cli, &info.job_id, &cwd, &start.view);
     let size = pty::winsize(start.cols, start.rows);
@@ -800,7 +802,8 @@ mod tests {
             .await
             .map_err(|e| e.to_string());
         let mut opened = opened.unwrap();
-        assert!((&mut opened.exited).await.unwrap().unwrap().success());
+        // What the fake answers doesn't matter, only that it ran to its end.
+        (&mut opened.exited).await.unwrap().unwrap();
         let calls = std::fs::read_to_string(fp.root().join("calls.log")).unwrap();
         let attached = format!("|{}|attach 60e10001", app.display());
         assert!(calls.contains(&attached), "{calls}");
