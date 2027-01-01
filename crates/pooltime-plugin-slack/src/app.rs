@@ -38,7 +38,8 @@ pub const ACTIVE_IDLE_SECS: u64 = 180;
 /// … and the owner typed into the session within this long (or it is attached).
 pub const RECENT_TYPED_MS: u64 = 5 * 60_000;
 pub const MAX_IMAGES: usize = 4;
-pub const MAX_IMAGE_BYTES: u64 = 8_000_000;
+/// A file comes as base64 in one message of at most 8 MiB.
+pub const MAX_IMAGE_BYTES: u64 = 6_000_000;
 /// Socket Mode may drop briefly while reconnecting; only a longer outage is a problem.
 pub const SOCKET_GRACE: Duration = Duration::from_secs(300);
 /// First self-check after start.
@@ -1001,7 +1002,8 @@ impl App {
             if e.is_transport() {
                 slack_down = true;
                 problems.push(format!("Slack is unreachable ({e})."));
-            } else {
+            } else if e.code().is_some() {
+                // Not when it only says to ask less often.
                 problems.push(format!(
                     "Slack rejected the bot token ({e}); reinstall the app and update the `bot_token` secret."
                 ));
@@ -1009,7 +1011,7 @@ impl App {
         }
         if let Some(t) = &self.user_token {
             if let Err(e) = self.api.call("auth.test", t, &json!({})).await {
-                if !e.is_transport() {
+                if e.code().is_some() {
                     problems.push(format!(
                         "Slack rejected your user token ({e}), so your thread replies won't be cleaned up; update the `user_token` secret."
                     ));
@@ -1159,7 +1161,11 @@ impl App {
                     Some("message")
                         if s(ev, "channel_type").as_deref() == Some("im")
                             && ev.get("bot_id").is_none()
-                            && ev.get("subtype").is_none() =>
+                            && matches!(
+                                s(ev, "subtype").as_deref(),
+                                // A reply with a file, and one also sent to the channel.
+                                None | Some("file_share" | "thread_broadcast")
+                            ) =>
                     {
                         self.on_dm(ev).await
                     }
@@ -1188,6 +1194,12 @@ impl App {
             sid
         };
         match sid {
+            // A file alone: its job gets only text.
+            Some(sid) if text.trim().is_empty() => {
+                self.save_card(&sid).await;
+                let _ = self.bot("chat.postMessage", json!({"channel": ch, "thread_ts": thread_ts,
+                    "text": "Files don't reach the job, only text: write your reply as a message."})).await;
+            }
             Some(sid) => {
                 self.save_card(&sid).await;
                 self.deliver(&sid, &text, Some((&ch, &ts))).await

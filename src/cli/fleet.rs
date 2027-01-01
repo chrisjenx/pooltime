@@ -436,7 +436,11 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
                 ""
             }
         );
-        println!("machines: {}", names.join(", "));
+        let names = match names.is_empty() {
+            true => "none listed now".to_owned(),
+            false => names.join(", "),
+        };
+        println!("machines: {names}");
         if let Some(cut) = cut {
             println!("{cut} (would)");
         }

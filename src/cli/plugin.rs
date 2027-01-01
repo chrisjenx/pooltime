@@ -240,6 +240,12 @@ fn tail(text: &str, n: usize) -> Vec<&str> {
 
 async fn logs(paths: &Paths, name: &str, follow: bool, n: usize) -> anyhow::Result<i32> {
     let path = crate::plugins::log_path(paths, name);
+    if !path.exists() && builtin::find(builtins(), name).is_none() {
+        // A plugin that was taken out of the config keeps its log.
+        if !Config::load(paths)?.plugins.entries.contains_key(name) {
+            bail!("no plugin {name} (see `pooltime plugin list`)");
+        }
+    }
     let text = match std::fs::read(&path) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(_) if follow => String::new(),

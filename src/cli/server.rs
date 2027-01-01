@@ -4,7 +4,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use anyhow::Context;
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 
 use crate::config::{FleetCfg, Paths};
 use crate::fleet::server::auth::{CodeTrust, FleetAuth, Role, JOIN_TTL};
@@ -303,11 +303,11 @@ pub enum SyncCmd {
     /// List the copies of a synced file the server keeps (the current one and up to 10
     /// earlier, deleted ones included), or with --version make one current again: every
     /// machine takes it on its next pass.
+    #[command(group(ArgGroup::new("what").required(true).args(["path", "deleted_since"])))]
     Restore {
         /// The profile id, e.g. claude-personal.
         profile: String,
         /// The file's bundle path, e.g. memory/<repo>/MEMORY.md or config/settings.json.
-        #[arg(required_unless_present = "deleted_since")]
         path: Option<String>,
         /// The copy to bring back (its number in the list).
         #[arg(long, requires = "path")]
@@ -635,7 +635,17 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             Ok(0)
         }
         ServerCmd::Revoke { name, role } => {
-            let revoked = open_auth(&dir)?.revoke_roles(&name, role)?;
+            let auth = open_auth(&dir)?;
+            let codes = auth
+                .pending_codes()?
+                .iter()
+                .filter(|c| c.name == name && role.is_none_or(|r| r == c.role))
+                .count();
+            let revoked = auth.revoke_roles(&name, role)?;
+            if revoked.is_empty() && codes > 0 {
+                println!("{name} had not joined yet: its join code no longer works");
+                return Ok(0);
+            }
             if revoked.is_empty() {
                 match role {
                     Some(r) => eprintln!("no active {} token named {name}", r.as_str()),
@@ -773,10 +783,18 @@ pub async fn run(paths: &Paths, cmd: ServerCmd) -> anyhow::Result<i32> {
             let auth = open_auth(&dir)?;
             let tokens = auth.list()?;
             let versions = crate::fleet::server::update::read_versions(&dir);
-            for line in token_lines(&tokens, all, &versions) {
+            let lines = token_lines(&tokens, all, &versions);
+            let pending = auth.pending_codes()?;
+            if lines.is_empty() && pending.is_empty() {
+                println!(
+                    "no machine or view has joined yet (pooltime server add-machine NAME, or \
+                     add-view NAME)"
+                );
+            }
+            for line in lines {
                 println!("{line}");
             }
-            for c in auth.pending_codes()? {
+            for c in pending {
                 println!("{:<24} {:<8} join code pending", c.name, c.role.as_str());
             }
             Ok(0)
@@ -1468,9 +1486,6 @@ fn add(
             .contains(name)
         {
             eprintln!("warning: {name} is already an active machine. Its setup script skips the join on the machine joined as {name} (and drops this code), so running it there again is safe; joining any other machine with this code replaces {name}'s token, and the machine now running as {name} stops working");
-        }
-        if setup.ssh.is_none() {
-            eprintln!("warning: no --ssh: views will attach with the machine's own user@hostname, which has to resolve from them; if it may not, make the code again with --ssh me@{name}.example.lan (or change it later on the machine: pooltime agent set --ssh TARGET)");
         }
         let secret = crate::fleet::server::auth::JoinCode::decode(&code)?.code;
         let spki = (!system)

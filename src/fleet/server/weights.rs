@@ -55,7 +55,7 @@ pub fn parse(text: &str) -> anyhow::Result<Weights> {
 
 /// `[fleet.weights]`, `[fleet] start_on` and `[fleet.machines]` of the config file text.
 fn parse_all(text: &str) -> anyhow::Result<(Weights, StartOn, Machines)> {
-    let f: FileOnly = toml::from_str(text)?;
+    let f: FileOnly = toml::from_str(text).map_err(|e| crate::config::unquoted(text, &e))?;
     Ok((
         crate::config::weight_map(&f.fleet.weights),
         f.fleet.start_on,
@@ -230,6 +230,7 @@ pub(super) fn rewrite(
     let next = edit(&text).with_context(|| format!("editing {}", paths.config.display()))?;
     // The result must still be a valid config.
     toml::from_str::<crate::config::Config>(&next)
+        .map_err(|e| crate::config::unquoted(&next, &e))
         .with_context(|| format!("{} would not parse after the edit", paths.config.display()))?;
     paths.ensure()?;
     crate::fsutil::atomic_write(&paths.config, next.as_bytes(), 0o600)

@@ -2067,6 +2067,11 @@ fn server_commands_print_join_codes_and_list_tokens() {
         tokens.contains("mini") && tokens.contains("admin"),
         "{tokens}"
     );
+    // It never joined: its code goes, and that is said.
+    let out = run(&["server", "revoke", "mini"]);
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert!(said.contains("mini had not joined yet"), "{said}");
+    assert_eq!(out.status.code(), Some(0));
     assert_eq!(run(&["server", "revoke", "mini"]).status.code(), Some(1));
     // A saved join URL is what codes carry from then on, with its trust.
     let out = run(&[
@@ -2104,8 +2109,9 @@ fn server_commands_print_join_codes_and_list_tokens() {
         )),
         "{err}"
     );
-    // No --ssh: said; the onboard hint carries the same options.
-    assert!(err.contains("warning: no --ssh"), "{err}");
+    // No --ssh is no mistake (sessions open through the fleet server); the onboard hint
+    // carries the same options.
+    assert!(!err.contains("warning"), "{err}");
     assert!(
         err.contains("pooltime fleet onboard [user@]host --name mini-2 --repo app=https://github.com/example/app.git"),
         "{err}"

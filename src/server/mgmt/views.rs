@@ -71,7 +71,8 @@ pub struct StatusInputs {
 }
 
 pub(super) fn round4(x: f64) -> f64 {
-    (x * 10_000.0).round() / 10_000.0
+    // `+ 0.0`: the sum of nothing is -0.0, which would be shown with its sign.
+    (x * 10_000.0).round() / 10_000.0 + 0.0
 }
 
 /// Headroom left in the account-wide 7-day window (`1 - utilization`), `None` when unknown.

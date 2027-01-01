@@ -237,7 +237,12 @@ async fn open(paths: &Paths, machine: &str, command: &[String]) -> Result<i32> {
     }
     let files = match refresh(paths).await {
         Ok((files, r)) => {
-            if !r.machines.iter().any(|(m, _)| m == machine) {
+            // As OpenSSH matches host names, and as `last_listed` does.
+            if !r
+                .machines
+                .iter()
+                .any(|(m, _)| m.eq_ignore_ascii_case(machine))
+            {
                 let known: Vec<&str> = r.machines.iter().map(|(m, _)| m.as_str()).collect();
                 bail!(
                     "no machine {machine} that takes shells through the fleet server (there {})",

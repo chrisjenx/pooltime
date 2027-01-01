@@ -548,6 +548,38 @@ async fn clicks_from_someone_else_are_ignored_and_thread_replies_reach_the_sessi
 }
 
 #[tokio::test]
+async fn a_reply_with_a_file_or_also_sent_to_the_channel_counts() {
+    let h = start().await;
+    h.waiting("s8", question("s8", vec![q("Which?", &["A", "B"])]));
+    let ts = h.card_for("s8").await;
+    let send = |id: &str, subtype: &str, text: &str| {
+        let event = json!({"type": "message", "subtype": subtype, "channel_type": "im",
+            "user": OWNER, "channel": "D0123456789", "ts": format!("300.{id}"),
+            "thread_ts": ts, "text": text});
+        let frame = json!({"envelope_id": id, "type": "events_api", "payload": {"event": event}});
+        h.frames.send(frame.to_string()).unwrap();
+    };
+    send("1", "message_changed", "an edit is no reply");
+    // A file alone is said not to arrive.
+    send("2", "file_share", "");
+    until("the note", || {
+        let posts = h.slack.calls("chat.postMessage");
+        posts.iter().any(|c| {
+            c.body["text"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("Files don't"))
+        })
+    })
+    .await;
+    assert!(h.replies.lock().unwrap().is_empty());
+    send("3", "thread_broadcast", "take B");
+    until("the reply", || !h.replies.lock().unwrap().is_empty()).await;
+    let replies = h.replies.lock().unwrap().clone();
+    assert_eq!(replies, vec![("s8".to_string(), "take B".to_string())]);
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn removing_a_session_deletes_its_card() {
     let h = start().await;
     h.waiting("s4", question("s4", vec![q("Which?", &["A"])]));

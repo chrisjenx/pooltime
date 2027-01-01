@@ -246,6 +246,68 @@ fn status_json(h: &Home) -> Value {
     serde_json::from_str(&stdout_of(&a)).unwrap()
 }
 
+/// `pooltime status | head -1`: no panic, nothing on standard error, and a shell's code for it.
+#[test]
+fn a_closed_pipe_ends_a_command_quietly() {
+    let h = Home::new();
+    let err = h.dir.path().join("err");
+    // Writes until the pipe is closed for certain, then runs the command into it.
+    let script = r#"trap "" PIPE
+        { while (printf x) 2>/dev/null; do sleep 0.02; done
+          "$0" "$@"; echo "code $?" >&2; } 2>"$ERR" | true"#;
+    for (args, code) in [(&["server", "tokens"][..], 141), (&["--help"][..], 0)] {
+        let mut sh = Command::new("sh");
+        sh.args(["-c", script, env!("CARGO_BIN_EXE_pooltime")])
+            .args(args)
+            .env("ERR", &err)
+            .env("HOME", h.dir.path())
+            .env("POOLTIME_HOME", h.dir.path().join("pt"));
+        procs::assert(&mut sh).success();
+        let said = std::fs::read_to_string(&err).unwrap();
+        assert_eq!(said, format!("code {code}\n"), "{args:?}");
+    }
+}
+
+/// Bare `pooltime` says that the config isn't the one it goes by, and nothing quotes the file.
+#[test]
+fn a_broken_config_is_said_without_what_is_in_it() {
+    let h = Home::new();
+    let home = h.dir.path().join("broken");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "proxy_key = \"SEKRIT\n").unwrap();
+    let run = |args: &[&str]| {
+        let mut c = h.command(args);
+        let out = procs::output(c.env("POOLTIME_HOME", &home));
+        let text = [out.stdout, out.stderr].map(|b| String::from_utf8_lossy(&b).into_owned());
+        text.concat()
+    };
+    for args in [
+        &[][..],
+        &["status"][..],
+        &["doctor", "--no-version-check"][..],
+    ] {
+        let said = run(args);
+        assert!(said.contains("line 1, column"), "{args:?}: {said}");
+        assert!(!said.contains("SEKRIT"), "{args:?}: {said}");
+    }
+}
+
+/// What is missing names every way to give it, not only one.
+#[test]
+fn a_missing_choice_names_all_of_them() {
+    let h = Home::new();
+    for (args, want) in [
+        (&["agent", "share"][..], "--server"),
+        (&["agent", "trust"][..], "--all"),
+        (&["server", "sync", "restore", "p"][..], "--deleted-since"),
+    ] {
+        h.cli(args)
+            .failure()
+            .code(2)
+            .stderr(predicate::str::contains(want));
+    }
+}
+
 #[test]
 fn accounts_add_list_remove() {
     let h = Home::new();
@@ -268,8 +330,14 @@ fn accounts_add_list_remove() {
     assert!(out.contains("anthropic"), "{out}");
     assert!(out.contains("needs_login"), "{out}");
 
-    // Removing asks first; no answer means no.
-    h.cli(&["accounts", "remove", "alpha"]).failure();
+    // Removing asks first; no answer means no. One that isn't there is no question.
+    h.cli(&["accounts", "remove", "alpha"])
+        .failure()
+        .stdout(predicate::str::contains("Remove account 'alpha'"));
+    h.cli(&["accounts", "remove", "nobody"])
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("no account 'nobody'"));
     assert!(stdout_of(&h.cli(&["accounts", "list"]).success()).contains("alpha"));
 
     h.cli(&["accounts", "remove", "alpha", "--yes"])
@@ -280,7 +348,7 @@ fn accounts_add_list_remove() {
     assert!(out.contains("no accounts"), "{out}");
     h.cli(&["accounts", "remove", "alpha", "--yes"])
         .failure()
-        .stderr(predicate::str::contains("Unknown account"));
+        .stderr(predicate::str::contains("no account 'alpha'"));
 
     // `--email` without `--login` records the expected identity (shown in the list).
     h.cli(&["accounts", "add", "beta", "--email", "b@example.com"])
@@ -530,7 +598,7 @@ fn disconnect_falls_back_offline_when_port_is_not_pooltime() {
     let squatter = TcpListener::bind(("127.0.0.1", h.port)).unwrap();
     h.cli(&["disconnect"])
         .success()
-        .stderr(predicate::str::contains("Unresponsive"))
+        .stderr(predicate::str::contains("gives no answer"))
         .stdout(predicate::str::contains("claude-test"));
     assert_eq!(settings_of(&prof), original);
     assert!(!h.config().contains(".claude-test"));
@@ -1337,6 +1405,10 @@ fn fleet_machine(host: &Home, admin: bool, agent_server: &str, pool_port: u16) -
     }
     let code = stdout_of(&host.cli(&add).success());
     m.cli(&["view", "join", code.trim()]).success();
+    // No terminal to draw on: said, with what works there.
+    m.cli(&["view"])
+        .failure()
+        .stderr(predicate::str::contains("the view needs a terminal"));
     std::fs::write(
         m.pt().join("fleet/agent.toml"),
         format!(

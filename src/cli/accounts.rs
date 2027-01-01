@@ -290,6 +290,13 @@ pub async fn run(paths: &Paths, cmd: AccountsCmd) -> anyhow::Result<i32> {
             let c = client::require(paths).await?;
             // Never ask a question whose answer the pool would then refuse.
             c.check_manage().await?;
+            let known = c.get("/api/v1/status").await?;
+            if !known["accounts"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|a| a["id"] == *name))
+            {
+                bail!("no account '{name}' (see `pooltime accounts list`)");
+            }
             if !yes
                 && !client::confirm(&format!(
                     "Remove account '{name}' and its saved credentials from {}?",
@@ -332,6 +339,9 @@ pub async fn run(paths: &Paths, cmd: AccountsCmd) -> anyhow::Result<i32> {
             until,
             clear_override,
         } => {
+            if priority.is_none() && weight.is_none() && until.is_none() && !clear_override {
+                bail!("nothing to change: give --priority, --weight or --clear-override");
+            }
             let c = client::require(paths).await?;
             let mut body = serde_json::Map::new();
             if let Some(p) = priority {
@@ -380,7 +390,10 @@ fn parse_until(raw: &str, now: OffsetDateTime) -> anyhow::Result<String> {
     let d = humantime_serde::re::humantime::parse_duration(raw).map_err(|_| {
         anyhow!("--until must be an RFC 3339 time (2026-11-14T09:00:00Z) or a duration (2h, 3d)")
     })?;
-    let t = now + time::Duration::try_from(d).context("--until is too far away")?;
+    let t = now
+        .checked_add(time::Duration::try_from(d).context("--until is too far away")?)
+        .and_then(|t| t.replace_nanosecond(0).ok())
+        .context("--until is too far away")?;
     Ok(t.format(&Rfc3339)?)
 }
 
@@ -419,8 +432,12 @@ fn mode_of(flags: &SignInFlags, remote: bool) -> anyhow::Result<Mode> {
             "--mode callback cannot finish for a pool on another machine (its sign-in callback \
              listens on that machine only); use --mode paste"
         ),
+        // The browser brings the code back by itself there: this one would never be looked at.
+        Some(Mode::Callback) if flags.code.is_some() => {
+            bail!("--code is for --mode paste, not --mode callback")
+        }
         Some(m) => Ok(m),
-        None if remote || client::headless() => Ok(Mode::Paste),
+        None if remote || flags.code.is_some() || client::headless() => Ok(Mode::Paste),
         None => Ok(Mode::Callback),
     }
 }
@@ -925,7 +942,9 @@ mod tests {
 
     #[test]
     fn until_accepts_rfc3339_and_durations() {
-        let now = datetime!(2026-11-07 12:00 UTC);
+        // No fraction of a second: the time is shown in the account list.
+        let now = datetime!(2026-11-07 12:00:00.987654 UTC);
+        assert!(parse_until("99999y", now).is_err());
         assert_eq!(
             parse_until("2026-11-14T09:00:00Z", now).unwrap(),
             "2026-11-14T09:00:00Z"
@@ -933,6 +952,17 @@ mod tests {
         assert_eq!(parse_until("2h", now).unwrap(), "2026-11-07T14:00:00Z");
         assert_eq!(parse_until("3d", now).unwrap(), "2026-11-10T12:00:00Z");
         assert!(parse_until("soon", now).is_err());
+    }
+
+    #[test]
+    fn a_given_code_is_pasted_never_ignored() {
+        let flags = |mode| SignInFlags {
+            code: Some("c#s".into()),
+            mode,
+            ..SignInFlags::default()
+        };
+        assert_eq!(mode_of(&flags(None), false).unwrap(), Mode::Paste);
+        assert!(mode_of(&flags(Some(Mode::Callback)), false).is_err());
     }
 
     #[test]
