@@ -89,36 +89,31 @@ struct BranchScan {
 }
 
 impl BranchScan {
-    /// Open PRs (or none yet) change soon; merged or closed ones, and failures, rarely. A failure
+    /// None yet can change soon, and asking again is free; once there is one, another is rare, and asking
+    /// counts ([`super::gh_rest`]). How that one stands is asked by its number. A failure
     /// under another sign-in than `signin` is asked again at once.
     fn stale(&self, signin: Option<&Secret>) -> bool {
         if self.failed && self.signin.as_ref() != signin {
             return true;
         }
-        let live = self.prs.is_empty()
-            || self
-                .prs
-                .iter()
-                .any(|p| p.state == "OPEN" || p.state == "DRAFT");
-        let every = if live && !self.failed {
+        let every = if self.prs.is_empty() && !self.failed {
             BRANCH_RECHECK
         } else {
-            BRANCH_RECHECK_SETTLED
+            BRANCH_RECHECK_FOUND
         };
         self.checked.elapsed() >= every
     }
 }
 
 const BRANCH_RECHECK: Duration = Duration::from_secs(120);
-const BRANCH_RECHECK_SETTLED: Duration = Duration::from_secs(600);
+const BRANCH_RECHECK_FOUND: Duration = Duration::from_secs(600);
 
 fn gh_branch_prs(repo: &str, branch: &str, signin: Option<&Secret>) -> Option<Vec<BranchPr>> {
     branch_prs_by(Path::new("gh"), repo, branch, signin)
 }
 
-/// The newest 5 pull requests of `repo` from its own `branch`, by a read that is free while they stay as
-/// they are ([`super::gh_rest`]): every session's branch is asked about every other minute. One from a
-/// fork's branch is found only by its link in the transcript.
+/// The newest 5 pull requests of `repo` from its own `branch`, by a read that is free while there are none
+/// ([`super::gh_rest`]). One from a fork's branch is found only by its link in the transcript.
 fn branch_prs_by(
     gh: &Path,
     repo: &str,
@@ -1327,6 +1322,25 @@ mod tests {
             signin: None,
         };
         assert!(!failed.stale(None));
+        // None yet: soon again, which is free. Once there is one: later.
+        let asked = |prs: Vec<BranchPr>, ago: u64| BranchScan {
+            checked: Instant::now()
+                .checked_sub(Duration::from_secs(ago))
+                .unwrap(),
+            failed: false,
+            prs,
+            signin: None,
+        };
+        let open = || {
+            vec![BranchPr {
+                state: "OPEN".into(),
+                ..BranchPr::default()
+            }]
+        };
+        assert!(!asked(vec![], 100).stale(None));
+        assert!(asked(vec![], 130).stale(None));
+        assert!(!asked(open(), 500).stale(None));
+        assert!(asked(open(), 610).stale(None));
         assert!(failed.stale(Some(&Secret::new("made-up-1"))));
     }
 

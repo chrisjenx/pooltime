@@ -707,6 +707,9 @@ fn ui_turns(
         }
         if let Some(pages) = &app.pages {
             pages.here(|| app.answered_here());
+            if let Some((list, all)) = pages.goes_on().then(|| app.waiting_here()).flatten() {
+                pages.waiting(&list, all);
+            }
         }
         app.unreadable = client.unreadable();
         let quiet = now.duration_since(last_input);
@@ -1023,7 +1026,7 @@ fn ui_turns(
                 });
             }
             Action::Answer(of) => match &app.pages {
-                Some(pages) => pages.open(of),
+                Some(pages) => pages.open(of, app.page_list()),
                 None => app.set_status("The question's page can't be opened here.", true, now),
             },
             Action::Page(page::Do::Copy(n, text)) => match clipboard::copy(&text) {
@@ -1078,6 +1081,11 @@ fn ui_turns(
         }
         answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
+            // A page in the browser hears nothing of this view while a session has the screen.
+            if let Some(pages) = &app.pages {
+                pages.here(|| app.answered_here());
+                pages.away();
+            }
             let chat = app.chat(&s);
             let reads = chat.as_ref().map(|c| rt.spawn(c.follow(client.clone())));
             let end = away(app, |app| {
