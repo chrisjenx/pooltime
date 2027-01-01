@@ -6,9 +6,13 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.lifecycle.Lifecycle
+import com.github.takahirom.roborazzi.captureRoboImage
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.proto.UpdateProblem
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.SessionsState
@@ -21,9 +25,12 @@ import dev.pooltime.core.update.ApkFile
 import dev.pooltime.core.update.AppPackage
 import dev.pooltime.core.update.AppPackages
 import dev.pooltime.core.update.AppUpdate
+import dev.pooltime.ui.components.APP_UPDATE_BAR
 import dev.pooltime.ui.components.AppUpdateBar
+import dev.pooltime.ui.components.UPDATE_BAR
 import dev.pooltime.ui.components.rememberAppUpdate
 import dev.pooltime.ui.platform.AppInstaller
+import dev.pooltime.ui.screens.SessionsScreen
 import dev.pooltime.ui.theme.PooltimeTheme
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -33,6 +40,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -89,7 +97,7 @@ class AppUpdateInstallTest {
         override fun isInstalled(file: ApkFile) = false
     }
 
-    private fun show(installer: Installer) {
+    private fun updater(): AppUpdate {
         val engine = MockEngine { req ->
             val len = req.url.parameters["len"]
             if (len == null) {
@@ -100,10 +108,14 @@ class AppUpdateInstallTest {
         }
         val store = MemoryStore()
         val creds = CredentialStore(store).apply { save(Credentials("https://fleet.example.lan:3470", "ab".repeat(32), "ptf_t", "phone", "view")) }
-        val update = AppUpdate(
+        return AppUpdate(
             ConnectionRepository(creds) { s, _, t -> FleetApi(engine, s, t) }, Preferences(store), Packages(),
             MutableStateFlow(SessionsState(link = Link.Live)), CoroutineScope(Dispatchers.Main),
         )
+    }
+
+    private fun show(installer: Installer) {
+        val update = updater()
         rule.setContent {
             KoinApplicationPreview(application = { modules(module { single { update } }) }) {
                 PooltimeTheme(ThemeMode.Light) { Column { rememberAppUpdate(installer)?.let { AppUpdateBar(it) } } }
@@ -122,6 +134,26 @@ class AppUpdateInstallTest {
         rule.activityRule.scenario.moveToState(Lifecycle.State.STARTED)
         rule.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
         rule.waitForIdle()
+    }
+
+    /** Under a failed update of a machine, which is another matter, and with a session open beside the list. */
+    @Test
+    @Config(qualifiers = "w360dp-h740dp-xxhdpi")
+    fun overTheListUnderTheOtherBars() {
+        val update = updater()
+        rule.waitUntil(10_000) { rule.waitForIdle(); update.ui.value != null }
+        // Waits for Android's switch, as the test device has it off.
+        update.update()
+        val failed = UpdateProblem("mini-2", "1.90.0", title = "mini-2: update to 1.90.0 failed", body = "Still on 1.89.0.")
+        rule.setContent {
+            KoinApplicationPreview(application = { modules(FakeFleet.module(FakeFleet.snapshot().copy(updateProblem = failed)), module { single { update } }) }) {
+                PooltimeTheme(ThemeMode.Light) { SessionsScreen(selectedId = "b1", onOpen = {}, onNew = {}, onSettings = {}) }
+            }
+        }
+        rule.onNodeWithText("Open the setting").assertIsDisplayed()
+        rule.onRoot().captureRoboImage("build/outputs/roborazzi/app-update/list.png")
+        val top = { tag: String -> rule.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot.top }
+        assertTrue(top(UPDATE_BAR) < top(APP_UPDATE_BAR))
     }
 
     @Test

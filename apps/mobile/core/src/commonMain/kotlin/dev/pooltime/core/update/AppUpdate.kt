@@ -98,7 +98,8 @@ class AppUpdate(
         }
         val app = answer.app
         when {
-            app == null -> if (!answer.preparing) forget()
+            // One being downloaded ends as a failed try, not without a word.
+            app == null -> if (!answer.preparing && _ui.value?.wanted != true) forget()
             // An app built on somebody's machine has another key: this one couldn't go over it.
             app.code <= packages.installed.code || setOf(app.signer) != packages.installed.signers -> forget()
             _ui.value?.app == app -> Unit
