@@ -922,18 +922,28 @@ const UNSENT_MAX: usize = 4 << 20;
 /// writing itself reads nothing until that is taken, and would wait for us as we for it. What one that
 /// reads nothing at all doesn't take stays in `it.unsent`, so that keys of the view's own are still read.
 fn send(m: RawFd, data: &[u8], it: &mut Between) -> io::Result<()> {
+    // One that already takes nothing isn't waited for again: a paste comes in many small reads, and `ctrl+]`
+    // stands behind them.
+    let patience = match it.unsent.is_empty() {
+        true => TAKES_NOTHING,
+        false => Duration::ZERO,
+    };
     if it.unsent.len() + data.len() <= UNSENT_MAX {
         it.unsent.extend_from_slice(data);
     }
-    push_on(m, it, TAKES_NOTHING)
+    push_on(m, it, patience)
 }
 
 /// Send on what is in `it.unsent`, until nothing was taken or said for `patience`.
 fn push_on(m: RawFd, it: &mut Between, patience: Duration) -> io::Result<()> {
     let mut buf = [0u8; 16 * 1024];
-    let (mut done, mut last) = (0, Instant::now());
+    let (began, mut done, mut last) = (Instant::now(), 0, Instant::now());
     while done < it.unsent.len() {
-        let n = write_ready(m, &it.unsent[done..])?;
+        // It has ended: what it said last is still to be read, and that says how.
+        let Ok(n) = write_ready(m, &it.unsent[done..]) else {
+            it.unsent.clear();
+            return Ok(());
+        };
         done += n;
         if n > 0 {
             last = Instant::now();
@@ -955,7 +965,9 @@ fn push_on(m: RawFd, it: &mut Between, patience: Duration) -> io::Result<()> {
                 }
             }
             last = Instant::now();
-        } else if last.elapsed() >= patience {
+        }
+        // Also one that writes on and on is not waited for long.
+        if last.elapsed() >= patience || began.elapsed() >= patience * 4 {
             break;
         }
     }
@@ -1252,7 +1264,8 @@ fn relay(
                 last.clear();
             }
             if let Some(key) = leaver.due(now, screen.screen()) {
-                let _ = write_all_fd(m, key);
+                // Never waits: a session that reads nothing has no room, and the key is sent again.
+                let _ = write_ready(m, key);
             }
             flags.stuck.store(leaver.stuck(now), Ordering::Relaxed);
         };
@@ -2124,6 +2137,8 @@ fn pump(
                         // Nor do keys that waited for an image go to what the session asks by
                         // then. The image itself still comes.
                         held.clear();
+                        // Nor the rest of a paste: without its start it would be typed.
+                        it.unsent.clear();
                         continue;
                     }
                     Piece::Mark(Mark::Back) => {
@@ -4812,6 +4827,51 @@ mod tests {
             }
         }
         child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// A pasted text comes in small reads: only the first waits for a program that takes nothing, so `ctrl+]`
+    /// after it is read at once. One that writes on and reads nothing is not waited for either.
+    #[test]
+    fn a_program_that_reads_nothing_is_waited_for_once_and_not_for_long() {
+        for writes in ["sleep 60", "while :; do printf .; sleep 0.1; done"] {
+            let script = format!("stty raw -echo; printf READY; {writes}");
+            let run = spawn_pty(&sh(&script), None, None).unwrap();
+            let (m, mut child) = (run.master, run.child);
+            read_until(m.as_raw_fd(), "READY");
+            let (tx, sent) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut it = Between::default();
+                send(m.as_raw_fd(), &[b'x'; 100_000], &mut it).unwrap();
+                let began = Instant::now();
+                for _ in 0..50 {
+                    send(m.as_raw_fd(), &[b'x'; 1024], &mut it).unwrap();
+                }
+                let _ = tx.send(began.elapsed());
+            });
+            let got = sent.recv_timeout(Duration::from_secs(20));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let took = got.expect(writes);
+            assert!(took < Duration::from_secs(5), "{writes}: {took:?}");
+        }
+    }
+
+    /// It ends with input it never took: what it said last is still read, and that is no error.
+    #[test]
+    fn a_program_that_ends_with_input_unsent_keeps_its_last_words() {
+        let script = "stty raw -echo; printf READY; sleep 1; printf BYE";
+        let run = spawn_pty(&sh(script), None, None).unwrap();
+        let (m, mut child) = (run.master, run.child);
+        read_until(m.as_raw_fd(), "READY");
+        let mut it = Between::default();
+        send(m.as_raw_fd(), &[b'x'; 100_000], &mut it).unwrap();
+        assert!(!it.unsent.is_empty());
+        if !String::from_utf8_lossy(&it.ahead).contains("BYE") {
+            read_until(m.as_raw_fd(), "BYE");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        push_on(m.as_raw_fd(), &mut it, Duration::ZERO).unwrap();
         child.wait().unwrap();
     }
 
