@@ -241,7 +241,7 @@ class StateSyncTest {
     }
 
     /** What was sent here: words of the owner's ([card] null), or the answer to a card. */
-    private class Sent(val text: String, val session: String, val card: String?, val at: Long)
+    private class Sent(val id: String, val text: String, val session: String, val card: String?, val at: Long)
 
     /** One phone and the fleet it follows. */
     private class Phone(port: Int, private val seed: Long) : AutoCloseable {
@@ -348,7 +348,7 @@ class StateSyncTest {
             val before = outbox.messages.value.mapTo(HashSet()) { it.id }
             block()
             for (m in outbox.messages.value.filter { it.id !in before }) {
-                sent += Sent(m.text, m.session, m.card, began.elapsedNow().inWholeMilliseconds)
+                sent += Sent(m.id, m.text, m.session, m.card, began.elapsedNow().inWholeMilliseconds)
                 note("PHONE sends '${m.text}' to ${m.session}${m.card?.let { " for $it" }.orEmpty()}")
             }
         }
@@ -525,7 +525,8 @@ class StateSyncTest {
 
         private fun messages(world: JsonObject, out: MutableList<String>) {
             for (s in sent) {
-                val given = world.values.flatMap { it.jsonObject["given"]!!.jsonArray }.map { it.jsonObject }.filter { it["text"]!!.jsonPrimitive.content == s.text }
+                val given = world.values.flatMap { it.jsonObject["given"]!!.jsonArray }.map { it.jsonObject }
+                    .filter { it["send_id"]?.jsonPrimitive?.contentOrNull == s.id || it["text"]!!.jsonPrimitive.content == s.text }
                 // Two approvals of plans read the same.
                 if (s.text == PLAN_APPROVED) continue
                 if (given.size > 1) out += "'${s.text}' was delivered ${given.size} times"
