@@ -256,7 +256,7 @@ def main():
         from store import belonging, said_with
         q = one(store, plain[0])[1]
         its = belonging(q)
-        print("\n".join(f"{'ON THE PAGE ' if m in its else ''}{len(m['text'])} characters: {' '.join(m['text'].split())[:160]}" for m in said_with(q)) or f"{q['who']} wrote nothing before it.")
+        print("\n".join(f"{'ON THE PAGE ' if m in its else ''}{'ONLY A SUMMARY IS LEFT of this, its links are lost: ' if m.get('led') else ''}{len(m['text'])} characters: {' '.join(m['text'].split())[:160]}" for m in said_with(q)) or f"{q['who']} wrote nothing before it.")
     elif command == "question":
         items = []
         if len(plain[0]) > 140:
@@ -283,7 +283,7 @@ def main():
                 raise Refused(f"{s['name']} didn't write that in its last message. `sessions peek` it, and quote where it asks the owner that, or says that you may pass their words on.")
             if kind in OWN_YES and not s.get("prompt") and not (kind == "look" and says):
                 raise Refused(f"{s['name']} needs the owner's own yes for that, and can't take it from you: it would ask them the same again. Send it: \"Ask that with AskUserQuestion, "
-                              "with your pictures in the text before it.\" It comes onto the list by itself."
+                              "with the links of your pictures in the question itself: what you write before it is lost.\" It comes onto the list by itself."
                               + (" Or it only asked it in its chat, and takes the choice from you: quote where it wrote that with --says \"its words\"." if kind == "look" else ""))
             who, needs = s["name"], s["needs"] or s["detail"] or ""
             key = needs_key(s["id"], needs)

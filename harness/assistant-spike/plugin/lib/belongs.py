@@ -31,7 +31,8 @@ def points_back(question):
 
 
 def chosen(said, question):
-    """The messages of `said` ([{at, text, ends?}]) that belong to a question ({text, options, told}): the one written for it, or none."""
+    """The messages of `said` ([{at, text, ends?}]) that belong to a question ({text, options, told}): the one written for it, or none.
+    One that is `led` was written together with the dialog, and only a summary of it is left: too short to be told by its looks."""
     said = [m for m in said if not NOTHING.fullmatch(m["text"].strip())]
     about, rows = words(" ".join([question.get("text") or "", *(question.get("options") or []), *(o.get("description") or "" for o in question.get("told") or [])])), []
     in_chat = ":needs:" in (question.get("key") or "")  # it asked in its chat, so its last message is where it did, however short
@@ -45,6 +46,11 @@ def chosen(said, question):
         last = [r for r in rows if r[2] <= 2][:1]
     if last and points_back(question):
         return [last[0][3]]
+    led = said[-1:] if said and said[-1].get("led") and not any(r[2] == 0 for r in rows) else []
+    for m in led:
+        same = len(about & words(m["text"])) / max(8, min(len(about), len(words(m["text"]))))
+        rows += [(same, same, 0, m)]
+        last = last or [r for r in rows if r[3] is m and same >= 0.25]
     # The last thing it said, or one that puts the same to the owner; else one that speaks of just what the question does.
     near = last + [r for r in rows if r[2] and r[0] >= 0.35 and r[1] >= 0.3 and asks(r[3]["text"])] or [r for r in rows if r[1] >= 0.6]
-    return [max(near, key=lambda r: r[1])[3]] if near else []
+    return [max(near, key=lambda r: r[1])[3]] if near else led if points_back(question) or len(about) < 8 else []

@@ -237,6 +237,10 @@ class Collector:
         seen = (q or {}).get("about_it") or {}
         if seen.get("from"):
             return f". It showed no pictures, so the owner gets those of {seen['from']}. Not the right ones? `asks show-with {qid} FILE`"
+        linked = any(not x.get("looked") for x in seen.get("items") or [])
+        if q and any(m.get("led") for m in seen.get("said") or []) and not linked and (points_back(q) or speaks_of_pictures(q)):
+            return (f". IT POINTS AT WHAT IT WROTE RIGHT BEFORE IT, AND ONLY A SUMMARY OF THAT IS LEFT, without its links{'; the pictures with it are those it looked at itself' if seen.get('items') else ''}. "
+                    f"`sessions pictures \"{q['who']}\"` lists those it drew first: give the right ones, `asks show-with {qid} FILE`")
         if q and "items" in seen and not seen["items"] and speaks_of_pictures(q):
             return f". IT SPEAKS OF PICTURES AND NONE CAME WITH IT: the owner can't see them. Find them now (`sessions pictures \"{q['who']}\"`) and give them: `asks show-with {qid} FILE`"
         from look import shows

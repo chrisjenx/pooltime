@@ -1,7 +1,8 @@
 #!/usr/bin/env -S python3 -I
 """sessions next              wait for news of the project's sessions, print it and end
 sessions list              every session of the project, as last seen, and whether it is not tagged automated
-sessions pictures NAME [WORD]   what it showed the owner, and what they said to it
+sessions pictures NAME [WORD] [--from N]   what it showed the owner, and what they said to it; and the pictures in its folder, those it drew first.
+                           WORD: a part of the path or of what it wrote. --from: on from the Nth file
 sessions look NAME FILE    a copy of one of those pictures you can open with Read
 sessions peek NAME         what it said last, its branch, what it hasn't pushed
 sessions safe-to-remove NAME
@@ -139,21 +140,35 @@ def main():
             print(f"{s['name']} · {s['machine']} · {'waits for the owner' if waits(s) else 'works' if s['active'] else s['state']} · {one_line(s['needs'] or s['detail'], 100)}"
                   f"{' · #' + s['prs'][-1].split('/')[-1] if s['prs'] else ''}"
                   f"{'' if s.get('tagged') is not False else ' · not tagged automated (the owner took the tag off)' if s.get('owners') else ' · not tagged automated'}")
-    elif args[:1] == ["pictures"] and len(args) in (2, 3):
-        s, seen = peek(store, args[1], pictures=True)
+    elif args[:1] == ["pictures"] and (len(args) in (2, 3) or len(args) in (4, 5) and args[-2] == "--from" and args[-1].isdigit()):
+        start = int(args[-1]) if len(args) > 3 else 0
+        args = args[:-2] if len(args) > 3 else args
         word = args[2].lower() if len(args) > 2 else ""
+        s, seen = peek(store, args[1], pictures=True, word=word, **({"from": start} if start else {}))
         had = [m for m in seen.get("messages", []) if word in json.dumps(m, ensure_ascii=False).lower()][:12]
         for m in had:
             print(f"{m['at'][:16]} {one_line(m['text'], 140)}")
             for x in m["pictures"]:
                 print(f"   {x['caption']}\n      {x['path']}")
             print(f"   the owner then: {one_line(m['reply'], 300)!r}" if m["reply"] else "   no answer yet")
-        print("" if had else "It showed no pictures." if not word else "None with that word.")
-        there = [(p, at) for p, at in seen.get("lying", []) if word in p.lower()][:25]
-        if there and not had:
-            print("In its folder, not shown to the owner (made or used by it; look before you attach one with `asks show-with`: `sessions look NAME FILE`):")
-            for p, at in there:
+        if not had:
+            print("No message with that word." if word else "No link to a picture is in what is kept of its messages. Of what a session writes right before a tool or a question often only a summary is kept, "
+                  "without its links: it may have shown some.")
+        there = seen.get("lying") or {"files": [], "all": 0, "folders": []}
+        again = f"`sessions pictures {json.dumps(args[1], ensure_ascii=False)}"
+        folders = ", ".join(f"{folder} ({n})" for folder, n in there["folders"])
+        if not there["all"]:
+            print("No picture in its folder" + (" has that in its path." if word else "."))
+        elif had and not word and not start:
+            print(f"{there['all']} pictures lie in its folder: {again} WORD` lists those with WORD in their path. Folders: {folders}")
+        else:
+            print("In its folder (made or used by it, and it may not have shown them; look before you attach one with `asks show-with`: `sessions look NAME FILE`). What it linked or drew by name is first, "
+                  "what it downloaded in heaps is last:")
+            for p, at in there["files"]:
                 print(f"   {time.strftime('%d %b %H:%M', time.localtime(at))} {p}")
+            more = there["all"] - start - len(there["files"])
+            if more > 0:
+                print(f"and {more} more: {again}{' ' + json.dumps(args[2], ensure_ascii=False) if word else ''} --from {start + len(there['files'])}`, or with a WORD of the path. Folders: {folders}")
     elif args[:1] == ["leave-pr"] and len(args) == 3:
         try:
             leave(store, args[1], args[2])

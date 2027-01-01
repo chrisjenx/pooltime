@@ -150,9 +150,13 @@ def pictures(path):
     return out[:-41:-1]
 
 
+HEAP = 30  # more pictures than this in one folder were downloaded or cut by a script, not drawn for somebody
+MENTIONED = re.compile(r"[\w@%+=.,/~-]+\.(?:png|jpe?g|gif|webp)\b", re.I)
+
+
 def lying(cwd):
-    """The pictures in a session's scratch folder, the newest first: [(path, when)]. For a question that names one it never showed."""
-    out, seen = [], 0
+    """The pictures in a session's scratch folder: [(path, when)], those of a heap last, and the newest first. For a question that names one it never showed."""
+    out, seen, heaps = [], 0, {}
     for folder, inner, names in os.walk(os.path.join(cwd, ".scratch")):
         inner[:] = [d for d in inner if d not in ("node_modules", "venv", ".venv", "target", "build", ".git") and not os.path.islink(os.path.join(folder, d))]
         seen += len(names)
@@ -160,9 +164,60 @@ def lying(cwd):
             if n.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
                 with contextlib.suppress(OSError):
                     out.append((os.path.join(folder, n), int(os.path.getmtime(os.path.join(folder, n)))))
-        if seen > 5000:
+        if seen > 100_000:
             break
-    return sorted(out, key=lambda x: -x[1])[:80]
+    for p, _ in out:
+        heaps[os.path.dirname(p)] = heaps.get(os.path.dirname(p), 0) + 1
+    return sorted(out, key=lambda x: (heaps[os.path.dirname(x[0])] > HEAP, -x[1]))
+
+
+def mentioned(path, files):
+    """Which of `files` the session linked in what it wrote, and which it named in its work, to a tool or in what one answered: ({path: when}, {path: when}), as the number of the row."""
+    by_name, linked, worked = {}, {}, {}
+    for p, _ in files:
+        by_name.setdefault(os.path.basename(p), []).append(p)
+
+    def note(into, text, n):
+        for said in MENTIONED.findall(text):
+            its = by_name.get(os.path.basename(said), [])
+            ends = [p for p in its if p.endswith("/" + re.sub(r"^(?:~|\.{1,2})?/+", "", said))] or its
+            if len(ends) == 1:  # a name that many have tells nothing
+                into[ends[0]] = n
+    with open(path, "rb") as f:
+        for n, raw in enumerate(f):
+            if not re.search(rb"\.(?:png|jpe?g|gif|webp)\b", raw, re.I):
+                continue
+            for row in rows(raw):
+                content = (row.get("message") or {}).get("content") if isinstance(row, dict) else None
+                for b in content if isinstance(content, list) else []:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text" and row.get("type") == "assistant":
+                        linked.update({p: n for x in links_in(b.get("text") or "", None) for p in by_name.get(os.path.basename(x["path"]), []) if p == os.path.expanduser(x["path"])})
+                    elif b.get("type") == "tool_use":
+                        note(worked, json.dumps(b.get("input"), ensure_ascii=False), n)
+                    elif b.get("type") == "tool_result":
+                        note(worked, text_of(b.get("content")), n)
+    return linked, worked
+
+
+def listed(path, cwd, word="", start=0, most=25):
+    """A part of the pictures in its folder whose path has `word`: what it linked, what it drew or used by name, what lies in small folders, then the heaps."""
+    files = lying(cwd)
+    linked, worked = mentioned(path, files)
+    folders = {}
+    for p, _ in files:
+        folders[os.path.dirname(p)] = folders.get(os.path.dirname(p), 0) + 1
+
+    def order(x):
+        heap, named = folders[os.path.dirname(x[0])] > HEAP, x[0] in worked
+        return (0 if x[0] in linked else 3 + (not named) if heap else 1 + (not named), -linked.get(x[0], worked.get(x[0], 0)), -x[1])
+    files = sorted((x for x in files if word.lower() in os.path.relpath(x[0], cwd).lower()), key=order)
+    inside = {}
+    for p, _ in files:
+        where = os.path.relpath(os.path.dirname(p), os.path.join(cwd, ".scratch"))
+        inside[where] = inside.get(where, 0) + 1
+    return {"files": files[start:start + most], "all": len(files), "folders": sorted(inside.items(), key=lambda x: -x[1])[:8]}
 
 
 def named_in(question, files):
@@ -362,7 +417,7 @@ def said_since(path, start, keys):
         if start:
             f.readline()  # begins in the middle
         for raw in f:
-            if not (b'"human"' in raw or b'"answers"' in raw or b'"assistant"' in raw and (b'"text"' in raw or b"AskUserQuestion" in raw)):
+            if not (b'"human"' in raw or b'"answers"' in raw or b'"assistant"' in raw and (b'"text"' in raw or b'"updates"' in raw or b"AskUserQuestion" in raw)):
                 continue
             try:
                 row = json.loads(raw)
@@ -383,11 +438,16 @@ def said_since(path, start, keys):
                     continue
                 if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
                     said.append({"at": row.get("timestamp"), "text": b["text"].strip().encode("utf-8", "replace").decode(), **({"ends": True} if message.get("stop_reason") == "end_turn" else {})})
+                elif b.get("type") == "thinking" and row.get("thinkingDisplay") == "updates" and isinstance(b.get("thinking"), str) and b["thinking"].strip():
+                    # What it wrote right before a tool or a dialog mostly comes back from the API so (since Opus 5.5): a summary in a few sentences. The text itself and its
+                    # links are written nowhere. With this display the thinking itself is empty, so what has words is never that.
+                    said.append({"at": row.get("timestamp"), "text": b["thinking"].strip().encode("utf-8", "replace").decode(), "short": True, "in": message.get("id")})
                 elif b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion" and b.get("id"):
                     asked = (b.get("input") or {}).get("questions")
                     every[b["id"]] = [q for q in asked if isinstance(q, dict)] if isinstance(asked, list) else []
                     if b["id"] in keys:
-                        out[b["id"]], whole[b["id"]] = kept(said), known
+                        led = said and said[-1].get("short") and said[-1]["in"] and said[-1]["in"] == message.get("id")  # written together with the dialog
+                        out[b["id"]], whole[b["id"]] = kept([*said[:-1], {**said[-1], "led": True}] if led else said), known
     whole[""] = known
     return {**out, "": kept(said)}, all(whole.get(k) for k in ("", *keys))
 
@@ -398,7 +458,7 @@ def kept(said):
     while n and (n == len(said) or len(said[n - 1]["text"]) <= room):
         n -= 1
         room -= len(said[n]["text"])
-    return {"read": True, "said": said[n:], "more": n, "files": [x for m in said[n:] for x in links_in(m["text"], m["at"], FILE)]}
+    return {"read": True, "said": [{k: v for k, v in m.items() if k != "in"} for m in said[n:]], "more": n, "files": [x for m in said[n:] for x in links_in(m["text"], m["at"], FILE)]}
 
 
 def unwritten(job, answered, sid=""):
@@ -585,6 +645,10 @@ def read(ask):
                 except Exception:  # noqa: BLE001 - a row nobody thought of: the rest of the machine is still read
                     found["before"] = {}
                 named = [x for b in found["before"].values() for m in b["said"] for x in links_in(m["text"], m["at"])]
+                named += [x for d in found["dialogs"] for q in d["questions"] if isinstance(q, dict)
+                          for t in (q.get("question"), *(o.get("description") for o in q.get("options") or [] if isinstance(o, dict))) for x in links_in(str(t or ""), None)]
+                if any(m.get("led") for b in found["before"].values() for m in b["said"]):  # whether it showed them is lost
+                    found["shown"] = [{**x, "caption": x["caption"].replace(", and didn't show it)", ")")} if x.get("looked") else x for x in found["shown"]]
                 if named:
                     shown = [x for x in found["shown"] if not x.get("looked")] + named
                     found["shown"] = [x for n, x in enumerate(shown) if all(x["path"] != y["path"] for y in shown[n + 1:])][-40:]
@@ -601,7 +665,7 @@ def read(ask):
                     found["takes"] = bool(found["takes"]) and runs(known["ps"], (1, 81))
                     found["there"] = not found["takes"]
             if ask.get("pictures"):
-                found["messages"], found["lying"] = pictures(path), lying(cwd)
+                found["messages"], found["lying"] = pictures(path), listed(path, cwd, ask.get("word") or "", ask.get("from") or 0)
             if not ask.get("name"):
                 found["owner"], found["look"] = new_from_owner(path, ask["looks"].get(sid), ask["since"], found["tag_calls"] if ask.get("tags") else None)
         out.append(found)

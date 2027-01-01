@@ -30,5 +30,8 @@ Throwaway. See `docs/superpowers/plans/2026-12-27-assistant-sessions-experiment.
   `lib/belongs.py` chooses: long or laid out, and about the same things as the question by its words; the last one, or one that itself asks the owner; one that ended its turn without a question is a report
   and doesn't count. None is an answer too. The other notes are behind one
   folded line at the end of a page that is there anyway. The pane, the phone's list and `board.json` go by the same choice (`belonging` in `lib/store.py`).
+- Since Opus 5.5 the text right before a tool or a dialog mostly comes back from the API as a summary in a `thinking` block (`thinkingDisplay: "updates"`); the text and its links are written nowhere.
+  `said_since` takes the summary (`short`; `led`: written together with the dialog), the page says that it is one, and news sends the assistant to `sessions pictures NAME`, which has what the session
+  linked or drew by name first and what it downloaded in heaps last (`listed` in `lib/remote_read.py`). Links in the question itself are kept and come along.
 - What the assistant adds with `asks show-with` is apart in `gave`: links add up, pictures replace those given before, `--says` names the message that belongs (or `none`), `--context` is its own two sentences.
   A page is made again whenever one of these changes. After a change to the choice or the layout, raise `MADE` in `lib/look.py`: the questions that wait get new pages.

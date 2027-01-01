@@ -40,6 +40,17 @@ def asks(text="Is the tone right?", key="t1"):
     return {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": key, "name": "AskUserQuestion", "input": {"questions": [{"question": text, "options": [{"label": "Yes"}, {"label": "Shorter"}]}]}}]}}
 
 
+def update(words, of="m9", **more):
+    """What Claude Code keeps of a text that was written just before a tool or a dialog: a summary, in a row of thinking, and the thinking itself is empty."""
+    row = lambda text: {"type": "assistant", "timestamp": "2026-01-02T10:04:00Z", "thinkingDisplay": "updates", "message": {"id": of, "stop_reason": "tool_use", "content": [{"type": "thinking", "thinking": text, "signature": "x"}]}, **more}  # noqa: E731
+    return [row(""), row(words + "\n\n")]
+
+
+def asks_in(of, *args):
+    row = asks(*args)
+    return {**row, "message": {**row["message"], "id": of, "stop_reason": "tool_use"}}
+
+
 def answers(text="Is the tone right?", key="t1"):
     return {"type": "user", "timestamp": "2026-01-02T10:05:00Z", "toolUseResult": {"answers": {text: "Yes"}}, "message": {"content": [{"type": "tool_result", "tool_use_id": key, "content": "Yes"}]}}
 
@@ -87,6 +98,84 @@ class Said(unittest.TestCase):
         done = subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "asks"), *args], env={**os.environ, "ASKS_DIR": self.tmp.name}, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
+
+    LOST = "The rye loaf goes to 4.50 and the wheat loaf to 3.20 from Monday, as flour went up. Both drawn price lists are linked here."
+    POINTS = "May the rye loaf cost 4.50, as on the price lists linked in the message above?"
+
+    def test_of_a_message_right_before_the_dialog_the_summary_that_is_left_stands_on_the_page(self):
+        before = [x for m in NOTES for x in (says(m), *works())]
+        for text_, there in ((self.POINTS, True), (ASK_PRICES, True), ("Shall the shop close on Sunday in summer, when most people who buy from us are away at the lake?", False)):
+            self.s.write("questions.json", [])
+            q = self.look(owner("raise the prices"), *before, *update("The timer test fails as it should.", of="m8"), *works(), *update(self.LOST), asks_in("m9", text_))
+            self.assertEqual(board.question(q, None)["detail"], self.LOST if there else "")
+            said = self.asks("said", "Q1").splitlines()
+            self.assertEqual((said[-1].startswith("ON THE PAGE "), "ONLY A SUMMARY IS LEFT" in said[-1], "ONLY" in said[0]), (there, True, False))
+            if there:
+                top = self.page().split("<details", 1)[0]
+                self.assertLess(top.index("Only this summary of its message is left"), top.index("Both drawn price lists"))
+                self.assertNotIn("The timer test", top)
+
+    def test_a_message_that_was_kept_goes_before_a_summary_that_fits_less(self):
+        q = self.look(owner("raise the prices"), says(PRICES + " Is that right?"), *works(), *update("I ask about the price list now."), asks_in("m9", ASK_PRICES))
+        self.assertEqual([m["text"] for m in look.belonging(q)], [PRICES + " Is that right?"])
+
+    def test_thinking_and_an_update_before_another_tool_are_not_the_message_before_the_dialog(self):
+        for rows_ in ([*update(self.LOST, of="m8"), *works()], update(self.LOST, thinkingDisplay="summarized"), update(self.LOST, isSidechain=True)):
+            self.s.write("questions.json", [])
+            self.assertEqual(look.belonging(self.look(owner("go"), *rows_, asks_in("m9", self.POINTS))), [])
+
+    def news(self):
+        return "\n".join(e["text"] for e in self.s.lines("events.jsonl"))
+
+    def test_the_assistant_hears_that_the_links_before_a_question_are_lost(self):
+        picture = self.file("list.png")
+        opened = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": picture}}]}}
+        q = self.look(owner("go"), opened, *update(self.LOST), asks_in("m9", self.POINTS))
+        self.assertIn("ONLY A SUMMARY", self.news())
+        self.assertEqual([x["caption"] for x in q["about_it"]["items"]], ["list (it looked at this before it asked)"])
+        self.s.write("questions.json", []), os.unlink(self.s.path("events.jsonl"))
+        self.look(owner("go"), *update("I ask about the day now."), asks_in("m9", "May we open at nine?", "t2"))
+        self.assertNotIn("SUMMARY", self.news())
+
+    def test_pictures_linked_in_the_question_itself_come_along(self):
+        picture = self.file("list.png")
+        q = self.look(owner("go"), *update(self.LOST), asks_in("m9", f"Print [the new list]({picture})?"))
+        self.assertEqual([(x["path"], x["caption"]) for x in q["page"]["items"]], [(picture, "the new list")])
+        self.assertNotIn("SUMMARY", self.news())
+
+    def sessions(self, *args):
+        done = subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "sessions"), *args], env={**os.environ, "ASKS_DIR": self.tmp.name}, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def test_pictures_it_drew_are_listed_before_a_heap_it_downloaded(self):
+        for n in range(300):
+            self.scratch(f"photos/small/{n:04}.jpg", 5000 + n)
+        self.scratch("photos/small/drawn-by-name.jpg", 10)
+        for n, name in enumerate(("look/list.png", "look/forgotten.png", "pics/page.png", "pics/linked.png")):
+            self.scratch(name, 100 + n)
+        runs = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "r", "name": "Bash", "input": {"command": "cd .scratch && draw --out=look/list.png && cp x.png pics/page.png"}}]}}
+        told = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r", "content": "made drawn-by-name.jpg 0001.jpg"}]}}
+        self.look(owner("go"), runs, told, *update(self.LOST), asks_in("m9", self.POINTS))
+        out = self.sessions("pictures", "cart")
+        files = re.findall(r"^   \d.*?\.scratch/(\S+)", out, re.M)
+        self.assertEqual((set(files[:2]), files[2:6], len(files)), ({"look/list.png", "pics/page.png"}, ["pics/linked.png", "look/forgotten.png", "photos/small/0001.jpg", "photos/small/drawn-by-name.jpg"], 25))
+        for words in ("only a summary", "280 more", '--from 25', "photos/small (301)"):
+            self.assertIn(words, out)
+        self.assertEqual(re.findall(r"\.scratch/(\S+)", self.sessions("pictures", "cart", "LOOK/")), ["look/list.png", "look/forgotten.png"])
+        self.assertEqual(len(re.findall(r"^   \d.*\.scratch/\S+\.png", self.sessions("pictures", "cart", "png"), re.M)), 4)
+        self.assertIn("photos/small/0000.jpg", self.sessions("pictures", "cart", "small", "--from", "300"))
+        self.assertIn("No picture", self.sessions("pictures", "cart", "nothing-like-it"))
+        self.look(owner("go"), runs, says(f"[List]({self.repo}/.scratch/pics/linked.png)"), asks())
+        out = self.sessions("pictures", "cart")
+        self.assertIn("305 pictures lie in its folder", out)
+        self.assertEqual(re.findall(r"^   \d.*?\.scratch/(\S+)", self.sessions("pictures", "cart", "pics/"), re.M), ["pics/linked.png", "pics/page.png"])
+
+    def scratch(self, name, at):
+        path = f"{self.repo}/.scratch/{name}"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+        os.utime(path, (at, at))
 
     def test_what_it_said_stays_when_the_assistant_adds_a_link(self):
         self.look(owner("show me ten"), says(ANSWERS), asks())

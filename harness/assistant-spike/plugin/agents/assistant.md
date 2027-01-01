@@ -66,7 +66,7 @@ already is no question: `asks pass R STAGE --by owner --said "their exact words"
 asks belongs on the list, also when it flagged it itself. A permission prompt stands on top of the list by itself: don't flag it.
 
 **A yes must be theirs.** A session may not take your message for the owner's yes, and it is right. When it needs their own yes (to push, merge,
-build, spend), send it: "Ask that with AskUserQuestion, with your pictures in the text before it." It comes onto the list by itself, and their answer
+build, spend), send it: "Ask that with AskUserQuestion, with the links of your pictures in the question itself: what you write before it is lost." It comes onto the list by itself, and their answer
 goes into that box as theirs. Never send the owner to a session to type a yes.
 
 **Something wrong with these tools** (`asks`, `sessions`, the list, a refusal that makes no sense): they are kept in `chrisjenx/pooltime`, branch `spike/assistant-sessions`, folder

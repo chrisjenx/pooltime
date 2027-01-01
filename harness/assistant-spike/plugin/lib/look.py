@@ -16,7 +16,7 @@ th,td{text-align:left;vertical-align:top;padding:6px 12px 6px 0;border-bottom:1p
 .pics .wide:not(#x){flex:none;width:min(1200px,calc(100vw - 32px));max-width:none;position:relative;left:50%;transform:translateX(-50%)}.wide img{width:100%;max-height:none}.msg+.msg{margin-top:24px}.rest{margin-top:40px;font-size:15px;color:#999}details{margin:12px 0}summary{color:#7bf;cursor:pointer}.pics details{flex:1 1 100%;min-width:0;margin:0;border-left:3px solid #333;padding-left:12px}
 @media(max-width:560px){body{font-size:16px}.pics figure:not(:only-child){max-width:100%}}"""
 MOST, FILES, TOGETHER = 30, 6, 11_500_000  # what `pooltime view` takes beside a page: 40 files, 12 MB
-MADE = 2  # one more when pages are laid out in another way, or the choice of what belongs to a question changes: those that wait are made again
+MADE = 3  # one more when pages are laid out in another way, or the choice of what belongs to a question changes: those that wait are made again
 LOOK = re.compile(r"\b(pictures?|photos?|screens?|screenshots?|mock-?ups?|mocks?|draw(?:n|ing|ings)|images?|video|shown|looks?|designs?|layouts?|icons?|logos?|colou?rs?|themes?|versions?|before and after|\d{1,2}[a-h])\b", re.I)
 
 
@@ -204,7 +204,8 @@ def page(store, q, new):
                 f.write(files[x["machine"], x["path"]])
         figures.setdefault(x["path"], ("", as_text(f"{x['caption']} ({os.path.basename(x['path'])})" if x["caption"] != os.path.basename(x["path"]) else x["caption"], x["path"].lower().endswith(".md"), files[x["machine"], x["path"]])))
     text = Page(figures.get)
-    written = "".join(f"<div class=msg>{text.draw(m['text'])}</div>" for m in its)  # first: a picture stands where it is named, and else with the question
+    left = "<p class=dim>Only this summary of its message is left. The whole text and its links were not kept.</p>"
+    written = "".join(f"<div class=msg>{left if m.get('short') else ''}{text.draw(m['text'])}</div>" for m in its)  # first: a picture stands where it is named, and else with the question
     apart = [f for path, (_, f) in figures.items() if path not in text.used]
     if apart:
         out.append(f"<div class=pics>{''.join(apart)}</div>")
