@@ -7,6 +7,7 @@ use ratatui::Terminal;
 use serde_json::{json, Value};
 
 mod asked;
+mod behind;
 mod drawn;
 mod jump;
 mod leaves;
@@ -112,7 +113,7 @@ fn question(text: &str, ago: u64, options: &[&str]) -> Value {
 }
 
 /// The day of the pictures: 8 questions (7 on the list, one of a session's) and 25 requests.
-fn day() -> Value {
+pub(super) fn day() -> Value {
     let soon = NOW + HOUR;
     let build = &["planned"][..];
     let review = &["planned", "building"][..];

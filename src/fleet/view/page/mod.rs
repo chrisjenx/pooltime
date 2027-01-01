@@ -421,7 +421,7 @@ struct Page {
     /// The level that the open levels were shown from.
     level_was: Level,
     /// The level that they set, until the list says that it is so.
-    setting: Option<(Area, Level)>,
+    setting: Option<levels::Setting>,
     /// The decision that they are asked about whether to undo it.
     undoing: Option<u64>,
     /// How reading the dialogs goes that aren't read yet.
@@ -595,6 +595,12 @@ impl Page {
         };
         of(&mut self.at);
         of(&mut self.found_from);
+        if let Some((open, at)) = self.behind_mut() {
+            of(at);
+            if *open == Some(Open::Question(was.clone())) {
+                *open = Some(Open::Question(key.clone()));
+            }
+        }
         if let Some(d) = &mut self.digit {
             of(&mut d.was);
         }
@@ -936,6 +942,14 @@ impl App {
             if p.open_question() == Some(&was) {
                 p.open = Some(Open::Question(key.clone()));
                 p.came_up = Some(Instant::now());
+            }
+            if let Some((open, at)) = p.behind_mut() {
+                if *open == Some(Open::Question(was.clone())) {
+                    *open = Some(Open::Question(key.clone()));
+                }
+                if *at == Spot::Question(was.clone()) {
+                    *at = Spot::Question(key.clone());
+                }
             }
             if p.at == Spot::Question(was) {
                 p.at = Spot::Question(key);

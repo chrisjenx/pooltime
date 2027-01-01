@@ -3561,7 +3561,7 @@ assistant without a list opens as any session. The bottom line always says what 
 | Key | Does |
 |---|---|
 | `↑`/`↓`, `PgUp`/`PgDn` | move by one, by a page |
-| `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups, as in the session list: to the first row under the next heading, or the next line with `▸` at the left edge, such as *Sessions*. `↑` goes to the start of its own group first, and at either end it stays |
+| `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups, as in the session list: to the first row under the next heading, or the next line that unfolds or leads on, such as *It is on*. `↑` goes to the start of its own group first, and at either end it stays |
 | a number, then `Enter` | answers the open question. `Enter` alone never does, nor within 1.5 seconds after the question came up |
 | the last number | answers in your own words |
 | type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |
@@ -3623,11 +3623,11 @@ off, as does the line on top. `Esc` or `←` leads back to the list, where you w
 
 - **What it may decide by itself** is the one place for all of it: each area with its level, who set that and when, and how much was decided there in 30 days. `Enter` on an area opens it in
   place: the three levels with what each means, a line to tell the assistant how to decide there, and what it decided, which `Enter` opens to take it back. `↑`/`↓` or a number move to a
-  level, and `Enter` sets it. Until then nothing changes: the line over the keys says which level stays if you leave. What you set counts at once, and the page says so. For spending money, *don't ask*
+  level, and `Enter` sets it. Until then nothing changes: the bottom line says at its end, where there is room, which level stays if you leave. What you set counts at once, and the page says so; until it is there, that area takes no other. For spending money, *don't ask*
   takes a limit for 30 days, such as `50 €`. *Your rules* has what you told it and what you said yes to, each to remove.
 - **How work gets done here** has each stage and what shows that it is done. `Enter` on one with a script leads to reading it and to taking your yes back. To have other stages, tell
   the assistant.
-- **Its sessions** is one line, which `Enter` unfolds: what each works on, whether it is at work, asks you, is idle or done, and when it was last active. An idle one whose request isn't done is red. Sessions of the
+- **Its sessions** is one line, which `Enter` unfolds until you leave the list: what each works on, whether it is at work, asks you, is idle or done, and when it was last active. An idle one whose request isn't done is red. Sessions of the
   project that are not the assistant's are under *Others*. `Enter` or `→` on one opens it.
 
 ### Answering in the browser

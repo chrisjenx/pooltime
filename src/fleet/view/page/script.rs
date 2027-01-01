@@ -402,8 +402,15 @@ impl App {
                 }
             }
             Spot::Way(step) => {
-                if let Some(b) = self.page().behind.as_mut() {
-                    b.step = (b.step.as_ref() != Some(&step)).then_some(step);
+                let p = self.page();
+                let Some(b) = p.behind.as_mut() else {
+                    return Action::None;
+                };
+                b.step = (b.step.as_ref() != Some(&step)).then_some(step);
+                if b.step.is_some() {
+                    // One thing is open at a time: `esc` closes what the cursor is in.
+                    b.area = None;
+                    (p.open, p.undoing) = (None, None);
                 }
             }
             Spot::ReadWay(step) => {

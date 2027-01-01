@@ -254,6 +254,7 @@ fn loading(page: &Page) -> Vec<Row> {
 pub(super) fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
     let view = &page.view;
     let jumped = view.jumped.take();
+    let unfolds = view.unfolds.take();
     let last = rows.len().saturating_sub(room);
     let its = |spot: &Spot| {
         let from = rows.iter().position(|r| r.spot.as_ref() == Some(spot))?;
@@ -275,7 +276,6 @@ pub(super) fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
     if jumped {
         top = from.saturating_sub(room / 2);
     }
-    let unfolds = view.unfolds.take();
     if !view.loose.get() {
         let show = |top: &mut usize, from: usize, to: usize| {
             if to > *top + room {

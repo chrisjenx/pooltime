@@ -6,6 +6,8 @@ mod itself;
 mod scripts;
 mod setup;
 
+pub(super) use itself::{first_of_more, NoTurn};
+
 use std::time::Instant;
 
 use ratatui::style::{Color, Modifier, Style};

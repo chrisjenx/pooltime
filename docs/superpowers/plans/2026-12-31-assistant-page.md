@@ -55,3 +55,6 @@ Of the first part:
 - The band of what it may decide says how often its pick was the owner's, as the page did before.
 - "only you", without "“fine, close it” on the list": comes with part 3.
 - A few words are longer at 80 columns than in the picture.
+- *Its sessions*, once unfolded, stay so until the list is left; no row folds them again (the page before had one).
+- How many requests passed a step and how many wait there stands only in an opened step with a script, no longer beside each step.
+- One area or step is open at a time. Until a level that was set is on the list, that area takes no other.

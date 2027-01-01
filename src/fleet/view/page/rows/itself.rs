@@ -20,6 +20,30 @@ use crate::fleet::proto::{ActivityKind, FleetSession};
 
 /// The rows of an area's decisions before the rest is one line.
 const LATEST: usize = 2;
+
+/// Why an assistant can't be paused or turned off from here.
+pub(in super::super) enum NoTurn {
+    Off,
+    /// The server doesn't say which sessions are the assistant's.
+    OldServer,
+    NotHere,
+}
+
+impl NoTurn {
+    pub fn of(read: &data::Read) -> NoTurn {
+        match (read.whole.about.running, read.approved_at) {
+            (Running::Off, _) => NoTurn::Off,
+            (_, Some(_)) => NoTurn::OldServer,
+            (_, None) => NoTurn::NotHere,
+        }
+    }
+}
+
+/// The first decision in area `a` that only "N more" stood for.
+pub(in super::super) fn first_of_more(read: &data::Read, a: Area) -> Option<u64> {
+    let its = data::decided(read, read.now.saturating_sub(MONTH), Some(a));
+    its.get(LATEST).map(|(n, _)| *n)
+}
 /// From this many columns an area's row says who set it, and from this many also how often it decided.
 const WHO: usize = 113;
 const COUNT: usize = 135;
@@ -156,7 +180,13 @@ impl<'a> Builder<'a> {
         }
         self.push(Line::from(fit(line, self.width)), None);
         let Some(h) = self.app.turns(&self.page.list) else {
-            let text = "It was not set up here: to stop it, stop its session in your session list.";
+            let text = match NoTurn::of(self.read) {
+                NoTurn::Off => return,
+                NoTurn::OldServer => "To pause it here, the fleet server has to be updated first.",
+                NoTurn::NotHere => {
+                    "It was not set up here: to stop it, stop its session in your session list."
+                }
+            };
             return self.text(text, 3, grey(), None);
         };
         let says = match h.running {
