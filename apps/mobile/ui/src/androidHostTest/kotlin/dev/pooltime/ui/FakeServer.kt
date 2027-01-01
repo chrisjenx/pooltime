@@ -137,7 +137,10 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
             "/fleet/v1/lists/" in path -> {
                 sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text
                 val parts = path.substringAfter("/lists/").split('/')
-                refusal?.let { respond("{\"error\":\"$it\"}", refusalStatus, json) } ?: run {
+                val about = FleetJson.parseToJsonElement((req.body as io.ktor.http.content.TextContent).text).let { (it as JsonObject)["about"] as? JsonPrimitive }
+                // As the real one reads it.
+                if (about != null && !(about.isString && Regex("R[0-9]+").matches(about.content))) respond("{\"error\":\"no such request\"}", HttpStatusCode.UnprocessableEntity, json)
+                else refusal?.let { respond("{\"error\":\"$it\"}", refusalStatus, json) } ?: run {
                     if (parts[1] == "questions") closes(parts[0], parts[2])
                     respond("{\"rev\":${rev(lists.getValue(parts[0]))}}", HttpStatusCode.OK, json)
                 }

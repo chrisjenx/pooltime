@@ -295,7 +295,7 @@ class AssistantsTest {
         shown("shop has it")
         shot("told-light")
         val said = Json.parseToJsonElement(server.sent.single { "/messages " in it }.substringAfter(' ')).jsonObject
-        assertEquals("Three at once, please" to "3", said["text"]!!.jsonPrimitive.content to said["about"]!!.jsonPrimitive.content)
+        assertEquals("Three at once, please" to "R3", said["text"]!!.jsonPrimitive.content to said["about"]!!.jsonPrimitive.content)
         rule.onNodeWithTag(ASSISTANT_PAGE).performScrollToNode(hasText("Open its session: coupons"))
         rule.onNodeWithText("Open its session: coupons").performClick()
         gone(ASSISTANT_PAGE)
@@ -381,6 +381,58 @@ class AssistantsTest {
         server.refusal = null
         tap("Try again")
         until("there") { answers.size == 2 }
+    }
+
+    /** In the chat, or writing to one: no other assistant comes in its place by itself. */
+    @Test
+    fun aQuestionThatGoesLeavesTheChatWhereItIs() {
+        show()
+        rule.onNodeWithText("Answer 3 questions").performClick()
+        shown("Build the cart card like this?")
+        rule.onNodeWithTag(CHAT_TAB).performClick()
+        shown("I look after the shop.")
+        server.closes("shop", "Q1")
+        rule.onNode(hasTestTag(FOR_YOU_TAB) and hasStateDescription("2 waiting")).assertExists()
+        until("it is gone") { rule.onAllNodes(hasTestTag(FOR_YOU_TAB) and hasStateDescription("1 waiting")).fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("shop assistant").assertIsDisplayed()
+        rule.onNodeWithTag(COMPOSER_ACTIONS).assertIsDisplayed()
+        // Back at the questions they go on.
+        rule.onNodeWithTag(FOR_YOU_TAB).performClick()
+        shown("Fix these three tickets now?")
+    }
+
+    @Test
+    @Config(qualifiers = "w884dp-h1104dp-xhdpi")
+    fun aQuestionThatComesLeavesTheChatBeside() {
+        server.lists["shop"] = list("shop", emptyMap(), shopWants)
+        show()
+        open("shop")
+        shown("I look after the shop.")
+        server.lists["shop"] = list("shop", mapOf("Q1" to cards), shopWants, rev = 2)
+        shown("Build the cart card like this?")
+        rule.onNodeWithTag(QUESTION_PANE).assertDoesNotExist()
+        rule.onNodeWithText("I look after the shop.").assertIsDisplayed()
+        rule.onNodeWithText("Build the cart card like this?").performClick()
+        tagged(QUESTION_PANE)
+    }
+
+    @Test
+    fun whatWasRefusedCanBeEdited() {
+        server.refusal = "too long"
+        server.refusalStatus = io.ktor.http.HttpStatusCode.BadRequest
+        show()
+        open("blog")
+        rule.onNodeWithText("The post about the move").performClick()
+        rule.onNodeWithTag(ASSISTANT_PAGE).performScrollToNode(hasText("Say something about this"))
+        rule.onNodeWithText("Say something about this").performClick()
+        rule.onNodeWithTag(TELL_FIELD).performTextInput("On Tuesday")
+        rule.onNodeWithContentDescription("Send").performClick()
+        shown("Not sent: too long")
+        rule.onNodeWithText("About: The post about the move").assertDoesNotExist()
+        rule.onNodeWithText("Edit").performClick()
+        rule.onNode(hasTestTag(TELL_FIELD) and hasText("On Tuesday")).assertIsDisplayed()
+        rule.onNodeWithText("About: The post about the move").assertIsDisplayed()
+        rule.onNodeWithTag(TOLD).assertDoesNotExist()
     }
 
     private val many = list(

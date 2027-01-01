@@ -5,6 +5,8 @@ import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.lists.ListAnswers
 import dev.pooltime.core.lists.Lists
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.ProfileInfo
 import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.ConnectionRepository
@@ -72,7 +74,7 @@ class AssistantViewModelTest {
             )
         }
         private val api = FleetApi(engine, "https://fleet.example.lan:3470", "ptf_t")
-        val state = MutableStateFlow(SessionsState(Snapshot(serverCapabilities = listOf(ServerCapability.LISTS)), link))
+        val state = MutableStateFlow(SessionsState(Snapshot(machines = listOf(MachineInfo(name = "box", profiles = listOf(ProfileInfo(id = "a"), ProfileInfo(id = "b")))), serverCapabilities = listOf(ServerCapability.LISTS)), link))
         private val now = { scope.testScheduler.currentTime }
         val lists = Lists(state, scope.backgroundScope, now, files) { api }
         val answers = ListAnswers(state, lists, DraftStore(testDriver(), scope.backgroundScope), scope.backgroundScope, now) { api }
@@ -143,12 +145,14 @@ class AssistantViewModelTest {
         val f = Fleet(this)
         val vm = f.screen("shop-1")
         vm.select("shop/Q1")
-        vm.type("Only with the price on top")
+        vm.type(vm.ui.value.board.current!!.question!!, "Only with the price on top")
+        // What stood in the field already stays.
+        vm.typeMessage("shop", "Add gift cards")
         f.changes { f.open.getValue("shop") -= "Q1" }
         assertEquals("No longer asked: shop Q1?. What you typed is in the field for shop.", vm.ui.value.board.notice)
         assertEquals("blog/Q1", vm.at)
         vm.select(null)
-        assertEquals("Only with the price on top", vm.message())
+        assertEquals("Add gift cards\nOnly with the price on top", vm.message("shop"))
     }
 
     /** Its answers changed under their finger. */
@@ -178,13 +182,48 @@ class AssistantViewModelTest {
         val f = Fleet(this)
         val vm = f.screen("shop-1")
         f.state.value = f.state.value.copy(link = Link.Reconnecting(null))
-        vm.tell("Add gift cards", about = "R3")
+        vm.tell("shop", "Add gift cards", about = "R3")
         runCurrent()
         assertEquals(listOf("Add gift cards" to "R3"), vm.ui.value.told.map { it.text to it.about })
         f.state.value = f.state.value.copy(link = Link.Live)
         advanceTimeBy(1_000)
         assertEquals(emptyList(), vm.ui.value.told)
         assertEquals("Add gift cards", vm.ui.value.sent)
+    }
+
+    /** The profile that was picked is gone, and with one left nobody is asked which. */
+    @Test
+    fun aProfileThatIsGoneHidesNone() = runTest {
+        val f = Fleet(this)
+        f.filter.set(ProfileFilter.Only("gone"))
+        assertEquals(3, f.screen().ui.value.board.items.size)
+    }
+
+    /** They write to the assistant, or are in its chat. */
+    @Test
+    fun nobodyIsMovedOnWhileTheyAreElsewhere() = runTest {
+        val f = Fleet(this)
+        f.open.getValue("shop") -= "Q2"
+        f.open.getValue("blog").clear()
+        val vm = f.screen()
+        vm.stay(true)
+        f.changes { f.open.getValue("shop") -= "Q1" }
+        assertEquals("shop", vm.ui.value.shown?.list?.id)
+        assertNull(vm.at)
+        assertEquals(0, f.done)
+        vm.stay(false)
+        runCurrent()
+        assertEquals(1, f.done)
+    }
+
+    /** One that a screen opens by itself takes no tap at once. */
+    @Test
+    fun whatOpensByItselfTakesNoTap() = runTest {
+        val vm = Fleet(this).screen("shop-1")
+        vm.select("shop/Q1", own = false)
+        assertFalse(vm.pick(vm.option(1)))
+        settled()
+        assertTrue(vm.pick(vm.option(1)))
     }
 
     /** The app was ended, and starts where there is no connection. */
