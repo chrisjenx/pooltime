@@ -386,6 +386,37 @@ fn what_is_missing_is_worked_on_by_who_is_on_the_part() {
         (s.state, s.who.unwrap().id.as_str()),
         (Some(State::Working), "s2")
     );
+    // The others rest, one on the whole too, and that is no matter as long as one works on it.
+    let idle = || Life::Still(Why::Idle, Some(NOW - 8 * HOUR));
+    let on_it = on("s1")["who"].clone();
+    rig.l.requests.get_mut(&1).unwrap().who = serde_json::from_value(on_it).unwrap();
+    rig.is("s1", idle()).is("s3", idle());
+    assert_eq!(rig.of(1).state, Some(State::Working));
+    rig.is("s2", idle());
+    assert_eq!(rig.of(1).state, Some(State::Stuck));
+}
+
+#[test]
+fn a_part_that_waits_for_the_press_on_its_whole_says_so() {
+    let passed = json!({"by": "session", "proof": "p", "at": NOW - 9 * HOUR});
+    let mut rig = Rig::new();
+    rig.l.about.stages.swap(2, 3);
+    rig.add(1, json!({}));
+    for (n, id) in [(2, "s2"), (3, "s3")] {
+        let mut part = on(id);
+        part["parent"] = json!(1);
+        part["passed"] = json!({"building": passed});
+        part["live"] = json!({"text": "pictures", "at": 7});
+        rig.add(n, part).is(id, Life::Still(Why::Idle, Some(1)));
+    }
+    for n in [1, 2, 3] {
+        let s = rig.of(n);
+        assert_eq!(
+            (s.state, s.press.is_some()),
+            (Some(State::Pass), n == 1),
+            "R{n}"
+        );
+    }
 }
 
 #[test]
@@ -417,8 +448,12 @@ fn the_assistant_has_time_before_something_counts_as_stuck() {
     let ended = |ago: u64| Life::Still(Why::Ended, Some(NOW - ago));
     rig.add(1, on("s1")).is("s1", ended(MIN));
     assert_eq!(rig.of(1).state, Some(State::Waiting));
-    rig.told("ended:s1", NOW);
-    assert_eq!(rig.of(1).state, Some(State::Stuck), "told is told");
+    rig.is("s1", ended(6 * MIN)).told("ended:s1", NOW - 4 * MIN);
+    assert_eq!(rig.of(1).state, Some(State::Waiting), "it was just told");
+    rig.told("ended:s1", NOW - 5 * MIN);
+    assert_eq!(rig.of(1).state, Some(State::Stuck));
+    rig.is("s1", ended(9 * HOUR)).told("ended:s1", NOW);
+    assert_eq!(rig.of(1).state, Some(State::Stuck), "told once more");
     rig.told.clear();
     rig.is("s1", ended(5 * MIN));
     assert_eq!(rig.of(1).state, Some(State::Stuck));

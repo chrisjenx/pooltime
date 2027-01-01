@@ -1237,7 +1237,11 @@ impl Whole {
         let over = |a: &String| match next.over.get(a) {
             Some(at) => Some(*at),
             None => match self.requests.get(&number('R', a).ok()?) {
-                Some(r) => r.closed_at,
+                // One that the owner may still reopen isn't over.
+                Some(r) => {
+                    let sure = r.fine.as_ref().is_none_or(|f| f.told_at.is_some());
+                    r.closed_at.filter(|_| sure)
+                }
                 None => Some(0),
             },
         };
@@ -1282,9 +1286,15 @@ impl Whole {
                 return None;
             }
             if !self.still_no_around(n, &s.name) {
-                let text = "it waits for the owner, and no question asks them (list_ask), nor do they know \
-                    where to look (list_set, `live`)";
-                return due(Why::Yours, text.into(), moved);
+                let text = match self.unread(n) {
+                    Some(why) => why,
+                    None => {
+                        "it waits for the owner, and no question asks them (list_ask), nor do they \
+                        know where to look (list_set, `live`)"
+                            .into()
+                    }
+                };
+                return due(Why::Yours, text, moved);
             }
         }
         if r.who.iter().any(|w| alive(&w.id)) {

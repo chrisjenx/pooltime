@@ -328,12 +328,25 @@ fn a_press_is_to_each_thing_that_it_passes() {
         set(&mut l, n, json!({"live": format!("pictures of {n}")}), 7).unwrap();
     }
     for n in [2, 3] {
+        // The one that waits its turn is no less asked about.
+        assert!(l.is_pressable(3, "you look") && l.waits_for_press(3).is_some());
+        assert_eq!(l.due(3, 10, |_| true), None);
         let p = l.press(1).unwrap();
         assert_eq!(p.live().1, Some(&*format!("pictures of {n}")));
-        assert!(p.is_on(n) && p.items.len() == 1);
-        assert!(press(&mut l, 1, 20 + n));
+        assert_eq!((p.items[0].request, p.items.len()), (n, 1));
+        let shown = p.shown();
+        assert!(l.say_fine(1, &shown, 20 + n));
+        assert!(l.say_fine(1, &shown, 20 + n), "sent again");
     }
     assert_eq!(l.press(1), None);
+    // Each is taken back by itself, and told by itself.
+    l.unsay_fine(2).unwrap();
+    assert_eq!(l.press(1).unwrap().items[0].request, 2);
+    assert!(l.requests[&3].passed.contains_key("you look"));
+    assert!(press(&mut l, 1, 30));
+    let told = crate::fleet::list::news::of_the_owner(&l, |_| false, 30 + GRACE);
+    let about: Vec<_> = told.into_iter().map(|i| i.about).collect();
+    assert_eq!(about, ["fine:2:30", "fine:3:23"]);
 }
 
 #[test]
@@ -382,4 +395,40 @@ fn the_assistant_sees_no_press_that_can_still_be_taken_back() {
     assert_eq!(l.as_told(), was);
     l.tell(20 + GRACE);
     assert_eq!(l.as_told(), l);
+}
+
+#[test]
+fn what_waits_for_a_request_waits_until_its_press_is_sure() {
+    let mut l = list(true);
+    request(&mut l, 1, finished());
+    request(
+        &mut l,
+        2,
+        json!({"next": {"what": "go on", "look": 999_999_999, "after": ["R1"]}}),
+    );
+    press(&mut l, 1, 20);
+    assert_eq!(l.due(2, 30, |_| false), None);
+    l.tell(20 + GRACE);
+    assert!(l.due(2, 20 + GRACE, |_| false).is_some());
+}
+
+#[test]
+fn a_later_word_on_what_is_missing_keeps_the_earlier_one() {
+    let mut l = list(true);
+    let more = json!({"name": "you sign", "group": "yours"});
+    l.about.stages.push(serde_json::from_value(more).unwrap());
+    request(&mut l, 1, finished());
+    says_missing(&mut l, 1, 20);
+    let yes = json!({"by": "owner", "proof": "x", "at": 21});
+    let yes = serde_json::from_value(yes).unwrap();
+    l.requests
+        .get_mut(&1)
+        .unwrap()
+        .passed
+        .insert("you look".into(), yes);
+    says_missing(&mut l, 1, 30);
+    assert_eq!(
+        l.requests[&1].missing.as_ref().unwrap().stages,
+        ["you look", "you sign"]
+    );
 }

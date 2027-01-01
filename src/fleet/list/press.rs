@@ -117,11 +117,6 @@ impl Press {
         })
     }
 
-    /// Whether it does something to request `n`.
-    pub fn is_on(&self, n: u64) -> bool {
-        self.items.iter().any(|i| i.request == n)
-    }
-
     /// Whether it passes `stage` of request `n`.
     pub fn passes(&self, n: u64, stage: &str) -> bool {
         let its = |i: &Item| i.request == n && i.stages.iter().any(|s| s == stage);
@@ -236,9 +231,10 @@ impl Whole {
         }
     }
 
-    /// What a press on *fine* would do for request `n` now; `None`: nothing of it is the owner's to pass.
-    /// A part has none: it goes with what it is a part of.
-    pub fn press(&self, n: u64) -> Option<Press> {
+    /// The steps of request `n` and its open parts that a press can pass now, each with its request, and
+    /// whether that closes it all. Of several in the middle one goes at a time, so that the owner sees what
+    /// they pass.
+    fn pressable(&self, n: u64) -> Option<(bool, Vec<(u64, Vec<String>)>)> {
         let r = self.requests.get(&n)?;
         if r.closed_at.is_some() || r.parent.is_some() {
             return None;
@@ -251,43 +247,49 @@ impl Whole {
         if self.open_family(n).iter().any(busy) {
             return None;
         }
-        let (closes, steps) = self.their_steps(n);
+        let (closes, mut steps) = self.their_steps(n);
         let no = |m: u64, stages: &[String]| stages.iter().any(|s| self.still_no_around(m, s));
-        let items: Vec<Item> = match closes {
-            true if steps.iter().any(|(m, s)| no(*m, s)) => return None,
-            true => steps.into_iter().map(|(m, s)| self.item(m, s)).collect(),
-            // One at a time, so that they see what they pass; and only where they know where to look.
-            false => {
-                let mut its = steps.into_iter().filter(|(m, s)| {
-                    !s.is_empty() && self.requests[m].live.is_some() && !no(*m, s)
-                });
-                its.next()
-                    .map(|(m, s)| self.item(m, s))
-                    .into_iter()
-                    .collect()
-            }
-        };
-        (!items.is_empty()).then(|| Press {
+        if closes {
+            let any = steps.iter().any(|(m, s)| no(*m, s));
+            return (!any).then_some((true, steps));
+        }
+        // Only where they know where to look.
+        let said = |m: &u64| self.requests[m].live.is_some();
+        steps.retain(|(m, s)| !s.is_empty() && said(m) && !no(*m, s));
+        (!steps.is_empty()).then_some((false, steps))
+    }
+
+    /// What a press on *fine* would do for request `n` now; `None`: nothing of it is the owner's to pass.
+    /// A part has none: it goes with what it is a part of.
+    pub fn press(&self, n: u64) -> Option<Press> {
+        let (closes, mut steps) = self.pressable(n)?;
+        if !closes {
+            steps.truncate(1);
+        }
+        Some(Press {
             closes,
-            items,
-            title: says(&r.title),
+            items: steps.into_iter().map(|(m, s)| self.item(m, s)).collect(),
+            title: says(&self.requests[&n].title),
         })
     }
 
-    /// What a press would do for what request `n` is a part of, or for itself, where that is about `n`.
-    fn press_around(&self, n: u64) -> Option<Press> {
+    /// Whether request `n` only waits for a press of the owner's, on it or on what it is a part of; and
+    /// whether that closes it.
+    pub(super) fn waits_for_press(&self, n: u64) -> Option<bool> {
         let top = self.requests.get(&n)?.parent.unwrap_or(n);
-        self.press(top).filter(|p| p.is_on(n))
+        let (closes, steps) = self.pressable(top)?;
+        let its = n == top || steps.iter().any(|(m, _)| *m == n);
+        its.then_some(closes)
     }
 
-    /// Whether request `n` only waits for the owner's press.
-    pub(super) fn waits_for_press(&self, n: u64) -> bool {
-        self.press_around(n).is_some()
-    }
-
-    /// Whether the owner can pass `stage` of request `n` by a press now.
+    /// Whether a press passes `stage` of request `n`, now or once those before it are through.
     pub(super) fn is_pressable(&self, n: u64, stage: &str) -> bool {
-        self.press_around(n).is_some_and(|p| p.passes(n, stage))
+        let Some(r) = self.requests.get(&n) else {
+            return false;
+        };
+        let steps = self.pressable(r.parent.unwrap_or(n));
+        let passes = |(m, s): &(u64, Vec<String>)| *m == n && s.iter().any(|s| s == stage);
+        steps.is_some_and(|(_, steps)| steps.iter().any(passes))
     }
 
     /// Whether what the owner pressed on request `n` is still so.
@@ -314,9 +316,11 @@ impl Whole {
     pub fn say_fine(&mut self, n: u64, shown: &Value, now: u64) -> bool {
         let digest = digest(shown);
         // Sent again, as its answer got lost.
-        let fine = self.requests.get(&n).and_then(|r| r.fine.as_ref());
-        let same = |f: &&Fine| f.with.is_none() && f.shown == digest;
-        if fine.filter(same).is_some_and(|f| self.fine_holds(n, f)) {
+        let its = self.requests.iter();
+        let its = its.filter(|(m, r)| **m == n || r.parent == Some(n));
+        let mut all = its.filter_map(|(m, r)| Some((*m, r.fine.as_ref()?)));
+        let same = |f: &Fine| f.with.is_none() && f.shown == digest;
+        if all.any(|(m, f)| same(f) && self.fine_holds(m, f)) {
             return true;
         }
         let Some(press) = self.press(n).filter(|p| p.shown() == *shown) else {
@@ -339,13 +343,11 @@ impl Whole {
             told_at: None,
             more: Map::new(),
         };
-        if !press.is_on(n) {
-            let r = self.requests.get_mut(&n).expect("it was pressed");
-            r.fine = Some(fine(&[], None));
-        }
         for i in &press.items {
             let r = self.requests.get_mut(&i.request).expect("it is open");
-            r.fine = Some(fine(&i.stages, (i.request != n).then_some(n)));
+            // For a step in the middle it is that request's own, so that each can be taken back.
+            let with = (press.closes && i.request != n).then_some(n);
+            r.fine = Some(fine(&i.stages, with));
             if press.closes {
                 r.closed_at = Some(now);
                 r.note = Some(match &i.proof {
@@ -358,7 +360,8 @@ impl Whole {
         true
     }
 
-    /// The owner takes back that request `n` is fine: all is as it was before. Only until its assistant was
+    /// The owner takes back that request `n` is fine (the first of [`Press::items`]): all is as it was
+    /// before. Only until its assistant was
     /// told ([`Whole::told_fine`]).
     pub fn unsay_fine(&mut self, n: u64) -> Done {
         let Some(at) = (self.requests.get(&n))
@@ -446,10 +449,15 @@ impl Whole {
                     r.turned_down.push(s.clone());
                 }
             }
+            // What they said before of another step holds on.
+            let mut all = r.missing.take().map_or(Vec::new(), |m| m.stages);
+            all.extend(stages);
+            all.sort();
+            all.dedup();
             r.missing = Some(Missing {
                 message,
                 at: now,
-                stages,
+                stages: all,
                 more: Map::new(),
             });
         }
