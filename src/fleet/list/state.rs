@@ -186,6 +186,8 @@ pub struct Look<'a> {
 
 /// Said for what waits only until the assistant has read its owner's words.
 const READS: &str = "the assistant, which has yet to act on what you said";
+/// Said for a part whose whole they are asked about.
+const ANSWER: &str = "the answer to a question about it";
 /// And until it has seen that nobody is on it any more.
 const SEES: &str = "the assistant, which has it next";
 /// So long the assistant has for what a session left before that counts as stuck: until it is told, and
@@ -322,6 +324,16 @@ impl Whole {
         // A part says that it waits for the press on its whole.
         if let Some(closes) = self.waits_for_press(n) {
             return Stood::is(if closes { State::Close } else { State::Pass });
+        }
+        // Nor is one stuck while they are asked about its whole, or about another part.
+        let is_part = self.requests[&n].parent.is_some();
+        if let Some(s) = self.stage(n).filter(|s| is_part && s.group == Group::Yours) {
+            if self.asked_already(n, &s.name, look.now).is_some() {
+                return Stood::waits(Some(ANSWER.into()), None);
+            }
+            if self.closes_with(n, &s.name) && !self.still_no_around(n, &s.name) {
+                return Stood::is(State::Close);
+            }
         }
         let staged = !self.about.stages.is_empty();
         let passed = |m: &u64| staged && self.left_of(*m).is_empty();

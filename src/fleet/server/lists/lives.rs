@@ -82,11 +82,15 @@ pub fn standing(
         let all = snap.sessions.iter().chain(&snap.offline_sessions);
         match all.into_iter().find(|s| s.info.is(&w.id)) {
             Some(s) => {
-                // No machine says since when. A restart of this server forgets what it saw, not what it told.
+                // No machine says since when. A restart of this server forgets what it saw, not what it told:
+                // that counts only then, as it may be about a question before this one.
                 let asks = covers::for_assistant(&s.info).then(|| {
                     let told = known.told.get(&format!("waits:{}", w.id)).map(|t| t.at);
                     let seen = state.registry().asks_since(&s.info.session_id);
-                    told.into_iter().chain(seen).min()
+                    match seen {
+                        Some((at, true)) => Some(at),
+                        seen => told.into_iter().chain(seen.map(|(at, _)| at)).min(),
+                    }
                 });
                 of(s, asks.flatten(), now)
             }

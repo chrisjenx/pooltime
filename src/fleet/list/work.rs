@@ -868,6 +868,18 @@ impl Whole {
         if let Some(why) = about.and_then(|(r, s)| self.asked_already(r, s, now)) {
             return refuse(why);
         }
+        if let Some((r, s)) = about {
+            let parts = self.parts_at(r, s);
+            if !parts.is_empty() {
+                return refuse(format!(
+                    "a yes to R{r} doesn't pass {s:?} for its parts, and they would be asked again: {}",
+                    match self.closes_with(r, s) || self.closes_with(number('R', &parts[0])?, s) {
+                        true => "their page asks them about all of it by itself".into(),
+                        false => format!("ask about {}", parts.join(", ")),
+                    }
+                ));
+            }
+        }
         many("pictures", &a.pictures)?;
         if a.pictures.iter().any(|p| !p.path.starts_with(['/', '~'])) {
             return refuse("give each picture's full path");
@@ -1292,7 +1304,7 @@ impl Whole {
         if let Some(s) = self.stage(n).filter(|s| s.group == Group::Yours) {
             // After a no it is worked on again, until something passed since.
             // Where a press closes it, the list's page asks them by itself, and nothing stands still.
-            if self.closes_with(n, &s.name) {
+            if self.closes_with(n, &s.name) && !self.still_no_around(n, &s.name) {
                 return None;
             }
             if self.unread(n).is_none() && self.asked_already(n, &s.name, now).is_some() {

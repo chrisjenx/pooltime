@@ -500,3 +500,31 @@ fn a_finished_request_with_a_dialog_is_one_thing_to_answer() {
         assert_eq!(listed, close);
     }
 }
+
+/// A part doesn't count as stuck while they are asked about its whole or beside it.
+#[test]
+fn a_part_waits_for_what_they_are_asked_about_the_whole() {
+    let passed = json!({"by": "session", "proof": "p", "at": NOW - 9 * HOUR});
+    for (about, want) in [(1, State::Waiting), (2, State::Close)] {
+        let mut rig = Rig::new();
+        rig.add(1, json!({}));
+        for (n, id) in [(2, "s2"), (3, "s3")] {
+            let mut part = on(id);
+            part["parent"] = json!(1);
+            part["passed"] = json!({"building": passed, "live": passed});
+            rig.add(n, part).is(id, Life::Still(Why::Idle, Some(1)));
+        }
+        let q = json!({"text": "?", "kind": "look", "at": 1, "request": about, "stage": "you look", "yes": 1});
+        rig.l
+            .questions
+            .insert(1, serde_json::from_value(q).unwrap());
+        rig.open = vec![open("Q1", Some(about), None)];
+        assert_eq!(rig.of(1).state, Some(State::Answer));
+        let s = rig.of(3);
+        assert_eq!(
+            (s.state, s.press),
+            (Some(want), None),
+            "asked about R{about}"
+        );
+    }
+}
