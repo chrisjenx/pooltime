@@ -1032,6 +1032,131 @@ async fn one_that_was_done_with_its_message_at_the_next_power_cut_is_left() {
     }
 }
 
+/// What Claude Code writes of a turn that was cut off, as it starts the session again (docs/spikes.md):
+/// with that alone it hasn't read its message, and with the message it is in a turn (#870).
+#[tokio::test]
+async fn one_cut_off_in_a_turn_goes_on_after_the_next_power_cut_read_or_not() {
+    let job = "aa000040";
+    for read in [false, true] {
+        let mut m = started_and_seen_idle(job, What::Turn, Step::Resumed).await;
+        let r = m.of(job).unwrap();
+        let old = r.down - 60_000;
+        let call = json!({"type": "assistant", "message": {"model": "m", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}});
+        let cut_off = json!({"type": "user", "message": {"content": [{"type": "tool_result",
+            "tool_use_id": "t1", "content": "[Tool call interrupted: the session ended before …]"}]}});
+        let none = json!({"type": "assistant", "message": {"model": "<synthetic>",
+            "content": [{"type": "text", "text": "No response requested."}]}});
+        let mut rows = vec![(old, asked("go")), (old, call)];
+        rows.extend([(now_ms(), cut_off), (now_ms(), none)]);
+        if read {
+            let first = note::first_line("mini-1", r.down, r.up, true);
+            rows.push((now_ms(), asked(&first)));
+        }
+        m.talked(job, &rows);
+        m.reboot();
+        let a = m.agent();
+        m.look(&a).await;
+        let now = m.of(job).unwrap();
+        assert_eq!((now.step, now.was.what), (Step::Waiting, What::Turn));
+        assert_eq!(now.down == r.down, !read);
+    }
+}
+
+/// `job` once it was resumed with a message, and its process `pid` is listed, idle; Claude Code's file
+/// of it says `state`.
+fn runs_as(m: &Machine, job: &str, pid: Option<u32>, state: &str) {
+    m.rows_as(job, pid, "idle", "working");
+    let file = m.job_dir(job).join("state.json");
+    let mut v: Value = read(&file).unwrap();
+    v["state"] = json!(state);
+    v.as_object_mut().unwrap().remove("queuedPrompt");
+    std::fs::write(file, v.to_string()).unwrap();
+}
+
+/// A session in a turn at a power cut, resumed: the message went to its process, 8.
+async fn resumed_with_a_message(job: &str) -> (Machine, Agent) {
+    let mut m = Machine::new(&[job]);
+    m.look(&m.agent()).await;
+    let old = now_ms() - 3_600_000;
+    m.talked(job, &[(old, asked("go"))]);
+    m.reboot();
+    let a = m.agent();
+    m.look(&a).await;
+    m.until(&a, job, Step::Resumed).await;
+    m.started(job, 1).await;
+    (m, a)
+}
+
+/// Its process ended before it had read its message, and Claude Code started another without it, as it
+/// does after 10 s: it is told again, once (#860).
+#[tokio::test]
+async fn one_whose_message_went_with_its_process_is_told_again() {
+    let job = "aa000041";
+    // The agent saw the one process and the other; or Claude Code's file between them.
+    for seen in [true, false] {
+        let (m, a) = resumed_with_a_message(job).await;
+        // It may have been noted in that process's queue.
+        let r = m.of(job).unwrap();
+        let first = note::first_line("mini-1", r.down, r.up, true);
+        let noted = json!({"type": "queue-operation", "operation": "enqueue", "content": first});
+        m.talked(job, &[(now_ms(), noted)]);
+        match seen {
+            true => runs_as(&m, job, Some(8), "running"),
+            false => runs_as(&m, job, Some(8), "crashed"),
+        }
+        m.look(&a).await;
+        m.wait().await;
+        assert_eq!(m.of(job).unwrap().tries.len(), 1, "it may still read it");
+        runs_as(&m, job, Some(9), "running");
+        m.look(&a).await;
+        m.until(&a, job, Step::Resumed).await;
+        for _ in 0..300 {
+            if m.of(job).unwrap().tries.len() == 2 && m.step(job).unwrap().0 == Step::Resumed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let r = m.of(job).unwrap();
+        assert_eq!((r.step, r.tries.len()), (Step::Resumed, 2), "{r:?}");
+        // In the process it has now, it reads it: nothing more goes.
+        let first = note::first_line("mini-1", r.down, r.up, true);
+        m.talked(job, &[(now_ms(), asked(&first))]);
+        runs_as(&m, job, Some(9), "working");
+        m.look(&a).await;
+        m.wait().await;
+        assert_eq!(m.of(job).unwrap().tries.len(), 2);
+    }
+}
+
+/// Nothing goes twice: one that had read it, one whose process is the same, one that its user stopped.
+#[tokio::test]
+async fn one_that_may_have_its_message_is_not_told_again() {
+    let job = "aa000042";
+    for case in ["read", "same", "stopped"] {
+        let (m, a) = resumed_with_a_message(job).await;
+        runs_as(&m, job, Some(8), "running");
+        m.look(&a).await;
+        let r = m.of(job).unwrap();
+        let first = note::first_line("mini-1", r.down, r.up, true);
+        match case {
+            "read" => {
+                m.talked(job, &[(now_ms(), asked(&first))]);
+                runs_as(&m, job, Some(9), "running");
+            }
+            "same" => runs_as(&m, job, Some(8), "running"),
+            _ => {
+                runs_as(&m, job, None, "stopped");
+                m.rows_as(job, None, "", "stopped");
+            }
+        }
+        m.look(&a).await;
+        m.wait().await;
+        assert_eq!(m.of(job).unwrap().tries.len(), 1, "{case}");
+        assert_eq!(m.starts(job), 1, "{case}");
+    }
+}
+
 /// Its user had answered it before pooltime's message went, which then only waited behind that turn.
 #[tokio::test]
 async fn an_answer_before_an_unread_message_counts_after_the_next_power_cut() {

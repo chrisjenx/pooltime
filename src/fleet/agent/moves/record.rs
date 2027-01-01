@@ -74,6 +74,9 @@ pub struct AgentMove {
     /// Target: a resume of the session was started (it may run here even without `started_job`).
     #[serde(default)]
     pub resume_attempted: bool,
+    /// Target: its first message was sent a second time, as the process that had it ended first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told_again: bool,
     /// Target: the session went back to the checkout it left here (not a new worktree): that
     /// checkout as it was left, and what the move changed in it (undone by an abort).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,6 +256,7 @@ impl AgentMove {
             installed: Vec::new(),
             aside: None,
             resume_attempted: false,
+            told_again: false,
             home: None,
             home_applied: None,
             adopted: false,
