@@ -488,6 +488,7 @@ mod tests {
             "list_checks",
             "script_reads",
             "assistants",
+            "assistant_check",
             "tunnel",
             "uploads",
             "attach",
