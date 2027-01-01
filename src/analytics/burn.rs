@@ -143,9 +143,15 @@ fn for_each_delta(rows: &[HistRow], mut f: impl FnMut(&str, i64, i64, f64)) {
 /// A delta straddling an end counts in proportion to its overlap; accounts that consumed
 /// nothing are left out.
 pub fn consumed_between(rows: &[HistRow], from: i64, to: i64) -> BTreeMap<String, f64> {
+    consumed_since(rows, from, to, i64::MIN)
+}
+
+/// [`consumed_between`], without the deltas that ended before `begins`. One under way then counts
+/// as it does there: samples are taken when the usage changes, so the time before it is mostly idle.
+pub fn consumed_since(rows: &[HistRow], from: i64, to: i64, begins: i64) -> BTreeMap<String, f64> {
     let mut out: BTreeMap<String, f64> = BTreeMap::new();
     for_each_delta(rows, |account, t0, t1, c| {
-        if c <= 0.0 {
+        if c <= 0.0 || t1 < begins {
             return;
         }
         let part = if t1 <= t0 {

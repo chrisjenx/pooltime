@@ -392,6 +392,11 @@ pub struct ClientUsage {
     pub windows: Vec<ClientTotals>,
 }
 
+/// When the oldest request the journal holds came in (unix seconds); `None` when it is empty.
+pub fn oldest(conn: &Connection) -> anyhow::Result<Option<i64>> {
+    Ok(conn.query_row("SELECT min(ts) FROM journal_requests", [], |r| r.get(0))?)
+}
+
 /// How `client` used the pool since each of `windows` (unix seconds), and when it last did, counting
 /// only requests from `from` on.
 pub fn client_usage(
