@@ -159,12 +159,14 @@ class ChatRepository(
     }
 
     /** Replace the last user message (and what followed it) and ask again. */
-    fun editLast(conversationId: String, text: String) {
+    fun editLast(conversationId: String, text: String, images: List<ChatImage>) {
+        // Nothing to send in its place: it stays.
+        if (text.isBlank() && images.isEmpty()) return
         val msgs = messagesNow(conversationId)
         val lastUser = msgs.lastOrNull { it.role == "user" } ?: return
         stop(conversationId)
         q.deleteFrom(conversationId, lastUser.seq)
-        send(conversationId, text, lastUser.images)
+        send(conversationId, text, images)
     }
 
     fun stop(conversationId: String) {

@@ -167,6 +167,8 @@ class SetUps(
     /** Start the one of [l] again, which failed. */
     fun again(l: SettingUp): Boolean {
         if (l.setUp.state != SetUpState.Failed || l.list.project in _state.value.begun) return false
+        // Its first page is a new one, not another than the one they read.
+        _state.update { it.copy(seen = it.seen - l.list.id, reads = it.reads - l.list.id, corrects = it.corrects - l.list.id) }
         start(Begun(l.list.project, l.list.profile, "", clock())) { put("again", true) }
         return true
     }
@@ -211,8 +213,11 @@ class SetUps(
                 delay(Lists.OFTEN_MS)
                 lists.reload()
                 // Only once the lists were read after all that time: without a connection nobody looked.
-                val read = lists.state.value.takeIf { it.error == null }?.at ?: continue
-                _state.value.begun.values.filter { it.lost != null && read - it.lost > LOST_MS }.forEach { fail(it, "the fleet server didn't say whether it did", unsure = true) }
+                val now = lists.state.value.takeIf { it.error == null || it.old.isNotEmpty() } ?: continue
+                val read = now.at ?: continue
+                // One list that can't be read says nothing of the others.
+                fun unread(b: Begun) = now.lists.any { it.id in now.old && it.project.equals(b.project, ignoreCase = true) && it.profile == b.profile }
+                _state.value.begun.values.filter { it.lost != null && read - it.lost > LOST_MS && !unread(it) }.forEach { fail(it, "the fleet server didn't say whether it did", unsure = true) }
             }
         }
     }
@@ -330,8 +335,9 @@ class SetUps(
         fun started(project: String, n: NotStarted) = s.lists.any { l ->
             l.project.equals(project, ignoreCase = true) && l.profile == n.profile && l.running != Running.Off && l.id !in s.old && !l.assistant.isNullOrEmpty() && l.setUp?.state != SetUpState.Failed
         }
-        // Nor was the answer to what they wrote needed: the list has it.
-        for ((list, p) in _state.value.pages) if (p.sent != null && list !in _state.value.saying && by[list]?.setUp?.said?.trim() == p.sent) {
+        // Nor was the answer to what they wrote needed: the list has it, perhaps with a page that was corrected since.
+        fun has(list: String, p: OnPage) = by[list]?.setUp?.let { up -> up.said?.trim() == p.sent || p.sentId != null && up.told.any { it.endsWith(":${p.sentId}") } } == true
+        for ((list, p) in _state.value.pages) if (p.sent != null && list !in _state.value.saying && has(list, p)) {
             arrived(list)
             _state.update { it.copy(refused = it.refused - list) }
         }
