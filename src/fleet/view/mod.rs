@@ -151,6 +151,8 @@ enum Msg {
         list: String,
         send_id: String,
         got: anyhow::Result<u64>,
+        /// The words as they went, where pictures went with them.
+        wrote: Option<String>,
     },
     /// What came of something else done on a list's page; none: it went well.
     ListTold(Option<String>),
@@ -971,11 +973,27 @@ fn ui_turns(
                 send_id,
                 about,
                 missing,
+                pictures,
             }) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 answers.push(rt.spawn(async move {
-                    let got = c.list_say(&list, &text, &send_id, about, missing).await;
-                    let _ = tx.send(Msg::ListSaid { list, send_id, got });
+                    let text = match &pictures {
+                        Some(with) => page::compose(&c, &text, with).await,
+                        None => Ok(text),
+                    };
+                    let (got, wrote) = match text {
+                        Ok(text) => {
+                            let got = c.list_say(&list, &text, &send_id, about, missing).await;
+                            (got, pictures.map(|_| text))
+                        }
+                        Err(e) => (Err(e.into()), None),
+                    };
+                    let _ = tx.send(Msg::ListSaid {
+                        list,
+                        send_id,
+                        got,
+                        wrote,
+                    });
                 }));
             }
             Action::Page(page::Do::Press(ask)) => answers.push(send_press(rt, client, tx, ask)),
@@ -1603,7 +1621,17 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
                 got,
             } => app.dialog_read(&session, &dialog, got.map(|p| *p), now),
             Msg::NeedRead { key, got } => app.need_read(&key, got.map(|p| *p), now),
-            Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got, now),
+            Msg::ListSaid {
+                list,
+                send_id,
+                got,
+                wrote,
+            } => {
+                if let Some(text) = wrote {
+                    app.said_wrote(&list, &send_id, text);
+                }
+                app.said_sent(&list, &send_id, got, now);
+            }
             Msg::ListTold(why) => app.page_told(why, now),
             Msg::ListPressed { ask, got } => app.pressed(&ask, got, now),
             Msg::ListNotSet { area, why } => app.not_set(area, why, now),

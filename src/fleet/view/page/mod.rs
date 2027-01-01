@@ -19,6 +19,7 @@ mod need;
 mod pictures;
 mod press;
 mod rows;
+mod said;
 mod script;
 mod setup;
 #[cfg(test)]
@@ -33,6 +34,7 @@ use tokio::sync::watch;
 
 use super::allow::Choice;
 use super::app::{within, Action, App};
+use super::images::Images;
 use super::input::Input;
 use super::model::RowId;
 use crate::fleet::list::levels::{Area, Level};
@@ -49,6 +51,7 @@ pub(super) use draw::{layout, paint, Layout};
 pub(super) use need::{asks as need_asks, guards, is_cut, label, Last, Lost, Need, Shut, Way};
 pub(super) use pictures::{kind as picture_kind, open as open_pictures};
 pub use press::Ask as PressAsk;
+pub(super) use said::{compose, NotSent, Pictures};
 pub use setup::Ask as SetupAsk;
 pub(super) use web::{FromWeb, Here};
 
@@ -84,6 +87,7 @@ pub enum Do {
         about: Option<u64>,
         /// What they say is missing there, of something finished.
         missing: bool,
+        pictures: Option<Pictures>,
     },
     Drop {
         list: String,
@@ -385,6 +389,16 @@ struct Said {
     stood: Option<State>,
     /// The server has it: in the list of this `rev`.
     kept: Option<u64>,
+    pictures: Option<Pictures>,
+}
+
+/// Words that didn't arrive, under the id they had.
+#[derive(Debug)]
+struct Unsent {
+    text: String,
+    about: Option<u64>,
+    send_id: String,
+    pictures: Option<Pictures>,
 }
 
 /// What is asked of the server.
@@ -462,8 +476,10 @@ struct Words {
     /// The requests of which what is written in `tell` is missing, each with the group it stood in then.
     lacks: HashMap<u64, State>,
     said: Vec<Said>,
-    /// Words that didn't arrive, under the id they had: they may be there after all.
-    retry: Vec<(String, Option<u64>, String)>,
+    /// Words that didn't arrive: they may be there after all.
+    retry: Vec<Unsent>,
+    /// The pictures whose tags stand in `field` (`None`) and in `tell`.
+    pictures: HashMap<Option<u64>, Images>,
     /// Why something was not taken.
     failed: Option<String>,
 }
@@ -1694,20 +1710,37 @@ impl App {
                 words.said.remove(i);
                 return;
             }
-            Err(e) => match retry::refused(&e) {
-                Some(r) => r.message.clone(),
-                None => "the fleet server doesn't answer".into(),
+            Err(e) => match (e.downcast_ref::<NotSent>(), retry::refused(&e)) {
+                (Some(n), _) => n.0.clone(),
+                (None, Some(r)) => r.message.clone(),
+                (None, None) => "the fleet server doesn't answer".into(),
             },
         };
-        let s = words.said.remove(i);
+        let mut s = words.said.remove(i);
         // Back to where it was typed, before anything typed there since.
         let input = match s.about {
             Some(r) => words.tell.entry(r).or_default(),
             None => &mut words.field,
         };
+        if let Some(with) = &mut s.pictures {
+            let there = words.pictures.entry(s.about).or_default();
+            if input.is_empty() {
+                there.clear();
+            }
+            // Those pasted since have numbers of their own.
+            let images = std::mem::take(&mut with.images);
+            let (text, images) = super::images::after(s.text, images, there);
+            there.extend(images.iter().cloned());
+            (s.text, with.images) = (text, images);
+        }
         put_back(input, &s.text);
         words.lacks.extend(s.about.zip(s.stood));
-        words.retry.push((s.text, s.about, s.send_id));
+        words.retry.push(Unsent {
+            text: s.text,
+            about: s.about,
+            send_id: s.send_id,
+            pictures: s.pictures,
+        });
         let title = self.page_read().and_then(|r| {
             let r = r.whole.requests.get(&s.about?)?;
             Some(super::model::plain(&r.title))
@@ -1737,6 +1770,15 @@ impl App {
             let text =
                 format!("Your assistant didn't get what you wrote: {why}. It is on its list");
             self.set_status(text, true, now);
+        }
+    }
+
+    /// Those words went with their pictures as `text`: sent again, they go as that.
+    pub(super) fn said_wrote(&mut self, list: &str, send_id: &str, text: String) {
+        let said = &mut self.words_of(list).said;
+        let its = said.iter_mut().find(|s| s.send_id == send_id);
+        if let Some(with) = its.and_then(|s| s.pictures.as_mut()) {
+            with.wrote = Some(text);
         }
     }
 
@@ -1826,16 +1868,16 @@ impl Words {
     /// The list has `messages`: what was thought lost and is among them did arrive.
     fn arrived<'a>(&mut self, messages: impl Iterator<Item = &'a str> + Clone) {
         let there = |id: &str| messages.clone().any(|key| key.ends_with(&format!(":{id}")));
-        for (text, about, id) in std::mem::take(&mut self.retry) {
-            if !there(&id) {
-                self.retry.push((text, about, id));
+        for unsent in std::mem::take(&mut self.retry) {
+            if !there(&unsent.send_id) {
+                self.retry.push(unsent);
                 continue;
             }
-            let input = match about {
+            let input = match unsent.about {
                 Some(n) => self.tell.get_mut(&n),
                 None => Some(&mut self.field),
             };
-            if let Some(i) = input.filter(|i| i.text == text) {
+            if let Some(i) = input.filter(|i| i.text == unsent.text) {
                 *i = Input::default();
                 self.failed = None;
             }
@@ -1844,12 +1886,12 @@ impl Words {
 
     /// Whether something that didn't arrive still stands where it was typed.
     fn unsent(&self) -> bool {
-        self.retry.iter().any(|(text, about, _)| {
-            let input = match about {
-                Some(n) => self.tell.get(n),
+        self.retry.iter().any(|unsent| {
+            let input = match unsent.about {
+                Some(n) => self.tell.get(&n),
                 None => Some(&self.field),
             };
-            input.is_some_and(|i| i.text.contains(text.as_str()))
+            input.is_some_and(|i| i.text.contains(unsent.text.as_str()))
         })
     }
 }

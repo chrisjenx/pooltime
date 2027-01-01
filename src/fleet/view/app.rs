@@ -338,7 +338,7 @@ impl Awaited {
 }
 
 /// Add the image at `path` to what is typed in `input`, whose images are `images`.
-fn put_image(input: &mut Input, images: &mut Vec<(u32, PathBuf)>, path: PathBuf) {
+pub(super) fn put_image(input: &mut Input, images: &mut Vec<(u32, PathBuf)>, path: PathBuf) {
     if input.is_empty() {
         images.clear();
     }
@@ -1922,6 +1922,9 @@ impl App {
 
     /// Add the image at `path` to the prompt or reply being typed as `[Image #n]`.
     pub fn add_image(&mut self, path: PathBuf, now: Instant) {
+        if self.on_page() {
+            return self.page_image(path, now);
+        }
         if let Some((input, images)) = self.reply_of_rest(now) {
             return put_image(input, images, path);
         }
@@ -4058,7 +4061,7 @@ pub const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 
 /// The image file `text` names, when it is one path (as a terminal pastes a dropped file:
 /// maybe quoted, spaces maybe escaped) to an existing image.
-fn image_file(text: &str) -> Option<PathBuf> {
+pub(super) fn image_file(text: &str) -> Option<PathBuf> {
     let t = text.trim();
     let t = t
         .strip_prefix('\'')

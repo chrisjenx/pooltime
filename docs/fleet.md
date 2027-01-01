@@ -3666,6 +3666,7 @@ The server [works out how each request stands](#the-state-of-a-request). With on
 | `1` on what is finished | *fine, close it*: it is closed at once, with its parts. On *fine to go on?* only your step passes, and it goes on. `Enter` on the row takes it back. Words that begin so close nothing: type on within a second, and `1. fix the cart` is text. An `Enter` within 1.5 seconds after the `1` takes nothing back |
 | `2` there | something is missing: write what, and `Enter` tells the assistant |
 | type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |
+| `Ctrl+V` there, or drop a picture | a screenshot goes with what you tell the assistant, as `[Image #1]` ([below](#pictures-for-the-assistant)) |
 | `→` on an empty field | on a closed question or request opens it, as `Enter` does; once that is open, the next `→` goes into its session, if it has one. Held down it only opens. On what you answered or closed there is nothing to open: it goes into the session at once, and takes nothing back |
 | `Ctrl+F` | finds, also in what is done |
 | `Ctrl+X` | opens [the assistant's own page](#the-assistants-own-page): what it may decide, how work gets done, its sessions, pause or turn off |
@@ -3746,6 +3747,18 @@ off, as does the line on top. `Esc` or `←` leads back to the list, where you w
   the assistant.
 - **Its sessions** is one line, which `Enter` unfolds until you leave the list: what each works on, whether it is at work, asks you, is idle or done, and when it was last active. An idle one whose request isn't done is red. Sessions of the
   project that are not the assistant's are under *Others*. `Enter` or `→` on one opens it.
+
+#### Pictures for the assistant
+
+In the line at the bottom of an assistant's page, and in the line that tells it about a request or says what is missing,
+`Ctrl+V` pastes the clipboard's image as `[Image #1]`, and a pasted or dropped image file does the same, as in a quick
+reply (PNG, JPEG, GIF or WebP, up to 25 MB each). Delete the tag to leave the picture out. On `Enter` each picture is
+put into the folder of the assistant's session, also on another machine and while it sleeps, and the message on its list
+names it there (`[Image #1: .pooltime-uploads/picture-1.png]`), so the assistant can look at it. When a picture can't
+go (the assistant's session or its machine isn't there, its agent or the fleet server is too old, the file is too
+large), nothing is sent: your words and pictures are back in the line, and the page says why.
+
+An answer in your own words to a question takes no picture there yet; `Ctrl+P` answers in the browser, with pictures.
 
 ### Answering in the browser
 
