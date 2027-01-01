@@ -2411,6 +2411,8 @@ a 60-second lease on its agent (renewed every 20 s); the agent checks the sessio
 file (and its subagents' files) every 250 ms on its own disk and posts what is new. When the
 last view closes, the lease runs out and the agent stops reading. Pass `?after=` (the `after` of
 the last page or batch) to resume after a reconnect without gaps.
+When the session moves, the server ends the stream once the new machine lists it; the view
+reconnects there with the same `after`, as the move carries the transcript byte for byte.
 
 `GET /fleet/v1/sessions/{id}/transcript_page?before=` pages back through older messages
 (`?agent=ID` reads a subagent's transcript, `?machine=` prefers the session's row on that machine

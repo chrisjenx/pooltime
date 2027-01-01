@@ -1829,6 +1829,13 @@ impl Registry {
         self.session(session_id, now).map(|s| s.machine)
     }
 
+    /// Whether another machine than `machine` runs `session_id` and lists it itself: not one a
+    /// move has only just given it to.
+    pub fn runs_elsewhere(&self, session_id: &str, machine: &str, now: Instant) -> bool {
+        (self.rows(now).iter())
+            .any(|r| !r.handed && r.info.session_id == session_id && r.machine != machine)
+    }
+
     /// `session_id`'s row as views see it, with the machine holding it.
     pub fn session(&self, session_id: &str, now: Instant) -> Option<FleetSession> {
         self.sessions(now)
