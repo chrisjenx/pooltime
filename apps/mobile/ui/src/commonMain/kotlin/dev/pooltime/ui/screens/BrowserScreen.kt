@@ -34,6 +34,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -68,15 +69,21 @@ fun BrowserScreen(machine: String, session: String, port: Int, onBack: () -> Uni
         vm.foreground()
         onStopOrDispose { vm.background() }
     }
+    // The page that shows comes back after a turned phone and after a while in the background.
+    var at by rememberSaveable(ui.url) { mutableStateOf(ui.url) }
     BrowserContent(
         ui,
         onBack = onBack,
         onReload = vm::reload,
         onOpenPort = vm::openPort,
         onNoticeShown = vm::noticeShown,
-        page = { url, reload, m -> BrowserView(url, reload, ui.clearWebData, vm::webDataCleared, m) },
+        page = { url, reload, m -> BrowserView(url, pageToOpen(url, at), reload, ui.clearWebData, vm::webDataCleared, { if (it.startsWith("http")) at = it }, m) },
     )
 }
+
+/** The page to open [url]'s port at: [last], the one it showed, when that is of this port. After the app was killed another one may not be open any more. */
+internal fun pageToOpen(url: String, last: String): String =
+    last.takeIf { it.startsWith(url) || it.startsWith(url.replace("127.0.0.1", "localhost")) } ?: url
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

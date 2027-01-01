@@ -69,6 +69,8 @@ data class SetUp(
     val page: SetUpPage? = null,
     /** What the owner said is wrong with the page, until there is another. */
     val said: String? = null,
+    /** The keys of all they said of its pages: each ends in the id it was sent under. */
+    val told: List<String> = emptyList(),
 )
 
 internal fun areasOf(top: JsonObject): List<Area> = top.list("areas").mapNotNull { e ->
@@ -90,8 +92,8 @@ internal fun setUpOf(top: JsonObject, areas: List<Area>): SetUp? {
         // What a newer server says takes no yes here either.
         else -> SetUpState.Ready
     }
-    val said = (top["messages"] as? JsonObject).orEmpty().entries.sortedBy { it.key.drop(1).toLongOrNull() ?: 0 }.mapNotNull { it.value as? JsonObject }
-        .lastOrNull { it.bool("of_page") == true && it.long("sorted_at") == null }
+    val told = (top["messages"] as? JsonObject).orEmpty().entries.sortedBy { it.key.drop(1).toLongOrNull() ?: 0 }.mapNotNull { it.value as? JsonObject }.filter { it.bool("of_page") == true }
+    val said = told.lastOrNull { it.long("sorted_at") == null }
     return SetUp(
         state,
         why = s.text("why")?.let(::plain),
@@ -99,6 +101,7 @@ internal fun setUpOf(top: JsonObject, areas: List<Area>): SetUp? {
         looked = (s["looked"] as? JsonObject)?.let { Looked(it.bool("github") == true, it.long("issues") ?: 0, it.long("pulls") ?: 0, it.long("sessions") ?: 0) },
         page = (s["page"] as? JsonObject)?.takeIf { s.text("state") == "ready" }?.let { pageOf(it, areas) },
         said = said?.text("text"),
+        told = told.mapNotNull { it.text("key") },
     )
 }
 

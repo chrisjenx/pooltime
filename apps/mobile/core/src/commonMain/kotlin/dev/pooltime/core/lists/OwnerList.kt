@@ -241,9 +241,24 @@ private fun hides(c: Char): Boolean = c.code.let {
 }
 
 /** On one line, without what can't be seen. */
-internal fun plain(text: String?): String = text.orEmpty().replace(TAG, " ").map { if (it.isISOControl() || it.isWhitespace() || hides(it)) ' ' else it }.joinToString("").split(' ').filter { it.isNotEmpty() }.joinToString(" ")
+internal fun plain(text: String?): String {
+    val t = text.orEmpty()
+    val out = StringBuilder(t.length)
+    for ((i, c) in t.withIndex()) {
+        val joins = c == JOINER && t.getOrNull(i - 1)?.let(::inEmoji) == true && t.getOrNull(i + 1)?.let(::inEmoji) == true
+        // A mark beyond 16 bits goes with both its halves.
+        val half = c.isLowSurrogate() && t.getOrNull(i - 1) == MARKS
+        out.append(if (half || !joins && (c.isISOControl() || c.isWhitespace() || hides(c))) ' ' else c)
+    }
+    return out.split(' ').filter { it.isNotEmpty() }.joinToString(" ")
+}
 
-private val TAG = Regex("\uDB40[\uDC00-\uDFFF]")
+/** Makes one emoji of two: 👩 and 💻 are 👩‍💻. */
+private const val JOINER = '\u200D'
+private const val MARKS = '\uDB40'
+
+/** Part of an emoji: half of one beyond 16 bits, a sign, or what makes a sign one. */
+private fun inEmoji(c: Char): Boolean = c != MARKS && c.isSurrogate() || c.code in 0x2190..0x27FF || c.code in 0x2900..0x2BFF || c.code == 0xFE0F
 
 /** `{"R1": {…}, "R12": {…}}` by their numbers. */
 private fun JsonObject.numbered(name: String): List<Pair<String, JsonObject>> = (this[name] as? JsonObject).orEmpty()
