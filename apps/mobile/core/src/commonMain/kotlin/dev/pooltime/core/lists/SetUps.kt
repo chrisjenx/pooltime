@@ -70,7 +70,11 @@ data class SetUpsState(
     val saying: Map<String, Says> = emptyMap(),
     /** Why what they said last wasn't taken. */
     val refused: Map<String, String> = emptyMap(),
+    /** The page of each list whose owner had all of it on the screen that a yes needs. */
+    val seen: Map<String, JsonObject> = emptyMap(),
 ) {
+    fun hasSeen(list: String, page: SetUpPage): Boolean = seen[list] == page.raw
+
     /** The level of [pick]'s area that a yes sets, and whether the owner changed it. */
     fun level(list: String, pick: Pick): Pair<Level, Boolean> {
         val set = pages[list]?.levels?.get(pick.area.id)?.let { c -> pick.area.at(c.level)?.takeIf { it.does == c.does } }
@@ -96,9 +100,6 @@ class SetUps(
     private val json = Json { ignoreUnknownKeys = true }
     private val _state = MutableStateFlow(SetUpsState(pages = load()))
     val state: StateFlow<SetUpsState> = _state.asStateFlow()
-
-    /** The page of each list whose owner had all of it on the screen that a yes needs. */
-    private val seen = HashMap<String, JsonObject>()
 
     /** The list has what was said once it is at this `rev`. */
     private val until = HashMap<String, Long>()
@@ -194,11 +195,7 @@ class SetUps(
     }
 
     /** The owner had all of the page on the screen that a yes needs: how work gets done, and every level. */
-    fun saw(list: String, page: SetUpPage) {
-        seen[list] = page.raw
-    }
-
-    fun hasSeen(list: String, page: SetUpPage): Boolean = seen[list] == page.raw
+    fun saw(list: String, page: SetUpPage) = _state.update { it.copy(seen = it.seen + (list to page.raw)) }
 
     /** Put [pick]'s area at [level]: that counts with the yes, and not before. */
     fun set(list: String, pick: Pick, level: Level) = change(list) { p ->
@@ -209,7 +206,7 @@ class SetUps(
 
     /** The owner's yes to [page]. False when it isn't one: not all of it was on the screen. */
     fun approve(list: String, page: SetUpPage): Boolean {
-        if (!hasSeen(list, page) || list in _state.value.saying) return false
+        if (!_state.value.hasSeen(list, page) || list in _state.value.saying) return false
         val now = _state.value
         val set = page.picks.mapNotNull { p -> now.level(list, p).takeIf { it.second }?.let { p.area.id to it.first } }
         say(list, Says.Yes, "/setup/approve", buildJsonObject {
@@ -304,11 +301,11 @@ class SetUps(
                 begun = now.begun.filterValues { !there(it) },
                 saying = now.saying.filter { (list, _) -> list in open && until[list]?.let { rev -> (by[list]?.rev ?: 0) < rev } != false },
                 refused = now.refused.filterKeys { it in open },
+                seen = now.seen.filterKeys { it in open },
             )
         }
         if (_state.value.saying.isEmpty()) until.clear()
         pages { all -> all.filterKeys { it in open } }
-        seen.keys.retainAll(open)
     }
 
     /** Why it was refused; null where nobody knows whether it arrived. */
@@ -322,7 +319,6 @@ class SetUps(
     /** Leaving the fleet forgets it all; the drafts go with theirs. */
     fun clearAll() {
         looking?.cancel()
-        seen.clear()
         until.clear()
         _state.value = SetUpsState()
     }

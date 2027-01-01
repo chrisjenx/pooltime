@@ -902,8 +902,7 @@ those of the assistant's own page, and what was found says beside its title what
 
 **Built** (31 December, pictures 1, 2, 3, 8 and 11): the same folder has them. Different from the pictures, each small:
 
-- The machine is said to be "online", as pooltime doesn't know whether it is always on. The phone isn't mentioned while it reads: nothing is
-  pushed yet when the page is ready.
+- The machine is said to be "online", as pooltime doesn't know whether it is always on.
 - While it reads, three rows instead of four, each with what was really there when it looked. `ctrl+x` asks before it stops.
 - Turning the session list on from `pooltime assistant` isn't there: it says what is needed and where that is described. Nor can an assistant run on the
   Mac you work at.

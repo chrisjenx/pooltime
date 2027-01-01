@@ -108,7 +108,10 @@ data class SessionsUi(
     val canAutomate: Boolean = false,
     /** An update that failed, until dismissed on this device. */
     val updateProblem: UpdateProblem? = null,
-)
+) {
+    /** Their group has something in it. */
+    val hasAssistants: Boolean get() = assistants.isNotEmpty() || settingUp.isNotEmpty() || begun.isNotEmpty() || offer != null
+}
 
 private val AUTOMATED_KEY = groupKey(Group.Automated)
 

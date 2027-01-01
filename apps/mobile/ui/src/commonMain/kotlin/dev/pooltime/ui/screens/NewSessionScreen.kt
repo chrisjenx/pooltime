@@ -199,10 +199,10 @@ private const val NO_PROJECT_LABEL = "No project"
 private const val PROFILE_DEFAULT = "Profile default"
 
 /** A picker entry: what it shows (with an optional line under it) and what picking it sets. */
-private data class PickerOption<T>(val text: String, val value: T, val secondary: String? = null)
+internal data class PickerOption<T>(val text: String, val value: T, val secondary: String? = null)
 
 @Composable
-private fun <T> Picker(label: String, value: String, options: List<PickerOption<T>>, onPick: (T) -> Unit) {
+internal fun <T> Picker(label: String, value: String, options: List<PickerOption<T>>, onPick: (T) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box(Modifier.fillMaxWidth()) {
         OutlinedTextField(

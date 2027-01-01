@@ -441,7 +441,20 @@ listed again below, and the counts take one with questions as waiting for you.
   meanwhile, it comes back and says so. Words typed for a question that is no longer asked move into the field for its assistant.
 
 What other sessions ask by themselves, and their approvals, stay under **Needs input**. What an assistant came across by
-itself, how much it decides, its scripts, and setting one up are in `pooltime view` only. On a wide window the page stands beside the open question or the chat.
+itself, how much it decides later on, and its scripts are in `pooltime view` only. On a wide window the page stands beside the open question or the chat.
+
+### Setting one up
+
+**Set up an assistant for shop** stands in the same group, for the repository you worked in last. A tap shows what an assistant is, the
+repository (another one from the list, typed, or pasted as a GitHub link), the Mac it would run on, and
+[what is missing](fleet.md#setting-up-an-assistant), with what to do about it. **Start reading** starts it. A long press hides the
+offer; Settings has a switch for it.
+
+Its row says how far it is, and a notification when its page is ready. A tap on either opens the page: how work gets done, how much it
+decides in each area (a tap shows the levels and sets one; it counts with your yes), what it found, and your sessions. **Approve and start**
+comes only once how work gets done and all levels were on your screen; until then the button leads there. When the page changes, that starts
+over. **Something is wrong…** takes your words, and the assistant corrects the page. What you changed and wrote is kept when you leave. The
+menu of the page stops it. Without a connection nothing here is kept to go out later: a yes goes at once, or not at all.
 
 ## Questions a session keeps for you
 

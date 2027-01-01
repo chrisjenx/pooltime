@@ -65,6 +65,26 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
 
     private fun rev(l: JsonObject) = (l["rev"] as JsonPrimitive).content.toLong()
 
+    /** What is missing for an assistant, as `assistants/check` answers. */
+    @Volatile
+    var checked = "{}"
+
+    /** What was asked there. */
+    val checks = CopyOnWriteArrayList<String>()
+
+    /** What a start of an assistant gets, from its body: a status and a body. */
+    @Volatile
+    var starts: (JsonObject) -> Pair<HttpStatusCode, String> = { HttpStatusCode.NotFound to "{}" }
+
+    /** What saying something to the page of a list, or stopping it, does: the path after the list's id, and the body. */
+    @Volatile
+    var setsUp: (id: String, path: String, body: JsonObject) -> Unit = { _, _, _ -> }
+
+    /** List [id] is [l] from now on, at a newer `rev`. */
+    fun becomes(id: String, l: JsonObject) {
+        lists[id] = JsonObject(l + ("rev" to JsonPrimitive((lists[id]?.let(::rev) ?: 0) + 1)))
+    }
+
     /** What sessions said last. */
     val lastSaid = java.util.concurrent.ConcurrentHashMap<String, LastMessage>()
 
@@ -132,8 +152,24 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
                 respond(ByteChannel().also { it.event("history", FleetJson.encodeToString(TranscriptPage.serializer(), page)) }, HttpStatusCode.OK, stream)
             }
             path.endsWith("/sessions") -> respond(snapshot.json(), HttpStatusCode.OK, json)
-            path.endsWith("/fleet/v1/lists") -> respond(lists.entries.joinToString(",", "{\"lists\":[", "]}") { (id, l) -> "{\"id\":\"$id\",\"rev\":${rev(l)}}" }, HttpStatusCode.OK, json)
+            path.endsWith("/fleet/v1/lists") -> respond(lists.entries.joinToString(",", "{\"lists\":[", "]}") { (id, l) -> "{\"id\":\"$id\",\"rev\":${rev(l)}${l["setup"]?.let { s -> ",\"setup\":{\"state\":${(s as JsonObject)["state"]}}" }.orEmpty()}}" }, HttpStatusCode.OK, json)
             "/fleet/v1/lists/" in path && req.method == HttpMethod.Get -> lists[path.substringAfterLast('/')]?.let { respond(it.toString(), HttpStatusCode.OK, json) } ?: respond("{}", HttpStatusCode.NotFound, json)
+            path.endsWith("/assistants/check") -> respond(checked.also { checks += (req.body as io.ktor.http.content.TextContent).text }, HttpStatusCode.OK, json)
+            path.endsWith("/fleet/v1/assistants") -> {
+                val body = (req.body as io.ktor.http.content.TextContent).text
+                sent += "/assistants $body"
+                val (status, text) = starts(FleetJson.parseToJsonElement(body) as JsonObject)
+                respond(text, status, json)
+            }
+            "/setup/" in path || "/fleet/v1/lists/" in path && '/' !in path.substringAfter("/lists/") -> {
+                val body = (req.body as io.ktor.http.content.TextContent).text
+                sent += path.substringAfter("/fleet/v1") + " " + body
+                val id = path.substringAfter("/lists/").substringBefore('/')
+                refusal?.let { respond("{\"error\":\"$it\"}", refusalStatus, json) } ?: run {
+                    setsUp(id, path.substringAfter("/lists/$id"), FleetJson.parseToJsonElement(body) as JsonObject)
+                    respond("{\"rev\":${lists[id]?.let(::rev) ?: 99}}", HttpStatusCode.OK, json)
+                }
+            }
             "/fleet/v1/lists/" in path -> {
                 sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text
                 val parts = path.substringAfter("/lists/").split('/')
