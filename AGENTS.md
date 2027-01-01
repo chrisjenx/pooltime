@@ -321,6 +321,22 @@ Releases are cut by [release-please](https://github.com/googleapis/release-pleas
   secret to the new keys. The tap job checks the published signatures before it updates the
   formula. `FIRST_SIGNED_RELEASE` (`src/release.rs`) names the first signed release (1.28.0):
   pooltime refuses fleet pins and installs below it, since those releases carry no signatures.
+- **The phone app** (`pooltime-X.Y.Z-android.apk`) is built by the release job `app` without any secret and signed
+  in `app-sign` (`packaging/android/sign-apk.sh`) with the app's own key, the secret `POOLTIME_APP_SIGNING_KEY` of the
+  Actions environment `app-signing`, which only `main` can use. Its public half is
+  `packaging/android/app-signing.crt`; a key that isn't that one's fails the job, and the release with it.
+  - Android updates an app only with one signed by the same key: **a lost key means every phone removes the app and
+    joins anew**, and a key can't be taken back. It was made once by `packaging/android/save-app-key.sh`, which
+    keeps it out of files and logs, and is in the owner's Bitwarden in a collection no fleet machine can read. If
+    GitHub's copy is lost, the owner restores it on their laptop:
+    `bw get password POOLTIME_APP_SIGNING_KEY | gh secret set POOLTIME_APP_SIGNING_KEY --env app-signing`.
+  - An app built on a machine (`assembleDebug`) has that machine's debug key and gets no updates from releases. To
+    move a phone from it to the release key without joining anew: on that machine run
+    `packaging/android/rotate-app-key.sh ~/.android/debug.keystore packaging/android/app-signing.crt lineage` (the
+    old key vouches for the new one; needs nothing secret but the old key), run the Release workflow on `main` without a tag and with
+    `app_lineage` set to `base64 < lineage`, and install that run's `dist-android` once over the app (Android 9 or
+    later). An app from before 1.89.0 refuses it from a chat; put a newer debug build of the same machine on first.
+    Such a build is never published.
 - `packaging/homebrew/pooltime.rb` is only the template; the tap is the source of truth. The macOS
   build also makes a Homebrew bottle (`packaging/homebrew/make-bottle.sh`), so `brew upgrade`
   unpacks it instead of running the formula's install step; `update-formula.sh` names it in the
