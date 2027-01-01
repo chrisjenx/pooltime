@@ -1633,6 +1633,13 @@ fn image_routes(server: &[String], m: &MachineInfo, exe: &Path) -> Vec<relay::Im
     fleet.into_iter().chain(direct).collect()
 }
 
+/// Whether `s`, on `m` which is this machine, opens with `claude attach` here. One whose folder is
+/// gone goes through this machine's agent, as it would on another: the agent gives it a folder that
+/// Claude Code starts it in, or says why it can't.
+fn opens_here(server: &[String], m: &MachineInfo, s: &FleetSession) -> bool {
+    !has_attach(server, m) || !crate::fleet::claude::jobfiles::is_gone(Path::new(&s.info.cwd))
+}
+
 /// What opens `s` on `m`: `claude attach` here (`local`), else the helper `exe` through the
 /// fleet server when `m` reports `attach` and the `server` relays it, else ssh (older agents
 /// and servers). Err says why it can't.
@@ -1719,18 +1726,19 @@ fn attach_session(
         }
         _ => m,
     };
-    let attach = !local && has_attach(&server, m);
+    let direct = local && (exe.is_err() || opens_here(&server, m, s));
+    let attach = !direct && has_attach(&server, m);
     let links = app
         .links
         .as_ref()
         .filter(|_| !local)
         .and_then(|l| l.target(&m.name, &s.info.session_id, &s.info.cwd));
     relay::debug_log(&format!(
-        "open {} on {} local={local}",
+        "open {} on {} local={local} direct={direct}",
         s.info.job_id, m.name
     ));
     let exe = exe.unwrap_or_default();
-    let argv = remote_launch(&server, m, s, local, &exe);
+    let argv = remote_launch(&server, m, s, direct, &exe);
     let online = m.online;
     let image_routes = if local {
         Vec::new()
@@ -1750,7 +1758,7 @@ fn attach_session(
         app.set_status(why, true, now);
         return Ok(());
     }
-    let cwd = local.then_some(&s.info.cwd);
+    let cwd = direct.then_some(&s.info.cwd);
     // A remote session starts on the machine's waiting connection when there is one.
     let spare = if attach {
         relay::take_spare(&relay::attach_spare_key(&m.name))

@@ -60,7 +60,9 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     }
     let (field, field_cursor) = field(page, width, height);
     let failed = failed(page, width);
-    let foot = field.len() + if height < SMALL { 2 } else { 3 } + failed.len();
+    let bottom = bottom(app, page, width, now);
+    let rules = if height < SMALL { 1 } else { 2 };
+    let foot = field.len() + rules + bottom.len() + failed.len();
     // A row stays free over the field, where there are enough.
     let free = usize::from(height >= SMALL);
     let room = height.saturating_sub(2 + foot + free);
@@ -104,7 +106,7 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     if height >= SMALL {
         lines.push(rows::rule(width, ""));
     }
-    lines.push(bottom(app, page, width, now));
+    lines.extend(bottom);
     spots.resize(height, None);
     Some(Layout {
         lines,
@@ -466,25 +468,23 @@ fn written(input: &Input, width: usize) -> (Vec<Line<'static>>, (usize, usize)) 
 }
 
 /// What `enter` and `esc` do now, in the longest words there is room for.
-fn bottom(app: &App, page: &Page, width: usize, now: Instant) -> Line<'static> {
+fn bottom(app: &App, page: &Page, width: usize, now: Instant) -> Vec<Line<'static>> {
     if let Some((name, machine)) = &app.opening {
         let text = format!("  Opening {name} on {machine}…");
-        return Line::styled(text, Style::new().fg(LAVENDER));
+        return vec![Line::styled(text, Style::new().fg(LAVENDER))];
     }
     if let Some((text, _)) = page
         .note
         .as_ref()
         .filter(|(_, at)| within(Some(*at), now, SAID_FOR))
     {
-        return Line::styled(format!("  {text}"), Style::new().fg(Color::White));
+        return vec![Line::styled(
+            format!("  {text}"),
+            Style::new().fg(Color::White),
+        )];
     }
-    if let Some(s) = app.status_now(now) {
-        let style = if s.error {
-            Style::new().fg(RED)
-        } else {
-            grey()
-        };
-        return Line::styled(format!("  {}", s.text), style);
+    if let Some(said) = super::super::ui::status_lines(app, now, width) {
+        return said;
     }
     let esc = page.esc_says();
     let (long, short) = (page.keys_say(app, false), page.keys_say(app, true));
@@ -503,10 +503,10 @@ fn bottom(app: &App, page: &Page, width: usize, now: Instant) -> Line<'static> {
         if left.width() + right.width() + 4 <= width {
             let left = vec![Span::styled(left, grey())];
             let right = vec![Span::styled(format!("{right} "), grey())];
-            return rows::ends(left, right, width);
+            return vec![rows::ends(left, right, width)];
         }
     }
-    Line::styled(format!("  {}", short[0]), grey())
+    vec![Line::styled(format!("  {}", short[0]), grey())]
 }
 
 impl Page {

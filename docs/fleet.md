@@ -1407,6 +1407,10 @@ machine through the fleet server, using that machine's own Claude Code command a
 session through the server. You get the real Claude Code screen. `←` on an empty prompt returns to
 the list; `Ctrl+]` leaves from anywhere. Neither stops the session.
 
+Claude Code doesn't start a session again whose folder is gone. One whose worktree was removed
+(`.claude/worktrees/<name>`, once its work was merged, say) therefore opens in its project's folder, with
+its whole conversation, and stays there. For any other folder the view says which one to make again.
+
 For a machine whose agent reports the `attach` capability, the view needs only its own token: no ssh
 keys, `authorized_keys` or `~/.ssh/config`. The agent runs `claude attach <job>` in a PTY and the
 server relays the terminal between the two (one small frame per keystroke, no batching). The view

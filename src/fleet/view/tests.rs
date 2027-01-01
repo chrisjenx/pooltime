@@ -1213,6 +1213,42 @@ fn remote_launch_prefers_attach_then_ssh() {
 }
 
 #[test]
+fn a_session_here_whose_folder_is_gone_opens_through_the_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = [server_capability::ATTACH.to_string()];
+    let mut m = machine("laptop", "laptop", true);
+    m.capabilities = vec![capability::ATTACH.into()];
+    let mut s = sess("laptop", "fix", SessionState::Done, 60, "");
+    for (folder, here) in [(tmp.path().to_owned(), true), (tmp.path().join("x"), false)] {
+        s.info.cwd = folder.display().to_string();
+        assert_eq!(super::opens_here(&server, &m, &s), here, "{folder:?}");
+        // No way through the agent: as ever.
+        assert!(super::opens_here(&[], &m, &s));
+    }
+}
+
+/// A message is often longer than the window is wide, and its end says what to do.
+#[test]
+fn what_the_view_says_is_shown_whole() {
+    let said = "could not open There it is: its folder is gone. Make it again on the session's \
+                machine, then open it: mkdir -p '/Users/me/git/app-of-mine/worktrees/a-long-name'";
+    let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (w, h) in [(60, 24), (80, 24), (120, 30), (200, 50)] {
+        for peek in [false, true] {
+            let mut a = app();
+            let before = screen(&a, w, h);
+            a.peek = peek;
+            a.set_status(said, true, Instant::now());
+            let text = screen(&a, w, h);
+            assert!(words(&text).contains(said), "{w}x{h} peek={peek}:\n{text}");
+            a.peek = false;
+            a.status = None;
+            assert_eq!(screen(&a, w, h), before);
+        }
+    }
+}
+
+#[test]
 fn only_ssh_machines_are_warmed_and_closed_after_sleep() {
     use std::path::Path;
     let exe = Path::new("/Users/me/bin/pooltime");

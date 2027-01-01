@@ -847,6 +847,23 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
     "enter to open · space to reply · ctrl+x to remove · ? for shortcuts".into()
 }
 
+/// What the view says for a moment, in as many rows as it needs: its end is often what to do.
+pub(super) fn status_lines(app: &App, now: Instant, width: usize) -> Option<Vec<Line<'static>>> {
+    let st = app.status_now(now)?;
+    let style = if st.error {
+        Style::new().fg(RED)
+    } else {
+        grey()
+    };
+    let room = width.saturating_sub(2);
+    let rows = match st.text.width() <= room {
+        true => vec![st.text.clone()],
+        false => super::model::wrap(&st.text, room),
+    };
+    let line = |l: String| Line::styled(format!("  {l}"), style);
+    Some(rows.into_iter().map(line).collect())
+}
+
 fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'static> {
     if let Some((name, machine)) = &app.opening {
         return Line::from(vec![
@@ -859,14 +876,6 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
                 Style::new().fg(LAVENDER),
             ),
         ]);
-    }
-    if let Some(st) = app.status_now(now) {
-        let style = if st.error {
-            Style::new().fg(RED)
-        } else {
-            grey()
-        };
-        return Line::styled(format!("  {}", st.text), style);
     }
     if !app.connected {
         return Line::styled("  reconnecting…", Style::new().fg(AMBER));
@@ -933,13 +942,13 @@ fn help_cells(app: &App) -> Vec<&'static str> {
     cells
 }
 
-/// The rows the help table takes, when it shows.
-fn help_rows(app: &App, width: usize) -> u16 {
+/// The rows under the input: the help table's, when it shows, else the hint row or what the view
+/// says ([`hint_rows`]).
+fn foot_rows(app: &App, now: Instant, width: usize) -> u16 {
     if app.help {
-        help_lines(app, width).len() as u16
-    } else {
-        0
+        return help_lines(app, width).len() as u16;
     }
+    hint_rows(app, now, width, None).len() as u16
 }
 
 fn help_lines(app: &App, width: usize) -> Vec<Line<'static>> {
@@ -1332,12 +1341,18 @@ fn place_tiers(app: &App) -> Vec<Vec<Span<'static>>> {
     ]
 }
 
-/// The hint row, with where a new session runs on its right while the bottom input shows.
-fn hint_row(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'static> {
-    let mut line = footer(app, now, width, head);
-    if app.peek || app.opening.is_some() || app.place_pick.is_some() {
-        return line;
+/// The hint row, with where a new session runs on its right while the bottom input shows. What the
+/// view says for a moment stands there instead, and can take more rows.
+fn hint_rows(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Vec<Line<'static>> {
+    let said = match app.opening {
+        Some(_) => None,
+        None => status_lines(app, now, width),
+    };
+    let mut lines = said.unwrap_or_else(|| vec![footer(app, now, width, head)]);
+    if app.peek || app.opening.is_some() || app.place_pick.is_some() || lines.len() != 1 {
+        return lines;
     }
+    let line = &mut lines[0];
     let used = line.width();
     for right in place_tiers(app) {
         let w: usize = right.iter().map(Span::width).sum();
@@ -1347,7 +1362,7 @@ fn hint_row(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<
             break;
         }
     }
-    line
+    lines
 }
 
 struct Areas {
@@ -1383,35 +1398,33 @@ fn fit_suggestions(n: usize, room: u16) -> (usize, u16) {
 
 /// The rows a box beside the list and the input may have: a third of the window, and less where that
 /// leaves the list too few.
-fn beside_room(area: Rect, head: u16, help: u16, input: usize) -> u16 {
+fn beside_room(area: Rect, head: u16, foot: u16, input: usize) -> u16 {
     let input = input.min(INPUT_MAX_LINES) as u16 + 2;
-    let used = head + help.max(1) + input + BESIDE_LIST;
+    let used = head + foot + input + BESIDE_LIST;
     (area.height / 3).min(area.height.saturating_sub(used))
 }
 
 /// The peek box's tallest height in `area` (see [`layout`]).
-fn peek_room(area: Rect, head: u16, help: u16) -> u16 {
-    let foot = help.max(1);
+fn peek_room(area: Rect, head: u16, foot: u16) -> u16 {
     area.height.saturating_sub(head + foot + 3).max(5)
 }
 
 /// `head` is the header's height, `peek` the peek box's wanted height (when it shows) and whether it is
 /// beside the input; `input` the bottom input's line count, `suggestions` how many completions there
-/// are; `help` the help table's rows (0: hidden).
+/// are; `foot` the rows under the input ([`foot_rows`]).
 fn layout(
     area: Rect,
     head: u16,
-    help: u16,
+    foot: u16,
     peek: Option<(u16, bool)>,
     input: usize,
     suggestions: usize,
 ) -> Areas {
-    let foot = help.max(1);
     let typed = (input.min(INPUT_MAX_LINES) as u16, input.min(1) as u16);
     // The peek box takes the input's place, as in Claude Code.
     let (peek, (input, rules)) = match peek {
-        Some((wanted, false)) => (wanted.min(peek_room(area, head, help)), (0, 0)),
-        Some((wanted, true)) => (wanted.min(beside_room(area, head, help, input)), typed),
+        Some((wanted, false)) => (wanted.min(peek_room(area, head, foot)), (0, 0)),
+        Some((wanted, true)) => (wanted.min(beside_room(area, head, foot, input)), typed),
         None => (0, typed),
     };
     let [head, list, peek, rule1, input, rule2, foot] = Layout::vertical([
@@ -1534,7 +1547,7 @@ impl Hit {
 fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let width = area.width as usize;
     let inner_w = peek_inner(area.width);
-    let foot = help_rows(app, area.width as usize);
+    let foot = foot_rows(app, now, width);
     let peeking = app
         .selected_session()
         .filter(|_| app.peek && app.ask.is_none());
@@ -1582,12 +1595,8 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     };
     // They take what the box has left after its borders, a line of text, the gap and the reply.
     let reply_room = peek_parts.as_ref().map_or(0, |(_, reply)| {
-        peek_room(
-            area,
-            head_height(app, area.height),
-            help_rows(app, area.width as usize),
-        )
-        .saturating_sub(reply.0.len() as u16 + 4)
+        peek_room(area, head_height(app, area.height), foot)
+            .saturating_sub(reply.0.len() as u16 + 4)
     });
     let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
     // Its plan takes what is left.
@@ -1609,7 +1618,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let areas = layout(
         area,
         head,
-        help_rows(app, area.width as usize),
+        foot,
         wanted.map(|w| (w, !app.peek)),
         input.0.len(),
         suggestions.len(),
@@ -1863,7 +1872,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     }
     let foot = match app.help {
         true => help_lines(app, width),
-        false => vec![hint_row(app, now, width, selected_head.as_ref())],
+        false => hint_rows(app, now, width, selected_head.as_ref()),
     };
     frame.render_widget(Paragraph::new(foot), a.foot);
     hit
