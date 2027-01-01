@@ -137,7 +137,8 @@ impl Builder<'_> {
         if self.height >= LOW {
             self.gap();
         }
-        let left = its.iter().filter(|n| !self.page.is_settled(**n));
+        let over = |n: &u64| self.page.is_settled(*n) || self.only_stays(*n);
+        let left = its.iter().filter(|n| !over(n));
         let (sign, name, number) = match left.count() {
             0 => (green(), "Finished", String::new()),
             n => (amber(), "Finished: fine to close?", format!("  {n}")),

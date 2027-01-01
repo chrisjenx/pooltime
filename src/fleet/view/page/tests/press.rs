@@ -890,3 +890,15 @@ fn a_held_down_number_is_tried_once() {
     p.has("not done: wait a moment, then press again");
     press(p.key(KeyCode::Char('1')));
 }
+
+/// It is worked on again while they write: its row stays for that, and isn't one to close any more.
+#[test]
+fn a_row_that_only_stays_is_not_counted() {
+    let mut p = on_it((140, 60));
+    p.key(KeyCode::Char('2'));
+    p.write("no letters");
+    p.come(&at_rev(6, json!({"state": "working"})));
+    p.has("✎ no letters");
+    p.has("✓ Finished: fine to close?  2");
+    p.has("2 to close");
+}

@@ -58,11 +58,8 @@ Tests: `tests/at_once.rs`, `tests/press.rs`, and `tests/it/fleet_list_press.rs` 
 ### Left
 
 Reviewed at af6a0e5b, and the merge of part two with #807 as of 5a45d280 at 6d606ba1. What that second review found is fixed after it: while they write what is missing the request keeps its row (`Words.lacks` has the group, `Page::stays_in`), also when the
-assistant's question about that step comes; and no number or `Enter` that was for a row which left or changed acts on another (`Page.other`, `was_for_another`). What is left of it is small: #862 and #859. To do, in this order:
-
-1. The reviewer looks at those fixes.
-2. The gates of AGENTS.md on the final state, green checks on all three pull requests.
-3. Merge after the release of 1 January and the owner's answer to the pictures, when "Pooltime Assistant" says so: #807, #809, #835, then this. With a title and text of its own: some old commits of #807 have an address that must not get into `main`.
+assistant's question about that step comes; and no number or `Enter` that was for a row which left or changed acts on another (`Page.other`, `was_for_another`). The reviewer read those fixes at ef4489f1: it may be merged. After that only the number in the heading *Finished: fine to close?* changed, as the reviewer
+asked. What is left is small: #862 and #859. To do: merge after the release of 1 January and the owner's answer to the pictures, when "Pooltime Assistant" says so: #807, #809, #835, then this. With a title and text of its own: some old commits of #807 have an address that must not get into `main`.
 
 ### For the owner to see before the merge
 
