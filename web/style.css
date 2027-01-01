@@ -89,7 +89,7 @@ h3 { font-size: 14px; }
 
 .tools { display: flex; align-items: center; gap: 12px; }
 .conn { color: var(--muted); font-size: 12px; white-space: nowrap; }
-.conn.down { color: var(--bad); }
+.conn.down { color: var(--bad); white-space: normal; max-width: 360px; overflow-wrap: anywhere; }
 
 /* ---- controls ---- */
 

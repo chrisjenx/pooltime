@@ -135,9 +135,10 @@
   function compact(n) {
     if (typeof n !== "number") return "—";
     if (n < 1000) return String(n);
-    if (n < 1e6) return (n / 1000).toFixed(n < 10000 ? 1 : 0) + "k";
-    if (n < 1e9) return (n / 1e6).toFixed(n < 1e7 ? 1 : 0) + "M";
-    return (n / 1e9).toFixed(n < 1e10 ? 1 : 0) + "B";
+    // What would round up to 1000 of a unit is 1.0 of the next.
+    const [unit, name] = n < 999500 ? [1e3, "k"] : n < 999.5e6 ? [1e6, "M"] : [1e9, "B"];
+    const x = n / unit;
+    return x.toFixed(x < 9.95 ? 1 : 0) + name;
   }
   function dur(ms) {
     let s = Math.round(Math.abs(ms) / 1000);
@@ -247,6 +248,7 @@
     return w && typeof w.utilization === "number" ? clamp01(w.utilization) : null;
   }
   function sortValue(a, key, t) {
+    if (unusable(a) && ["reset7", "used7", "used5"].includes(key)) return null; // not shown either
     switch (key) {
       case "reset7": { const r = nextReset(accountWindow(a, "7d"), t); return r ? r.at : null; }
       case "used7": return sevenDayUsed(a);
@@ -258,7 +260,7 @@
     }
   }
   // Comparator for `sort` = { key, reversed }. Accounts without a value (no known 7-day reset,
-  // needs login, ...) always go after those with one, then by name; ties break on the soonest
+  // cannot be used, ...) always go after those with one, then by name; ties break on the soonest
   // 7-day reset, then the name.
   function compareAccounts(sort, t) {
     const key = SORTS[sort.key] ? sort.key : "reset7";
@@ -1632,11 +1634,11 @@
     const m = ui.msgs[key];
     return h("span", { class: "msg row-msg" + (m ? (m.ok ? " ok" : " err") : ""), text: m ? m.text : "" });
   }
-  function setMsg(key, ok, text) {
+  function setMsg(key, ok, text, lasts) {
     ui.msgs[key] = { ok, text };
-    if (ok) setTimeout(() => { if (ui.msgs[key] && ui.msgs[key].text === text) { delete ui.msgs[key]; render(); } }, 4000);
+    if (ok || lasts) setTimeout(() => { if (ui.msgs[key] && ui.msgs[key].text === text) { delete ui.msgs[key]; render(); } }, lasts || 4000);
   }
-  // `say` reads the answer where it can be one that saved nothing: [done, text].
+  // `say` reads the answer where it can be one that saved nothing: [done, text, how long it shows].
   async function mutate(key, method, path, body, say) {
     try {
       const out = await api(method, path, body);
@@ -1703,13 +1705,13 @@
   function profilesSaid(out) {
     const not = ((out && out.profiles) || []).filter((p) => p.outcome === "gave_up").map((p) => p.id);
     return not.length
-      ? [false, "Not changed: " + not.join(", ") + " (the settings file kept changing). Try again."]
+      ? [false, "Not all was written for " + not.join(", ") + ": Claude Code kept changing its settings. Try again."]
       : [true, "Saved"];
   }
   async function profileAction(kind, names) {
     const body = names === null ? { all: true } : { profiles: names.filter((n) => n.trim()) };
     if (body.profiles && !body.profiles.length) { setMsg("profiles", false, "enter a profile id or directory"); render(); return; }
-    if (await mutate("profiles", "POST", "/api/v1/profiles/" + kind, body, profilesSaid)) delete ui.drafts.profiles;
+    if (await mutate("profiles", "POST", "/api/v1/profiles/" + kind, body, profilesSaid) && (ui.msgs.profiles || {}).ok) delete ui.drafts.profiles;
     render();
   }
   async function copyFrom(input, msg) {
@@ -1769,9 +1771,10 @@
   }
   function recheckSaid(out) {
     if (!out) return [true, "Checked"];
-    if (out.status === "billing") return [false, "Checked: still a billing problem"];
-    if (out.refresh && out.refresh !== "ok") return [false, "Could not check: the login was refused (" + out.refresh + ")"];
-    return out.poll && out.poll !== "ok" ? [false, "Could not check its usage (" + out.poll + ")"] : [true, "Checked"];
+    if (out.status === "billing") return [false, "Checked: still a billing problem", 15000];
+    const why = out.refresh && out.refresh !== "ok" ? out.refresh : out.poll;
+    return !why || why === "ok" || why === "not_supported" ? [true, "Checked"]
+      : [false, "Checked, but its usage could not be read (" + why + ")", 15000];
   }
   function recheck(id) { mutate("acct:" + id, "POST", "/api/v1/accounts/" + encodeURIComponent(id) + "/recheck", {}, recheckSaid); }
 

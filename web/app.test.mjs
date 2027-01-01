@@ -303,8 +303,8 @@ const tests = {
     const pool = { [STATUS]: status({ now: at(1, 1).toISOString() }), 'GET /api/v1/requests': { requests: times.map((t, i) => request('r' + i, { time: t.toISOString() })) } };
     const page = await open(pool, { hash: '#requests' });
     const [today, yesterday, old] = page.view().all('tr.clickable').map((r) => r.all('td')[0].textContent);
-    assert.match(today, /^00:05$/);
-    assert.match(yesterday, /31.*22:05/);
+    assert.match(today, /^\D*00.05\D*$/);
+    assert.match(yesterday, /31.*22.05/);
     assert.doesNotMatch(yesterday, /2026/);
     assert.match(old, /2025/);
   },
@@ -317,11 +317,23 @@ const tests = {
     }
   },
 
+  async 'an account whose usage is not shown is not sorted by it'() {
+    const week = (days) => ({ key: '7d', utilization: 0.5, reset: new Date(Date.now() + days * 864e5).toISOString() });
+    const page = await open({ [STATUS]: status({ accounts: [account('blocked', { status: 'billing', windows: [week(1)] }), account('usable', { windows: [week(3)] })] }) });
+    const names = page.view().all('table').find((t) => t.classList.contains('accounts')).all('strong').map((s) => s.textContent);
+    assert.deepEqual(names, ['usable', 'blocked']);
+  },
+
   async 'what was not saved is not called saved'() {
     const pool = { [STATUS]: status({ profiles: [{ id: 'work', settings_dir: '/x' }] }), 'POST /api/v1/profiles/disconnect': { ok: true, profiles: [{ id: 'work', outcome: 'gave_up' }] } };
     const page = await open(pool, { hash: '#settings' });
-    await page.press(page.button('Disconnect'));
-    assert.match(page.text(), /Not changed: work/);
+    const field = page.labelled('profile to connect');
+    field.value = '/long/path';
+    field.fire('input');
+    pool['POST /api/v1/profiles/connect'] = pool['POST /api/v1/profiles/disconnect'];
+    await page.press(page.button('Connect'));
+    assert.match(page.text(), /Not all was written for work/);
+    assert.equal(page.labelled('profile to connect').value, '/long/path', 'there to try again');
     pool['POST /api/v1/profiles/disconnect'] = { ok: true, profiles: [{ id: 'work', outcome: 'written' }] };
     await page.press(page.button('Disconnect'));
     assert.match(page.text(), /Saved/);
@@ -330,6 +342,8 @@ const tests = {
     const cards = await open(blocked, { hash: '#accounts' });
     await cards.press(cards.button('Recheck billing'));
     assert.match(cards.text(), /still a billing problem/);
+    await cards.wait(20000);
+    assert.doesNotMatch(cards.text(), /still a billing problem/);
   },
 
   async 'a load that failed does not say "Loading…" too'() {
@@ -348,6 +362,10 @@ const tests = {
     const totals = { requests: 1, tokens: 6565300000, input_tokens: 999000000, output_tokens: 1, cache_read: 1, cache_write: 1 };
     const projects = await open({ [STATUS]: status(), 'GET /api/v1/analytics/projects': { range: '24h', totals, projects: [], sessions: [] } }, { hash: '#projects' });
     assert.match(projects.text(), /6\.6B tokens \(999M in/);
+    for (const [n, said] of [[999, '999'], [9999, '10k'], [999600, '1.0M'], [999600000, '1.0B']]) {
+      const page = await open({ [STATUS]: status(), 'GET /api/v1/analytics/projects': { range: '24h', totals: { ...totals, tokens: n }, projects: [], sessions: [] } }, { hash: '#projects' });
+      assert.ok(page.text().includes(' ' + said + ' tokens'), said);
+    }
   },
 
   async 'the tab of the view opened is scrolled to'() {

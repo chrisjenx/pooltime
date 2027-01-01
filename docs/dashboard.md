@@ -133,7 +133,7 @@ table), never the path; they are pruned with the journal (see
 - An account that is not usable (`needs_login`, `billing`, `access_denied`) shows a hatched bar and
   `—`, never stale usage.
 - Accounts are listed soonest 7-day reset first (the subscription to use up before it resets).
-  Accounts with no known 7-day reset, including every `needs_login` one, come after, by name. The
+  Accounts with no known 7-day reset, including every one that is not usable, come after, by name. The
   **Sort** menu also orders by 7-day used, 5-hour used (most used first), state, name or activity
   (**Reverse** flips it); the choice is remembered in the browser (`pooltime-sort` in
   localStorage; a choice saved by an older version as "7-day left" or "5-hour left" keeps its order). Search and the
