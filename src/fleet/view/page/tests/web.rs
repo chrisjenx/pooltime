@@ -29,6 +29,7 @@ fn to_dialog() -> FromWeb {
         reply: Some(Reply {
             session: "s-sale".into(),
             dialog: "d1".into(),
+            way: Way::Dialog,
             send_id: "w1".into(),
             answers: vec![DialogAnswer {
                 question: COLOUR.into(),

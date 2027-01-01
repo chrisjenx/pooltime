@@ -119,7 +119,7 @@ async fn the_arrow_opens_first_and_goes_in_second() {
     a_while(&mut view).await;
     view.keys(RIGHT);
     went_in(&mut view).await;
-    view.shows("→ opens its session, pick there").await;
+    view.shows("You can answer only in the session").await;
 
     // A request, with the key held down.
     down_to(&mut view, "Coupons add up").await;

@@ -98,7 +98,7 @@ login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh
 fleet (`fleet_start`), never an agent; it starts where their setting says (a remote machine unless
 they changed it), so name a machine or `@local` only when they ask for one. A subagent, subworker or background agent or worker is an
 agent inside this session (your Agent tool), never a fleet session.
-Fit a session's model and effort to its job (`fleet_tune` changes them).
+Start a session on the smallest model and effort for its job, naming both (`fleet_tune` changes them).
 The `pooltime-fleet` tools (when this profile has them) start, move
 (`/pooltime:move`) and end sessions on any machine. `ListAgents` shows the sessions of every
 machine, sleeping ones too (those without a state), and `SendMessage` reaches any of them and wakes
@@ -147,6 +147,8 @@ const FLEET_RULE_MARKER: &str = ".pooltime-fleet-rule";
 /// sha256 of earlier [`FLEET_RULE_TEXT`]s: a copy still holding one is pooltime's to update.
 /// Add the old text's hash here whenever the text changes.
 const FLEET_RULE_PAST: &[&str] = &[
+    // Before it said that what is written right before a dialog is lost, as of 1.83.
+    "f98e018ff310295e2823293d297d3606970be14856d978b4b825d2549b63de53",
     // Before it said that what is written right before a dialog is lost.
     "aeeeabb8fff6a76f01089c80f5c18eb9d9af9d547f9c29d87fe14bb500db1943",
     // Before it said that the phone app installs its own update from a link.
@@ -187,6 +189,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "affbe2640b9889d33a1f84499e9c8d2767056cb772ed7db6fb5e53f5ab6218da",
     // Before `pooltime checks` waited for checks.
     "0593628a6bfd2e6409e957f7306287b434c1a1f108196ab849a84c474400f215",
+    // Before it said to start a session on the smallest model and effort for its job.
+    "aeeeabb8fff6a76f01089c80f5c18eb9d9af9d547f9c29d87fe14bb500db1943",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1182,7 +1186,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "068eb6b68c6a510a41ffe455b7de48b436646fdd6044376902807e57f7c256b2"
+            "0feea923839e9122908b0144d1732065aa7442fbf09cd8cca2e15d7e2a5c6f98"
         );
     }
 

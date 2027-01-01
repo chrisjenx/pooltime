@@ -502,7 +502,7 @@ fn a_dialog_that_refuses_the_answer_is_left_to_its_session() {
     assert_eq!(p.page().words.field.text, "blue");
     p.ctrl('u');
     p.key(KeyCode::Enter);
-    p.has("You can't pick this one here: → opens its session, pick there.");
+    p.has("You can answer only in the session: nothing takes it from here right now.");
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
     assert!(p.app.lists.held.is_empty());
@@ -520,7 +520,7 @@ fn what_can_not_be_answered_here_says_so() {
         at_dialog(&mut f, "sale", "d1", "Which colour?", 8 * MINUTE);
         let mut p = page_of(f, (104, 52));
         p.read(vec![q]);
-        p.has("You can't pick this one here");
+        p.has("You can answer only in the session: it has more to it than can be shown here.");
         p.key(KeyCode::Char('1'));
         p.key(KeyCode::Enter);
         assert!(p.app.lists.held.is_empty());
@@ -538,7 +538,13 @@ fn what_can_not_be_answered_here_says_so() {
         let mut p = page_of(f, (104, 52));
         // A hook beside another dialog is that one's.
         if i < 3 {
-            p.has("You can't pick this one here");
+            p.has(
+                [
+                    "pooltime on the fleet server is too old",
+                    "pooltime on mini-1 is too old",
+                ][i.min(1)],
+            );
+            p.hasnt("In my own words");
             assert_eq!(p.app.dialog_wanted(p.now), None);
         }
     }

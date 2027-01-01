@@ -90,6 +90,16 @@ impl RefreshErrorKind {
         matches!(self, RefreshErrorKind::Network(k) if k.is_dns())
     }
 
+    /// The refresh was refused, and the account is taken out of use for it (`needs_login`, `billing`).
+    pub fn ends_sign_in(self) -> bool {
+        matches!(
+            self,
+            RefreshErrorKind::InvalidGrant
+                | RefreshErrorKind::TokenReused
+                | RefreshErrorKind::AccountOnHold
+        )
+    }
+
     /// The token endpoint could not be reached or answered with a 5xx: it says nothing about the
     /// sign-in, and the same refresh may work moments later.
     pub fn is_passing(self) -> bool {
@@ -286,7 +296,7 @@ mod tests {
             Server(500),
             Server(503),
         ] {
-            assert!(k.is_passing(), "{k:?}");
+            assert!(k.is_passing() && !k.ends_sign_in(), "{k:?}");
         }
         for k in [
             InvalidGrant,
@@ -297,6 +307,7 @@ mod tests {
             Other,
         ] {
             assert!(!k.is_passing(), "{k:?}");
+            assert_eq!(k.ends_sign_in(), !matches!(k, Server(_) | Other), "{k:?}");
         }
     }
 

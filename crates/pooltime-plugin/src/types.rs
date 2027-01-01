@@ -361,6 +361,22 @@ pub struct Peek {
     /// the owner's last message; only where that was asked for.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shown: Vec<Shown>,
+    /// The plan that waits to be approved there, whole where a list of sessions has only its start. Only
+    /// where `shown` was asked for; none from an older agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<WholePlan>,
+}
+
+/// A plan as its session proposed it (redacted).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WholePlan {
+    /// The id of its call.
+    pub id: String,
+    pub text: String,
+    /// Even so it is only the start.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
 
 /// What a session said and showed before it asked a question that belongs to the question. Never its
@@ -391,6 +407,10 @@ pub struct LastMessage {
     pub id: String,
     /// Redacted, as all of a peek.
     pub text: String,
+    /// The pictures and files that it names, or that the session showed where it is about a look: those that
+    /// open. Only with [`Peek::shown`], where no dialog is open; an older agent says none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<Shown>,
 }
 
 /// Something a session linked to, named or made.
@@ -890,6 +910,7 @@ mod tests {
             last: Some(LastMessage {
                 id: "u".into(),
                 text: "hi".into(),
+                shown: Vec::new(),
             }),
             tools: vec![ToolCall {
                 name: "Bash".into(),
@@ -909,6 +930,11 @@ mod tests {
             attached: true,
             suggested_reply: Some("yes".into()),
             transcript: true,
+            plan: Some(WholePlan {
+                id: "t2".into(),
+                text: "1. Draw it".into(),
+                cut: true,
+            }),
         };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v["tools"][0]["status"], "error");
