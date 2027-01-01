@@ -58,8 +58,14 @@ Tests: `tests/at_once.rs`, `tests/press.rs`, and `tests/it/fleet_list_press.rs` 
 ### Left
 
 Reviewed at af6a0e5b, and the merge of part two with #807 as of 5a45d280 at 6d606ba1. What that second review found is fixed after it: while they write what is missing the request keeps its row (`Words.lacks` has the group, `Page::stays_in`), also when the
-assistant's question about that step comes; and no number or `Enter` that was for a row which left or changed acts on another (`Page.other`, `was_for_another`). The reviewer read those fixes at ef4489f1: it may be merged. After that only the number in the heading *Finished: fine to close?* changed, as the reviewer
-asked. What is left is small: #862 and #859. To do: merge after the release of 1 January and the owner's answer to the pictures, when "Pooltime Assistant" says so: #807, #809, #835, then this. With a title and text of its own: some old commits of #807 have an address that must not get into `main`.
+assistant's question about that step comes; and no number or `Enter` that was for a row which left or changed acts on another (`Page.other`, `was_for_another`). The reviewer read those fixes at ef4489f1: it may be merged. After that only the number in the heading *Finished: fine to close?* changed (2aacb70a), as the
+reviewer asked; that was read too. What is left is small: #862 and #859.
+
+To do, in this order:
+
+1. The checks on GitHub and the gates of `AGENTS.md` have to pass on the newest commit of each of the three. See that the run named *CI* has finished for that commit: as long as it waits, the list of checks shows only the small ones, all green.
+2. Wait for the release of 1 January, for the owner's answer to the pictures, and for "Pooltime Assistant" to say so.
+3. Merge #807, #809, #835, then this. #807 takes `main` in first, the others once after it, and their checks run again. Each merge gets a title and text written for it, never the default text of GitHub.
 
 ### For the owner to see before the merge
 
@@ -97,8 +103,8 @@ Both are built, and nothing in them is known to be wrong. Fresh agents read both
 
 **#809, the assistant's own page**: read up to 9e122b61, which may be merged as it is. Its checks passed on GitHub; they have to pass again if main is taken in once more.
 
-**#835, the list in four parts**: read up to 456e6d10, which has #807 as of 5a45d280. Two things of that review are fixed after it: a long proposal is read on where they were when the window gets other pieces of it, and a key for a session's row that just went
-opens no other session (`Page.landed`). The rest is #862, for later.
+**#835, the list in four parts**: read up to 445fb9ab, which may be merged as it is; it has #807 as of 5a45d280. Two things of the review at 456e6d10 are fixed in 445fb9ab: a long proposal is read on where they were when the window gets other pieces of it, and a key for a session's row that just went
+doesn't open the session in the next row (`Page.landed`). A request with two sessions can still open its other one. The rest is #862, for later.
 
 - Comparing pictures of the real view with the approved ones is done with part 3, for all three.
 
