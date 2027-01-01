@@ -208,6 +208,23 @@ pub enum Spot {
 }
 
 impl Spot {
+    /// The row that a line in something open belongs to.
+    fn row(&self) -> Option<Spot> {
+        use Spot::*;
+        Some(match self {
+            Back(n) => Question(Key::Change(*n)),
+            On(n, _) | Link(n, _) | Tell(n) | Drop(n) | DropYes(n) | DropNo(n) => Request(*n),
+            Undo(n) | UndoYes(n) | UndoNo(n) | Again(n, _) => Decision(*n),
+            ReadWay(s) | EndWay(s) => Way(s.clone()),
+            EndRule(n) => Rule(*n),
+            Level(a, _) | HowTo(a) => Area(*a),
+            _ => match draw::open_of(self)? {
+                Open::Question(k) => Question(k),
+                _ => return None,
+            },
+        })
+    }
+
     /// Whether it is the row of something, on which `enter` only opens, folds or leads on.
     fn is_row(&self) -> bool {
         use Spot::*;
@@ -967,8 +984,12 @@ impl App {
                     all.and_then(|a| a.get(&n))
                         .is_none_or(|r| r.closed_at.is_some())
                 };
-                if let Some(n) = p.dropping.filter(|n| over(*n)) {
-                    (p.dropping, p.at) = (None, Spot::Request(n));
+                if p.dropping.is_some_and(over) {
+                    p.dropping = None;
+                    // Only from there: they may be writing somewhere else by now.
+                    if let Spot::Drop(n) | Spot::DropYes(n) | Spot::DropNo(n) = p.at {
+                        (p.digit, p.at) = (None, Spot::Request(n));
+                    }
                 }
             }
         }

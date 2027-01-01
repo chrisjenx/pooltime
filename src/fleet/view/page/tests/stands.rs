@@ -305,8 +305,10 @@ fn the_cursor_never_goes_to_what_acts_by_itself() {
     p.screen();
     assert!(back(&p));
     at(&mut p, Spot::Request(2));
-    goes(&mut l, true);
-    l["about"]["left_at"] = json!(NOW);
+    let acts = |s: &Spot| !s.is_row();
+    assert!(!p.page().view.trail.borrow().iter().any(acts));
+    // Its question stands above: what had its place before is taking back the yes.
+    goes(&mut l, false);
     again(&mut p, &mut l, 6);
     assert!(on_a_row(&mut p).is_row() && back(&p), "{:?}", p.page().at);
     p.key(KeyCode::Up);
@@ -423,4 +425,53 @@ fn behind_the_chat_a_list_is_read_once_for_each_change() {
         assert!(known.is_behind(&head(6, Some("c"))));
         assert!(known.is_behind(&head(7, Some("b"))));
     }
+}
+
+/// A line of something that is open goes: the cursor stays with that, and words where they are written.
+#[test]
+fn a_line_that_goes_leaves_the_cursor_with_what_it_was_in() {
+    // The way back to a yes is not there while that is on its way.
+    let mut l = few();
+    l["changes"] = json!({"C1": change()});
+    let mut p = open(&l, less(&[]).1, (120, 60));
+    at(&mut p, Spot::Question(Key::Change(1)));
+    p.key(KeyCode::Enter);
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    at(&mut p, Spot::Back(1));
+    p.now += Duration::from_secs(30);
+    let now = p.now;
+    assert_eq!(p.app.answers_due(now, false, false).len(), 1);
+    assert_eq!(on_a_row(&mut p), Spot::Question(Key::Change(1)));
+
+    // The end of a question that has room now.
+    let (mut l, f) = less(&["Q1"]);
+    l["questions"]["Q1"]["detail"] = json!("A long word on it. ".repeat(60));
+    let mut p = open(&l, f, (80, 16));
+    let all = Spot::All(Key::Asked(1));
+    p.screen();
+    let has = p.page().view.spots.borrow().iter().any(|(s, _)| *s == all);
+    assert!(has, "{}", p.screen());
+    at(&mut p, all);
+    p.size = (200, 90);
+    p.screen();
+    assert_eq!(on_a_row(&mut p), Spot::Question(Key::Asked(1)));
+}
+
+#[test]
+fn a_drop_that_is_over_takes_no_words_from_where_they_are_written() {
+    let mut l = few();
+    let mut p = open(&l, less(&[]).1, (120, 60));
+    at(&mut p, Spot::Request(2));
+    p.key(KeyCode::Enter);
+    at(&mut p, Spot::Drop(2));
+    p.key(KeyCode::Enter);
+    at(&mut p, Spot::Tell(2));
+    p.write("still needed bec");
+    goes(&mut l, true);
+    again(&mut p, &mut l, 6);
+    p.write("ause");
+    assert_eq!((p.page().dropping, &p.page().at), (None, &Spot::Tell(2)));
+    assert_eq!(p.page().words.tell[&2].text, "still needed because");
+    assert!(p.page().words.field.is_empty());
 }

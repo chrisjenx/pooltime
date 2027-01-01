@@ -1152,7 +1152,7 @@ impl App {
             return false;
         };
         let follow = std::mem::take(&mut p.follow);
-        let asks = matches!(super::draw::open_of(&p.at), Some(Open::Question(_)));
+        let asks = matches!(p.at, Spot::Question(_));
         let other = p.find.is_some() || p.scripts.reader.is_some() || p.setting_up().is_some();
         if p.at == Spot::Nowhere || asks || other || p.read.is_none() {
             return false;
@@ -1162,7 +1162,9 @@ impl App {
         if spots.is_empty() || there(&p.at) {
             return false;
         }
-        let next = p.view.trail.borrow().iter().find(|s| there(s)).cloned();
+        // Of what is still there, it stays in that.
+        let own = p.at.row().filter(|s| there(s));
+        let next = own.or_else(|| p.view.trail.borrow().iter().find(|s| there(s)).cloned());
         let first = || (spots.iter().map(|(s, _)| s)).find(|s| s.is_row()).cloned();
         let to = next.or_else(first).unwrap_or(Spot::Nowhere);
         drop(spots);
