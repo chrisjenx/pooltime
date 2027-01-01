@@ -30,7 +30,7 @@ use super::classifier;
 use super::fallback::{self, ProviderPool, Served, Verdict};
 use super::router::{read_json, BodyReadAborted};
 use super::AppState;
-use crate::accounts::{AccountId, AccountMeta, AccountStatus, RateLimitSnapshot};
+use crate::accounts::{AccountId, AccountMeta, AccountStatus, RateLimitSnapshot, TokenUsage};
 use crate::errors::{FailReason, RefreshErrorKind, TransportKind};
 use crate::logging::new_request_id;
 use crate::models::{effective_effort, family_of, Route};
@@ -444,16 +444,25 @@ async fn choose_mapped_provider(app: &Arc<AppState>, req: &InboundRequest) -> Op
 /// Put the served attempt's token usage on the journal entry: at once when known (buffered
 /// responses), else from a small task that holds the entry until the stream resolves the usage
 /// (or drops it on abort), so the row is written with it.
-fn record_usage(journal: &Journal, usage: Option<TokenUsageFuture>) {
+///
+/// Codex counts cached tokens in its input, Anthropic beside it; the journal keeps Anthropic's
+/// way for both, so that its four counts add up to what was used.
+fn record_usage(journal: &Journal, pid: ProviderId, usage: Option<TokenUsageFuture>) {
     let Some(mut rx) = usage else { return };
+    let apart = move |mut u: TokenUsage| {
+        if pid == ProviderId::OpenAi {
+            u.input_tokens = u.input_tokens.saturating_sub(u.cache_read);
+        }
+        u
+    };
     match rx.try_recv() {
-        Ok(u) => journal.tokens(u),
+        Ok(u) => journal.tokens(apart(u)),
         Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
             let journal = journal.clone();
             tokio::spawn(async move {
                 if let Ok(u) = rx.await {
-                    journal.tokens(u);
+                    journal.tokens(apart(u));
                 }
             });
         }
@@ -592,7 +601,7 @@ pub(super) async fn serve_provider(
         match outcome {
             AttemptOutcome::Done(mut resp, usage) => {
                 journal.end_attempt("completed", None);
-                record_usage(journal, usage);
+                record_usage(journal, pid, usage);
                 tracing::info!(
                     request_id = rid,
                     account = %acct_id,

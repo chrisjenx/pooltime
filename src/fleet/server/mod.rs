@@ -1609,6 +1609,19 @@ pub struct Hosted {
     pool: Arc<std::sync::OnceLock<Pool>>,
     /// Set to true by [`Hosted::linger`]: requests still being served end.
     ended: Arc<watch::Sender<bool>>,
+    /// Set to true by [`Hosted::end_waits`].
+    waits: Waits,
+}
+
+/// On every request, for those that only wait for news: each holds a receiver, which turns true
+/// when they are to answer with what there is.
+#[derive(Clone)]
+pub(super) struct Waits(Arc<watch::Sender<bool>>);
+
+impl Waits {
+    pub(super) fn wait(&self) -> watch::Receiver<bool> {
+        self.0.subscribe()
+    }
 }
 
 impl Hosted {
@@ -1676,6 +1689,7 @@ impl Hosted {
             },
             pool: Arc::default(),
             ended: Arc::new(watch::channel(false).0),
+            waits: Waits(Arc::new(watch::channel(false).0)),
         })
     }
 
@@ -1729,6 +1743,37 @@ impl Hosted {
     /// Port tunnels, attach streams and SSH connections being paired or open.
     pub fn pairings(&self) -> &tunnel::Pairings {
         &self.settings.pairings
+    }
+
+    /// Before this process exits for a newer generation: answer the command polls that wait here,
+    /// which the exit would cut (a proxy in front makes that a 500). Only once the newer
+    /// generation listens, or the agents' next polls would find nobody: for at most `max`.
+    pub async fn end_waits(&self, max: Duration) {
+        if self.waits.0.receiver_count() == 0 {
+            return;
+        }
+        let mut at = self.addr;
+        if at.ip().is_unspecified() {
+            at.set_ip(match at {
+                SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        let _ = tokio::time::timeout(max, async {
+            while tokio::net::TcpStream::connect(at).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        self.waits.0.send_replace(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while self.waits.0.receiver_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        // The answers are made; let them leave.
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
     /// After [`Hosted::run`]'s task was dropped for a newer generation: end the requests still
@@ -1797,7 +1842,8 @@ impl Hosted {
         if let Some(p) = &state.settings.local_pool {
             tokio::spawn(p.clone().watch());
         }
-        serve_until_ended(listener, self.tls, router(state), self.ended.subscribe()).await
+        let router = router(state).layer(axum::Extension(self.waits));
+        serve_until_ended(listener, self.tls, router, self.ended.subscribe()).await
     }
 
     /// Bind, retrying while the port is taken (the generation before this one may still hold
@@ -2058,6 +2104,78 @@ mod tests {
         assert_eq!(got.into_data().as_ref(), b"still");
         drop((view, agent));
         assert_eq!(lingering.await.unwrap(), 0);
+    }
+
+    /// A pool generation that handed off and exits once drained: its exit would cut the command
+    /// polls that wait, which a proxy in front answers with an error.
+    #[tokio::test]
+    async fn a_server_that_hands_over_ends_the_command_polls_that_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = FleetCfg {
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            ..Default::default()
+        };
+        let mut hosted = Hosted::open(dir.path(), &cfg).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        hosted.addr = addr;
+        let serving = tokio::spawn(hosted.clone().serve_on(listener));
+        let pem = std::fs::read_to_string(dir.path().join("tls/cert.pem")).unwrap();
+        let token = hosted.auth.issue_internal("m:test", Role::Machine).unwrap();
+        let client = tls::pinned_client(&pem).unwrap();
+        let ask = |req: reqwest::RequestBuilder| {
+            req.header(
+                crate::fleet::proto::VERSION_HEADER,
+                crate::fleet::proto::PROTOCOL_VERSION.to_string(),
+            )
+            .bearer_auth(&token)
+            .send()
+        };
+        let report = crate::fleet::proto::MachineReport {
+            machine: "m:test".into(),
+            ..Default::default()
+        };
+        ask(client
+            .post(format!("https://{addr}/fleet/v1/report"))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&report).unwrap()))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+        let commands = format!("https://{addr}/fleet/v1/commands?wait=60&ack=");
+        let mut poll = std::pin::pin!(ask(client.get(commands)));
+        tokio::select! {
+            _ = poll.as_mut() => panic!("a poll waits for a command"),
+            () = async {
+                while hosted.waits.0.receiver_count() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+
+        // Handed off, and nobody listens yet: the poll waits on.
+        serving.abort();
+        let _ = serving.await;
+        let ending = {
+            let hosted = hosted.clone();
+            tokio::spawn(async move { hosted.end_waits(Duration::from_secs(60)).await })
+        };
+        let early = tokio::time::timeout(Duration::from_millis(500), poll.as_mut()).await;
+        assert!(early.is_err(), "its next poll would be refused");
+        // The next generation takes the port.
+        let _next = TcpListener::bind(addr).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(30), poll)
+            .await
+            .expect("the poll ends with the handover, not with its own time")
+            .unwrap();
+        ending.await.unwrap();
+        assert_eq!(answer.status(), 200);
+        assert!(answer
+            .headers()
+            .contains_key(crate::fleet::proto::ACKS_HEADER));
+        assert_eq!(answer.text().await.unwrap(), "[]");
     }
 
     fn machine(state: &FleetState, caps: &[&str]) {
