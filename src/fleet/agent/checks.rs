@@ -263,8 +263,9 @@ mod tests {
             (sh("exit 0"), UNKNOWN, "gave no answer"),
             (sh("echo passed; echo more"), UNKNOWN, "gave no answer"),
             (sh("echo passed by a hair"), UNKNOWN, "gave no answer"),
+            // Its end says nothing: `tr` may find its reader gone once that has read enough.
             (
-                sh("head -c 9000 /dev/zero | tr '\\0' x"),
+                sh("head -c 9000 /dev/zero | tr '\\0' x; exit 0"),
                 UNKNOWN,
                 "gave no answer",
             ),

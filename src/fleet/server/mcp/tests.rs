@@ -1937,11 +1937,11 @@ async fn an_adopt_whose_machine_stops_waiting_after_the_refresh_still_stores_the
         _ = fx.adopt(&fx.machine, &f, json!({})) => panic!("answered before the drop"),
         _ = rotated.notified() => {}
     }
-    for _ in 0..50 {
-        if b.store
-            .grant("claude-personal", "linear")
-            .unwrap()
-            .is_some_and(|g| g.status == Status::Ok)
+    // The hand-over is ticked off a moment after the tokens are stored.
+    for _ in 0..400 {
+        let g = b.store.grant("claude-personal", "linear").unwrap();
+        if g.is_some_and(|g| g.status == Status::Ok)
+            && b.store.unfinished_adoptions().unwrap().is_empty()
         {
             break;
         }
