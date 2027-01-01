@@ -1279,7 +1279,7 @@ impl App {
 
     pub fn status_now(&self, now: Instant) -> Option<&Status> {
         // It is only true as long as a second press would quit.
-        let quits = within(self.quit_armed, now, CONFIRM_WINDOW);
+        let quits = self.input.is_empty() && within(self.quit_armed, now, CONFIRM_WINDOW);
         self.status
             .as_ref()
             .filter(|s| within(Some(s.at), now, STATUS_SHOWN))
@@ -2265,7 +2265,9 @@ impl App {
                     return Action::None;
                 }
                 if s.offline_since.is_none() {
-                    self.pending.renamed.insert(id.clone(), s.info.name.clone());
+                    // Of two quick ones, the name before the first.
+                    let had = self.pending.renamed.entry(id.clone());
+                    had.or_insert_with(|| s.info.name.clone());
                     self.pending.names.insert(id, (name.clone(), now));
                     self.apply_pending(now);
                 }
@@ -2766,8 +2768,8 @@ impl App {
         true
     }
 
-    /// ctrl+c in another field than the prompt: what is typed there goes (ctrl+y brings it back), and a
-    /// new name or the search ends. Whether there was anything.
+    /// ctrl+c in another field than the prompt: what is typed there goes, and a new name or the search
+    /// ends. ctrl+y brings a reply back. Whether there was anything.
     fn clear_typed(&mut self) -> bool {
         let field = self.renaming.is_some() || self.finding || self.peek;
         // A permission prompt is in the box's place, with no words being typed for it.
@@ -2910,6 +2912,11 @@ impl App {
             } else {
                 ids
             };
+            // One that is still starting is no session yet.
+            let ids: Vec<String> = ids.into_iter().filter(|id| !is_starting(id)).collect();
+            if ids.is_empty() {
+                return Action::None;
+            }
             self.armed = Some((ids, now));
             return Action::None;
         }
@@ -2987,7 +2994,7 @@ impl App {
         let by_age = matches!(sec, GroupKey::Project(_) | GroupKey::Folder { .. });
         if by_age {
             let why =
-                "by folder, sessions stand by age: ctrl+s to the list by state to reorder them";
+                "by folder, sessions stand by age: ctrl+s twice for the list by state, to reorder them";
             self.set_status(why, false, now);
             return Action::None;
         }

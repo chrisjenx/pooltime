@@ -6,7 +6,7 @@ use crossterm::event::MouseEventKind;
 use super::*;
 use crate::fleet::proto::{server_capability, ProfileInfo};
 use crate::fleet::view::app::{Action, Pointer};
-use crate::fleet::view::model::ViewMode;
+use crate::fleet::view::model::{Group, GroupKey, ViewMode};
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -244,6 +244,12 @@ fn a_second_ctrl_c_is_asked_for_only_while_it_would_quit() {
     let (mut a, now) = (app(), Instant::now());
     a.handle_key(ctrl('c'), now);
     assert_eq!(status(&a, now), "Press Ctrl-C again to exit");
+    // It would clear a letter typed since.
+    typed(&mut a, "x", now);
+    assert_eq!(status(&a, now), "");
+    assert_eq!(a.handle_key(ctrl('c'), now), Action::None);
+    a.handle_key(ctrl('c'), now);
+    assert_eq!(status(&a, now), "Press Ctrl-C again to exit");
     let later = now + Duration::from_secs(2);
     assert_eq!(status(&a, later), "");
     assert_eq!(a.handle_key(ctrl('c'), later), Action::None);
@@ -287,7 +293,11 @@ fn by_folder_a_session_is_not_moved_where_nobody_sees_it() {
     for code in [KeyCode::Up, KeyCode::Down] {
         let k = KeyEvent::new(code, KeyModifiers::SHIFT);
         assert_eq!(a.handle_key(k, now), Action::None);
-        assert!(status(&a, now).contains("ctrl+s"), "{}", status(&a, now));
+        assert!(
+            status(&a, now).contains("ctrl+s twice"),
+            "{}",
+            status(&a, now)
+        );
         assert_eq!(names(&a), before);
     }
 }
@@ -339,4 +349,52 @@ fn the_choice_under_the_cursor_shows_in_a_low_window() {
         }
         a.handle_key(key(KeyCode::Esc), now);
     }
+}
+
+#[test]
+fn two_quick_names_that_are_both_refused_leave_the_first() {
+    let (mut a, now) = (app(), Instant::now());
+    let id = "laptop-api refactor";
+    a.select(&RowId::session(id));
+    let name_of = |a: &App| {
+        let s = a.snap.sessions.iter().find(|s| s.info.session_id == id);
+        s.unwrap().info.name.clone()
+    };
+    let was = name_of(&a);
+    for name in ["one", "two"] {
+        a.handle_key(ctrl('r'), now);
+        a.handle_key(ctrl('u'), now);
+        typed(&mut a, name, now);
+        let sent = a.handle_key(key(KeyCode::Enter), now);
+        assert!(matches!(sent, Action::Rename(..)), "{sent:?}");
+    }
+    assert_eq!(name_of(&a), "two");
+    a.change_failed(id);
+    a.change_failed(id);
+    assert_eq!(name_of(&a), was);
+}
+
+#[test]
+fn a_group_is_removed_without_what_is_still_starting_in_it() {
+    let (mut a, now) = (app(), Instant::now());
+    a.input.set("look at the logs");
+    a.handle_key(key(KeyCode::Enter), now);
+    a.select(&RowId::Header(GroupKey::State(Group::Working)));
+    a.handle_key(ctrl('x'), now);
+    let Action::Remove(gone) = a.handle_key(ctrl('x'), now) else {
+        panic!("nothing to remove")
+    };
+    assert!(!gone.is_empty());
+    let starting = |s: &FleetSession| crate::fleet::view::app::is_starting(&s.info.session_id);
+    assert!(!gone.iter().any(starting));
+}
+
+#[test]
+fn ctrl_c_closes_the_move_picker() {
+    let (mut a, now) = (movable(), Instant::now());
+    a.handle_key(ctrl('g'), now);
+    assert!(a.move_pick.is_some());
+    a.handle_key(ctrl('c'), now);
+    assert!(a.move_pick.is_none());
+    assert_eq!(status(&a, now), "");
 }

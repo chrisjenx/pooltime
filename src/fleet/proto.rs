@@ -5688,6 +5688,24 @@ mod tests {
         assert_eq!(serde_json::from_value::<RemotePeer>(v).unwrap(), p);
     }
 
+    /// The view offers to keep a session by it: it has to get there.
+    #[test]
+    fn a_session_handed_over_says_so_on_the_wire() {
+        let info = SessionInfo {
+            handed_over: true,
+            ..Default::default()
+        };
+        let sent = serde_json::to_value(&info).unwrap();
+        assert_eq!(sent["handed_over"], true);
+        let got: SessionInfo = serde_json::from_value(sent).unwrap();
+        assert!(got.handed_over);
+        // Left out, and read as not, where it isn't.
+        let sent = serde_json::to_value(SessionInfo::default()).unwrap();
+        assert!(sent.get("handed_over").is_none());
+        let got: SessionInfo = serde_json::from_value(sent).unwrap();
+        assert!(!got.handed_over);
+    }
+
     #[test]
     fn set_model_round_trips_and_needs_session_model() {
         let cmd = Command::SetModel {
