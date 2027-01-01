@@ -425,10 +425,10 @@ impl App {
             }
         });
         for (n, back) in all {
-            if !p.fine.contains_key(&n) {
+            // One that was taken back stays where it is.
+            if !back && !p.fine.contains_key(&n) {
                 p.unpin(n);
-                // One that was taken back stays where it is.
-                p.left = if back { p.left } else { Some(now) };
+                p.left = Some(now);
             }
         }
     }

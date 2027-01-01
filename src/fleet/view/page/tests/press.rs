@@ -137,8 +137,10 @@ fn enter_takes_it_back() {
     p.goes_by(Duration::ZERO);
     p.has(LIVE);
     p.has("3 to close");
-    // Nothing moved: it can be closed again at once.
+    // Nothing moved: it can be closed again at once, and the next is still the next.
     press(p.quick(KeyCode::Char('1')));
+    p.quick(KeyCode::Down);
+    assert_eq!(p.page().at, Spot::Request(21));
 }
 
 #[test]

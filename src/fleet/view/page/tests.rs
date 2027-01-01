@@ -686,9 +686,9 @@ fn typing_on_after_a_number_makes_it_text() {
     assert_eq!(p.page().at, Spot::Pictures(Key::Asked(1)));
     assert!(p.says().starts_with("enter to tell the assistant"));
     // Esc clears at the second press, then closes the question, and ctrl+y brings it back.
-    p.has("esc twice: clear");
+    p.has("esc twice clears");
     p.quick(KeyCode::Esc);
-    p.has("esc: clear");
+    p.has("esc again to clear");
     p.quick(KeyCode::Esc);
     assert!(p.page().words.field.is_empty() && p.page().open.is_some());
     p.quick(KeyCode::Esc);

@@ -309,7 +309,7 @@ pub(super) async fn the_view(f: &Fleet) -> View {
 }
 
 /// The built view with the assistant's page open, which shows `shows`.
-async fn the_page(f: &Fleet, shows: &str) -> View {
+pub(super) async fn the_page(f: &Fleet, shows: &str) -> View {
     let mut view = the_view(f).await;
     view.shows("Shop: assistant").await;
     let mut now = String::new();
@@ -490,7 +490,7 @@ async fn an_answered_question_leaves_the_page_once_the_assistant_has_read_the_an
 }
 
 /// Wait until `is` of the `view`, without a key.
-async fn until_it(what: &str, view: &mut View, mut is: impl FnMut(&mut View) -> bool) {
+pub(super) async fn until_it(what: &str, view: &mut View, mut is: impl FnMut(&mut View) -> bool) {
     let most = std::time::Duration::from_secs(30);
     let end = std::time::Instant::now() + most;
     while !is(view) {
