@@ -316,7 +316,7 @@ pub fn is_over(snap: &Snapshot, of: &To) -> bool {
         } => self::session(snap, session).is_none_or(|s| !asks(&s.info, dialog)),
         To::Need { asks, .. } => {
             let s = self::session(snap, asks.session());
-            s.is_none_or(|s| page::Need::of(&s.info).as_ref() != asks.need())
+            s.is_none_or(|s| !asks.need().is_some_and(|n| n.stands(&s.info)))
         }
         _ => false,
     }

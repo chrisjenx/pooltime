@@ -6650,6 +6650,11 @@ esac
                 ),
             ];
             std::fs::write(&file, rows.concat()).unwrap();
+            // Its plan is too long for the list of sessions, and another session has one too.
+            let long = format!("{}the end", "- a step\n".repeat(2000));
+            let plans = &t.set.dialogs().plans;
+            plans.hold(SA, "p1", &long);
+            plans.hold(SB, "p2", "another");
             for shown in [true, false] {
                 let cmd = Command::Peek {
                     session_id: SA.into(),
@@ -6658,6 +6663,10 @@ esac
                 };
                 let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
                 let peek = r.peek.unwrap();
+                let plan = peek
+                    .plan
+                    .map(|p| (p.id, p.cut, p.text.ends_with("the end")));
+                assert_eq!(plan, shown.then(|| ("p1".into(), false, true)));
                 // With its last message goes what opens of that.
                 let last: Vec<_> = peek.last.iter().flat_map(|l| &l.shown).collect();
                 assert_eq!(last.len(), usize::from(shown), "{last:?}");

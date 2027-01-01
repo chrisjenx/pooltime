@@ -875,6 +875,197 @@ fn what_it_wrote_is_read_again_when_it_opens_again() {
     assert_eq!(p.app.need_wanted(p.now), None, "once is enough");
 }
 
+const SHOPS: &str = "Which one goes live?\n\n- the old shop\n- the new shop";
+
+/// The question under the cursor changes while they type: it stays in their words, and no number comes to mean
+/// another choice.
+#[test]
+fn a_question_that_changes_takes_no_answer_that_was_for_the_one_before() {
+    // By other words in the fleet's list, and by opening it again.
+    for again in [false, true] {
+        for (before, own) in [("Shall I build it?", '1'), (BANNERS, '4')] {
+            let mut f = full();
+            in_text(&mut f, "sale");
+            let mut p = page(f.clone(), (80, 30));
+            let key = p.wrote(said("m1", before, &[]));
+            if again {
+                p.quick(KeyCode::Esc);
+                p.app.open_question(key, p.now);
+                p.now += AGAIN;
+            } else {
+                of(&mut f, "sale").info.needs = Some("pick a shop".into());
+                p.app.set_snapshot(f);
+            }
+            p.key(KeyCode::Char(own));
+            p.write("no, ");
+            p.wrote(said("m2", SHOPS, &[]));
+            p.write("wait");
+            p.has("3 ✎ no, wait");
+            assert!(
+                p.page().words.field.is_empty(),
+                "nothing of it is for the assistant"
+            );
+            p.now += AGAIN;
+            p.key(KeyCode::Enter);
+            let (_, way) = p.way();
+            let Way::After(after) = way else {
+                panic!("{way:?}")
+            };
+            assert_eq!(after.id, "m2");
+            let held = p.app.lists.held[0].reply.clone().unwrap();
+            assert_eq!(held.answers[0].words.as_deref(), Some("no, wait"));
+        }
+        // A number that was pressed for a choice of the one before.
+        let (mut p, mut f, key) = asked();
+        if again {
+            p.quick(KeyCode::Esc);
+            p.app.open_question(key, p.now);
+            p.now += AGAIN;
+        } else {
+            of(&mut f, "sale").info.needs = Some("pick a shop".into());
+            p.app.set_snapshot(f);
+        }
+        p.key(KeyCode::Char('2'));
+        p.wrote(said("m2", SHOPS, &[]));
+        p.now += AGAIN;
+        p.key(KeyCode::Enter);
+        assert!(p.app.lists.held.is_empty());
+    }
+}
+
+/// While their answer is on its way, or just there, the fleet's list says the question in other words.
+#[test]
+fn an_answered_question_in_other_words_is_not_asked_twice() {
+    for arrived in [false, true] {
+        let (mut p, mut f, _) = asked();
+        p.key(KeyCode::Char('2'));
+        p.key(KeyCode::Enter);
+        let s = p.sent();
+        if arrived {
+            p.app.answer_sent(&s, Ok(0), p.now);
+            p.app.lists.just.clear();
+        }
+        of(&mut f, "sale").info.needs = Some("pick a banner".into());
+        p.app.set_snapshot(f.clone());
+        p.hasnt("to answer");
+        p.hasnt("has read it");
+        if !arrived {
+            p.app.answer_sent(&s, Ok(0), p.now);
+            p.has("sent · not read yet");
+        }
+        assert_eq!(
+            p.page()
+                .rows
+                .iter()
+                .filter(|r| matches!(r.key, Key::Need(..)))
+                .count(),
+            1
+        );
+    }
+}
+
+/// Words that may have arrived are in the row, and not one `enter` away from going once more.
+#[test]
+fn own_words_that_may_be_there_are_not_put_in_the_field() {
+    let (mut p, f, _) = at_flag();
+    p.key(KeyCode::Char('2'));
+    p.write("my phone is broken");
+    p.key(KeyCode::Enter);
+    let mut s = p.sent();
+    s.tried = Some(p.now);
+    p.app.answer_sent(&s, Err(Lost::MayBeThere.into()), p.now);
+    p.has("You wrote: my phone is");
+    p.hasnt("was not used");
+    assert!(p.page().words.field.is_empty());
+    // Should its flag still be up in a minute, it is there again.
+    let until = p.app.lists.given.values().next().copied().flatten();
+    assert!(until.is_some_and(|t| t <= p.now + Duration::from_secs(60)));
+    p.app.set_snapshot(f);
+}
+
+/// What stood beside the flag when they answered it is no new question.
+#[test]
+fn the_text_beside_an_answered_flag_waits_for_nothing() {
+    let (mut p, mut f, _) = at_flag();
+    in_text(&mut f, "cart");
+    p.app.set_snapshot(f.clone());
+    p.key(KeyCode::Char('2'));
+    p.write("later");
+    p.key(KeyCode::Enter);
+    let s = p.sent();
+    p.app.answer_sent(&s, Ok(0), p.now);
+    p.app.lists.just.clear();
+    p.app.set_snapshot(f);
+    p.hasnt("to answer");
+}
+
+/// Its rest can't be read now: its start is there, and a no; the yes comes with the rest.
+#[test]
+fn a_long_plan_that_cannot_be_read_shows_its_start() {
+    let mut f = full();
+    at_a_plan(&mut f, "images");
+    of(&mut f, "images").info.plan.as_mut().unwrap().cut = true;
+    let mut p = page(f, (80, 30));
+    let key = p.app.need_wanted(p.now).expect("it is read");
+    p.app.need_read(&key, Err("no answer".into()), p.now);
+    p.has("1. Make each product picture in three sizes");
+    p.has("1 ✎ No, this should be different");
+    p.key(KeyCode::Char('1'));
+    p.write("smaller");
+    p.now += AGAIN;
+    p.wrote(Peek {
+        plan: Some(pooltime_plugin::WholePlan {
+            id: "p1".into(),
+            text: PLAN.into(),
+            cut: false,
+        }),
+        ..Peek::default()
+    });
+    p.has("1 Yes, do it like this");
+    p.has("2 ✎ smaller");
+    p.now += AGAIN;
+    p.key(KeyCode::Enter);
+    let (_, way) = p.way();
+    assert_eq!(
+        way,
+        Way::Plan {
+            text: "No, keep planning: smaller".into()
+        }
+    );
+}
+
+/// A flag in words that can't be quoted as they are is still named in the answer to it.
+#[test]
+fn an_answer_to_a_flag_always_says_which() {
+    let mut f = full();
+    flagged(&mut f, "cart", "Approve “the release” for @everybody\nnow");
+    let mut p = page(f, (80, 30));
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    let (_, way) = p.way();
+    let Way::Flag { text, .. } = way else {
+        panic!("{way:?}")
+    };
+    assert_eq!(
+        text,
+        "You asked: “Approve the release for everybody now”\n\nDone"
+    );
+}
+
+/// Somebody else wrote to the session since: that is not what they answer to.
+#[test]
+fn a_word_of_the_assistant_since_is_another_last_one() {
+    let peek = said("m1", "Which?", &[]);
+    let later = Peek {
+        asked_at: Some(NOW),
+        ..peek.clone()
+    };
+    assert_ne!(
+        super::super::Last::of(&peek),
+        super::super::Last::of(&later)
+    );
+}
+
 /// A session can be missing from the list for a moment.
 #[test]
 fn a_session_that_comes_back_is_read() {

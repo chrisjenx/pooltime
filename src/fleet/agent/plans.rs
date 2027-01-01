@@ -87,6 +87,19 @@ impl Plans {
         }
     }
 
+    /// A hook waits beside the plan `id` of `session`.
+    #[cfg(test)]
+    pub fn hold(&self, session: &str, id: &str, text: &str) {
+        let held = Held {
+            hook: 0,
+            session: session.to_owned(),
+            shown: plan::shown(id, text),
+            whole: plan::whole(id, text),
+            give: Some(oneshot::channel().0),
+        };
+        self.held().insert(id.to_owned(), held);
+    }
+
     /// The plan of `session` that a view can answer, for one that opened it.
     pub fn whole(&self, session: &str) -> Option<WholePlan> {
         let held = self.held();

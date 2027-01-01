@@ -14,15 +14,58 @@ const MOST: usize = 9;
 /// The longest choice, in characters.
 const LONG: usize = 300;
 
+/// What a thing that is to be chosen does, or what is to be done with it.
+const VERBS: [&str; 28] = [
+    "do", "does", "should", "would", "shall", "can", "could", "may", "will", "is", "are", "goes",
+    "go", "fits", "fit", "looks", "look", "works", "work", "comes", "come", "gets", "get", "has",
+    "have", "wins", "suits", "belongs",
+];
+
 /// A question that plainly wants one of several things, by how it begins. "Shall I do these?" with a list after
 /// it wants a yes, whatever words it has in it, and "What do you think?" wants words: a wrong choice would send
 /// an answer that the owner didn't mean.
 static CHOOSES: LazyLock<Regex> = LazyLock::new(|| {
     let first = r"^(?:(?:so|and|but|now|then|ok|okay)\b[,:]?\s+)?";
-    let what = r"(?:which\b|what (?:would|do) you (?:prefer|choose|pick)\b)";
+    // What it chooses from, in a few words, and then what becomes of that. "Which means I need your OK?" and
+    // "Which is why I ask: may I delete both?" choose nothing.
+    let verb = VERBS.join("|");
+    let which = format!(r"which(?:\s+[\w'’-]+){{0,5}}?\s+(?:{verb})\b");
+    // "And which price?"
+    let bare = r"which(?:\s+[\w'’-]+){1,3}\W*$";
+    let what = r"what\s+(?:would|do)\s+you\s+(?:prefer|choose|pick)\b";
     // "For the start page, which banner should I take?"
     let later = r"[,:]\s+which(?:\s+\w+){0,3}?\s+(?:do|should|would|shall)\s+(?:you|i|we)\b";
-    Regex::new(&format!("(?i){first}{what}|{later}")).expect("it is tested")
+    Regex::new(&format!("(?i){first}(?:{which}|{bare}|{what})|{later}")).expect("it is tested")
+});
+/// One that goes on from what was said, or has a yes-or-no question in it too.
+static NO_CHOICE: LazyLock<Regex> = LazyLock::new(|| {
+    let lead = r"\bwhich\s+(?:is\s+(?:why|how|what|when|where)|means|brings|leads|leaves|makes)\b";
+    let asks = r"[,:;–—-]\s+(?:or\s+|and\s+)?(?:shall|should|may|can|could|do|does|is|are|would|will|ok|okay)\b";
+    Regex::new(&format!("(?i){lead}|{asks}")).expect("it is tested")
+});
+/// Whether `asked` wants several of them: "Which two", "Which banners".
+fn several(asked: &str) -> bool {
+    const COUNTS: [&str; 8] = [
+        "two", "three", "four", "five", "both", "several", "few", "many",
+    ];
+    let asked = asked.to_lowercase();
+    let mut words = asked
+        .split_whitespace()
+        .skip_while(|w| *w != "which")
+        .skip(1);
+    let Some(word) = words
+        .next()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+    else {
+        return false;
+    };
+    let plural = word.ends_with('s') && !["ss", "us", "is"].iter().any(|e| word.ends_with(e));
+    COUNTS.contains(&word) || word.parse::<u32>().is_ok() || plural && !VERBS.contains(&word)
+}
+/// What stands over a list of work that is done.
+static IS_DONE: LazyLock<Regex> = LazyLock::new(|| {
+    let all = "deleted|removed|dropped|closed|merged|fixed|finished|done|released|shipped|changed|updated|deployed|renamed|moved|tested|checked";
+    Regex::new(&format!(r"(?i)\b(?:{all})\b")).expect("it is tested")
 });
 /// One that begins like this wants a yes or a no.
 static YES_OR_NO: LazyLock<Regex> = LazyLock::new(|| {
@@ -35,8 +78,9 @@ static YES_OR_NO: LazyLock<Regex> = LazyLock::new(|| {
 /// One that means the list before it, and nothing else: "Which release should it be in?" or "Which should I do
 /// next?" below what was done doesn't.
 static OF_THEM: LazyLock<Regex> = LazyLock::new(|| {
-    let you = r"which (?:ones? )?(?:do|would) you (?:want|prefer|like)(?: (?:best|better|more|most))?\W*$";
-    let them = r"which (?:ones? )?of (?:these|those|them|the (?:two|three|four|five|six|\d))\b";
+    let you =
+        r"which (?:one )?(?:do|would) you (?:want|prefer|like)(?: (?:best|better|more|most))?\W*$";
+    let them = r"which (?:one )?of (?:these|those|them|the (?:two|three|four|five|six|\d))\b";
     Regex::new(&format!(
         r"(?i)^(?:(?:so|and|now|then)\b[,:]?\s+)?(?:{you}|{them})"
     ))
@@ -79,7 +123,11 @@ impl Wrote {
         let says = bare(asked);
         // What stands behind it in its line may be about the list, or say how to choose.
         let ends = bare(lines[at]).ends_with(says);
-        let chooses = ends && CHOOSES.is_match(says) && !YES_OR_NO.is_match(says);
+        let chooses = ends
+            && CHOOSES.is_match(says)
+            && !YES_OR_NO.is_match(says)
+            && !NO_CHOICE.is_match(says)
+            && !several(says);
         let (choices, its) = match chooses {
             true => listed(&lines, at, OF_THEM.is_match(says)),
             false => (Vec::new(), at..at),
@@ -149,12 +197,33 @@ fn listed(lines: &[&str], at: usize, before: bool) -> (Vec<String>, std::ops::Ra
         i += 1;
         to = i;
     }
-    // Another list may have more of them.
-    let others = match first > at {
-        true => &lines[to..],
-        false => &lines[..first],
+    // Another list may have more of them, or be the one that is meant.
+    let has = |all: &[&str]| all.iter().any(|l| item(l).is_some());
+    let said = |i: &usize| !blank(i);
+    let other = match first > at {
+        true => {
+            let right_before = (0..at)
+                .rev()
+                .find(said)
+                .is_some_and(|i| item(lines[i]).is_some());
+            let counts = |l: &str| {
+                item(l).is_some() && l.trim_start().starts_with(|c: char| c.is_ascii_digit())
+            };
+            // Numbers below the question are its choices, whatever marks stood above.
+            let alike = (lines[..at].iter())
+                .any(|l| item(l).is_some() && counts(l) == counts(lines[first]));
+            has(&lines[to..]) || right_before || (before && alike)
+        }
+        false => {
+            let over = (0..first).rev().find(said);
+            has(&lines[..first])
+                || over.is_some_and(|i| {
+                    let leads = i + 1 == first || lines[i].trim_end().ends_with(':');
+                    leads && IS_DONE.is_match(lines[i])
+                })
+        }
     };
-    if others.iter().any(|l| item(l).is_some()) {
+    if other {
         return none;
     }
     let short = |c: &String| c.chars().count() <= LONG && sayable(c);
@@ -219,6 +288,9 @@ mod tests {
             "So, which of them goes first?",
             "For the start page, which banner should I take?",
             "What would you prefer?",
+            "Which class should it have?",
+            "Which one goes live?",
+            "Which is better?",
         ] {
             let w = of(&format!("All are drawn.\n\n{asks}\n\n- red\n- blue"));
             assert_eq!(w.choices, ["red", "blue"], "{asks}");
@@ -263,6 +335,18 @@ mod tests {
             "I changed:\n\n- the cart\n- the mail\n\nWhich one do you want next?",
             "Which release should it go in? These are done:\n\n- the cart\n- the mail",
             "Which one do you want? (pick two)\n\n- the cart\n- the mail",
+            "Which brings me to my question: shall I merge these?\n\n- the cart\n- the mail",
+            "Which is why I ask: may I delete both?\n\n- the cart\n- the mail",
+            "Which means I need your OK?\n\n- the cart\n- the mail",
+            "Which one is right, or should I do both?\n\n- the cart\n- the mail",
+            // It wants several.
+            "Which two do you want?\n\n- red\n- blue\n- green",
+            "Which ones do you want?\n\n- red\n- blue",
+            "Which banners should I take?\n\n- red\n- blue",
+            "I deleted these:\n\n- the cart\n- the mail\n\nWhich do you want?",
+            // The list above is meant.
+            "Both are drawn:\n\n- red\n- blue\n\nWhich do you want?\n\n- The tests are green\n- It is live",
+            "Both are drawn:\n\n- red\n- blue\n\nLook at them.\n\nWhich do you want?\n\n- The tests are green\n- It is live",
             // A list with more to it than its first lines.
             "Which one do you want?\n\n1. Red\n2. Green\n\n   as last year\n3. Photo",
             "Which one do you want?\n\n- Red\n- Green, which\nis calm\n- Photo",

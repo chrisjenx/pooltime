@@ -249,6 +249,8 @@ pub struct Client {
     token: String,
     /// See [`Client::unreadable`]; one for all clones.
     unreadable: Arc<AtomicBool>,
+    /// Answers that their sessions have, by their ids, while a flag that goes with them is still up.
+    there: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// What it sends is not typed at a view ([`PASSED_ON_HEADER`]).
     passes_on: Option<&'static str>,
 }
@@ -271,6 +273,7 @@ impl Client {
             server: cfg.server.trim_end_matches('/').to_owned(),
             token: cfg.token.clone(),
             unreadable: Default::default(),
+            there: Default::default(),
             passes_on: None,
         })
     }
@@ -902,22 +905,31 @@ impl Client {
                 self.reply_as(r, text, tried).await
             }
             Way::Flag { text, since, done } => {
-                // To this flag and no other: held, it can be much later by now.
-                let snap = self.snapshot().await.map_err(|_| Lost::NotNow)?;
-                let its = snap.sessions.iter().find(|s| s.info.is(&r.session));
-                let flag = its.ok_or(Lost::NotNow)?.info.needs_you.as_ref();
-                if flag.filter(|f| !f.ended).map(|f| f.since) != Some(*since) {
-                    return Err(Lost::gone(tried).into());
+                let there = || self.there.lock().unwrap_or_else(|e| e.into_inner());
+                if !there().contains(&r.send_id) {
+                    // To this flag and no other: held, it can be much later by now.
+                    let snap = self.snapshot().await.map_err(|_| Lost::NotNow)?;
+                    let its = snap.sessions.iter().find(|s| s.info.is(&r.session));
+                    let flag = its.ok_or(Lost::NotNow)?.info.needs_you.as_ref();
+                    if flag.filter(|f| !f.ended).map(|f| f.since) != Some(*since) {
+                        return Err(Lost::gone(tried).into());
+                    }
+                    self.reply_as(r, text, tried).await?;
                 }
-                self.reply_as(r, text, tried).await?;
                 if !done {
                     return Ok(());
                 }
                 // Only now that the session has it. A flag that is gone or newer stays as it is.
                 match self.dismiss_flag(&r.session, Some(*since)).await {
                     // It has the message, whatever this one ended as.
-                    Err(e) if super::page::not_taken(&e).is_none() => Err(Lost::HalfDone.into()),
-                    _ => Ok(()),
+                    Err(e) if super::page::not_taken(&e).is_none() => {
+                        there().insert(r.send_id.clone());
+                        Err(Lost::HalfDone.into())
+                    }
+                    _ => {
+                        there().remove(&r.send_id);
+                        Ok(())
+                    }
                 }
             }
             Way::Plan { text } => self.reply_as(r, text, tried).await,
@@ -1542,6 +1554,7 @@ pub(super) mod tests {
             server: format!("http://127.0.0.1:{port}"),
             token: "t".into(),
             unreadable: Default::default(),
+            there: Default::default(),
             passes_on: None,
         };
         (client, seen)
@@ -1679,6 +1692,7 @@ pub(super) mod tests {
             server,
             token,
             unreadable: Default::default(),
+            there: Default::default(),
             passes_on: None,
         }
     }
@@ -1713,6 +1727,7 @@ pub(super) mod tests {
             server: format!("http://127.0.0.1:{port}"),
             token: "t".into(),
             unreadable: Default::default(),
+            there: Default::default(),
             passes_on: None,
         };
         (client, seen)
@@ -1945,6 +1960,33 @@ pub(super) mod tests {
         let served = tokio::time::timeout(Duration::from_secs(5), serving).await;
         served.expect("both calls came").unwrap();
         assert_eq!(came(&e), Came::Later { maybe: true }, "{e:#}");
+    }
+
+    /// The session has it and takes its flag down itself, while that couldn't be done from here: it is done.
+    #[tokio::test]
+    async fn a_done_that_arrived_goes_on_with_its_flag_alone() {
+        use super::super::page::{came, Came, Way};
+        let way = Way::Flag {
+            text: "Done".into(),
+            since: 7,
+            done: true,
+        };
+        let well = json!({"machine": "m", "result": {"ok": true}});
+        let then = vec![
+            (200, well),
+            (503, json!({})),
+            (409, json!({"error": "that flag is gone"})),
+        ];
+        let (c, seen) = with_session(json!({}), then).await;
+        let r = reply_by(way, "");
+        let e = c.answer_session(&r, None).await.unwrap_err();
+        assert_eq!(came(&e), Came::Later { maybe: true });
+        let long = Some(Duration::from_secs(5));
+        c.clone().answer_session(&r, long).await.unwrap();
+        assert_eq!(
+            whats(&seen),
+            ["sessions", "reply", "needs-you", "needs-you"]
+        );
     }
 
     #[tokio::test]

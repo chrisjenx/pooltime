@@ -1389,6 +1389,22 @@ async fn a_question_in_text_is_answered_there_too() {
     assert!(told.iter().any(|t| matches!(t, Tell::Arrived { answer: Some(a), .. } if matches!(a.key, page::Key::Need(..)))));
 }
 
+/// What it asked back beside its flag, which has the owner's words already.
+#[tokio::test]
+async fn a_question_in_text_beside_a_flag_is_answered_there() {
+    let f = Fake::new();
+    let of = in_text(&f);
+    f.session(
+        0,
+        "needs_you",
+        json!({"what": "Look at it", "source": "agent", "since": 7}),
+    );
+    let t = Tab::of(&f, of).await;
+    assert_eq!(t.now().await["state"], "open");
+    let (_, v) = t.answer(json!({"picked": [2]})).await;
+    assert_eq!(v["state"], "sent", "{v}");
+}
+
 /// The session wrote something else since: what was sent for the other goes nowhere.
 #[tokio::test]
 async fn an_answer_to_an_older_message_goes_nowhere() {

@@ -680,12 +680,18 @@ impl App {
         let given = given.map(|(k, until)| (k.clone(), *until)).collect();
         let open = self.lists.page.as_ref().and_then(|p| p.open_question());
         let open = open.cloned();
+        let failed = |k: &Key| {
+            let p = self.lists.page.as_ref();
+            matches!(p.and_then(|p| p.reading.get(k)), Some(Reading::Failed(..)))
+        };
         let known = open.and_then(|k| {
             let s = data::session(self, k.session()?)?;
             match &k {
                 // A plan whose end isn't listed is read first: its yes isn't to come up under a number that
                 // was for something else.
-                Key::Need(_, need) if need::is_cut(s, need) && self.reads(s) => return None,
+                Key::Need(_, need) if need::is_cut(s, need) && self.reads(s) && !failed(&k) => {
+                    return None
+                }
                 Key::Need(_, need) => return Some((k.clone(), need::listed(s, need)?)),
                 Key::Session(_) => return Some((k.clone(), self.only_there(s)?)),
                 _ => {}
@@ -1052,14 +1058,24 @@ impl App {
         let told = match came {
             Came::Taken => {
                 self.lists.give(h.key.clone(), h.reply.as_ref(), now);
+                // What it had written when it raised its flag is no new question.
+                if let Key::Need(id, Need::Flag(_)) = &h.key {
+                    let text = data::session(self, id).and_then(|s| Need::in_text(&s.info));
+                    if let Some(text) = text {
+                        let key = Key::Need(id.clone(), text);
+                        self.lists.given.insert(key, Some(now + TAKES_IT));
+                    }
+                }
                 (true, text)
             }
             Came::Over(why) => {
                 self.lists.unused(h.key.clone(), now);
-                // Their own words are theirs. In the browser they are still on its page.
+                // Their own words are theirs. In the browser they are still on its page. Those that may be
+                // there stay in the row: in the field they would be one `enter` from going twice.
                 let own = h.asks.as_ref().filter(|_| h.web.is_none());
                 let own = own.map_or(Vec::new(), |a| a.written(false));
-                if !own.is_empty() {
+                let maybe = s.tried.is_some() && matches!(h.key, Key::Need(..));
+                if !own.is_empty() && !maybe {
                     let words = self.words_of(&s.list);
                     put_back(&mut words.field, &own.join("\n"));
                     words.failed = Some(format!(
@@ -1075,7 +1091,10 @@ impl App {
                 }
                 // Of one that may be there nobody can say that.
                 let how = match s.tried {
-                    Some(_) if matches!(h.key, Key::Need(..)) => why,
+                    Some(_) if maybe && !own.is_empty() => {
+                        format!("{why}. You wrote: {}", own.join(" "))
+                    }
+                    Some(_) if maybe => why,
                     _ => format!("{why}: yours was not used"),
                 };
                 (false, how)
@@ -1253,7 +1272,8 @@ impl App {
             }
             Err(why) => {
                 p.reading.insert(key.clone(), Reading::Failed(why, now));
-                return;
+                // Of a plan its start is there.
+                return self.dialogs_sync();
             }
         };
         p.reading.remove(key);
@@ -1263,17 +1283,31 @@ impl App {
                 (had.belongs, had.stale) = (asks.belongs, false);
                 return;
             }
+        }
+        if let Some(had) = p.words.asks.get(key) {
             // What they wrote there is theirs, whatever it asks now.
             let own = had.written(false).into_iter().next();
             if let Some(own) = own.filter(|_| !p.words.own.contains_key(key)) {
                 p.words.own.insert(key.clone(), written(&own));
             }
         }
+        // A number that was for the choices before is for none of these, and who was writing goes on with that.
+        let was = p.options(key);
         (asks.here, asks.shut) = (here, shut);
         if let Some(asks) = asks.said.as_ref().and_then(Said::asks) {
             p.titles.insert(key.clone(), need::label(asks));
         }
         let had = p.words.asks.insert(key.clone(), asks);
+        if let (Some(_), Spot::Choice(k, n)) = (&had, &p.at) {
+            if k == key {
+                let own = was.is_some_and(|was| *n == was + 1);
+                p.at = match p.options(key).filter(|_| own) {
+                    Some(now) => Spot::Choice(key.clone(), now + 1),
+                    None => Spot::Question(key.clone()),
+                };
+                p.digit = None;
+            }
+        }
         if p.open_question() == Some(key) {
             let first = had.is_none() && p.at == Spot::Question(key.clone()) && p.find.is_none();
             p.came_up = Some(now);
@@ -1320,30 +1354,49 @@ impl App {
         let Some(p) = &self.lists.page else {
             return;
         };
-        let rows = p.rows.iter().filter(|r| !p.told.contains_key(&r.key));
-        let all: HashSet<&Key> = rows.map(|r| &r.key).chain(p.words.own.keys()).collect();
+        let held = self.lists.held.iter().map(|h| &h.key);
+        let all: HashSet<&Key> = (p.rows.iter().map(|r| &r.key))
+            .chain(p.words.own.keys())
+            .chain(self.lists.given.keys())
+            .chain(held)
+            .collect();
         let now = |k: &Key| {
             let Key::Need(id, need @ Need::Text(_)) = k else {
                 return None;
             };
             let s = data::session(self, id)?;
+            let flag = Need::of(&s.info).filter(|n| matches!(n, Need::Flag(_)));
+            let flag = flag.map(|n| Key::Need(id.clone(), n));
+            if flag.is_some_and(|k| !self.lists.is_given(&k)) {
+                return None;
+            }
             let to = Need::in_text(&s.info).filter(|to| to != need)?;
-            let to = self
-                .asked_of(s)
-                .into_iter()
-                .find(|k| *k == Key::Need(id.clone(), to.clone()))?;
-            let free = |k: &Key| self.held(k).is_none() && !self.lists.is_given(k);
-            let new = !p.rows.iter().any(|r| r.key == to);
-            (new && free(k) && free(&to)).then(|| (k.clone(), to))
+            let to = Key::Need(id.clone(), to);
+            // One that is over, as its row says, stays that.
+            let over = p.told.contains_key(k) && !self.lists.is_given(k);
+            let known = p.rows.iter().any(|r| r.key == to)
+                || self.held(&to).is_some()
+                || self.lists.given.contains_key(&to);
+            (!over && !known).then(|| (k.clone(), to))
         };
         let all: Vec<(Key, Key)> = all.into_iter().filter_map(now).collect();
         for (was, to) in all {
+            // An answer on its way, or just given, is still the answer to that: it isn't asked for twice.
+            for h in self.lists.held.iter_mut().filter(|h| h.key == was) {
+                h.key = to.clone();
+            }
+            if let Some(until) = self.lists.given.remove(&was) {
+                self.lists.given.insert(to.clone(), until);
+            }
             let p = self.lists.page.as_mut().expect("it is open");
             p.goes_by(&was, &to);
+            if let Some(told) = p.told.remove(&was) {
+                p.told.insert(to.clone(), told);
+            }
             p.reading.remove(&was);
             p.titles.remove(&was);
             if let Some(a) = p.words.asks.get_mut(&to) {
-                a.stale = true;
+                a.was_opened();
             }
         }
     }

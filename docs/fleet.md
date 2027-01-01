@@ -3689,10 +3689,11 @@ project, each question it only wrote in its text, and each *Needs you*. You answ
 - **A *Needs you*** has *Done* and your own words. *Done* goes to the session as a message, and takes the flag away once the session has it. Your own words
   leave the flag up for the session to take down; the row is gone meanwhile, for 10 minutes at most, and what the session asks back in its text stands there.
 - **A plan** has *Yes, do it like this* and *No, this should be different*, with what. A long plan (over 8 KB) is fetched whole from its
-  machine when you open it. Where that has an older pooltime, or the plan is over 256 KB, only its start is there, and then no yes: that you give in the session.
+  machine when you open it. Where that can't be reached, has an older pooltime, or the plan is over 256 KB, only its start is there, and then no yes: that you give in the session.
 - These answers go only after what you read. A machine that can tell refuses one once its session wrote or was told something else; with an older one the view reads the session
   again right before, and your answer quotes the question. A flag is compared before each try. A refused one was not sent, and the page says so: read the question again, your own words are still in it.
-  If what you answered is over, they are in the field. When nobody knows whether it arrived, the same answer goes again under the same id, and is taken once.
+  If what you answered is over, they are in the field; if they may have arrived, they stand in the row. When nobody knows whether it arrived, the same answer goes again under the same id, and is taken once.
+- A question is read again each time it opens. Does it ask something else by then, no number that you pressed before counts, and what you were writing goes on in your own words.
 - A question in text that its session still waits with a minute after your answer stands there again.
 - **What can't be answered there** still shows what it is about, and says why: pooltime on that machine or on the fleet server is too old, or it has more to it than can be
   shown, such as an option with a preview. Once it is open, `→` goes into the session. One whose machine went offline stays while the page is open, isn't counted, and is answered once the machine is back.
