@@ -361,10 +361,17 @@ impl Whole {
         ))
     }
 
-    /// The open parts of request `n` that have `stage` before them: a yes to the whole doesn't pass it for
-    /// them, and they would be asked about each again.
+    /// The open parts of request `n` that are at `stage`: a yes to the whole doesn't pass it for them, and
+    /// they would be asked about each again. One that is on its way there is asked about in its time; but
+    /// where the whole has no work of its own, there is nothing else to ask about.
     pub(super) fn parts_at(&self, n: u64, stage: &str) -> Vec<String> {
-        let has = |m: &u64| *m != n && self.left_of(*m).iter().any(|s| s.name == stage);
+        let r = &self.requests[&n];
+        let own = r.begun_at.is_some() || !r.who.is_empty() || !r.passed.is_empty();
+        let has = |m: &u64| {
+            let left = self.left_of(*m);
+            let at = left.iter().position(|s| s.name == stage);
+            *m != n && at.is_some_and(|at| at == 0 || !own)
+        };
         let parts = self.open_family(n).into_iter().filter(has);
         parts.map(|m| format!("R{m}")).collect()
     }

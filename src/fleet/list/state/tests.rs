@@ -526,5 +526,17 @@ fn a_part_waits_for_what_they_are_asked_about_the_whole() {
             (Some(want), None),
             "asked about R{about}"
         );
+        // Once they answered, it is the assistant's turn.
+        let yes = json!({"picked": 1, "at": NOW - 1, "source": "pressed"});
+        let q = rig.l.questions.get_mut(&1).unwrap();
+        q.answer = Some(serde_json::from_value(yes).unwrap());
+        rig.open.clear();
+        let s = rig.of(2);
+        let want = (Some(State::Waiting), Some(READS));
+        assert_eq!(
+            (s.state, s.waits_for.as_deref()),
+            want,
+            "asked about R{about}"
+        );
     }
 }

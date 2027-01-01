@@ -328,10 +328,14 @@ impl Whole {
         // Nor is one stuck while they are asked about its whole, or about another part.
         let is_part = self.requests[&n].parent.is_some();
         if let Some(s) = self.stage(n).filter(|s| is_part && s.group == Group::Yours) {
-            if self.asked_already(n, &s.name, look.now).is_some() {
+            // With their answer there it is the assistant's turn, as said below.
+            let whole = self.requests[&n].parent.unwrap_or(n);
+            let unread = self.unread(n).or(self.unread(whole)).is_some();
+            if !unread && self.asked_already(n, &s.name, look.now).is_some() {
                 return Stood::waits(Some(ANSWER.into()), None);
             }
-            if self.closes_with(n, &s.name) && !self.still_no_around(n, &s.name) {
+            let no = self.still_no_around(n, &s.name);
+            if !unread && !no && self.closes_with(n, &s.name) {
                 return Stood::is(State::Close);
             }
         }
@@ -351,14 +355,14 @@ impl Whole {
         let own = its.len() == 1 || !r.who.is_empty() || pending;
         let some = its.iter().filter(|m| own || **m != n);
         let (rest, some): (Vec<u64>, Vec<u64>) = some.partition(|m| over(**m));
-        let mut all: Vec<Stood> = some.iter().map(|m| self.alone(*m, n, look)).collect();
+        let mut all: Vec<Stood> = some.iter().map(|m| self.alone(*m, look)).collect();
         // After a no of theirs any of it may be worked on again, and nobody says which.
         let no = its.iter().any(|m| {
             let mut left = self.left_of(*m).into_iter();
             left.any(|s| s.group == Group::Yours && self.still_no_around(*m, &s.name))
         });
         if no {
-            let rest: Vec<Stood> = rest.iter().map(|m| self.alone(*m, n, look)).collect();
+            let rest: Vec<Stood> = rest.iter().map(|m| self.alone(*m, look)).collect();
             let works = |s: &&Stood| s.state == Some(State::Working);
             all.extend(rest.iter().filter(works).cloned());
             if all.is_empty() {
@@ -366,7 +370,7 @@ impl Whole {
             }
         }
         if all.is_empty() {
-            all.push(self.alone(n, n, look));
+            all.push(self.alone(n, look));
         }
         let rank = |s: &Stood| {
             let active = s.who.as_ref().map(|w| w.active_at.unwrap_or(u64::MAX));
@@ -375,8 +379,8 @@ impl Whole {
         all.into_iter().min_by_key(rank).expect("one at least")
     }
 
-    /// The state of request `n`, a part of `top` or that itself, whatever its parts do.
-    fn alone(&self, n: u64, top: u64, look: &Look) -> Stood {
+    /// The state of request `n` itself, whatever its parts do.
+    fn alone(&self, n: u64, look: &Look) -> Stood {
         let r = &self.requests[&n];
         let begun = r.begun_at.is_some() || !r.who.is_empty() || !r.passed.is_empty();
         let first = self.left_of(n).first().map(|s| s.group);
@@ -434,7 +438,9 @@ impl Whole {
             let what = format!("{}, which waits for an answer", s.name);
             return Stood::waits(Some(what), None);
         }
-        let heard = self.last_word(n).max(self.last_word(top));
+        // What they say of the whole is about its parts too.
+        let whole = r.parent.unwrap_or(n);
+        let heard = self.last_word(n).max(self.last_word(whole));
         if heard.is_some_and(|at| look.now.saturating_sub(at) < HOUR) {
             return Stood::waits(Some(READS.into()), None);
         }
