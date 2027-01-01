@@ -65,11 +65,14 @@ fn map_usage_response(json: &Value, now: OffsetDateTime) -> Option<RateLimitSnap
         }
         let utilization = (percent / 100.0).clamp(0.0, 1.0);
         let mut reset = parse_reset(resets_at).or_else(|| parse_reset(fallback_resets_at));
+        // Marked as ours: it moves with every poll, which usage analytics would take for resets.
+        let mut reset_synthetic = false;
         if reset.is_none() && utilization >= 1.0 {
             reset = window_duration(&key).map(|d| now + d);
+            reset_synthetic = reset.is_some();
         }
         windows.push(Window {
-            reset_synthetic: false,
+            reset_synthetic,
             key,
             model,
             status: if utilization >= 1.0 {
@@ -449,6 +452,7 @@ mod tests {
         assert_eq!(w.status, WindowStatus::Rejected);
         assert_eq!(w.utilization, 1.0);
         assert_eq!(w.reset, Some(now + time::Duration::days(7)));
+        assert!(w.reset_synthetic, "a made-up reset is marked as one");
         assert_eq!(snap.unified_status.as_deref(), Some("rejected"));
         // Over 100% clamps; a window that is not spent gets no synthesized reset.
         let snap = map_usage_response(
@@ -459,6 +463,11 @@ mod tests {
         assert_eq!(win(&snap, "5h").utilization, 1.0);
         assert_eq!(win(&snap, "5h").reset, Some(now + time::Duration::hours(5)));
         assert_eq!(win(&snap, "7d").reset, None);
+        // A reset Anthropic reports stays its own.
+        let reported = json!({"limits": [{"kind": "weekly_all", "percent": 100,
+                                          "resets_at": "2026-07-15T00:00:00Z"}]});
+        let snap = map_usage_response(&reported, now).unwrap();
+        assert!(!win(&snap, "7d").reset_synthetic);
     }
 
     #[test]

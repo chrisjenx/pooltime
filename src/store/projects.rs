@@ -34,13 +34,13 @@ pub fn upsert(
     Ok(())
 }
 
-/// Drop the working directories the journal no longer holds a request of (after journal
-/// pruning).
-pub fn prune_orphans(conn: &Connection) -> rusqlite::Result<usize> {
+/// Drop the working directories first seen before `before` (unix seconds) that the journal no
+/// longer holds a request of (after journal pruning).
+pub fn prune_orphans(conn: &Connection, before: i64) -> rusqlite::Result<usize> {
     conn.execute(
-        "DELETE FROM cwd_projects WHERE cwd_hash NOT IN
+        "DELETE FROM cwd_projects WHERE coalesce(first_seen, 0) < ?1 AND cwd_hash NOT IN
              (SELECT cwd_hash FROM journal_requests WHERE cwd_hash IS NOT NULL)",
-        [],
+        [before],
     )
 }
 
@@ -207,7 +207,9 @@ mod tests {
         assert_eq!((rows[0].input_tokens, rows[0].cache_read), (10, 0));
         assert_eq!(rows[1].cwd_hash, None);
 
-        let pruned = rt.block_on(store.exec(|c| Ok(prune_orphans(c)?))).unwrap();
+        let pruned = rt
+            .block_on(store.exec(|c| Ok(prune_orphans(c, 10)?)))
+            .unwrap();
         assert_eq!(pruned, 1, "the directory without journal rows");
     }
 }
