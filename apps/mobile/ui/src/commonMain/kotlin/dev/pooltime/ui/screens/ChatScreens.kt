@@ -241,10 +241,10 @@ fun ChatScreen(conversationId: String, onBack: () -> Unit) {
     LaunchedEffect(Unit) { vm.loadModels() }
     // Follow the answer as it grows while the user is at the bottom; scrolled up, a "Jump to latest"
     // button brings them back instead of yanking the list.
-    var follow by remember { mutableStateOf(true) }
+    var follow by rememberSaveable { mutableStateOf(true) }
     val dragged by list.interactionSource.collectIsDraggedAsState()
     LaunchedEffect(dragged) { if (dragged && list.canScrollForward) follow = false }
-    LaunchedEffect(list) { snapshotFlow { list.canScrollForward }.collect { if (!it) follow = true } }
+    LaunchedEffect(list) { snapshotFlow { list.canScrollForward || list.layoutInfo.totalItemsCount == 0 }.collect { if (!it) follow = true } }
     LaunchedEffect(messages.size, streaming?.text?.length?.div(200)) {
         if (follow && messages.isNotEmpty()) list.animateScrollToItem(messages.size - 1, scrollOffset = Int.MAX_VALUE / 2)
     }

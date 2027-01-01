@@ -22,6 +22,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -103,7 +104,12 @@ fun TranscriptList(
     }
     val list = rememberLazyListState(initialFirstVisibleItemIndex = endIndex(ui))
     val scope = rememberCoroutineScope()
-    var stick by remember { mutableStateOf(true) }
+    // Kept with the list's position: turning the phone or a file opened over the session doesn't take
+    // the reader from the row being read. That row is known by its key, as its index moves with what is
+    // loaded before it (after the app was killed, only the newest rows).
+    var stick by rememberSaveable { mutableStateOf(true) }
+    var reading by rememberSaveable { mutableStateOf<String?>(null) }
+    var generation by rememberSaveable { mutableIntStateOf(ui.generation) }
     var unread by remember { mutableIntStateOf(0) }
     // The newest item seen: only items after it are new (older pages prepend and are not news).
     var lastKey by remember { mutableStateOf(ui.items.lastOrNull()?.key) }
@@ -134,7 +140,14 @@ fun TranscriptList(
     // Only the user dragging up unsticks (not our own scrolls); reaching the bottom again sticks.
     val dragged by list.interactionSource.collectIsDraggedAsState()
     LaunchedEffect(list) {
-        snapshotFlow { list.canScrollForward }.collect { more ->
+        if (!stick) {
+            val at = rowIndex(ui, reading)
+            if (at == null) stick = true
+            else if (at != list.firstVisibleItemIndex) list.scrollToItem(at, list.firstVisibleItemScrollOffset)
+        }
+        launch { snapshotFlow { list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == list.firstVisibleItemIndex }?.key as? String }.collect { if (it != null) reading = it } }
+        // Before its first layout a list can't scroll either.
+        snapshotFlow { list.canScrollForward || list.layoutInfo.totalItemsCount == 0 }.collect { more ->
             if (!more) {
                 stick = true
                 unread = 0
@@ -176,6 +189,8 @@ fun TranscriptList(
     // The server's history replaced the rows (a rewind's reset, a reconnect from scratch): the old
     // position means nothing now, so go to the newest message.
     LaunchedEffect(ui.generation) {
+        if (ui.generation == generation) return@LaunchedEffect
+        generation = ui.generation
         if (ui.generation <= 1) return@LaunchedEffect
         stick = true
         unread = 0
@@ -262,6 +277,13 @@ fun WorkingRow() {
 
 /** The list's last item ("end"): after the start line (once shown), the rows and the working row. */
 private fun endIndex(ui: TranscriptUi): Int = (if (ui.canLoadOlder) 0 else 1) + ui.rows.size + (if (ui.working) 1 else 0)
+
+/** Where the row with [key] is in the list; null when it isn't there. */
+private fun rowIndex(ui: TranscriptUi, key: String?): Int? {
+    val first = if (ui.canLoadOlder) 0 else 1
+    if (key == "start" && first == 1) return 0
+    return ui.rows.indexOfFirst { it.key == key }.takeIf { it >= 0 }?.plus(first)
+}
 
 /** "Loading earlier messages…", or that they failed with Retry. */
 @Composable
