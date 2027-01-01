@@ -2,6 +2,7 @@
 //! asked for, and one line each for the rest.
 
 mod decides;
+mod itself;
 mod scripts;
 mod setup;
 
@@ -14,7 +15,7 @@ use unicode_width::UnicodeWidthStr;
 use super::super::allow::Drawn;
 use super::super::app::App;
 use super::super::input::Input;
-use super::super::model::{age, plain, row_age, summary, work_group, wrap, Group as Work};
+use super::super::model::{age, plain, summary, work_group, wrap, Group as Work};
 use super::super::news::cut;
 use super::super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
 use super::data::{self, Became, Place, Read};
@@ -29,6 +30,8 @@ pub const SMALL: usize = 20;
 pub const LOW: usize = 30;
 /// Under this many columns there is no room for more than a title.
 pub const NARROW: usize = 60;
+/// From this many columns rows say all they can, in long words.
+pub const WIDE: usize = 100;
 /// At the end of an answer's row, before its age or the way to change it.
 const WAITS: &str = "waits for the assistant";
 const CHANGE: &str = " · enter to change it";
@@ -39,9 +42,29 @@ pub enum Part {
     Questions,
     Since,
     Asked,
-    Rest,
-    /// "What it decides", in place of the others.
+    Found,
+    Assistant,
+    // The assistant's own page, in place of the others.
+    Itself,
     Decides,
+    Ways,
+    Sessions,
+    /// The answers to the page of a set-up.
+    Answers,
+}
+
+impl Part {
+    /// What it is called where it is further down.
+    pub fn name(self) -> Option<&'static str> {
+        Some(match self {
+            Part::Found => "found",
+            Part::Assistant => "the assistant",
+            Part::Decides => "what it may decide",
+            Part::Ways => "how work gets done",
+            Part::Sessions => "its sessions",
+            _ => return None,
+        })
+    }
 }
 
 /// A line of the page.
@@ -173,11 +196,8 @@ impl<'a> Builder<'a> {
             self.found_by(&find.text.trim().to_lowercase());
             return (self.out, None);
         }
-        if let Some(b) = &self.page.behind {
-            match b.ways {
-                true => self.how_work_gets_done(),
-                false => self.all_it_decides(),
-            }
+        if self.page.behind.is_some() {
+            self.itself();
             return (self.out, None);
         }
         self.questions();
@@ -207,7 +227,41 @@ impl<'a> Builder<'a> {
 
     /// A group begins with the next row: `opt+↑`/`↓` stop at the first place in it.
     fn begins(&mut self) {
+        // On the assistant's own page only its parts are groups.
+        if self.page.behind.is_none() {
+            self.group += 1;
+        }
+    }
+
+    /// The rule of a part: its name, and at its end what stands in its columns.
+    fn band(&mut self, name: &str, style: Style, label: &str) {
+        let dark = Style::new().fg(DARK_GREY);
+        let mut line = vec![
+            Span::raw(" "),
+            Span::styled(name.to_owned(), style),
+            Span::raw(" "),
+        ];
+        let end = format!(" {label} ");
+        let room = self.width.saturating_sub(1 + width(&line));
+        match label.is_empty() || end.width() + 5 > room {
+            true => line.push(Span::styled("─".repeat(room), dark)),
+            false => {
+                let fill = "─".repeat(room - end.width() - 2);
+                line.push(Span::styled(fill, dark));
+                line.push(Span::styled(end, grey()));
+                line.push(Span::styled("──", dark));
+            }
+        }
         self.group += 1;
+        self.push(Line::from(fit(line, self.width)), None);
+        self.out.last_mut().expect("just pushed").heads = true;
+    }
+
+    /// An empty row before a part, in a window with room for that.
+    fn part_gap(&mut self) {
+        if self.height >= LOW {
+            self.gap();
+        }
     }
 
     /// What the rows under it are.
@@ -1635,81 +1689,18 @@ impl<'a> Builder<'a> {
 
     fn rest(&mut self) {
         let places = self.places();
-        self.part = Part::Rest;
-        self.gap();
+        self.part = Part::Found;
         let found = places.iter().filter(|(_, p)| *p == Place::Found);
         let found: Vec<u64> = found.map(|(n, _)| *n).collect();
         if !found.is_empty() {
+            self.gap();
             let more = "what the assistant came across by itself";
             self.fold(Fold::Found, "Found, not started", Some(found.len()), more);
             if self.unfolded(Fold::Found) {
                 self.requests(&found);
             }
         }
-        let picks = match data::picks(self.read) {
-            (_, 0) => String::new(),
-            (same, all) => format!(" · its pick was yours {same} of {all} times"),
-        };
-        if self.read.offered.is_empty() {
-            // The server is from before there were levels.
-            let line = format!("   What it decides   nothing by itself yet{picks}");
-            let line = Line::from(fit(vec![Span::styled(line, grey())], self.width));
-            self.push(line, None);
-        } else {
-            self.leads_there(&picks);
-        }
-        self.leads_to_ways();
-        self.sessions();
-        self.turns();
-    }
-
-    /// The way to pause it or turn it off.
-    fn turns(&mut self) {
-        let Some(h) = self.app.turns(&self.page.list) else {
-            return;
-        };
-        let says = match h.running {
-            Running::Paused => "Resume or turn off",
-            _ => "Pause or turn off",
-        };
-        self.begins();
-        let spot = Spot::Turn;
-        let mut line = self.sign(&spot, "▸", grey());
-        line.push(Span::styled(says, self.style(&spot, grey())));
-        self.push(Line::from(fit(line, self.width)), Some(spot));
-    }
-
-    fn sessions(&mut self) {
-        let sessions = data::sessions(self.app, self.read);
-        if sessions.is_empty() {
-            return;
-        }
-        let busy = |s: &&&crate::fleet::proto::FleetSession| {
-            s.offline_since.is_none() && work_group(&s.info) == Work::Working
-        };
-        let busy = sessions.iter().filter(busy).count();
-        self.fold(
-            Fold::Sessions,
-            "Sessions",
-            Some(sessions.len()),
-            &format!("{busy} at work"),
-        );
-        if !self.unfolded(Fold::Sessions) {
-            return;
-        }
-        let col = self.column();
-        for s in sessions {
-            let spot = Spot::Session(s.info.session_id.clone());
-            let name = cut(&self.read.short(&s.info.name), col.saturating_sub(5));
-            let fill = " ".repeat(col.saturating_sub(3 + name.width()));
-            let left = vec![
-                self.lead(&spot, 0, 3),
-                Span::styled(name, self.style(&spot, Style::new())),
-                Span::styled(format!("{fill}{}", plain(&summary(s))), grey()),
-            ];
-            let line = ends(left, self.who("", row_age(&s.info)), self.width);
-            self.push(line, Some(spot));
-        }
+        self.leads_to_itself();
     }
 
     // What ctrl+f finds, also in what is done and answered.
@@ -1819,12 +1810,12 @@ pub fn head(app: &App, page: &Page, width: usize, at: u64) -> Line<'static> {
             Span::styled(" assistant", grey()),
         ],
     };
-    if let Some(b) = &page.behind {
-        let what = match b.ways {
-            true => "",
-            false => "decided without you in 30 days",
-        };
-        return ends(name, vec![Span::styled(what, grey())], width);
+    if page.behind.is_some() {
+        let here = vec![
+            Span::styled(" › ", grey()),
+            Span::styled("its settings and sessions", bold()),
+        ];
+        return ends([name, here].concat(), Vec::new(), width);
     }
     let waits = page.rows.iter().filter(|r| app.waits(&r.key)).count();
     let requests = read
@@ -1932,7 +1923,7 @@ pub fn trouble(app: &App, page: &Page, width: usize) -> Line<'static> {
 pub fn rule(width: usize, below: &str) -> Line<'static> {
     let dark = Style::new().fg(DARK_GREY);
     // The first of it says the most.
-    let first = below.split(", ").next().unwrap_or_default();
+    let first = below.split(" · ").next().unwrap_or_default();
     let below = match below.width() + 8 > width {
         true => first,
         false => below,

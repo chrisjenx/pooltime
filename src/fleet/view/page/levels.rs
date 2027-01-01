@@ -152,9 +152,7 @@ impl super::Words {
 impl Page {
     /// The level that choice `n` of the open levels is, from 1.
     pub(super) fn nth_level(&self, n: usize) -> Option<Spot> {
-        let Some(Open::Levels(a)) = self.open else {
-            return None;
-        };
+        let a = self.behind.as_ref()?.area?;
         // There a number is the limit.
         if a == Area::Money {
             return None;
@@ -198,10 +196,7 @@ impl Page {
             Spot::DropYes(n) if self.dropping == Some(*n) => Spot::DropNo(*n),
             Spot::DropYes(n) => Spot::Request(*n),
             Spot::Back(n) => Spot::Question(Key::Change(*n)),
-            Spot::Level(a, _) => {
-                self.open = None;
-                Spot::Levels(*a)
-            }
+            Spot::Level(a, _) => Spot::Area(*a),
             Spot::UndoYes(n) if self.undoing == Some(*n) => Spot::UndoNo(*n),
             Spot::UndoYes(n) | Spot::Again(n, _) => Spot::Decision(*n),
             Spot::EndRule(n) => Spot::Rule(*n),
@@ -218,15 +213,117 @@ impl Page {
         soon
     }
 
-    /// Close "What it decides", as it was before.
-    pub(super) fn leave_behind(&mut self) {
-        if let Some(b) = self.behind.take() {
-            self.open = b.open;
-            self.undoing = None;
-            self.at = if b.ways { Spot::Ways } else { Spot::Decides };
-            self.view.top.set(b.top);
-            self.view.anchor.replace(None);
+    /// Show the assistant's own page, with the cursor on the first of what it may decide.
+    pub(super) fn open_itself(&mut self) {
+        if self.behind.is_some() {
+            return;
         }
+        let areas = self.read.as_ref().is_some_and(|r| !r.offered.is_empty());
+        let first = if areas {
+            Spot::Area(Area::Merge)
+        } else {
+            Spot::Steps
+        };
+        self.behind = Some(Behind {
+            area: None,
+            step: None,
+            open: self.open.take(),
+            at: std::mem::replace(&mut self.at, first),
+            top: self.view.top.replace(0),
+        });
+        (self.undoing, self.dropping) = (None, None);
+        self.view.anchor.replace(None);
+        self.view.loose.set(false);
+    }
+
+    /// Back to the list, as it was before.
+    pub(super) fn leave_behind(&mut self) {
+        let Some(b) = self.behind.take() else {
+            return;
+        };
+        self.open = b.open;
+        self.undoing = None;
+        self.at = match self.still(b.at) {
+            // Nothing is answered by an `enter` that was meant for the other page.
+            Spot::Choice(k, _) => Spot::Question(k),
+            at => at,
+        };
+        self.view.top.set(b.top);
+        self.view.anchor.replace(None);
+    }
+
+    /// `at`, or the row of what it was in, where that isn't open any more.
+    pub(super) fn still(&self, at: Spot) -> Spot {
+        match super::draw::open_of(&at) {
+            Some(o) if self.open.as_ref() != Some(&o) => match o {
+                Open::Question(k) => Spot::Question(k),
+                Open::Request(n) => Spot::Request(n),
+                Open::Decision(n) => Spot::Decision(n),
+                Open::Levels(a) => Spot::Area(a),
+                Open::Rule(_) => Spot::Nowhere,
+            },
+            _ => at,
+        }
+    }
+
+    /// Open area `a`, with the cursor on the level that it is at.
+    fn show_area(&mut self, a: Area, now: Instant) {
+        let Some((read, b)) = self.read.as_ref().zip(self.behind.as_mut()) else {
+            return;
+        };
+        let is = read.whole.level(a);
+        (b.area, self.level_was) = (Some(a), is);
+        self.open = Some(Open::Levels(a));
+        (self.undoing, self.came_up) = (None, Some(now));
+        self.at = match read.does(a, is) {
+            Some(_) => Spot::Level(a, is),
+            None => Spot::Area(a),
+        };
+    }
+
+    /// Close the open area; with `say` the bottom line tells that it stays as it is.
+    pub(super) fn fold_area(&mut self, say: bool, now: Instant) {
+        let Some(a) = self.behind.as_mut().and_then(|b| b.area.take()) else {
+            return;
+        };
+        (self.open, self.undoing) = (None, None);
+        self.at = Spot::Area(a);
+        if say {
+            self.note(format!("Nothing changed: {}.", self.stays(a)), now);
+        }
+    }
+
+    /// `Releases stays at “ask about some”`
+    pub(super) fn stays(&self, a: Area) -> String {
+        let is = self.read.as_ref().map_or(Level::Ask, |r| r.whole.level(a));
+        format!("{} stays at “{}”", a.name(), is.name())
+    }
+
+    /// Something in an area, or on its page, is closed: the area stays open.
+    pub(super) fn in_area(&mut self) {
+        let area = self.behind.as_ref().and_then(|b| b.area);
+        self.open = area.map(Open::Levels);
+    }
+
+    /// What is so from now on with `a` at `level`, where this version has the words for what the server
+    /// offers.
+    pub(super) fn from_now(&self, a: Area, level: Level) -> Option<&'static str> {
+        let does = &self.read.as_ref()?.does(a, level)?.does;
+        a.from_now(level).filter(|_| a.does(level) == Some(does))
+    }
+
+    /// The level they set is so: the bottom line says what that means.
+    pub(super) fn is_set(&mut self, now: Instant) {
+        let Some((a, l)) = self.setting else { return };
+        if self.read.as_ref().is_none_or(|r| r.whole.level(a) != l) {
+            return;
+        }
+        self.setting = None;
+        let says = match self.from_now(a, l) {
+            Some(t) => format!("Set: from now on {t}."),
+            None => format!("Set: {} is at “{}” now.", a.name(), l.name()),
+        };
+        self.note(says, now);
     }
 }
 
@@ -251,11 +348,12 @@ impl App {
             }
         }
         // What the choices would do isn't what it was when they were opened.
-        if let Some(Open::Levels(a)) = p.open {
-            if read.whole.level(a) != p.level_was {
-                p.open = None;
+        if let Some(a) = p.behind.as_ref().and_then(|b| b.area) {
+            let is = read.whole.level(a);
+            if is != std::mem::replace(&mut p.level_was, is) {
+                p.came_up = Some(Instant::now());
                 if matches!(p.at, Spot::Level(..)) {
-                    p.at = Spot::Levels(a);
+                    p.fold_area(false, Instant::now());
                 }
             }
         }
@@ -352,8 +450,7 @@ impl App {
         let p = self.page();
         let money = (area, level) == (Area::Money, Level::All);
         if level == from && !money {
-            p.open = None;
-            p.at = Spot::Levels(area);
+            p.fold_area(true, now);
             return Action::None;
         }
         if p.too_soon(now) {
@@ -368,9 +465,9 @@ impl App {
         if money {
             body["limit"] = limit.into();
         } else {
-            p.open = None;
-            p.at = Spot::Levels(area);
+            p.fold_area(false, now);
         }
+        p.setting = Some((area, level));
         p.set("levels".into(), body, "Not changed", now)
     }
 
@@ -400,37 +497,16 @@ impl App {
         let p = self.page();
         match at {
             Spot::Back(n) => return self.take_back(n, now),
-            Spot::Decides => {
-                p.behind = Some(Behind {
-                    ways: false,
-                    area: None,
-                    step: None,
-                    open: p.open.take(),
-                    top: p.view.top.replace(0),
-                });
-                p.view.anchor.replace(None);
-                p.at = Spot::Area(Area::Merge);
-            }
-            Spot::Area(a) => {
-                let b = p.behind.as_mut();
-                if let Some(b) = b {
-                    b.area = (b.area != Some(a)).then_some(a);
-                }
-                (p.open, p.undoing) = (None, None);
-            }
-            Spot::Levels(a) => {
-                let is = p.read.as_ref().map_or(Level::Ask, |r| r.whole.level(a));
-                p.level_was = is;
-                p.open = Some(Open::Levels(a));
-                p.came_up = Some(now);
-                p.at = Spot::Level(a, is);
-            }
+            Spot::Assistant => p.open_itself(),
+            Spot::Area(a) => match p.behind.as_ref().is_some_and(|b| b.area == Some(a)) {
+                true => p.fold_area(false, now),
+                false => p.show_area(a, now),
+            },
             Spot::Level(a, l) => return self.set_level(a, l, now),
             Spot::Rule(n) => p.turn(Open::Rule(n), now),
             Spot::EndRule(n) => {
-                let area = p.behind.as_ref().and_then(|b| b.area);
-                p.open = None;
-                p.at = area.map_or(Spot::Nowhere, Spot::Area);
+                p.in_area();
+                p.at = Spot::Fold(super::Fold::Rules);
                 let not = "The rule was not removed";
                 return p.set(format!("rules/L{n}/end"), Value::Null, not, now);
             }
@@ -448,7 +524,8 @@ impl App {
                 if p.too_soon(now) {
                     return Action::None;
                 }
-                (p.undoing, p.open) = (None, None);
+                p.undoing = None;
+                p.in_area();
                 p.at = Spot::Decision(n);
                 return p.set(
                     format!("decisions/D{n}/undo"),
@@ -458,7 +535,7 @@ impl App {
                 );
             }
             Spot::Again(n, a) => {
-                p.open = None;
+                p.in_area();
                 p.at = Spot::Decision(n);
                 let body = json!({ "area": a, "level": Level::Ask });
                 return p.set("levels".into(), body, "Not changed", now);
@@ -484,6 +561,9 @@ impl Page {
     fn turn(&mut self, open: Open, now: Instant) {
         self.undoing = None;
         self.came_up = Some(now);
-        self.open = (self.open.as_ref() != Some(&open)).then_some(open);
+        match self.open.as_ref() == Some(&open) {
+            true => self.in_area(),
+            false => self.open = Some(open),
+        }
     }
 }

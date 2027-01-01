@@ -15,7 +15,7 @@ use super::super::app::{within, App};
 use super::super::input::Input;
 use super::super::ui::{grey, AMBER, LAVENDER, RED};
 use super::keys::Typing;
-use super::rows::{self, Builder, Part, Row, NARROW, SMALL};
+use super::rows::{self, Builder, Part, Row, NARROW, SMALL, WIDE};
 use super::{data, levels, Key, Page, Spot, SAID_FOR};
 
 /// The most rows of the field.
@@ -63,9 +63,7 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     let bottom = bottom(app, page, width, now);
     let rules = if height < SMALL { 1 } else { 2 };
     let foot = field.len() + rules + bottom.len() + failed.len();
-    // A row stays free over the field, where there are enough.
-    let free = usize::from(height >= SMALL);
-    let room = height.saturating_sub(2 + foot + free);
+    let room = height.saturating_sub(2 + foot);
     let (rows, prompt) = match &page.read {
         Some(read) => Builder::new(app, page, read, (width, room, height), now, at).build(),
         None => (loading(page), None),
@@ -277,6 +275,7 @@ pub(super) fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
     if jumped {
         top = from.saturating_sub(room / 2);
     }
+    let unfolds = view.unfolds.take();
     if !view.loose.get() {
         let show = |top: &mut usize, from: usize, to: usize| {
             if to > *top + room {
@@ -294,6 +293,13 @@ pub(super) fn scroll(page: &Page, rows: &[Row], room: usize) -> usize {
         });
         if let Some((from, to)) = open {
             show(&mut top, from, to);
+        }
+        if unfolds {
+            let group = (rows[from].part, rows[from].group);
+            let its = rows[from..]
+                .iter()
+                .take_while(|r| (r.part, r.group) == group);
+            show(&mut top, from, from + its.count());
         }
         // What is over it says what it is.
         let over = rows[..from].iter().rev().take(2);
@@ -339,6 +345,13 @@ fn below(app: &App, page: &Page, rows: &[Row], (top, end): (usize, usize)) -> St
     if rest.is_empty() {
         return String::new();
     }
+    if page.behind.is_some() {
+        let all = parts(rest).join(" · ");
+        return match usize::from(page.view.size.get().0) >= WIDE && !all.is_empty() {
+            true => format!("opt+↓ next part: {all}"),
+            false => all,
+        };
+    }
     let mut out = Vec::new();
     let open = |r: &Row| page.open.is_some() && r.spot.as_ref().and_then(open_of) == page.open;
     if page.open_question().is_some() && rest.iter().any(open) {
@@ -381,38 +394,22 @@ fn below(app: &App, page: &Page, rows: &[Row], (top, end): (usize, usize)) -> St
             (false, 1) => "1 request".into(),
             (false, n) => format!("{n} requests"),
         });
-        return out.join(", ");
+        return out.join(" · ");
     }
-    use super::Fold;
-    let has = |f: Fold| rest.iter().any(|r| r.spot == Some(Spot::Fold(f)));
-    if has(Fold::Found) {
-        out.push("found".into());
+    out.extend(parts(rest));
+    out.join(" · ")
+}
+
+/// The parts of the page that `rows` are of, by their names.
+fn parts(rows: &[Row]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in rows.iter().filter(|r| r.spot.is_some()) {
+        let Some(name) = r.part.name() else { continue };
+        if out.last().is_none_or(|l| l != name) {
+            out.push(name.to_owned());
+        }
     }
-    if rest.iter().any(|r| r.spot == Some(Spot::Decides)) {
-        out.push("what it decides".into());
-    }
-    if rest.iter().any(|r| r.spot == Some(Spot::Ways)) {
-        out.push("how work gets done".into());
-    }
-    if rest.iter().any(|r| r.part == Part::Decides) {
-        let ways = page.behind.as_ref().is_some_and(|b| b.ways);
-        let what = match ways {
-            true => "more steps",
-            false => "more of what it decides",
-        };
-        out.push(what.into());
-    }
-    if has(Fold::Sessions)
-        || rest
-            .iter()
-            .any(|r| matches!(r.spot, Some(Spot::Session(_))))
-    {
-        out.push("sessions".into());
-    }
-    if out.is_empty() && rest.iter().any(|r| r.spot == Some(Spot::Turn)) {
-        out.push("pause or turn off".into());
-    }
-    out.join(", ")
+    out
 }
 
 /// Why something was not sent, over the field.
@@ -457,8 +454,8 @@ fn field(page: &Page, width: usize, height: usize) -> (Vec<Line<'static>>, Optio
     if input.is_empty() {
         let text = match (&typing, width < NARROW) {
             (Typing::Find, _) => "type what to find",
-            (_, true) => "tell or ask the assistant",
-            (_, false) => "tell the assistant what you want, or ask it something",
+            (_, true) => "a wish, an idea or a question",
+            (_, false) => "a wish, an idea or a question for the assistant",
         };
         return (hint(text.to_owned()), on.then_some((0, 2)));
     }
@@ -493,10 +490,15 @@ fn bottom(app: &App, page: &Page, width: usize, now: Instant) -> Vec<Line<'stati
         .as_ref()
         .filter(|(_, at)| within(Some(*at), now, SAID_FOR))
     {
-        return vec![Line::styled(
-            format!("  {text}"),
-            Style::new().fg(Color::White),
-        )];
+        let text = Span::styled(format!("  {text}"), Style::new().fg(Color::White));
+        let (long, short) = page.esc_says();
+        let fits = |t: &String| text.width() + t.width() + 4 <= width;
+        let back = [long, short].into_iter().find(fits).unwrap_or_default();
+        if back.is_empty() {
+            return vec![Line::from(text)];
+        }
+        let back = vec![Span::styled(format!("{back} "), grey())];
+        return vec![rows::ends(vec![text], back, width)];
     }
     if let Some(said) = super::super::ui::status_lines(app, now, width) {
         return said;
@@ -511,8 +513,10 @@ fn bottom(app: &App, page: &Page, width: usize, now: Instant) -> Vec<Line<'stati
     }
     let fewer = (1..=short.len())
         .rev()
-        .map(|n| (short[..n].to_vec(), esc.1));
-    let tiers = [(long, esc.0), (some, esc.1)].into_iter().chain(fewer);
+        .map(|n| (short[..n].to_vec(), esc.1.clone()));
+    let tiers = [(long, esc.0), (some, esc.1.clone())]
+        .into_iter()
+        .chain(fewer);
     for (left, right) in tiers {
         let left = format!("  {}", left.join(" · "));
         if left.width() + right.width() + 4 <= width {

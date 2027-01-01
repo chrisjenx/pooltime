@@ -50,8 +50,7 @@ fn groups() -> Vec<Spot> {
         Spot::Fold(Fold::NotStarted),
         Spot::Fold(Fold::Done),
         Spot::Fold(Fold::Found),
-        Spot::Ways,
-        Spot::Fold(Fold::Sessions),
+        Spot::Assistant,
     ]
 }
 
@@ -148,26 +147,22 @@ fn at_an_end_it_comes_back_into_sight() {
     for _ in 0..20 {
         p.app.page_mouse(MouseEventKind::ScrollUp, None, p.now);
     }
-    p.hasnt("Sessions  8");
-    assert_eq!(jump(&mut p, KeyCode::Down), Spot::Fold(Fold::Sessions));
-    p.has("Sessions  8");
+    p.hasnt("It is on, 8 sessions");
+    assert_eq!(jump(&mut p, KeyCode::Down), Spot::Assistant);
+    p.has("It is on, 8 sessions");
 }
 
 #[test]
-fn in_what_it_decides_it_goes_from_area_to_area() {
+fn on_the_assistants_own_page_it_goes_from_part_to_part() {
     let mut p = Page_::open(&shop(&[]), (104, 36));
-    levels::at(&mut p, Spot::Decides);
+    p.ctrl('x');
+    let first = Spot::Area(Area::Merge);
+    assert_eq!(p.page().at, first);
+    // Also from inside an open area.
     p.key(KeyCode::Enter);
-    let areas: Vec<Spot> = {
-        let offered = &p.page().read.as_ref().unwrap().offered;
-        let its = Area::ALL.iter().filter(|a| offered.contains_key(a));
-        its.map(|a| Spot::Area(*a)).collect()
-    };
-    on(&mut p, areas[0].clone());
-    p.key(KeyCode::Enter);
-    p.quick(KeyCode::Down);
-    assert_eq!(all(&mut p, KeyCode::Down), areas[1..]);
-    assert_eq!(all(&mut p, KeyCode::Up).last(), Some(&areas[0]));
+    let parts = [Spot::Steps, Spot::Fold(Fold::Sessions)];
+    assert_eq!(all(&mut p, KeyCode::Down), parts);
+    assert_eq!(all(&mut p, KeyCode::Up), [Spot::Steps, first]);
 }
 
 #[test]

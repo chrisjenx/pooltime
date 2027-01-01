@@ -142,7 +142,7 @@ fn what_was_being_written_is_not_lost_when_the_answer_comes_from_elsewhere() {
 fn one_that_is_answered_elsewhere_does_not_come_back_open() {
     let mut p = Page_::open(&day(), (104, 60));
     assert_eq!(p.page().open_question(), Some(&Key::Asked(1)));
-    p.app.do_levels(Spot::Decides, p.now);
+    p.ctrl('x');
     assert!(p.page().behind.is_some());
     p.come(&with(6, json!({"answer": yes(NOW)})));
     p.key(KeyCode::Esc);
@@ -332,7 +332,7 @@ fn a_click_just_after_a_row_left_does_nothing() {
     assert_eq!(p.page().open_question(), Some(&Key::Asked(2)));
     click(&mut p);
     assert!(p.app.lists.held.is_empty());
-    assert_eq!(p.says(), "not done: the rows moved, click again");
+    p.has("not done: the rows moved, click again");
     p.now += TOO_SOON;
     click(&mut p);
     assert_eq!(p.app.lists.held.len(), 1);
