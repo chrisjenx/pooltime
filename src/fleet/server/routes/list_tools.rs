@@ -21,7 +21,7 @@ use crate::fleet::list::work::{number, Ask, New, Set, Step, SHOWN};
 use crate::fleet::list::{
     By, Group, LeftOut, Message, Request, Running, Source, Who, Whole, NO_YES,
 };
-use crate::fleet::proto::{FleetSession, SessionInfo, SESSION_HEADER};
+use crate::fleet::proto::{start_of, FleetSession, SessionInfo, SESSION_HEADER};
 use crate::fleet::server::covers::{self, Wait};
 use crate::fleet::server::lists::{at_work, Head, ListError};
 use crate::fleet::server::FleetState;
@@ -264,8 +264,8 @@ pub(super) fn tools() -> Vec<Value> {
                 },
                 "for_good": { "type": "boolean", "description": "What it leads to can't be undone" },
                 "request": { "type": "string", "description": "The request it is about" },
-                "session": { "type": "string", "description": "Only where this question is the very thing that a session waits for the user with now: that session. Goes with `stands_for`: that need then shows nowhere else, also once this is answered" },
-                "stands_for": { "type": "string", "enum": ["text", "flag"], "description": "Which need of that session it is: what it asks in its text, or the flag it raised (fleet_needs_you)" },
+                "session": { "type": "string", "description": "Pass this with `stands_for` when a session waits for the user and you ask that same thing here, so that they see it once and not a second time from the session: after it ended its turn on a question, or raised a flag, and you put that question to them. Which session it is. Ask while it still waits. Leave both out when your question is about anything else, also about that session: what it waits with would then be hidden though nobody asked it" },
+                "stands_for": { "type": "string", "enum": ["text", "flag"], "description": "What of that session this question is: `text`, the question at the end of what it wrote, or `flag`, what it raised with fleet_needs_you. Only that is hidden, until and after the answer; whatever it needs later shows" },
                 "stage": { "type": "string", "description": "The stage of the user's that a yes passes" },
                 "yes": { "type": "integer", "description": "The number of the option that is the yes" },
                 "areas": asks_leave,
@@ -555,13 +555,27 @@ fn need_of(
         }
         _ => return Err("`stands_for` is text or flag".into()),
     }
-    match (&need.text, &need.flag) {
-        (None, None) => Err(format!(
-            "{} waits with no {which} now, so this can't stand for one: ask without `session` and `stands_for`",
-            s.name
-        )),
-        _ => Ok((s, need)),
+    if need.text.is_some() || need.flag.is_some() {
+        return Ok((s, need));
     }
+    let flag = state.registry().needs_you(&s.session_id).cloned();
+    let quoted = |what: &str| serde_json::Value::from(start_of(what)).to_string();
+    let waits = covers::wait(&s).map(|w| match w {
+        Wait::Text(line) => format!("with the question {} (text)", quoted(&line)),
+        Wait::Dialog(_) => "at a question dialog, which shows by itself".into(),
+        Wait::Prompt => "at a permission prompt, which shows by itself".into(),
+    });
+    let flag = flag.map(|f| format!("with the flag {} (flag)", quoted(&f.what)));
+    let now: Vec<String> = waits.into_iter().chain(flag).collect();
+    let now = match now.is_empty() {
+        true => "It waits for nothing".to_owned(),
+        false => format!("It waits {}", now.join(", and ")),
+    };
+    Err(format!(
+        "{} doesn't wait with a {which} now. {now}. If your question isn't that, ask without `session` and \
+         `stands_for`",
+        s.name
+    ))
 }
 
 /// The sessions named in `who`, by the ids they keep.
@@ -1835,7 +1849,11 @@ mod tests {
         let flag = json!({"session": "w2", "stands_for": "flag"});
         // It has no flag yet.
         let said = rig.tool("list_ask", ask(0, flag.clone())).await;
-        assert!(said.unwrap_err().contains("waits with no flag now"));
+        assert_eq!(
+            said.unwrap_err(),
+            "Shop: w2 doesn't wait with a flag now. It waits with the question \"answer the question about the \
+             pictures\" (text). If your question isn't that, ask without `session` and `stands_for`"
+        );
         rig.state.raise_flag("w2", "Look at them", false).unwrap();
         let since = rig.state.registry().needs_you("w2").unwrap().since;
         let words = mark("answer the question about the pictures");
@@ -1860,7 +1878,7 @@ mod tests {
             ),
             (
                 json!({"session": "w1", "stands_for": "text"}),
-                "waits with no text now",
+                "with a text now. It waits for nothing",
             ),
             (
                 json!({"session": "far", "stands_for": "text"}),

@@ -1270,6 +1270,61 @@ async fn what_a_session_wrote_is_no_question_beside_the_one_on_the_list() {
     }
 }
 
+/// A real session that ended its turn on a question, as Claude Code 2.1.358 listed it and wrote its
+/// `state.json`; only its paths and what it was told are left out.
+fn recorded() -> SessionInfo {
+    const LISTED: &str = r#"[{"pid":23496,"id":"37622928","cwd":"/w/shop","kind":"background",
+        "startedAt":1798827037277,"sessionId":"37622928-0b10-4456-ac6b-317d29cf4056","name":"banners",
+        "status":"idle","state":"blocked"}]"#;
+    const JOB: &str = r#"{"state":"blocked","detail":"Which of the three banners goes on the start page?",
+        "tempo":"blocked","inFlight":{"tasks":0,"queued":0,"kinds":[],"drainableMonitors":0},"tokens":41,
+        "needs":"Which of the three banners goes on the start page?",
+        "needsAsk":{"id":"005d5605-3eba-485c-8f6a-f2ea4c839245",
+            "text":"Which of the three banners goes on the start page?"},
+        "output":null,"children":null,"linkScanOffset":122917,"template":"bg",
+        "respawnFlags":["--name","banners","--model","haiku"],"name":"banners","nameSource":"user",
+        "sessionId":"37622928-0b10-4456-ac6b-317d29cf4056",
+        "resumeSessionId":"37622928-0b10-4456-ac6b-317d29cf4056","daemonShort":"37622928",
+        "cliVersion":"2.1.358","cwd":"/w/shop","backend":"daemon",
+        "createdAt":"2027-01-01T18:10:36.235Z","updatedAt":"2027-01-01T18:10:38.287Z",
+        "firstTerminalAt":null}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let job = dir.path().join("jobs/37622928");
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::write(job.join("state.json"), JOB).unwrap();
+    let mut all = crate::fleet::claude::list::parse_agents(LISTED, dir.path()).unwrap();
+    // What its machine adds.
+    SessionInfo {
+        profile: Some("claude".into()),
+        project: "o/shop".into(),
+        ..all.remove(0)
+    }
+}
+
+/// From what a real session reports to what the owner sees, before and after their answer.
+#[tokio::test]
+async fn a_real_session_that_asks_in_its_text_asks_once() {
+    let real = recorded();
+    let id = real.session_id.clone();
+    let asks = real.needs.clone().unwrap();
+    for paused in [false, true] {
+        let rig = Rig::new().await;
+        rig.request(1, &id, (!paused).then_some(5));
+        if paused {
+            rig.run(Running::Paused);
+        }
+        rig.report(vec![real.clone()]);
+        assert_eq!(waits_of(&rig, &id).await, (vec![asks.clone()], true));
+        // The assistant asks it, and the owner answers there.
+        let need = json!({"session": id, "text": mark(&asks)});
+        stands_for(&rig, crate::util::now_ms(), need);
+        assert_eq!(waits_of(&rig, &id).await, (vec![], false), "asked");
+        rig.answered(1);
+        rig.report(vec![real.clone()]);
+        assert_eq!(waits_of(&rig, &id).await, (vec![], false), "answered");
+    }
+}
+
 /// Only that one need stands there: whatever comes up after it, and all where nobody reads the answer, shows.
 #[tokio::test]
 async fn what_the_question_does_not_stand_for_shows() {
