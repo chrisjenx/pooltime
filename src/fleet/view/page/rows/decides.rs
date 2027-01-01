@@ -95,7 +95,7 @@ impl Builder<'_> {
                 n => format!("{n} changes that wait for you can't be shown here"),
             };
             self.gap();
-            let text = format!("! {what}: update this pooltime, and the fleet server.");
+            let text = format!("! {what}: update pooltime, or have it proposed again.");
             self.text(&text, 1, Style::new().fg(AMBER), None);
         }
         let (at, coming) = (self.at, read.whole.decisions.iter());

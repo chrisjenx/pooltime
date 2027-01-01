@@ -479,6 +479,12 @@ impl Its {
     }
 }
 
+/// The questions of its list that are open: how many, and the first.
+fn questions((n, first): &(u64, String)) -> String {
+    let of = if *n == 1 { "" } else { "s" };
+    format!("{n} question{of} · {first}")
+}
+
 /// How it is with the assistant `s`, in `room` columns; `None`: as its session says itself.
 fn assistant_says(app: &App, s: &FleetSession, room: usize) -> Option<Its> {
     use crate::fleet::list::Running;
@@ -489,22 +495,28 @@ fn assistant_says(app: &App, s: &FleetSession, room: usize) -> Option<Its> {
         Running::SettingUp if away => None,
         Running::SettingUp => set_up_says(h, room),
         Running::Off if away => None,
-        Running::Off => Some(Its::rest("turned off · its list is kept")),
+        Running::Off => Some(Its::rest("turned off")),
         Running::Paused => {
-            let says = app.sessions_say(h).unwrap_or_default();
+            let says = match &h.asks {
+                _ if away => {
+                    let local = app.local_machine();
+                    let why = super::model::offline_words(&s.machine, &app.snap, local);
+                    format!("paused · {why}")
+                }
+                (0, _) => app.sessions_say(h).unwrap_or_default(),
+                asks => format!("paused · {}", questions(asks)),
+            };
             Some(Its::rest(says).sign('‖', grey()))
         }
         Running::On if away => {
             let why = super::model::offline_words(&s.machine, &app.snap, app.local_machine());
-            Some(Its::lead(format!("{why}."), amber, " It waits for it").sign('!', amber))
+            Some(Its::lead(format!("{why}."), amber, " Waits for it").sign('!', amber))
         }
         // What it needs itself comes first.
         Running::On if super::model::needs_owner(&s.info) || s.info.moving.is_some() => None,
-        Running::On if h.asks.0 > 0 => {
-            let (n, first) = &h.asks;
-            let of = if *n == 1 { "" } else { "s" };
-            Some(Its::rest(format!("{n} question{of} · {first}")).sign('✻', amber))
-        }
+        // It answers to nothing any more, whatever its sessions do.
+        Running::On if matches!(s.info.state, SessionState::Failed | SessionState::Stopped) => None,
+        Running::On if h.asks.0 > 0 => Some(Its::rest(questions(&h.asks)).sign('✻', amber)),
         Running::On => match app.pool.as_ref().map(|p| &p.runway) {
             Some(super::pool::Runway::Out { until }) => {
                 let until = until.as_ref().map(|u| format!(" until {u}"));
@@ -991,8 +1003,15 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         };
         app.list_of(s).is_some_and(is)
     };
-    if app.ask.is_none() && app.selected_session().filter(unapproved).is_some() {
-        return "enter to open · ctrl+x to stop it · ? for shortcuts".into();
+    if let Some(s) = app.selected_session().filter(unapproved) {
+        if app.ask.is_none() {
+            let short = app.list_of(s).and_then(|h| h.setup.as_ref());
+            let does = match short.is_some_and(|s| s.is == "failed") {
+                true => "try again",
+                false => "open",
+            };
+            return format!("enter to {does} · ctrl+x to stop it · ? for shortcuts");
+        }
     }
     let its = app.selected_session().and_then(|s| app.list_of(s));
     if let Some(h) = its.filter(|h| app.ask.is_none() && app.turns(&h.id).is_some()) {

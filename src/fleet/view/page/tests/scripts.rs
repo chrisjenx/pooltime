@@ -523,17 +523,18 @@ fn no_number_is_named_without_its_yes() {
     let mut l = steps(&["Q2"]);
     let mut p = asked(&mut l, proposal("live", &live("a")), (104, 48));
     p.has("2–4 to choose");
+    at(&mut p, Spot::Question(Key::Change(1)));
+    p.has("2–4 or ↓ to choose, then enter");
     yes(&mut p);
     p.has("not sent: read all of the script first");
     let (mut p, _) = news((104, 48));
     p.has("1–4 or ↓ to choose, then enter");
     p.size = (22, 90);
     p.screen();
-    if p.page().view.cut.get() {
-        yes(&mut p);
-        assert!(p.app.lists.held.is_empty());
-        p.has("not sent: it takes a");
-    }
+    assert!(p.page().view.cut.get());
+    yes(&mut p);
+    assert!(p.app.lists.held.is_empty());
+    p.has("not sent: it takes a");
 }
 
 /// A script from before each was for one step goes with another that is taken back: that stands there first.

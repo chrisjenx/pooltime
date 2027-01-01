@@ -98,6 +98,11 @@ pub struct Offered {
 
 /// The answer of `GET /lists`. One that this version can't read hides no other.
 pub fn heads(v: &Value) -> Vec<Head> {
+    // A row of the sessions: nothing in it may change how the rest of it reads.
+    let seen = |v: &Value| {
+        let text = v.as_str().unwrap_or_default();
+        plain(&text.replace(crate::fleet::proto::hides, " "))
+    };
     let short = |v: &Value| {
         Some(Short {
             is: v["state"].as_str()?.into(),
@@ -112,13 +117,13 @@ pub fn heads(v: &Value) -> Vec<Head> {
             rev: v["rev"].as_u64()?,
             assistant: v["about"]["assistant"].as_str().map(str::to_owned),
             project: v["project"].as_str().unwrap_or_default().into(),
-            title: plain(v["about"]["title"].as_str().unwrap_or_default()),
+            title: seen(&v["about"]["title"]),
             running: Running::deserialize(&v["about"]["running"]).unwrap_or_default(),
             setup: short(&v["setup"]),
             sessions: Option::deserialize(&v["sessions"]).unwrap_or_default(),
             asks: (
                 v["asks"]["open"].as_u64().unwrap_or(0),
-                plain(v["asks"]["first"].as_str().unwrap_or_default()),
+                seen(&v["asks"]["first"]),
             ),
         })
     };

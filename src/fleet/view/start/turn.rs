@@ -26,6 +26,8 @@ pub(super) struct Turning {
     was: Running,
     /// What they pressed.
     to: Option<Running>,
+    /// How it was then: the lists may have it changed before the answer comes.
+    pressed: Option<Box<Head>>,
 }
 
 fn sessions(n: usize) -> String {
@@ -94,6 +96,7 @@ impl App {
             list: list.to_owned(),
             was,
             to: None,
+            pressed: None,
         };
         self.show(Screen::new(Show::Turn(what), now));
         true
@@ -121,17 +124,21 @@ impl App {
 
     /// Turn it `to` that. Nothing is so until the server said it.
     pub(super) fn turn(&mut self, to: Running, now: Instant) {
+        let Some(Show::Turn(what)) = self.start.screen.as_ref().map(|s| &s.show) else {
+            return;
+        };
+        let is = self.turns(&what.list).cloned().map(Box::new);
         let Some(s) = &mut self.start.screen else {
             return;
         };
         let Show::Turn(what) = &mut s.show else {
             return;
         };
-        // Turned off is for good, so all that it does has to have been there to read.
+        // Off is for good and on lets it work again: all of that has to have been there to read.
         let why = match within(Some(s.came_up), now, TOO_SOON) {
             true => Some("enter again"),
-            false if to == Running::Off && s.cut.get() => {
-                Some("it takes a larger window to read all of it")
+            false if to != Running::Paused && s.cut.get() => {
+                Some("make the window larger to read it all")
             }
             false => None,
         };
@@ -140,6 +147,7 @@ impl App {
             return;
         }
         what.to = Some(to);
+        what.pressed = is;
         (s.going, s.trouble) = (Some(now), None);
         let list = what.list.clone();
         self.start.out.push(Do::Turn { list, to });
@@ -180,16 +188,33 @@ impl App {
                 };
                 s.going = None;
                 if let Show::Turn(what) = &mut s.show {
-                    what.to = None;
+                    (what.to, what.pressed) = (None, None);
                 }
-                s.trouble = Some(why);
-                return s.anew(now);
+                s.trouble = Some(why.clone());
+                s.anew(now);
+                // It may be so all the same, and the lists may have said so meanwhile.
+                self.turn_follow(now);
+                if !self
+                    .start
+                    .screen
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.show, Show::Turn(_)))
+                {
+                    self.set_status(why, true, now);
+                }
+                return;
             }
         };
-        if self.start.screen.as_mut().filter(its).is_some() {
+        let mut before = None;
+        if let Some(s) = self.start.screen.as_mut().filter(its) {
+            if let Show::Turn(what) = &mut s.show {
+                before = what.pressed.take();
+            }
             self.start.screen = None;
         }
-        let Some(h) = head else { return };
+        let Some(h) = before.map(|h| *h).or(head) else {
+            return;
+        };
         let n = self.its_sessions(&h);
         self.is_turned(list, to);
         if to == Running::Off {
@@ -238,18 +263,16 @@ impl App {
     fn turn_does(&self, h: &Head, c: &Choice) -> String {
         match c {
             Choice::Turn(Running::Paused) => {
-                let rest = match self.at_work(h) {
-                    0 => "",
-                    1 => {
-                        " Its session finishes what it is doing; what it asks you stands under Needs \
-                         input."
-                    }
-                    _ => {
-                        " Its sessions finish what they are doing; what they ask you stands under Needs \
-                         input."
-                    }
+                let work = match self.at_work(h) {
+                    0 => String::new(),
+                    1 => " The session at work finishes what it is doing.".into(),
+                    n => format!(" The {n} sessions at work finish what they are doing."),
                 };
-                format!("It starts, merges and removes nothing until you resume.{rest}")
+                let asks = match self.its_sessions(h) {
+                    0 => "",
+                    _ => " What its sessions ask you stands under Needs input.",
+                };
+                format!("It starts, merges and removes nothing until you resume.{work}{asks}")
             }
             Choice::Turn(Running::Off) => {
                 let its = match self.its_sessions(h) {
@@ -264,7 +287,7 @@ impl App {
             Choice::Turn(_) => {
                 "It goes on where it was, with what you said and answered meanwhile.".into()
             }
-            _ => "What you approved, to change it: how work gets done, and what it decides.".into(),
+            _ => "See or change what you approved: how work gets done, and what it decides.".into(),
         }
     }
 }
@@ -280,7 +303,7 @@ pub(super) fn going(what: &Turning) -> Option<String> {
         Running::Off => "Turning it off…",
         _ => "Resuming it…",
     };
-    Some(format!("{does} · esc to go back: it goes on"))
+    Some(format!("{does} · esc to go back"))
 }
 
 /// A row of the box, `inner` columns wide between its sides.
@@ -295,7 +318,8 @@ fn side(spans: Vec<Span<'static>>, inner: usize) -> Line<'static> {
 
 /// The assistant's row as the list has it, and the box under it.
 pub(super) fn draw(t: &mut Text, app: &App, s: &Screen, what: &Turning, width: usize) {
-    let Some(h) = app.turns(&what.list) else {
+    let pressed = what.pressed.as_deref();
+    let Some(h) = pressed.or_else(|| app.turns(&what.list)) else {
         return;
     };
     let its = app
