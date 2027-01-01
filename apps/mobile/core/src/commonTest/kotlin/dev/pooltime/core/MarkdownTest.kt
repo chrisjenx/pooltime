@@ -129,5 +129,8 @@ class MarkdownTest {
         assertEquals(listOf(Span.Text("~~x")), parseInline("\\~\\~x"))
         assertEquals(listOf(Span.Italic("R&D"), Span.Text(" "), Span.Link("a & b", "https://e.com/?a=1&b=2")), parseInline("*R&amp;D* [a &amp; b](https://e.com/?a=1&amp;b=2)"))
         assertEquals(listOf(MdBlock.Quote(listOf(Span.Text(">50% of users")))), parseMarkdown("> >50% of users"))
+        assertEquals(listOf(MdBlock.Quote(listOf(Span.Text("2027 was fine")))), parseMarkdown("> > 2027 was fine"))
+        assertEquals(listOf(MdBlock.Quote(emptyList())), parseMarkdown(">".repeat(20_000)))
+        assertEquals(listOf(Span.Text("<tag>")), parseInline("\\<tag\\>"))
     }
 }

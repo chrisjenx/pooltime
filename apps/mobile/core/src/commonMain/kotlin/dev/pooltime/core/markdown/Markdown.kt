@@ -31,8 +31,6 @@ private val BULLET = Regex("^(\\s*)[-*+]\\s+(.*)$")
 private val NUMBERED = Regex("^(\\s*)(\\d{1,9})[.)]\\s+(.*)$")
 /** What follows the language (a title, line numbers) isn't shown; with a backtick in it it is code in a line. */
 private val FENCE = Regex("^\\s*(`{3,}|~{3,})\\s*([\\w+#.-]*)[^`]*$")
-/** The marks of a quote and of those in it; "> >50 %" is a quote of ">50 %". */
-private val QUOTES = Regex("^\\s*>(\\s*>(?!\\s*[\\d=]))*")
 private val RULE = Regex("^\\s*([-*_])(\\s*\\1){2,}\\s*$")
 private val TABLE_SEP = Regex("^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)*\\|?\\s*$")
 private val TASK = Regex("^\\[([ xX])]\\s+(.*)$")
@@ -79,7 +77,7 @@ fun parseMarkdown(src: String): List<MdBlock> {
             line.trimStart().startsWith(">") -> {
                 flush()
                 // A quote in a quote is shown as one.
-                out += MdBlock.Quote(parseInline(QUOTES.replace(line, "").trim()))
+                out += MdBlock.Quote(parseInline(quoted(line)))
             }
             line.trimStart().startsWith("|") && line.trimEnd().endsWith("|") -> {
                 flush()
@@ -113,6 +111,17 @@ fun parseMarkdown(src: String): List<MdBlock> {
     }
     flush()
     return out
+}
+
+/** A quote's line without its mark and those of quotes in it; "> >50 %" is a quote of ">50 %". */
+private fun quoted(line: String): String {
+    var at = line.indexOf('>') + 1
+    while (true) {
+        val next = (at until line.length).firstOrNull { !line[it].isWhitespace() } ?: break
+        if (line[next] != '>' || line.getOrNull(next + 1)?.let { it.isDigit() || it == '=' } == true) break
+        at = next + 1
+    }
+    return line.substring(at).trim()
 }
 
 /** How many backticks stand at [at]. */
@@ -178,7 +187,7 @@ fun parseInline(s: String): List<Span> {
     while (i < s.length) {
         val c = s[i]
         when {
-            c == '\\' && i + 1 < s.length && s[i + 1] in "\\`*_[]()#+-.!|~&<" -> { buf.append(s[i + 1]); i += 2; continue }
+            c == '\\' && i + 1 < s.length && s[i + 1] in "\\`*_[]()#+-.!|~&<>" -> { buf.append(s[i + 1]); i += 2; continue }
             c == '`' -> {
                 // As many as open it end it: with two, one may stand in it.
                 val n = ticks(s, i)
