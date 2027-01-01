@@ -725,7 +725,7 @@ pub enum Shown {
     Finished,
     /// What is open at an assistant ([`asks`]): removed once none of that is, wherever its session is.
     Asks,
-    /// What such a session itself waits for, in that alert's place: removed once both are over.
+    /// What such a session itself waits for, or a move of it, in that alert's place: removed once both are over.
     AsksAndWaiting,
     /// A move: removed only with its session.
     Other,
@@ -844,17 +844,22 @@ impl Dispatcher {
     /// Send `notice` to one device and handle the answer.
     pub async fn send(&mut self, auth: &FleetAuth, notice: &Notice, device: &PushToken) -> Outcome {
         // It takes the place of an assistant's alert, so it says too what that said, and goes with it.
-        let alert = (notice.session.as_ref().filter(|_| !notice.clear))
-            .and_then(|id| self.standing.get(id));
+        // Not on a phone that gets no questions.
+        let has_it = !notice.clear && device.wants(Category::NeedsInput);
+        let alert =
+            (notice.session.as_ref().filter(|_| has_it)).and_then(|id| self.standing.get(id));
         let in_place = alert.is_some();
         let both = alert.map(|a| Notice {
             body: format!("{} · {a}", notice.body),
-            // The finished ones go when the owner comes to a view.
-            category: match notice.category {
-                Category::Finished => Category::NeedsInput,
-                c => c,
-            },
-            ..notice.clone()
+            ..match notice.category {
+                // Those go when the owner comes to a view.
+                Category::Finished => Notice {
+                    category: Category::NeedsInput,
+                    event: PushEvent::NeedsInput.as_str().into(),
+                    ..notice.clone()
+                },
+                _ => notice.clone(),
+            }
         });
         let notice = both.as_ref().unwrap_or(notice);
         let outcome = self.fcm.send(&notice.message(device)).await;
@@ -875,11 +880,9 @@ impl Dispatcher {
                 match (&notice.session, notice.clear) {
                     (Some(id), false) if in_place => {
                         let key = (device.token.clone(), id.clone());
-                        let itself = Shown::of(notice) == Shown::Waiting
-                            && ![NEWS, "moved"].contains(&notice.event.as_str());
-                        let kind = match itself {
-                            true => Shown::AsksAndWaiting,
-                            false => Shown::Asks,
+                        let kind = match notice.event == NEWS {
+                            true => Shown::Asks,
+                            false => Shown::AsksAndWaiting,
                         };
                         self.shown.insert(key, kind);
                     }
@@ -955,7 +958,11 @@ impl Dispatcher {
         }
         if t.flag_alone() {
             let key = (token.to_owned(), t.session_id.clone());
-            self.shown.insert(key, Shown::Flag);
+            // In the place of an assistant's alert it goes with that one too.
+            let in_place = self.shown.get(&key) == Some(&Shown::AsksAndWaiting);
+            if !in_place {
+                self.shown.insert(key, Shown::Flag);
+            }
         }
     }
 

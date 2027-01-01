@@ -247,7 +247,8 @@ impl<'a> Look<'a> {
         match self.sessions.get(k.of.as_str()) {
             _ if k.is_listed() => !self.asked.contains(&k.of),
             Some(_) if k.is_board() && self.boards_away.contains(&k.of) => false,
-            Some(w) => !w.all().any(|now| now.is(k)),
+            // On another session's board it is still open.
+            Some(w) => !w.all().chain(&w.covered).any(|now| now.is(k)),
             None => !self.early && !self.away.contains(k.of.as_str()),
         }
     }
@@ -364,10 +365,7 @@ impl Alerts {
         self.add(flags.filter_map(|w| w.flag.clone()));
         // A session that waits with the same words once more waits anew. A question of a list that is open
         // again was told of, and of a session that isn't there nobody knows.
-        let over = |k: &Key| {
-            let there = look.sessions.get(k.of.as_str());
-            there.is_some_and(|w| !w.covered.iter().any(|c| c.is(k))) && look.is_over(k)
-        };
+        let over = |k: &Key| look.sessions.contains_key(k.of.as_str()) && look.is_over(k);
         let gone: Vec<Key> = self.told.iter().filter(|k| over(k)).cloned().collect();
         if !gone.is_empty() {
             self.told.retain(|k| !over(k));

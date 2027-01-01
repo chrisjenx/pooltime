@@ -994,18 +994,28 @@ async fn what_is_away_for_a_moment_is_no_news_when_it_is_back() {
             }
         };
         let alert = (LEAD, "1 question for you");
-        let all = match is_board {
-            true => vec![alert],
-            // That session asks it now.
-            false => vec![alert, (LEAD, "clear")],
-        };
         rig.report(asks.clone());
         rig.all(1).await;
         rig.report(away);
         quiet().await;
         rig.report(asks);
         quiet().await;
-        assert_eq!(rig.sent(), pushes(&all), "board: {is_board}");
+        assert_eq!(rig.sent(), pushes(&[alert]), "board: {is_board}");
+        rig.report(vec![match is_board {
+            true => with(
+                "cards",
+                crate::fleet::proto::SessionBoard {
+                    live: true,
+                    ..Default::default()
+                },
+            ),
+            false => working("cards"),
+        }]);
+        assert_eq!(
+            rig.all(2).await,
+            pushes(&[alert, (LEAD, "clear")]),
+            "board: {is_board}"
+        );
     };
     futures_util::future::join_all([false, true].map(case)).await;
 }
@@ -1065,4 +1075,61 @@ async fn a_late_alert_never_counts_to_none() {
     assert_eq!(rig.sent(), pushes(&[one]));
     rig.elsewhere(at_dialog("cards", "t1"), 0);
     assert_eq!(rig.all(2).await, pushes(&[one, one]));
+}
+
+/// A flag on the session of a stopped assistant goes in the alert's place, and the alert stays when only the
+/// flag is settled.
+#[tokio::test]
+async fn a_settled_flag_of_the_assistant_removes_no_alert() {
+    let rig = Rig::new().await;
+    rig.start(vec![]).await;
+    rig.asks(1, "Build the card like this?");
+    rig.all(1).await;
+    let mut lead = session(LEAD, SessionState::Stopped);
+    lead.status = None;
+    rig.report(vec![lead]);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    rig.state
+        .raise_flag(LEAD, "Start your assistant", false)
+        .unwrap();
+    rig.state.bump();
+    let all = [
+        (LEAD, "1 question for you"),
+        (LEAD, "A session needs you · 1 question for you"),
+        (LEAD, "clear"),
+    ];
+    assert_eq!(rig.all(2).await, pushes(&all[..2]));
+    rig.report(vec![]);
+    rig.state.settle_flag(LEAD).unwrap();
+    rig.state.bump();
+    quiet().await;
+    assert_eq!(rig.sent(), pushes(&all[..2]));
+    rig.answered(1);
+    assert_eq!(rig.all(3).await, pushes(&all));
+}
+
+/// A phone that wants no questions hears of a move as ever.
+#[tokio::test]
+async fn a_phone_without_questions_gets_a_move_as_it_is() {
+    let rig = Rig::new().await;
+    rig.start(vec![]).await;
+    rig.asks(1, "Build the card like this?");
+    rig.all(1).await;
+    let prefs = PushPrefs {
+        needs_input: false,
+        draws: true,
+        ..PushPrefs::default()
+    };
+    register_phone_with(&rig.state.auth, Some(&prefs));
+    let rec = serde_json::from_value(json!({
+        "id": "m1", "session_id": LEAD, "from": "mini-1", "to": "mini-2", "state": "done",
+        "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+    }));
+    moved(&rig.state, &rec.unwrap()).await;
+    let all = rig.fake.messages();
+    let last = &all.last().unwrap()["data"];
+    assert_eq!(
+        (&last["event"], &last["body"]),
+        (&json!("moved"), &json!("A session"))
+    );
 }
