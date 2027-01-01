@@ -158,8 +158,9 @@ EOF
 fi
 if [ "$author_findings" = 1 ]; then
     echo "check-private-info: set up git in this checkout as AGENTS.md says (\"Set up a checkout\");" \
-        "your own address or GitHub's noreply one is fine for a fork. Commits that are refused have to" \
-        "be made again with it, on a new branch." >&2
+        "in a fork your own address is fine. Refused commits: put the branch's whole change into one" \
+        "commit on a new branch from main, with a message of your own (git merge --squash <old branch>," \
+        "then git commit -m)." >&2
 fi
 
 # Produce `path<TAB>line<TAB>text` records for the lines to check.
