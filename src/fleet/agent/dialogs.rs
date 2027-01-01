@@ -179,7 +179,9 @@ pub enum Word {
 #[derive(Default)]
 pub(super) struct Rest {
     since: Option<Instant>,
-    /// Told once that has lasted for [`GONE`].
+    /// A later look found that it has lasted for [`GONE`].
+    lasted: bool,
+    /// Told then.
     over: Arc<Notify>,
 }
 
@@ -187,19 +189,23 @@ impl Rest {
     /// The session's process says `status` now.
     pub(super) fn saw(&mut self, status: Option<SessionStatus>) {
         if status != Some(SessionStatus::Idle) {
-            self.since = None;
+            (self.since, self.lasted) = (None, false);
             return;
         }
-        self.since.get_or_insert_with(Instant::now);
-        if self.rests() {
-            self.over.notify_one();
+        match self.since {
+            None => self.since = Some(Instant::now()),
+            Some(since) if since.elapsed() >= GONE => {
+                self.lasted = true;
+                self.over.notify_one();
+            }
+            Some(_) => {}
         }
     }
 
-    /// Whether the session has done nothing for [`GONE`]. One look doesn't tell: it may be from right before
-    /// the dialog came up.
+    /// Whether the session has done nothing for [`GONE`]. One look doesn't tell, however long ago: it may be
+    /// from right before the dialog came up, and the listings since then may have failed.
     pub(super) fn rests(&self) -> bool {
-        self.since.is_some_and(|since| since.elapsed() >= GONE)
+        self.lasted
     }
 
     pub(super) fn over(&self) -> Arc<Notify> {
@@ -1759,6 +1765,9 @@ pub(super) mod tests {
         }
         look(Some(SessionStatus::Idle));
         assert_eq!(rig.marked().as_deref(), Some("t1"));
+        // However long ago it was, when no listing came since.
+        tokio::time::sleep(GONE + LOOK).await;
+        assert_eq!(rig.marked().as_deref(), Some("t1"));
         // Nor an old listing, or what another session says that went on from this one.
         let s = |sid: &str, status| SessionInfo {
             session_id: sid.into(),
@@ -1776,10 +1785,15 @@ pub(super) mod tests {
         ];
         for _ in 0..2 {
             d.look(&old, &["b".into()], "a");
+            tokio::time::sleep(GONE + LOOK).await;
+        }
+        assert!(d.any(&rig.sid));
+        assert_eq!(rig.marked().as_deref(), Some("t1"));
+        for _ in 0..2 {
             d.look(&other, &[], "a");
             tokio::time::sleep(GONE + LOOK).await;
         }
-        d.look(&old, &["b".into()], "a");
+        assert!(d.any(&rig.sid));
         let mut both = other;
         d.mark(&mut both);
         assert_eq!(both[0].dialog_hook, None);

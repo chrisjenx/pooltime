@@ -218,21 +218,18 @@ async fn claude_code_is_never_idle_at_what_it_asks() {
                 assert!(kill.unwrap().success());
             }
         }
-        let its = || {
-            let all = asked(&file).into_iter();
-            all.filter(|h| h["session_id"] == d.session_id.as_str())
-                .count()
-        };
-        let before = its();
+        let before = asked(&file).len();
         let t = Term::start(&config, &repo, &["attach", &d.job_id]);
-        until("the session to run again", async || {
+        let row = until("the session to run again", async || {
             let rows = cli.list().await.ok()?;
             let its = rows.into_iter().find(|s| s.session_id == d.session_id);
             its.filter(|s| s.status.is_some())
         })
         .await;
         let after = seen(&cli, &d.session_id, LOOK / 2).await;
-        let asks = its() > before;
+        // It may run under another of its ids now.
+        let its = |h: &Value| h["session_id"].as_str().is_some_and(|id| row.is(id));
+        let asks = asked(&file)[before..].iter().any(its);
         println!("{how} and resumed: asks again: {asks}, says {after:?}");
         t.close();
         if asks && after.iter().any(|s| s.contains("Idle")) {
