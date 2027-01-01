@@ -340,6 +340,7 @@ pub(super) fn open_of(spot: &Spot) -> Option<super::Open> {
         Spot::Script(n) | Spot::Wrote(n) | Spot::New(n) => Some(Question(Key::Change(*n))),
         Spot::Request(n) | Spot::Tell(n) | Spot::On(n, _) | Spot::Link(n, _) => Some(Request(*n)),
         Spot::Drop(n) | Spot::DropYes(n) | Spot::DropNo(n) => Some(Request(*n)),
+        Spot::Fine(n) | Spot::Missing(n) => Some(Request(*n)),
         Spot::Decision(n) | Spot::Undo(n) | Spot::UndoYes(n) | Spot::UndoNo(n) => {
             Some(Decision(*n))
         }
@@ -500,7 +501,11 @@ fn bottom(app: &App, page: &Page, width: usize, now: Instant) -> Vec<Line<'stati
     for (left, right) in tiers {
         let left = format!("  {}", left.join(" · "));
         if left.width() + right.width() + 4 <= width {
-            let left = vec![Span::styled(left, grey())];
+            let style = match page.sure {
+                Some(_) => Style::new().fg(Color::White),
+                None => grey(),
+            };
+            let left = vec![Span::styled(left, style)];
             let right = vec![Span::styled(format!("{right} "), grey())];
             return vec![rows::ends(left, right, width)];
         }
@@ -540,6 +545,7 @@ impl Page {
             }
             Spot::On(_, id) | Spot::Session(id) => named(id),
             Spot::Request(n) | Spot::Tell(n) | Spot::Link(n, _) | Spot::Drop(n) => on(*n),
+            Spot::Fine(n) | Spot::Missing(n) => on(*n),
             _ => None,
         }
     }

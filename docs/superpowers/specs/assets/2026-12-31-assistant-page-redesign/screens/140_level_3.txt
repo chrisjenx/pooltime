@@ -1,0 +1,40 @@
+shop assistant › its settings and sessions
+
+ ● It is on   on the machine mini-1 · set up on 1 December
+ ▸ Pause it or turn it off…
+
+ What it may decide by itself ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   Merging          ●●○ ask about some  merges fixes, once all checks are green      you set it on 18 December        4 decisions in 30 days
+ ▾ Releases         ●●○ ask about some  releases fixes, once all checks are green    your yes, yesterday               1 decision in 30 days
+     1 ●○○ ask me          It asks you before every release.
+     2 ●●○ ask about some  It releases fixes once all checks are green, and tells you.
+                           Anything new it still asks you about.
+   ❯ 3 ●●● don't ask       It makes every release once all checks are green, and tells you.
+     ✎ Tell the assistant how to decide here   a rule in your own words
+     It decided here, 3h ago:  Released 2.5: 3 fixes   enter to see it or take it back
+   Visible changes  ●○○ ask me          shows you pictures first, also for a fix     unchanged since the set-up
+   Starting work    ●○○ ask me          what it finds waits for you                  unchanged since the set-up
+   Cleaning up      ●●○ ask about some  removes its own finished sessions            unchanged since the set-up        1 decision in 30 days
+   Spending money   ●○○ ask me          anything beyond your Claude plan             unchanged since the set-up
+   Can't be undone  ●○○ ask me          before it deletes data or the like           unchanged since the set-up
+   Your rules       2   a newer version of a library is a fix · nothing is merged on a Friday evening
+ ▸ You said never to suggest  1   raising Cleaning up to “don't ask”
+   When two of these apply, the stricter one counts.
+
+ How work gets done here ───────────────────────────────────────────────────────────────────── each step, and what shows that it is done ──
+   planned → building → in review → merged → live → you look
+   building         its session says so
+   in review        its session says so
+   merged           GitHub says the pull request is merged
+   live             a script you approved looks at the shop
+   you look         only you: “fine, close it” on the list
+
+ Its sessions ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ▸ 13   9 at work · 3 ask you · 1 idle for 3h
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ a wish, an idea or a question for the assistant
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  enter sets it: from now on it makes every release without asking you              esc changes nothing: Releases stays at “ask about some”

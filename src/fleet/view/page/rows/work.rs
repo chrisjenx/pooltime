@@ -12,10 +12,11 @@ use super::super::super::app::within;
 use super::super::super::model::{age, plain, summary, wrap};
 use super::super::super::news::cut;
 use super::super::super::ui::{grey, GREEN, RED};
-use super::super::{data, Fold, Open, Spot};
+use super::super::{data, press, Fold, Open, Spot};
 use super::decides::fill;
 use super::{
-    bold, ends, fit, green, link_of, on_day, width, Builder, Part, LOW, NARROW, SMALL, WIDE,
+    bold, ends, fit, green, group_name, link_of, on_day, width, Builder, Part, LOW, NARROW, SMALL,
+    WIDE,
 };
 use crate::fleet::list::state::{Parts, State, Stood, Stuck, Why};
 use crate::fleet::list::{By, Group, Request, Source};
@@ -23,6 +24,8 @@ use crate::fleet::list::{By, Group, Request, Source};
 /// The columns before what an opened request says: what it is, in a word or two.
 const LABEL: usize = 13;
 const INSIDE: usize = 5;
+/// In the line for what a finished request lacks.
+const LACKS: &str = "what is missing?";
 /// How long after the last key no request changes its place under the cursor.
 const STEADY: Duration = Duration::from_secs(20);
 
@@ -81,11 +84,20 @@ impl Builder<'_> {
                     State::Unknown => State::Waiting,
                     state => state,
                 };
+                // What they said to be fine stays where it was for a moment.
+                let fine = self.page.words.fine.get(n);
+                let state = match (fine, self.page.stays_in(*n)) {
+                    (Some(f), _) => f.state,
+                    // What they write is still about it as it was.
+                    (None, Some(was)) if !self.waits_for_yes(*n) => was,
+                    _ => state,
+                };
+                let live = fine.map_or_else(|| live_since(&s), |f| f.since);
                 let last = u64::MAX;
                 let order = match state {
                     State::Stuck => s.stuck.as_ref().and_then(|s| s.at).unwrap_or(last),
                     State::Waiting => s.look.unwrap_or(last),
-                    State::Close | State::Finished => last - live_since(&s).unwrap_or(0),
+                    State::Close | State::Finished => last - live.unwrap_or(0),
                     State::Closed => last - r.closed_at.unwrap_or(0),
                     _ => 0,
                 };
@@ -101,7 +113,9 @@ impl Builder<'_> {
             | Spot::Link(..)
             | Spot::Drop(_)
             | Spot::DropYes(_)
-            | Spot::DropNo(_) => true,
+            | Spot::DropNo(_)
+            | Spot::Fine(_)
+            | Spot::Missing(_) => true,
             Spot::Fold(f) => matches!(f, Fold::Queued | Fold::Finished),
             _ => false,
         };
@@ -127,6 +141,15 @@ impl Builder<'_> {
         all.extend(new);
         *pinned = Some(all.clone());
         all
+    }
+
+    fn waits_for_yes(&self, n: u64) -> bool {
+        matches!(self.stood(n).state, Some(State::Close | State::Pass))
+    }
+
+    /// Whether request `n` stands where it was only for what they write there.
+    pub(super) fn only_stays(&self, n: u64) -> bool {
+        self.page.stays_in(n).is_some() && !self.waits_for_yes(n)
     }
 
     pub(super) fn at_state(&self, state: State) -> Vec<u64> {
@@ -215,7 +238,7 @@ impl Builder<'_> {
             Span::raw(" "),
             Span::styled(sign, style),
             Span::raw(" "),
-            Span::styled(name.to_owned(), bold()),
+            Span::styled(name.to_owned(), group_name()),
             Span::styled(format!("  {n}"), grey()),
         ];
         if !more.is_empty() && self.width >= NARROW {
@@ -234,7 +257,7 @@ impl Builder<'_> {
         let open = self.unfolded(Fold::Queued);
         self.begins();
         let mut line = self.sign(&spot, if open { "▾" } else { "▸" }, grey());
-        line.push(Span::styled("queued", self.style(&spot, bold())));
+        line.push(Span::styled("queued", self.style(&spot, group_name())));
         line.push(Span::styled(format!("  {}", its.len()), grey()));
         let found = |n: &&u64| self.read.whole.requests[n].own.is_some();
         let found = its.iter().filter(found).count();
@@ -282,30 +305,57 @@ impl Builder<'_> {
         let r = &self.read.whole.requests[&n];
         let s = self.stood(n);
         let title = plain(&r.title);
-        let style = self.style(&spot, Style::new());
+        let fine = self.page.words.fine.contains_key(&n);
+        let style = match fine {
+            true => grey(),
+            false => self.style(&spot, Style::new()),
+        };
         let lead = self.lead(&spot, 1, 3);
         let (says, right) = self.says_of(n, r, &s);
         if self.width < NARROW {
             let left = vec![lead, Span::styled(title, style)];
             self.push(ends(left, right, self.width), Some(spot.clone()));
-            if matches!(s.state, Some(State::Stuck | State::Close)) {
+            if fine || matches!(s.state, Some(State::Stuck | State::Close)) {
                 // That is what they look for here.
                 let text: String = says.iter().map(|s| s.content.as_ref()).collect();
                 self.text(&text, 5, grey(), Some(spot));
             }
-            return;
+            return self.missing(n);
         }
         let (t, ..) = self.columns();
         let left = vec![lead, Span::styled(cut(&title, t), style)];
         let left = [fill(left, 3 + t + 1), says].concat();
         self.push(ends(left, right, self.width), Some(spot));
+        self.missing(n);
+    }
+
+    /// The line under the row of a finished request in which they say what it lacks.
+    pub(super) fn missing(&mut self, n: u64) {
+        if self.page.missing != Some(n) {
+            return;
+        }
+        let spot = Spot::Tell(n);
+        let style = self.style(&spot, Style::new());
+        let lead = vec![self.lead(&spot, 3, 5), Span::styled("✎ ", style)];
+        let typed = self.page.words.tell.get(&n);
+        self.typed(lead, typed, LACKS, style, spot);
     }
 
     /// What a request's row says after its title, and at its end.
-    fn says_of(&self, n: u64, r: &Request, s: &Stood) -> (Spans, Spans) {
+    pub(super) fn says_of(&self, n: u64, r: &Request, s: &Stood) -> (Spans, Spans) {
         let (wide, narrow) = (self.width >= WIDE, self.width < NARROW);
         let small = |text: String| vec![Span::styled(text, grey())];
         let white = |text: String| vec![Span::raw(text)];
+        if let Some(f) = self.page.words.fine.get(&n) {
+            let (done, rest) = f.says(self.now);
+            let says = vec![Span::styled(done, green()), Span::styled(rest, grey())];
+            return (says, Vec::new());
+        }
+        let its = |s: &&super::super::Said| s.about == Some(n) && s.missing;
+        if let Some(s) = self.page.words.said.iter().find(its) {
+            let text = format!("you wrote: “{}”   on its way", plain(s.text.trim()));
+            return (small(text), Vec::new());
+        }
         match s.state.unwrap_or(State::Unknown) {
             State::Stuck => {
                 let told = s.stuck.as_ref().and_then(|s| s.told_at);
@@ -730,6 +780,11 @@ impl Builder<'_> {
     /// What can be done about an open request.
     fn deeds(&mut self, n: u64) {
         let r = &self.read.whole.requests[&n];
+        let offer = press::offer(self.read, n, &self.stood(n));
+        if let Some(o) = offer.filter(|_| data::stands_by_server(self.read)) {
+            self.deed(Spot::Fine(n), format!("1 {}", o.label()), &o.more());
+            self.deed(Spot::Missing(n), "2 Something is missing…".into(), "");
+        }
         for w in &r.who {
             let Some(s) = data::session(self.app, &w.id) else {
                 continue;
@@ -749,7 +804,10 @@ impl Builder<'_> {
         let style = self.style(&spot, Style::new());
         let lead = vec![self.lead(&spot, 3, 5), Span::styled("✎ ", style)];
         let typed = self.page.words.tell.get(&n);
-        let hint = "Tell the assistant something about this";
+        let hint = match self.page.lacks(n) {
+            true => LACKS,
+            false => "Tell the assistant something about this",
+        };
         self.typed(lead, typed, hint, style, spot);
         if r.closed_at.is_some() {
             return;
@@ -799,7 +857,7 @@ impl Builder<'_> {
 }
 
 /// Since when what was done for a finished request is there.
-pub(super) fn live_since(s: &Stood) -> Option<u64> {
+pub(in super::super) fn live_since(s: &Stood) -> Option<u64> {
     s.live.as_ref().and_then(|l| l.since)
 }
 

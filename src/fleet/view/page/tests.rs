@@ -7,11 +7,13 @@ use ratatui::Terminal;
 use serde_json::{json, Value};
 
 mod asked;
+mod at_once;
 mod behind;
 mod drawn;
 mod jump;
 mod leaves;
 mod levels;
+mod press;
 mod scripts;
 pub(in crate::fleet::view) mod setup;
 pub(in crate::fleet::view) mod shots;
@@ -465,6 +467,10 @@ impl Page_ {
         self.app.lists.page.as_ref().unwrap()
     }
 
+    fn page_mut(&mut self) -> &mut Page {
+        self.app.lists.page.as_mut().unwrap()
+    }
+
     /// The bottom line.
     fn says(&mut self) -> String {
         self.screen().lines().last().unwrap().trim().to_owned()
@@ -563,9 +569,13 @@ fn a_number_and_enter_answer_and_the_next_question_opens() {
     p.quick(KeyCode::Enter);
     p.has("7 to answer");
     p.has("✓ Show the delivery day in the cart like this?  Yes");
-    p.has("goes to cart · ↑ enter to change it");
+    p.has("on its way");
+    // The cursor stays on it, not on a choice of the next one.
+    assert_eq!(p.page().at, Spot::Question(Key::Asked(1)));
+    assert!(p
+        .says()
+        .starts_with("enter changes it, until it is read · ↓ next"));
     p.has("It stands above the button");
-    assert!(p.app.answers_due(p.now, false, false).is_empty());
 
     // Straight after it came up, `enter` was meant for the one before.
     p.quick(KeyCode::Char('1'));
@@ -576,13 +586,15 @@ fn a_number_and_enter_answer_and_the_next_question_opens() {
     // Back to the first: nothing goes, and it is open again.
     p.quick(KeyCode::Esc);
     p.quick(KeyCode::Up);
-    assert!(p.says().starts_with("enter to change your answer"));
+    assert!(p
+        .says()
+        .starts_with("enter changes your answer, until the assistant has read it"));
     p.key(KeyCode::Enter);
     assert!(p.app.lists.held.is_empty());
     p.has("8 to answer");
     p.key(KeyCode::Char('3'));
     p.quick(KeyCode::Enter);
-    let t = p.now + HOLD;
+    let t = p.now;
     let sent = p.app.answers_due(t, false, false);
     assert_eq!(sent.len(), 1);
     assert_eq!((&sent[0].key, sent[0].picked), (&Key::Asked(1), Some(3)));
@@ -601,7 +613,7 @@ fn a_number_and_enter_answer_and_the_next_question_opens() {
     p.come(&now);
     assert!(p.app.lists.held.is_empty());
     p.has("✓ Show the delivery day in the cart like this?  ");
-    p.has("waits for the assistant\n   No, leave it as it is");
+    p.has("sent to the assistant · not read yet\n   No, leave it as it is");
 }
 
 #[test]
@@ -623,7 +635,7 @@ fn an_answer_that_can_not_be_handed_over_is_kept_and_one_that_is_refused_is_open
         Some("enter to answer cart with this")
     );
     p.key(KeyCode::Enter);
-    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    let sent = p.app.answers_due(p.now, false, false).remove(0);
     assert_eq!(sent.words.as_deref(), Some("only on sundays"));
     p.app.answer_sent(&sent, Err(refused(502)), p.now);
     p.has("waits for the server");
@@ -636,30 +648,6 @@ fn an_answer_that_can_not_be_handed_over_is_kept_and_one_that_is_refused_is_open
     p.key(KeyCode::Up);
     p.key(KeyCode::Enter);
     p.has("4 ✎ only on sundays");
-}
-
-/// What can't be undone: red, without a pick, held longer, and nothing opens under a second `enter`.
-#[test]
-fn after_what_can_not_be_undone_enter_changes_it() {
-    let mut p = Page_::open(&day(), (104, 52));
-    p.quick(KeyCode::Esc);
-    for _ in 0..3 {
-        p.quick(KeyCode::Down);
-    }
-    p.key(KeyCode::Enter);
-    p.has("? Delete the 340 test orders from last spring?   can't be undone");
-    p.key(KeyCode::Enter);
-    assert!(p.app.lists.held.is_empty(), "nothing is picked");
-    p.key(KeyCode::Char('1'));
-    p.quick(KeyCode::Enter);
-    assert!(p.page().open.is_none());
-    p.has("❯✓ Delete the 340 test orders from last spring?");
-    p.has("\n   Delete the 340 orders for good\n");
-    p.has("goes in 10s · enter to change it");
-    assert!(p.app.answers_due(p.now + HOLD, false, false).is_empty());
-    p.quick(KeyCode::Enter);
-    assert!(p.app.lists.held.is_empty());
-    assert_eq!(p.page().open_question(), Some(&Key::Asked(4)));
 }
 
 /// Words that only a taken-over list's files say are the owner's are not shown as if they were seen.
@@ -712,12 +700,14 @@ fn typing_on_after_a_number_makes_it_text() {
     assert_eq!(p.page().words.field.text, "23 new wishes");
     assert_eq!(p.page().at, Spot::Pictures(Key::Asked(1)));
     assert!(p.says().starts_with("enter to tell the assistant"));
-    // Esc closes the question, then clears at the second press, and ctrl+y brings it back.
+    // Esc clears at the second press, then closes the question, and ctrl+y brings it back.
+    p.has("esc twice clears");
+    p.quick(KeyCode::Esc);
+    p.has("esc again to clear");
+    p.quick(KeyCode::Esc);
+    assert!(p.page().words.field.is_empty() && p.page().open.is_some());
     p.quick(KeyCode::Esc);
     assert!(p.page().open.is_none());
-    p.quick(KeyCode::Esc);
-    p.quick(KeyCode::Esc);
-    assert!(p.page().words.field.is_empty());
     p.ctrl('y');
     assert_eq!(p.page().words.field.text, "23 new wishes");
     p.ctrl('u');
@@ -739,6 +729,7 @@ fn a_wish_is_there_at_once_and_becomes_what_it_is() {
         text,
         send_id,
         about,
+        missing: false,
     }) = p.key(KeyCode::Enter)
     else {
         panic!("it was not sent");
@@ -1284,17 +1275,22 @@ fn a_list_whose_requests_stand_otherwise_is_read_again_once() {
     assert_eq!(p.app.lists_wanted(p.now), Some(Want::Heads));
 }
 
-/// While a session is open an answer goes by itself; back in time, it can still be changed.
+/// While a session is open an answer that couldn't be handed over is tried again by itself; back before
+/// that, it can still be changed.
 #[test]
-fn an_answer_held_when_a_session_opens_is_held_again_when_it_closes() {
+fn an_answer_that_waits_when_a_session_opens_waits_again_when_it_closes() {
     let mut p = Page_::open(&day(), (104, 52));
     p.key(KeyCode::Char('1'));
     p.quick(KeyCode::Enter);
+    let first = p.app.answers_due(p.now, false, false).remove(0);
+    p.app
+        .answer_sent(&first, Err(anyhow::anyhow!("no route")), p.now);
     let alone = p.app.answers_due(p.now, true, false).remove(0);
     assert_eq!(*alone.go.borrow(), Go::Alone);
     assert!(p.app.answers_due(p.now, false, false).is_empty());
     assert_eq!(*alone.go.borrow(), Go::Stop);
-    p.has("goes to cart");
+    p.has("waits for the server");
+    assert!(p.app.can_change(&Key::Asked(1)));
     let alone = p.app.answers_due(p.now, true, false).remove(0);
     assert!(
         p.app.answers_due(p.now, true, true).is_empty(),
@@ -1358,7 +1354,7 @@ fn a_draft_that_was_given_up_stays_out_of_the_way() {
         p
     };
     let mut p = given_up();
-    let sent = p.app.answers_due(p.now + HOLD, false, false).remove(0);
+    let sent = p.app.answers_due(p.now, false, false).remove(0);
     assert_eq!((sent.picked, sent.words.as_deref()), (Some(3), None));
     p.app.page_sync();
     assert!(p.page().words.field.is_empty());
