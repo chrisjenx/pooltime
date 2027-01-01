@@ -928,6 +928,20 @@ impl App {
         let (filter, mode) = (self.filter(), self.mode);
         let mut all = entries(&self.snap, &filter, mode, collapsed, &hidden, assists);
         let key = GroupKey::State(Group::Assistants);
+        // Folded, the group says how many wait.
+        if matches!(all.first(), Some(Entry::Header(h)) if h.key == key && h.collapsed) {
+            let open = entries(&self.snap, &filter, mode, &HashSet::new(), &hidden, assists);
+            let its = open.iter().skip(1);
+            let its = its.take_while(|e| !matches!(e, Entry::Header(_)));
+            let waits = its.filter(|e| match e {
+                Entry::Session(i) => self.assistant_waits(&self.snap.sessions[*i]),
+                _ => false,
+            });
+            let n = waits.count();
+            if let (Entry::Header(h), 1..) = (&mut all[0], n) {
+                h.inside = format!("{n} waiting");
+            }
+        }
         // Those that wait for their owner come first.
         if matches!(all.first(), Some(Entry::Header(h)) if h.key == key) {
             let end = all[1..].iter().position(|e| matches!(e, Entry::Header(_)));
@@ -959,11 +973,16 @@ impl App {
         all
     }
 
-    /// Whether the assistant `s` waits for its owner. One that is paused waits for nothing but to go on.
-    fn assistant_waits(&self, s: &FleetSession) -> bool {
-        let h = self.list_of(s);
-        let paused = h.is_some_and(|h| h.running == Running::Paused);
-        !paused && (h.is_some_and(|h| h.waits()) || needs_owner(&s.info))
+    /// Whether the assistant `s` waits for its owner, by what its row says. One that is paused waits for
+    /// nothing but to go on, and with its machine offline only what of its list is open can be done.
+    pub(super) fn assistant_waits(&self, s: &FleetSession) -> bool {
+        let Some(h) = self.list_of(s).filter(|h| h.running != Running::Paused) else {
+            return false;
+        };
+        match s.offline_since {
+            Some(_) => h.waits() && !h.is_ready(),
+            None => h.waits() || needs_owner(&s.info),
+        }
     }
 
     /// Every list row the cursor can rest on (headers too), with the section it belongs to.
