@@ -3533,6 +3533,7 @@ project. You answer it there, and the answer goes straight to that session, not 
 - Under a question stands the one message that its session wrote for it, whole, with a bar at its left, and a line that opens the
   pictures and files the two name. A long message shows its start and opens with `Enter` on *Show all of it*. The session's machine picks it from
   all that was said since your last word: notes and reports on the work are left out, and where no message belongs to the question, none is there.
+  Of a message written right before the dialog, Claude Code often keeps only a summary, without its links. Then that stands there, and says so.
 - A permission prompt has the rules of [Allow and Deny from a view](#allow-and-deny-from-a-view): `↓` leads to *Allow once* only after all of the call was in view,
   no number answers it, and what you type on *Deny* goes with it. It goes at once: there is no way back.
 - An answer goes only to the very dialog or prompt you read, once, and into a dialog only if its machine finds the same words there. If the session was
