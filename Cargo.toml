@@ -96,7 +96,9 @@ alacritty_terminal = { version = "0.26", default-features = false }
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+# In one part, pooltime's own code is compiled by one core and takes more memory than GitHub's Macs have.
+# 16 parts take about a third of the time, for a program a quarter bigger.
+codegen-units = 16
 strip = true
 
 # Dev/test builds: line tables only for workspace crates (panics and backtraces keep file:line),
