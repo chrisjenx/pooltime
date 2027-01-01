@@ -264,6 +264,8 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
         if let Some(project) = p.cli.leave_gone_folder(&info.job_id).await? {
             cwd = project;
         }
+        // Opening it starts it.
+        p.cli.before_start(&info.job_id).await?;
         // A move may have begun meanwhile.
         refuse_moving(&[&start.session, &session, &info.session_id, &info.job_id])?;
     }

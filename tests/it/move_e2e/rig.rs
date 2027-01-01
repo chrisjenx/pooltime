@@ -602,6 +602,11 @@ impl Machine {
                 .filter(|k| !v[**k].is_null())
                 .map(|k| format!("{k}: {}", v[*k]))
                 .collect();
+            let flags = v["respawnFlags"].as_array().into_iter().flatten();
+            // Their names alone: a value can be long.
+            let flags: Vec<&str> = flags
+                .filter_map(|f| f.as_str()?.split('=').next())
+                .collect();
             let said = v["resumeSessionId"].as_str().or(v["sessionId"].as_str());
             let said = said.and_then(|s| self.transcript(s));
             let said = said.and_then(|t| std::fs::read_to_string(t).ok());
@@ -618,7 +623,7 @@ impl Machine {
                 .collect();
             let end = said[said.len().saturating_sub(14)..].join("\n");
             let name = e.file_name().to_string_lossy().into_owned();
-            Some(format!("{name}: {}\n{end}", says.join(", ")))
+            Some(format!("{name}: {} {flags:?}\n{end}", says.join(", ")))
         };
         jobs.filter_map(of).collect()
     }
@@ -897,8 +902,17 @@ impl Rig {
                 format!("{:?}: {cut}", r.header("authorization"))
             })
             .collect();
+        let known = self.view.snapshot().await.map(|s| s.sessions);
+        let known: Vec<String> = (known.iter().flatten())
+            .map(|s| {
+                let (i, on) = (&s.info, &s.machine);
+                let (id, state) = (&i.session_id, &i.state);
+                format!("{id} on {on}: {state:?}, read-only {}", i.read_only)
+            })
+            .collect();
+        let known = known.join("\n");
         panic!(
-            "{why}\n--- the model's last requests (newest first)\n{}\n--- the server's moves\n{moves}\n{}{}",
+            "{why}\n--- the sessions as the server knows them\n{known}\n--- the model's last requests (newest first)\n{}\n--- the server's moves\n{moves}\n{}{}",
             asked.join("\n"),
             self.laptop.dump().await,
             self.mini.dump().await

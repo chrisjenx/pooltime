@@ -55,9 +55,9 @@ import dev.pooltime.core.pool.Bar
 import dev.pooltime.core.pool.BurnWeek
 import dev.pooltime.core.pool.Health
 import dev.pooltime.core.pool.PoolSummary
-import dev.pooltime.core.util.nowMs
 import dev.pooltime.core.vm.PoolViewModel
 import dev.pooltime.ui.components.CenteredMessage
+import dev.pooltime.ui.screens.board.rememberNow
 import dev.pooltime.ui.theme.LocalStatusColors
 import org.koin.compose.viewmodel.koinViewModel
 
@@ -67,6 +67,7 @@ import org.koin.compose.viewmodel.koinViewModel
 fun PoolScreen() {
     val vm: PoolViewModel = koinViewModel()
     val ui by vm.ui.collectAsStateWithLifecycle()
+    val now = rememberNow(counting = false)
     LifecycleResumeEffect(vm) {
         vm.refresh()
         onPauseOrDispose { }
@@ -77,7 +78,7 @@ fun PoolScreen() {
                 title = {
                     val sub = when {
                         ui.loading && ui.summary == null -> "loading…"
-                        ui.updatedAt != null -> "updated " + ago(ui.updatedAt!!)
+                        ui.updatedAt != null -> "updated " + ago(ui.updatedAt!!, now)
                         else -> null
                     }
                     BarTitle("Pool", sub)
@@ -226,7 +227,7 @@ private fun UsageBar(b: Bar) {
         // Wraps (the reset time goes under the label) rather than squeezing the label at large fonts.
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(b.label, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(end = Spacing.s))
-            Text("${(b.used * 100).toInt()} %" + (b.reset?.let { " · $it" } ?: ""), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("${percent(b.used)} %" + (b.reset?.let { " · $it" } ?: ""), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Spacer(Modifier.height(4.dp))
         LinearProgressIndicator(
@@ -238,8 +239,11 @@ private fun UsageBar(b: Bar) {
     }
 }
 
-private fun ago(at: Long): String {
-    val s = (nowMs() - at) / 1000
+/** Whole percent of [part], rounded down, but 0.29 is 29. */
+internal fun percent(part: Double): Int = (part * 100 + 1e-6).toInt()
+
+private fun ago(at: Long, now: Long): String {
+    val s = (now - at) / 1000
     return when {
         s < 60 -> "just now"
         s < 3600 -> "${s / 60} min ago"

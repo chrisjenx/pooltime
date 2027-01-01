@@ -387,7 +387,7 @@ private fun MessageRow(
         if (m.role == "user") {
             Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.primaryContainer, modifier = mod.widthIn(max = 330.dp)) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                    if (m.images.isNotEmpty()) Text("${m.images.size} image(s)", style = MaterialTheme.typography.labelMedium)
+                    if (m.images.isNotEmpty()) Text(if (m.images.size == 1) "1 image" else "${m.images.size} images", style = MaterialTheme.typography.labelMedium)
                     Text(text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimaryContainer)
                 }
             }
