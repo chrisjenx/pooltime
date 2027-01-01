@@ -115,9 +115,14 @@ class Said(unittest.TestCase):
                 self.assertLess(top.index("Only this summary of its message is left"), top.index("Both drawn price lists"))
                 self.assertNotIn("The timer test", top)
 
-    def test_a_message_that_was_kept_goes_before_a_summary_that_fits_less(self):
-        q = self.look(owner("raise the prices"), says(PRICES + " Is that right?"), *works(), *update("I ask about the price list now."), asks_in("m9", ASK_PRICES))
-        self.assertEqual([m["text"] for m in look.belonging(q)], [PRICES + " Is that right?"])
+    def test_a_whole_message_goes_before_a_summary_and_is_chosen_as_without_one(self):
+        # The first is just close enough for the last message before a dialog, and only for that.
+        near = "May rye bread cost more from Monday on, as flour went up, and shall I tell people who order by phone or by mail?"
+        for ask in (near, ASK_PRICES, "Is it right?"):
+            for left in ([], update("I ask about bread, rye, flour and Monday now.")):
+                self.s.write("questions.json", [])
+                q = self.look(owner("raise the prices"), says(PRICES), *left, asks_in("m9", ask))
+                self.assertEqual([m["text"] for m in look.belonging(q)], [PRICES], (ask, left))
 
     def test_thinking_and_an_update_before_another_tool_are_not_the_message_before_the_dialog(self):
         for rows_ in ([*update(self.LOST, of="m8"), *works()], update(self.LOST, thinkingDisplay="summarized"), update(self.LOST, isSidechain=True)):
