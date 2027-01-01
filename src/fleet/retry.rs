@@ -24,6 +24,12 @@ pub struct Refused {
 }
 
 impl Refused {
+    /// Whether the fleet server itself said this. A proxy before it gives up on what takes long, and then
+    /// nobody knows whether it was done.
+    pub fn is_an_answer(&self) -> bool {
+        !self.status.is_server_error() || self.message != self.status.to_string()
+    }
+
     /// The answer `resp` gave, with `message` to say about it.
     pub fn of(resp: &reqwest::Response, message: String) -> Refused {
         Refused {

@@ -777,8 +777,8 @@ async fn begin(
     let shown = req.taken_over.as_ref();
     let digest = shown.map(|v| crate::release::sha256_hex(v.to_string().as_bytes()));
     let works = digest.is_some();
-    let emptied = matches!(undo, Undo::Restore { all: true, .. });
     let named = with(state, move |l| {
+        let mut emptied = false;
         let done = l.change(
             &its,
             (&who, "started its assistant"),
@@ -790,6 +790,9 @@ async fn begin(
                 }
                 head.machine = Some(on);
                 list.about.assistant = Some(sid);
+                // Also by an attempt before this one that the server's end cut short.
+                let made = list.about.setup.as_ref().is_some_and(|s| s.made);
+                emptied = made && list.has_nothing();
                 match digest {
                     Some(d) => list
                         .start_on_taken(&view, d, now_ms())
@@ -1020,8 +1023,7 @@ pub(super) async fn drop_unapproved(
             }
         };
         // What was taken over into it since stays.
-        let holds = |w: &Whole| !(w.requests.is_empty() && w.messages.is_empty());
-        if made && !(l.taken_from(&list)?.is_some() && holds(&l.read(&list)?.1)) {
+        if made && !(l.taken_from(&list)?.is_some() && !l.read(&list)?.1.has_nothing()) {
             l.delete(&list)?;
         }
         Ok(Some(session))

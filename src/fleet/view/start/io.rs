@@ -283,10 +283,9 @@ async fn apart<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> 
     rx.await.ok()
 }
 
-/// Whether the fleet server itself said why it didn't start: a proxy before it gives up on a long one.
+/// Whether the fleet server itself said no.
 fn sure(e: &anyhow::Error) -> bool {
-    let own = |r: &retry::Refused| r.message != r.status.to_string();
-    retry::refused(e).is_some_and(|r| !r.status.is_server_error() || own(r))
+    retry::refused(e).is_some_and(retry::Refused::is_an_answer)
 }
 
 /// `gh` with `args` in `dir`: what it printed, or the last line of why not.
