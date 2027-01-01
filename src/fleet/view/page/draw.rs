@@ -340,6 +340,7 @@ pub(super) fn open_of(spot: &Spot) -> Option<super::Open> {
         Spot::Script(n) | Spot::Wrote(n) | Spot::New(n) => Some(Question(Key::Change(*n))),
         Spot::Request(n) | Spot::Tell(n) | Spot::On(n, _) | Spot::Link(n, _) => Some(Request(*n)),
         Spot::Drop(n) | Spot::DropYes(n) | Spot::DropNo(n) => Some(Request(*n)),
+        Spot::Fine(n) | Spot::Missing(n) => Some(Request(*n)),
         Spot::Decision(n) | Spot::Undo(n) | Spot::UndoYes(n) | Spot::UndoNo(n) => {
             Some(Decision(*n))
         }
@@ -487,20 +488,40 @@ fn bottom(app: &App, page: &Page, width: usize, now: Instant) -> Vec<Line<'stati
     let (long, short) = (page.keys_say(app, false), page.keys_say(app, true));
     // In between, only what stands last is shortened: the first says what `enter` does.
     let mut some = long.clone();
-    some.retain(|w| !w.starts_with("→") || long[0] == *w);
+    let arrow = (1..some.len()).find(|i| some[*i].starts_with("→ opens"));
+    arrow.map(|i| some.remove(i));
     if let (true, Some(last), Some(brief)) = (some.len() > 1, some.last_mut(), short.last()) {
         last.clone_from(brief);
     }
+    // Then the one before it too, where `→ or enter` takes more room.
+    let mut less = some.clone();
+    let opens = less.iter().any(|w| w == "→ or enter opens it");
+    if opens && less.len() > 2 && less.len() == short.len() {
+        let i = less.len() - 2;
+        less[i].clone_from(&short[i]);
+    }
+    // Before `→` goes unsaid, it is said without the session's name.
+    let brief = arrow.map(|i| {
+        let mut all = some.clone();
+        all.insert(i, "→ its session".into());
+        (all, esc.1.clone())
+    });
     let fewer = (1..=short.len())
         .rev()
         .map(|n| (short[..n].to_vec(), esc.1.clone()));
-    let tiers = [(long, esc.0), (some, esc.1.clone())]
+    let tiers = [(long, esc.0)]
         .into_iter()
+        .chain(brief)
+        .chain([(some, esc.1.clone()), (less, esc.1.clone())])
         .chain(fewer);
     for (left, right) in tiers {
         let left = format!("  {}", left.join(" · "));
         if left.width() + right.width() + 4 <= width {
-            let left = vec![Span::styled(left, grey())];
+            let style = match page.sure {
+                Some(_) => Style::new().fg(Color::White),
+                None => grey(),
+            };
+            let left = vec![Span::styled(left, style)];
             let right = vec![Span::styled(format!("{right} "), grey())];
             return vec![rows::ends(left, right, width)];
         }
@@ -540,6 +561,7 @@ impl Page {
             }
             Spot::On(_, id) | Spot::Session(id) => named(id),
             Spot::Request(n) | Spot::Tell(n) | Spot::Link(n, _) | Spot::Drop(n) => on(*n),
+            Spot::Fine(n) | Spot::Missing(n) => on(*n),
             _ => None,
         }
     }

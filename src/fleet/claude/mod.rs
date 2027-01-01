@@ -14,6 +14,7 @@ pub mod board;
 pub mod chain;
 pub mod commands;
 pub mod cron;
+pub mod gh_rest;
 pub mod jobfiles;
 pub mod keep;
 pub mod last;

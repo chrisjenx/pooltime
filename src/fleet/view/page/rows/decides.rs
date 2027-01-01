@@ -402,15 +402,13 @@ impl Builder<'_> {
                 let at = c.verdict.as_ref().map_or(self.at, |v| v.at);
                 format!("since {}, on your yes", data::when(at, self.at, None))
             }
-            Some(HeldState::Holding) => {
-                let left = held.map_or(0, |h| h.left(self.now));
-                format!("starts in {left}s, on your yes")
-            }
             Some(HeldState::Waiting) if self.app.can_change(&Key::Change(n)) => {
                 "not yet: the server doesn't answer".into()
             }
             Some(HeldState::Waiting) => "not confirmed yet, tried again".into(),
-            Some(HeldState::Sending | HeldState::Sent(_)) => "your yes is on its way".into(),
+            Some(HeldState::New | HeldState::Sending | HeldState::Sent(_)) => {
+                "your yes is on its way".into()
+            }
         };
         let (to, text, back) = match &c.what {
             What::Level {
@@ -482,7 +480,7 @@ impl Builder<'_> {
             },
             (None, None) => None,
         };
-        let right = held.map_or(Vec::new(), |h| self.on_its_way(h, "", self.on(&spot), key));
+        let right = held.map_or(Vec::new(), |h| self.on_its_way(h, key));
         if let Some(a) = answer {
             let how = (a, Style::new());
             return self.ended(&spot, ("✓", green()), &title, how, right, 43);

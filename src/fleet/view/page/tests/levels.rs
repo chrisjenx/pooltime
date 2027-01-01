@@ -140,7 +140,7 @@ fn a_change_stands_apart_and_never_opens_by_itself() {
 }
 
 #[test]
-fn a_yes_takes_a_press_and_goes_after_ten_seconds() {
+fn a_yes_takes_a_press_and_goes_at_once() {
     let (mut p, _) = proposed((104, 40));
     p.key(KeyCode::Enter);
     p.has("╭─ What it decides: Releases ─");
@@ -156,13 +156,10 @@ fn a_yes_takes_a_press_and_goes_after_ten_seconds() {
     assert!(p.app.lists.held.is_empty());
     p.has("not sent: enter again");
     p.key(KeyCode::Enter);
-    p.has("starts in 10s, on your yes");
+    p.has("your yes is on its way");
     p.hasnt("Changed");
     // A stray `enter` on it takes nothing back.
     p.quick(KeyCode::Enter);
-    p.now += Duration::from_secs(9);
-    assert!(sent(&mut p).is_empty());
-    p.now += Duration::from_secs(1);
     let s = sent(&mut p).remove(0);
     assert_eq!(s.said().unwrap(), crate::fleet::list::levels::Said::Yes);
     assert_eq!(s.shown["what"]["to"], "some");
@@ -211,7 +208,6 @@ fn a_yes_that_may_have_arrived_is_not_taken_back_unseen() {
     p.key(KeyCode::Enter);
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
-    p.now += HOLD_FOR_GOOD;
     let mut s = sent(&mut p).remove(0);
     s.tried = Some(p.now);
     let now = p.now;
@@ -229,8 +225,8 @@ fn no_and_own_words_go_as_they_are() {
         p.key(KeyCode::Enter);
         p.key(KeyCode::Char(n));
         p.key(KeyCode::Enter);
-        p.has("enter to change it");
-        p.now += HOLD;
+        p.has("on its way");
+        assert!(p.says().starts_with("enter changes your answer"));
         assert_eq!(sent(&mut p).remove(0).said().unwrap(), said);
     }
     let (mut p, _) = proposed((104, 40));
@@ -238,7 +234,6 @@ fn no_and_own_words_go_as_they_are() {
     p.key(KeyCode::Char('4'));
     p.write("only on workdays");
     p.key(KeyCode::Enter);
-    p.now += HOLD;
     let s = sent(&mut p).remove(0);
     assert_eq!(
         (s.said().unwrap(), s.words.as_deref()),

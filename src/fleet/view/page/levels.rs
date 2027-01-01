@@ -73,12 +73,6 @@ impl Held {
     pub(super) fn is_yes(&self) -> bool {
         matches!(self.key, Key::Change(_)) && self.picked == Some(1)
     }
-
-    /// The seconds until it goes.
-    pub(super) fn left(&self, now: Instant) -> u128 {
-        let left = self.due.saturating_duration_since(now);
-        left.as_millis().div_ceil(1000)
-    }
 }
 
 impl Send {
@@ -194,7 +188,7 @@ impl Page {
                 Spot::Question(k.clone())
             }
             Spot::DropYes(n) if self.dropping == Some(*n) => Spot::DropNo(*n),
-            Spot::DropYes(n) => Spot::Request(*n),
+            Spot::DropYes(n) | Spot::Fine(n) => Spot::Request(*n),
             Spot::Back(n) => Spot::Question(Key::Change(*n)),
             Spot::Level(a, _) => Spot::Area(*a),
             Spot::UndoYes(n) if self.undoing == Some(*n) => Spot::UndoNo(*n),
@@ -256,7 +250,7 @@ impl Page {
             return;
         };
         self.open = b.open;
-        self.undoing = None;
+        (self.undoing, self.sure) = (None, None);
         self.at = match self.still(b.at) {
             // Nothing is answered by an `enter` that was meant for the other page, and what it asked before
             // it does something isn't asked any more.
@@ -264,6 +258,7 @@ impl Page {
             Spot::DropYes(n) | Spot::DropNo(n) => Spot::Drop(n),
             Spot::UndoYes(n) | Spot::UndoNo(n) | Spot::Again(n, _) => Spot::Decision(n),
             Spot::Back(n) => Spot::Question(Key::Change(n)),
+            Spot::Fine(n) | Spot::Missing(n) => Spot::Request(n),
             at => at,
         };
         self.view.top.set(b.top);
@@ -455,7 +450,7 @@ impl App {
             let p = self.page();
             return p.note("not sent: it changed just now, look again", now);
         }
-        self.hold(key.clone(), shown, picked, words, yes, now);
+        self.hold(key.clone(), shown, picked, words, now);
         self.close_answered(&key, false, now);
     }
 

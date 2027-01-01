@@ -979,17 +979,22 @@ impl Client {
         Ok(got.await?["rev"].as_u64().unwrap_or(0))
     }
 
-    /// Say something to the assistant of list `id`, about request `about`.
+    /// Say something to the assistant of list `id`, about request `about`; `missing`: what it lacks, though
+    /// it is finished.
     pub async fn list_say(
         &self,
         id: &str,
         text: &str,
         send_id: &str,
         about: Option<u64>,
+        missing: bool,
     ) -> anyhow::Result<u64> {
         let mut body = json!({ "text": text, "send_id": send_id });
         if let Some(r) = about {
             body["about"] = json!(format!("R{r}"));
+        }
+        if missing {
+            body["missing"] = json!(true);
         }
         self.list_change(id, "messages", body).await
     }

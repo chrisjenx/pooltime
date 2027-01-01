@@ -17,6 +17,7 @@ until you run one of them.
 | `pooltime view` | wherever you work | a terminal screen that copies Claude Code's `claude agents` view, with every machine's sessions in it |
 | `pooltime fleet` | wherever you joined as an admin view | manages the fleet: `onboard` sets up a machine over SSH, `update` updates every machine, `move` and `respawn` act on sessions |
 | `pooltime ssh` | any fleet machine | a shell, a command, `scp` or `rsync` on another fleet machine, through the fleet server |
+| `pooltime checks` | any machine with `gh` signed in | waits for a pull request's checks, next to free for [GitHub's hourly limits](#githubs-hourly-limits) |
 | `pooltime assistant` | a repository's folder | sets up an assistant for that repository, or opens its page |
 
 One machine can be server, agent and view at once.
@@ -3604,6 +3605,11 @@ The first that fits counts:
 - `ask` is a step of yours in the middle of the work where nobody asked you, or said where to look.
 - **You are asked once.** After your press, or your word on what is missing, the assistant can't ask about that request until it knows of it, and there is no second question about a step
   while one is open or your answer to it unread. What you say is missing also settles an open question about that step.
+- **Nor does a session ask beside the list.** The assistant can say that its question stands for what a session waits with at that moment: what it asks in its text, or the flag it raised
+  (*Needs you: …*). That one need then shows nowhere else, nor once you answered the question, also when the request is closed or the assistant paused. The session has to be one of the
+  assistant's project, or one that it started or had on a request. The need shows again when the question is taken back, or the assistant is stopped or offline for 10 minutes. Whatever the
+  session needs after that shows, the same flag raised again after your answer too, and dialogs and permission prompts always do.
+  One gap: where a session goes on and asks again in exactly the same words while the server can't see it (its machine is offline, the server restarts, or within a few seconds), that counts as the first question.
 
 ### The page of a list
 
@@ -3626,21 +3632,29 @@ The server [works out how each request stands](#the-state-of-a-request). With on
 | `↑`/`↓`, `PgUp`/`PgDn` | move by one, by a page |
 | `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups, as in the session list: to the first row under the next heading, or the next line that unfolds or leads on, such as *It is on*. `↑` goes to the start of its own group first, and at either end it stays |
 | a number, then `Enter` | answers the open question. `Enter` alone never does, nor within 1.5 seconds after the question came up |
+| `Enter` once more | only for what can't be undone: the first asks, under the answer too, the second sends. Any other key takes the first back, and an `Enter` held down is no second one |
 | the last number | answers in your own words |
+| `1` on what is finished | *fine, close it*: it is closed at once, with its parts. On *fine to go on?* only your step passes, and it goes on. `Enter` on the row takes it back. Words that begin so close nothing: type on within a second, and `1. fix the cart` is text. An `Enter` within 1.5 seconds after the `1` takes nothing back |
+| `2` there | something is missing: write what, and `Enter` tells the assistant |
 | type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |
-| `→` on an empty field | opens the session of that row |
+| `→` on an empty field | on a closed question or request opens it, as `Enter` does; once that is open, the next `→` goes into its session, if it has one. Held down it only opens. On what you answered or closed there is nothing to open: it goes into the session at once, and takes nothing back |
 | `Ctrl+F` | finds, also in what is done |
 | `Ctrl+X` | opens [the assistant's own page](#the-assistants-own-page): what it may decide, how work gets done, its sessions, pause or turn off |
 | `Ctrl+P` | opens the open question [in your browser](#answering-in-the-browser), to answer it there |
-| `Esc` | closes what is open, then clears typed text (twice), then goes back to the sessions |
+| `Esc` | clears typed text (twice), then closes what is open, then goes back to the sessions |
 | `←` with nothing typed where the cursor is | one step back, as `Esc`: closes what is open, then goes back to the sessions. In text it moves the cursor |
 
-An answer goes out after 5 seconds, 10 for what can't be undone; until then, and until the assistant has read it, `Enter` on it opens it again. Its row says that it waits for the assistant and since when,
-and leaves by itself 5 seconds after that has read it. A wish or question that you typed stands in a line over the field until the assistant has sorted it: then it is under *Work*, or is answered under *Since you were here*. A question that ended without
+An answer goes out at once. The next question opens, and the cursor stays on your answer: until the assistant has read it, `Enter` there opens it again to change it. An answer that can't be undone stays as it is.
+Its row says *not read yet* and since when, then that it was read, and leaves by itself 5 seconds later. Was it read before your change got there, the page says so and puts your words into the field. A wish or question that you typed stands in a line over the field until the assistant has sorted it: then it is under *Work*, or is answered under *Since you were here*. A question that ended without
 you keeps its row, with the reason, until you leave the page. A click within 1.5 seconds after a row left does nothing. Leaving the page
-doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. An answer still held then goes at once. While the fleet server can't be reached it is tried again
+doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. While the fleet server can't be reached it is tried again
 every few seconds as long as the view runs. Pictures of a question that waits open [with it in your browser](#answering-in-the-browser), where you can answer it too; those of one that is done open as one page from a private temporary folder. Nothing a session
 wrote runs in either, and neither loads anything from the web.
+
+**What is finished** stands under *Finished: fine to close?*, with since when it is there and where you find it. A row you closed with `1` says *closing…* until the fleet server has it, then *closed just now*, and isn't counted any more. It leaves after 8 seconds, or, while the
+cursor is on it, after a minute: until then, and until you leave the page, `Enter` takes it back, unless the assistant knows already. While the server doesn't answer, the row says so and it is tried again, also after you left the page, as long as the view runs. After `2` the request goes back under *Work* with your words; while you write them its row stays, also when the assistant asks about it meanwhile. For 1.5 seconds after a row left or changed by itself, a number does nothing: it was for what stood there. An opened request has both as lines.
+A step of yours with more after it is a question, *fine to go on?*, and says where to look and what comes then. Where the assistant first has to read what you said last, there is no `1` yet. Closing needs a fleet server that
+[works out the states](#the-state-of-a-request).
 
 **What other sessions wait for** stands among the questions: each dialog and each permission prompt of a session on the list's
 project. You answer it there, and the answer goes straight to that session, not to the assistant.
@@ -3657,14 +3671,14 @@ project. You answer it there, and the answer goes straight to that session, not 
 - An answer goes only to the very dialog or prompt you read, once, and into a dialog only if its machine finds the same words there. If the session was
   answered elsewhere first, the row says so and yours is not used.
 - What the page can't show whole, such as an option with a preview, or what the session's machine takes no answer for, says that you
-  can't pick it there: `→` opens the session. What is hidden because it looks like a password or key says so (`•••`).
+  can't pick it there: once the question is open, `→` goes into the session. What is hidden because it looks like a password or key says so (`•••`).
 
 **The chat** has a row of pooltime's on top: the project, how many questions wait for you, and the way back, which a click on the row
 is too, if the session takes the mouse. The session gets a window that is one row lower.
 
 **When the assistant proposes to decide more by itself**, or a new rule, that is a question like the others: *May it decide more by itself?* It never opens
 by itself. Opened, it is in a frame: what it does today, what from now on, and why, with answers of yours and what would have happened instead (that last is the assistant's word, as is all after *It says*). A number and `Enter` answer it;
-in a small window a yes counts only once all of it was in view. A yes goes out after 10 seconds. The frame then says what holds and since when, and *Take it back*
+in a small window a yes counts only once all of it was in view. A yes goes out at once. The frame then says what holds and since when, and *Take it back*
 undoes it, until you leave the page.
 
 **When it proposes a script** that tells whether a stage is done, or other stages, that is a question there too. The frame of a script says that it would run by itself, why, what it does,
@@ -4347,7 +4361,7 @@ hand:
 
 | Tier | Test | Idle limit |
 |------|------|------------|
-| merged | HEAD is in the remote default branch, or a merged pull request's head commit is exactly HEAD (a squash merge leaves no ancestry; `gh pr list --head <branch> --state merged`, the SHA not the branch name, which may be reused) | `worktree_idle_hours` (24) |
+| merged | HEAD is in the remote default branch, or a merged pull request's head commit is exactly HEAD (a squash merge leaves no ancestry; asked of GitHub with `gh`, the SHA not the branch name, which may be reused) | `worktree_idle_hours` (24) |
 | upstream gone | its branch's upstream was deleted and nothing is unpushed | `worktree_idle_hours` |
 | on a remote | HEAD is on some remote branch, not merged (an open pull request) | `on_remote_days` (30) |
 | subagent | a folder named `agent-<17 hex>` (a Claude Code subagent's), never pushed | `subagent_days` (2) |
@@ -5376,6 +5390,24 @@ pooltime agent credentials adopt --auto off   # stop (what was published stays: 
   be read is skipped, never taken as signed out): `pooltime server secret rm GH_TOKEN` does, and
   the laptop doesn't publish that same value again. A new sign-in there (a different token) is
   published as usual.
+
+### GitHub's hourly limits
+
+All sessions on all machines use one GitHub account, and with it its limits: 5,000 points an hour for GraphQL (`gh pr checks`
+takes two, `gh pr view` and `gh pr list` one or two), 5,000 calls an hour for REST, and 100 event subscriptions at a time.
+pooltime spends little of them:
+
+- **The agents' own lookups** (each session's pull requests, every other minute, and merged branches for the
+  [cleanup](#safe-worktree-auto-clean)) read REST with "only if it changed"; GitHub doesn't count an answer of "not modified".
+- **Waiting for checks:** `pooltime checks <PR URL>` (or `OWNER/REPO@REF`, for a branch, tag or commit) looks every 30 seconds in
+  the same way, and asks `gh pr checks` once something failed or all are done. It prints that answer, and exits with 0 (none failed, or the pull request was merged), 1
+  (one failed, none started within 10 minutes, the pull request was closed, or GitHub gave no answer) or 8 (still running after `--timeout` minutes, 300 by
+  default). The fleet rule tells every session to wait with it.
+- **Event subscriptions:** `gh event listen` leaves its own behind for a day. While 50 or more are taken, the agents delete those
+  of pull requests that are merged or closed, also one that is still listened to, every half hour (not with `[cleanup] gh = false`, nor with the cleanup off).
+
+GitHub answers from two counters per limit, each with its own reset time, and may refuse when one is full. `gh api rate_limit` can
+show the other one: go by the `x-ratelimit-used` header of a real request (`gh api -i …`).
 
 ### MCP servers that sign in (OAuth)
 
