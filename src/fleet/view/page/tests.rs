@@ -7,6 +7,7 @@ use ratatui::Terminal;
 use serde_json::{json, Value};
 
 mod asked;
+mod jump;
 mod leaves;
 mod levels;
 mod scripts;
