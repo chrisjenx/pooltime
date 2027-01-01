@@ -460,12 +460,10 @@ async fn e2e_a_shutdown_and_a_second_power_cut() {
     rig.laptop.start();
     all_through(&rig, &[&turn, &ask, &work, &done]).await;
     for sid in [&turn, &ask, &work] {
-        assert_eq!(
-            after(&rig.laptop, sid).unwrap().step,
-            Step::Resumed,
-            "{:?}",
-            after(&rig.laptop, sid)
-        );
+        let r = after(&rig.laptop, sid).unwrap();
+        if r.step != Step::Resumed {
+            rig.fail(&format!("it does not go on: {r:?}")).await;
+        }
     }
     assert_eq!(after(&rig.laptop, &done).unwrap().step, Step::Left);
     rig.wait("the question to be asked again", SESSION_WAIT, async |r| {

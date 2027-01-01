@@ -438,7 +438,7 @@ impl Machine {
     }
 
     /// The processes that run with this profile as their `CLAUDE_CONFIG_DIR`, and all under them.
-    fn processes(&self) -> Vec<i32> {
+    pub fn processes(&self) -> Vec<i32> {
         let mark = format!("CLAUDE_CONFIG_DIR={}", self.config.display());
         // `(pid, parent, whether it has the mark)`.
         let all: Vec<(i32, i32, bool)> = if cfg!(target_os = "macos") {
@@ -553,12 +553,48 @@ impl Machine {
             Err(e) => format!("(not listed: {e})"),
         };
         format!(
-            "--- {name}: claude agents\n{agents}\n--- {name}: move records\n{records}\n--- {name}: \
+            "--- {name}: claude agents\n{agents}\n--- {name}: its sessions\n{jobs}\n--- {name}: \
+             move records\n{records}\n--- {name}: Claude Code's service\n{service}\n--- {name}: \
              agent log (last 200 lines)\n{log}\n",
             name = self.name,
+            jobs = self.jobs().join("\n"),
             records = records.join("\n"),
+            service = tail(&self.config.join("daemon.log"), 60),
             log = tail(&self.log, 200),
         )
+    }
+
+    /// What Claude Code's file says of each job, and how its conversation ends.
+    fn jobs(&self) -> Vec<String> {
+        let jobs = std::fs::read_dir(self.config.join("jobs"));
+        let jobs = jobs.into_iter().flatten().flatten();
+        let of = |e: std::fs::DirEntry| {
+            let file = std::fs::read_to_string(e.path().join("state.json")).ok()?;
+            let v: Value = serde_json::from_str(&file).ok()?;
+            let keys = ["state", "tempo", "needs", "inFlight", "fan", "queuedPrompt"];
+            let says: Vec<String> = (keys.iter())
+                .filter(|k| !v[**k].is_null())
+                .map(|k| format!("{k}: {}", v[*k]))
+                .collect();
+            let said = v["resumeSessionId"].as_str().or(v["sessionId"].as_str());
+            let said = said.and_then(|s| self.transcript(s));
+            let said = said.and_then(|t| std::fs::read_to_string(t).ok());
+            let said: Vec<String> = rows(said.as_deref().unwrap_or_default())
+                .filter(|r| r["timestamp"].is_string())
+                .map(|r| {
+                    let text = match &r["type"] {
+                        t if t == "attachment" => r["attachment"].to_string(),
+                        _ => format!("{}{}{}", r["operation"], r["content"], r["message"]),
+                    };
+                    let cut: String = text.chars().take(300).collect();
+                    format!("  {} {} {cut}", r["timestamp"], r["type"])
+                })
+                .collect();
+            let end = said[said.len().saturating_sub(14)..].join("\n");
+            let name = e.file_name().to_string_lossy().into_owned();
+            Some(format!("{name}: {}\n{end}", says.join(", ")))
+        };
+        jobs.filter_map(of).collect()
     }
 }
 
