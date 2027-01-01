@@ -94,8 +94,8 @@ impl Steps {
         (self.all.iter().enumerate())
             .filter(move |(i, s)| {
                 let n = s.page.now();
-                let open = n.is == Is::Open && n.said.is_none();
-                open && !s.skipped && *i != self.at && all.iter().any(|w| w.key == s.key)
+                let open = n.unanswered() && n.said.is_none();
+                open && !s.skipped && *i != self.at && s.waits_in(&n, all).is_some()
             })
             .map(|(i, _)| i)
     }
@@ -136,14 +136,42 @@ impl Steps {
             .collect();
         let theirs = all.iter().filter(|w| w.of.is_none()).map(|w| &w.title);
         let found = (self.only.iter()).filter(|(k, _)| stands(&Some(k.clone())).is_some());
-        let only: Vec<&String> = theirs.chain(found.map(|(_, t)| t)).collect();
+        // One that was shown, left, and takes no answer here any more.
+        let shut = (self.all.iter().enumerate()).filter_map(|(i, s)| {
+            let n = s.page.now();
+            let left = i != self.at || self.end;
+            let shut = left && !s.skipped && matches!(n.is, Is::OnlyThere(_));
+            shut.then(|| s.waits_in(&n, all))
+                .flatten()
+                .map(|w| &w.title)
+        });
+        let only: Vec<&String> = theirs.chain(found.map(|(_, t)| t)).chain(shut).collect();
         let more = self.left(all).count() + self.unanswered(all).count();
         json!({"more": more, "lines": self.lines(), "end": self.end,
             "skipped": skipped, "only": only})
     }
 }
 
+impl Step {
+    /// What of `all` this is, by the id that its dialog goes by now too.
+    fn waits_in<'a>(&self, n: &Now, all: &'a [Waiting]) -> Option<&'a Waiting> {
+        let is =
+            n.it.as_ref()
+                .and_then(question::Loaded::key)
+                .map(|(_, k)| k);
+        let its = |w: &&Waiting| w.key.is_some() && (w.key == self.key || w.key == is);
+        all.iter().find(its)
+    }
+}
+
 impl Now {
+    /// Nothing answers it: not from here, nor from anywhere else.
+    fn unanswered(&self) -> bool {
+        let there = self.here.is_some() && self.takes_here();
+        let had = self.it.as_ref().is_some_and(|i| i.ask.answer.is_some());
+        self.is == Is::Open && (self.said.is_none() || self.failed) && !there && !had
+    }
+
     /// How the answer that was given from here stands, for the line on a later question: its word, whether it
     /// can be taken back, and changed.
     fn line(&self) -> Option<(&'static str, bool, bool)> {
@@ -294,7 +322,7 @@ impl Pages {
                 let n = s.all[step].page.now();
                 let open = matches!(n.is, Is::Open | Is::OnlyThere(_));
                 // Open and unanswered, it is left only by skipping it.
-                let unanswered = n.is == Is::Open && (n.said.is_none() || n.failed);
+                let unanswered = n.unanswered();
                 drop(n);
                 if if skip { !open } else { unanswered } {
                     return;

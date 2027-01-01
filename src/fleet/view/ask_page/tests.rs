@@ -1893,3 +1893,52 @@ async fn an_earlier_answer_that_may_have_arrived_keeps_its_line() {
     let v = t.now().await;
     assert_eq!(v["stack"]["lines"][0]["state"], "unsure", "{v}");
 }
+
+/// Answered elsewhere while it is on the screen, also where that answer can still be changed: they go on.
+#[tokio::test]
+async fn next_question_goes_on_from_one_that_was_answered_elsewhere() {
+    // On the phone, say.
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    t.now().await;
+    f.list.lock().unwrap()["questions"]["Q7"]["answer"] =
+        json!({"picked": 1, "at": 2, "source": "pressed"});
+    t.later();
+    let v = t.now().await;
+    assert_eq!(v["ask"]["answer"]["text"], "Yes", "{v}");
+    assert_eq!(asked(&t.next().await), "Which colour?");
+    // Left like that, it is not brought back.
+    t.yes().await;
+    assert_eq!(asked(&t.next().await), "Send it Friday?");
+
+    // In the view.
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    t.now().await;
+    t.pages.here(|| {
+        vec![Here {
+            list: Some("l1".into()),
+            key: super::super::page::Key::Asked(7),
+            said: "No".into(),
+            arrived: true,
+        }]
+    });
+    assert_eq!(t.now().await["state"], "there");
+    assert_eq!(asked(&t.next().await), "Which colour?");
+}
+
+/// Left, and one that the page can't answer by now: it is named at the end.
+#[tokio::test]
+async fn a_left_one_that_takes_no_answer_any_more_is_named_at_the_end() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    t.yes().await;
+    t.next().await;
+    t.move_on("go", json!({"to": 0})).await;
+    f.list.lock().unwrap()["questions"]["Q8"]["for_good"] = json!(true);
+    t.move_on("go", json!({"to": 1})).await;
+    t.later();
+    assert_eq!(t.now().await["state"], "terminal");
+    let v = t.move_on("go", json!({"to": 0})).await;
+    assert_eq!(v["stack"]["only"], json!(["Which colour?"]), "{v}");
+}
