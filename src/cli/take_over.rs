@@ -353,6 +353,18 @@ pub async fn run(client: &Client, args: TakeOverArgs) -> anyhow::Result<i32> {
         "Done: list {}. Its assistant is as it was: this switches nothing on.",
         line(id, 40)
     );
+    // The page of a list whose assistant was switched off opens another way.
+    let off = client
+        .list(id)
+        .await
+        .is_ok_and(|l| l["about"]["running"] == "off");
+    if files.project.contains('/') && !off {
+        println!(
+            "To answer what it proposes, run `pooltime assistant --profile {}` in a folder of {}: it opens the list's page.",
+            line(&files.profile, 100),
+            line(&files.project, 200)
+        );
+    }
     if !a.plan.left.is_empty() {
         println!("What was left out, and why, stands above.");
     }

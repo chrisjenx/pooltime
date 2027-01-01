@@ -1390,6 +1390,10 @@ impl Work<'_> {
             let Some(name) = named.filter(|c| Fact::of(c).is_none()) else {
                 continue;
             };
+            // No check passes any other, so there is nothing to run again for.
+            if !matches!(s.group.as_str(), "moving" | "done") {
+                continue;
+            }
             let stage = line(&s.name, MAX_TITLE);
             match self.script(name, &stage) {
                 Ok(true) => {}
@@ -1501,9 +1505,13 @@ impl Work<'_> {
             let named = s.check.split_whitespace().next();
             let can = matches!(group, Group::Moving | Group::Done);
             let check = named.filter(|c| can && Fact::of(c).is_some());
-            if let (Some(c), None) = (named.filter(|c| !can || Fact::of(c).is_some()), check) {
+            if let Some(c) = named.filter(|_| !can) {
+                let passes = match group {
+                    Group::Yours => "only your yes passes it",
+                    _ => "it passes once somebody is on it",
+                };
                 self.plan.know.push(format!(
-                    "The stage {:?} is proposed without its check {:?}: a session's word passes it",
+                    "The stage {:?} is proposed without its check {:?}: {passes}",
                     line(&s.name, MAX_TITLE),
                     line(c, MAX_TITLE)
                 ));

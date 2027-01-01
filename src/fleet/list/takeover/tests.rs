@@ -267,6 +267,32 @@ fn the_scripts_follow_the_owners_yes_to_the_stages() {
     assert_eq!(rig.l, was);
 }
 
+/// Only the owner passes a stage of theirs, so its script is left out and not promised for later.
+#[test]
+fn a_script_for_the_owners_own_stage_is_not_taken() {
+    let mut f = shop();
+    let look = f.stages.iter_mut().find(|s| s.group == "yours").unwrap();
+    look.check = "site-live".into();
+    f.stages
+        .retain(|s| s.group == "yours" || s.check != "site-live");
+    let mut rig = Rig::new();
+    let plan = rig.run(&f);
+    has(
+        &plan.know,
+        "without its check \"site-live\": only your yes passes it",
+    );
+    let again = |p: &Plan| {
+        p.know
+            .iter()
+            .any(|l| l.contains("come without \"site-live"))
+    };
+    assert!(!again(&plan), "{:?}", plan.know);
+    rig.answer("stages", Said::Yes);
+    let plan = rig.run(&f);
+    assert!(!again(&plan), "{:?}", plan.know);
+    assert!(!plan.proposes.iter().any(|l| l.contains("site-live")));
+}
+
 /// Nothing that came from the files is good for what takes the owner's own words or answers.
 #[test]
 fn imported_words_and_answers_allow_nothing() {
