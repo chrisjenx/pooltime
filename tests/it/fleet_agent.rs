@@ -187,7 +187,8 @@ impl View {
 /// - `--bg` (a dispatch): lists `agents-after.json` (and writes the new job's state when
 ///   `write-state` exists); `--bg --resume <sid> --name=<n>`: after `resume-delay` seconds when
 ///   that file exists, writes the job's (the id's first eight characters) `state.json` with
-///   this folder, and lists it running;
+///   this folder, lists it running, and has it read its message: the first line goes into its
+///   conversation, where it has one (at the end of this second: `date` may know no smaller part);
 /// - `stop` / `respawn` / `rm`: list `agents-stopped.json` / `agents-idle.json` /
 ///   `agents-removed.json` when there is one; `respawn` also appends `answer` to the transcript
 ///   named in `transcript`, and `rm` removes the job's folder.
@@ -204,6 +205,13 @@ case "$1" in
       mkdir -p "$FAKE_DIR/config/jobs/$job"
       printf '{"sessionId":"%s","name":"%s","state":"working","cwd":"%s"}' "$3" "$name" "$PWD" > "$FAKE_DIR/config/jobs/$job/state.json"
       printf '[{"id":"%s","sessionId":"%s","name":"%s","cwd":"%s","kind":"background","state":"working","pid":4343,"status":"busy"}]' "$job" "$3" "$name" "$PWD" > "$FAKE_DIR/agents.json"
+      for said in "$@"; do :; done
+      said=$(printf '%s\n' "$said" | head -n 1 | sed 's/[\\"]/\\&/g')
+      for t in "$FAKE_DIR"/config/projects/*/"$3.jsonl"; do
+        if [ -f "$t" ]; then
+          printf '{"type":"user","uuid":"said","sessionId":"%s","timestamp":"%s","message":{"role":"user","content":"%s"}}\n' "$3" "$(date -u +%Y-%m-%dT%H:%M:%S.999Z)" "$said" >> "$t"
+        fi
+      done
       printf 'backgrounded · %s · placed\n' "$job"
       exit 0
     fi
