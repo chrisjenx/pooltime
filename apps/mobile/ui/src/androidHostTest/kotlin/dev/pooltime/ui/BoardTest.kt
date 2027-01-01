@@ -152,7 +152,7 @@ class BoardTest {
 
     @After
     fun tearDown() {
-        koin.close()
+        rule.endApp(koin)
         AppForeground.set(false)
     }
 

@@ -168,7 +168,7 @@ class PromptTest {
 
     @After
     fun tearDown() {
-        koin.close()
+        rule.endApp(koin)
         AppForeground.set(false)
     }
 

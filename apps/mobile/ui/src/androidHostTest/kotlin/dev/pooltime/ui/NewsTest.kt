@@ -153,7 +153,7 @@ class NewsTest {
 
     @After
     fun tearDown() {
-        koin.close()
+        rule.endApp(koin)
         AppForeground.set(false)
     }
 

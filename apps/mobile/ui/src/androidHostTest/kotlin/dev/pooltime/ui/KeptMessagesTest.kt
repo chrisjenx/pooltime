@@ -85,7 +85,7 @@ class KeptMessagesTest {
 
     @After
     fun tearDown() {
-        app?.close()
+        rule.endApp(app)
     }
 
     private fun kept(text: String, d: Delivery, id: String = text, answer: Boolean = false, count: Int = 1) =

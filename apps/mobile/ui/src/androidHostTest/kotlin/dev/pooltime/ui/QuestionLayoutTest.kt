@@ -132,7 +132,7 @@ class QuestionLayoutTest {
     @After
     fun tearDown() {
         stillBy = TimeSource.Monotonic
-        koin.close()
+        rule.endApp(koin)
         AppForeground.set(false)
     }
 

@@ -156,7 +156,7 @@ class NeedsYouTest {
     /** The core module is one object for every test: its instances go with the app that made them. */
     @After
     fun tearDown() {
-        koin.close()
+        rule.endApp(koin)
         AppForeground.set(false)
     }
 
