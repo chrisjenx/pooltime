@@ -916,6 +916,7 @@ fn help_cells(app: &App) -> Vec<&'static str> {
         "ctrl+] to leave a session",
         "ctrl+v to paste an image",
         "p to switch profiles",
+        "ctrl+p to answer in browser",
     ];
     let automated = match app.selected_session() {
         Some(s) if s.info.automated.is_some() => "opt+a to make yours",
