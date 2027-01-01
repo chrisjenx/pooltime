@@ -15,6 +15,7 @@ use crate::fleet::proto::{
 };
 
 mod allow;
+mod edges;
 mod flags;
 mod lists;
 mod news;
@@ -22,6 +23,7 @@ mod plans;
 mod replies;
 mod restart;
 mod upgrade;
+mod wide;
 
 const NOW: u64 = 1_800_000_000_000;
 
