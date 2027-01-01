@@ -14,7 +14,7 @@ session waits, and messages and notifications that are handed over once with nob
 than half of the faults that came back (27 of 47) have little to do with sync: they come from
 reading Claude Code's files, from moves, restarts and settings.
 
-So no rebuild. The advice is five steps, each released by itself (see "Advice").
+So no rebuild. The audit proposed five steps; the owner chose something smaller (see "Advice").
 
 ## What was done, and what wasn't
 
@@ -144,6 +144,12 @@ none of the old fixes, yet covers half of what this audit found: those faults we
 had seen them for what they are. No step saves most of the 47, which speaks against one big change.
 
 ## Advice
+
+**The owner's answer, 1 January: this is more than is needed.** Wanted instead are better practices: a
+real contract for the API between app, server and agent, and the smallest set of tests that closes the
+gaps, without making releases slower. That is looked into separately. The five steps below are not
+being done; they stay here as what the audit found and weighed. The random sequences stay out of the
+checks of pull requests for now.
 
 ### Three ways
 
