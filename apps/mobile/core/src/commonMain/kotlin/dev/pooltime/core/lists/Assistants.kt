@@ -6,7 +6,9 @@ import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.SessionsState
+import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.asks
+import dev.pooltime.core.sessions.groupOf
 import dev.pooltime.core.sessions.needsOwner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
@@ -31,8 +33,8 @@ data class Assistant(
 
     val waits: Boolean get() = asks.isNotEmpty() || others.isNotEmpty() || stuck
 
-    /** Whether it counts as one more that waits: not for sessions of its that count themselves. */
-    val counts: Boolean get() = asks.isNotEmpty() || stuck || others.any { it.automated != null }
+    /** Whether it counts as one that waits, its own session aside: not for sessions of its that count themselves. */
+    val counts: Boolean get() = asks.isNotEmpty() || others.any { groupOf(it) == Group.Automated }
 
     /**
      * How many things its row counts, as many as the alert on the phone says ([FleetSession.alertsWith]); 0 where nothing but

@@ -210,7 +210,7 @@ fun counts(snap: Snapshot, assistants: List<Assistant> = emptyList()): Counts {
             auto++
             continue
         }
-        when (at[s.sessionId]?.let { if (it.counts) Group.NeedsInput else workGroup(s) } ?: stateGroup(s)) {
+        when (at[s.sessionId]?.let { if (it.counts || it.stuck) Group.NeedsInput else workGroup(s) } ?: stateGroup(s)) {
             Group.NeedsInput -> b++
             Group.Working, Group.Pinned -> w++
             Group.Idle -> i++

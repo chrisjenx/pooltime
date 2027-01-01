@@ -106,12 +106,23 @@ class AssistantsTest {
     /** A session of its that counts itself isn't counted once more with it; an automated one has only that. */
     @Test
     fun whatItsSessionsWaitForCountsOnce() {
-        for (automated in listOf(null, Automated())) {
-            val s = session("x").copy(state = SessionState.Blocked, needs = "approve Bash: ls", automated = automated, alertsWith = AlertsWith("a", "a-1", waits = true))
+        for ((automated, pinned) in listOf(null to false, Automated() to false, Automated() to true)) {
+            val s = session("x").copy(pinned = pinned, state = SessionState.Blocked, needs = "approve Bash: ls", automated = automated, alertsWith = AlertsWith("a", "a-1", waits = true))
             val snap = Snapshot(sessions = listOf(session("a-1"), s))
             val all = assistants(listOf(list("a")), OnLists(), snap)
             assertEquals(1, all.single().open)
-            assertEquals(1, counts(snap, all).blocked, "$automated")
+            assertEquals(1, counts(snap, all).blocked, "$automated, pinned $pinned")
+        }
+    }
+
+    /** What an assistant's own session stands at counts while somebody can answer it, its questions also when it is away. */
+    @Test
+    fun anAssistantThatIsAwayCountsForItsQuestionsOnly() {
+        val stuck = session("a-1").copy(state = SessionState.Blocked, needs = "answer: Which?")
+        for (questions in listOf(0, 2)) {
+            fun blocked(snap: Snapshot) = counts(snap, assistants(listOf(list("a", questions = questions)), OnLists(), snap)).blocked
+            assertEquals(1, blocked(Snapshot(sessions = listOf(stuck))))
+            assertEquals(minOf(1, questions), blocked(Snapshot(offlineSessions = listOf(stuck.copy(offlineSince = 1)))))
         }
     }
 }
