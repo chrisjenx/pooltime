@@ -89,28 +89,24 @@ struct BranchScan {
 }
 
 impl BranchScan {
-    /// Open PRs (or none yet) change soon; merged or closed ones, and failures, rarely. A failure
+    /// None yet can change soon, and asking again is free; once there is one, another is rare, and asking
+    /// counts ([`super::gh_rest`]). How that one stands is asked by its number. A failure
     /// under another sign-in than `signin` is asked again at once.
     fn stale(&self, signin: Option<&Secret>) -> bool {
         if self.failed && self.signin.as_ref() != signin {
             return true;
         }
-        let live = self.prs.is_empty()
-            || self
-                .prs
-                .iter()
-                .any(|p| p.state == "OPEN" || p.state == "DRAFT");
-        let every = if live && !self.failed {
+        let every = if self.prs.is_empty() && !self.failed {
             BRANCH_RECHECK
         } else {
-            BRANCH_RECHECK_SETTLED
+            BRANCH_RECHECK_FOUND
         };
         self.checked.elapsed() >= every
     }
 }
 
 const BRANCH_RECHECK: Duration = Duration::from_secs(120);
-const BRANCH_RECHECK_SETTLED: Duration = Duration::from_secs(600);
+const BRANCH_RECHECK_FOUND: Duration = Duration::from_secs(600);
 
 fn gh_branch_prs(repo: &str, branch: &str, signin: Option<&Secret>) -> Option<Vec<BranchPr>> {
     branch_prs_by(Path::new("gh"), repo, branch, signin)

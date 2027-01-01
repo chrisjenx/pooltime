@@ -1,6 +1,10 @@
 //! Reads of GitHub's REST API with `gh`, free while nothing changed: each asks "unless it is still
 //! what I have" (`If-None-Match`), and GitHub doesn't count an answer of "not modified" against the
 //! account's hourly limit. `gh pr list` and `gh pr view` go through GraphQL, where every look counts.
+//!
+//! An answer with the whole repository in it (`pulls/N`, and a list of pull requests that isn't empty)
+//! changes with every push to any branch there, and so counts nearly each time. What is asked again and
+//! again is read where GitHub leaves that out: [`state`] and [`head`].
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -157,6 +161,40 @@ fn query_value(text: &str) -> String {
     out
 }
 
+/// Title and state of pull request `n` of `project`, as [`pull`] gives them. Read as the issue that it also
+/// is.
+pub(crate) fn state(
+    gh: &Path,
+    project: &str,
+    n: u64,
+    signin: Option<&Secret>,
+) -> Result<Value, String> {
+    let keep = |v: &Value| {
+        let merged = &v["pull_request"]["merged_at"];
+        pull(
+            &json!({"number": v["number"], "html_url": v["html_url"], "title": v["title"],
+            "state": v["state"], "draft": v["draft"], "merged_at": merged}),
+        )
+    };
+    match get(gh, &format!("repos/{project}/issues/{n}"), signin, keep) {
+        // A project may have its issues turned off.
+        Err(why) if why == REFUSED => get(gh, &format!("repos/{project}/pulls/{n}"), signin, pull),
+        said => said,
+    }
+}
+
+/// The newest commit of pull request `n` of `project`.
+pub(crate) fn head(
+    gh: &Path,
+    project: &str,
+    n: u64,
+    signin: Option<&Secret>,
+) -> Result<String, String> {
+    let path = format!("repos/{project}/git/ref/pull/{n}/head");
+    let commit = get(gh, &path, signin, |v| v["object"]["sha"].clone())?;
+    Ok(commit.as_str().ok_or(FAILED)?.to_owned())
+}
+
 /// What is kept of a pull request as the API gives it. `state`: `open`, `draft`, `merged` or `closed`.
 pub(crate) fn pull(v: &Value) -> Value {
     let state = match v["state"].as_str() {
@@ -247,6 +285,35 @@ pub(crate) mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn a_pull_request_is_read_as_an_issue_where_there_are_issues() {
+        let issue = |state: &str, draft: bool, merged: &str| {
+            format!(
+                r#"{{"number":7,"html_url":"u","title":"T","state":"{state}","draft":{draft},"pull_request":{{"merged_at":{merged}}}}}"#
+            )
+        };
+        for (body, want) in [
+            (issue("open", false, "null"), "open"),
+            (issue("open", true, "null"), "draft"),
+            (issue("closed", false, "null"), "closed"),
+            (issue("closed", true, r#""2027-01-01T00:00:00Z""#), "merged"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = gh_with_tags(dir.path(), &body);
+            let said = state(&gh, "acme/app", 7, None).unwrap();
+            assert_eq!(
+                (&said["state"], &said["title"]),
+                (&json!(want), &json!("T"))
+            );
+            assert_eq!(calls(dir.path()), ["api -i repos/acme/app/issues/7"]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let off = r#"case "$*" in *issues*) printf 'HTTP/2.0 410 Gone\n\n{}'; exit 1;; esac
+            printf 'HTTP/2.0 200 OK\n\n{"number":7,"state":"open","title":"T"}'"#;
+        let gh = fake_gh(dir.path(), off);
+        assert_eq!(state(&gh, "acme/app", 7, None).unwrap()["state"], "open");
     }
 
     #[test]
