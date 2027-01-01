@@ -279,6 +279,18 @@ data class NeedsYou(
     @SerialName("shell_id") val shellId: String? = null,
     /** Unix ms. */
     val since: Long = 0,
+    /** Its process is gone, as the server saw: nothing takes it down any more. */
+    val ended: Boolean = false,
+)
+
+/** A plan that waits to be approved (`proto::OpenPlan`, `types::WholePlan`). */
+@Serializable
+data class OpenPlan(
+    /** The id of its call. */
+    val id: String = "",
+    val text: String = "",
+    /** [text] is only its start. */
+    val cut: Boolean = false,
 )
 
 /** What a session last told its owner, until it has something newer ([FleetSession.news]). */
@@ -344,6 +356,10 @@ data class FleetSession(
     val dialog: String? = null,
     /** Several question dialogs of it are open: nobody knows which of them it waits at. */
     val dialogs: Boolean = false,
+    /** That dialog was open in a process that is gone: no answer can go into it. */
+    @SerialName("dialog_ended") val dialogEnded: Boolean = false,
+    /** The plan it waits for an answer to; null from older agents. */
+    val plan: OpenPlan? = null,
     /** That dialog in full, only where the conversation doesn't have it; null from older agents. */
     val question: OpenQuestion? = null,
     /** The permission prompts of it that can be answered from here, the oldest first: their ids alone. */
@@ -736,6 +752,7 @@ data class UpdateProblem(
 
 /** Capability names a server lists in [Snapshot.serverCapabilities] (`proto::server_capability`). */
 object ServerCapability {
+    const val PEEK_WROTE = "peek_wrote"
     /** Keeps sessions' automated tags (`/fleet/v1/sessions/{id}/automated`). */
     const val AUTOMATED = "automated"
 
@@ -801,11 +818,44 @@ data class ListChanged(val rev: Long = 0)
 
 /** What a session shows right now, as far as this app asks for it (`types::Peek`). */
 @Serializable
-data class Peek(val last: LastMessage? = null)
+data class Peek(
+    val last: LastMessage? = null,
+    @SerialName("last_text") val lastText: String? = null,
+    /** The dialog it has open. */
+    val question: OpenQuestion? = null,
+    /** What belongs to each question of [question]. */
+    val belongs: List<Belongs> = emptyList(),
+    /** The plan that waits, whole. */
+    val plan: OpenPlan? = null,
+    /** What its last message asks, as its machine reads it; null from older agents and servers. */
+    val wrote: PeekWrote? = null,
+)
 
 /** A session's last message whole, by the id of its last row in the transcript (`types::LastMessage`). */
 @Serializable
-data class LastMessage(val id: String = "", val text: String = "")
+data class LastMessage(
+    val id: String = "",
+    val text: String = "",
+    /** What it names and what opens. */
+    val shown: List<ShownFile> = emptyList(),
+)
+
+/** Something a session linked to, named or made (`types::Shown`). */
+@Serializable
+data class ShownFile(val label: String = "", val target: String = "")
+
+/** The one message that belongs to a question of a dialog, and what it shows (`types::Belongs`). */
+@Serializable
+data class Belongs(val said: String = "", val shown: List<ShownFile> = emptyList())
+
+/** A message read for what it asks (`types::PeekWrote`). */
+@Serializable
+data class PeekWrote(
+    val asks: String? = null,
+    val line: String? = null,
+    val choices: List<String> = emptyList(),
+    val rest: String = "",
+)
 
 @Serializable
 data class CommandOutcome(
@@ -844,6 +894,7 @@ object Capability {
 
     /** Takes an answer to what a session asked in its text, while that is the last thing it said. Only where the server lists it too. */
     const val REPLY_AFTER = "reply_after"
+    const val PEEK_WROTE = "peek_wrote"
     const val IMAGES = "images"
     const val REWIND = "rewind"
     /** Opens tunnels to the ports its sessions listen on. */

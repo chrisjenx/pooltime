@@ -75,6 +75,9 @@ object DraftKeys {
     /** What was typed, answered and said on the assistants' lists and hasn't arrived. */
     const val LISTS = "lists"
 
+    /** What was answered to sessions from an assistant's page and isn't known to be there. */
+    const val NEEDS = "needs"
+
     /** The levels changed and the words written on the pages of assistants that are being set up. */
     const val SET_UP = "set-up"
     const val NEW_SESSION = "new-session"
