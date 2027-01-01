@@ -34,4 +34,10 @@ async fn esc_p_in_one_go_switches_and_p_is_typed() {
     v.keys(b"\x1bp");
     v.shows("Work ▾").await;
     v.shows("❯ please").await;
+    // What a Mac terminal types for opt+p unless it is told otherwise, once the prompt is empty.
+    v.keys(b"\x15");
+    v.shows("❯ describe a task").await;
+    v.keys("π".as_bytes());
+    v.shows("All profiles").await;
+    v.shows("❯ describe a task").await;
 }

@@ -2648,7 +2648,14 @@ impl App {
         }
         // Also over the machines, whose header names the profile too. Not out of an open box: what it
         // is about could leave the list.
-        if key.code == KeyCode::Char('p') && alt && !ctrl && !self.peek {
+        let plain = !ctrl && !alt && self.input.is_empty() && !self.finding;
+        let switches = match key.code {
+            KeyCode::Char('p') => alt && !ctrl,
+            // What a Mac terminal types for opt+p unless it is told otherwise. No task starts with it.
+            KeyCode::Char('π') => plain && self.profiles().len() > 1,
+            _ => false,
+        };
+        if switches && !self.peek {
             if self.profiles().len() > 1 {
                 self.cycle_profile();
             }

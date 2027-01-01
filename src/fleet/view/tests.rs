@@ -1018,6 +1018,57 @@ fn opt_p_leaves_an_open_reply_and_a_single_profile_alone() {
     }
 }
 
+/// What a Mac terminal types for opt+p unless it is told otherwise.
+#[test]
+fn a_pi_on_the_empty_prompt_is_opt_p_and_a_letter_elsewhere() {
+    let now = Instant::now();
+    let key = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    for mode in [ViewMode::State, ViewMode::Folder, ViewMode::Machines] {
+        let mut a = profiled_app(ProfileFilter::All);
+        a.mode = mode;
+        for want in [
+            only("claude-personal"),
+            only("claude-work"),
+            ProfileFilter::All,
+        ] {
+            a.handle_key(key('π'), now);
+            assert_eq!((a.input.text.as_str(), &a.profile), ("", &want), "{mode:?}");
+        }
+        // In a text that has begun it is a letter.
+        a.handle_key(key('2'), now);
+        a.handle_key(key('π'), now);
+        assert_eq!(
+            (a.input.text.as_str(), &a.profile),
+            ("2π", &ProfileFilter::All),
+            "{mode:?}"
+        );
+    }
+    // Words to find, and a reply.
+    let mut a = profiled_app(ProfileFilter::All);
+    a.handle_key(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        now,
+    );
+    a.handle_key(key('π'), now);
+    assert_eq!(
+        (a.filter_text.text.as_str(), &a.profile),
+        ("π", &ProfileFilter::All)
+    );
+    let mut a = profiled_app(ProfileFilter::All);
+    a.handle_key(key(' '), now);
+    assert!(a.peek, "the box is open");
+    a.handle_key(key('π'), now);
+    assert_eq!(
+        (a.reply.text.as_str(), &a.profile),
+        ("π", &ProfileFilter::All)
+    );
+    // Nothing to switch between.
+    let mut a = App::new(Some("laptop".into()));
+    a.set_snapshot(fleet());
+    a.handle_key(key('π'), now);
+    assert_eq!(a.input.text, "π");
+}
+
 #[test]
 fn a_link_to_a_session_of_another_profile_names_the_key_that_shows_it() {
     let now = Instant::now();
