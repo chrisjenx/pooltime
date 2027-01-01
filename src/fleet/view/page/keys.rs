@@ -249,7 +249,16 @@ impl Page {
                 Some(n) => with(vec![match n {
                     0 => "1 or ↓ to answer in your own words".to_owned(),
                     _ if self.several(k) => format!("{}, then enter", choose(k)),
-                    n => format!("1–{} or ↓ to choose, then enter", n + 1),
+                    // Without the yes while there is none.
+                    n => {
+                        let yes =
+                            matches!(k, Key::Change(_)) && self.scripts.no_yes.get().is_some();
+                        format!(
+                            "{}–{} or ↓ to choose, then enter",
+                            1 + usize::from(yes),
+                            n + 1
+                        )
+                    }
                 }]),
                 None => match opens {
                     Some(o) => vec![o, chat],

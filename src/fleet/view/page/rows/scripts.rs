@@ -829,6 +829,14 @@ impl Builder<'_> {
         self.deed(Spot::ReadWay(x.name.clone()), "Read the script".into(), "");
         let label = "Take it back: a session's word is enough";
         self.deed(Spot::EndWay(x.name.clone()), label.into(), "");
+        let also = self.read.whole.ends_with(&x.name);
+        if !also.is_empty() {
+            let also = also.iter().map(|n| format!("“{}”", plain(n)));
+            let also = also.collect::<Vec<_>>().join(", ");
+            let text =
+                format!("That also ends the scripts of {also}, which are from an older pooltime.");
+            self.text(&text, 7, grey(), None);
+        }
         self.gap();
     }
 

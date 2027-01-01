@@ -764,7 +764,7 @@ impl Whole {
         for c in self.changes.values_mut() {
             if c.open() && c.area() == Some(area) {
                 c.settled_at = Some(at);
-                c.settled = Some("its level was changed since".into());
+                c.settled = Some(LEVEL_CHANGED.into());
             }
         }
         let now = self.level(area);
@@ -1126,10 +1126,15 @@ impl Whole {
         Ok(())
     }
 
-    /// What they said to change `n`, or to the last that took its place while it waited.
+    /// What they said to change `n`, or to the last that took its place while it waited. What the
+    /// assistant took back itself they said nothing to.
     fn answer_to(&self, n: u64) -> Option<&Verdict> {
         let mut last = n;
         while self.changes.get(&last)?.verdict.is_none() {
+            let settled = self.changes[&last].settled.as_deref();
+            if settled.is_some_and(|why| ![REPLACED, LEVEL_CHANGED, STEPS_CHANGED].contains(&why)) {
+                return None;
+            }
             let mut later = self.changes.range(last + 1..);
             last = *later.find(|(_, c)| c.follows == Some(last))?.0;
         }
@@ -1146,7 +1151,7 @@ impl Whole {
             change.follows = Some(*n);
             if was.open() {
                 was.settled_at = Some(change.at);
-                was.settled = Some("another took its place".into());
+                was.settled = Some(REPLACED.into());
             }
         }
         self.last.change += 1;
@@ -1204,12 +1209,21 @@ impl Whole {
         if words(quote).len() < 3 || uncovered(&m.text, &[quote]).is_err() {
             return refuse(format!("quote them exactly: these words are not in M{n}"));
         }
-        let Some(quote) = in_its_sentence(&m.text, quote) else {
-            return refuse(format!(
-                "quote them exactly, with each sign and capital: these words are not in M{n} like that"
-            ));
+        let all = in_its_sentences(&m.text, quote);
+        let quote = match &all[..] {
+            [one] => one,
+            [] => {
+                return refuse(format!(
+                    "quote them exactly, with each sign and capital: these words are not in M{n} like that"
+                ))
+            }
+            _ => {
+                return refuse(format!(
+                    "these words are in M{n} more than once: quote more of the sentence that you mean"
+                ))
+            }
         };
-        Ok((n, seen("`said`", &quote, 2 * MAX_LINE)?))
+        Ok((n, seen("`said`", quote, 2 * MAX_LINE)?))
     }
 
     pub(super) fn stages_change(&self, new: &[NewStage]) -> Done<What> {
@@ -1370,7 +1384,7 @@ impl Whole {
         for n in stale {
             let c = self.changes.get_mut(&n).expect("it is there");
             c.settled_at = Some(now);
-            c.settled = Some("the steps changed since".into());
+            c.settled = Some(STEPS_CHANGED.into());
         }
     }
 
@@ -2212,10 +2226,22 @@ fn same(a: &What, b: &What) -> bool {
 }
 
 /// `quote` with the rest of the sentence of `text` that it is from, and `…` where `text` has more: a part can
-/// say the opposite of the whole. `None`: it isn't in there just so.
-fn in_its_sentence(text: &str, quote: &str) -> Option<String> {
+/// say the opposite of the whole. None: it isn't in there just so.
+///
+/// Where it is in there more than once: with the sentence of each, but the same only once.
+fn in_its_sentences(text: &str, quote: &str) -> Vec<String> {
     let quote = quote.trim();
-    let at = text.find(quote)?;
+    let mut all: Vec<String> = Vec::new();
+    for (at, _) in text.match_indices(quote) {
+        let said = sentence_at(text, quote, at);
+        if !all.contains(&said) {
+            all.push(said);
+        }
+    }
+    all
+}
+
+fn sentence_at(text: &str, quote: &str, at: usize) -> String {
     let end = at + quote.len();
     // A dot in a name or a number ends nothing.
     let stops = |(i, c): &(usize, char)| {
@@ -2240,12 +2266,14 @@ fn in_its_sentence(text: &str, quote: &str) -> Option<String> {
     let said = text[from..to]
         .trim()
         .replace(crate::fleet::proto::hides, "");
-    Some(format!(
-        "{}{said}{}",
-        more(&text[..from]),
-        more(&text[to..])
-    ))
+    format!("{}{said}{}", more(&text[..from]), more(&text[to..]))
 }
+
+/// Why the server settles a change: another took its place, or what it is about changed. Any other reason is
+/// the assistant's own.
+const REPLACED: &str = "another took its place";
+const LEVEL_CHANGED: &str = "its level was changed since";
+const STEPS_CHANGED: &str = "the steps changed since";
 
 /// Whether `new` can only stand in the place of `was`: a script for the same step, or stages, of which
 /// there is one set.
@@ -2975,11 +3003,15 @@ mod tests {
             ("Paint it, v1", "Paint it, v1.2 too.…"),
             ("Thanks", "…Thanks"),
         ] {
-            assert_eq!(in_its_sentence(text, quote).as_deref(), Some(want));
+            assert_eq!(in_its_sentences(text, quote), [want]);
         }
-        assert_eq!(in_its_sentence(text, "Check by a script"), None);
-        let emoji = in_its_sentence("is it out 👩\u{200d}👧\nno", "is it out");
-        assert_eq!(emoji.as_deref(), Some("is it out 👩👧…"));
+        assert!(in_its_sentences(text, "Check by a script").is_empty());
+        let emoji = in_its_sentences("is it out 👩\u{200d}👧\nno", "is it out");
+        assert_eq!(emoji, ["is it out 👩👧…"]);
+        // Which one they mean, nobody knows; where both say the same it doesn't matter.
+        let twice = "Check by a script. Never check by a script! Check by a script.";
+        assert_eq!(in_its_sentences(twice, "heck by a script").len(), 3);
+        assert_eq!(in_its_sentences("Yes, do it", "Yes, do it"), ["Yes, do it"]);
     }
 
     #[test]
