@@ -68,7 +68,8 @@ pub struct Worktree {
     /// it, or one couldn't be searched, or they were too big to search. `None`: nothing found.
     pub ignored_local: Option<&'static str>,
     /// Work `git status` doesn't show: a rebase, merge, cherry-pick, revert or bisect in the
-    /// middle, or a file git was told to overlook changes to. Or neither could be told.
+    /// middle, a repository in a folder with tracked files, a ref of its own, or a file git was told
+    /// to overlook changes to. Or that couldn't be told.
     pub hidden_work: Option<&'static str>,
     /// Some session on this machine has it, or nobody could tell ([`super::cleanup::claims`],
     /// filled in by a cleanup pass).
@@ -622,6 +623,8 @@ pub const LOCAL_FILES: &str = "ignored files of this machine's own (.env or the 
 pub const HALFWAY: &str = "in the middle of a rebase, merge or bisect";
 pub const OVERLOOKED: &str = "git overlooks changes to some of its files";
 pub const SUBMODULE: &str = "holds a submodule's checkout";
+pub const INNER_REPO: &str = "holds another repo in a folder with tracked files";
+pub const OWN_REFS: &str = "has refs that go with it (refs/worktree)";
 pub const HIDDEN_UNKNOWN: &str = "whether git hides changes in it is unknown";
 
 /// See [`Worktree::hidden_work`]. A paused rebase has a clean tree with its HEAD detached,
@@ -666,11 +669,47 @@ fn hidden_work(wt: &Path) -> Option<&'static str> {
     if modules || files().any(checked_out) {
         return Some(SUBMODULE);
     }
+    let paths = || files().map(|(_, f)| f);
+    // A name that isn't text: it would be looked for in the wrong place.
+    if paths().any(|f| f.contains(char::REPLACEMENT_CHARACTER)) {
+        return Some(HIDDEN_UNKNOWN);
+    }
+    if inner_repo(wt, paths()) {
+        return Some(INNER_REPO);
+    }
+    let own_refs = ["refs/worktree", "refs/bisect", "refs/rewritten"];
+    match git_out(wt, &[&["for-each-ref"], &own_refs[..]].concat()) {
+        None => return Some(HIDDEN_UNKNOWN),
+        Some(refs) if !refs.trim().is_empty() => return Some(OWN_REFS),
+        Some(_) => {}
+    }
     files()
         .filter_map(|(about, f)| Some((about.split_once(' ')?.0, f)))
         .filter(|(tag, _)| *tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase()))
         .any(|(_, f)| std::fs::symlink_metadata(wt.join(f)).is_ok())
         .then_some(OVERLOOKED)
+}
+
+/// One of the folders that lead to the tracked `files` has a `.git`, whatever that is, or that can't be
+/// told. `git status` of the worktree says nothing of a repository there.
+fn inner_repo<'a>(wt: &Path, files: impl Iterator<Item = &'a str>) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let mut seen = std::collections::HashSet::new();
+    let has_git = |dir: &Path| {
+        let found = std::fs::symlink_metadata(wt.join(dir).join(".git"));
+        !found.is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
+    };
+    for f in files {
+        let above = Path::new(f).ancestors().skip(1);
+        let above = above.take_while(|d| !d.as_os_str().is_empty());
+        // Those above one that was looked at were too.
+        for dir in above.take_while(|d| seen.insert(*d)) {
+            if has_git(dir) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The newest of the commits this worktree had checked out that nothing else has (made on a
@@ -702,7 +741,8 @@ fn stray_commits(wt: &Path) -> anyhow::Result<Vec<String>> {
     for some in made.chunks(500) {
         let mut args = vec!["rev-list", "--parents", "--ignore-missing"];
         args.extend(some);
-        args.extend(["--not", "--all"]);
+        // Not by the HEAD of another worktree, which may go too.
+        args.extend(["--not", "--single-worktree", "--all"]);
         let out = git_out(wt, &args).context("look for commits nothing else has")?;
         for line in out.lines() {
             let mut ids = line.split(' ').map(str::to_owned);
@@ -1129,12 +1169,17 @@ fn log_has_more(repo: &Path, b: &str) -> bool {
     git_out(repo, &args).is_none_or(|s| !s.trim().is_empty())
 }
 
-/// Remove the worktree: its backup ref first when its tier needs one, and one for each line of
-/// commits only its own history has (no ref, no removal); a
-/// stale lock lifted; `git worktree remove` (which itself refuses a dirty tree); then a safe
+/// Remove the worktree, judged before: a stale lock lifted, and its folder put aside in one step, so
+/// that nobody finds it any more. What happened in it until then shows there: it goes only when it is
+/// as `wt` says, holds nothing of its own and isn't `taken` (why it is, if so), else it comes back.
+/// First its backup ref when its tier needs one, and one for each line of commits only its own history
+/// has (no ref, no removal); then `git worktree remove` (which itself refuses a dirty tree); then a safe
 /// `git branch -d` of its branch unless that is the default branch (refused for unmerged
 /// work, which then keeps its branch too) or its log has commits nothing else has. A failed branch delete is not an error.
-pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
+pub fn remove(
+    wt: &Worktree,
+    taken: impl FnOnce(&Worktree) -> Option<String>,
+) -> anyhow::Result<Removal> {
     let mut done = Removal::default();
     // Nothing here may ask git, which would answer for the main checkout.
     if let Some(holds) = wt.lost {
@@ -1144,14 +1189,6 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
         lost::remove(&wt.path, &wt.repo_path)?;
         return Ok(done);
     }
-    if tier(wt).is_some_and(Tier::needs_backup) {
-        done.backup = Some(write_backup_ref(wt).context("write a backup ref")?);
-    }
-    for commit in stray_commits(&wt.path)? {
-        let kept = keep_commit(wt, &commit, "-stray").context("write a backup ref")?;
-        done.strays.push(kept);
-    }
-    let leftovers = leftover::find(&wt.path, &wt.repo_path)?;
     let path = wt.path.to_string_lossy();
     if wt.locked {
         if !stale_lock(wt) {
@@ -1166,13 +1203,16 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
         }
         done.unlocked = true;
     }
-    leftover::remove(&leftovers).context("remove what tools left")?;
-    let out = git_remove(&wt.repo_path, &path).context("run git")?;
-    if !out.status.success() {
-        bail!(
-            "git worktree remove {path}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    let aside = Worktree {
+        path: aside(&wt.path)?,
+        ..wt.clone()
+    };
+    git_move(&wt.repo_path, &wt.path, &aside.path)?;
+    if let Err(e) = remove_aside(wt, &aside, taken, &mut done) {
+        return Err(match put_back(&aside, &wt.path) {
+            Ok(()) => e,
+            Err(why) => e.context(format!("it is at {} now ({why:#})", aside.path.display())),
+        });
     }
     if let Some(b) = wt.branch.as_deref() {
         if wt.default_branch.as_deref() != Some(b) && !log_has_more(&wt.repo_path, b) {
@@ -1188,6 +1228,85 @@ pub fn remove(wt: &Worktree) -> anyhow::Result<Removal> {
         }
     }
     Ok(done)
+}
+
+/// Where a worktree waits for its end: beside its place, under a name nobody has.
+fn aside(path: &Path) -> anyhow::Result<PathBuf> {
+    let mut name = path.file_name().context("no name")?.to_owned();
+    name.push(format!(".removing-{}", crate::util::random_hex(6)));
+    Ok(path.with_file_name(name))
+}
+
+/// Git knows where it is at any time: should the agent end here, a later pass judges it as any other.
+fn git_move(repo: &Path, from: &Path, to: &Path) -> anyhow::Result<()> {
+    let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+    let out = git(repo, &["worktree", "move", &from, &to]).context("run git")?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        bail!("git worktree move {from}: {}", why.trim());
+    }
+    Ok(())
+}
+
+/// Bring the one put `aside` back to `place`, or say why it stays there.
+fn put_back(aside: &Worktree, place: &Path) -> anyhow::Result<()> {
+    // Git would move it into a folder that is there.
+    if std::fs::symlink_metadata(place).is_ok() {
+        bail!("its place is taken");
+    }
+    match git_move(&aside.repo_path, &aside.path, place) {
+        // A removal that failed in the middle: git has forgotten it, and some files are left.
+        Err(_) if lost::git_leads_nowhere(&aside.path) => {
+            std::fs::rename(&aside.path, place).context("move it back")
+        }
+        r => r,
+    }
+}
+
+/// The end of [`remove`] for `wt`, which is at `aside` now.
+fn remove_aside(
+    wt: &Worktree,
+    aside: &Worktree,
+    taken: impl FnOnce(&Worktree) -> Option<String>,
+    done: &mut Removal,
+) -> anyhow::Result<()> {
+    if let Some(why) = taken(aside) {
+        bail!("kept after a last check: {why}");
+    }
+    // After that, as whoever was in it until now may have left something.
+    let mut now = recheck(aside).context("it changed or vanished before removal")?;
+    if now.head != wt.head || now.branch != wt.branch {
+        bail!("kept after a last check: another commit or branch is checked out");
+    }
+    now.merged_pr = wt.merged_pr;
+    // Without its idle time and who has it, what is left are the reasons in it.
+    let keep = keep_reasons(
+        &now,
+        false,
+        Some(Duration::MAX),
+        &Limits::all(Duration::ZERO),
+    );
+    if !keep.is_empty() {
+        bail!("kept after a last check: {}", keep.join(", "));
+    }
+    if tier(&now).is_some_and(Tier::needs_backup) {
+        done.backup = Some(write_backup_ref(wt).context("write a backup ref")?);
+    }
+    for commit in stray_commits(&now.path)? {
+        let kept = keep_commit(wt, &commit, "-stray").context("write a backup ref")?;
+        done.strays.push(kept);
+    }
+    let leftovers = leftover::find(&now.path, &now.repo_path)?;
+    leftover::remove(&leftovers).context("remove what tools left")?;
+    let path = now.path.to_string_lossy();
+    let out = git_remove(&now.repo_path, &path).context("run git")?;
+    if !out.status.success() {
+        bail!(
+            "git worktree remove {path}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 /// `git worktree remove`, which looks for changes itself first. It does that as the user's

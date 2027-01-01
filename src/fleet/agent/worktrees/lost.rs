@@ -89,7 +89,7 @@ pub(super) fn find(repo: &str, repo_path: &Path, entries: &[Entry]) -> Vec<Workt
 }
 
 /// `dir` has no `.git`, or one that names a folder which is gone.
-fn git_leads_nowhere(dir: &Path) -> bool {
+pub(super) fn git_leads_nowhere(dir: &Path) -> bool {
     let gone = |p: &Path| {
         std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     };

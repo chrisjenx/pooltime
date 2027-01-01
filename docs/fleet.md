@@ -4401,7 +4401,9 @@ Whatever the tier, a worktree is removed only when all of these hold:
   keeps it: whether that is worth something a person or an agent has to say;
 - it isn't in the middle of a rebase, merge, cherry-pick, revert or bisect (its files can be clean
   then), and no file in it is marked `skip-worktree` or `assume-unchanged`, whose changes git doesn't show;
-- it holds no checked-out submodule (git doesn't remove such a worktree);
+- it holds no checked-out submodule (git doesn't remove such a worktree), and no folder with tracked files has
+  a repo of its own in it (`git status` of the worktree doesn't show one there);
+- it has no refs of its own (`refs/worktree/…`, which git deletes with it);
 - it has a `.git` of its own, and no other worktree inside it (a worktree made from inside another
   goes first);
 - nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
@@ -4419,7 +4421,11 @@ Whatever the tier, a worktree is removed only when all of these hold:
 - it has been untouched for its limit (above).
 
 Each worktree is checked again from fresh git state, and the machine is sampled again, just before
-removal. Removal is `git worktree remove` (which refuses a dirty tree; its build output goes with
+removal. Then the agent puts it aside in one step (`git worktree move`, to `<name>.removing-<random>` beside its
+place), where nobody finds it any more, and looks once more whether somebody is in it and whether it still holds nothing of its own and
+has the same commit checked out. If not, it goes back to its place; should that be taken by then, it stays where it is, and the
+cleanup log names the folder. An agent that ends in between leaves a worktree that git knows
+under that name, which a later run judges like any other. Removal is `git worktree remove` (which refuses a dirty tree; its build output goes with
 it), then `git branch -d` for its branch unless that is the default branch (git refuses it for
 unmerged work, so that branch stays too, and so does one whose log names commits nothing else has,
 amended or dropped by a reset, as the log goes with the branch).
