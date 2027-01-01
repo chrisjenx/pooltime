@@ -215,3 +215,64 @@ fn more_of_what_it_decided_leaves_the_cursor_on_the_first_of_it() {
     assert_eq!(p.page().at, Spot::Decision(4));
     p.has("❯");
 }
+
+/// The server keeps what is so already without a word.
+#[test]
+fn the_same_limit_again_is_not_sent_and_blocks_nothing() {
+    let (mut p, mut l) = shopping();
+    l["about"]["moves"].as_array_mut().unwrap().push(
+        json!({"area": "money", "from": "ask", "to": "all", "at": NOW - DAY, "by": "owner",
+            "limit": {"amount": 50, "unit": "€"}}),
+    );
+    l["rev"] = json!(6);
+    p.come(&l);
+    p.ctrl('x');
+    at(&mut p, Spot::Area(Area::Money));
+    p.key(KeyCode::Enter);
+    p.write("50€");
+    assert_eq!(p.key(KeyCode::Enter), Action::None);
+    p.has("Nothing changed: the limit is 50 € already.");
+    p.key(KeyCode::Enter);
+    p.write("80 €");
+    assert!(matches!(
+        p.key(KeyCode::Enter),
+        Action::Page(Do::Set { .. })
+    ));
+}
+
+#[test]
+fn two_areas_are_set_one_after_the_other() {
+    let (mut p, mut l) = shopping();
+    p.ctrl('x');
+    let set = |p: &mut Page_, a: Area| {
+        at(p, Spot::Area(a));
+        p.key(KeyCode::Enter);
+        p.key(KeyCode::Char('3'));
+        p.key(KeyCode::Enter)
+    };
+    for a in [Area::Merge, Area::Release] {
+        assert!(matches!(set(&mut p, a), Action::Page(Do::Set { .. })));
+    }
+    assert_eq!(set(&mut p, Area::Merge), Action::None);
+    p.has("is still on its way");
+    let all = json!({"area": "merge", "from": "some", "to": "all", "at": NOW, "by": "owner"});
+    l["about"]["moves"].as_array_mut().unwrap().push(all);
+    l["rev"] = json!(6);
+    p.come(&l);
+    p.has("Set: from now on it merges everything without asking you.");
+    // What never comes blocks its area only for a while.
+    p.now += GIVE_UP;
+    let now = p.now;
+    p.app.answers_leave(now);
+    assert!(p.page().setting.is_empty());
+}
+
+#[test]
+fn a_page_that_is_set_up_hides_no_question_behind_the_own_page() {
+    let l = super::setup::open_list();
+    let mut p = Page_::open(&l, (104, 40));
+    p.app.lists.page.as_mut().unwrap().read = None;
+    p.ctrl('x');
+    p.come(&l);
+    assert!(p.page().setting_up().is_some() && p.page().behind.is_none());
+}
