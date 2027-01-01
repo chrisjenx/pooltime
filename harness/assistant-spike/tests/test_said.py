@@ -310,6 +310,47 @@ class Said(unittest.TestCase):
         self.assertEqual(self.q()["page"]["pictures"], 1)
         self.assertNotIn("ot here", self.page())
 
+    def test_pictures_a_question_got_by_itself_and_that_are_gone_are_left_out_and_the_rest_is_kept(self):
+        import shutil
+        tree, outside = f"{self.repo}/.claude/worktrees/oven", os.path.join(self.tmp.name, "outside.png")
+        os.makedirs(tree)
+        with open(outside, "w") as f:
+            f.write("PRIVATE")
+        gone, shelf = [self.file(f".claude/worktrees/oven/{n}.png") for n in ("a", "b")] + [self.file("lamp.png")], self.file("shelf.png")
+        rows = [owner("go"), says(" ".join(f"[Look]({p})" for p in [*gone, outside, shelf])), *works(), asks("Shall the sign have pictures of bread?")]
+        for p in gone:
+            os.remove(p)
+        shutil.rmtree(tree)
+        self.look(*rows)
+        with open(self.s.path("drafts/run"), "w") as f:
+            f.write("make sign\n")
+        out = self.asks("show-with", "Q1", "--command", self.s.path("drafts/run"), "--on", "the mini", "--links", "https://github.com/o/shop/issues/7", "--kind", "Setup", "--says", "none")
+        q, page = self.q(), self.page()
+        self.assertEqual((q.get("command"), q.get("kind"), q["gave"]["links"], q["gave"]["says"]), ({"text": "make sign", "on": "the mini"}, "setup", ["https://github.com/o/shop/issues/7"], "none"))
+        self.assertEqual(([x["path"] for x in q["page"]["items"]], q["page"]["pictures"]), ([shelf], 1))
+        self.assertEqual(len(out.splitlines()), 1, out)
+        for words in ("Left out", "a.png, b.png, lamp.png, outside.png", "stored"):
+            self.assertIn(words, out)
+        self.assertIn("make sign", page)
+        self.assertIn("4 pictures", page)
+        self.assertNotIn("Not here", page)
+        folder = os.path.dirname(q["page"]["path"])
+        for n in os.listdir(folder):
+            with open(os.path.join(folder, n), "rb") as f:
+                self.assertNotIn(b"PRIVATE", f.read(), n)
+        self.asks("show-with", "Q1", "--context", "The sign hangs over the door.")  # what isn't given stays
+        self.assertEqual((self.q()["command"]["text"], self.q()["kind"]), ("make sign", "setup"))
+        given = self.s.path("given.json")
+        for path in (gone[0], outside):  # one the assistant gives is not passed over
+            with open(given, "w") as f:
+                json.dump([{"session": "cart", "path": path, "caption": "Given"}], f)
+            out = self.asks("show-with", "Q1", given)
+            self.assertIn(f"{path}: not in a folder of this project, or gone", out)
+            self.assertIn("Not here", self.page())
+            self.assertNotIn("PRIVATE", self.page())
+        with mock.patch.object(look, "run_on", return_value=None):  # away for now only: said, as before
+            self.assertIn("doesn't answer", " ".join(look.attach(self.s, "Q1")))
+
     def test_the_assistant_hears_that_pictures_were_left_out(self):
         self.look(owner("go"), says(f"The [oven]({self.file('oven.png')})."), asks("As in my message above: " + ASK_PRICES), )
         self.assertTrue(any("POINTS AT A MESSAGE" in e["text"] for e in self.s.lines("events.jsonl")))

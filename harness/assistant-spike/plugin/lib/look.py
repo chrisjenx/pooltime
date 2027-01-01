@@ -20,6 +20,9 @@ MADE = 3  # one more when pages are laid out in another way, or the choice of wh
 LOOK = re.compile(r"\b(pictures?|photos?|screens?|screenshots?|mock-?ups?|mocks?|draw(?:n|ing|ings)|images?|video|shown|looks?|designs?|layouts?|icons?|logos?|colou?rs?|themes?|versions?|before and after|\d{1,2}[a-h])\b", re.I)
 
 
+GONE = ("not in a folder of this project, or gone", "FileNotFoundError")  # what `take` in remote_read.py says of a file that won't come back
+
+
 def day(stamp):
     try:
         return time.strftime("%-d %b %H:%M", time.localtime(stamp if isinstance(stamp, (int, float)) else time.mktime(time.strptime(stamp[:16], "%Y-%m-%dT%H:%M")) - time.timezone))
@@ -135,6 +138,9 @@ def page(store, q, new):
         for old in (os.path.join(folder, x["name"]) for x in earlier if (x.get("machine"), x["path"]) == at):
             with contextlib.suppress(OSError), open(old, "rb") as f:
                 files[at] = f.read()
+    given = {x["path"] for x in gave(q)["items"]}  # those the assistant gave are not passed over
+    gone = [x for x in items if x["path"] not in given and files[x["machine"], x["path"]] in GONE]
+    items = [x for x in items if x not in gone]
     for n, x in enumerate(spare):
         spare[n] = (x, files[x["machine"], x["path"]])
     had_already, twice = {}, {}  # the same picture given and shown is one
@@ -151,6 +157,8 @@ def page(store, q, new):
             if room < 0:
                 room, files[at] = room + len(files[at]), "too large beside the others"
     e, out, missing, shown_as, kept = html.escape, [], [], [], []
+    if gone:
+        missing.append(f"Left out, as they are gone or in no folder of this project: {', '.join(os.path.basename(x['path']) for x in gone)}. Its session showed them, you didn't give them. All else is stored.")
     out.append(f"<p class=dim>{e(q['who'])} asked · {day(q['at'])}</p>" if q["who"] != "assistant" else f"<p class=dim>{day(q['at'])}</p>")
     out.append(question(no_paths(q["text"])))
     if gave(q).get("context"):
@@ -203,6 +211,8 @@ def page(store, q, new):
             with open(os.path.join(new, kept[-1]["name"]), "wb") as f:
                 f.write(files[x["machine"], x["path"]])
         figures.setdefault(x["path"], ("", as_text(f"{x['caption']} ({os.path.basename(x['path'])})" if x["caption"] != os.path.basename(x["path"]) else x["caption"], x["path"].lower().endswith(".md"), files[x["machine"], x["path"]])))
+    if gone:
+        out.append(f"<p class=dim>{len(gone)} picture{'s' * (len(gone) > 1)} its session showed before can't be shown any more.</p>")
     text = Page(figures.get)
     left = "<p class=dim>Only this summary of its message is left. The whole text and its links were not kept.</p>"
     written = "".join(f"<div class=msg>{left if m.get('short') else ''}{text.draw(m['text'])}</div>" for m in its)  # first: a picture stands where it is named, and else with the question
@@ -225,9 +235,9 @@ def plain(option):
     return re.sub(r"\s*\(recommended\)", "", option, flags=re.I)
 
 
-def attach(store, qid, items=(), links=(), says="", context=""):
+def attach(store, qid, items=(), links=(), says="", context="", more=None):
     """Makes the page of a question anew, with what the assistant gives it: links beside those it gave before, pictures in place of those, `says` for the
-    message that belongs to it (words of it, or `none`), `context` for its own sentences (`none` takes them away). What isn't given stays."""
+    message that belongs to it (words of it, or `none`), `context` for its own sentences (`none` takes them away), `more` for its kind and its command. What isn't given stays."""
     says, context = squash(says or ""), " ".join((context or "").split())
     if len(context) > 300:
         raise Refused("At most 300 characters: two sentences that let the owner understand the question.")
@@ -241,6 +251,7 @@ def attach(store, qid, items=(), links=(), says="", context=""):
             raise Refused(f"{q['who']} wrote nothing with these words before {q['id']}, or they are too few to tell. `asks said {q['id']}` has what it wrote; or tell it yourself with --context.")
         q["gave"] = {"items": items or had["items"], "links": list(dict.fromkeys([*had["links"], *links])),
                      **({"says": says or had["says"]} if says or had.get("says") else {}), **({"context": context} if context and context != NONE else {"context": had["context"]} if had.get("context") and not context else {})}  # kept apart: a page made beside this one can't lose it
+        q.update(more or {})
         store.write("questions.json", asked)
     folder = os.path.join(os.path.expanduser(store.settings()["repo"]), ".scratch", "show", q["id"])
     os.makedirs(os.path.dirname(folder), exist_ok=True)

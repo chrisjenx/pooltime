@@ -261,7 +261,9 @@ def main():
         os.chmod(store.path(f"checks/{plain[0]}"), 0o700)
     elif command == "show-with":
         from look import attach
-        print("\n".join(attach(store, plain[0], file() if len(plain) > 1 else [], links=named.get("links", "").split(","), says=named.get("says"), context=named.get("context"))) or "The owner sees it with the question.")
+        command = to_run(store, named)
+        more = {**({"kind": named["kind"].lower()} if named.get("kind") else {}), **({"command": command} if command else {})}
+        print("\n".join(attach(store, plain[0], file() if len(plain) > 1 else [], links=named.get("links", "").split(","), says=named.get("says"), context=named.get("context"), more=more)) or "The owner sees it with the question.")
     elif command == "said":
         from look import one
         from store import belonging, said_with
