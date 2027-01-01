@@ -509,8 +509,12 @@ fn bottom(app: &App, page: &Page, width: usize, now: Instant) -> Vec<Line<'stati
     let fewer = (1..=short.len())
         .rev()
         .map(|n| (short[..n].to_vec(), esc.1.clone()));
+    // Where the way into the session stands last, it stays.
+    let way = long.last().is_some_and(|w| w.starts_with("→"));
+    let whole = way.then(|| (long.clone(), esc.1.clone()));
     let tiers = [(long, esc.0)]
         .into_iter()
+        .chain(whole)
         .chain(brief)
         .chain([(some, esc.1.clone()), (less, esc.1.clone())])
         .chain(fewer);
