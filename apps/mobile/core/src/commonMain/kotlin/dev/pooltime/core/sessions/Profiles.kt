@@ -17,6 +17,9 @@ sealed interface ProfileFilter {
         All -> true
         is Only -> s.profile == null || s.profile == id
     }
+
+    /** Whether what is of profile [id] shows; an empty one is not known. */
+    fun matches(id: String): Boolean = this !is Only || id.isEmpty() || this.id == id
 }
 
 /** A profile in the switcher, with what its filter would show: waiting and working sessions. */

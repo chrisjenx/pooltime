@@ -67,7 +67,7 @@ data class Given(
 
 /** Something said to an assistant that hasn't arrived. */
 @Serializable
-data class Told(val list: String, val text: String, val id: String, /** Why it was refused. */ val why: String? = null)
+data class Told(val list: String, val text: String, val id: String, /** Why it was refused. */ val why: String? = null, /** The request it is about (`R12`). */ val about: String? = null)
 
 @Serializable
 data class OnLists(
@@ -182,10 +182,10 @@ class ListAnswers(
         s.copy(typed = if (words.isEmpty()) s.typed - "$list/$question" else s.typed + ("$list/$question" to words))
     }
 
-    /** Say [text] to the assistant of [list]. */
-    fun tell(list: String, text: String): Boolean {
+    /** Say [text] to the assistant of [list], perhaps [about] one of its requests. */
+    fun tell(list: String, text: String, about: String? = null): Boolean {
         val said = text.trim().ifEmpty { return false }
-        change { s -> s.copy(told = s.told + Told(list, said, Uuid.random().toString()), typed = s.typed - "$list/") }
+        change { s -> s.copy(told = s.told + Told(list, said, Uuid.random().toString(), about = about), typed = s.typed - "$list/") }
         go()
         return true
     }
@@ -239,7 +239,7 @@ class ListAnswers(
     }) { why -> change { s -> s.copy(given = s.given.map { if (it == g) g.copy(step = GivenStep.Failed, why = why) else it }) } }
 
     private suspend fun send(to: FleetApi, t: Told): Boolean = attempt({
-        to.tellAssistant(t.list, t.text, t.id)
+        to.tellAssistant(t.list, t.text, t.id, t.about?.drop(1)?.toLongOrNull())
         change { it.copy(told = it.told - t) }
     }) { why -> change { s -> s.copy(told = s.told.map { if (it.id == t.id) it.copy(why = why) else it }) } }
 

@@ -1,0 +1,322 @@
+package dev.pooltime.core.vm
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dev.pooltime.core.board.AnswerStep
+import dev.pooltime.core.board.BoardAnswer
+import dev.pooltime.core.board.BoardOption
+import dev.pooltime.core.board.BoardPicture
+import dev.pooltime.core.board.BoardPictures
+import dev.pooltime.core.board.BoardQuestion
+import dev.pooltime.core.board.PictureKey
+import dev.pooltime.core.board.PictureSource
+import dev.pooltime.core.board.PictureState
+import dev.pooltime.core.lists.Assistant
+import dev.pooltime.core.lists.Assistants
+import dev.pooltime.core.lists.Given
+import dev.pooltime.core.lists.GivenStep
+import dev.pooltime.core.lists.ListAnswers
+import dev.pooltime.core.lists.ListQuestion
+import dev.pooltime.core.lists.Lists
+import dev.pooltime.core.lists.Told
+import dev.pooltime.core.lists.questions
+import dev.pooltime.core.markdown.withoutMarks
+import dev.pooltime.core.outbox.BoardRef
+import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.repo.Link
+import dev.pooltime.core.repo.ProfileFilterStore
+import dev.pooltime.core.repo.SessionsState
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
+import kotlin.time.TimeSource
+
+data class AssistantUi(
+    /** The one whose page shows, or whose question is open; null until the lists are read. */
+    val shown: Assistant? = null,
+    /** What all assistants ask, the oldest first, as the screen shows questions anywhere; [BoardUi.current] is the open one. */
+    val board: BoardUi = BoardUi(),
+    /** Those of them that are [shown]'s and wait. */
+    val own: List<BoardItem> = emptyList(),
+    /** When the lists were read (Unix ms), while the newest can't be had. */
+    val old: Long? = null,
+    /** Nothing can be sent now: it waits on this phone. */
+    val offline: Boolean = false,
+    /** Said to [shown] and not there yet, or refused. */
+    val told: List<Told> = emptyList(),
+    /** What it was told last from this screen, once it has that. */
+    val sent: String? = null,
+) {
+    /** A question is open. */
+    val asking: Boolean get() = board.current != null
+}
+
+/**
+ * The assistant of session [first] with what was asked of it and how far it is, and what all
+ * assistants ask, one question after the other. [answering]: only the questions, from the oldest
+ * on; then it is [done] with the last one.
+ *
+ * On the main thread, as [Lists] and [ListAnswers].
+ */
+class AssistantViewModel(
+    private val first: String,
+    val answering: Boolean,
+    private val fleet: StateFlow<SessionsState>,
+    private val lists: Lists,
+    private val answers: ListAnswers,
+    private val assistants: Assistants,
+    private val pictures: BoardPictures,
+    private val profiles: ProfileFilterStore,
+    /** Counts ms, whatever the wall clock does. */
+    private val ticks: () -> Long = TimeSource.Monotonic.markNow().let { { it.elapsedNow().inWholeMilliseconds } },
+) : ViewModel() {
+    private val _ui = MutableStateFlow(AssistantUi())
+    val ui: StateFlow<AssistantUi> = _ui.asStateFlow()
+
+    private val ended = Channel<Unit>(Channel.CONFLATED)
+
+    /** The last question was answered, and only those were to be shown. */
+    val done: Flow<Unit> = ended.receiveAsFlow()
+
+    /** The list whose page it is. */
+    private var page: String? = null
+
+    /** The open question: `shop/Q7`. */
+    private var open: String? = null
+    private var began = false
+    private var notice: String? = null
+
+    /** What is open, and when ([ticks]) it came there without its owner's doing. */
+    private var showing: List<Any?>? = null
+    private var changed: Long? = null
+
+    /** What was on its way to an assistant. */
+    private var onWay = emptyList<Told>()
+    private var sent: Told? = null
+
+    private val live: Boolean get() = fleet.value.link == Link.Live
+
+    init {
+        refresh()
+        viewModelScope.launch { merge(assistants.state, answers.state, lists.state, fleet).collect { refresh() } }
+    }
+
+    /** The screen is there: the lists are asked for often until [left]. */
+    fun shown() = lists.watch(list = true)
+
+    fun left() = lists.unwatch(list = true)
+
+    private fun all(): List<Assistant> {
+        val filter = profiles.current()
+        return assistants.state.value.filter { it.list.id == page || it.goesBy(first) || filter.matches(it.list.profile) }
+    }
+
+    private fun items(all: List<Assistant>): List<BoardItem> {
+        val asks = mutableListOf<BoardItem>()
+        val way = mutableListOf<BoardItem>()
+        for (a in all) for (q in a.list.questions) {
+            val given = answers.state.value.of(a.list.id, q.question.id)
+            val item = item(a, q, given)
+            if (item.stand == Stand.Asks) asks += item else way += item
+        }
+        return asks.sortedBy { it.question?.at ?: Long.MAX_VALUE } + way
+    }
+
+    private fun item(a: Assistant, q: ListQuestion, g: Given?): BoardItem {
+        val (step, why) = when (g?.step) {
+            null, GivenStep.Holding -> AnswerStep.Holding to null
+            GivenStep.Going -> if (live) AnswerStep.Sending to null else AnswerStep.Waiting to "once this phone is connected again"
+            GivenStep.There -> AnswerStep.Sent to null
+            GivenStep.Failed -> AnswerStep.Failed to g.why
+        }
+        return BoardItem(
+            id = "${a.list.id}/${q.question.id}",
+            asked = q.question.text,
+            stand = if (g == null || g.step == GivenStep.Failed) Stand.Asks else Stand.OnItsWay,
+            question = q.question,
+            answer = g?.let {
+                val to = BoardRef(a.list.id, it.question, it.question, it.asked, option = it.label.takeIf { _ -> it.words == null }, words = it.words, send = it.label)
+                BoardAnswer(to, step, it.goes, why)
+            },
+            asker = q.question.from?.session?.let { session(it)?.name?.ifBlank { null } },
+            of = a.list.title,
+            holds = if (q.forGood) ListAnswers.HOLD_FOR_GOOD_MS else ListAnswers.HOLD_MS,
+        )
+    }
+
+    private fun session(id: String): FleetSession? =
+        fleet.value.snapshot?.let { it.sessions + it.offlineSessions }.orEmpty().let { all -> all.firstOrNull { it.sessionId == id } ?: all.firstOrNull { it.jobId == id || id in it.otherIds } }
+
+    /** What to show once [id] needs nothing: the next that asks after it in [order], else the first. */
+    private fun after(id: String, order: List<BoardItem>, now: List<BoardItem>): String? {
+        val asks = now.filter { it.waits && it.id != id }.map { it.id }
+        return order.drop(order.indexOfFirst { it.id == id } + 1).firstOrNull { it.id in asks }?.id ?: asks.firstOrNull()
+    }
+
+    /** [own]: its owner asked for what shows now, so their next tap is meant for it. */
+    private fun refresh(own: Boolean = false) {
+        val read = lists.state.value
+        val all = all()
+        if (page == null) page = all.firstOrNull { it.goesBy(first) }?.list?.id
+        val items = items(all)
+        if (answering && !began && read.loaded) {
+            began = true
+            if (open == null) open = items.firstOrNull { it.waits }?.id
+            if (open == null) ended.trySend(Unit)
+        }
+        val was = _ui.value.board
+        // The open one went without an answer from here.
+        open?.takeIf { id -> read.loaded && items.none { it.id == id } }?.let { id ->
+            was.items.firstOrNull { it.id == id }?.takeIf { it.waits }?.let { gone(it) }
+            go(after(id, was.items, items))
+        }
+        val current = items.firstOrNull { it.id == open }
+        val shows = current?.let { listOf(it.id, it.asked, it.question) }
+        if (own) changed = null else if (shows != showing && shows != null) changed = ticks()
+        showing = shows
+        val shown = all.firstOrNull { it.list.id == (current?.id?.substringBeforeLast('/') ?: page) } ?: if (answering) all.firstOrNull() else null
+        val told = answers.state.value.told
+        // What is no longer on its way, and wasn't refused, is there.
+        onWay.lastOrNull { o -> o.why == null && told.none { it.id == o.id } }?.let { sent = it }
+        onWay = told
+        val error = read.error != null && (read.old.isEmpty() || shown?.list?.id in read.old)
+        _ui.value = AssistantUi(
+            shown = shown,
+            board = BoardUi(
+                name = shown?.list?.title.orEmpty(),
+                loaded = read.loaded,
+                items = items,
+                current = current,
+                at = read.at,
+                notice = notice,
+                unread = shown?.list?.unread ?: 0,
+                sessions = fleet.value.snapshot?.let { it.sessions + it.offlineSessions }.orEmpty().mapTo(HashSet()) { it.sessionId },
+                asker = current?.question?.from?.session?.let(::session),
+            ),
+            own = items.filter { it.waits && it.id.substringBeforeLast('/') == shown?.list?.id },
+            old = read.at.takeIf { !live || error },
+            offline = fleet.value.link.let { it is Link.Reconnecting || it is Link.Failed },
+            told = told.filter { it.list == shown?.list?.id },
+            sent = sent?.takeIf { it.list == shown?.list?.id }?.text,
+        )
+    }
+
+    /** [item] is no longer asked: what was typed for it isn't lost. */
+    private fun gone(item: BoardItem) {
+        val (list, q) = item.id.substringBeforeLast('/') to item.id.substringAfterLast('/')
+        val typed = answers.typed(list, q)
+        notice = "No longer asked: ${withoutMarks(item.asked)}"
+        if (typed.isBlank()) return
+        answers.type(list, q, "")
+        if (answers.typed(list).isBlank()) {
+            answers.type(list, "", typed)
+            notice += ". What you typed is in the field for ${item.of}."
+        }
+    }
+
+    /** Open [next], or be done. */
+    private fun go(next: String?) {
+        open = next
+        if (next == null && answering) ended.trySend(Unit)
+    }
+
+    /** Open question [id]; null for the page. */
+    fun select(id: String?) {
+        open = id
+        refresh(own = true)
+    }
+
+    /** One question on or back ([by] 1 or -1). */
+    fun step(by: Int) {
+        val items = _ui.value.board.items
+        items.getOrNull(items.indexOfFirst { it.id == open } + by)?.let { select(it.id) }
+    }
+
+    fun pick(option: BoardOption): Boolean = give { list, q -> answers.pick(list, q, option.number) }
+
+    fun say(words: String): Boolean = give { list, q ->
+        answers.type(list, q.question.id, words)
+        answers.say(list, q, words)
+    }
+
+    /** Send the answer to the open question that was refused again; words changed since are what goes. */
+    fun again(): Boolean {
+        val a = _ui.value.board.current?.answer ?: return false
+        val typed = typed().trim()
+        if (a.to.words != null || typed.isNotEmpty()) return say(typed.ifEmpty { a.to.words.orEmpty() })
+        return _ui.value.board.current?.question?.options?.firstOrNull { it.label == a.to.option }?.let(::pick) == true
+    }
+
+    /** Answers the open question; the next one shows at once. False when it wasn't taken. */
+    private fun give(how: (String, ListQuestion) -> Boolean): Boolean {
+        // It came under their finger this very moment.
+        if (changed?.let { ticks() - it < BoardViewModel.SETTLE_MS } == true) return false
+        val id = open ?: return false
+        val order = _ui.value.board.items
+        val a = all().firstOrNull { it.list.id == id.substringBeforeLast('/') } ?: return false
+        // Just what is on screen: a newer one may have come this moment.
+        val q = a.list.question(id.substringAfterLast('/'))?.takeIf { it.question == _ui.value.board.current?.question } ?: return false
+        notice = null
+        // Not by what the answer tells at once: it is still the open one then.
+        if (!how(a.list.id, q)) return false
+        go(after(id, order, items(all())))
+        refresh()
+        return true
+    }
+
+    /** Take back the answer that has not gone yet, and show its question. */
+    fun undo() {
+        answers.undo()?.let { select("${it.list}/${it.question}") }
+    }
+
+    private fun typed(): String = open?.let { answers.typed(it.substringBeforeLast('/'), it.substringAfterLast('/')) }.orEmpty()
+
+    fun words(q: BoardQuestion): String = open?.takeIf { it.endsWith("/${q.id}") }?.let { typed() }.orEmpty()
+
+    fun type(words: String) {
+        open?.let { answers.type(it.substringBeforeLast('/'), it.substringAfterLast('/'), words) }
+    }
+
+    /** What is typed for the assistant shown. */
+    fun message(): String = _ui.value.shown?.let { answers.typed(it.list.id) }.orEmpty()
+
+    fun typeMessage(words: String) {
+        _ui.value.shown?.let { answers.type(it.list.id, "", words) }
+    }
+
+    /** Say it to the assistant shown, perhaps [about] one of its requests. */
+    fun tell(words: String, about: String?): Boolean {
+        sent = null
+        return _ui.value.shown?.let { answers.tell(it.list.id, words, about) } == true
+    }
+
+    fun tellAgain(t: Told) = answers.tellAgain(t)
+
+    fun untell(t: Told) = answers.untell(t)
+
+    fun noticed() {
+        notice = null
+        refresh()
+    }
+
+    fun picture(q: BoardQuestion, p: BoardPicture): StateFlow<PictureState> = key(q, p).let { (k, from) -> pictures.of(k, from) }
+
+    fun retryPicture(q: BoardQuestion, p: BoardPicture) = key(q, p).let { (k, from) -> pictures.retry(from) { it == k } }
+
+    /** A picture lies on the machine of the session that made it. */
+    private fun key(q: BoardQuestion, p: BoardPicture): Pair<PictureKey, PictureSource> {
+        val a = _ui.value.shown
+        val from = a?.list?.question(q.id)?.picturesOf?.get(p.path)?.let(::session) ?: a?.session
+        return PictureKey("list:${a?.list?.id}", p.path, "${q.id}@${q.at}:${q.text}") to PictureSource(from?.machine.orEmpty(), from?.sessionId.orEmpty())
+    }
+
+    /** `Answer 3 questions`, for a screen without the questions. */
+    companion object {
+        fun answer(n: Int): String = "Answer ${questions(n)}"
+    }
+}

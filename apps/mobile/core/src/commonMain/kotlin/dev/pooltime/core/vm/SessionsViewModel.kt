@@ -1,5 +1,6 @@
 package dev.pooltime.core.vm
 
+import dev.pooltime.core.lists.Assistant
 import dev.pooltime.core.model.modelPill
 
 import androidx.lifecycle.ViewModel
@@ -53,6 +54,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class SessionsUi(
+    /** The assistants of the profile shown, over everything else and in none of [sections]. */
+    val assistants: List<Assistant> = emptyList(),
     val sections: List<Section> = emptyList(),
     /** The counts of the sessions shown (the profile filter's). */
     val counts: Counts = Counts(),
@@ -110,6 +113,7 @@ class SessionsViewModel(
     private val profileFilter: ProfileFilterStore,
     private val updateNotice: UpdateNoticeStore,
     outbox: Outbox? = null,
+    assistants: StateFlow<List<Assistant>> = MutableStateFlow(emptyList()),
 ) : ViewModel() {
     /** What each session's row says of messages sent to it that this device still keeps. */
     val kept: StateFlow<Map<String, KeptNote>> = (outbox?.messages ?: MutableStateFlow(emptyList()))
@@ -127,12 +131,14 @@ class SessionsViewModel(
     private var shown: List<Section> = emptyList()
     private var shownFor: ListKey? = null
 
-    val ui: StateFlow<SessionsUi> = combine(repo.state, prefs, holding, profileFilter.filter, updateNotice.dismissed) { s, p, hold, chosen, dismissed ->
+    val ui: StateFlow<SessionsUi> = combine(combine(repo.state, assistants, ::Pair), prefs, holding, profileFilter.filter, updateNotice.dismissed) { (s, every), p, hold, chosen, dismissed ->
         val all = s.snapshot
         val profiles = all?.let(::profileCounts).orEmpty()
         val filter = effectiveFilter(chosen, profiles)
         val snap = all?.let { it.copy(sessions = it.sessions.filter(filter::matches), offlineSessions = it.offlineSessions.filter(filter::matches)) }
-        val fresh = snap?.let { sections(it, Filter.parse(p.query), p.mode) }.orEmpty()
+        val mine = every.filter { filter.matches(it.list.profile) }
+        val search = Filter.parse(p.query)
+        val fresh = snap?.let { sections(it, search, p.mode, hidden = mine.mapTo(HashSet()) { a -> a.id }) }.orEmpty()
         // Rows never move under the finger: frozen, the shown layout stays and only row data updates.
         // A change the user made (grouping, search, profile) always applies at once.
         val key = ListKey(p.mode, p.query, p.collapsed, filter)
@@ -142,9 +148,10 @@ class SessionsViewModel(
         // A search looks inside the Automated group, folded or not.
         val folds = if (Filter.parse(p.query).isEmpty) p.collapsed else p.collapsed - AUTOMATED_KEY
         SessionsUi(
+            assistants = mine.filter { a -> search.isEmpty || a.session?.let { search.matches(it) } == true || (search.state == null && a.list.title.lowercase().contains(search.name ?: search.text)) },
             sections = secs,
-            counts = snap?.let(::counts) ?: Counts(),
-            allCounts = all?.let(::counts) ?: Counts(),
+            counts = snap?.let { counts(it, mine) } ?: Counts(),
+            allCounts = all?.let { counts(it, every) } ?: Counts(),
             link = s.link,
             loaded = snap != null,
             mode = p.mode,
@@ -169,7 +176,7 @@ class SessionsViewModel(
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionsUi())
 
     /** The Sessions tab's badge: sessions waiting for you in every profile, whatever the filter. */
-    val needYouBadge: StateFlow<Int> = repo.state.map { st -> st.snapshot?.let(::counts)?.blocked ?: 0 }
+    val needYouBadge: StateFlow<Int> = combine(repo.state, assistants) { st, a -> st.snapshot?.let { counts(it, a) }?.blocked ?: 0 }
         .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
     /** Show [f]'s sessions; remembered for this fleet. */

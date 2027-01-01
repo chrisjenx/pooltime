@@ -22,6 +22,9 @@ sealed interface Route {
     /** [machine]'s [port] in the in-app browser, through port tunnels, opened from [session]. */
     @Serializable data class Browser(val machine: String, val session: String, val port: Int) : Route
 
+    /** What all assistants ask, one question after the other. */
+    @Serializable data object Answers : Route
+
     @Serializable data object NewSession : Route
 
     @Serializable data object Settings : Route
