@@ -4,7 +4,8 @@
 //! with them.
 //!
 //! A machine that goes offline keeps its sessions listed in [`Snapshot::offline_sessions`] for
-//! [`OFFLINE_KEEP`]. Once it is back, those it does not list again stay there (reconnecting) for
+//! [`OFFLINE_KEEP`], until its next report: a poll for commands brings none back
+//! ([`Registry::touch`]). Once it is back, those it does not list again stay there (reconnecting) for
 //! [`RECONNECT_GRACE`] while its agent restores them, then go.
 //!
 //! Delivery to an agent that acks ([`Registry::deliver`]) is at least once: a command handed out
@@ -66,6 +67,7 @@ struct Entry {
     report: MachineReport,
     /// When it sent `report`. A poll for commands says nothing of its sessions.
     reported_at: Instant,
+    /// When it last reported, or polled while online.
     last_seen: Instant,
     queue: VecDeque<QueuedCommand>,
     /// Handed out to an acking agent, not yet acked or answered.
@@ -1444,23 +1446,21 @@ impl Registry {
         at.is_some_and(|at| now.saturating_duration_since(at) < BOARDS_REPORTED)
     }
 
-    /// An agent polling for commands: counts as a heartbeat. `None` until it has reported.
+    /// An agent polling for commands: keeps an online machine online. `None` until it has
+    /// reported.
+    ///
+    /// It brings none back: what a machine that went offline (or was restored from [`Known`])
+    /// listed before may be long out of date, and a session of it may have asked a question
+    /// since. It stays offline, its sessions too, until its next report. Its poll is still woken
+    /// and handed what was queued for it.
     pub fn touch(&mut self, name: &str, now: Instant) -> Option<Arc<Notify>> {
         let stale = self.stale_after;
         let e = self.machines.get_mut(name)?;
-        if e.restored {
-            // Restored from [`Known`]: what it had then may be days old, so it stays offline
-            // (its sessions too) until its first real report.
-            return Some(e.notify.clone());
+        if !e.restored && now.saturating_duration_since(e.last_seen) < stale {
+            e.last_seen = now;
+            e.seen_ms = crate::util::unix_ms(std::time::SystemTime::now());
+            self.version = self.version.wrapping_add(1);
         }
-        if now.saturating_duration_since(e.last_seen) >= stale {
-            e.came_back(now);
-            e.reclaim(true, now);
-            e.peers_sent = None;
-        }
-        e.last_seen = now;
-        e.seen_ms = crate::util::unix_ms(std::time::SystemTime::now());
-        self.version = self.version.wrapping_add(1);
         Some(e.notify.clone())
     }
 
@@ -2449,7 +2449,7 @@ mod tests {
         assert_eq!(s.machines.len(), 1);
         assert!(!s.machines[0].online);
         assert_eq!(r.holder("s1", late), None);
-        r.touch("a", late);
+        r.report("a", report(&["s1"]), late);
         assert_eq!(r.holder("s1", late), Some("a".into()));
     }
 
@@ -2490,7 +2490,7 @@ mod tests {
         r.report("b", report(&["s3"]), t0);
         assert!(r.snapshot(t0).offline_sessions.is_empty());
         let late = t0 + Duration::from_secs(16);
-        r.touch("b", late);
+        r.report("b", report(&["s3"]), late);
         let snap = r.snapshot(late);
         assert_eq!(rows(&snap.sessions), [("b", "s3")]);
         assert_eq!(rows(&snap.offline_sessions), [("a", "s1"), ("a", "s2")]);
@@ -2504,7 +2504,7 @@ mod tests {
         assert_eq!(r.offline_holder("s1", late), Some("a".into()));
         assert_eq!(r.offline_holder("s3", late), None);
         let week = t0 + OFFLINE_KEEP + Duration::from_secs(1);
-        r.touch("b", week);
+        r.report("b", report(&["s3"]), week);
         assert!(r.snapshot(week).offline_sessions.is_empty());
         assert_eq!(
             r.snapshot(week).machines.len(),
@@ -2545,16 +2545,40 @@ mod tests {
     }
 
     #[test]
-    fn a_heartbeat_back_from_offline_lists_the_old_sessions_until_a_report_says_otherwise() {
+    fn a_heartbeat_keeps_a_machine_online_but_brings_none_back() {
         let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
         let mut r = Registry::new(Duration::from_secs(15));
         r.report("a", report(&["s1", "s2"]), t0);
-        let back = t0 + Duration::from_secs(30);
-        r.touch("a", back);
-        assert_eq!(rows(&r.snapshot(back).sessions), [("a", "s1"), ("a", "s2")]);
-        assert!(r.snapshot(back).offline_sessions.is_empty());
-        r.report("a", report(&["s1"]), back + Duration::from_secs(1));
-        let snap = r.snapshot(back + Duration::from_secs(1));
+        // Reports may be slow: polls carry it.
+        for secs in [10, 20, 30] {
+            r.touch("a", at(secs));
+        }
+        assert_eq!(
+            rows(&r.snapshot(at(30)).sessions),
+            [("a", "s1"), ("a", "s2")]
+        );
+        // Silent, then polling again.
+        assert!(r.touch("a", at(60)).is_some(), "its poll is still woken");
+        let snap = r.snapshot(at(60));
+        assert!(!snap.machines[0].online);
+        assert!(snap.sessions.is_empty());
+        assert_eq!(rows(&snap.offline_sessions), [("a", "s1"), ("a", "s2")]);
+        let stop = Command::Stop {
+            session_id: "s1".into(),
+        };
+        assert!(matches!(
+            r.enqueue("a", stop, at(60)),
+            Err(EnqueueError::Offline(_))
+        ));
+        assert_eq!(
+            r.unheard_for("a", at(60)),
+            Some(Duration::from_secs(30)),
+            "since the last that counted"
+        );
+        r.report("a", report(&["s1"]), at(61));
+        let snap = r.snapshot(at(61));
+        assert_eq!(rows(&snap.sessions), [("a", "s1")]);
         assert_eq!(rows(&snap.offline_sessions), [("a", "s2")], "reconnecting");
     }
 

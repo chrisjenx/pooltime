@@ -1406,6 +1406,38 @@ async fn rename_order_and_reply_route_to_the_holder_and_check_capability_and_bod
     }
 }
 
+/// A machine back from a silence polls for commands before it reports. What it lists is from
+/// before the silence: a session may have asked a question since, and a view that saw it online
+/// and asking nothing would send a message it held as the answer (#923).
+#[tokio::test]
+async fn a_machine_back_from_a_silence_stays_offline_until_it_reports() {
+    let stale = Duration::from_millis(400);
+    let f = start(Settings {
+        stale_after: stale,
+        ..Settings::default()
+    })
+    .await;
+    let m = f.join(Role::Machine, "mini").await;
+    let v = f.join(Role::View, "laptop").await;
+    f.report(&m, &machine("mini", &["app"], 1)).await;
+    tokio::time::sleep(stale * 2).await;
+    for _ in 0..2 {
+        let r = f
+            .req("GET", "/fleet/v1/commands?wait=0", Some(&m), None)
+            .await;
+        assert_eq!(r.status(), 200);
+        let snap = f.snapshot(&v).await;
+        assert!(!snap.machines[0].online, "a poll says nothing of sessions");
+        assert!(snap.sessions.is_empty());
+        assert_eq!(snap.offline_sessions.len(), 1);
+    }
+    f.report(&m, &machine("mini", &["app"], 1)).await;
+    let snap = f.snapshot(&v).await;
+    assert!(snap.machines[0].online);
+    assert_eq!(snap.sessions.len(), 1, "live again");
+    assert!(snap.offline_sessions.is_empty());
+}
+
 #[tokio::test]
 async fn a_silent_machine_goes_offline_and_its_sessions_drop() {
     let f = start(Settings {
