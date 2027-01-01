@@ -47,8 +47,8 @@ against bro (needs `bun`; not part of CI). Without that copy, say in the PR that
 cargo run -p harness -- --bro <bro-cli checkout> --scenarios all
 ```
 
-CI (`.github/workflows/ci.yml`) runs fmt, clippy, test and the docs check on Linux (arm64 and
-x86_64). macOS runs the docs check and the tests, for a pull request only some of them (next
+CI (`.github/workflows/ci.yml`) runs fmt and clippy on one Linux machine, and the tests and the docs check on Linux
+arm64 and x86_64, compiled once for each and run in two parts (`.github/workflows/tests.yml`). macOS runs the docs check and the tests, for a pull request only some of them (next
 section). `all checks` is the last job of a pull request and green only when every other job of that
 workflow did its part.
 
@@ -76,7 +76,8 @@ can find something:
   those parts comes up there, before the release.
 - On `main`, a macOS check that still waits gives way to a newer merge's, and shows as cancelled;
   the newer one tests both. Before merging the release pull request, see that the macOS check of the
-  newest commit on `main` that has one is green (a release or docs commit has none), and that the
+  newest commit on `main` where it ran is green (a release or docs commit shows it as skipped: look further back),
+  and that the
   last daily compat run passed. If that newest one shows as cancelled, re-run it: an older commit's
   re-run can take its place in the queue.
 
@@ -88,7 +89,7 @@ where it touches sign-ins, permissions or starting sessions. (A release pull req
 - **Start all reviews at once, beside CI, as soon as the finished work is pushed**: the code, security where needed,
   and the pictures ("UI changes", step 4), each by an agent of its own.
 - **Wait for all of them, then push all fixes together** and mark the pull request ready (at once if there is nothing
-  to fix). Each push starts CI anew, over 20 minutes for code.
+  to fix). Each push starts CI anew.
 - **Every push of fixes gets a second look, at only what changed since the last one**, beside the new CI run; for
   security too where the fixes touch that. Now push again only for what must not be merged as it is: a bug, a
   security or privacy problem, something untrue. The rest goes into an issue and holds nothing up.
