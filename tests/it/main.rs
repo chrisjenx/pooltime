@@ -65,4 +65,5 @@ mod supervisor;
 mod tunnel;
 mod view_crash;
 mod view_ends;
+mod view_profiles;
 mod view_upgrade;

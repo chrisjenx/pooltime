@@ -851,7 +851,7 @@ impl App {
             .unwrap_or_else(|| id.to_owned())
     }
 
-    /// `p`: all profiles → each profile → all profiles.
+    /// `opt+p`: all profiles → each profile → all profiles.
     pub(super) fn cycle_profile(&mut self) {
         let all = self.profiles();
         let next = match self.profile.id() {
@@ -2646,6 +2646,12 @@ impl App {
         if self.arrow_in_text(key) {
             return Action::None;
         }
+        // Also over the machines, whose header names the profile too. Not out of an open box: what it
+        // is about could leave the list.
+        if key.code == KeyCode::Char('p') && alt && !ctrl && !self.peek {
+            self.cycle_profile();
+            return Action::None;
+        }
         if self.mode == ViewMode::Machines {
             return self.machines_key(key, now, second_esc);
         }
@@ -2746,17 +2752,6 @@ impl App {
             }
             KeyCode::Char('?') if self.input.is_empty() && !self.finding => {
                 self.help = !self.help;
-                Action::None
-            }
-            // With nothing to switch between it is a letter as any other.
-            KeyCode::Char('p')
-                if !ctrl
-                    && !alt
-                    && self.input.is_empty()
-                    && !self.finding
-                    && self.profiles().len() > 1 =>
-            {
-                self.cycle_profile();
                 Action::None
             }
             _ => {

@@ -744,8 +744,9 @@ the background and keeps the last value when a read fails. `pool_status = false`
 ### Profiles in the view
 
 When agents serve several Claude Code profiles ([Profiles](#profiles)), the header names the one
-shown beside "Claude Code fleet" ("Work ▾", or "All profiles"). `p` on an empty prompt switches:
-all profiles, then each profile the fleet knows, then all again.
+shown beside "Claude Code fleet" ("Work ▾", or "All profiles"). `Opt+P` switches: all profiles, then
+each profile the fleet knows, then all again. It works with a task typed too, which then starts in
+the profile shown.
 
 - Sessions from agents that report no profile (older ones) show under every profile. In "All
   profiles", with more than one profile in the fleet, each row names its profile beside its
@@ -1328,7 +1329,7 @@ acme/shop
 | `/` | slash command or skill (completions appear); in a quick reply, the session's machine and repo's own |
 | `Tab` (or `Enter`), `↑`/`↓`, `Esc` with completions open | take the highlighted one, move between them, hide them |
 | `Ctrl+O` | choose where new sessions start: `@remote`, `@local` or a machine (the fleet's default is marked); remembered for the next run ([Where new sessions start](#where-new-sessions-start)) |
-| `p` on an empty prompt | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
+| `Opt+P` | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
 | `Ctrl+G` | move the session to another machine: `@remote`, `@local` or a machine; on a moving session, abort the move ([Moving a session](#moving-a-session)) |
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group. An [assistant](#setting-up-an-assistant) that you haven't approved: asks whether to stop it |
 | `Ctrl+P` | answer the session's question on a page in your browser, with its pictures and yours ([Answering in the browser](#answering-in-the-browser)) |
@@ -1341,6 +1342,9 @@ acme/shop
 | `Esc` | close what is open; on typed text press it twice to clear (`Ctrl+Y` brings it back); with nothing open, quit |
 | `Ctrl+C` | clear typed text, in a quick reply, the find box and a name too; on an empty prompt press it twice to quit |
 | `Ctrl+Z`, `/exit`, `/quit` | quit |
+
+The `Opt` keys need a terminal that sends Option as Meta (`Esc`). If `Opt+P` types `π`, turn that on: in Terminal, Settings → Profiles → Keyboard → "Use Option as Meta Key"; in
+iTerm2, Settings → Profiles → Keys → Left Option key: "Esc+".
 
 Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
 `Opt+F`). When the prompt or a quick reply spans more than one row on screen, whether from new lines
