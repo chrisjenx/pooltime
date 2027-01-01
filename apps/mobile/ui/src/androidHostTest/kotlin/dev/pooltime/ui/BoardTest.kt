@@ -31,7 +31,6 @@ import androidx.compose.ui.text.TextLayoutResult
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.DeepLinks
 import dev.pooltime.core.board.BoardInfo
-import dev.pooltime.core.notify.AppForeground
 import dev.pooltime.core.proto.Block
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.Capability
@@ -152,8 +151,7 @@ class BoardTest {
 
     @After
     fun tearDown() {
-        koin.close()
-        AppForeground.set(false)
+        rule.endApp(koin)
     }
 
     private fun show(theme: ThemeMode = ThemeMode.Light, open: Boolean = true) {
