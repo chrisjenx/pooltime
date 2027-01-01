@@ -676,6 +676,11 @@ class Collect(unittest.TestCase):
         self.took(session(tempo="active", answered=[{"key": "t1", "question": "Q?", "answer": "A"}]))
         self.assertEqual([(q["open"], q["answer"], q["freed"]) for q in self.s.read("questions.json", [])], [(False, "A", None)])
         self.assertEqual(len(self.events()), had)
+        self.took(session(takes=False, tempo="blocked", dialogs=[{"key": "t2", "questions": [{"question": "R?", "options": [{"label": "A"}]}]}]))
+        self.s.hold("Q2", "A")
+        self.s.hand_over("Q2")
+        self.took(session(tempo="active", answered=[{"key": "t2", "question": "R?", "answer": "B"}]))
+        self.assertIn("otherwise than here, and that counts: R? → B", self.events()[-1])
 
     def test_a_question_taken_over_outlives_other_words(self):
         waits = dict(state="blocked", tempo="blocked")

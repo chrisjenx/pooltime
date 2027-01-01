@@ -6,8 +6,8 @@ from store import of_session  # noqa: E402
 
 
 def reason(store, again, told):
-    unsent = store.unsent()
-    if unsent and told != [q["id"] for q in unsent]:
+    unsent = [] if again else store.unsent()  # once at the end of a turn, or it could hold one for ever
+    if unsent:
         return [q["id"] for q in unsent], f"Not sent yet. {store.to_send(unsent)}"
     unsorted = [m["id"] for m in store.unsorted()]
     if unsorted and told != unsorted:

@@ -464,12 +464,16 @@ class Hooks(unittest.TestCase):
         for _ in range(2):  # at the end of every turn, but not twice in one
             told, why = stop.reason(self.s, False, None)
             self.assertEqual(told, ["Q1"])
+            self.s.write("sessions.json", {"sessions": [{"name": "check", "id": "c3", "machine": ".", "running": [], "dialogs": []}]})  # also when the dialog is gone
             self.assertIn(json.dumps(call), why)
             self.assertNotEqual(stop.reason(self.s, True, told)[0], ["Q1"])
         run = lambda given: subprocess.run([sys.executable, "-I", os.path.join(HOOKS, "guard.py")], input=json.dumps({"tool_name": "mcp__x__fleet_answer", "tool_input": given}),  # noqa: E731
                                            capture_output=True, text=True, env={**os.environ, "ASKS_DIR": self.s.dir}).stdout
         self.assertIn("deny", run({**call, "answers": [{"question": "Which?", "picked": ["A"]}]}))
         self.assertEqual(stop.reason(self.s, False, None)[0], ["Q1"])  # a refused call sent nothing
+        self.s.ask("And?", ["A"], who="check", key="c3:unwritten-1:1")
+        self.assertNotEqual(stop.reason(self.s, False, None)[0], ["Q1"])  # the call would be refused
+        self.change(lambda q: q.update(open=False, settled="over"), "Q2")
         self.assertEqual(run(call), "")
         self.assertNotEqual(stop.reason(self.s, False, None)[0], ["Q1"])
 
@@ -489,7 +493,11 @@ class Hooks(unittest.TestCase):
         self.assertIn("done, no fault", told({"answered": there, "dialogs": []}))
         self.assertNotIn("otherwise", told({"answered": there, "dialogs": []}))
         self.assertIn("that counts: Q1 there: A", told({"answered": [{**there[0], "answer": "A"}, there[1]], "dialogs": []}))
+        self.s.sent("t1")
         self.assertIn("can't be read", told(None))
+        self.assertEqual(stop.reason(self.s, False, None)[0], ["Q1", "Q2"])  # not left at that
+        self.s.sent("t1")
+        had = self.s.read("questions.json", [])
         for seen in ([], [{**a, "key": "t0"} for a in there]):  # an older dialog's answers are not this one's
             said = told({"answered": seen, "dialogs": []})
             words = json.loads(said[said.index("adding nothing: ") + 16:])
@@ -497,8 +505,21 @@ class Hooks(unittest.TestCase):
             for part in ("Your question: Which colour?\nTheir answer, word for word: B", "Your question: Which size?\nTheir answer, word for word: as big as it gets"):
                 self.assertIn(part, words)
         self.assertEqual(self.s.read("questions.json", []), had)
-        self.assertIn("still open", told({"answered": [], "dialogs": [{"key": "t1"}]}))
+        self.assertIn("still open", told({"answered": [], "dialogs": [{"key": "t1", "questions": [{"question": "Which colour?"}]}]}))
         self.assertEqual([q["held"] for q in self.s.held()], ["B", "as big as it gets"])
+
+    def test_an_answer_to_a_dialog_that_got_another_id_is_found_by_its_question(self):
+        import refused
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        self.s.write("sessions.json", {"sessions": [{"name": "check", "id": "c3", "machine": ".", "running": [], "dialogs": ["unwritten-1"]}]})
+        self.s.ask("Which colour?", ["A", "B"], who="check", key="c3:unwritten-1:0")
+        hear.hear("Q1: 2", self.s)
+        failed = {"tool_input": {"session": "c3", "dialog": "unwritten:1"}, "error": "moved on: that dialog is not open there any more"}
+        at = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - ago))  # noqa: E731
+        told = lambda **a: refused.refused(failed, self.s, lambda *_: {"answered": [{"key": "toolu_9", "question": "Which colour?", "answer": "A", "at": at(0), **a}], "dialogs": []})  # noqa: E731
+        self.assertIn("that counts: Q1 there: A", told())  # they chose otherwise in the session: B never goes there
+        self.assertIn("SendMessage", told(question="Which size?"))
+        self.assertIn("SendMessage", told(at=at(9000)))  # the same question, answered long before this one was asked
 
     def test_an_answer_they_took_back_or_changed_does_not_come_again(self):
         for how in (lambda: self.s.reopen("Q2"), lambda: self.s.hold("Q2", "A")):

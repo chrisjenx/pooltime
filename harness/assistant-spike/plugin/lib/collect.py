@@ -4,7 +4,7 @@ import calendar, concurrent.futures, fcntl, json, os, queue, re, signal, subproc
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import board, fleet, prs, steps  # noqa: E402
 from belongs import points_back  # noqa: E402
-from store import FREED, GONE, LONG, Store, belonging, now, speaks_of_pictures, their_words  # noqa: E402
+from store import FREED, GONE, LONG, Store, belonging, now, speaks_of_pictures, squash, their_words  # noqa: E402
 
 EVERY, HOLD, IDLE, DONE, CHECKS, STILL = 60, 180, 1200, 45, 600, 4 * 3600
 STEERED = 3600  # how long one started for the owner to steer may wait for their first word
@@ -303,6 +303,8 @@ class Collector:
                     if q["key"] in open_keys:
                         q.update(freed=None, tried=False)  # nobody closed it: once more
                     elif there:  # it got in after all: nothing is left to hand over
+                        if squash(there) != squash(q.get("held") or ""):
+                            self.event(state, f"the owner answered {q['who']} ({q['id']}) in the session itself, otherwise than here, and that counts: {one_line(q['text'], 90)} → {one_line(there, 200)}", key=f"answered:{q['key']}")
                         q.update(open=False, answer=there, held=None, answered_at=now(), freed=None, settled=GONE)
                     else:
                         q.update(open=False, answer=q.pop("held", None), answered_at=now(), freed=None)
