@@ -96,11 +96,22 @@ fn both(rows: u16, cols: u16, reads: &[&str]) -> Both {
 }
 
 /// What Claude Code 2.1.354 sent, recorded with the terminal's questions answered as the named
-/// terminal does: a line `size ROWS COLS`, and then one for each frame.
+/// terminal does: a line `size ROWS COLS`, and then one for each frame; `mark` where the links
+/// are looked at before a key is pressed.
 fn recorded(name: &str) -> Vec<String> {
     let text = match name {
         "iterm2" => include_str!("../../../tests/fixtures/claude-code-screen/iterm2.txt"),
         "ghostty" => include_str!("../../../tests/fixtures/claude-code-screen/ghostty.txt"),
+        "question" => include_str!("../../../tests/fixtures/claude-code-screen/question.txt"),
+        "question-keys" => {
+            include_str!("../../../tests/fixtures/claude-code-screen/question-keys.txt")
+        }
+        "question-tall" => {
+            include_str!("../../../tests/fixtures/claude-code-screen/question-tall.txt")
+        }
+        "question-dash" => {
+            include_str!("../../../tests/fixtures/claude-code-screen/question-dash.txt")
+        }
         _ => include_str!("../../../tests/fixtures/claude-code-screen/layouts.txt"),
     };
     let plain = |l: &str| {
@@ -113,7 +124,7 @@ fn recorded(name: &str) -> Vec<String> {
     text.lines().map(plain).collect()
 }
 
-/// A recording played; the links after each of its sizes.
+/// A recording played; the links after each of its sizes, and at its marks.
 fn play(name: &str) -> Vec<Vec<Linked>> {
     let mut b: Option<Both> = None;
     let mut out = Vec::new();
@@ -128,6 +139,8 @@ fn play(name: &str) -> Vec<Vec<Linked>> {
                 }
                 None => b = Some(Both::new(rows, cols)),
             }
+        } else if l == "mark" {
+            out.extend(b.as_ref().map(|b| b.linked.texts()));
         } else if let Some(b) = b.as_mut() {
             b.read(l.as_bytes(), &|| format!("{l:?}"));
         }
@@ -200,6 +213,157 @@ fn a_long_path_is_one_link_in_every_kind_of_text() {
         // end of its path is a link of Claude Code's own.)
         assert_eq!(names, "uqert", "size {size}: {ours:#?}");
     }
+}
+
+/// The folder of the paths in the recorded questions (2.1.358), 91 characters long.
+const SHOTS: &str = "/Users/me/git/app/.claude/worktrees/x-nightly-fee-check/build/qa/\
+                     x-nightly-fee-check/shots/";
+
+/// The links of ours, as the rows they are on.
+fn ours(links: Vec<Linked>) -> Vec<Linked> {
+    links
+        .into_iter()
+        .filter(|l| l.1.starts_with(BASE))
+        .collect()
+}
+
+/// A path in a question's text and in an option's description, at three widths: the first as it
+/// was reported (the row happens to end in a hyphen), one where a whole path fits a row.
+#[test]
+fn a_path_in_a_question_is_one_link() {
+    let (mail, after, before) = (
+        format!("{SHOTS}fee-check-email.png"),
+        format!("{SHOTS}after.png"),
+        format!("{SHOTS}before.png"),
+    );
+    let got: Vec<Vec<Linked>> = play("question").into_iter().map(ours).collect();
+    // Where each path is broken, in characters; 0 where it is not.
+    let want = [[95, 0, 0], [79, 63, 79], [63, 47, 63]].map(|at| {
+        let mut links = vec![link(
+            &["docs/notes.md:12"],
+            "/Users/me/app/docs/notes.md?line=12#L12",
+        )];
+        for (path, at) in [&mail, &after, &before].into_iter().zip(at) {
+            let rows = [&path[..at], &path[at..]];
+            links.push(link(&rows[usize::from(at == 0)..], path));
+        }
+        links
+    });
+    assert_eq!(got, want);
+}
+
+/// The same once another option is chosen, and in the next question, which takes several answers.
+#[test]
+fn a_question_keeps_its_links_as_keys_are_pressed() {
+    let broken = |names: [(&str, usize); 3]| {
+        names.map(|(name, at)| {
+            let path = format!("{SHOTS}{name}");
+            link(&[&path[..at], &path[at..]], &path)
+        })
+    };
+    let notes = link(
+        &["docs/notes.md:12"],
+        "/Users/me/app/docs/notes.md?line=12#L12",
+    );
+    let first = broken([
+        ("fee-check-email.png", 79),
+        ("after.png", 63),
+        ("before.png", 79),
+    ]);
+    let first = [&[notes], &first[..]].concat();
+    let next = broken([("mails.html", 66), ("all.png", 80), ("none.png", 80)]).to_vec();
+    let got: Vec<Vec<Linked>> = play("question-keys").into_iter().map(ours).collect();
+    assert_eq!(got, [first.clone(), first, next.clone(), next]);
+}
+
+/// One taller than the screen: its title isn't in view at first, then its keys aren't either, and
+/// at last not even the chosen option. Then it could be a drawing in an answer, and neither row
+/// has a link rather than one to a wrong file.
+#[test]
+fn a_question_taller_than_the_screen_has_links() {
+    let mail = format!("{SHOTS}fee-check-email.png");
+    let whole = link(&[&mail[..95], &mail[95..]], &mail);
+    let got = play("question-tall").into_iter().map(|links| {
+        let mail = ours(links)
+            .into_iter()
+            .filter(|l| l.1.ends_with("email.png"));
+        mail.collect::<Vec<_>>()
+    });
+    let got: Vec<Vec<Linked>> = got.collect();
+    assert_eq!(
+        got,
+        [
+            vec![whole.clone()],
+            vec![whole.clone()],
+            vec![whole],
+            vec![]
+        ]
+    );
+}
+
+/// A click on any row of the path finds the whole file, so it opens that and never reaches the
+/// question.
+#[test]
+fn a_click_on_a_path_in_a_question_opens_the_file() {
+    let lines = recorded("question");
+    let mut b = Both::new(40, 112);
+    for l in lines[1..].iter().take_while(|l| !l.starts_with("size ")) {
+        b.read(l.as_bytes(), &|| format!("{l:?}"));
+    }
+    let links = b.linked.links();
+    let mail = links.iter().find(|l| l.url.ends_with("email.png"));
+    let mail = mail.expect("the path is a link");
+    assert_eq!(mail.rows.len(), 2);
+    for (row, col, text) in &mail.rows {
+        for at in [*col, col + text.len() as u16 - 1] {
+            let (row, press) = (*row as u16, format!("\x1b[<0;{};{}M", at + 1, row + 1));
+            assert_eq!(b.relink.url_at(row, at).as_ref(), Some(&mail.url));
+            let click = format!("{press}{}", press.replace('M', "m"));
+            let judged = super::clicks::Clicks::default().input(
+                click.as_bytes(),
+                std::time::Instant::now(),
+                |r, c| b.relink.url_at(r, c),
+            );
+            assert_eq!(judged.open, [(mail.url.clone(), 0)]);
+            assert!(judged.pass.is_empty(), "{:?}", judged.pass);
+        }
+    }
+}
+
+/// A drawing in an answer stands behind the same bar in the same column, but its full rows run to
+/// the edge: one that ends where a question's would is not joined to the next.
+#[test]
+fn a_drawing_in_an_answer_is_no_question() {
+    let folder = "/tmp/a-long-folder/of-drawings/one-";
+    let text =
+        |top: &str| format!("\x1b[2J\x1b[H{top}\r\n  │ {folder}\r\n  │ README.md is new\r\n");
+    let cols = 4 + folder.len() as u16 + 2;
+    let readme = link(&["README.md"], "/Users/me/app/README.md");
+    let title = format!("{}\r\n  Ask · Folder", "─".repeat(usize::from(cols)));
+    for (top, want) in [
+        ("⏺ It is there:", vec![readme]),
+        // Nothing says what it is in.
+        ("", vec![]),
+        (
+            &title,
+            vec![link(&[folder, "README.md"], &format!("{folder}README.md"))],
+        ),
+    ] {
+        assert_eq!(both(8, cols, &[&text(top)]).linked.texts(), want, "{top:?}");
+    }
+}
+
+/// A folder that really ends in a hyphen, over a line that starts with a file name: the file is
+/// its own, unless the folder fills its row to the last column. That can't be told from a broken
+/// path, in any text (docs/fleet.md).
+#[test]
+fn a_folder_that_ends_in_a_hyphen_is_not_joined_to_the_next_line() {
+    let readme = link(&["README.md"], "/Users/me/app/README.md");
+    let notes = link(&["notes.md"], "/Users/me/app/notes.md");
+    let joined = format!("{SHOTS}fe-README.md");
+    let full = link(&[&joined[..94], "README.md"], &joined);
+    let got: Vec<Vec<Linked>> = play("question-dash").into_iter().map(ours).collect();
+    assert_eq!(got, [vec![full, notes.clone()], vec![readme, notes]]);
 }
 
 /// Characters terminals draw and the model's store doesn't.
