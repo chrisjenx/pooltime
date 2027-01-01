@@ -2320,6 +2320,54 @@ mod inference {
     }
 
     #[tokio::test]
+    async fn accounts_serve_again_at_once_when_the_token_host_is_back() {
+        // Every token has expired and the token host is down for a while.
+        let fake = FakeAnthropic::start().await;
+        fake.script(MESSAGES, vec![Reply::json(200, &ok_message(1, 1))]);
+        let down = Arc::new(AtomicBool::new(true));
+        let d = down.clone();
+        fake.route(TOKEN, move |_, i| {
+            if d.load(Ordering::SeqCst) {
+                return Reply::error(503, "api_error", "down");
+            }
+            Reply::json(
+                200,
+                &json!({"access_token": format!("new-{i}"), "refresh_token": format!("next-{i}"), "expires_in": 3600}),
+            )
+        });
+        let pool = Pool::new();
+        pool.add_account("second", ProviderId::Anthropic, 200, ACCESS);
+        expire(&pool, "work");
+        expire(&pool, "second");
+        let booted = pool
+            .boot(Boot::default().provider(anthropic(&pool, &fake)))
+            .await;
+        let erroring = |id: &str| {
+            let now = OffsetDateTime::now_utc();
+            pool.state.erroring(&id.parse().unwrap(), now).is_some()
+        };
+
+        // Claude Code tries again and again: far past what shows an account as `erroring`.
+        for n in 1..=10 {
+            let resp = post(booted.addr, &simple_body()).await;
+            assert_eq!(resp.status, 502, "{}", resp.text());
+            // That is only shown: every request still tries both.
+            assert_eq!(fake.requests_to(TOKEN).len(), 2 * n);
+        }
+        assert!(erroring("work") && erroring("second"));
+
+        // The very next request is served, and so is the other account's when it gets one.
+        down.store(false, Ordering::SeqCst);
+        for id in ["work", "second"] {
+            let resp = post(booted.addr, &simple_body()).await;
+            assert_eq!(resp.status, 200, "{}", resp.text());
+            assert_eq!(resp.header("x-pool-account"), Some(id));
+            assert!(!erroring(id), "{id}");
+            limited(&pool, id);
+        }
+    }
+
+    #[tokio::test]
     async fn token_host_dns_failure_keeps_a_still_valid_token() {
         // Inside the refresh skew (expires in 60 s, skew 5 min) but not expired.
         let fake = FakeAnthropic::start().await;
