@@ -201,6 +201,11 @@ fn life(s: &FleetSession, now: u64) -> Life {
     if covers::asks(i) {
         return match &i.with {
             Some(_) => Life::Waits(Some("an answer that another session gets".into()), None),
+            // The assistant was told meanwhile.
+            None if covers::for_assistant(i) => match since.or(i.finished_at) {
+                Some(at) if past(at) >= IDLE => Life::Still(Why::Idle, Some(at)),
+                _ => Life::Waits(Some("an answer from the assistant".into()), None),
+            },
             None => Life::Asks,
         };
     }

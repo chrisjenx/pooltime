@@ -3578,9 +3578,9 @@ The first that fits counts:
 | `state` | Means | With it |
 |---|---|---|
 | `closed` | it is over | `live`: since when it is there, and where you find it |
-| `answer` | something about it waits for you: a question, a dialog or permission prompt of its session, a decision announced | `asks`: which (`Q7`, `dialog:…`). What a session asks stands at one request only |
+| `answer` | something about it waits for you: a question, a dialog or permission prompt of its session, a decision announced | `asks`: which (`Q7`, `dialog:…`). What a session asks stands at one request only. A question it only wrote in its text is the assistant's to answer, as for [the alert](push.md#one-alert-for-an-assistant): `waiting`, and `stuck` after 20 minutes |
 | `close` | every step but your own has passed: your press closes it | `live`, and `press`, which a view sends back with your press: each request it is to (`items`), with its title and where to find it. A part that waits for the press on its whole has this state too, or `pass`, without `press` |
-| `pass` | your own step has come, more comes after it, and the assistant said where to look: your press passes only that step, one at a time where several parts are at one | as `close` |
+| `pass` | your own step has come, more comes after it, and the assistant said where to look: your press passes only that step, one at a time where several parts are at one. Once the assistant's question about it is there, which also reaches your phone, the state is `answer` instead, and what you do first counts | as `close` |
 | `finished` | every step has passed and none is yours: the assistant closes it | `live` |
 | `queued` | nobody has begun it | |
 | `working` | its session, or something that session started, is at work, or was less than 20 minutes ago | `who`: the session, when it was last active (`active_at`, left out: now), what it `says` |
@@ -3592,6 +3592,8 @@ The first that fits counts:
 - **`stuck` begins** about when the assistant is told too: after 20 minutes without a sign of life, or 5 after it was told that its session ended. What the assistant has to do
   itself gets an hour first, and is `waiting` for it until then: to take up what you said, a request that nobody is on, or a next step whose time has come (at night until the morning).
 - `ask` is a step of yours in the middle of the work where nobody asked you, or said where to look.
+- **You are asked once.** After your press the assistant can't ask about that request until it was told of the press, and there is no second question about a step
+  while one is open.
 
 ### The page of a list
 

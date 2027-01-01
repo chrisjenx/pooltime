@@ -328,9 +328,10 @@ fn a_press_is_to_each_thing_that_it_passes() {
         set(&mut l, n, json!({"live": format!("pictures of {n}")}), 7).unwrap();
     }
     for n in [2, 3] {
-        // The one that waits its turn is no less asked about.
-        assert!(l.is_pressable(3, "you look") && l.waits_for_press(3).is_some());
-        assert_eq!(l.due(3, 10, |_| true), None);
+        // The one that waits its turn is to be asked about no less.
+        assert_eq!(l.step_to_ask(3), Some("you look"));
+        let due = l.due(3, 10, |_| true).map(|d| d.why);
+        assert_eq!(due, Some(crate::fleet::list::steps::Why::Step));
         let p = l.press(1).unwrap();
         assert_eq!(p.live().1, Some(&*format!("pictures of {n}")));
         assert_eq!((p.items[0].request, p.items.len()), (n, 1));
@@ -483,4 +484,90 @@ fn what_was_closed_since_is_not_taken_back() {
     let was = l.clone();
     assert!(l.unsay_fine(2).is_err());
     assert_eq!(l, was);
+}
+
+/// A request at their look, with more after it, and the question whether that is fine.
+fn at_their_look() -> (Whole, Ask) {
+    let mut l = list(false);
+    request(&mut l, 1, json!({"passed": {"building": built(5)}}));
+    set(&mut l, 1, json!({"live": "the pictures in #7"}), 7).unwrap();
+    let ask = json!({"text": "Good like this?", "kind": "look", "request": "R1", "stage": "you look",
+        "yes": 1, "areas": {}, "options": [{"label": "Yes"}, {"label": "No"}]});
+    (l, serde_json::from_value(ask).unwrap())
+}
+
+const PRESSED: super::super::Source = super::super::Source::Pressed;
+
+#[test]
+fn a_question_about_their_step_takes_the_place_of_the_press() {
+    let (mut l, ask) = at_their_look();
+    let why = |l: &Whole| l.due(1, 10, |_| true).map(|d| d.why);
+    assert_eq!(why(&l), Some(crate::fleet::list::steps::Why::Step));
+    let shown = l.press(1).unwrap().shown();
+    l.ask(ask.clone(), 10).unwrap();
+    assert_eq!((l.press(1), why(&l), l.step_to_ask(1)), (None, None, None));
+    assert!(!l.say_fine(1, &shown, 11), "a press that was on its way");
+    // Nor is there a second question about it, in other words.
+    let mut again = ask.clone();
+    again.text = "Is it fine?".into();
+    assert!(l.ask(again.clone(), 11).unwrap_err().contains("Q1 asks"));
+
+    // Their yes there settles both, before and after the assistant read it.
+    let mut yes = l.clone();
+    yes.answer(1, Some(1), None, PRESSED, 12).unwrap();
+    assert_eq!(yes.press(1), None);
+    yes.tell(13);
+    assert_eq!((yes.press(1), yes.step_to_ask(1)), (None, None));
+    assert_eq!(yes.stage(1).unwrap().name, "live");
+
+    // So does a no, until something came of it.
+    let mut no = l.clone();
+    no.answer(1, Some(2), None, PRESSED, 12).unwrap();
+    assert_eq!(no.press(1), None);
+    no.tell(13);
+    assert_eq!((no.press(1), no.step_to_ask(1)), (None, None));
+    set(&mut no, 1, json!({"live": "new pictures"}), 14).unwrap();
+    assert_eq!(no.step_to_ask(1), Some("you look"));
+
+    // Taken back unanswered, the press is there again.
+    l.settle("Q1", "asked too early", 12).unwrap();
+    assert!(l.press(1).is_some());
+}
+
+#[test]
+fn what_they_just_pressed_is_not_asked() {
+    let (mut l, ask) = at_their_look();
+    assert!(press(&mut l, 1, 20));
+    // With the stage or without, and whatever part of it is named.
+    let mut other = ask.clone();
+    (other.stage, other.yes) = (None, None);
+    request(&mut l, 2, json!({"parent": 1}));
+    let mut part = other.clone();
+    part.request = Some("R2".into());
+    let was = l.clone();
+    for (ask, now) in [(&ask, 21), (&other, 21), (&part, 21), (&ask, 20 + GRACE)] {
+        let why = l.ask(ask.clone(), now).unwrap_err();
+        assert!(why.contains("list_show in a minute"), "{why}");
+    }
+    assert_eq!(l, was);
+
+    // Taken back, it is theirs to answer again, in one place.
+    let mut back = l.clone();
+    back.unsay_fine(1).unwrap();
+    back.ask(ask.clone(), 30).unwrap();
+    assert_eq!(back.press(1), None);
+
+    // Once it was told, the assistant knows that the step is over.
+    l.tell(20 + GRACE);
+    assert_eq!(l.step_to_ask(1), None);
+    l.ask(other, 21 + GRACE).unwrap();
+
+    // One that their press closed is not asked about either.
+    let mut l = list(true);
+    request(&mut l, 1, finished());
+    assert_eq!((l.step_to_ask(1), l.due(1, 10, |_| true)), (None, None));
+    assert!(press(&mut l, 1, 20));
+    let mut may_i = ask;
+    (may_i.stage, may_i.yes) = (None, None);
+    assert!(l.ask(may_i, 21).unwrap_err().contains("in a minute"));
 }

@@ -63,6 +63,11 @@ pub fn only_for_owner(s: &SessionInfo) -> bool {
     asks || board || s.needs_you.as_ref().is_some_and(|f| !f.ended)
 }
 
+/// Whether the assistant that looks after `s` is to answer what it asks ([`only_for_owner`]).
+pub fn for_assistant(s: &SessionInfo) -> bool {
+    s.alerts_with.is_some() && asks(s) && read_in_text(s)
+}
+
 /// The id of the dialog `s` waits at, by its transcript or by the hook that waits beside it. `None`
 /// while another one may be the one it shows: several are open, or the two name different ones (the
 /// transcript's may be of an older look).

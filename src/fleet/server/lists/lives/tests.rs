@@ -36,6 +36,14 @@ fn what_a_session_is_at() {
     let long = 3 * 60 * MIN;
     let still = |why| Life::Still(why, Some(NOW - long));
     let waits = |what: &str| Life::Waits(Some(what.into()), None);
+    let in_text = |ago| {
+        session(|s| {
+            s.info.state = SessionState::Blocked;
+            s.info.needs = Some("Shall I do the footer too?".into());
+            s.info.activity = at(Idle, ago);
+            s.info.alerts_with = Some(Default::default());
+        })
+    };
     let cases = [
         (
             "active",
@@ -95,6 +103,27 @@ fn what_a_session_is_at() {
         (
             "asks",
             session(|s| s.info.state = SessionState::Blocked),
+            Life::Asks,
+        ),
+        (
+            "asks the assistant in its text, lately",
+            in_text(5 * MIN),
+            waits("an answer from the assistant"),
+        ),
+        (
+            "asks the assistant in its text",
+            in_text(long),
+            still(Why::Idle),
+        ),
+        (
+            "asks in its text, and no assistant looks after it",
+            FleetSession {
+                info: SessionInfo {
+                    alerts_with: None,
+                    ..in_text(long).info
+                },
+                ..in_text(long)
+            },
             Life::Asks,
         ),
         (
