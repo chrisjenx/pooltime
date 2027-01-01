@@ -118,7 +118,7 @@ const val SHOWS_WITHIN_MS = 30_000L
 
 fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
     // What was refused, or waited for the question still there, keeps its line while the machine looks.
-    OutState.Sending -> at.session?.takeIf { at.guards && m.card == null && !m.answering && (m.refused || (m.waited && waitsForQuestion(m, it, at.guards, at.open, at.now))) }
+    OutState.Sending -> at.session?.takeIf { at.guards && !m.bare && m.card == null && !m.answering && (m.refused || (m.waited && waitsForQuestion(m, it, at.guards, at.open, at.now))) }
         ?.let { Delivery.Waiting(question(m, it, at).copy(checking = true)) } ?: Delivery.Sending
     OutState.Unsure -> Delivery.Unsure(m.why)
     OutState.Refused -> if (m.why == Outbox.GONE && m.maybe) Delivery.Unsure(gone = true) else Delivery.Refused(
@@ -133,7 +133,7 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
         val new = m.tries == 0 && !m.maybe
         when {
             at.offline != null -> waits(WaitsOn.Machine(at.offline.machine))
-            m.card == null && at.session != null && (m.refused || waitsForQuestion(m, at.session, at.guards, at.open, at.now)) -> waits(question(m, at.session, at))
+            m.card == null && at.session != null && (m.refused || waitsForQuestion(m, at.session, at.guards && !m.repeatsBare, at.open, at.now)) -> waits(question(m, at.session, at))
             new && at.link == Link.Connecting -> Delivery.Sending
             at.link is Link.Failed -> waits(WaitsOn.Access(at.link.error.message ?: "the server refuses this phone"))
             m.why == Outbox.LOCKED -> waits(WaitsOn.Access("this phone's access was revoked"))
@@ -166,7 +166,7 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
 }
 
 private fun question(m: OutMessage, s: FleetSession, at: Surroundings) =
-    WaitsOn.Question(askedText(s) ?: at.card, refused = m.refused, guarded = at.guards, ready = at.link == Link.Live)
+    WaitsOn.Question(askedText(s) ?: at.card, refused = m.refused, guarded = at.guards && !m.repeatsBare, ready = at.link == Link.Live)
 
 /** What [s] asks, as far as the list of sessions says. */
 private fun askedText(s: FleetSession): String? = s.question?.questions?.firstOrNull()?.question?.takeIf { it.isNotBlank() }

@@ -182,9 +182,73 @@ class HeldMessageTest {
         state.value = fleet(asking.copy(needs = "answer: Delete the branch? (yes / no)"))
         later()
         assertEquals(listOf(Sent("Hello", null)), sent)
+        answer = { ok }
         state.value = fleet(free)
         later()
-        assertEquals(Sent("Hello", ""), sent.last())
+        // As it went: a machine looks for it on those terms only.
+        assertEquals(listOf(Sent("Hello", null), Sent("Hello", null)), sent)
+    }
+
+    /** Said another way, the machine could miss that it has it, and deliver it twice. */
+    @Test
+    fun anUnconfirmedTryIsRepeatedAsItWent() = runTest {
+        state.value = fleet(free)
+        answer = { throw lost }
+        val box = outbox()
+        box.put("Hello")
+        runCurrent()
+        state.value = fleet(asking)
+        later()
+        assertEquals(listOf(Sent("Hello", null)), sent)
+        // It can't go as no answer any more, so the button says what it does.
+        assertEquals(Delivery.Waiting(WaitsOn.Question("Which branch? (main / next)", guarded = false), maybe = true), box.says())
+        box.press("m1", answer = false)
+        runCurrent()
+        assertEquals(1, sent.size)
+        answer = { ok }
+        state.value = fleet(free)
+        later()
+        assertEquals(listOf(Sent("Hello", null), Sent("Hello", null)), sent)
+    }
+
+    @Test
+    fun aRunStaysInOrderWhenATryFails() = runTest {
+        val box = outbox()
+        box.put("One")
+        box.put("Two")
+        runCurrent()
+        answer = { throw ApiError.Server(429, "slow down") }
+        box.press("m2", answer = false)
+        runCurrent()
+        assertEquals(listOf(Sent("One", "")), sent)
+    }
+
+    @Test
+    fun whatStandsBehindARefusedOneAnswersNothingEither() = runTest {
+        // Marked: One goes guarded, and a question the list doesn't show refuses it.
+        state.value = fleet(marked)
+        answer = { throw over }
+        val box = outbox()
+        box.put("One")
+        runCurrent()
+        state.value = fleet(free)
+        box.put("Two")
+        runCurrent()
+        state.value = fleet(free)
+        answer = { ok }
+        later()
+        assertEquals(Sent("Two", ""), sent.last())
+    }
+
+    @Test
+    fun sendNowNeverAnswersOnAMachineThatWentBackAVersion() = runTest {
+        val box = outbox()
+        box.put("Hello")
+        runCurrent()
+        box.press("m1", answer = false)
+        state.value = fleet(asking, once = false)
+        later()
+        assertEquals(emptyList(), sent)
     }
 
     @Test

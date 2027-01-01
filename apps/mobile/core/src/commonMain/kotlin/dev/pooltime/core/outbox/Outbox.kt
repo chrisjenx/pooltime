@@ -246,7 +246,7 @@ class Outbox(
     fun shows(session: String, card: String?) {
         if (open[session] == card) return
         if (card == null) open.remove(session) else open[session] = card
-        if (card != null) kick(session)
+        kick(session)
     }
 
     /**
@@ -409,11 +409,15 @@ class Outbox(
     private fun goes(m: OutMessage, s: FleetSession): Boolean = when {
         m.checked -> (m.maybe || takes(m) == true) && !held(m)
         m.card != null -> stillAsked(m, s)
-        else -> !held(m) && (m.id in pressed || (m.refused && guards(m.session)) || !waitsForQuestion(m, s))
+        // "Send now" only where it still can say that it answers nothing.
+        else -> !held(m) && (pressed[m.id]?.let { it.answer || canGuard(m) } == true || (m.refused && canGuard(m)) || !waitsForQuestion(m, s))
     }
 
     /** Whether plain message [m] stays here for [s]'s question until its owner says otherwise. */
-    fun waitsForQuestion(m: OutMessage, s: FleetSession): Boolean = waitsForQuestion(m, s, guards(m.session), open[m.session], clock())
+    fun waitsForQuestion(m: OutMessage, s: FleetSession): Boolean = waitsForQuestion(m, s, canGuard(m), open[m.session], clock())
+
+    /** Whether the next try of [m] can go as no answer. */
+    private fun canGuard(m: OutMessage): Boolean = guards(m.session) && !m.repeatsBare
 
     /** Whether a message to [session] can say that it answers nothing: else it is dropped, and the message could answer. */
     fun guards(session: String): Boolean = once(session) == true
@@ -429,8 +433,10 @@ class Outbox(
     fun press(id: String, answer: Boolean) {
         val to = find(id)?.takeIf { it.state == OutState.Waiting && it.card == null } ?: return
         if (!fresh() || offlineMark(fleet.value.snapshot, to.session) != null) return
+        // One on its way goes first, whatever became of it.
+        if (_messages.value.any { it.session == to.session && it.state == OutState.Sending }) return
         val s = session(to.session) ?: return
-        val all = _messages.value.filter { it.session == to.session && it.state == OutState.Waiting && it.card == null && !it.checked }
+        val all = _messages.value.filter { it.session == to.session && it.state == OutState.Waiting && it.card == null && !it.checked && !held(it) }
         val run = all.take(all.indexOfFirst { it.id == id } + 1).filter { it.waited || it.refused || heldByQuestion(it, s, clock()) }
         run.forEachIndexed { i, m ->
             due.remove(m.id)
@@ -503,8 +509,8 @@ class Outbox(
         val now = clock()
         // Until it is answered it may have arrived, also when the app is killed meanwhile.
         val s = session(m.session)
-        val guard = !answering && m.card == null && !m.checked && guards(m.session) && (m.waited || m.refused || (s != null && heldByQuestion(m, s, now)))
-        if (!save(m.copy(state = OutState.Sending, tries = m.tries + 1, firstTry = m.firstTry?.takeIf { m.maybe } ?: now, maybe = true, answering = answering))) {
+        val guard = !answering && m.card == null && !m.checked && canGuard(m) && (m.waited || m.refused || (s != null && heldByQuestion(m, s, now)))
+        if (!save(m.copy(state = OutState.Sending, tries = m.tries + 1, firstTry = m.firstTry?.takeIf { m.maybe } ?: now, maybe = true, bare = !guard && m.card == null && !m.checked, answering = answering))) {
             // Sent now, a restart could send it again.
             return later(m.copy(tries = BACKOFF.size)) { m.copy(why = "this phone's storage is full") }
         }
@@ -517,6 +523,8 @@ class Outbox(
             throw e
         } catch (e: Exception) {
             val why = reasonOf(e)
+            // The rest of a pressed run doesn't go ahead of this one.
+            for (w in _messages.value) if (w.session == m.session) pressed.remove(w.id)
             when (failureOf(e)) {
                 Failure.NotSent -> later(m) { it.copy(state = OutState.Waiting, why = why, maybe = m.maybe, refused = false) }
                 Failure.Maybe -> if (once(m) != false) later(m) { it.copy(state = OutState.Waiting, why = why, refused = false) } else update(m.id) { it.copy(state = OutState.Unsure, why = why) }
@@ -526,6 +534,8 @@ class Outbox(
                 // Only its guard: a question is open there, so it waits and tries again.
                 Failure.Over, Failure.Answered -> if (guard && !(m.maybe && (ago ?: 0) >= GIVE_UP_MS)) {
                     session(m.session)?.let { refusedAt[m.id] = asking(it) }
+                    // What was written behind it was written at that question too.
+                    for (w in _messages.value) if (w.session == m.session && w.id != m.id && w.state == OutState.Waiting && w.card == null && !w.checked && !w.waited) save(w.copy(waited = true))
                     later(m) { it.copy(state = OutState.Waiting, why = null, maybe = m.maybe, waited = true, refused = true) }
                 } else if (guard) update(m.id) { it.copy(state = OutState.Unsure, why = why) } else update(m.id) { it.copy(state = OutState.Refused, why = if (failureOf(e) == Failure.Answered && m.follows != null) ANSWERED else OVER, maybe = m.maybe && (m.follows == null || (ago ?: 0) >= GIVE_UP_MS)) }
             }

@@ -186,12 +186,12 @@ private fun toneOf(d: Delivery): Tone = when (d) {
  * One thing to do with the message: its words, and whether it destroys something. A [late] one takes no tap for its
  * first second: it comes where another button was.
  */
-private class Act(val label: String, val destroys: Boolean = false, val enabled: Boolean = true, val late: Boolean = false, val run: () -> Unit)
+private class Act(val label: String, val destroys: Boolean = false, val enabled: Boolean = true, val late: Boolean = false, /** What it acts on, where its words don't say. */ val on: String? = null, val run: () -> Unit)
 
 /** The buttons under a message that waits for a question. */
 private fun heldActs(on: WaitsOn.Question, press: (Boolean) -> Unit): Act = when {
     on.checking -> Act("Checking…", enabled = false) {}
-    on.refused || !on.guarded -> Act("Send as my answer", enabled = on.ready, late = true) { press(true) }
+    on.refused || !on.guarded -> Act("Send as my answer", enabled = on.ready, late = true, on = on.text) { press(true) }
     else -> Act("Send now", enabled = on.ready) { press(false) }
 }
 
@@ -385,8 +385,8 @@ private fun Dot(color: Color, size: Dp) = Box(Modifier.size(size).clip(CircleSha
 @Composable
 private fun KeptButtons(acts: List<Act>, text: String) {
     val button = @Composable { a: Act ->
-        var armed by remember(a.label) { mutableStateOf(!a.late) }
-        if (a.late) LaunchedEffect(a.label) {
+        var armed by remember(a.label, a.on) { mutableStateOf(!a.late) }
+        if (a.late) LaunchedEffect(a.label, a.on) {
             delay(LATE_MS)
             armed = true
         }

@@ -181,6 +181,10 @@ class KeptMessagesTest {
         assertEquals(listOf("held m false"), did)
         rule.onNodeWithContentDescription("Send as my answer: Ship it").performClick()
         assertEquals(listOf("held m false", "held m true"), did)
+        // Another question under the same words: not what the finger was going for.
+        shows(Delivery.Waiting(WaitsOn.Question("Delete the branch?", refused = true))) { d = it }
+        rule.onNodeWithContentDescription("Send as my answer: Ship it").performClick()
+        assertEquals(listOf("held m false", "held m true"), did)
     }
 
     @Test

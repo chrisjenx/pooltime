@@ -711,6 +711,8 @@ question, a tap shows its card, where the conversation has one.
 - The button under several messages sends them in order; as your answer, only the first is one.
 - A message that waited, for a question or for a machine that was away, is sent as no answer from then on.
   So is one to a session that is marked as waiting with no question the app can show: it goes at once.
+- A try that may have arrived, sent as any message, is repeated that same way, or the machine could
+  deliver it twice: while the session asks, its only button is then **Send as my answer**.
 - With an older server or machine the app can't say that a message is no answer: it stays while the session
   asks, and the only button is **Send as my answer**. One kept for an away machine goes when that is back
   and shows no question.
