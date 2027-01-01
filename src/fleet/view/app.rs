@@ -14,6 +14,7 @@ use super::model::{
     ViewMode,
 };
 use super::relay::End;
+use crate::fleet::list::Running;
 use crate::fleet::proto::{
     capability, placement_rule, server_capability, Automated, FleetSession, MachineLocation,
     Placement, SessionInfo, SessionState, Snapshot, StartOn,
@@ -214,6 +215,8 @@ pub enum Pointer {
 pub struct Status {
     pub text: String,
     pub error: bool,
+    /// What they pressed is done.
+    pub good: bool,
     pub(super) at: Instant,
 }
 
@@ -920,7 +923,8 @@ impl App {
 
     fn entries_with(&self, collapsed: &HashSet<GroupKey>) -> Vec<Entry> {
         let hidden: HashSet<String> = self.pending.removed.keys().cloned().collect();
-        let assists = |s: &FleetSession| self.list_of(s).is_some();
+        // One that was turned off is a session as any other.
+        let assists = |s: &FleetSession| self.list_of(s).is_some_and(|h| h.running != Running::Off);
         let (filter, mode) = (self.filter(), self.mode);
         let mut all = entries(&self.snap, &filter, mode, collapsed, &hidden, assists);
         let key = GroupKey::State(Group::Assistants);
@@ -929,11 +933,7 @@ impl App {
             let end = all[1..].iter().position(|e| matches!(e, Entry::Header(_)));
             let end = end.map_or(all.len(), |i| i + 1);
             all[1..end].sort_by_key(|e| match e {
-                Entry::Session(i) => {
-                    let s = &self.snap.sessions[*i];
-                    let ready = self.list_of(s).is_some_and(|h| h.is_ready());
-                    !(ready || needs_owner(&s.info))
-                }
+                Entry::Session(i) => !self.assistant_waits(&self.snap.sessions[*i]),
                 _ => true,
             });
         }
@@ -957,6 +957,13 @@ impl App {
             all.insert(rest.map_or(all.len(), |i| i + 1), Entry::SetUp);
         }
         all
+    }
+
+    /// Whether the assistant `s` waits for its owner. One that is paused waits for nothing but to go on.
+    fn assistant_waits(&self, s: &FleetSession) -> bool {
+        let h = self.list_of(s);
+        let paused = h.is_some_and(|h| h.running == Running::Paused);
+        !paused && (h.is_some_and(|h| h.waits()) || needs_owner(&s.info))
     }
 
     /// Every list row the cursor can rest on (headers too), with the section it belongs to.
@@ -1251,6 +1258,17 @@ impl App {
         self.status = Some(Status {
             text: text.into(),
             error,
+            good: false,
+            at: now,
+        });
+    }
+
+    /// That what they pressed is done.
+    pub(super) fn set_done(&mut self, text: String, now: Instant) {
+        self.status = Some(Status {
+            text,
+            error: false,
+            good: true,
             at: now,
         });
     }
@@ -1470,6 +1488,7 @@ impl App {
                 s.info.name
             ),
             error: false,
+            good: false,
             at: now,
         };
         self.status = Some(status.clone());
@@ -1516,6 +1535,7 @@ impl App {
             status: Status {
                 text: move_wait_text(s),
                 error: false,
+                good: false,
                 at: now,
             },
             moving: true,
@@ -2805,7 +2825,7 @@ impl App {
         let Some(s) = self.selected_session().cloned() else {
             return Action::None;
         };
-        if self.ask_to_stop(&s, now) {
+        if self.ask_to_stop(&s, now) || self.ask_to_turn(&s, now) {
             return Action::None;
         }
         self.armed = Some((vec![s.info.session_id.clone()], now));
@@ -2869,6 +2889,16 @@ impl App {
         else {
             return Action::None;
         };
+        // Those that wait for their owner stand above the others, whatever their order.
+        let assists = *sec == GroupKey::State(Group::Assistants);
+        if assists && self.assistant_waits(&s) != self.assistant_waits(&n) {
+            let first = if self.assistant_waits(&s) { &s } else { &n };
+            let name = super::ui::row_name(self, first);
+            let why =
+                format!("not moved: {name} waits for you, and stays above the others until then");
+            self.set_status(why, false, now);
+            return Action::None;
+        }
         if s.info.pinned {
             return self.swap_pins(s, n, now);
         }

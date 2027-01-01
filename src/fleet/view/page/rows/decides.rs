@@ -87,6 +87,17 @@ impl Builder<'_> {
                 self.no_change(&key, c, held);
             }
         }
+        let unknown = read.whole.changes.values();
+        let unknown = unknown.filter(|c| c.open() && !levels::here(c)).count();
+        if unknown > 0 {
+            let what = match unknown {
+                1 => "1 change that waits for you can't be shown here".to_owned(),
+                n => format!("{n} changes that wait for you can't be shown here"),
+            };
+            self.gap();
+            let text = format!("! {what}: update pooltime, or have it proposed again.");
+            self.text(&text, 1, Style::new().fg(AMBER), None);
+        }
         let (at, coming) = (self.at, read.whole.decisions.iter());
         for (i, (n, d)) in coming.filter(|(_, d)| d.waits(at)).enumerate() {
             if i == 0 {

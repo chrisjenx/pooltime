@@ -805,8 +805,8 @@ async fn begin(
     let shown = req.taken_over.as_ref();
     let digest = shown.map(|v| crate::release::sha256_hex(v.to_string().as_bytes()));
     let works = digest.is_some();
-    let emptied = matches!(undo, Undo::Restore { all: true, .. });
     let named = with(state, move |l| {
+        let mut emptied = false;
         let done = l.change(
             &its,
             (&who, "started its assistant"),
@@ -818,6 +818,9 @@ async fn begin(
                 }
                 head.machine = Some(on);
                 list.about.assistant = Some(sid);
+                // Also by an attempt before this one that the server's end cut short.
+                let made = list.about.setup.as_ref().is_some_and(|s| s.made);
+                emptied = made && list.has_nothing();
                 match digest {
                     Some(d) => list
                         .start_on_taken(&view, d, now_ms())
@@ -1050,8 +1053,7 @@ pub(super) async fn drop_unapproved(
             }
         };
         // What was taken over into it since stays.
-        let holds = |w: &Whole| !(w.requests.is_empty() && w.messages.is_empty());
-        if made && !(l.taken_from(&list)?.is_some() && holds(&l.read(&list)?.1)) {
+        if made && !(l.taken_from(&list)?.is_some() && !l.read(&list)?.1.has_nothing()) {
             l.delete(&list)?;
         }
         Ok(Some(session))
@@ -1481,11 +1483,49 @@ async fn see_to_all(state: &Arc<FleetState>) {
     }
 }
 
+/// Tell the registry which sessions are of assistants that are paused, or off and about to let go of them:
+/// what those ask stands among what waits for the owner. What one asks while its assistant is paused is pushed;
+/// what it asked before it was turned off, if the push sees it in between.
+pub(super) async fn note_paused(state: &FleetState) {
+    /// What was read first never takes the place of what was read after it.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    if state.lists.is_none() {
+        return;
+    }
+    let _one = ONE.lock().await;
+    let read = with(state, |l| {
+        let mut out = HashSet::new();
+        for (head, about) in l.all()? {
+            let frees = about.setup.as_ref().is_some_and(|s| s.frees);
+            if about.running != Running::Paused && !frees {
+                continue;
+            }
+            // One that can't be read keeps no other from being seen.
+            if let Ok((_, whole)) = l.read(&head.id) {
+                out.extend(whole.its_sessions());
+            }
+        }
+        Ok(out)
+    });
+    match read.await {
+        Ok(ids) => {
+            let changed = state.registry().set_paused(ids);
+            if changed {
+                state.bump();
+            }
+        }
+        Err(e) => tracing::warn!("whose assistants are paused isn't known: {}", e.message()),
+    }
+}
+
 /// Look every [`LOOK_EVERY`] until the server goes. Needs a tokio runtime.
 pub(in crate::fleet::server) fn spawn(state: &Arc<FleetState>) {
     let weak: Weak<FleetState> = Arc::downgrade(state);
     tokio::spawn(async move {
         loop {
+            let Some(state) = weak.upgrade() else { return };
+            note_paused(&state).await;
+            drop(state);
             tokio::time::sleep(LOOK_EVERY).await;
             let Some(state) = weak.upgrade() else { return };
             see_to_all(&state).await;

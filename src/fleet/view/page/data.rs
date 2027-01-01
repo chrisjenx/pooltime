@@ -32,9 +32,19 @@ pub struct Head {
     pub running: Running,
     /// How far its set-up is, for one that was set up.
     pub setup: Option<Short>,
+    /// The sessions that it started and that are still its own, while it works or is paused. `None` from a
+    /// server that doesn't say so.
+    pub sessions: Option<Vec<String>>,
+    /// How many questions of its list are open, and the first of them.
+    pub asks: (u64, String),
 }
 
 impl Head {
+    /// It can't go on without them: its page waits for their yes, or a question of its list for an answer.
+    pub fn waits(&self) -> bool {
+        self.is_ready() || (self.running == Running::On && self.asks.0 > 0)
+    }
+
     /// Its page waits for their yes.
     pub fn is_ready(&self) -> bool {
         let ready = self.setup.as_ref().is_some_and(|s| s.is == "ready");
@@ -88,6 +98,11 @@ pub struct Offered {
 
 /// The answer of `GET /lists`. One that this version can't read hides no other.
 pub fn heads(v: &Value) -> Vec<Head> {
+    // A row of the sessions: nothing in it may change how the rest of it reads.
+    let seen = |v: &Value| {
+        let text = v.as_str().unwrap_or_default();
+        plain(&text.replace(crate::fleet::proto::hides, " "))
+    };
     let short = |v: &Value| {
         Some(Short {
             is: v["state"].as_str()?.into(),
@@ -102,9 +117,14 @@ pub fn heads(v: &Value) -> Vec<Head> {
             rev: v["rev"].as_u64()?,
             assistant: v["about"]["assistant"].as_str().map(str::to_owned),
             project: v["project"].as_str().unwrap_or_default().into(),
-            title: plain(v["about"]["title"].as_str().unwrap_or_default()),
+            title: seen(&v["about"]["title"]),
             running: Running::deserialize(&v["about"]["running"]).unwrap_or_default(),
             setup: short(&v["setup"]),
+            sessions: Option::deserialize(&v["sessions"]).unwrap_or_default(),
+            asks: (
+                v["asks"]["open"].as_u64().unwrap_or(0),
+                seen(&v["asks"]["first"]),
+            ),
         })
     };
     let all = v["lists"].as_array();

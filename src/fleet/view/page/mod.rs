@@ -194,6 +194,8 @@ pub enum Spot {
     /// The answers to the page of a set-up: yes, and what is wrong with it.
     Approve,
     Wrong,
+    /// The way to pause the assistant, let it go on or turn it off.
+    Turn,
 }
 
 /// The one thing that is open.
@@ -424,6 +426,8 @@ struct Page {
     pinned: RefCell<Option<Vec<(u64, data::Place)>>>,
     /// How it goes with the page of a set-up, while that is what is shown.
     setup: setup::State,
+    /// "What it decides" opens once the list is there.
+    to_decides: bool,
     view: View,
 }
 
@@ -498,6 +502,7 @@ impl Page {
             dropping: None,
             pinned: RefCell::default(),
             setup: setup::State::default(),
+            to_decides: false,
             view: View::default(),
         }
     }
@@ -660,6 +665,33 @@ impl App {
         self.fix_selection();
     }
 
+    /// The assistant of list `id` is `to` now, as the server said. Off, its page goes too.
+    pub(super) fn is_turned(&mut self, id: &str, to: Running) {
+        if to == Running::Off && self.lists.page.as_ref().is_some_and(|p| p.list == id) {
+            self.leave_page();
+        }
+        for h in self.lists.heads.iter_mut().filter(|h| h.id == id) {
+            h.running = to;
+        }
+        self.fix_selection();
+    }
+
+    /// Open "What it decides" of list `id`, on its page.
+    pub(super) fn open_decides(&mut self, id: String, now: Instant) {
+        if !self.lists.page.as_ref().is_some_and(|p| p.list == id) {
+            self.open_list(id);
+        }
+        let p = self.page();
+        match (&p.read, &p.behind) {
+            (None, _) => p.to_decides = true,
+            (Some(_), b) if b.as_ref().is_some_and(|b| !b.ways) => {}
+            (Some(_), _) => {
+                p.leave_behind();
+                self.do_levels(Spot::Decides, now);
+            }
+        }
+    }
+
     /// Open the page of list `id`.
     pub(super) fn open_list(&mut self, id: String) {
         let mut page = Page::new(id);
@@ -764,6 +796,7 @@ impl App {
                     self.lists.heads = heads;
                     self.fix_selection();
                     self.start_follow();
+                    self.turn_follow(now);
                 }
                 if let Some(p) = &mut self.lists.page {
                     match self.lists.heads.iter().find(|h| h.id == p.list) {
@@ -822,6 +855,10 @@ impl App {
                 self.page_sync();
                 if begins {
                     self.page_begin(now);
+                }
+                let p = self.lists.page.as_mut().expect("it is open");
+                if std::mem::take(&mut p.to_decides) {
+                    self.do_levels(Spot::Decides, now);
                 }
             }
         }

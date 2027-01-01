@@ -940,8 +940,18 @@ impl Client {
 
     /// Turn the assistant of list `id` off: why its machine hasn't done so yet.
     pub async fn assistant_off(&self, id: &str) -> anyhow::Result<Option<String>> {
+        self.assistant_turn(id, crate::fleet::list::Running::Off)
+            .await
+    }
+
+    /// Pause the assistant of list `id`, let it go on or turn it off: why its machine hasn't done so yet.
+    pub async fn assistant_turn(
+        &self,
+        id: &str,
+        to: crate::fleet::list::Running,
+    ) -> anyhow::Result<Option<String>> {
         let path = format!("/lists/{}", crate::cli::client::seg(id));
-        let body = json!({ "running": "off" });
+        let body = json!({ "running": to });
         let got: Value = self.write(reqwest::Method::POST, &path, Some(body)).await?;
         Ok(got["waits"].as_str().map(str::to_owned))
     }

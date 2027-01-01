@@ -1,6 +1,6 @@
 //! The way to an assistant (#658): its row on top of the session list, and the screens that a first-time
 //! user goes through before it reads: what it is and where it runs, another repository or machine, and
-//! whether to stop it. What is missing for it is looked up before anything is pressed, and said there.
+//! whether to stop it, and then the box that pauses it or turns it off ([`turn`]). What is missing for it is looked up before anything is pressed, and said there.
 //!
 //! Nothing starts, is trusted, made or dropped but by an `enter` on a choice that says so, and none counts
 //! right after the screen changed.
@@ -9,6 +9,7 @@ mod draw;
 mod io;
 #[cfg(test)]
 mod tests;
+mod turn;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -147,6 +148,9 @@ enum Choice {
     Machine(String),
     Keep,
     Stop,
+    /// Pause one that was approved, let it go on or turn it off.
+    Turn(Running),
+    SetUp,
 }
 
 /// A row that can be chosen: what it says, and more in grey.
@@ -185,6 +189,7 @@ enum Show {
     Repos,
     Machines,
     Stop(Stopping),
+    Turn(turn::Turning),
 }
 
 /// The screen that is open.
@@ -338,6 +343,18 @@ impl App {
                 && of.is_none_or(|p| p == h.profile)
         };
         self.heads().iter().find(its)
+    }
+
+    /// The folder's repository had one that was turned off, whose list is kept.
+    fn had_one(&self) -> bool {
+        let of = self.profile.id();
+        self.start.here.project().is_some_and(|p| {
+            self.heads().iter().any(|h| {
+                h.running == Running::Off
+                    && h.project.eq_ignore_ascii_case(p)
+                    && of.is_none_or(|p| p == h.profile)
+            })
+        })
     }
 
     /// The folder's repository, if it has no assistant yet.
@@ -559,6 +576,7 @@ impl App {
                     row_of(Choice::Stop, stop, ""),
                 ]
             }
+            Show::Turn(what) => turn::rows(what),
             Show::About(_) if s.going.is_some() => Vec::new(),
             Show::About(here) => self.about_choices(s, here),
         }
@@ -673,6 +691,8 @@ impl App {
             Choice::OtherRepo => self.show_over(Screen::new(Show::Repos, now)),
             Choice::OtherMachine => self.show_over(Screen::new(Show::Machines, now)),
             Choice::Keep => self.close_start(now),
+            Choice::Turn(to) => self.turn(to, now),
+            Choice::SetUp => self.open_set_up(now),
             Choice::Repo(p) => {
                 // `esc` goes back to the repositories.
                 s.back = None;
@@ -775,7 +795,8 @@ impl App {
                     s.at = 0;
                 }
             }
-            KeyCode::Char(c) if plain => {
+            // Only what stands there numbered.
+            KeyCode::Char(c) if plain && !matches!(s.show, Show::Turn(_)) => {
                 let to = c.to_digit(10).and_then(|d| (d as usize).checked_sub(1));
                 s.at = to.filter(|to| *to < n).unwrap_or(s.at);
             }
@@ -943,6 +964,7 @@ impl App {
                     }
                 }
             }
+            Came::Turned { list, to, got } => self.turned(&list, to, got, now),
             Came::Published { dir, why } => {
                 self.start.making.remove(&dir);
                 let its = |s: &&mut Screen| match &s.show {

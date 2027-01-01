@@ -321,6 +321,8 @@ pub struct Registry {
     placements: HashMap<String, (Placement, Instant)>,
     /// The sessions tagged automated, by session id.
     automated: HashMap<String, Automated>,
+    /// The sessions of assistants that are paused, by session id ([`Registry::set_paused`]).
+    paused: HashSet<String>,
     /// The flags agents raised for their sessions, by session id.
     needs_you: HashMap<String, NeedsYou>,
     /// What the sessions told their owner, by session id.
@@ -465,6 +467,7 @@ impl Registry {
             start_on: StartOn::default(),
             placements: HashMap::new(),
             automated: HashMap::new(),
+            paused: HashSet::new(),
             needs_you: HashMap::new(),
             news: HashMap::new(),
             jobs: HashMap::new(),
@@ -632,6 +635,17 @@ impl Registry {
             None => self.automated.remove(session_id),
         };
         self.version = self.version.wrapping_add(1);
+    }
+
+    /// `ids` are the sessions of assistants that are paused: nobody but the owner answers them, so as
+    /// long as one waits it is listed as theirs, without its tag. Whether that changed.
+    pub fn set_paused(&mut self, ids: HashSet<String>) -> bool {
+        let changed = self.paused != ids;
+        if changed {
+            self.paused = ids;
+            self.version = self.version.wrapping_add(1);
+        }
+        changed
     }
 
     /// `session_id`'s agent needs the owner, or (`None`) no longer does.
@@ -870,12 +884,14 @@ impl Registry {
             b.manages = Vec::new();
             b.covers = Vec::new();
         }
-        info.automated = self.automated(&info.session_id).cloned();
+        let for_owner = (covers::asks(info) && info.with.is_none()) || info.needs_you.is_some();
+        let is_theirs = for_owner && self.paused.contains(&info.session_id);
+        let tag = self.automated(&info.session_id);
+        info.automated = tag.filter(|_| !is_theirs).cloned();
+        info.handed_over = is_theirs && tag.is_some();
         info.job = self.jobs.get(&info.session_id).cloned();
         let told = self.news.get(&info.session_id);
-        info.news = told
-            .filter(|_| info.automated.is_none())
-            .and_then(Told::shown);
+        info.news = told.filter(|_| tag.is_none()).and_then(Told::shown);
         // The agent's flag blocks the session too once all that runs is a shell that waits on the
         // owner, or any one shell: nobody may have looked yet what that does.
         let only = |w: &ShellWait| w.only_work && !w.ended;

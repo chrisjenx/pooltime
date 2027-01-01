@@ -505,6 +505,22 @@ pub struct Whole {
 }
 
 impl Whole {
+    /// Nothing stands on it, whatever it is called and however it was set up.
+    pub fn has_nothing(&self) -> bool {
+        let Whole {
+            about: _,
+            messages,
+            requests,
+            questions,
+            changes,
+            rules,
+            decisions,
+            last: _,
+        } = self;
+        let said = messages.is_empty() && requests.is_empty() && questions.is_empty();
+        said && changes.is_empty() && rules.is_empty() && decisions.is_empty()
+    }
+
     /// Keep something the owner said; its number, and whether it is new. One with a `key` that is
     /// there already is that one.
     pub fn hear(&mut self, said: Message) -> (u64, bool) {

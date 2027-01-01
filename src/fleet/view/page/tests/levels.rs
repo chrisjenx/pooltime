@@ -302,6 +302,7 @@ fn what_it_cannot_show_is_left_out() {
     p.hasnt("change ·");
     p.hasnt("⇄");
     assert!(p.page().changes.is_empty());
+    p.has("! 2 changes that wait for you can't be shown here: update pooltime, or have it proposed again.");
     // A server that knows no levels.
     let (l, f) = less(&["Q7"]);
     let mut p = open(&l, f, (104, 60));

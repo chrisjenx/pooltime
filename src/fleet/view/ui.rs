@@ -103,7 +103,7 @@ pub(super) fn tone_color(tone: PrTone) -> Color {
 /// The session counts in `width` columns: those at the end that have no room are left out.
 fn counts_line(app: &App, width: usize) -> Vec<Span<'static>> {
     let c = super::model::counts_for(&app.snap, &app.profile, |s| {
-        app.list_of(s).is_some_and(|h| h.is_ready())
+        app.list_of(s).is_some_and(|h| h.waits())
     });
     let mut parts = vec![format!("{} awaiting input", c.blocked)];
     if c.news > 0 {
@@ -317,17 +317,18 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         true => (0, cols.summary + cols.machine + 2),
         false => (cols.machine, cols.summary),
     };
+    let its = assistant_says(app, s, summary_w).filter(|_| !st.armed);
     // What the text starts with that the cut leaves whole.
     let mut note = String::new();
     // What the row says of its own, which keeps its first line; without that the news is its text.
     let mut own = true;
     let (text, text_style) = if st.armed {
         (ARMED.to_owned(), Style::new().fg(ROSE))
+    } else if its.is_some() {
+        (String::new(), grey())
     } else if let Some(note) = super::model::offline_note(s, &app.snap, app.local_machine(), now_ms)
     {
         (note, Style::new().fg(AMBER))
-    } else if let Some(said) = set_up_text(app, s) {
-        said
     } else if let Some(m) = &s.info.moving {
         let (text, tone) = super::model::move_note(m);
         let style = match tone {
@@ -354,6 +355,9 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     };
     let room = summary_w;
     let as_today = || {
+        if let Some(its) = &its {
+            return its.spans(room);
+        }
         let text = super::model::truncate_after(&note, &text, room);
         vec![Span::styled(pad(&text, room), text_style)]
     };
@@ -386,28 +390,16 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     };
     let second =
         (!below.is_empty()).then(|| Line::raw(format!("{}{below}", " ".repeat(4 + cols.name + 2))));
-    // Its session may be done: the page waits.
-    let ready = app.list_of(s).is_some_and(|h| h.is_ready());
+    let (sign, sign_style) = match its.as_ref().and_then(|i| i.sign) {
+        Some(sign) => sign,
+        None => (glyph(&s.info, app.tick), glyph_style(&s.info)),
+    };
     let mut spans = vec![
         Span::styled(
             if st.cursor { "❯ " } else { "  " },
             Style::new().fg(LAVENDER),
         ),
-        Span::styled(
-            format!(
-                "{} ",
-                if ready {
-                    '✻'
-                } else {
-                    glyph(&s.info, app.tick)
-                }
-            ),
-            if ready {
-                Style::new().fg(AMBER)
-            } else {
-                glyph_style(&s.info)
-            },
-        ),
+        Span::styled(format!("{sign} "), sign_style),
         Span::styled(name.clone(), name_style),
         Span::raw(" ".repeat(cols.name.saturating_sub(name.chars().count()) + 2)),
     ];
@@ -433,31 +425,149 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
 }
 
 /// What a row calls `s`: an assistant by what it is for, unless its owner named it otherwise.
-fn row_name<'a>(app: &'a App, s: &'a FleetSession) -> &'a str {
+pub(super) fn row_name<'a>(app: &'a App, s: &'a FleetSession) -> &'a str {
     match app.list_of(s) {
-        Some(h) if s.info.name == format!("Assistant for {}", h.title) => &h.title,
+        Some(h)
+            if h.running != crate::fleet::list::Running::Off
+                && s.info.name == format!("Assistant for {}", h.title) =>
+        {
+            &h.title
+        }
         _ => &s.info.name,
     }
 }
 
-/// How far an assistant is that isn't approved yet.
-fn set_up_text(app: &App, s: &FleetSession) -> Option<(String, Style)> {
-    let h = app.list_of(s)?;
-    let short = h.setup.as_ref()?;
-    if h.running != crate::fleet::list::Running::SettingUp {
-        return None;
+/// What the row of an assistant says of it, in place of what its session does.
+#[derive(Default)]
+struct Its {
+    /// What stands before its name.
+    sign: Option<(char, Style)>,
+    /// What matters most, and the rest in grey.
+    lead: String,
+    style: Style,
+    rest: String,
+}
+
+impl Its {
+    fn rest(text: impl Into<String>) -> Its {
+        Its {
+            rest: text.into(),
+            ..Its::default()
+        }
     }
+
+    fn lead(lead: impl Into<String>, style: Style, rest: impl Into<String>) -> Its {
+        Its {
+            sign: None,
+            lead: lead.into(),
+            style,
+            rest: rest.into(),
+        }
+    }
+
+    fn sign(self, sign: char, style: Style) -> Its {
+        Its {
+            sign: Some((sign, style)),
+            ..self
+        }
+    }
+
+    fn spans(&self, room: usize) -> Vec<Span<'static>> {
+        let lead = news::cut(&self.lead, room);
+        let rest = cell(&self.rest, room - lead.width());
+        vec![Span::styled(lead, self.style), Span::styled(rest, grey())]
+    }
+}
+
+/// The questions of its list that are open: how many, and the first.
+fn questions((n, first): &(u64, String)) -> String {
+    let of = if *n == 1 { "" } else { "s" };
+    format!("{n} question{of} · {first}")
+}
+
+/// How it is with the assistant `s`, in `room` columns; `None`: as its session says itself.
+fn assistant_says(app: &App, s: &FleetSession, room: usize) -> Option<Its> {
+    use crate::fleet::list::Running;
+    let h = app.list_of(s)?;
+    let amber = Style::new().fg(AMBER);
+    let away = s.offline_since.is_some();
+    match h.running {
+        Running::SettingUp if away => None,
+        Running::SettingUp => set_up_says(h, room),
+        Running::Off if away => None,
+        Running::Off => Some(Its::rest("turned off")),
+        Running::Paused => {
+            let says = match &h.asks {
+                _ if away => {
+                    let local = app.local_machine();
+                    let why = super::model::offline_words(&s.machine, &app.snap, local);
+                    format!("paused · {why}")
+                }
+                (0, _) => app.sessions_say(h).unwrap_or_default(),
+                asks => format!("paused · {}", questions(asks)),
+            };
+            Some(Its::rest(says).sign('‖', grey()))
+        }
+        Running::On if away => {
+            let why = super::model::offline_words(&s.machine, &app.snap, app.local_machine());
+            Some(Its::lead(format!("{why}."), amber, " Waits for it").sign('!', amber))
+        }
+        // What it needs itself comes first.
+        Running::On if super::model::needs_owner(&s.info) || s.info.moving.is_some() => None,
+        // It answers to nothing any more, whatever its sessions do.
+        Running::On if matches!(s.info.state, SessionState::Failed | SessionState::Stopped) => None,
+        Running::On if h.asks.0 > 0 => Some(Its::rest(questions(&h.asks)).sign('✻', amber)),
+        Running::On => match app.pool.as_ref().map(|p| &p.runway) {
+            Some(super::pool::Runway::Out { until }) => {
+                let until = until.as_ref().map(|u| format!(" until {u}"));
+                let until = until.unwrap_or_default();
+                let text = format!("waits: your Claude plan is used up{until}");
+                Some(Its::rest(text).sign('✻', grey()))
+            }
+            _ => app.sessions_say(h).map(Its::rest),
+        },
+    }
+}
+
+/// How far one is that isn't approved yet.
+fn set_up_says(h: &super::page::Head, room: usize) -> Option<Its> {
+    let short = h.setup.as_ref()?;
     let amber = Style::new().fg(AMBER);
     Some(match (short.is.as_str(), &short.why) {
-        ("reading", None) => ("reading, then one page to approve".into(), grey()),
-        ("reading", Some(why)) => (format!("waits: {why}"), amber),
-        ("ready", _) => ("ready: one page for you to approve".into(), amber),
+        ("reading", None) => Its::rest("reading, then one page to approve"),
+        ("reading", Some(why)) => Its::lead(format!("waits: {why}"), amber, ""),
+        ("ready", _) => Its::lead("ready: one page for you to approve", amber, "").sign('✻', amber),
         ("failed", why) => {
+            let red = Style::new().fg(RED);
             let why = why.as_deref().unwrap_or("it ended too early");
-            (format!("no page: {why}"), amber)
+            let (lead, again) = ("stopped reading:", " · enter to try again");
+            let mut rest = format!(" {why}{again}");
+            if lead.width() + rest.width() > room {
+                rest = format!(" {why}");
+            }
+            Its::lead(lead, red, rest).sign('•', red)
         }
         _ => return None,
     })
+}
+
+/// The row of the assistant `s`, alone.
+pub(super) fn assistant_row(
+    app: &App,
+    s: &FleetSession,
+    width: usize,
+    now_ms: u64,
+) -> Line<'static> {
+    let its = |x: &FleetSession| x.info.session_id == s.info.session_id;
+    let at = app.snap.sessions.iter().position(its).unwrap_or_default();
+    let cols = columns(app, &[Entry::Session(at)], width);
+    let st = RowState {
+        selected: true,
+        cursor: false,
+        armed: false,
+        renaming: None,
+    };
+    row(s, &st, &cols, app, now_ms).line
 }
 
 /// A row's machine cell: with every profile shown and more than one in the fleet, the
@@ -893,8 +1003,23 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         };
         app.list_of(s).is_some_and(is)
     };
-    if app.ask.is_none() && app.selected_session().filter(unapproved).is_some() {
-        return "enter to open · ctrl+x to stop it · ? for shortcuts".into();
+    if let Some(s) = app.selected_session().filter(unapproved) {
+        if app.ask.is_none() {
+            let short = app.list_of(s).and_then(|h| h.setup.as_ref());
+            let does = match short.is_some_and(|s| s.is == "failed") {
+                true => "try again",
+                false => "open",
+            };
+            return format!("enter to {does} · ctrl+x to stop it · ? for shortcuts");
+        }
+    }
+    let its = app.selected_session().and_then(|s| app.list_of(s));
+    if let Some(h) = its.filter(|h| app.ask.is_none() && app.turns(&h.id).is_some()) {
+        let does = match h.running {
+            crate::fleet::list::Running::Paused => "resume",
+            _ => "pause",
+        };
+        return format!("enter to open · ctrl+x to {does} or turn off · ? for shortcuts");
     }
     if let Some(h) = head {
         let fold = if h.collapsed {
@@ -934,10 +1059,10 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
 /// What the view says for a moment, in as many rows as it needs: its end is often what to do.
 pub(super) fn status_lines(app: &App, now: Instant, width: usize) -> Option<Vec<Line<'static>>> {
     let st = app.status_now(now)?;
-    let style = if st.error {
-        Style::new().fg(RED)
-    } else {
-        grey()
+    let style = match (st.error, st.good) {
+        (true, _) => Style::new().fg(RED),
+        (_, true) => Style::new().fg(GREEN),
+        _ => grey(),
     };
     let room = width.saturating_sub(2);
     let rows = match st.text.width() <= room {

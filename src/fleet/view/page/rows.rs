@@ -1620,6 +1620,26 @@ impl<'a> Builder<'a> {
             self.leads_there(&picks);
         }
         self.leads_to_ways();
+        self.sessions();
+        self.turns();
+    }
+
+    /// The way to pause it or turn it off.
+    fn turns(&mut self) {
+        let Some(h) = self.app.turns(&self.page.list) else {
+            return;
+        };
+        let says = match h.running {
+            Running::Paused => "Resume or turn off",
+            _ => "Pause or turn off",
+        };
+        let spot = Spot::Turn;
+        let mut line = self.sign(&spot, "▸", grey());
+        line.push(Span::styled(says, self.style(&spot, grey())));
+        self.push(Line::from(fit(line, self.width)), Some(spot));
+    }
+
+    fn sessions(&mut self) {
         let sessions = data::sessions(self.app, self.read);
         if sessions.is_empty() {
             return;
@@ -1825,7 +1845,17 @@ pub fn trouble(app: &App, page: &Page, width: usize) -> Line<'static> {
         return line(why.clone(), "What you see is from before.");
     }
     match read.whole.about.running {
-        Running::Paused => return line("The assistant is paused.".into(), "What you type waits."),
+        Running::Paused => {
+            let waits = read.setup.as_ref().and_then(super::setup::How::waits);
+            let what = match waits {
+                Some(why) => format!(
+                    "The assistant is paused, but not stopped yet: {}.",
+                    plain(why)
+                ),
+                None => "The assistant is paused.".into(),
+            };
+            return line(what, "What you type waits.");
+        }
         Running::Off => return line("The assistant is off.".into(), "What you type waits."),
         Running::SettingUp | Running::On => {}
     }

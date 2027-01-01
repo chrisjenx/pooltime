@@ -10,7 +10,7 @@ use super::super::page::tests::shots::screen_html;
 use super::super::page::{heads, Read};
 use super::super::ui::render;
 use super::*;
-use crate::fleet::proto::Snapshot;
+use crate::fleet::proto::{SessionState, Snapshot};
 
 const NOW: u64 = 1_800_000_000_000;
 const MINUTE: u64 = 60_000;
@@ -733,6 +733,301 @@ fn reading_is_stopped_only_after_a_question() {
     w.has("ctrl+x again to remove");
 }
 
+/// The list of shop's assistant that was approved: it is `running`, and has started two sessions.
+fn works(running: &str) -> Value {
+    let mut l = list(json!({"state": "approved"}));
+    l["about"]["running"] = json!(running);
+    l["sessions"] = json!(["s-coupon rounding", "s-search index"]);
+    l["asks"] = json!({"open": 0, "first": null});
+    l
+}
+
+/// On the row of shop's assistant.
+fn on_its_row(l: &Value, size: (u16, u16)) -> Way {
+    let mut w = Way::shop(size);
+    w.lists(l);
+    w.app.select(&RowId::session("s-Assistant for shop"));
+    w
+}
+
+#[test]
+fn it_is_paused_resumed_and_turned_off_from_one_box() {
+    for size in BOTH {
+        for from_page in [false, true] {
+            let mut w = on_its_row(&works("on"), size);
+            w.has("shop 1 session at work");
+            w.has("ctrl+x to pause or turn off");
+            if from_page {
+                w.key(KeyCode::Enter);
+                w.lists(&works("on"));
+                w.has("▸ Pause or turn off");
+                (0..3).for_each(|_| {
+                    w.key(KeyCode::PageDown);
+                });
+                w.key(KeyCode::Enter);
+            } else {
+                w.ctrl('x');
+            }
+            println!("{}", w.screen());
+            w.has("Assistant for shop 1 session at work");
+            w.has("❯ Pause It starts, merges and removes nothing until you resume.");
+            w.has("finishes what it is doing. What its");
+            w.has("Turn off It ends. Its 2 sessions become yours");
+            w.has("Set-up See or change what you approved");
+            w.has("↑/↓ to choose · enter to select · esc to cancel");
+            // Neither the same key once more nor an `enter` that was meant for the list does anything.
+            w.ctrl('x');
+            w.quick(KeyCode::Enter);
+            w.has("not paused: enter again");
+            w.quick(KeyCode::Char('2'));
+            w.app
+                .start_mouse(MouseEventKind::Down(MouseButton::Left), Some(0));
+            assert_eq!(w.wants(), None);
+            w.key(KeyCode::Enter);
+            let does = |to| {
+                Some(Do::Turn {
+                    list: "l1".into(),
+                    to,
+                })
+            };
+            assert_eq!(w.wants(), does(Running::Paused));
+            w.has("Pausing it…");
+            w.key(KeyCode::Enter);
+            assert_eq!(w.wants(), None, "once");
+            let came = |to, got| Came::Turned {
+                list: "l1".into(),
+                to,
+                got,
+            };
+            w.came(came(Running::Paused, Ok(None)));
+            assert_eq!((w.app.on_start(), w.app.on_page()), (false, from_page));
+            w.has("The assistant for shop is paused.");
+            // On the page the first one closes the question that is open there.
+            while w.app.on_page() {
+                w.key(KeyCode::Esc);
+            }
+            w.has("‖ shop paused · 1 session finishing");
+            w.now += Duration::from_secs(10);
+            w.has("ctrl+x to resume or turn off");
+
+            w.ctrl('x');
+            println!("{}", w.screen());
+            w.has("Assistant for shop paused · 1 session finishing");
+            w.has("❯ Resume It goes on where it was");
+            w.hasnt("Pause ");
+            w.key(KeyCode::Enter);
+            assert_eq!(w.wants(), does(Running::On));
+            w.came(came(Running::On, Ok(Some("its machine is offline".into()))));
+            w.has("The assistant for shop goes on as soon as it can: its machine is offline.");
+
+            w.ctrl('x');
+            w.key(KeyCode::Down);
+            w.key(KeyCode::Enter);
+            assert_eq!(w.wants(), does(Running::Off));
+            w.has("Turning it off…");
+            w.came(came(Running::Off, Err(Some("the database is busy".into()))));
+            w.has("It is not turned off: the database is busy.");
+            w.key(KeyCode::Down);
+            w.key(KeyCode::Enter);
+            assert_eq!(w.wants(), does(Running::Off));
+            // The lists say so before its machine did it: the box stays until that answer.
+            w.lists(&works("off"));
+            w.has("Turn off It ends. Its 2 sessions become yours");
+            w.has("Turning it off…");
+            w.came(came(Running::Off, Ok(None)));
+            println!("{}", w.screen());
+            w.has("Assistants ❯ + Set up an assistant for shop again its list is kept");
+            w.has("The assistant for shop is off. Its 2 sessions are yours now.");
+            w.has("Assistant for shop turned off mini-1");
+        }
+    }
+}
+
+#[test]
+fn the_third_choice_leads_to_what_was_approved() {
+    for from_page in [false, true] {
+        let mut w = on_its_row(&works("on"), (80, 24));
+        if from_page {
+            w.key(KeyCode::Enter);
+            w.lists(&works("on"));
+        }
+        w.ctrl('x');
+        w.key(KeyCode::Down);
+        w.key(KeyCode::Down);
+        w.key(KeyCode::Enter);
+        assert_eq!(w.wants(), None);
+        assert!(w.app.on_page() && !w.app.on_start());
+        w.lists(&works("on"));
+        w.has("When two of these apply, the stricter one counts.");
+    }
+}
+
+/// The choices are to what stood there: one that is changed from elsewhere meanwhile isn't changed back.
+#[test]
+fn the_box_follows_what_happens_elsewhere() {
+    let mut w = on_its_row(&works("on"), (80, 24));
+    w.ctrl('x');
+    w.key(KeyCode::Up);
+    w.now += Duration::from_secs(5);
+    w.lists(&works("paused"));
+    w.has("❯ Resume");
+    w.quick(KeyCode::Enter);
+    assert_eq!(w.wants(), None);
+    w.has("not resumed: enter again");
+    w.lists(&works("off"));
+    assert!(!w.app.on_start());
+}
+
+#[test]
+fn an_answer_that_is_lost_is_not_said_to_be_a_no() {
+    let mut w = on_its_row(&works("on"), (80, 24));
+    w.ctrl('x');
+    w.key(KeyCode::Enter);
+    w.wants();
+    let (list, to) = ("l1".into(), Running::Paused);
+    w.came(Came::Turned {
+        list,
+        to,
+        got: Err(None),
+    });
+    w.has("No answer from the fleet server.");
+    w.hasnt("not paused");
+    // It was done all the same, and the lists said so before the answer was given up.
+    for (is, says) in [
+        ("paused", "❯ Resume"),
+        ("off", "No answer from the fleet server."),
+    ] {
+        let mut w = on_its_row(&works("on"), (80, 24));
+        w.ctrl('x');
+        w.key(KeyCode::Enter);
+        w.wants();
+        w.lists(&works(is));
+        w.has("Pausing it…");
+        let (list, to) = ("l1".into(), Running::Paused);
+        let got = Err(None);
+        w.came(Came::Turned { list, to, got });
+        w.has(says);
+        assert_eq!(w.app.on_start(), is == "paused");
+    }
+}
+
+/// Off is for good: with no room for what it does it isn't turned off. Pausing goes all the same.
+#[test]
+fn the_box_fits_every_window() {
+    for width in [20, 39, 50, 64, 80, 100, 160] {
+        for height in [3, 6, 10, 16, 24, 50] {
+            let mut w = on_its_row(&works("on"), (width, height));
+            w.ctrl('x');
+            for _ in 0..3 {
+                let s = w.screen();
+                assert!(s.contains('❯'), "{width}x{height}\n{s}");
+                w.key(KeyCode::Down);
+            }
+        }
+    }
+    let mut w = on_its_row(&works("on"), (40, 8));
+    w.ctrl('x');
+    w.key(KeyCode::Down);
+    w.key(KeyCode::Enter);
+    assert_eq!(w.wants(), None);
+    w.key(KeyCode::Up);
+    w.key(KeyCode::Enter);
+    assert!(matches!(w.wants(), Some(Do::Turn { .. })));
+}
+
+/// One that waits stays above the others: moving the other over it would change nothing that is seen.
+#[test]
+fn one_that_waits_is_not_moved_over_and_says_why() {
+    let mut w = Way::shop((100, 24));
+    let mut blog = works("on");
+    blog["id"] = json!("l2");
+    blog["project"] = json!("example/blog");
+    blog["about"] = json!({"title": "blog", "assistant": "s-search index", "running": "on"});
+    let mut asks = works("on");
+    asks["asks"] = json!({"open": 1, "first": "What now?"});
+    let mut all = work();
+    all.push(session("Assistant for shop", "example/shop", "working", 2));
+    w.app.set_snapshot(fleet(all));
+    let lists = |w: &mut Way, shop: &Value| {
+        let all = heads(&json!({"lists": [shop, blog]}));
+        w.app.lists_came(Ok(all), w.now);
+        w.screen();
+    };
+    let moves = |w: &mut Way, id: &str, code| {
+        w.app.select(&RowId::session(id));
+        w.press(KeyEvent::new(code, KeyModifiers::SHIFT))
+    };
+    lists(&mut w, &asks);
+    for (id, code) in [
+        ("s-Assistant for shop", KeyCode::Down),
+        ("s-search index", KeyCode::Up),
+    ] {
+        assert_eq!(moves(&mut w, id, code), Action::None);
+        w.has("not moved: shop waits for you, and stays above the others until then");
+        w.app.status = None;
+    }
+    lists(&mut w, &works("on"));
+    let ids = w.app.session_ids();
+    let code = match ids[0] == "s-search index" {
+        true => KeyCode::Down,
+        false => KeyCode::Up,
+    };
+    let moved = moves(&mut w, "s-search index", code);
+    assert!(matches!(moved, Action::Reorder(_)), "{moved:?}");
+}
+
+#[test]
+fn what_goes_wrong_later_stands_in_its_row() {
+    let mut w = on_its_row(&works("on"), (120, 30));
+    let mut asks = works("on");
+    asks["asks"] = json!({"open": 1, "first": "Coupon: the tests fail after 3 tries. What now?"});
+    w.lists(&asks);
+    w.has("✻ shop 1 question · Coupon: the tests fail after 3 tries. What now?");
+    w.has("2 awaiting input");
+    // What they can do something about comes first.
+    let until = Some("14:20".to_owned());
+    w.app.pool = Some(super::super::pool::Pool {
+        runway: super::super::pool::Runway::Out { until },
+        ..Default::default()
+    });
+    w.has("1 question · Coupon");
+    let mut paused = asks.clone();
+    paused["about"]["running"] = json!("paused");
+    w.lists(&paused);
+    w.has("‖ shop paused · 1 question · Coupon: the tests fail");
+    w.has("1 awaiting input");
+    w.lists(&works("on"));
+    w.has("✻ shop waits: your Claude plan is used up until 14:20");
+    w.app.pool = None;
+    w.lists(&list(
+        json!({"state": "failed", "why": "its session did not start"}),
+    ));
+    w.has("• shop stopped reading: its session did not start · enter to try again");
+    w.has("enter to try again · ctrl+x to stop it · ? for shortcuts");
+    // Its session is over: what its own sessions do doesn't hide that.
+    w.lists(&works("on"));
+    let was = w.app.snap.clone();
+    let mut snap = was.clone();
+    let its = snap.sessions.iter_mut();
+    its.filter(|s| s.info.name == "Assistant for shop")
+        .for_each(|s| s.info.state = SessionState::Failed);
+    w.app.set_snapshot(snap);
+    w.hasnt("session at work");
+    w.app.set_snapshot(was);
+    // Its machine goes.
+    w.lists(&works("on"));
+    let mut snap = w.app.snap.clone();
+    snap.machines[0].online = false;
+    snap.sessions
+        .iter_mut()
+        .for_each(|s| s.offline_since = Some(NOW - MINUTE));
+    w.app.set_snapshot(snap.clone());
+    w.has("! shop mini-1 is offline. Waits for it");
+    w.app
+        .lists_came(Ok(heads(&json!({"lists": [works("paused")]}))), w.now);
+    w.has("‖ shop paused · mini-1 is offline");
+}
+
 #[test]
 fn how_it_goes_stands_in_its_row() {
     let mut w = Way::shop((80, 24));
@@ -743,7 +1038,7 @@ fn how_it_goes_stands_in_its_row() {
         ),
         (
             json!({"state": "failed", "why": "it took longer than 15 minutes"}),
-            "no page: it took longer",
+            "stopped reading: it took longer",
         ),
     ] {
         w.lists(&list(setup));
@@ -1129,5 +1424,59 @@ fn shots() {
         take("11-row", &w);
         w.key(KeyCode::Enter);
         take("11-another-one", &w);
+        let mut w = on_its_row(&works("on"), size);
+        take("10-row-on", &w);
+        w.ctrl('x');
+        take("10-box-on", &w);
+        w.lists(&works("paused"));
+        take("10-box-paused", &w);
+        w.key(KeyCode::Esc);
+        take("10-row-paused", &w);
+        w.lists(&works("on"));
+        w.key(KeyCode::Enter);
+        w.lists(&works("on"));
+        take("10-page", &w);
+        w.key(KeyCode::Esc);
+        w.ctrl('x');
+        w.key(KeyCode::Down);
+        w.key(KeyCode::Enter);
+        w.wants();
+        let (of, to, got) = ("l1".into(), Running::Off, Ok(None));
+        w.came(Came::Turned { list: of, to, got });
+        // Its session ends with it.
+        let mut snap = w.app.snap.clone();
+        let its = snap.sessions.iter_mut();
+        its.filter(|s| s.info.name == "Assistant for shop")
+            .for_each(|s| s.info.state = SessionState::Done);
+        w.app.set_snapshot(snap);
+        take("10-off", &w);
+        let mut w = on_its_row(&works("on"), size);
+        let mut asks = works("on");
+        let first = "Coupon: the tests fail after 3 tries. What now?";
+        asks["asks"] = json!({"open": 1, "first": first});
+        w.lists(&asks);
+        take("9-asks", &w);
+        w.lists(&works("on"));
+        let until = Some("14:20".to_owned());
+        let runway = super::super::pool::Runway::Out { until };
+        w.app.pool = Some(super::super::pool::Pool {
+            accounts: 1,
+            states: vec![("limited", 1)],
+            runway,
+            ..Default::default()
+        });
+        take("9-plan", &w);
+        w.app.pool = None;
+        w.lists(&list(
+            json!({"state": "failed", "why": "its session did not start"}),
+        ));
+        take("9-failed", &w);
+        w.lists(&works("on"));
+        let mut snap = w.app.snap.clone();
+        snap.machines[0].online = false;
+        let all = snap.sessions.iter_mut();
+        all.for_each(|s| s.offline_since = Some(NOW - 12 * MINUTE));
+        w.app.set_snapshot(snap);
+        take("9-offline", &w);
     }
 }

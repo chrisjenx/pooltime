@@ -738,16 +738,100 @@ async fn the_sessions_of_a_paused_assistant_are_not_swept_away() {
     report(&rig.state, "mini", MachineLocation::Remote, done);
     rig.state.tag_by_owner(&worker, true).unwrap();
     let removes = |c: &Command| matches!(c, Command::RemoveFinished { .. });
-    // Seen as finished, then long after it.
-    let day = 24 * 3600 * 1000;
-    for (to, goes) in [("paused", false), ("on", true)] {
+    // Once it goes on its time starts anew: the assistant looks at what it did first.
+    let hour = 3600 * 1000;
+    let mut sweeper = Sweeper::new(Duration::from_secs(1));
+    for (to, at, goes) in [
+        ("paused", 0, false),
+        ("paused", 24, false),
+        ("on", 25, false),
+        ("on", 26, true),
+    ] {
         rig.turn(&id, to).await;
-        let mut sweeper = Sweeper::new(Duration::from_secs(1));
-        for at in [now_ms(), now_ms() + day] {
-            sweeper.sweep(&rig.state, at).await;
-        }
-        assert_eq!(rig.seen().iter().any(removes), goes, "{to}");
+        sweeper.sweep(&rig.state, now_ms() + at * hour).await;
+        assert_eq!(rig.seen().iter().any(removes), goes, "{to}, {at} h");
     }
+}
+
+/// While it is paused nobody but the owner answers its sessions: one that asks is among theirs and is
+/// pushed, and only as long as it waits. Turned off, all of them are theirs.
+#[tokio::test]
+async fn a_session_of_a_paused_assistant_that_asks_is_its_owners() {
+    use crate::fleet::server::push::watch::Detector;
+    let rig = Rig::new().await;
+    let (id, s) = rig.approved().await;
+    let start =
+        json!({"project": "acme/shop", "name": "Coupon", "prompt": "fix it", "started_by": s});
+    rig.tool(&s, false, "fleet_start", start).await.unwrap();
+    let worker = rig.mini.lock().unwrap().sessions.last().cloned().unwrap();
+    let worker = worker.session_id;
+    rig.state
+        .tag(&worker, Some(crate::fleet::proto::Automated::default()))
+        .unwrap();
+    let is = |state: SessionState| {
+        let mut m = rig.mini.lock().unwrap();
+        for i in m.sessions.iter_mut().filter(|i| i.session_id == worker) {
+            i.state = state;
+            i.needs = (state == SessionState::Blocked).then(|| "Which colour?".into());
+        }
+        report(
+            &rig.state,
+            "mini",
+            MachineLocation::Remote,
+            m.sessions.clone(),
+        );
+    };
+    let tagged = || {
+        let all = rig.state.snapshot().sessions;
+        let its = all.into_iter().find(|i| i.info.session_id == worker);
+        its.unwrap().info.automated.is_some()
+    };
+    let mut watch = Detector::default();
+    let mut pushed = || {
+        let all = watch.next(&rig.state.snapshot(), Instant::now());
+        all.iter().filter(|t| t.session_id == worker).count()
+    };
+    let in_short = || async {
+        let (_, v) = rig.view("GET", "/lists", json!({})).await;
+        v["lists"][0].clone()
+    };
+    pushed();
+    // (what it is, whether it asks): only what it asks while it is paused is the owner's.
+    for (to, is_theirs) in [("on", false), ("paused", true), ("on", false)] {
+        is(SessionState::Working);
+        rig.turn(&id, to).await;
+        assert!(tagged(), "{to}: it works");
+        assert_eq!(pushed(), 0, "{to}: it works");
+        is(SessionState::Blocked);
+        assert_eq!(tagged(), !is_theirs, "{to}: it asks");
+        assert_eq!(pushed(), usize::from(is_theirs), "{to}: it asks");
+        assert_eq!(in_short().await["sessions"], json!([worker]), "{to}");
+        // It may do no more than before: the tag still counts for what automated sessions may not.
+        for (tool, args) in [
+            (
+                "fleet_needs_you",
+                json!({"session": worker, "what": "Look at this"}),
+            ),
+            ("fleet_move", json!({"session": worker, "to": "@local"})),
+        ] {
+            let no = rig.tool(&worker, false, tool, args).await.unwrap_err();
+            assert!(no.contains("automated"), "{to}, {tool}: {no}");
+        }
+    }
+    // It asked before that: until then the assistant was to answer.
+    rig.turn(&id, "paused").await;
+    assert_eq!((tagged(), pushed()), (false, 1));
+    rig.turn(&id, "on").await;
+    assert_eq!((tagged(), pushed()), (true, 0));
+    assert_eq!(in_short().await["asks"]["open"], 0);
+    let ask = json!({"text": "Which first?", "options": [{"label": "The coupon"}, {"label": "The cart"}], "pick": 1, "why": "it loses money", "kind": "order", "areas": {}});
+    rig.tool(&s, false, "list_ask", ask).await.unwrap();
+    let asks = json!({"open": 1, "first": "Which first?"});
+    assert_eq!(in_short().await["asks"], asks);
+    rig.turn(&id, "off").await;
+    assert!(!tagged());
+    assert_eq!(pushed(), 0, "theirs as by their own hand");
+    assert_eq!(in_short().await.get("sessions"), None);
 }
 
 /// Turned off while its machine can't do it, nothing lets go of it before it is held.
@@ -1155,6 +1239,48 @@ async fn a_list_that_was_taken_over_gets_an_assistant_that_works() {
     assert_eq!(rig.turn(&id, "off").await.0, 200);
     let gone = rig.view("DELETE", &format!("/lists/{id}"), json!({})).await;
     assert_eq!(gone.0, 204);
+}
+
+/// A list that was emptied for another is none that was taken over any more, also where the server ended
+/// before that one had its session; and one with anything on it isn't deleted with a set-up.
+#[tokio::test]
+async fn an_emptied_list_is_taken_over_no_more() {
+    let rig = Rig::new().await;
+    let (id, areas) = rig.taken_over().await;
+    let lists = rig.state.lists.clone().unwrap();
+    assert!(lists.taken_from(&id).unwrap().is_some());
+    let emptied = |l: &mut Whole| {
+        *l = Whole::default();
+        l.about.title = "Shop".into();
+        l.begin_setup(true, now_ms());
+    };
+    let change = |f: &dyn Fn(&mut Whole)| {
+        let done = lists.change(&id, ("test", "x"), now_ms(), |_, l| {
+            f(l);
+            Ok(())
+        });
+        done.unwrap();
+    };
+    change(&emptied);
+    let (status, v) = rig.begin(json!({"again": true})).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(lists.taken_from(&id).unwrap().is_none());
+    assert_eq!(rig.turn(&id, "off").await.1["dropped"], true);
+    assert_eq!(rig.begin(json!({"taken_over": areas})).await.0, 400);
+
+    let (id, _) = rig.taken_over().await;
+    let asks = json!({"text": "Which?", "kind": "x", "at": 1});
+    let done = lists.change(&id, ("test", "x"), now_ms(), |_, l| {
+        emptied(l);
+        let q = serde_json::from_value(asks.clone()).unwrap();
+        l.questions.insert(1, q);
+        Ok(())
+    });
+    done.unwrap();
+    assert_eq!(rig.begin(json!({"again": true})).await.0, 200);
+    assert!(lists.taken_from(&id).unwrap().is_some());
+    rig.turn(&id, "off").await;
+    assert_eq!(rig.list(&id).await["questions"]["Q1"]["text"], "Which?");
 }
 
 /// Without a page it starts only for such a list, kept, and with the levels as its owner saw them.

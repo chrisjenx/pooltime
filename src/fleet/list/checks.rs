@@ -473,6 +473,17 @@ impl Whole {
         r.waiting.insert(stage.into(), waits);
     }
 
+    /// The steps whose script ends with the one for `name`: those from before each script was for one step,
+    /// which hold no longer.
+    pub fn ends_with(&self, name: &str) -> Vec<&str> {
+        let old = |s: &&Stage| {
+            let check = s.check.as_deref().filter(|c| *c != name);
+            check.is_some_and(|c| self.is_a_check(&s.name, c).is_err())
+        };
+        let all = self.about.stages.iter().filter(old);
+        all.map(|s| s.name.as_str()).collect()
+    }
+
     /// The owner takes a script back: it runs no more, and for its step a session's word is enough again.
     pub fn end_check(&mut self, name: &str, now: u64) -> Result<(), String> {
         if !self.about.checks.contains_key(name) {

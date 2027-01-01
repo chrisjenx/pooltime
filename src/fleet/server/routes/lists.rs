@@ -2,7 +2,7 @@
 //! route here goes through [`owner`]: a joined view or the admin, never a machine (so no session) nor a
 //! program that pooltime runs itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -16,7 +16,7 @@ use crate::fleet::list::checks::Fact;
 use crate::fleet::list::levels::{Area, Level, Said};
 use crate::fleet::list::takeover::Files;
 use crate::fleet::list::work::number;
-use crate::fleet::list::{About, Message, Running, Source, Whole, MAX_TEXT};
+use crate::fleet::list::{About, Message, Question, Running, Source, Whole, MAX_TEXT};
 use crate::fleet::proto::{capability, valid_github_project, FleetSession, SessionState};
 use crate::fleet::server::auth::{Principal, Role};
 use crate::fleet::server::lists::{runs_on, Head, ListError, ListStore, Wish};
@@ -184,11 +184,36 @@ pub(super) async fn all(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     owner(&state, &headers)?;
-    let all = with(&state, |l| l.all()).await?;
+    let all = with(&state, |l| {
+        let goes = |a: &About| matches!(a.running, Running::On | Running::Paused);
+        // One that can't be read is there all the same.
+        let of = |(h, a): (Head, About)| {
+            let whole = goes(&a).then(|| l.read(&h.id).ok()).flatten();
+            (h, a, whole.map(|(_, w)| w))
+        };
+        Ok(l.all()?.into_iter().map(of).collect::<Vec<_>>())
+    })
+    .await?;
     let now = now_ms();
-    let one = |(head, about): (Head, About)| {
+    let here: HashSet<String> = {
+        let snap = state.snapshot();
+        let ids = snap.sessions.into_iter().chain(snap.offline_sessions);
+        let ids = ids.map(|s| s.info.session_id);
+        let reg = state.registry();
+        ids.filter(|id| reg.automated(id).is_some()).collect()
+    };
+    let one = |(head, about, whole): (Head, About, Option<Whole>)| {
         let mut v = json!(head);
         v["about"] = about_shown(&about);
+        if let Some(whole) = whole {
+            // Those that become the owner's when it is turned off.
+            let its = whole.its_sessions();
+            let mut its: Vec<&String> = its.intersection(&here).collect();
+            its.sort();
+            v["sessions"] = json!(its);
+            let open: Vec<&Question> = whole.questions.values().filter(|q| q.open()).collect();
+            v["asks"] = json!({ "open": open.len(), "first": open.first().map(|q| &q.text) });
+        }
         if let Some(setup) = setup::in_short(&state, &head, &about, now) {
             v["setup"] = setup;
         }
@@ -493,6 +518,8 @@ async fn set_now(
     let Some(to) = turned else {
         return Ok(Json(json!({ "rev": rev })));
     };
+    // Before its machine is asked, which may take a while.
+    setup::note_paused(state).await;
     let done = setup::changed(state, &id, rev).await;
     if to == Running::Off {
         setup::let_go(state, &id).await;

@@ -191,11 +191,12 @@ async fn start(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<
         "again": failed, "taken_over": list["areas"],
     });
     let done = client.assistant_start(body).await.map_err(|e| {
-        let refused = e.downcast_ref::<Refused>().is_some();
+        // Of a gateway's error nobody knows whether the start arrived.
+        let refused = e.downcast_ref::<Refused>().is_some_and(Refused::is_an_answer);
         let e = plain(e);
         match refused {
             true => e,
-            false => e.context("no answer came, so it may still start: --off switches it off"),
+            false => e.context("the fleet server didn't say whether it did, so it may still start: --off switches it off"),
         }
     })?;
     println!(

@@ -12,7 +12,8 @@ use unicode_width::UnicodeWidthStr;
 use super::super::app::{within, App};
 use super::super::model::{age, spinner, wrap};
 use super::super::news::cut;
-use super::super::ui::{grey, AMBER, LAVENDER, RED};
+pub(super) use super::super::ui::grey;
+use super::super::ui::{AMBER, LAVENDER, RED};
 use super::{short, Here, Missing, Row, Screen, Show, SAID_FOR};
 
 /// No text is wider, so that it reads well.
@@ -30,7 +31,7 @@ pub struct Layout {
 
 /// How much a part matters where the window is small: those that matter least go first.
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
-enum Weight {
+pub(super) enum Weight {
     Blank,
     What,
     Reads,
@@ -39,29 +40,34 @@ enum Weight {
 }
 
 #[derive(Default)]
-struct Text {
-    now_ms: u64,
+pub(super) struct Text {
+    pub now_ms: u64,
     /// There is little room.
     tight: bool,
     rows: Vec<(Line<'static>, Option<usize>, u8)>,
     width: usize,
 }
 
-fn bold() -> Style {
+pub(super) fn bold() -> Style {
     Style::new().fg(Color::White).add_modifier(Modifier::BOLD)
 }
 
-fn amber() -> Style {
+pub(super) fn amber() -> Style {
     Style::new().fg(AMBER)
 }
 
-fn lit() -> Style {
+pub(super) fn lit() -> Style {
     Style::new().fg(LAVENDER)
 }
 
 impl Text {
-    fn push(&mut self, line: Line<'static>, weight: Weight) {
+    pub fn push(&mut self, line: Line<'static>, weight: Weight) {
         self.rows.push((line, None, weight as u8));
+    }
+
+    /// A row of choice `n`.
+    pub fn pick(&mut self, line: Line<'static>, n: usize) {
+        self.rows.push((line, Some(n), Weight::Must as u8));
     }
 
     fn gap(&mut self) {
@@ -207,6 +213,10 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     let s = app.start.screen.as_ref()?;
     let (width, height) = (usize::from(area.width), usize::from(area.height));
     let side = if width < 50 { 0 } else { 2 };
+    let hints = side;
+    // The box has the list's own columns.
+    let boxed = matches!(s.show, Show::Turn(_));
+    let side = if boxed { 0 } else { side };
     let inner = width.saturating_sub(2 * side);
     let mut t = Text {
         now_ms,
@@ -253,6 +263,7 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
             t.gap();
             numbered(&mut t, s, &choices);
         }
+        Show::Turn(what) => super::turn::draw(&mut t, app, s, what, width),
         Show::About(here) => {
             about(&mut t, app, s, here, &choices, now);
             if t.rows.len() > room {
@@ -277,7 +288,8 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     if foot > 1 {
         lines.push(Line::default());
     }
-    lines.push(hint(app, s, &choices, inner, side, now));
+    let inner = width.saturating_sub(2 * hints);
+    lines.push(hint(app, s, &choices, inner, hints, now));
     lines.truncate(height);
     spots.resize(height, None);
     Some(Layout {
@@ -533,6 +545,11 @@ fn hint(
             Style::new().fg(Color::White),
         );
     }
+    if let Show::Turn(what) = &s.show {
+        let does = "↑/↓ to choose · enter to select · esc to cancel";
+        let text = super::turn::going(what).unwrap_or_else(|| does.into());
+        return Line::styled(format!("{pad}{}", cut(&text, width)), grey());
+    }
     if let Some(st) = app.status_now(now) {
         let style = if st.error {
             Style::new().fg(RED)
@@ -580,6 +597,10 @@ pub fn row(app: &App, width: usize, selected: bool, cursor: bool, now: Instant) 
                 Some(name) if app.failed_here() => (
                     format!("+ Set up an assistant for {name}"),
                     "it didn't start: enter says why".into(),
+                ),
+                Some(name) if app.had_one() => (
+                    format!("+ Set up an assistant for {name} again"),
+                    "its list is kept".into(),
                 ),
                 Some(name) => (
                     format!("+ Set up an assistant for {name}"),

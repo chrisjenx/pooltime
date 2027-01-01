@@ -48,7 +48,7 @@ pub(super) fn only_a_number(text: &str) -> bool {
 
 impl Page {
     /// How many choices question `key` has before the owner's own words.
-    fn options(&self, key: &Key) -> Option<usize> {
+    pub(super) fn options(&self, key: &Key) -> Option<usize> {
         match key {
             Key::Asked(n) => Some(self.read.as_ref()?.whole.questions.get(n)?.options.len()),
             Key::Dialog(..) => Some(self.asks(key).filter(|a| a.whole())?.options()),
@@ -249,7 +249,16 @@ impl Page {
                 Some(n) => with(vec![match n {
                     0 => "1 or ↓ to answer in your own words".to_owned(),
                     _ if self.several(k) => format!("{}, then enter", choose(k)),
-                    n => format!("1–{} or ↓ to choose, then enter", n + 1),
+                    // Without the yes while there is none.
+                    n => {
+                        let yes =
+                            matches!(k, Key::Change(_)) && self.scripts.no_yes.get().is_some();
+                        format!(
+                            "{}–{} or ↓ to choose, then enter",
+                            1 + usize::from(yes),
+                            n + 1
+                        )
+                    }
                 }]),
                 None => match opens {
                     Some(o) => vec![o, chat],
@@ -347,6 +356,7 @@ impl Page {
             | Spot::Ways
             | Spot::Area(_)
             | Spot::Rule(_)
+            | Spot::Turn
             | Spot::HowTo(_) => {
                 vec!["↑↓ to choose, enter to open".into(), chat]
             }
@@ -824,6 +834,7 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('x') if ctrl => self.page_turn(now),
             KeyCode::Char('p') if ctrl => {
                 let of = p.open_question().cloned().and_then(|k| p.in_browser(&k));
                 match of {
@@ -1121,6 +1132,12 @@ impl App {
         })
     }
 
+    /// The box that pauses the assistant or turns it off.
+    fn page_turn(&mut self, now: Instant) {
+        let list = self.page().list.clone();
+        self.ask_to_turn_list(&list, now);
+    }
+
     /// What `enter` does where the cursor is.
     fn page_do(&mut self, now: Instant) -> Action {
         let at = self.page().at.clone();
@@ -1215,6 +1232,7 @@ impl App {
             | Spot::HowTo(_)
             | Spot::Rule(_)
             | Spot::EndRule(_) => return self.do_levels(at, now),
+            Spot::Turn => self.page_turn(now),
             Spot::Message(n) => self.enter_message(n),
             Spot::Fold(Fold::Others) => {
                 let p = self.lists.page.as_ref().expect("a page is open");

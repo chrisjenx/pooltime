@@ -389,7 +389,9 @@ async fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -
     } else {
         format!("\"{}\"", row.info.name)
     };
-    if row.info.automated.is_some() && is_local(state, to) {
+    // The tag as it is kept: the row leaves it out while a paused assistant's session asks its owner.
+    let automated = state.registry().automated(&row.info.session_id).is_some();
+    if automated && is_local(state, to) {
         return local_refused(
             to,
             "leave `to` out for a remote one; the user can move it there from the view",
@@ -1004,11 +1006,13 @@ async fn fleet_needs_you(state: &FleetState, caller: &str, profile: &str, args: 
         Err(e) => return tool_error(e),
     };
     let id = &row.info.session_id;
+    // As it is kept, not as the row has it while a paused assistant's session asks its owner.
+    let automated = state.registry().automated(id).is_some();
     let done = match what.filter(|_| !settled) {
         None => state
             .settle_flag(id)
             .map(|()| "Settled: what you asked the user for is no longer listed."),
-        Some(_) if row.info.automated.is_some() => {
+        Some(_) if automated => {
             return tool_error(
                 "this session is tagged automated, and an automated session never notifies the \
                  user: nothing was raised",

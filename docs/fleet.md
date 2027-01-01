@@ -3430,7 +3430,7 @@ that runs as your user on a machine with a view could use that view's token:
 
 | Route | Does |
 |---|---|
-| `GET /fleet/v1/lists` | the lists there are |
+| `GET /fleet/v1/lists` | the lists there are. One whose assistant is `on` or `paused` also has `sessions`, the ids of those that work for it, and `asks`: how many questions wait for you (`open`) and the `first` |
 | `POST /fleet/v1/lists` `{profile, project, title}` | makes one |
 | `POST /fleet/v1/lists/take-over` `{files, areas, without, shown}` | what [taking over a try-out's list](#taking-over-a-try-outs-list) would do (`plan`) and its `digest`. Sent again with that as `shown`, it does just that; when the files or the list would give another plan by then it is refused (409) |
 | `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at and how it `stands` for you (`at`: `still`, `stage`, `in_work`, `closing`, `waits`, `not_started`, `found` or `done`; what happens with it in a `line`; `since` when), `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), whether its pooltime is new enough to (`sends_words`), and to run [checks](#checks) (`runs_checks`). `own_checks` are pooltime's four; what a stage's check last said stands in the request's `waiting` |
@@ -3521,16 +3521,27 @@ this pooltime doesn't know can't be approved from it: update it first.
 
 Under how work gets done stands what of it pooltime checks on GitHub; for all other steps a session's word is enough, but for yours. `(you)` behind a step: only you pass it.
 
-- **Paused**, it can only read again, on its machine and by the server, and the server removes none of its finished sessions. Turned on, it goes
-  on with its conversation.
+**Pause or turn it off** with `Ctrl+X` on its row, or with the last line of its page: one box with *Pause* (or *Resume*), *Turn off*
+and *Set-up* (its page, to change how work gets done and what it decides), each with what it does. Opening it changes nothing, and `Esc` closes it. `↑`/`↓` move and `Enter` does it, not within
+1.5 seconds after the box came up, or after it was paused or resumed elsewhere; a click only moves, and numbers and `Ctrl+X` do nothing there. With a fleet server older than this,
+`Ctrl+X` stops and removes its session as it does for any other.
+
+- **Paused**, it can only read again, on its machine and by the server, and the server removes none of its finished sessions. Its sessions finish
+  what they are at. One that asks you something, or whose shell waits for you, stands under *Needs input* while it does and is
+  [pushed](#push-notifications) as one of yours, also if it asked before the pause, though it stays tagged [automated](#automated-sessions-fleet_tag)
+  and may do no more than such a session. Resumed, the assistant goes on with its conversation, and has 30 minutes to look at what finished meanwhile before the server removes it.
 - **Turned off before your yes**, its session goes, and the list too if it was made for it and no files were [taken over](#taking-over-a-try-outs-list) into it since.
-- **Turned off later**, it is held as when paused, for good. The list and the sessions it started stay, and those are yours. Setting one up
+- **Turned off later**, it is held as when paused, for good. The list and the sessions it started stay, and those are yours. Its own session stays
+  among yours as *turned off*. Setting one up
   again takes `keep`: `true` goes on with the list and the levels you had, `false` starts an empty one.
 
 A machine that is offline is asked again until it did it; `setup.waits` then says why it isn't done. Until an assistant that is off is held,
 its list can't be deleted, set up again or given to another session, unless its machine left the fleet. The server refuses at once, but a
 session that is already at work on a machine that can't be reached goes on there until it can. A session that can only read
 can't [move](#moving-a-session) or be rewound.
+
+**When something is wrong later**, its row in the group *Assistants* says it, in place of what it works on: its machine is offline, it
+stopped or failed, a question waits for you, your plan is used up until a time, it is paused, or reading stopped and why (`Enter` tries again).
 
 ### The page of a list
 
@@ -6237,7 +6248,8 @@ Code refuses (commits on no remote), the session stays and says why; it is tried
 has worked again. A removal that fails any other way (no answer, a timeout) is tried again an hour
 later. Only machines on this version or later are asked.
 
-Tagged sessions send no phone pushes and raise no flags.
+Tagged sessions send no phone pushes and raise no flags, except those of an assistant you [paused](#setting-up-an-assistant): while one of them
+waits for you, views and pushes get it without the tag.
 
 The fleet server keeps the tags in `fleet.db`, by session id, so a move or a restart keeps them. The
 tag of a session no machine has listed for 90 days is forgotten.
