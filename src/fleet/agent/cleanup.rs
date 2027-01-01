@@ -652,9 +652,10 @@ fn clean_build_output(
         now.duration_since(newest_inside(dir, NEWEST_DEPTH))
             .is_ok_and(|d| d >= BUILD_OUTPUT_IDLE)
     };
+    let only_builds = |d: &Path| worktrees::holds_own(&wt.path, &wt.repo_path, d).is_none();
     let dirs: Vec<PathBuf> = build_dirs(&wt.path)
         .into_iter()
-        .filter(|d| idle(d))
+        .filter(|d| idle(d) && only_builds(d))
         .collect();
     if dirs.is_empty() {
         return;
@@ -685,7 +686,7 @@ fn clean_build_output(
         return;
     }
     for dir in dirs {
-        if !is_build_dir(&fresh.path, &dir) || !idle(&dir) {
+        if !is_build_dir(&fresh.path, &dir) || !idle(&dir) || !only_builds(&dir) {
             continue;
         }
         match remove_counting(&dir) {
@@ -974,6 +975,9 @@ pub fn run_pass_with(
             if keep.is_empty() {
                 let open = open.get_or_insert_with(|| live.open());
                 keep.extend(why_open(&wt, open.as_ref(), idle, &limits));
+            }
+            if keep.is_empty() && wt.lost.is_none() && worktrees::unaccounted(&wt.path) {
+                keep.push(worktrees::UNACCOUNTED.to_owned());
             }
             let report_only = wt_mode != CleanupMode::On;
             // A dry run is someone reading the list: every size, kept worktrees' too.
@@ -1394,6 +1398,9 @@ pub fn run_event_pass(
             if let Some(why) = snap.why_live(&wt.path, Some(&owner), now) {
                 keep.push(why);
             }
+        }
+        if keep.is_empty() && wt.lost.is_none() && worktrees::unaccounted(&wt.path) {
+            keep.push(worktrees::UNACCOUNTED.to_owned());
         }
         let size = dir_size(&wt.path);
         let bytes = Some(size);
@@ -3819,11 +3826,15 @@ mod tests {
         f
     }
 
-    /// A pass over `f`'s project, which is not in the list.
+    /// A pass over `f`'s project, which is not in the list, with its worktrees unused for long.
     fn unlisted_pass(f: &Fixture, policy: &CleanupConfig, live: &dyn Live) -> PassReport {
         for p in f.wt.values() {
             age(p, 400 * DAY);
         }
+        pass_as_is(f, policy, live)
+    }
+
+    fn pass_as_is(f: &Fixture, policy: &CleanupConfig, live: &dyn Live) -> PassReport {
         run_pass_with(
             &BTreeMap::new(),
             policy,
@@ -4033,10 +4044,16 @@ mod tests {
         assert!(f.wt.values().all(|p| p.is_dir()));
     }
 
-    /// `name`'s commits are in the default branch, here and on the remote.
-    fn lands(f: &Fixture, name: &str) {
-        sh_git(&f.repo, &["merge", "-q", "--no-edit", name]);
-        sh_git(&f.repo, &["push", "-q", "origin", "main"]);
+    impl Fixture {
+        /// `name`'s commits are in the remote default branch.
+        fn lands_over(&self, name: &str) {
+            // Without a look at what is in them: their submodules' commits don't match.
+            sh_git(
+                &self.repo,
+                &["merge", "-q", "--no-edit", "-s", "ours", name],
+            );
+            sh_git(&self.repo, &["push", "-q", "origin", "main"]);
+        }
     }
 
     /// `git status` of the worktree says nothing of a repository in a folder that has tracked files.
@@ -4047,11 +4064,11 @@ mod tests {
             sh_git(&dir, &["init", "-q"]);
             sh_git(&dir, &["add", "."]);
             commit(&dir, "only-here");
-            std::fs::remove_file(dir.join("only-here")).unwrap();
-            sh_git(&dir, &["commit", "-qam", "clean again"]);
+            sh_git(&dir, &["mv", "only-here", "clean"]);
+            sh_git(&dir, &["commit", "-qm", "moved"]);
         }
         type Do = fn(&Path);
-        let cases: [(&'static str, Do); 6] = [
+        let cases: [(&'static str, Do); 9] = [
             ("in-tracked", |p| repo_in(p.join("a/b"))),
             ("above-tracked", |p| repo_in(p.join("a"))),
             ("git-folder-elsewhere", |p| {
@@ -4066,6 +4083,17 @@ mod tests {
             }),
             ("in-untracked", |p| repo_in(p.join("new/inner"))),
             ("in-ignored", |p| repo_in(p.join("build/x/inner"))),
+            ("bare-in-ignored", |p| {
+                std::fs::create_dir(p.join("build")).unwrap();
+                sh_git(&p.join("build"), &["init", "-q", "--bare", "r.git"]);
+            }),
+            // Git makes no sense of it, and says nothing.
+            ("broken", |p| {
+                repo_in(p.join("new/inner"));
+                std::fs::remove_file(p.join("new/inner/.git/HEAD")).unwrap();
+                std::fs::remove_file(p.join("new/inner/clean")).unwrap();
+            }),
+            ("in-a-submodules-folder", |p| repo_in(p.join("lib/inner"))),
         ];
         let names: Vec<&'static str> = cases.iter().map(|c| c.0).collect();
         let f = unlisted(&names);
@@ -4073,7 +4101,12 @@ mod tests {
             let p = &f.wt[name];
             std::fs::create_dir_all(p.join("a/b")).unwrap();
             commit(p, &format!("a/b/{name}"));
-            lands(&f, name);
+            // A submodule that isn't checked out: an empty folder.
+            let link = format!("160000,{},lib", head(p));
+            sh_git(p, &["update-index", "--add", "--cacheinfo", &link]);
+            sh_git(p, &["commit", "-qm", "a submodule"]);
+            std::fs::create_dir(p.join("lib")).unwrap();
+            f.lands_over(name);
             put(p);
         }
         let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
@@ -4258,6 +4291,33 @@ mod tests {
         assert!(fixed.join("a.o").is_file());
     }
 
+    /// The remote's default branch was set back in the last moment: no remote has the commits any more.
+    #[test]
+    fn commits_that_a_remote_loses_right_before_the_removal_are_kept() {
+        let f = unlisted(&["w"]);
+        let sha = head(&f.wt["w"]);
+        let what = || {
+            let back = [
+                "update-ref",
+                "refs/remotes/origin/main",
+                &format!("{sha}~1"),
+            ];
+            sh_git(&f.repo, &back);
+            Default::default()
+        };
+        unlisted_pass(&f, &CleanupConfig::default(), &Late::new(2, &what));
+        assert!(!f.wt["w"].exists());
+        let kept = git_says(
+            &f.repo,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/pooltime/kept/w",
+            ],
+        );
+        assert_eq!(kept.trim(), sha);
+    }
+
     /// Another worktree stands at a commit, which goes with that one: no reason not to keep it.
     #[test]
     fn a_commit_that_only_another_worktrees_head_has_is_kept() {
@@ -4312,13 +4372,146 @@ mod tests {
                 assert!(wt.join("new.md").is_file());
                 let aside = aside.borrow();
                 assert!(aside.join("w").is_file());
-                let all = git_says(&f.repo, &["worktree", "list", "--porcelain"]);
+                // Nobody removes it there, and somebody hears of it.
+                let pass = pass_as_is(&f, &CleanupConfig::default(), &Has(&[]));
+                let keep = |v: &&Verdict| v.worktree.path == *aside;
+                let v = pass.worktrees.iter().find(keep).expect("git knows it");
                 assert!(
-                    all.contains(&format!("worktree {}", aside.display())),
-                    "{all}"
+                    v.keep.contains(&worktrees::ASIDE.to_owned()),
+                    "{:?}",
+                    v.keep
                 );
+                assert!(aside.join("w").is_file());
+                // Once its place is free it is there again.
+                std::fs::remove_dir_all(wt).unwrap();
+                scan_all(
+                    &BTreeMap::new(),
+                    &[("app".into(), f.repo.clone())],
+                    &CleanupConfig::default(),
+                );
+                in_its_place(&f, wt);
             }
         }
+    }
+
+    /// A pid that nobody has any more.
+    fn ended() -> u32 {
+        let mut c = Command::new("true").spawn().unwrap();
+        c.wait().unwrap();
+        c.id()
+    }
+
+    /// The agent was killed while the worktree was put aside.
+    #[test]
+    fn a_worktree_left_aside_comes_back_and_is_judged_as_any_other() {
+        let f = unlisted(&["empty", "holds"]);
+        let env = f.wt["holds"].join("build/.env");
+        std::fs::create_dir(env.parent().unwrap()).unwrap();
+        std::fs::write(&env, "KEY=x").unwrap();
+        let named = |p: &Path, pid| PathBuf::from(format!("{}.removing-{pid}-0a1b2c", p.display()));
+        for p in f.wt.values() {
+            age(p, 400 * DAY);
+            std::fs::rename(p, named(p, 1)).unwrap();
+        }
+        let go = || pass_as_is(&f, &CleanupConfig::default(), &Has(&[]));
+        // Another agent that is still there has them in hand.
+        go();
+        assert!(f.wt.values().all(|p| named(p, 1).is_dir() && !p.exists()));
+        let gone = ended();
+        for p in f.wt.values() {
+            std::fs::rename(named(p, 1), named(p, gone)).unwrap();
+        }
+        // A build tool made its folder again.
+        std::fs::create_dir(&f.wt["holds"]).unwrap();
+        let pass = go();
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert!(!f.wt["empty"].exists() && env.is_file());
+        in_its_place(&f, &f.wt["holds"]);
+        let keep = &by_name(&f, &pass, "holds").keep;
+        assert_eq!(keep, &[worktrees::IGNORED_HOLDS]);
+    }
+
+    /// Putting it aside and back leaves git's own files, and the time it was last used, as they were.
+    #[test]
+    fn a_worktree_that_comes_back_is_as_it_was() {
+        let f = unlisted(&["w"]);
+        let wt = &f.wt["w"];
+        std::fs::create_dir(wt.join("build")).unwrap();
+        let what = || {
+            std::fs::write(wt.join("build/.env"), "KEY=x").unwrap();
+            Default::default()
+        };
+        age(wt, 400 * DAY);
+        let about = || {
+            let git = f.repo.join(".git/worktrees/w");
+            let all = [
+                wt.clone(),
+                wt.join(".git"),
+                git.join("gitdir"),
+                git.join("HEAD"),
+            ];
+            all.map(|p| {
+                let time = std::fs::metadata(&p).unwrap().modified().unwrap();
+                (time, std::fs::read(&p).unwrap_or_default())
+            })
+        };
+        let before = about();
+        let late = Late::new(2, &what);
+        let pass = pass_as_is(&f, &CleanupConfig::default(), &late);
+        assert_eq!((late.looks.get(), pass.removed.len()), (3, 0));
+        assert!(wt.join("build/.env").is_file());
+        assert_eq!(about(), before);
+    }
+
+    /// Build output goes from a worktree that stays, but not a file of this machine's own in it.
+    #[test]
+    fn a_local_file_in_build_output_keeps_that() {
+        let f = unlisted(&["w"]);
+        let ignored = ".claude/\nbuild/\ntarget/\n*.log\n";
+        std::fs::write(f.repo.join(".git/info/exclude"), ignored).unwrap();
+        let wt = &f.wt["w"];
+        std::fs::create_dir(wt.join("app")).unwrap();
+        commit(wt, "app/main.kt");
+        f.lands_over("w");
+        make_builds(wt);
+        let env = wt.join("target/.env");
+        std::fs::write(&env, "KEY=x").unwrap();
+        age_tracked(wt, 2 * DAY);
+        age_builds(wt, 2 * DAY);
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(wt.is_dir());
+        assert!(!pass.builds.is_empty(), "the other ones go");
+        assert!(env.is_file(), "{:?}", pass.builds);
+    }
+
+    /// A commit dropped long ago: only the far end of the branch's long log has it.
+    #[test]
+    fn a_branch_with_a_long_log_stays() {
+        let f = unlisted(&["w"]);
+        let wt = &f.wt["w"];
+        let now = head(wt);
+        commit(wt, "dropped");
+        let sha = head(wt);
+        sh_git(wt, &["reset", "-q", "--hard", &now]);
+        let line =
+            |id: &str| format!("{now} {id} a <user@example.com> 1700000000 +0000\tcommit: x\n");
+        let log = line(&sha) + &line(&now).repeat(1001);
+        std::fs::write(f.repo.join(".git/logs/refs/heads/w"), log).unwrap();
+        unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(!wt.exists());
+        assert_eq!(git_says(&f.repo, &["rev-parse", "w"]).trim(), now);
+    }
+
+    /// macOS keeps the name of a file as it was written, and git may know it in another form.
+    #[test]
+    fn a_tracked_file_with_an_accent_keeps_no_worktree() {
+        let f = unlisted(&["w"]);
+        let wt = &f.wt["w"];
+        commit(wt, "re\u{301}sume\u{301}.txt");
+        commit(wt, "d\u{e9}j\u{e0}.txt");
+        f.lands_over("w");
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(!wt.exists(), "{:?}", by_name(&f, &pass, "w").keep);
     }
 
     /// What tools make again, and copies of the main checkout's setup files, go with a worktree.

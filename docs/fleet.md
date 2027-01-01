@@ -4385,10 +4385,10 @@ Whatever the tier, a worktree is removed only when all of these hold:
   removes the worktree;
 - it has no uncommitted changes and no untracked files, and no git-ignored files that hold the
   machine's own setup (`.env*`, `CLAUDE.local.md`, `.claude/settings.local.json`,
-  `local.properties`) at any depth, and no git-ignored folder that holds a repo or worktree of its
+  `local.properties`) at any depth, and no git-ignored folder that holds a repo (a bare one too) or worktree of its
   own. What tools make again doesn't count: a `local.properties` that names only SDK folders,
   `.env.example` and the like, such files inside `node_modules`, and clones whose remotes, on other
-  machines, have all there is in them (no change, stash or commit of their own), nor the checkouts of
+  machines, have all there is in them (no change, stash or commit of their own), nor the checkouts and copies of
   Swift's package manager. Nor does a setup file that the main checkout has too, byte for byte, at the
   same place. The search
   doesn't follow symlinks, and a folder it can't read, or ignored folders too big to search, over a
@@ -4401,8 +4401,9 @@ Whatever the tier, a worktree is removed only when all of these hold:
   keeps it: whether that is worth something a person or an agent has to say;
 - it isn't in the middle of a rebase, merge, cherry-pick, revert or bisect (its files can be clean
   then), and no file in it is marked `skip-worktree` or `assume-unchanged`, whose changes git doesn't show;
-- it holds no checked-out submodule (git doesn't remove such a worktree), and no folder with tracked files has
-  a repo of its own in it (`git status` of the worktree doesn't show one there);
+- it holds no checked-out submodule and no file in the folder of one that isn't checked out, and no folder with tracked files has
+  a repo of its own in it (`git status` of the worktree shows neither);
+- every file in it is one that git knows: tracked, ignored or listed as untracked;
 - it has no refs of its own (`refs/worktree/…`, which git deletes with it);
 - it has a `.git` of its own, and no other worktree inside it (a worktree made from inside another
   goes first);
@@ -4421,12 +4422,14 @@ Whatever the tier, a worktree is removed only when all of these hold:
 - it has been untouched for its limit (above).
 
 Each worktree is checked again from fresh git state, and the machine is sampled again, just before
-removal. Then the agent puts it aside in one step (`git worktree move`, to `<name>.removing-<random>` beside its
-place), where nobody finds it any more, and looks once more whether somebody is in it and whether it still holds nothing of its own and
-has the same commit checked out. If not, it goes back to its place; should that be taken by then, it stays where it is, and the
-cleanup log names the folder. An agent that ends in between leaves a worktree that git knows
-under that name, which a later run judges like any other. Removal is `git worktree remove` (which refuses a dirty tree; its build output goes with
-it), then `git branch -d` for its branch unless that is the default branch (git refuses it for
+removal. Then the agent puts it aside: it renames the folder, in one step, to
+`<name>.removing-<pid>-<random>` beside its place, where nobody finds it any more. There it looks once more whether somebody is in it,
+whether it still holds nothing of its own and whether the same commit and branch are checked out. If not, the folder goes back, with
+git's own files and its idle time as they were. Should something else be in its place by then, it stays aside, `git worktree list` shows it
+there, nobody removes it, it is reported as an abandoned worktree, and it goes back once its place is free. When the agent ends in
+between, the next look at the project's worktrees puts it back.
+
+Removal deletes the folder, its build output with it, and git's record of it (`git worktree remove`), then `git branch -d` for its branch unless that is the default branch (git refuses it for
 unmerged work, so that branch stays too, and so does one whose log names commits nothing else has,
 amended or dropped by a reset, as the log goes with the branch).
 
@@ -4634,7 +4637,7 @@ reflog, and they are in the default branch; or its upstream was deleted with not
 has no changes to tracked files; nothing changed its tracked files or index for at least an hour;
 and no session or process has its working directory inside it or names it on its command line.
 Only folders that git lists as untracked and ignored go, at any depth, that hold no tracked file,
-no git checkout anywhere inside, and nothing written in the last hour. Just before deleting,
+no git checkout and no file of this machine's own (a `.env` and the like, as above) anywhere inside, and nothing written in the last hour. Just before deleting,
 the agent lists sessions and processes again and re-reads git; any doubt keeps the folders. Its
 sources stay until the worktree's own rule removes it.
 
@@ -4695,7 +4698,7 @@ what is older than a day goes too:
   environments and projects can link into those, nor the packages `npx` runs (`~/.npm/_npx`): a running
   one can't always be told;
 - the build output of linked worktrees on that disk, merged or not, with changed files or not: a
-  `target/` or `build/` folder that git ignores, with no tracked file or git checkout inside, once no
+  `target/` or `build/` folder that git ignores, with no tracked file, git checkout or file of this machine's own inside, once no
   session or process uses the worktree. This covers every repo the machine offers, not only `--repo`
   ones. Sources, notes and commits stay, and a main checkout keeps its builds.
 

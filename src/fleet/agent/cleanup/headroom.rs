@@ -561,6 +561,9 @@ fn old_builds(
         if !super::is_build_dir(&wt.path, &dir) || !old(&dir) {
             continue;
         }
+        if worktrees::holds_own(&wt.path, &wt.repo_path, &dir).is_some() {
+            continue;
+        }
         // Again for each: the one before may have taken minutes.
         let snap = if dry_run {
             cx.live.snapshot()
