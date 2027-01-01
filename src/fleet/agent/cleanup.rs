@@ -4507,14 +4507,12 @@ mod tests {
 
     /// Git says nothing of them, and nothing is in them.
     #[test]
-    fn a_socket_keeps_no_worktree() {
-        // Not in the worktree's own path, which can be too long for one.
-        let short = tempfile::tempdir_in("/tmp").unwrap();
-        let socket = short.path().join("s");
-        let _open = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fn a_named_pipe_keeps_no_worktree() {
         let f = unlisted(&["w"]);
         let wt = &f.wt["w"];
-        std::fs::rename(&socket, wt.join("o.sock")).unwrap();
+        // A named pipe: a socket's path can be too long here.
+        let made = Command::new("mkfifo").arg(wt.join("o.pipe")).status();
+        assert!(made.unwrap().success());
         let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
         assert!(!wt.exists(), "{:?}", by_name(&f, &pass, "w").keep);
     }
@@ -4672,6 +4670,21 @@ mod tests {
             assert_eq!(there, *name != "same", "{name}: {:?}", pass.builds);
             assert!(wt.join("app/assets/.env").exists(), "{name}");
         }
+    }
+
+    /// Claude Code's settings count by their folder too: the same file without it is none, and keeps nothing.
+    #[test]
+    fn a_setting_is_no_copy_of_a_file_that_counts_for_nothing() {
+        let f = unlisted(&["w"]);
+        let ignored = ".claude/\nsettings.local.json\n";
+        std::fs::write(f.repo.join(".git/info/exclude"), ignored).unwrap();
+        let wt = &f.wt["w"];
+        std::fs::create_dir(wt.join(".claude")).unwrap();
+        for at in [".claude/settings.local.json", "settings.local.json"] {
+            std::fs::write(wt.join(at), "{}").unwrap();
+        }
+        unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(wt.join(".claude/settings.local.json").is_file());
     }
 
     /// A commit dropped long ago: only the far end of the branch's long log has it.

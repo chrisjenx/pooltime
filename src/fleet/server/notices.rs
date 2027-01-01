@@ -267,7 +267,7 @@ fn about_worktrees(repo: &str, left: &[Left], now_ms: u64) -> String {
          a repo in it, be it at its top in place of its own `.git` file, or a repo inside any of its \
          folders; files that git lists nowhere, as in a broken repo; files in the folder of a submodule that isn't checked out, \
          which `git status` doesn't show; commits on a detached HEAD, or that only a ref in \
-         `refs/worktree` has; edits it was told to overlook (`git ls-files -v` marks those \
+         `refs/worktree` has, or that were left there where git keeps no history of it; edits it was told to overlook (`git ls-files -v` marks those \
          files `S` or in lower case); and a paused rebase, merge or bisect with the changes it set \
          aside. Never throw away unsaved work or such a file by yourself, nor a worktree where you \
          can't explain what is said of it above: ask your user. You hear of each worktree once, \

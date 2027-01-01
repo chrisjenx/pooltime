@@ -59,7 +59,8 @@ pub(super) fn copy_of_outer(wt: &Path, file: &Path) -> bool {
     });
     outer.any(|rel| {
         let other = wt.join(&rel);
-        plain(&other)
+        is_local_file(&rel.to_string_lossy())
+            && plain(&other)
             && other.canonicalize().is_ok_and(|p| p == real.join(&rel))
             && matches!((std::fs::read(file), std::fs::read(&other)), (Ok(a), Ok(b)) if a == b)
     })

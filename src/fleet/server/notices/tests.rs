@@ -302,6 +302,7 @@ fn the_notice_names_what_git_would_delete_without_a_word() {
         (worktrees::OTHER_GIT, "in place of its own `.git` file"),
         (worktrees::UNACCOUNTED, "files that git lists nowhere"),
         (worktrees::SUBMODULE_FILES, "the folder of a submodule"),
+        (worktrees::NO_HISTORY, "git keeps no history of it"),
         (worktrees::OWN_REFS, "a ref in `refs/worktree` has"),
         (worktrees::OVERLOOKED, "`git ls-files -v` marks"),
         (worktrees::HALFWAY, "a paused rebase, merge or bisect"),
