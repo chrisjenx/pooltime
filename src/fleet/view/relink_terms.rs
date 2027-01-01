@@ -386,6 +386,7 @@ fn the_name_of_a_link_is_no_other_file() {
         ),
         ("[docs/a.md](docs/a.md#L12)", vec![here("docs/a.md")]),
         ("[docs/a.md](#top)", vec![here("docs/a.md")]),
+        ("[docs/a.md](docs/a.md?raw=1)", vec![here("docs/a.md")]),
         ("[docs/a.md](/docs/a.md)", vec![here("docs/a.md")]),
         ("[LICENSE.md](LICENSE)", vec![here("LICENSE.md")]),
         ("[README.md](/docs/README.md)", vec![]),
@@ -424,6 +425,40 @@ fn the_name_of_a_link_is_no_other_file() {
         let got = both(6, 60, &[&screen]).linked.texts();
         assert_eq!(got, want, "{a:?} over {b:?}");
     }
+}
+
+/// Text in brackets over a row that starts with one of its own is no Markdown link.
+#[test]
+fn brackets_on_two_rows_are_no_link_of_markdown() {
+    let here = |t: &str| link(&[t], &format!("/Users/me/app/{t}"));
+    let (a, b) = (here("docs/a.md"), here("docs/b.md"));
+    for (screen, want) in [
+        (
+            "⏺ Changed:\r\n  [docs/a.md]\r\n  (see docs/b.md)",
+            vec![a.clone(), b.clone()],
+        ),
+        (
+            "  ⎿  files: [docs/a.md]\r\n     (generated)",
+            vec![a.clone()],
+        ),
+        (
+            "⏺ x\r\n  [\"docs/a.md\",\r\n   \"docs/b.md\"]\r\n  (x)",
+            vec![a, b],
+        ),
+    ] {
+        assert_eq!(both(5, 60, &[screen]).linked.texts(), want, "{screen:?}");
+    }
+}
+
+/// A list's item in an answer whose start is off the top looks like an option, but its full rows
+/// run to the very edge, as no question's do.
+#[test]
+fn a_path_in_a_list_without_its_start_is_one_link() {
+    let folder = format!("/Users/me/git/app/docs/{}", "d".repeat(40));
+    let whole = link(&[&folder, "ab/name.png"], &format!("{folder}ab/name.png"));
+    let screen = format!("  before\r\n  - item\r\n    1. {folder}\r\n       ab/name.png ok");
+    let b = both(6, folder.len() as u16 + 7, &[&screen]);
+    assert_eq!(b.linked.texts(), [whole]);
 }
 
 /// A path in an option's own line, with neither the title nor the keys in view.

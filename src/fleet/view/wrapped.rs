@@ -338,9 +338,8 @@ struct Screen<'a> {
 }
 
 /// Whether each row is in the box of a question: under its title; or, where that is scrolled off
-/// the top, over its keys, the last row of the screen, or behind its bar right over the
-/// options, one of them chosen.
-/// None where only the start of what it is in could tell. An answer can quote a menu, so the chosen
+/// the top, over its keys, the last row of the screen, or behind its bar right over the options,
+/// one of them chosen. None where only the start of what it is in could tell. An answer can quote a menu, so the chosen
 /// option alone says nothing of the rows without a bar.
 fn in_question(rows: &[Row]) -> Vec<Option<bool>> {
     let mut asks = vec![None; rows.len()];
@@ -414,11 +413,18 @@ impl Screen<'_> {
             return sure(&[ASK_MARGIN]);
         }
         let behind_bar = p.barred && self.rows[r].start().is_some_and(|(c, _)| c == ASK_MARGIN);
-        if asks.is_none() && (behind_bar || self.rows[r].is_ask_option()) {
-            // A question, or a drawing or a list in an answer.
+        if asks.is_none() && behind_bar {
+            // A question, or a drawing in an answer.
             return Margin {
                 is: &[],
                 may_be: &[0, 1, ASK_MARGIN],
+            };
+        }
+        if asks.is_none() && self.rows[r].is_ask_option() {
+            // An option, or a list's item in an answer: only that one runs to the edge.
+            return Margin {
+                is: &[0],
+                may_be: &[1, ASK_MARGIN],
             };
         }
         if p.barred {
@@ -650,6 +656,10 @@ pub fn refs(
                 let mut text = String::new();
                 let (mut r, mut p) = (r2, end);
                 while let Some(k) = screen.part_below(r, &p).filter(|_| r < r2 + 4) {
+                    // Only a full row can go on in the middle of a word.
+                    if screen.full(r, &p, 1) == Joint::Apart {
+                        text.push(' ');
+                    }
                     r += 1;
                     p = rows[r].parts[k];
                     text.push_str(rows[r].slice(p.first, p.end));
@@ -769,7 +779,7 @@ impl Text {
                 };
                 for (at, f) in found {
                     let (from, to) = (i + at, i + at + f.len);
-                    if names_another(b, (from, to), &f, &target.cwd, &below()) {
+                    if names_another(b, (from, to), &f, &target.cwd, below) {
                         next = to;
                         continue;
                     }
@@ -793,12 +803,18 @@ impl Text {
 /// Whether the file `f` at `from..to` only stands in the name of a Markdown link, drawn as it was
 /// written, to something else: `[mail.png](/tmp/shots/mail.png)`. `below` is the text under `b`,
 /// where the link may go on.
-fn names_another(b: &[u8], (from, to): (usize, usize), f: &Found, cwd: &str, below: &str) -> bool {
+fn names_another(
+    b: &[u8],
+    (from, to): (usize, usize),
+    f: &Found,
+    cwd: &str,
+    below: &dyn Fn() -> String,
+) -> bool {
     let bracket = |c: &u8| matches!(c, b'[' | b']');
     if b[..from].iter().rfind(|c| bracket(c)) != Some(&b'[') {
         return false;
     }
-    let rest = [&b[to..], below.as_bytes()].concat();
+    let rest = [&b[to..], below().as_bytes()].concat();
     let close = rest.iter().position(bracket).unwrap_or(rest.len());
     let Some(address) = rest[close..].strip_prefix(b"](") else {
         return false;
@@ -808,7 +824,7 @@ fn names_another(b: &[u8], (from, to): (usize, usize), f: &Found, cwd: &str, bel
     };
     let address = &address[..end];
     let address = address.strip_prefix(b"<").unwrap_or(address);
-    let end = address.iter().position(|c| matches!(c, b'#' | b'>'));
+    let end = address.iter().position(|c| matches!(c, b'#' | b'?' | b'>'));
     let address = &address[..end.unwrap_or(address.len())];
     if let Some(its) = file_ref(address, cwd) {
         return its.path != f.path;
