@@ -5,7 +5,8 @@
 //! [`socket`] and waits. The agent finds the dialog's id in the session's transcript, keeps the
 //! hook until an answer for that very dialog comes ([`Dialogs::answer`]), and lets it go, with no
 //! answer, once the dialog was answered elsewhere: Claude Code tells the hook nothing of that. A
-//! hook that is let go prints nothing, which leaves the dialog as it is.
+//! hook that is let go prints nothing, which leaves the dialog as it is. Two signs tell that it was: the
+//! transcript, and that the session does nothing by Claude Code's own word ([`Rest`]).
 //!
 //! A hook outlives this agent: when the connection ends without a [`Word::LetGo`], the agent stopped
 //! (an update, say), and the hook comes back to the next one ([`Hello::again`]). So does one beside a
@@ -21,6 +22,7 @@
 //! (0600), and a caller of another user is turned away. What goes over it is never logged.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -42,8 +44,8 @@ use crate::fleet::claude::unwritten;
 use crate::fleet::dialog::{self, DialogAnswer, Given, Said};
 use crate::fleet::prompt;
 use crate::fleet::proto::{
-    CommandResult, PastedImage, SessionInfo, ANSWERED_FIRST, ANSWER_UNSURE, BAD_ANSWER,
-    MAY_BE_ANSWERED, MOVED_ON, NOT_AS_SHOWN, NO_HOOK, OLD_HOOK, STOPPED_FOR_MOVE,
+    CommandResult, PastedImage, SessionInfo, SessionStatus, ANSWERED_FIRST, ANSWER_UNSURE,
+    BAD_ANSWER, MAY_BE_ANSWERED, MOVED_ON, NOT_AS_SHOWN, NO_HOOK, OLD_HOOK, STOPPED_FOR_MOVE,
 };
 
 /// The most a hook's line may be, either way (Claude Code's own limit on the questions is far
@@ -170,6 +172,40 @@ pub enum Word {
     LetGo,
 }
 
+/// A second sign that what a hook waits beside is over, which doesn't come from the transcript: the
+/// session does nothing and waits for nobody, by Claude Code's own word ([`SessionStatus::Idle`]). At a
+/// dialog or a plan it says `waiting`. The transcript can be misread, and the hook would wait for hours
+/// then and keep back what the owner writes.
+#[derive(Default)]
+pub(super) struct Rest {
+    since: Option<Instant>,
+    /// Told once that has lasted for [`GONE`].
+    over: Arc<Notify>,
+}
+
+impl Rest {
+    /// The session's process says `status` now.
+    pub(super) fn saw(&mut self, status: Option<SessionStatus>) {
+        if status != Some(SessionStatus::Idle) {
+            self.since = None;
+            return;
+        }
+        // Not by one look: it may be from right before the dialog came up.
+        if self.since.get_or_insert_with(Instant::now).elapsed() >= GONE {
+            self.over.notify_one();
+        }
+    }
+
+    /// Whether the session did nothing when it was last looked at.
+    pub(super) fn rests(&self) -> bool {
+        self.since.is_some()
+    }
+
+    pub(super) fn over(&self) -> Arc<Notify> {
+        self.over.clone()
+    }
+}
+
 /// A hook that waits beside a dialog.
 struct Held {
     /// Which hook: a dialog may get a second one, which then has it.
@@ -187,6 +223,8 @@ struct Held {
     closing: bool,
     /// Gone once an answer was taken: the first one counts.
     give: Option<oneshot::Sender<Taken>>,
+    /// `None` beside a dialog of a subagent, whose session may do nothing meanwhile.
+    rest: Option<Rest>,
 }
 
 impl Held {
@@ -326,12 +364,30 @@ impl Dialogs {
         self.listening.load(Ordering::Relaxed)
     }
 
+    /// Look what the processes of `sessions`, just listed, say of themselves: where one does nothing, no
+    /// dialog or plan of it is open, whatever its transcript seems to say ([`Rest`]).
+    pub fn look<'a>(&self, sessions: impl Iterator<Item = &'a SessionInfo>) {
+        let (mut held, mut plans) = (self.held(), self.plans.held());
+        if held.is_empty() && plans.is_empty() {
+            return;
+        }
+        for s in sessions {
+            let its = held.values_mut().filter(|h| s.is(&h.session));
+            let rests = its.filter_map(|h| h.rest.as_mut());
+            let its = plans.values_mut().filter(|h| s.is(&h.session));
+            for rest in rests.chain(its.filter_map(|h| h.rest.as_mut())) {
+                rest.saw(s.status);
+            }
+        }
+    }
+
     /// Say on each session which dialog of it a hook waits beside: one of them where hooks wait
     /// beside several, and that there are several.
     pub fn mark(&self, sessions: &mut [SessionInfo]) {
         self.plans.mark(sessions);
         let held = self.held();
-        for (id, h) in held.iter().filter(|(_, h)| h.give.is_some()) {
+        let rests = |h: &Held| h.rest.as_ref().is_some_and(Rest::rests);
+        for (id, h) in (held.iter()).filter(|(_, h)| h.give.is_some() && !rests(h)) {
             if let Some(s) = sessions.iter_mut().find(|s| s.is(&h.session)) {
                 s.dialogs |= s.dialog_hook.replace(id.clone()).is_some();
                 h.fill(id, &mut s.question);
@@ -783,6 +839,7 @@ async fn beside(
     write: &mut OwnedWriteHalf,
     (profiles, dirs, changed): (&ProfileSet, Vec<PathBuf>, &Notify),
 ) -> bool {
+    let of_subagent = of_subagent(&hook);
     let Ok(Some(asks)) = tokio::task::spawn_blocking(move || Asks::of(&hook, dirs)).await else {
         return false;
     };
@@ -811,7 +868,10 @@ async fn beside(
     // Once more when its call is written, by that one's id.
     loop {
         let (give, taken) = oneshot::channel();
+        let rest = (!of_subagent).then(Rest::default);
+        let rests = rest.as_ref().map(Rest::over).unwrap_or_default();
         let held = Held {
+            rest,
             hook,
             session: session.clone(),
             raw: raw.clone(),
@@ -831,7 +891,13 @@ async fn beside(
         };
         changed.notify_one();
         tracing::debug!(%session, "a hook waits beside a dialog");
-        let written = match wait(&dialogs, (&id, hook), taken, &transcript, read, write).await {
+        let over = async {
+            tokio::select! {
+                written = over(&transcript, &id) => written,
+                () = rests.notified() => None,
+            }
+        };
+        let written = match wait(&dialogs, (&id, hook), taken, over, read, write).await {
             Wait::Answered => return true,
             Wait::Over => return false,
             Wait::Written(id) => id,
@@ -854,7 +920,7 @@ async fn wait(
     dialogs: &Dialogs,
     (id, hook): (&str, u64),
     mut taken: oneshot::Receiver<Taken>,
-    transcript: &Path,
+    over: impl Future<Output = Option<String>>,
     read: &mut BufReader<tokio::io::Take<OwnedReadHalf>>,
     write: &mut OwnedWriteHalf,
 ) -> Wait {
@@ -882,11 +948,11 @@ async fn wait(
                 }
             }
         }
-        written = over(transcript, id) => {
+        written = over => {
             if let Some(id) = written {
                 return Wait::Written(id);
             }
-            tracing::debug!("a dialog was answered elsewhere; its hook ends");
+            tracing::debug!("a dialog is over; its hook ends");
         }
         () = gone(read) => {}
     }
@@ -925,6 +991,11 @@ impl Drop for Release<'_> {
         drop(held);
         self.changed.notify_one();
     }
+}
+
+/// Whether the hook's input is from a subagent.
+pub(super) fn of_subagent(hook: &Value) -> bool {
+    hook.get("agent_id").is_some_and(|a| !a.is_null())
 }
 
 /// Resolves when the hook's end of the connection closes (it says nothing after its first line).
@@ -1293,6 +1364,16 @@ pub(super) mod tests {
             c
         }
 
+        /// The session is listed, and its process says `status`.
+        pub fn look(&self, status: Option<SessionStatus>) {
+            let s = SessionInfo {
+                session_id: self.sid.clone(),
+                status,
+                ..SessionInfo::default()
+            };
+            self.profiles.dialogs().look([&s].into_iter());
+        }
+
         /// The session as it is reported.
         pub fn reported(&self) -> SessionInfo {
             let mut all = [SessionInfo {
@@ -1594,6 +1675,99 @@ pub(super) mod tests {
         rig.opens("t2");
         let r = confirmed(&rig.transcript, "t2", &Given::default(), LOOK * 5).await;
         assert_eq!(r.error.as_deref(), Some(ANSWER_UNSURE));
+    }
+
+    /// As a session wrote it that kept its hook for hours: a question beside other calls of one message,
+    /// answered in the session with words of the owner's own, and then Claude Code's copy of what goes to
+    /// the model, which has the call again and no answer after it.
+    #[tokio::test]
+    async fn a_copy_of_the_call_after_its_answer_does_not_open_the_dialog_again() {
+        let rig = Rig::new(true).await;
+        let bash = |id: &str| json!({"type": "tool_use", "id": id, "name": "Bash", "input": {}});
+        let asks = json!({"type": "tool_use", "id": "t1", "name": "AskUserQuestion",
+                          "input": {"questions": questions()}});
+        let (b1, b2) = (bash("b1"), bash("b2"));
+        // Each call of the message has a row of its own, and each result goes on from its call's.
+        let call = |uuid: &str, parent: Option<&str>, c: &Value| {
+            rig.row(
+                json!({"type": "assistant", "uuid": uuid, "parentUuid": parent,
+                           "message": {"id": "m1", "content": [c]}}),
+            );
+        };
+        let result = |uuid: &str, parent: &str, id: &str, answers: Value| {
+            rig.row(json!({"type": "user", "uuid": uuid, "parentUuid": parent,
+                "toolUseResult": {"answers": answers},
+                "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "x"}]}}));
+        };
+        call("a1", None, &b1);
+        call("a2", Some("a1"), &b2);
+        call("a3", Some("a2"), &asks);
+        result("r1", "a1", "b1", Value::Null);
+        result("r2", "a2", "b2", Value::Null);
+        let c = rig.again(&rig.input(), None).await;
+        until(|| rig.marked().as_deref() == Some("t1")).await;
+        let own = json!({"Which color?": "the one of the old shop", "Which fruits?": "none"});
+        result("r3", "a3", "t1", own);
+        rig.row(json!({"type": "attachment", "uuid": "x1", "parentUuid": "r3"}));
+        rig.row(
+            json!({"type": "api-request-blob", "message": {"role": "assistant",
+            "content": [{"type": "thinking", "thinking": ""}, b1, b2, asks]}}),
+        );
+        let all = heard(c).await;
+        assert!(all.ends_with("\"let_go\"\n"), "{all}");
+        until(|| rig.marked().is_none()).await;
+        // Nor for a hook that comes to the next agent with its dialog.
+        let all = heard(rig.again(&rig.input(), Some("t1")).await).await;
+        assert_eq!(all, "\"let_go\"\n");
+        assert_eq!(rig.marked(), None);
+    }
+
+    /// Whatever the transcript seems to say: a session that does nothing waits at no dialog.
+    #[tokio::test]
+    async fn a_session_that_does_nothing_has_no_dialog_open() {
+        let rig = Rig::new(true).await;
+        rig.opens("t1");
+        let look = |status| rig.look(status);
+        let c = rig.again(&rig.input(), None).await;
+        until(|| rig.marked().as_deref() == Some("t1")).await;
+        // At the dialog, in a turn, or nothing known of it.
+        for status in [
+            Some(SessionStatus::Waiting),
+            Some(SessionStatus::Busy),
+            None,
+        ] {
+            look(status);
+            tokio::time::sleep(GONE + LOOK).await;
+            look(status);
+            assert_eq!(rig.marked().as_deref(), Some("t1"), "{status:?}");
+        }
+        // One look may be from before the dialog came up: the hook stays.
+        look(Some(SessionStatus::Idle));
+        assert_eq!(rig.marked(), None);
+        look(Some(SessionStatus::Waiting));
+        assert_eq!(rig.marked().as_deref(), Some("t1"));
+        look(Some(SessionStatus::Idle));
+        tokio::time::sleep(GONE + LOOK).await;
+        look(Some(SessionStatus::Idle));
+        let all = heard(c).await;
+        assert!(all.ends_with("\"let_go\"\n"), "{all}");
+        until(|| !rig.profiles.dialogs().any(&rig.sid)).await;
+    }
+
+    /// Its session may do nothing while a subagent goes on, so that says nothing of a subagent's dialog.
+    #[tokio::test]
+    async fn a_subagents_dialog_stays_while_its_session_does_nothing() {
+        let rig = Rig::new(true).await;
+        rig.opens("t1");
+        let mut input = rig.input();
+        input["agent_id"] = json!("a1");
+        let _c = rig.again(&input, None).await;
+        until(|| rig.marked().as_deref() == Some("t1")).await;
+        rig.look(Some(SessionStatus::Idle));
+        tokio::time::sleep(GONE + LOOK).await;
+        rig.look(Some(SessionStatus::Idle));
+        tokio::time::sleep(LOOK * 3).await;
+        assert_eq!(rig.marked().as_deref(), Some("t1"));
     }
 
     /// The copy of what goes to the model, which can come before the row of the answer, says that the

@@ -1240,6 +1240,13 @@ async fn report_loop(
                     );
                 }
                 refs.apply(&mut sessions);
+                // An old listing knows nothing of a dialog that came up since.
+                let default = profiles.default().id.as_str();
+                let listed = |s: &&SessionInfo| {
+                    let its = s.profile.as_deref().unwrap_or(default);
+                    !listing.failed.iter().any(|failed| failed == its)
+                };
+                profiles.dialogs().look(sessions.iter().filter(listed));
                 profiles.dialogs().mark(&mut sessions);
                 profiles.prompts().mark(&mut sessions);
                 shell_checks.look(profiles, &mut sessions, complete, crate::util::now_ms());
