@@ -51,6 +51,7 @@ class El extends Node {
   querySelectorAll(sel) { return this.all(sel); }
   querySelector(sel) { return this.all(sel)[0] ?? null; }
   focus() { this.doc.activeElement = this; } blur() { this.doc.activeElement = this.doc.body; }
+  scrollIntoView() { this.doc.shown = this; }
   setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }
   showModal() { this.open = true; } close() { this.open = false; this.fire('close'); }
   fire(what, more = {}) { for (const f of this.on[what] ?? []) f({ target: this, preventDefault() {}, ...more }); }
@@ -294,6 +295,111 @@ const tests = {
     await page.settle();
     assert.equal(page.byId('relogin-link').href, 'of-beta');
     assert.deepEqual(page.tabs.map((t) => t.closed), [true, false], 'its tab goes too');
+  },
+
+  async 'a time on another day has its date, also when it is only hours ago'() {
+    const at = (d, h) => new Date(2027, 0, d, h, 5);
+    const times = [at(1, 0), at(0, 22), new Date(2025, 10, 22, 8, 5)];
+    const pool = { [STATUS]: status({ now: at(1, 1).toISOString() }), 'GET /api/v1/requests': { requests: times.map((t, i) => request('r' + i, { time: t.toISOString() })) } };
+    const page = await open(pool, { hash: '#requests' });
+    const [today, yesterday, old] = page.view().all('tr.clickable').map((r) => r.all('td')[0].textContent);
+    assert.match(today, /^\D*00.05\D*$/);
+    assert.match(yesterday, /31.*22.05/);
+    assert.doesNotMatch(yesterday, /2026/);
+    assert.match(old, /2025/);
+  },
+
+  async 'an account that cannot be used shows no usage in any view'() {
+    const blocked = account('alpha', { status: 'billing', windows: [{ key: '7d', utilization: 0.3, reset: null }], seven_day_used: 0.3 });
+    for (const hash of ['', '#accounts']) {
+      const page = await open({ [STATUS]: status({ accounts: [blocked] }) }, { hash });
+      assert.doesNotMatch(page.text(), /30% used/, hash);
+    }
+  },
+
+  async 'an account whose usage is not shown is not sorted by it'() {
+    const week = (days) => ({ key: '7d', utilization: 0.5, reset: new Date(Date.now() + days * 864e5).toISOString() });
+    const page = await open({ [STATUS]: status({ accounts: [account('blocked', { status: 'billing', windows: [week(1)] }), account('usable', { windows: [week(3)] })] }) });
+    const names = page.view().all('table').find((t) => t.classList.contains('accounts')).all('strong').map((s) => s.textContent);
+    assert.deepEqual(names, ['usable', 'blocked']);
+  },
+
+  async 'what was not saved is not called saved'() {
+    const pool = { [STATUS]: status({ profiles: [{ id: 'work', settings_dir: '/x' }] }), 'POST /api/v1/profiles/disconnect': { ok: true, profiles: [{ id: 'work', outcome: 'gave_up' }] } };
+    const page = await open(pool, { hash: '#settings' });
+    const field = page.labelled('profile to connect');
+    field.value = '/long/path';
+    field.fire('input');
+    pool['POST /api/v1/profiles/connect'] = pool['POST /api/v1/profiles/disconnect'];
+    await page.press(page.button('Connect'));
+    assert.match(page.text(), /Not all was written for work/);
+    assert.equal(page.labelled('profile to connect').value, '/long/path', 'there to try again');
+    pool['POST /api/v1/profiles/connect'] = pool['POST /api/v1/profiles/disconnect'] = { ok: true, profiles: [{ id: 'work', outcome: 'written' }] };
+    const [slow, go] = later();
+    pool[STATUS] = () => slow;
+    page.button('Connect').fire('click');
+    await page.settle();
+    await page.wait(6000);
+    go(status({ profiles: [{ id: 'work', settings_dir: '/x' }] }));
+    await page.settle();
+    assert.equal(page.labelled('profile to connect').value, '', 'saved, so emptied');
+    await page.press(page.button('Disconnect'));
+    assert.match(page.text(), /Saved/);
+
+    const blocked = { [STATUS]: status({ accounts: [account('alpha', { status: 'billing' })] }), 'POST /api/v1/accounts/alpha/recheck': { ok: true, status: 'billing', poll: 'ok', refresh: null } };
+    const cards = await open(blocked, { hash: '#accounts' });
+    await cards.press(cards.button('Recheck billing'));
+    assert.match(cards.text(), /still a billing problem/);
+    await cards.wait(12000);
+    await cards.press(cards.button('Recheck billing'));
+    await cards.wait(12000);
+    assert.match(cards.text(), /still a billing problem/, 'the second one has its own time');
+    await cards.wait(8000);
+    assert.doesNotMatch(cards.text(), /still a billing problem/);
+    for (const [poll, said] of [['ok', /Checked/], ['not_supported', /lifted; not checked/], ['transport:timeout', /lifted, but.*transport:timeout/]]) {
+      blocked['POST /api/v1/accounts/alpha/recheck'] = { ok: true, status: 'ready', poll, refresh: null };
+      await cards.press(cards.button('Recheck billing'));
+      assert.match(cards.text(), said);
+    }
+  },
+
+  async 'a load that failed does not say "Loading…" too'() {
+    const failed = { status: 500, message: 'no journal' };
+    for (const hash of ['#requests', '#events']) {
+      const page = await open({ [STATUS]: status(), 'GET /api/v1/requests': failed, 'GET /api/v1/timeline': failed }, { hash });
+      assert.match(page.text(), /no journal/);
+      assert.doesNotMatch(page.text(), /Loading/);
+    }
+  },
+
+  // What holds the columns open is in style.css (`.fit`, `table.list`); here, that the words ask for it.
+  async 'words in a table ask for a readable width'() {
+    const pool = { [STATUS]: status({ accounts: [account('alpha', { status: 'needs_login', reason: 'refresh_token_dead' })], profiles: [{ id: 'work', settings_dir: '/long/dir' }] }),
+      'GET /api/v1/requests': { requests: [request('a', { model: 'claude-opus-5-5' })] }, 'GET /api/v1/timeline': { events: [{ time: new Date().toISOString(), account: 'alpha', to_state: 'billing', reason: 'billing' }] } };
+    for (const [hash, words, list] of [['', 'refresh token rejected by the provider', true], ['#requests', 'claude-opus-5-5', false], ['#events', 'provider reports a billing / entitlement problem', false], ['#settings', '/long/dir', true]]) {
+      const page = await open(pool, { hash });
+      const cell = page.view().all('.fit').find((e) => e.textContent === words);
+      assert.equal(cell?.getAttribute('data-text'), words, hash);
+      assert.equal(!!cell.closest('table.list'), list, hash);
+    }
+  },
+
+  async 'one is one, and billions are billions'() {
+    const page = await open({ [STATUS]: status({ accounts: [account('alpha')], pool: { accounts: 1, available: 1 } }) });
+    assert.match(page.text(), /of 1 subscription used this week/);
+    assert.match(page.text(), /1 of 1 account ready/);
+    const totals = { requests: 1, tokens: 6565300000, input_tokens: 999000000, output_tokens: 1, cache_read: 1, cache_write: 1 };
+    const projects = await open({ [STATUS]: status(), 'GET /api/v1/analytics/projects': { range: '24h', totals, projects: [], sessions: [] } }, { hash: '#projects' });
+    assert.match(projects.text(), /6\.6B tokens \(999M in/);
+    for (const [n, said] of [[999, '999'], [9999, '10k'], [999600, '1.0M'], [999600000, '1.0B']]) {
+      const page = await open({ [STATUS]: status(), 'GET /api/v1/analytics/projects': { range: '24h', totals: { ...totals, tokens: n }, projects: [], sessions: [] } }, { hash: '#projects' });
+      assert.ok(page.text().includes(' ' + said + ' tokens'), said);
+    }
+  },
+
+  async 'the tab of the view opened is scrolled to'() {
+    const page = await open({ [STATUS]: status() }, { hash: '#settings' });
+    assert.equal(page.doc.shown.dataset.view, 'settings');
   },
 };
 
