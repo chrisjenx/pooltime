@@ -57,9 +57,47 @@ pub(super) struct Checked {
     before: Option<u64>,
 }
 
+/// `v` as it can stand on the screen: nothing in it can change how the rest reads.
+fn shown(v: &str) -> String {
+    plain(&v.replace(crate::fleet::proto::hides, " "))
+}
+
 impl Checked {
     fn of(v: &Value) -> Checked {
-        let text = |v: &Value| v.as_str().map(plain);
+        let mut is = Checked::read(v);
+        // A yes to what this version can't show would be a yes to something unseen.
+        if !is.shows_all() && is.stop().is_none() {
+            is.missing.push(Missing {
+                what: "newer".into(),
+                stops: true,
+                says: "A start would do something that this pooltime can't show you.".into(),
+                todo: Some("Update this one: pooltime update".into()),
+            });
+        }
+        is
+    }
+
+    /// Whether the screen says all that a start would do first.
+    fn shows_all(&self) -> bool {
+        let Some(p) = &self.prepare else {
+            return self.has("trust").is_none();
+        };
+        let known = |(k, v): (&String, &Value)| match k.as_str() {
+            "trust" => v.is_null() || v.is_string(),
+            "plugin" => v.is_boolean(),
+            _ => false,
+        };
+        let trust = match (p["trust"].as_str(), self.has("trust")) {
+            (Some(folder), Some(m)) => m.says.contains(&format!("the folder {folder} ")),
+            (None, None) => true,
+            _ => false,
+        };
+        let plugin = (p["plugin"] == true) == self.has("plugin").is_some();
+        p.as_object().is_some_and(|p| p.iter().all(known)) && trust && plugin
+    }
+
+    fn read(v: &Value) -> Checked {
+        let text = |v: &Value| v.as_str().map(shown);
         let each = |k: &str| v[k].as_array().cloned().unwrap_or_default();
         let missing = |m: &Value| Missing {
             what: text(&m["what"]).unwrap_or_default(),
@@ -359,6 +397,10 @@ impl App {
     }
 
     pub(super) fn ask_to_stop_list(&mut self, list: &str, now: Instant) -> bool {
+        // An older server would stop also one that was approved meanwhile.
+        if !self.can_check() {
+            return false;
+        }
         let head = self.heads().iter().find(|h| h.id == list);
         let Some(h) = head.filter(|h| h.running == Running::SettingUp) else {
             return false;
@@ -458,18 +500,14 @@ impl App {
             Here::Only { login: None, .. } | Here::Only { commits: false, .. } => {
                 return vec![again(), other()]
             }
-            Here::Only {
-                name,
-                login: Some(login),
-                ..
-            } => {
-                let make = format!("Make a private repository on GitHub: {login}/{name}");
+            Here::Only { .. } => {
                 let note = "it looks again and goes on";
-                return vec![
-                    row_of(Choice::Publish, make, ""),
-                    row_of(Choice::Look, "I'll add one myself", note),
-                    other(),
-                ];
+                let make = here.would_be().map(|repo| {
+                    let make = format!("Make a private repository on GitHub: {repo}");
+                    row_of(Choice::Publish, make, "")
+                });
+                let own = row_of(Choice::Look, "I'll add one myself", note);
+                return make.into_iter().chain([own, other()]).collect();
             }
         }
         if s.trouble.is_some() && !s.failed {
@@ -502,7 +540,11 @@ impl App {
                     let keep = Choice::Begin(Some(true));
                     out.push(row_of(keep, says("go on with that list"), ""));
                     let fresh = Choice::Begin(Some(false));
-                    out.push(row_of(fresh, "Start with an empty list", "that one goes"));
+                    out.push(row_of(
+                        fresh,
+                        says("start with an empty list"),
+                        "that one goes",
+                    ));
                 }
             }
         }
@@ -572,13 +614,13 @@ impl App {
                 s.anew(now);
             }
             Choice::Publish => {
-                let Show::About(Here::Only { dir, name, .. }) = &s.show else {
+                let Show::About(here) = &s.show else {
                     return None;
                 };
+                let (dir, repo) = (here.dir()?, here.would_be()?);
                 s.going = Some(now);
                 s.trouble = None;
-                let (dir, name) = (dir.clone(), name.clone());
-                self.start.out.push(Do::Publish { dir, name });
+                self.start.out.push(Do::Publish { dir, repo });
             }
             Choice::Stop => {
                 let Show::Stop(what) = &s.show else {
@@ -787,22 +829,26 @@ impl App {
                     }
                 }
             }
-            Came::Stopped { list, why } => {
+            Came::Stopped { list, got } => {
                 let its = |s: &&mut Screen| matches!(&s.show, Show::Stop(w) if w.list == list);
                 let open = self.start.screen.as_mut().filter(its);
-                match (why, open) {
-                    (Some(why), Some(s)) => {
+                match (got, open) {
+                    (Err(why), Some(s)) => {
                         s.going = None;
                         s.trouble = Some(format!("Not stopped: {why}."));
                         s.anew(now);
                     }
-                    (Some(why), None) => self.set_status(format!("Not stopped: {why}"), true, now),
-                    (None, open) => {
+                    (Err(why), None) => self.set_status(format!("Not stopped: {why}"), true, now),
+                    (Ok(gone), open) => {
                         if open.is_some() {
                             self.start.screen = None;
                         }
                         self.list_is_gone(&list, now);
-                        self.set_status("Stopped: nothing is left of it.", false, now);
+                        let text = match gone {
+                            true => "Stopped: nothing is left of it.",
+                            false => "Stopped. The list that it had before is kept.",
+                        };
+                        self.set_status(text, false, now);
                     }
                 }
             }
@@ -813,13 +859,17 @@ impl App {
                 };
                 let Some(s) = self.start.screen.as_mut().filter(its) else {
                     if let Some(why) = why {
-                        self.set_status(format!("No repository was made: {why}"), true, now);
+                        self.set_status(
+                            format!("Making a repository on GitHub didn't work: {why}"),
+                            true,
+                            now,
+                        );
                     }
                     return;
                 };
                 s.going = None;
                 s.look_again();
-                s.trouble = why.map(|w| format!("No repository was made: {w}."));
+                s.trouble = why.map(|w| format!("That didn't work: {w}."));
                 s.failed = s.trouble.is_some();
                 s.anew(now);
             }

@@ -346,10 +346,8 @@ fn about(t: &mut Text, app: &App, s: &Screen, here: &Here, choices: &[Row], now:
     let stop = c.and_then(|c| c.stop());
     let blocks: Vec<&Missing> = match (c, stop) {
         (_, Some(m)) => vec![m],
-        (Some(c), None) => ["github", "trust"]
-            .iter()
-            .filter_map(|w| c.has(w))
-            .collect(),
+        // The plugin has its sentence below.
+        (Some(c), None) => c.missing.iter().filter(|m| m.what != "plugin").collect(),
         (None, None) => Vec::new(),
     };
     let about_github = |m: &&Missing| m.what == "github";
@@ -367,6 +365,12 @@ fn about(t: &mut Text, app: &App, s: &Screen, here: &Here, choices: &[Row], now:
                 None if c.is_some() => t.field("Runs on", "no machine for it", "", true),
                 None if s.trouble.is_some() => t.field("Runs on", "not known", "", true),
                 None => t.field("Runs on", "looking…", "", false),
+            }
+            // Which of their profiles it gets is theirs to know, where there is more than one.
+            if let Some(p) = c.and_then(|c| c.profile.as_ref()) {
+                if app.profiles().len() > 1 {
+                    t.field("Profile", &app.profile_label(p), "", false);
+                }
             }
         }
         Here::Only { name, .. } => t.field("Repository", name, "only on this Mac", true),
@@ -386,7 +390,11 @@ fn about(t: &mut Text, app: &App, s: &Screen, here: &Here, choices: &[Row], now:
         return;
     }
     if let Some(why) = &s.trouble {
-        t.heed(why, s.failed.then_some("Nothing was started or made."));
+        let todo = match here {
+            Here::Repo(_) => "Nothing was started.",
+            _ => "Look on GitHub whether it is there in part.",
+        };
+        t.heed(why, s.failed.then_some(todo));
         t.gap();
     }
     match here {
@@ -402,7 +410,11 @@ fn about(t: &mut Text, app: &App, s: &Screen, here: &Here, choices: &[Row], now:
         Here::Only { commits, login, .. } => {
             let says = format!(
                 "{name} is only on this Mac. The assistant's sessions push their work to GitHub, so that \
-                 nothing gets lost, and {name} has no place to push to yet."
+                 nothing gets lost, and {name} has no place to push to yet.{}",
+                match here.would_be() {
+                    Some(_) => " Making one pushes the branch you are on.",
+                    None => "",
+                }
             );
             let todo = match (commits, login, s.looked.is_some() && s.flying.is_none()) {
                 (false, ..) => Some("It has no commit yet: make one first, then look again."),

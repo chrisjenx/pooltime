@@ -677,7 +677,10 @@ impl App {
         if !ready {
             if key.code == KeyCode::Char('x') && ctrl {
                 let list = p.list.clone();
-                self.ask_to_stop_list(&list, now);
+                if !self.ask_to_stop_list(&list, now) {
+                    self.page()
+                        .note("not stopped: the fleet server is too old for that", now);
+                }
                 return Action::None;
             }
             let failed = matches!(p.setting_up(), Some(How::Failed(_)));

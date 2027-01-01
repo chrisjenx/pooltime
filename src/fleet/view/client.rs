@@ -1007,12 +1007,12 @@ impl Client {
         Self::decode(resp.context("reach the fleet server")?).await
     }
 
-    /// Put the assistant of list `id` `to` `on`, `paused` or `off`.
-    pub async fn list_running(&self, id: &str, to: &str) -> anyhow::Result<()> {
+    /// Give up the assistant of list `id`, which isn't approved yet. Whether its list is gone with it.
+    pub async fn setup_stop(&self, id: &str) -> anyhow::Result<bool> {
         let path = format!("/lists/{}", crate::cli::client::seg(id));
-        let body = json!({ "running": to });
+        let body = json!({ "running": "off", "unapproved": true });
         let got = self.write::<Value>(reqwest::Method::POST, &path, Some(body));
-        got.await.map(drop)
+        Ok(got.await?["dropped"] == true)
     }
 
     /// Drop request `n` of list `id`.

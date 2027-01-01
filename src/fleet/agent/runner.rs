@@ -4445,6 +4445,9 @@ async fn handle(
                 }
                 (dir, prompt)
             };
+            if prepare.is_some() && !*read_only {
+                bail!("only an assistant that can only read starts with something prepared");
+            }
             let only = match read_only {
                 true if !claude_reaches_server(cfg) => bail!(
                     "an assistant can't be set up here: Claude Code reaches the fleet server only at a public \

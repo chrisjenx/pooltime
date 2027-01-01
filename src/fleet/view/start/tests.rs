@@ -447,6 +447,33 @@ fn a_folder_is_trusted_only_by_a_yes_to_what_was_read() {
     w.has("not started: enter again");
 }
 
+/// What a start does first has to stand on the screen, or there is no yes.
+#[test]
+fn nothing_is_done_first_that_is_not_shown() {
+    for prepare in [
+        json!({"trust": "~/git/other"}),
+        json!({"trust": "~/git/shop", "opens": "a port"}),
+        json!({"plugin": true}),
+        json!({"trust": "~/git/shop", "plugin": true}),
+    ] {
+        let mut v = lacks("trust");
+        v["prepare"] = prepare;
+        let w = Way::about(v, (80, 24));
+        w.has("! A start would do something that this pooltime can't show you.");
+        w.hasnt("start reading");
+    }
+    let mut v = checked();
+    v["prepare"] = json!({"trust": "~/git/shop"});
+    Way::about(v, (80, 24)).hasnt("Start reading");
+    // What this version knows nothing of is shown all the same, and nothing in it turns the text around.
+    let mut v = checked();
+    v["missing"] =
+        json!([{"what": "x", "stops": false, "says": "It also\u{202e} waters the plants."}]);
+    let w = Way::about(v, (80, 24));
+    w.has("! It also waters the plants.");
+    w.has("Start reading");
+}
+
 #[test]
 fn it_goes_on_by_itself_once_a_machine_is_there() {
     let mut w = Way::about(lacks("no_machine"), (80, 24));
@@ -645,13 +672,16 @@ fn reading_is_stopped_only_after_a_question() {
         w.key(KeyCode::Enter);
         assert_eq!(w.wants(), Some(Do::Stop { list: "l1".into() }));
         let list = "l1".to_owned();
-        let why = Some("the fleet server doesn't answer".into());
+        let got = Err("the fleet server doesn't answer".into());
         w.came(Came::Stopped {
             list: list.clone(),
-            why,
+            got,
         });
         w.has("! Not stopped: the fleet server doesn't answer.");
-        w.came(Came::Stopped { list, why: None });
+        w.came(Came::Stopped {
+            list,
+            got: Ok(true),
+        });
         assert!(!w.app.on_page() && !w.app.on_start());
         w.has("Stopped: nothing is left of it.");
         w.hasnt("one page to approve");
@@ -726,19 +756,25 @@ fn a_repository_that_is_only_here_is_told_from_one_elsewhere() {
     // Made only private, and said when it wasn't.
     let asked = tmp.path().join("asked");
     let body = format!("echo \"$@\" > '{}'", asked.display());
-    io::publish(&dir, "shop", &fake_gh(tmp.path(), &body)).unwrap();
+    io::publish(&dir, "example/shop", &fake_gh(tmp.path(), &body)).unwrap();
     let asked = std::fs::read_to_string(asked).unwrap();
     assert!(
-        asked.starts_with("repo create shop --private --source "),
+        asked.starts_with("repo create example/shop --private --source "),
         "{asked}"
     );
     let taken = fake_gh(
         tmp.path(),
         "echo 'Name already exists on this account' >&2; exit 1",
     );
-    let why = io::publish(&dir, "shop", &taken).unwrap_err();
+    let why = io::publish(&dir, "example/shop", &taken).unwrap_err();
     assert_eq!(why, "Name already exists on this account");
 
+    // Whatever its remote is called.
+    git(
+        &dir,
+        &["remote", "add", "work", "https://git.example.com/x.git"],
+    );
+    assert!(matches!(here(&dir), Here::Elsewhere { .. }));
     git(
         &dir,
         &[
@@ -795,15 +831,12 @@ fn one_that_is_only_on_this_mac_gets_a_place_only_by_their_press() {
         w.quick(KeyCode::Enter);
         w.has("nothing was made: enter again");
         w.key(KeyCode::Enter);
-        let name = "shop".to_owned();
-        let dir = dir.clone();
-        assert_eq!(
-            w.wants(),
-            Some(Do::Publish {
-                dir: dir.clone(),
-                name
-            })
-        );
+        let (dir, repo) = (dir.clone(), "example/shop".to_owned());
+        let want = Do::Publish {
+            dir: dir.clone(),
+            repo,
+        };
+        assert_eq!(w.wants(), Some(want));
         w.came(Came::Published { dir, why: None });
         let Some(Do::Look { n, .. }) = w.wants() else {
             panic!("not looked at");

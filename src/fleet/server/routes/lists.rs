@@ -380,6 +380,9 @@ pub(super) struct Set {
     title: Option<String>,
     #[serde(default)]
     running: Option<Running>,
+    /// With `off`: only as long as its owner has not approved it.
+    #[serde(default)]
+    unapproved: bool,
     /// The session that is its assistant from now on.
     #[serde(default)]
     assistant: Option<String>,
@@ -453,6 +456,10 @@ async fn set_now(
                 list.about.assistant = Some(s.info.session_id);
             }
             list.about.title = new_title.unwrap_or_else(|| list.about.title.clone());
+            if req.unapproved && list.about.running != Running::SettingUp {
+                let why = "it was approved meanwhile, and goes on";
+                return Err(ListError::Bad(why.into()));
+            }
             match req.running {
                 Some(to) => list.turn(to).map_err(ListError::Bad),
                 None => Ok(()),

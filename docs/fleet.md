@@ -3449,7 +3449,7 @@ far it is, and `Enter` on that opens the page once it is ready. Nothing has to b
 | a public https address of the fleet server ([how](remote-access.md)) | doesn't start |
 | `gh` isn't signed in on that Mac, or its account can't see the repository | offers to start without, if the Mac has a clone; the assistant then can't see issues, pull requests or merges |
 | Claude Code there doesn't trust the folder | names the folder. `1. Trust the folder and start reading` trusts just that one, in that profile on that Mac; it stays trusted also if the start fails, and isn't passed on to your other machines |
-| the pooltime plugin there | says so, and adds it in the background once the assistant has started |
+| the pooltime plugin there | says so, and adds it in the background once the assistant has started; with [config sync](#through-the-fleet-server) it reaches your other machines as your other plugins do |
 | the repository is only on this Mac | offers to make a private one on GitHub with your `gh` and push the current branch; only when you choose that |
 | it is elsewhere than on GitHub | says that it isn't possible yet |
 
@@ -3458,7 +3458,7 @@ read are gone. An `Enter` within 1.5 seconds after a screen came up starts, trus
 
 `POST /fleet/v1/assistants/check` (`project`, and `profile` and `machine` if you want) is what these screens ask: the `machine` and `profile` it would
 take, what is `missing` in words to show (`stops` says whether it can't start like that), and `prepare`, what a start does first there.
-It changes nothing. Send `prepare` back with the start just as it was shown: the machine refuses if its folder is another by then.
+It changes nothing. Send `prepare` back, with that `machine`, with the start just as it was shown: the machine refuses if its folder is another by then.
 
 `POST /fleet/v1/assistants` starts a session for a project on GitHub (`owner/repo`, or a folder in it) on a remote Mac: an assistant is told
 its news as sessions are told each other's messages, which works [on macOS](#messages) only. It never starts on your own

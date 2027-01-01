@@ -580,6 +580,11 @@ pub(super) async fn start(
         return Err(bad("an assistant is for a project on GitHub: owner/repo"));
     }
     remote_only(&state, req.machine.as_deref())?;
+    let trusts = req.prepare.as_ref().is_some_and(|p| p.trust.is_some());
+    let named = matches!(parse_target(req.machine.as_deref()), Target::Machine(_));
+    if trusts && !named {
+        return Err(bad("name the machine whose folder is to be trusted"));
+    }
     // It goes on when the view that asks goes away.
     let work = async move { begin(&state, req, repo, subdir, p.name).await };
     Ok(Json(finish(work).await?))

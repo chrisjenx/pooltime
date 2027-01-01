@@ -1,5 +1,6 @@
 //! What the way to an assistant asks of the fleet server and of this computer.
 
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -9,6 +10,7 @@ use serde_json::{json, Value};
 use super::super::client::Client;
 use crate::fleet::claude::prs::parse_remote;
 use crate::fleet::git::git_out;
+use crate::fleet::proto::valid_github_project;
 use crate::fleet::retry;
 
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -30,7 +32,7 @@ pub enum Here {
         commits: bool,
         login: Option<String>,
     },
-    /// One that is somewhere else.
+    /// One whose remote is somewhere else.
     Elsewhere {
         dir: PathBuf,
         name: String,
@@ -43,6 +45,19 @@ impl Here {
     pub(super) fn dir(&self) -> Option<PathBuf> {
         match self {
             Here::Only { dir, .. } | Here::Elsewhere { dir, .. } => Some(dir.clone()),
+            _ => None,
+        }
+    }
+
+    /// What it would be called on GitHub, where that can be made from here.
+    pub(super) fn would_be(&self) -> Option<String> {
+        match self {
+            Here::Only {
+                name,
+                commits: true,
+                login: Some(login),
+                ..
+            } => Some(format!("{login}/{name}")).filter(|r| valid_github_project(r)),
             _ => None,
         }
     }
@@ -75,12 +90,19 @@ pub fn here(dir: &Path) -> Here {
     let Some(root) = root.map(|r| PathBuf::from(r.trim())) else {
         return Here::None;
     };
-    if crate::config::home_dir().is_some_and(|h| h == root) {
+    let home = crate::config::home_dir().map(|h| h.canonicalize().unwrap_or(h));
+    if home.is_some_and(|h| h == root.canonicalize().unwrap_or_else(|_| root.clone())) {
         return Here::None;
     }
     let name = root.file_name().map(|n| super::plain(&n.to_string_lossy()));
     let name = name.unwrap_or_default();
-    match git_out(&root, &["remote", "get-url", "origin"]) {
+    let Some(remotes) = git_out(&root, &["remote"]) else {
+        return Here::None;
+    };
+    let all: Vec<&str> = remotes.lines().collect();
+    let of = (all.iter().find(|r| **r == "origin")).or(all.first());
+    let url = of.map(|r| git_out(&root, &["remote", "get-url", "--", r]).unwrap_or_default());
+    match url {
         Some(url) => match parse_remote(&url) {
             Some(p) => Here::Repo(p),
             None => Here::Elsewhere {
@@ -117,10 +139,10 @@ pub enum Do {
         project: String,
         body: Value,
     },
-    /// Make a private repository on GitHub of the one in `dir`.
+    /// Make a private repository on GitHub of the one in `dir`. `repo` is its whole name there.
     Publish {
         dir: PathBuf,
-        name: String,
+        repo: String,
     },
     Stop {
         list: String,
@@ -147,9 +169,10 @@ pub enum Came {
         dir: PathBuf,
         why: Option<String>,
     },
+    /// Whether the list is gone too, or why it wasn't stopped.
     Stopped {
         list: String,
-        why: Option<String>,
+        got: Result<bool, String>,
     },
 }
 
@@ -181,9 +204,8 @@ pub async fn ask(c: &Client, what: Do) -> Came {
             Came::Begun { project, got }
         }
         Do::Stop { list } => {
-            let got = c.list_running(&list, "off").await;
-            let why = got.err().map(|e| why(&e));
-            Came::Stopped { list, why }
+            let got = c.setup_stop(&list).await.map_err(|e| why(&e));
+            Came::Stopped { list, got }
         }
         Do::Look { n, dir } => {
             let at = dir.clone();
@@ -191,9 +213,9 @@ pub async fn ask(c: &Client, what: Do) -> Came {
             let got = got.unwrap_or_default();
             Came::Looked { n, got }
         }
-        Do::Publish { dir, name } => {
+        Do::Publish { dir, repo } => {
             let at = dir.clone();
-            let made = move || publish(&at, &name, Path::new("gh"));
+            let made = move || publish(&at, &repo, Path::new("gh"));
             let why = match tokio::task::spawn_blocking(made).await {
                 Ok(r) => r.err(),
                 Err(_) => Some("it ended too early".into()),
@@ -214,11 +236,13 @@ fn gh(gh: &Path, dir: &Path, args: &[&str], timeout: Duration) -> Result<String,
     let mut cmd = std::process::Command::new(gh);
     cmd.args(args)
         .current_dir(dir)
+        .env("GH_HOST", "github.com")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
     let mut child = crate::util::spawn_retrying(&mut cmd)
         .map_err(|_| "gh, GitHub's command, isn't installed here".to_owned())?;
     let read = |from: Option<Box<dyn std::io::Read + Send>>| {
@@ -235,7 +259,12 @@ fn gh(gh: &Path, dir: &Path, args: &[&str], timeout: Duration) -> Result<String,
     let ended = crate::util::wait_with_deadline(&mut child, timeout, Duration::from_millis(50));
     match ended {
         Ok(Some(s)) if s.success() => Ok(out.join().unwrap_or_default()),
-        Ok(None) => Err("it took too long".into()),
+        Ok(None) => {
+            // What it started ends with it, a push say.
+            // SAFETY: a plain call, for the group that this child leads.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            Err("it took too long".into())
+        }
         _ => {
             let text = err.join().unwrap_or_default();
             let last = text.lines().rev().find(|l| !l.trim().is_empty());
@@ -260,12 +289,13 @@ pub(super) fn look(dir: &Path, gh_bin: &Path) -> Here {
     is
 }
 
-/// Make the private repository `name` on GitHub for the one in `dir`, and push its branch there.
-pub(super) fn publish(dir: &Path, name: &str, gh_bin: &Path) -> Result<(), String> {
+/// Make the private repository `repo` (`owner/name`) on GitHub for the one in `dir`, and push its branch
+/// there.
+pub(super) fn publish(dir: &Path, repo: &str, gh_bin: &Path) -> Result<(), String> {
     let source = dir.to_string_lossy();
     #[rustfmt::skip]
     let args = [
-        "repo", "create", name, "--private", "--source", &source, "--remote", "origin", "--push",
+        "repo", "create", repo, "--private", "--source", &source, "--remote", "origin", "--push",
     ];
     gh(gh_bin, dir, &args, PUSH_TIMEOUT).map(drop)
 }
