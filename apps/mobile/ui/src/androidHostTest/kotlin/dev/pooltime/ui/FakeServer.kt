@@ -1,5 +1,7 @@
 package dev.pooltime.ui
 
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
 import app.cash.sqldelight.db.SqlDriver
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import dev.pooltime.core.coreModule
@@ -52,6 +54,17 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
     /** Sessions that take no answer to a dialog from here ([dev.pooltime.core.outbox.Outbox.NOT_AS_SHOWN]). */
     val turnsAway = CopyOnWriteArrayList<String>()
 
+    /** The assistants' lists, as the server sends them, by id. */
+    val lists = java.util.concurrent.ConcurrentSkipListMap<String, JsonObject>()
+
+    /** Question [q] of list [id] is no longer asked, as after an answer. */
+    fun closes(id: String, q: String) = lists.computeIfPresent(id) { _, l ->
+        val asked = l["questions"] as JsonObject
+        JsonObject(l + ("rev" to JsonPrimitive(rev(l) + 1)) + ("questions" to JsonObject(asked + (q to JsonObject((asked[q] as JsonObject) + ("open" to JsonPrimitive(false)))))))
+    }
+
+    private fun rev(l: JsonObject) = (l["rev"] as JsonPrimitive).content.toLong()
+
     /** What sessions said last. */
     val lastSaid = java.util.concurrent.ConcurrentHashMap<String, LastMessage>()
 
@@ -97,6 +110,11 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
     @Volatile
     private var down = false
 
+    /** And is back. */
+    fun mend() {
+        down = false
+    }
+
     fun cut() {
         down = true
         streams.forEach { it.cancel(IllegalStateException("gone")) }
@@ -114,6 +132,16 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
                 respond(ByteChannel().also { it.event("history", FleetJson.encodeToString(TranscriptPage.serializer(), page)) }, HttpStatusCode.OK, stream)
             }
             path.endsWith("/sessions") -> respond(snapshot.json(), HttpStatusCode.OK, json)
+            path.endsWith("/fleet/v1/lists") -> respond(lists.entries.joinToString(",", "{\"lists\":[", "]}") { (id, l) -> "{\"id\":\"$id\",\"rev\":${rev(l)}}" }, HttpStatusCode.OK, json)
+            "/fleet/v1/lists/" in path && req.method == HttpMethod.Get -> lists[path.substringAfterLast('/')]?.let { respond(it.toString(), HttpStatusCode.OK, json) } ?: respond("{}", HttpStatusCode.NotFound, json)
+            "/fleet/v1/lists/" in path -> {
+                sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text
+                val parts = path.substringAfter("/lists/").split('/')
+                refusal?.let { respond("{\"error\":\"$it\"}", refusalStatus, json) } ?: run {
+                    if (parts[1] == "questions") closes(parts[0], parts[2])
+                    respond("{\"rev\":${rev(lists.getValue(parts[0]))}}", HttpStatusCode.OK, json)
+                }
+            }
             "/files/" in path -> files[req.url.parameters["path"].also { filesRead += "${path.substringAfter("/files/")} $it ${req.url.parameters["session"]}" }]?.let { respond(it, HttpStatusCode.OK) }
                 ?: respond("""{"error":"no such file"}""", HttpStatusCode.NotFound, json)
             path.endsWith("/prompt") && req.method == HttpMethod.Get ->

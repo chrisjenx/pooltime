@@ -12,13 +12,13 @@ import dev.pooltime.core.board.PictureKey
 import dev.pooltime.core.board.PictureSource
 import dev.pooltime.core.board.PictureState
 import dev.pooltime.core.lists.Assistant
-import dev.pooltime.core.lists.Assistants
 import dev.pooltime.core.lists.Given
 import dev.pooltime.core.lists.GivenStep
 import dev.pooltime.core.lists.ListAnswers
 import dev.pooltime.core.lists.ListQuestion
 import dev.pooltime.core.lists.Lists
 import dev.pooltime.core.lists.Told
+import dev.pooltime.core.lists.assistants
 import dev.pooltime.core.lists.questions
 import dev.pooltime.core.markdown.withoutMarks
 import dev.pooltime.core.outbox.BoardRef
@@ -69,7 +69,6 @@ class AssistantViewModel(
     private val fleet: StateFlow<SessionsState>,
     private val lists: Lists,
     private val answers: ListAnswers,
-    private val assistants: Assistants,
     private val pictures: BoardPictures,
     private val profiles: ProfileFilterStore,
     /** Counts ms, whatever the wall clock does. */
@@ -103,7 +102,7 @@ class AssistantViewModel(
 
     init {
         refresh()
-        viewModelScope.launch { merge(assistants.state, answers.state, lists.state, fleet).collect { refresh() } }
+        viewModelScope.launch { merge(answers.state, lists.state, fleet).collect { refresh() } }
     }
 
     /** The screen is there: the lists are asked for often until [left]. */
@@ -113,7 +112,8 @@ class AssistantViewModel(
 
     private fun all(): List<Assistant> {
         val filter = profiles.current()
-        return assistants.state.value.filter { it.list.id == page || it.goesBy(first) || filter.matches(it.list.profile) }
+        // From what is known this moment: [dev.pooltime.core.lists.Assistants] may come after the lists.
+        return assistants(lists.state.value.lists, answers.state.value, fleet.value.snapshot).filter { it.list.id == page || it.goesBy(first) || filter.matches(it.list.profile) }
     }
 
     private fun items(all: List<Assistant>): List<BoardItem> {

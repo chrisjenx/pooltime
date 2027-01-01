@@ -169,8 +169,10 @@ fun BoardAgeLine(ui: BoardUi, onRetry: () -> Unit) {
 
 /** Where the question shown is in the list (a tap opens it), who asks and since when, and the way to its neighbours. */
 @Composable
-fun QuestionHead(ui: BoardUi, item: BoardItem, now: Long, onList: () -> Unit, onStep: (Int) -> Unit, onOpenSession: (String) -> Unit, modifier: Modifier = Modifier) {
-    Row(modifier.fillMaxWidth().padding(horizontal = Spacing.edge), verticalAlignment = Alignment.CenterVertically) {
+fun QuestionHead(ui: BoardUi, item: BoardItem, now: Long, onList: () -> Unit, onStep: (Int) -> Unit, onOpenSession: (String) -> Unit, modifier: Modifier = Modifier) = Column(modifier.fillMaxWidth().padding(horizontal = Spacing.edge)) {
+    // In large text whose it is and who asks need a line of their own.
+    val under = item.of != null && LocalDensity.current.fontScale > 1.3f
+    Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.heightIn(min = 48.dp).clickable(onClickLabel = "Show the list", role = Role.Button, onClick = onList).testTag(PLACE), contentAlignment = Alignment.Center) {
             Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
                 Row(Modifier.padding(start = Spacing.m, end = Spacing.xs, top = 3.dp, bottom = 3.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -179,9 +181,10 @@ fun QuestionHead(ui: BoardUi, item: BoardItem, now: Long, onList: () -> Unit, on
                 }
             }
         }
-        AskerLine(ui, item, now, onOpenSession, Modifier.weight(1f).padding(horizontal = Spacing.s))
+        if (under) Spacer(Modifier.weight(1f)) else AskerLine(ui, item, now, onOpenSession, Modifier.weight(1f).padding(horizontal = Spacing.s))
         Steps(ui, item, onStep)
     }
+    if (under) AskerLine(ui, item, now, onOpenSession, room = Spacing.xs)
 }
 
 /** To the questions before and after [item]; nothing where there is no other. */

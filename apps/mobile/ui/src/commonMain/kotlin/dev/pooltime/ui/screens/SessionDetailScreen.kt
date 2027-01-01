@@ -164,6 +164,7 @@ import dev.pooltime.ui.components.StateGlyph
 import dev.pooltime.ui.components.prColor
 import dev.pooltime.ui.components.rememberHaptics
 import dev.pooltime.ui.components.stateColor
+import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Mono
 import dev.pooltime.ui.theme.Spacing
 import dev.pooltime.ui.components.barHeight
@@ -609,7 +610,7 @@ fun SessionDetailScreen(
                                             tilde(startDir(s)),
                                         ).joinToString(" · "),
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = if (offline != null || (page && assistant?.ui?.old != null)) MaterialTheme.colorScheme.onSurfaceVariant else stateColor(s),
+                                        color = if (offline != null || (page && assistant?.ui?.old != null)) MaterialTheme.colorScheme.onSurfaceVariant else if ((assistant?.waiting ?: 0) > 0) LocalStatusColors.current.needsInput else stateColor(s),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )

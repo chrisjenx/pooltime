@@ -1,6 +1,8 @@
 package dev.pooltime.core.vm
 
 import dev.pooltime.core.lists.Assistant
+import dev.pooltime.core.lists.Given
+import dev.pooltime.core.lists.ListAnswers
 import dev.pooltime.core.model.modelPill
 
 import androidx.lifecycle.ViewModel
@@ -114,10 +116,18 @@ class SessionsViewModel(
     private val updateNotice: UpdateNoticeStore,
     outbox: Outbox? = null,
     assistants: StateFlow<List<Assistant>> = MutableStateFlow(emptyList()),
+    private val answers: ListAnswers? = null,
 ) : ViewModel() {
     /** What each session's row says of messages sent to it that this device still keeps. */
     val kept: StateFlow<Map<String, KeptNote>> = (outbox?.messages ?: MutableStateFlow(emptyList()))
         .map(::keptNotes).stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    /** An answer to an assistant that can still be taken back. */
+    val held: StateFlow<Given?> = (answers?.state?.map { it.holding } ?: MutableStateFlow(null)).stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    fun undoAnswer() {
+        answers?.undo()
+    }
 
     private val prefs = MutableStateFlow(ListPrefs())
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)

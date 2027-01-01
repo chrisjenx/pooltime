@@ -168,7 +168,7 @@ fun SessionsScreen(
     selectedId: String? = null,
     onOpen: (FleetSession) -> Unit,
     /** Answer what the assistants ask, one after the other. */
-    onAnswer: () -> Unit,
+    onAnswer: () -> Unit = {},
     onNew: () -> Unit,
     onSettings: () -> Unit,
     vm: SessionsViewModel = koinViewModel(),
@@ -237,7 +237,7 @@ fun SessionsScreen(
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
                 LinkBanner(ui.link, vm::reconnect)
-                HeldAnswer()
+                HeldAnswer(vm)
                 kept.values.filter { it.stuck }.takeIf { it.isNotEmpty() }?.let { notes ->
                     KeptBar(notes) { haptics.tap(); onOpen(dev.pooltime.core.proto.FleetSession(sessionId = it.session, name = it.name)) }
                 }
@@ -539,6 +539,12 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
         reader?.listed = listed
         onDispose { reader?.listed = emptySet() }
     }
+    // The assistants are read after the sessions: their group comes in at the top, not out of sight over it.
+    val had = remember { BooleanArray(1) }
+    if (ui.assistants.isNotEmpty() != had[0]) {
+        had[0] = ui.assistants.isNotEmpty()
+        if (had[0] && !list.canScrollBackward) list.requestScrollToItem(0)
+    }
     var touching by remember { mutableStateOf(false) }
     val interacting = touching || list.isScrollInProgress
     LaunchedEffect(interacting) { vm.onListInteraction(interacting) }
@@ -679,12 +685,11 @@ private fun AssistantRow(a: Assistant, offline: OfflineMark?, now: Long, selecte
 
 /** The answer given last, after which its questions were over: it can still be taken back. */
 @Composable
-private fun HeldAnswer() {
-    val answers = org.koin.compose.koinInject<ListAnswers>()
-    val given by answers.state.collectAsStateWithLifecycle()
-    val held = given.holding ?: return
+private fun HeldAnswer(vm: SessionsViewModel) {
+    val given by vm.held.collectAsStateWithLifecycle()
+    val held = given ?: return
     val now = rememberNow(counting = true)
-    dev.pooltime.ui.components.ActionBar(MaterialTheme.colorScheme.primary, Modifier.testTag(HELD_ANSWER), content = MaterialTheme.colorScheme.onSurface, actions = { TextButton(onClick = { answers.undo() }) { Text("Undo", maxLines = 1) } }) {
+    dev.pooltime.ui.components.ActionBar(MaterialTheme.colorScheme.primary, Modifier.testTag(HELD_ANSWER), content = MaterialTheme.colorScheme.onSurface, actions = { TextButton(onClick = vm::undoAnswer) { Text("Undo", maxLines = 1) } }) {
         Text("${quoted(held.label)} goes out in ${secondsLeft(held.goes, now, ListAnswers.HOLD_FOR_GOOD_MS)} s", style = MaterialTheme.typography.bodyMedium)
     }
 }

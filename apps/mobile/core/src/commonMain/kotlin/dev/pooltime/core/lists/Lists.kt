@@ -2,10 +2,12 @@ package dev.pooltime.core.lists
 
 import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.SessionsState
+import dev.pooltime.core.store.FileCache
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -17,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
 
 /** The assistants' lists as they were last read. */
 data class ListsState(
@@ -44,9 +47,14 @@ class Lists(
     private val fleet: StateFlow<SessionsState>,
     private val scope: CoroutineScope,
     private val clock: () -> Long = ::nowMs,
+    /** Keeps the last ones on the device, for a start without a connection; unencrypted in the app's private cache, as the session list is. */
+    private val files: FileCache? = null,
     private val api: suspend () -> FleetApi?,
 ) {
-    private val _state = MutableStateFlow(ListsState())
+    /** Each list as it came. */
+    private var texts = emptyMap<String, String>()
+    private var savedAt = 0L
+    private val _state = MutableStateFlow(load())
     val state: StateFlow<ListsState> = _state.asStateFlow()
 
     private var rows = 0
@@ -63,6 +71,24 @@ class Lists(
     init {
         // At once when the connection is there (again).
         scope.launch { fleet.map { it.link == Link.Live && !it.cached && keeps(it.snapshot) }.distinctUntilChanged().collect { if (it && watched) reload() } }
+    }
+
+    @Serializable
+    private data class Saved(val at: Long = 0, val lists: List<String> = emptyList())
+
+    private fun load(): ListsState {
+        val saved = files?.read(FILE)?.let { runCatching { FleetJson.decodeFromString(Saved.serializer(), it) }.getOrNull() } ?: return ListsState()
+        val lists = saved.lists.mapNotNull { text -> runCatching { parseList(text) }.getOrNull()?.let { it to text } }
+        texts = lists.associate { (l, text) -> l.id to text }
+        return ListsState(lists.map { it.first }, loaded = true, at = saved.at)
+    }
+
+    private fun save(now: Map<String, String>, at: Long) {
+        // They are read every few seconds: when matters less than what.
+        if (now == texts && at - savedAt < AGE_MS) return
+        texts = now
+        savedAt = at
+        if (now.isEmpty()) files?.delete(FILE) else files?.write(FILE, FleetJson.encodeToString(Saved.serializer(), Saved(at, now.values.toList())))
     }
 
     private val watched: Boolean get() = rows + open > 0
@@ -110,6 +136,7 @@ class Lists(
         val s = fleet.value
         if (s.link != Link.Live || s.cached) return
         if (!keeps(s.snapshot)) {
+            save(emptyMap(), clock())
             _state.value = ListsState(loaded = true, at = clock())
             return
         }
@@ -121,13 +148,14 @@ class Lists(
             val old = HashSet<String>()
             val now = clock()
             val with = HashMap(readWith)
+            val came = HashMap(texts)
             val lists = parseHeads(from.lists()).mapNotNull { head ->
                 val known = was[head.id]
                 val (then, at) = with[head.id] ?: (null to 0L)
                 // Where a request stands also changes with the time.
                 if (known?.rev == head.rev && then == sessions && now - at < AGE_MS) return@mapNotNull known
                 try {
-                    parseList(from.list(head.id)).also { with[head.id] = sessions to now }
+                    from.list(head.id).let { text -> parseList(text).also { came[head.id] = text } }.also { with[head.id] = sessions to now }
                 } catch (e: ListUnreadable) {
                     error = e.message
                     old += head.id
@@ -146,6 +174,7 @@ class Lists(
                 }
             }
             readWith = with
+            save(lists.mapNotNull { l -> came[l.id]?.let { l.id to it } }.toMap(), clock())
             _state.value = ListsState(lists, loaded = true, at = clock(), error = error, old = old)
         } catch (e: CancellationException) {
             throw e
@@ -158,6 +187,9 @@ class Lists(
     fun clearAll() {
         reading?.cancel()
         readWith = emptyMap()
+        texts = emptyMap()
+        savedAt = 0
+        files?.delete(FILE)
         _state.value = ListsState()
     }
 
@@ -168,6 +200,7 @@ class Lists(
         s?.sessions.orEmpty().map { listOf(it.sessionId, it.state, it.status, it.needs != null, it.needsYou?.since, it.with != null, it.activity?.kind) }.sortedBy { it.first().toString() }.hashCode()
 
     companion object {
+        private const val FILE = "lists.json"
         const val OFTEN_MS = 5_000L
         const val SELDOM_MS = 30_000L
 
