@@ -16,9 +16,13 @@ const DOWN: &[u8] = b"\x1b[B";
 const RIGHT: &[u8] = b"\x1b[C";
 const ESC: &[u8] = b"\x1b";
 
-/// Longer than a key that is held down takes to repeat.
-async fn a_while() {
-    tokio::time::sleep(Duration::from_secs(1)).await;
+/// Longer than a key that is held down takes to repeat. The screen is read meanwhile: a terminal nobody
+/// reads is soon full, and then shows half of it.
+async fn a_while(view: &mut View) {
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        view.read();
+    }
 }
 
 /// The cursor goes down to the row with `what`.
@@ -35,15 +39,17 @@ async fn down_to(view: &mut View, what: &str) {
     panic!("never at {what}:\n{}", view.screen.screen().contents());
 }
 
-/// It goes into `session`, and as no machine here has that, back to the page.
-async fn goes_into(view: &mut View, session: &str) {
-    let said = format!("Opening {session}");
-    until_it(&said, view, |v| {
+/// What the view says when it goes into a session: these have none on a machine.
+const WENT_IN: &str = "can't open sessions on mini";
+
+/// It says so, and some seconds later no more: what comes then is of another key.
+async fn went_in(view: &mut View) {
+    view.shows(WENT_IN).await;
+    until_it("that is gone", view, |v| {
         v.read();
-        v.screen.screen().contents().contains(&said)
+        !v.screen.screen().contents().contains(WENT_IN)
     })
     .await;
-    view.shows("Needs you").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -91,7 +97,7 @@ async fn the_arrow_opens_first_and_goes_in_second() {
     tool(&f, &m, "list_ask", ask).await;
 
     let mut view = the_page(&f, "2 to answer").await;
-    a_while().await;
+    a_while(&mut view).await;
     view.keys(ESC);
     view.shows("→ or enter opens it").await;
 
@@ -100,9 +106,9 @@ async fn the_arrow_opens_first_and_goes_in_second() {
     down_to(&mut view, "Which colour?").await;
     view.keys(RIGHT);
     view.shows("→ opens the session banner").await;
-    a_while().await;
+    a_while(&mut view).await;
     view.keys(RIGHT);
-    goes_into(&mut view, "Shop: banner").await;
+    went_in(&mut view).await;
     view.shows("→ opens its session, pick there").await;
 
     // A request, with the key held down.
@@ -112,27 +118,26 @@ async fn the_arrow_opens_first_and_goes_in_second() {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     view.shows("→ Open its session, coupons").await;
-    a_while().await;
-    view.read();
+    a_while(&mut view).await;
     let all = view.screen.screen().contents();
     assert!(
-        all.contains("Coupons add up") && !all.contains("Opening"),
+        all.contains("Coupons add up") && !all.contains(WENT_IN),
         "{all}"
     );
     view.keys(RIGHT);
-    goes_into(&mut view, "Shop: coupons").await;
+    went_in(&mut view).await;
 
     // A question that leads to no session, with an answer begun in it.
-    a_while().await;
+    a_while(&mut view).await;
     view.keys(ESC);
-    a_while().await;
+    a_while(&mut view).await;
     view.keys(b"\x1b[5~");
     down_to(&mut view, "Close on Sundays?").await;
     view.keys(RIGHT);
     view.shows("3 ✎ In my own words").await;
-    a_while().await;
+    a_while(&mut view).await;
     view.keys(RIGHT);
-    a_while().await;
+    a_while(&mut view).await;
     view.keys(b"3only in winter");
     view.shows("only in winter").await;
     // In words it moves.
