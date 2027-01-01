@@ -29,6 +29,7 @@ import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
+import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
@@ -98,12 +99,16 @@ class SetUpScreensTest {
         checked = checked()
         starts = {
             becomes("shop", list(READING))
+            push(with())
             HttpStatusCode.OK to """{"id":"shop","machine":"mini-1","session":"shop-1"}"""
         }
     }
 
     /** The assistant wrote its page. */
-    private fun writes(page: String = page()) = server.becomes("shop", list("""{"state":"ready","started_at":${now - 4 * minute},"page":$page}"""))
+    private fun writes(page: String = page()) = server.push(with(NeedsYou("one page to approve. Nothing starts before you do."))).also { _ -> server.becomes("shop", list("""{"state":"ready","started_at":${now - 4 * minute},"page":$page}""")) }
+
+    /** The sessions with the assistant's own. */
+    private fun with(needs: NeedsYou? = null) = snapshot.copy(sessions = snapshot.sessions + session("shop-1", "shop assistant").copy(needsYou = needs))
 
     private fun list(setup: String, running: String = "setting_up", messages: String = ""): JsonObject = Json.parseToJsonElement(
         """{"id":"shop","profile":"claude","project":"example/shop","rev":1,"now":$now,"about":{"title":"shop","assistant":"shop-1","running":"$running","stages":$STAGES},
@@ -112,6 +117,14 @@ class SetUpScreensTest {
 
     private fun page(found: Int = 3) = """{"how":"your last 5 merged pull requests all went this way","stages":$STAGES,"levels":$DECIDES,"from":"12 open issues and 3 pull requests",
         "found":[${FOUND.take(found).joinToString(",")}],"sessions":[{"id":"coupons","name":"coupon rounding","watch":true},{"id":"zip","name":"postcode check","watch":true},{"id":"copy","name":"checkout copy","watch":false,"why":"you wrote in it today"}]}"""
+
+    /** What it found is on the list, and it asks where to begin. */
+    private fun approved(): JsonObject {
+        fun of(text: String) = Json.parseToJsonElement(text)
+        val found = """{"title":"Coupon can be used twice","words":"Coupon can be used twice","asked_at":$now,"stands":{"at":"not_started","line":"","since":$now}}"""
+        val asks = """{"text":"What should I start with?","options":[{"label":"Coupon can be used twice"},{"label":"All three, one after the other"},{"label":"None of them for now"}],"pick":1,"at":$now,"open":true}"""
+        return JsonObject(list("""{"state":"approved"}""", running = "on") + ("requests" to of("""{"R1":$found}""")) + ("questions" to of("""{"Q1":$asks}""")))
+    }
 
     private lateinit var koin: KoinApplication
 
@@ -184,7 +197,7 @@ class SetUpScreensTest {
         rule.onNodeWithContentDescription("Back").performClick()
         shown("Reading, then one page to approve")
         // In no other group.
-        rule.onNodeWithText("2 working").assertIsDisplayed()
+        rule.onNodeWithText("shop assistant").assertDoesNotExist()
         shot("list-reading")
         writes()
         shown("Ready: one page for you to approve")
@@ -192,7 +205,7 @@ class SetUpScreensTest {
         rule.onNodeWithTag(settingUpTag("example/shop")).performClick()
         tagged(APPROVE)
         shown("Nothing starts until you approve")
-        server.setsUp = { id, path, _ -> if (path == "/setup/approve") server.becomes(id, list("""{"state":"approved"}""", running = "on")) }
+        server.setsUp = { id, path, _ -> if (path == "/setup/approve") server.becomes(id, approved()).also { server.push(with()) } }
         if (rule.onAllNodes(hasTestTag(APPROVE) and hasText("See all levels")).fetchSemanticsNodes().isNotEmpty()) rule.onNodeWithTag(APPROVE).performClick()
         press(APPROVE, "Approve and start")
         // The same place is the assistant now.
@@ -200,6 +213,8 @@ class SetUpScreensTest {
         val yes = sent("/lists/shop/setup/approve").single()
         assertEquals(Json.parseToJsonElement(page()), yes["shown"])
         assertEquals(0, yes["levels"]!!.jsonArray.size)
+        shown("What should I start with?")
+        rule.onNodeWithText("shop assistant").assertIsDisplayed()
         shot("approved")
         rule.onNodeWithContentDescription("Back").performClick()
         tagged(assistantRowTag("shop"))
@@ -322,7 +337,7 @@ class SetUpScreensTest {
         rule.onNodeWithText("Stop setting it up").performClick()
         rule.onNodeWithText("Stop reading shop?").assertIsDisplayed()
         shot("stop")
-        rule.onNodeWithText("Stop it").performClick()
+        rule.onNodeWithText("Stop").performClick()
         gone(settingUpTag("example/shop"))
         rule.onNodeWithTag(SET_UP_OFFER).assertIsDisplayed()
         assertEquals("""{"running":"off","unapproved":true}""", sent("/lists/shop").single().toString())
@@ -392,9 +407,10 @@ class SetUpScreensTest {
         shown(TRUST)
         rule.onNodeWithText("GitHub isn't signed in on mini-1.", substring = true).assertIsDisplayed()
         shot("trust-github")
-        while (rule.onAllNodesWithText("Read on").fetchSemanticsNodes().isNotEmpty()) rule.onNodeWithTag(START_READING).performClick().also { rule.waitForIdle() }
+        while (rule.onAllNodesWithText("Show the rest").fetchSemanticsNodes().isNotEmpty()) rule.onNodeWithTag(START_READING).performClick().also { rule.waitForIdle() }
+        shot("trust-end")
         rule.onNodeWithText("Starting also adds the pooltime plugin", substring = true).assertIsDisplayed()
-        press(START_READING, "Trust the folder and start reading without GitHub")
+        press(START_READING, "Trust the folder and start reading")
         assertEquals("""{"trust":"~/git/shop","plugin":true}""", started()["prepare"].toString())
     }
 

@@ -132,7 +132,7 @@ fun SetUpPageScreen(up: SettingUp, onBack: () -> Unit, /** It is started again: 
         topBar = {
             TopAppBar(
                 title = {
-                    if (page != null) BarTitle("Assistant for ${up.list.title}", "Nothing starts until you approve", LocalStatusColors.current.needsInput)
+                    if (page != null) BarTitle("Assistant for ${up.list.title}", "Nothing starts until you approve", LocalStatusColors.current.needsInput, subtitleLines = 2)
                     else BarTitle("Assistant for ${up.list.title}", up.session?.machine?.ifBlank { null }?.let { "On $it" })
                 },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } },
@@ -145,7 +145,8 @@ fun SetUpPageScreen(up: SettingUp, onBack: () -> Unit, /** It is started again: 
                         })
                     }
                 },
-                expandedHeight = barHeight(),
+                // In large text what holds until the yes needs two lines.
+                expandedHeight = barHeight(lines = if (page != null && LocalDensity.current.fontScale > 1.3f) 3 else 2),
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
@@ -180,9 +181,9 @@ fun SetUpPageScreen(up: SettingUp, onBack: () -> Unit, /** It is started again: 
             TextButton(onClick = {
                 stops = false
                 if (ups.stop(list)) onStop()
-            }) { Text("Stop it", color = MaterialTheme.colorScheme.error) }
+            }) { Text("Stop", color = MaterialTheme.colorScheme.error) }
         },
-        dismissButton = { TextButton(onClick = { stops = false }) { Text("Keep it") } },
+        dismissButton = { TextButton(onClick = { stops = false }) { Text(if (up.setUp.state == SetUpState.Reading) "Keep reading" else "Keep it") } },
     )
 }
 

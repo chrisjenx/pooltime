@@ -478,7 +478,7 @@ fn about(t: &mut Text, app: &App, s: &Screen, here: &Here, choices: &[Row], now:
             // Said here and not beside the choice, where a narrow window drops it.
             let says = format!(
                 "{name} had an assistant before, with {open} on its list. \
-                 Starting with an empty list deletes that one."
+                 Starting with an empty list deletes that list."
             );
             t.say("", &says, Style::new().fg(Color::White), Weight::Must);
             t.gap();

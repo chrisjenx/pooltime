@@ -218,7 +218,7 @@ fun parseChecked(text: String): Checked {
     val missing = v.list("missing").map { e ->
         val m = e as? JsonObject
         // What this app can't tell stops too.
-        Missing(plain(m?.text("what")), m?.bool("stops") ?: true, plain(m?.text("says")), m?.text("todo")?.let(::plain))
+        Missing(plain(m?.text("what")), m?.bool("stops") ?: true, plain(m?.text("says")), m?.text("todo")?.let(::plain)?.ifEmpty { null })
     }
     val is_ = Checked(
         v.text("profile"), v.text("machine"), plain(v.text("says")), missing, prepare as? JsonObject,

@@ -197,7 +197,7 @@ private fun ColumnScope.Says(ui: SetUpUi, last: Modifier) {
         c.before?.let { open ->
             val n = if (open == 0L) "nothing open" else if (open == 1L) "1 open thing" else "$open open things"
             Gap(12)
-            Text("${short(ui.project)} had an assistant before, with $n on its list. Starting with an empty list deletes that one.", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+            Text("${short(ui.project)} had an assistant before, with $n on its list. Starting with an empty list deletes that list.", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
         }
     }
 }
@@ -242,7 +242,7 @@ private fun Buttons(ui: SetUpUi, vm: SetUpViewModel, reading: Reading, read: Boo
             ui.trouble != null && c == null -> Main("Look again", onClick = vm::lookAgain)
             c == null -> Main("Start reading", enabled = false) {}
             c.stop != null -> Main("Look again", onClick = vm::lookAgain)
-            !read -> Main("Read on") {
+            !read -> Main("Show the rest") {
                 haptics.tap()
                 scope.launch { reading.on(overlap) }
             }
@@ -252,10 +252,10 @@ private fun Buttons(ui: SetUpUi, vm: SetUpViewModel, reading: Reading, read: Boo
     }
 }
 
-/** Each says all that it does. */
+/** Each says what it does; to trust the folder before anything else. */
 @Composable
 private fun Begin(ui: SetUpUi, c: Checked, settled: Boolean, onBegin: (keep: Boolean?) -> Unit) {
-    fun says(what: String) = sentence((if (c.has("trust") != null) "trust the folder and " else "") + what + if (c.has("github") != null) " without GitHub" else "")
+    fun says(what: String) = sentence(if (c.has("trust") != null) "trust the folder and $what" else if (c.has("github") != null) "$what without GitHub" else what)
     if (c.before == null) Main(says(if (ui.failed != null) "try again" else "start reading"), enabled = settled) { onBegin(null) }
     else {
         Main(says("go on with that list"), enabled = settled) { onBegin(true) }
