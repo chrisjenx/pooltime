@@ -227,8 +227,7 @@ pub(in super::super) async fn check(
     let ready: Vec<&MachineInfo> = (machines.iter())
         .filter(|m| is_ready(m) && wanted.is_none_or(|p| serves(m, p)))
         .collect();
-    let chosen = req.machine.as_deref();
-    let placed = {
+    let place = |chosen: Option<&str>| {
         let is = |r: &MachineReport| {
             ready.iter().any(|m| m.name == r.machine) && chosen.is_none_or(|c| c == r.machine)
         };
@@ -237,6 +236,9 @@ pub(in super::super) async fn check(
         let placed = reg.place_among(&repo, at, Work::Light, &NEEDS, Instant::now(), &is);
         placed.ok().map(|p| p.machine)
     };
+    // Where the one they chose can't, another may.
+    let chosen = req.machine.as_deref();
+    let placed = place(chosen).or_else(|| chosen.and_then(|_| place(None)));
     let mut v = json!({ "project": repo });
     let has = |m: &str| {
         let reg = state.registry();

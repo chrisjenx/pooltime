@@ -11,6 +11,7 @@ mod io;
 mod tests;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
@@ -190,6 +191,8 @@ enum Show {
 struct Screen {
     show: Show,
     at: usize,
+    /// What the choice under the cursor says.
+    on: Option<String>,
     came_up: Instant,
     /// What is typed to find a repository.
     find: Input,
@@ -202,6 +205,8 @@ struct Screen {
     failed: bool,
     /// When it was last looked up; none: now.
     looked: Option<Instant>,
+    /// The folder was looked at, with who is signed in to GitHub.
+    known: bool,
     /// The number of the look that is on its way.
     flying: Option<u64>,
     /// What they pressed that is on its way, and since when.
@@ -234,7 +239,9 @@ pub(super) struct Start {
     /// `pooltime assistant`: open it once the lists are known.
     pub open_first: bool,
     screen: Option<Screen>,
-    begun: Option<Begun>,
+    begun: Vec<Begun>,
+    /// Why one didn't start, by its repository, until it is tried again.
+    failed: HashMap<String, String>,
     out: Vec<Do>,
     next: u64,
 }
@@ -244,6 +251,7 @@ impl Screen {
         Screen {
             show,
             at: 0,
+            on: None,
             came_up: now,
             find: Input::default(),
             machine: None,
@@ -251,6 +259,7 @@ impl Screen {
             trouble: None,
             failed: false,
             looked: None,
+            known: false,
             flying: None,
             going: None,
             note: None,
@@ -273,6 +282,8 @@ impl Screen {
 
     fn look_again(&mut self) {
         (self.looked, self.trouble, self.failed) = (None, None, false);
+        // What is still to come is of what was there before.
+        self.flying = None;
     }
 }
 
@@ -297,7 +308,7 @@ impl App {
     /// Nothing of it is open or on its way.
     pub(super) fn start_settled(&self) -> bool {
         let s = &self.start;
-        s.screen.is_none() && s.begun.is_none() && s.out.is_empty() && !s.open_first
+        s.screen.is_none() && s.begun.is_empty() && s.out.is_empty() && !s.open_first
     }
 
     fn can_check(&self) -> bool {
@@ -333,16 +344,36 @@ impl App {
 
     /// `enter` on the row.
     pub(super) fn open_start(&mut self, now: Instant) {
-        if let Some(b) = &self.start.begun {
-            let show = Show::About(Here::Repo(b.project.clone()));
-            self.show(Screen::new(show, now));
-            return;
-        }
-        let show = match self.wants_one() {
-            Some(here) => Show::About(here.clone()),
-            None => Show::Repos,
+        let begun = self.start.begun.first();
+        let screen = match (begun, self.wants_one()) {
+            (Some(b), _) => self.about(Here::Repo(b.project.clone()), now),
+            (None, Some(here)) => self.about(here.clone(), now),
+            (None, None) => Screen::new(Show::Repos, now),
         };
-        self.show(Screen::new(show, now));
+        self.show(screen);
+    }
+
+    /// The screen of `here`, as far as that is: a start of it may be on its way, or have failed.
+    fn about(&self, here: Here, now: Instant) -> Screen {
+        let mut s = Screen::new(Show::About(here), now);
+        let Some(p) = s.project().map(str::to_owned) else {
+            return s;
+        };
+        s.going = self.begun(&p).map(|b| b.since);
+        if let Some(why) = self.start.failed.get(&p) {
+            (s.trouble, s.failed) = (Some(format!("It didn't start: {why}.")), true);
+        }
+        s
+    }
+
+    /// The last start for the folder's repository failed.
+    fn failed_here(&self) -> bool {
+        matches!(&self.start.here, Here::Repo(p) if self.start.failed.contains_key(p))
+    }
+
+    /// The start of `project` that is on its way.
+    fn begun(&self, project: &str) -> Option<&Begun> {
+        self.start.begun.iter().find(|b| b.project == project)
     }
 
     /// `pooltime assistant`: the page of the folder's assistant, or the way to one.
@@ -365,7 +396,36 @@ impl App {
     fn show(&mut self, screen: Screen) {
         (self.peek, self.help) = (false, false);
         self.start.screen = Some(screen);
+        self.start_hold();
         self.ask_sync();
+    }
+
+    /// Remember which repository the cursor is on: others may come before it.
+    fn start_hold(&mut self) {
+        let Some(s) = &self.start.screen else {
+            return;
+        };
+        let on = self.choices(s).into_iter().nth(s.at).map(|r| r.says);
+        if let Some(s) = &mut self.start.screen {
+            s.on = on;
+        }
+    }
+
+    /// The fleet's sessions or lists are others: the cursor stays on its repository.
+    pub(super) fn start_follow(&mut self) {
+        let Some(s) = self.start.screen.as_ref() else {
+            return;
+        };
+        if !matches!(s.show, Show::Repos) {
+            return;
+        }
+        let all = self.choices(s);
+        let at = all.iter().position(|r| Some(&r.says) == s.on.as_ref());
+        let at = at.unwrap_or(s.at.min(all.len().saturating_sub(1)));
+        if let Some(s) = &mut self.start.screen {
+            s.at = at;
+        }
+        self.start_hold();
     }
 
     /// `screen` over the one that is open.
@@ -402,13 +462,14 @@ impl App {
             return false;
         }
         let head = self.heads().iter().find(|h| h.id == list);
-        let Some(h) = head.filter(|h| h.running == Running::SettingUp) else {
+        let set_up = |h: &&Head| h.running == Running::SettingUp && h.setup.is_some();
+        let Some(h) = head.filter(set_up) else {
             return false;
         };
         let stopping = Stopping {
             list: h.id.clone(),
             title: h.title.clone(),
-            reads: h.setup.as_ref().is_none_or(|s| s.is == "reading"),
+            reads: h.setup.as_ref().is_some_and(|s| s.is == "reading"),
         };
         self.show(Screen::new(Show::Stop(stopping), now));
         true
@@ -497,6 +558,7 @@ impl App {
             Here::Repo(_) => {}
             Here::None => return vec![other()],
             Here::Elsewhere { .. } => return vec![other()],
+            Here::Unpushed { .. } => return vec![again(), other()],
             Here::Only { login: None, .. } | Here::Only { commits: false, .. } => {
                 return vec![again(), other()]
             }
@@ -510,7 +572,7 @@ impl App {
                 return make.into_iter().chain([own, other()]).collect();
             }
         }
-        if s.trouble.is_some() && !s.failed {
+        if s.trouble.is_some() && s.checked.is_none() && s.looked.is_some() && s.flying.is_none() {
             return vec![again(), other()];
         }
         let Some(c) = &s.checked else {
@@ -587,21 +649,24 @@ impl App {
             Choice::Look => {
                 s.look_again();
                 s.anew(now);
+                // So that they see that it does.
+                s.checked = None;
+                s.note = Some(("looking again…".into(), now));
             }
             Choice::OtherRepo => self.show_over(Screen::new(Show::Repos, now)),
             Choice::OtherMachine => self.show_over(Screen::new(Show::Machines, now)),
             Choice::Keep => self.close_start(now),
             Choice::Repo(p) => {
-                let show = Show::About(Here::Repo(p));
+                // `esc` goes back to the repositories.
+                s.back = None;
                 match has {
                     Some(id) => {
                         self.start.screen = None;
                         self.open_list(id);
                     }
-                    // `esc` goes back to the repositories.
                     None => {
-                        s.back = None;
-                        self.show_over(Screen::new(show, now));
+                        let screen = self.about(Here::Repo(p), now);
+                        self.show_over(screen);
                     }
                 }
             }
@@ -643,7 +708,8 @@ impl App {
                     body["keep"] = json!(keep);
                 }
                 (s.going, s.trouble, s.failed) = (Some(now), None, false);
-                self.start.begun = Some(Begun {
+                self.start.failed.remove(&project);
+                self.start.begun.push(Begun {
                     project: project.clone(),
                     machine: c.machine?,
                     since: now,
@@ -697,6 +763,7 @@ impl App {
             }
             _ => {}
         }
+        self.start_hold();
         Action::None
     }
 
@@ -707,6 +774,7 @@ impl App {
                 s.at = 0;
             }
         }
+        self.start_hold();
     }
 
     /// A click chooses nothing by itself: it is soon done.
@@ -722,6 +790,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => s.at = at.unwrap_or(s.at),
             _ => {}
         }
+        self.start_hold();
     }
 
     /// What is to be done now: what they pressed, and looking.
@@ -750,9 +819,10 @@ impl App {
                     machine: s.machine.clone(),
                 }
             }
-            Show::About(here) if s.looked.is_none() => Do::Look {
+            Show::About(here) if !within(s.looked, now, AGAIN) => Do::Look {
                 n,
                 dir: here.dir()?,
+                login: here.login(),
             },
             _ => return None,
         };
@@ -763,26 +833,28 @@ impl App {
 
     /// A start whose answer was lost: the lists say whether it is there.
     fn start_lost(&mut self, now: Instant) {
-        let Some(b) = self.start.begun.clone().filter(|b| b.lost.is_some()) else {
+        let lost = self.start.begun.iter().find(|b| {
+            b.lost.is_some()
+                && (self.has_one(&b.project).is_some() || !within(b.lost, now, LOST_FOR))
+        });
+        let Some(b) = lost.cloned() else {
             return;
         };
         if let Some(id) = self.has_one(&b.project).map(|h| h.id.clone()) {
             return self.start_is(&b, id, now);
         }
-        if !within(b.lost, now, LOST_FOR) {
-            let why = "the fleet server didn't say whether it did. Look again in a while";
-            self.start_failed_to(&b.project, why.into(), now);
-        }
+        let why = "the fleet server didn't say whether it did. Look again in a while";
+        self.start_failed_to(&b.project, why.into(), now);
     }
 
     /// Whether the lists are to be asked for often: something on the way changes them.
     pub(super) fn start_watches(&self) -> bool {
-        self.start.begun.is_some()
+        !self.start.begun.is_empty()
     }
 
     /// It was started, as list `id`.
     fn start_is(&mut self, b: &Begun, id: String, now: Instant) {
-        self.start.begun = None;
+        self.start.begun.retain(|x| x.project != b.project);
         self.lists_changed();
         let looks = |s: &Screen| s.going.is_some() && s.project() == Some(&b.project);
         if self.start.screen.as_ref().is_some_and(looks) {
@@ -795,8 +867,9 @@ impl App {
     }
 
     fn start_failed_to(&mut self, project: &str, why: String, now: Instant) {
-        self.start.begun = None;
+        self.start.begun.retain(|b| b.project != project);
         let why = why.trim_end_matches('.').to_owned();
+        self.start.failed.insert(project.to_owned(), why.clone());
         match &mut self.start.screen {
             Some(s) if s.going.is_some() && s.project() == Some(project) => {
                 s.going = None;
@@ -815,14 +888,14 @@ impl App {
     pub(super) fn start_came(&mut self, came: Came, now: Instant) {
         match came {
             Came::Begun { project, got } => {
-                let Some(b) = self.start.begun.clone().filter(|b| b.project == project) else {
+                let Some(b) = self.begun(&project).cloned() else {
                     return;
                 };
                 match got {
                     Ok(id) => self.start_is(&b, id, now),
                     Err(Some(why)) => self.start_failed_to(&project, why, now),
                     Err(None) => {
-                        if let Some(b) = &mut self.start.begun {
+                        for b in self.start.begun.iter_mut().filter(|b| b.project == project) {
                             b.lost = Some(now);
                         }
                         self.lists_changed();
@@ -881,6 +954,7 @@ impl App {
                 let Some(s) = self.looked(n) else {
                     return;
                 };
+                s.known = true;
                 let was = std::mem::replace(&mut s.show, Show::About(got));
                 let same = match (&was, &s.show) {
                     (Show::About(a), Show::About(b)) => a == b,
@@ -902,19 +976,22 @@ impl App {
                     Err(why) => {
                         // What was known before may not be so any more.
                         s.checked = None;
-                        s.trouble = Some(format!("{}.", why.trim_end_matches('.')));
-                        s.failed = false;
+                        // Why it didn't start tells more.
+                        if !s.failed {
+                            s.trouble = Some(format!("{}.", why.trim_end_matches('.')));
+                        }
                         s.anew(now);
                         return;
                     }
                 };
-                if is.machine.is_none() {
-                    // Any other will do.
-                    s.machine = None;
-                }
+                // The one that they chose can't: any other will do, and they are told.
+                let other = s.machine.take_if(|m| is.machine.as_ref() != Some(m));
                 if s.checked.as_ref() != Some(&is) {
                     s.checked = Some(is);
                     s.anew(now);
+                }
+                if let Some(m) = other {
+                    s.note = Some((format!("{m} can't run it now"), now));
                 }
             }
         }

@@ -374,6 +374,7 @@ fn about(t: &mut Text, app: &App, s: &Screen, here: &Here, choices: &[Row], now:
             }
         }
         Here::Only { name, .. } => t.field("Repository", name, "only on this Mac", true),
+        Here::Unpushed { repo, .. } => t.field("Repository", repo, "nothing is pushed yet", true),
         Here::Elsewhere { name, host, .. } => {
             t.field(
                 "Repository",
@@ -416,12 +417,20 @@ fn about(t: &mut Text, app: &App, s: &Screen, here: &Here, choices: &[Row], now:
                     None => "",
                 }
             );
-            let todo = match (commits, login, s.looked.is_some() && s.flying.is_none()) {
+            let todo = match (commits, login, s.known) {
                 (false, ..) => Some("It has no commit yet: make one first, then look again."),
                 (true, None, true) => Some("On this Mac: gh auth login, then look again."),
                 _ => None,
             };
             t.heed(&says, todo);
+            t.gap();
+        }
+        Here::Unpushed { repo, .. } => {
+            let says = format!(
+                "{repo} is on GitHub, but nothing was pushed there from here. The assistant would find it \
+                 empty."
+            );
+            t.heed(&says, Some("In this folder: git push -u origin HEAD"));
             t.gap();
         }
         Here::Elsewhere { .. } => {
@@ -465,12 +474,7 @@ fn about(t: &mut Text, app: &App, s: &Screen, here: &Here, choices: &[Row], now:
 fn going(t: &mut Text, app: &App, s: &Screen, since: Instant, now: Instant) {
     let for_ = now.saturating_duration_since(since);
     let sign = spinner(app.tick);
-    let Some(b) = app
-        .start
-        .begun
-        .as_ref()
-        .filter(|b| s.project() == Some(&b.project))
-    else {
+    let Some(b) = s.project().and_then(|p| app.begun(p)) else {
         let text = format!("{sign} Making it on GitHub, and pushing what is in it…");
         t.say("", &text, lit(), Weight::Must);
         return;
@@ -541,7 +545,7 @@ pub fn paint(frame: &mut Frame, l: Layout) {
 
 /// The row of the list that sets one up.
 pub fn row(app: &App, width: usize, selected: bool, cursor: bool, now: Instant) -> Line<'static> {
-    let (says, note) = match &app.start.begun {
+    let (says, note) = match app.start.begun.first() {
         Some(b) => {
             let age = crate::util::human_duration(now.saturating_duration_since(b.since));
             let says = format!("{} {}", spinner(app.tick), short(&b.project));
@@ -550,6 +554,10 @@ pub fn row(app: &App, width: usize, selected: bool, cursor: bool, now: Instant) 
         None => {
             let any = app.heads().iter().any(|h| h.running != super::Running::Off);
             match app.wants_one().and_then(Here::name) {
+                Some(name) if app.failed_here() => (
+                    format!("+ Set up an assistant for {name}"),
+                    "it didn't start: enter says why".into(),
+                ),
                 Some(name) => (
                     format!("+ Set up an assistant for {name}"),
                     "you say what you want, it runs the sessions".into(),

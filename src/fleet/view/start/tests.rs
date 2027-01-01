@@ -720,6 +720,92 @@ fn how_it_goes_stands_in_its_row() {
     w.hasnt("Set up another");
 }
 
+#[test]
+fn a_start_on_its_way_is_not_offered_again_and_two_are_told_apart() {
+    let mut w = Way::about(checked(), (80, 24));
+    w.key(KeyCode::Enter);
+    w.begins();
+    w.key(KeyCode::Esc);
+    w.app.select(&RowId::SetUp);
+    w.key(KeyCode::Enter);
+    w.has("Starting on mini-1");
+    w.hasnt("1. ");
+    w.key(KeyCode::Enter);
+    assert_eq!(w.wants(), None);
+    // Another goes its own way meanwhile.
+    w.key(KeyCode::Esc);
+    let blog = Here::Repo("example/blog".into());
+    w.app.start.screen = Some(w.app.about(blog, w.now));
+    let mut v = checked();
+    v["project"] = json!("example/blog");
+    w.found(v);
+    w.key(KeyCode::Enter);
+    w.begins();
+    w.begun(Err(Some("its folder is gone".into())));
+    w.has("Starting on mini-1");
+    w.key(KeyCode::Esc);
+    w.has("The assistant for shop didn't start: its folder is gone");
+    w.app.start.begun.clear();
+    w.now += Duration::from_secs(60);
+    w.has("+ Set up an assistant for shop it didn't start: enter says why");
+    w.app.select(&RowId::SetUp);
+    w.key(KeyCode::Enter);
+    w.found(checked());
+    w.has("! It didn't start: its folder is gone.");
+    w.has("1. Try again");
+}
+
+#[test]
+fn an_answer_about_the_machine_before_counts_no_more() {
+    let mut two = checked();
+    two["machines"] = json!([{"name": "mini-1", "says": ""}, {"name": "mini-2", "says": ""}]);
+    let mut w = Way::about(two.clone(), (80, 24));
+    // A look is on its way when they choose.
+    w.app.start.screen.as_mut().unwrap().looked = None;
+    let (late, _) = w.looks_up();
+    w.key(KeyCode::Char('3'));
+    w.key(KeyCode::Enter);
+    w.key(KeyCode::Down);
+    w.key(KeyCode::Enter);
+    w.came(Came::Checked {
+        n: late,
+        got: Ok(two.clone()),
+    });
+    w.has("Runs on looking…");
+    let (n, asked) = w.looks_up();
+    assert_eq!(asked[2], "mini-2");
+    // It can't after all: that is said, and the one that can stands there.
+    w.came(Came::Checked { n, got: Ok(two) });
+    w.has("Runs on mini-1");
+    w.has("mini-2 can't run it now");
+}
+
+#[test]
+fn the_cursor_stays_on_its_repository() {
+    let mut w = Way::new(Here::None, (80, 24));
+    w.app.select(&RowId::SetUp);
+    w.key(KeyCode::Enter);
+    w.key(KeyCode::Down);
+    w.has("❯ example/blog");
+    let mut all = work();
+    all.push(session("new", "example/aaa", "working", 0));
+    w.app.set_snapshot(fleet(all));
+    w.has("example/aaa");
+    w.has("❯ example/blog");
+}
+
+#[test]
+fn a_list_that_was_never_set_up_is_not_asked_about() {
+    let mut w = Way::shop((80, 24));
+    let mut l = list(reading());
+    l.as_object_mut().unwrap().remove("setup");
+    w.lists(&l);
+    w.app.select(&RowId::session("s-Assistant for shop"));
+    w.ctrl('x');
+    w.hasnt("Stop reading");
+    w.has("ctrl+x again to remove");
+}
+
 fn git(dir: &std::path::Path, args: &[&str]) {
     let who = ["-c", "user.name=x", "-c", "user.email=x@example.com"];
     let out = crate::fleet::git::command()
@@ -747,11 +833,17 @@ fn a_repository_that_is_only_here_is_told_from_one_elsewhere() {
         login: login.map(str::to_owned),
     };
     let signed_in = fake_gh(tmp.path(), "echo example");
-    assert_eq!(io::look(&dir, &signed_in), only(false, Some("example")));
+    assert_eq!(
+        io::look(&dir, None, &signed_in),
+        only(false, Some("example"))
+    );
     git(&dir, &["commit", "-q", "--allow-empty", "-m", "first"]);
     let signed_out = fake_gh(tmp.path(), "echo 'run gh auth login' >&2; exit 4");
-    assert_eq!(io::look(&dir, &signed_out), only(true, None));
-    assert_eq!(io::look(&dir, &tmp.path().join("none")), only(true, None));
+    assert_eq!(io::look(&dir, None, &signed_out), only(true, None));
+    assert_eq!(
+        io::look(&dir, None, &tmp.path().join("none")),
+        only(true, None)
+    );
 
     // Made only private, and said when it wasn't.
     let asked = tmp.path().join("asked");
@@ -803,7 +895,17 @@ fn a_repository_that_is_only_here_is_told_from_one_elsewhere() {
             "git@github.com:Example/Shop.git",
         ],
     );
-    assert_eq!(here(&dir), Here::Repo("example/shop".into()));
+    let repo = "example/shop".to_owned();
+    assert_eq!(here(&dir), Here::Repo(repo.clone()));
+    // One that was just made, and that the push didn't reach.
+    let none = tmp.path().join("none");
+    let unpushed = Here::Unpushed {
+        dir: dir.clone(),
+        repo: repo.clone(),
+    };
+    assert_eq!(io::look(&dir, None, &none), unpushed);
+    git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    assert_eq!(io::look(&dir, None, &none), Here::Repo(repo));
 }
 
 #[test]
@@ -863,6 +965,25 @@ fn one_that_is_only_on_this_mac_gets_a_place_only_by_their_press() {
         w.has(says);
         w.has("❯ 1. Look again 2. Another repository…");
     }
+    // Made, but nothing came there: that is no repository to start with.
+    let mut w = Way::new(only(true, Some("example")), (80, 24));
+    w.app.select(&RowId::SetUp);
+    w.key(KeyCode::Enter);
+    let Some(Do::Look { n, .. }) = w.wants() else {
+        panic!("not looked at");
+    };
+    let got = Here::Unpushed {
+        dir: dir.clone(),
+        repo: "example/shop".into(),
+    };
+    w.came(Came::Looked { n, got });
+    println!("{}", w.screen());
+    w.has("! example/shop is on GitHub, but nothing was pushed there from here.");
+    w.has("In this folder: git push -u origin HEAD");
+    w.hasnt("Start reading");
+    // It goes on by itself once that was done.
+    w.now += AGAIN;
+    assert!(matches!(w.wants(), Some(Do::Look { .. })));
     let (name, host) = ("shop".to_owned(), "git.example.com".to_owned());
     let mut w = Way::new(Here::Elsewhere { dir, name, host }, (80, 24));
     w.app.select(&RowId::SetUp);

@@ -3060,12 +3060,12 @@ async fn add_own_plugin(cli: &ClaudeCli) {
         &["plugin", "marketplace", "add", OWN_MARKETPLACE][..],
         &["plugin", "install", OWN_PLUGIN, "--scope", "user"],
     ] {
-        if let Err(e) = cli.run(args, None).await {
-            tracing::warn!("adding plugin {OWN_PLUGIN}: {e:#}");
-            return;
+        // The marketplace may be there already: the next step tells.
+        match cli.run(args, None).await {
+            Ok(_) => tracing::info!("adding plugin {OWN_PLUGIN}: {} done", args[1]),
+            Err(e) => tracing::warn!("adding plugin {OWN_PLUGIN}: {e:#}"),
         }
     }
-    tracing::info!("added plugin {OWN_PLUGIN}");
 }
 
 /// Bring [`OWN_PLUGIN`] up to date where it is installed for the user: when the agent starts (so

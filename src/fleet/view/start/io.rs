@@ -32,6 +32,8 @@ pub enum Here {
         commits: bool,
         login: Option<String>,
     },
+    /// One that has its place on GitHub, `owner/repo`, but nothing of it was pushed there.
+    Unpushed { dir: PathBuf, repo: String },
     /// One whose remote is somewhere else.
     Elsewhere {
         dir: PathBuf,
@@ -44,7 +46,9 @@ impl Here {
     /// The folder of one that isn't on GitHub.
     pub(super) fn dir(&self) -> Option<PathBuf> {
         match self {
-            Here::Only { dir, .. } | Here::Elsewhere { dir, .. } => Some(dir.clone()),
+            Here::Only { dir, .. } | Here::Unpushed { dir, .. } | Here::Elsewhere { dir, .. } => {
+                Some(dir.clone())
+            }
             _ => None,
         }
     }
@@ -62,11 +66,19 @@ impl Here {
         }
     }
 
+    /// Who is signed in to GitHub here, once that is known.
+    pub(super) fn login(&self) -> Option<String> {
+        match self {
+            Here::Only { login, .. } => login.clone(),
+            _ => None,
+        }
+    }
+
     /// Its name.
     pub(super) fn name(&self) -> Option<&str> {
         match self {
             Here::None => None,
-            Here::Repo(p) => Some(super::short(p)),
+            Here::Repo(p) | Here::Unpushed { repo: p, .. } => Some(super::short(p)),
             Here::Only { name, .. } | Here::Elsewhere { name, .. } => Some(name),
         }
     }
@@ -130,10 +142,11 @@ pub enum Do {
         profile: Option<String>,
         machine: Option<String>,
     },
-    /// What the folder is by now, and who is signed in to GitHub.
+    /// What the folder is by now, and who is signed in to GitHub, if that isn't known to be `login`.
     Look {
         n: u64,
         dir: PathBuf,
+        login: Option<String>,
     },
     Begin {
         project: String,
@@ -207,22 +220,30 @@ pub async fn ask(c: &Client, what: Do) -> Came {
             let got = c.setup_stop(&list).await.map_err(|e| why(&e));
             Came::Stopped { list, got }
         }
-        Do::Look { n, dir } => {
-            let at = dir.clone();
-            let got = tokio::task::spawn_blocking(move || look(&at, Path::new("gh"))).await;
+        Do::Look { n, dir, login } => {
+            let got = apart(move || look(&dir, login, Path::new("gh"))).await;
             let got = got.unwrap_or_default();
             Came::Looked { n, got }
         }
         Do::Publish { dir, repo } => {
             let at = dir.clone();
             let made = move || publish(&at, &repo, Path::new("gh"));
-            let why = match tokio::task::spawn_blocking(made).await {
-                Ok(r) => r.err(),
-                Err(_) => Some("it ended too early".into()),
+            let why = match apart(made).await {
+                Some(r) => r.err(),
+                None => Some("it ended too early".into()),
             };
             Came::Published { dir, why }
         }
     }
+}
+
+/// `work` on a thread of its own, which the end of the view doesn't wait for.
+async fn apart<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx.await.ok()
 }
 
 /// Whether the fleet server itself said why it didn't start: a proxy before it gives up on a long one.
@@ -275,9 +296,22 @@ fn gh(gh: &Path, dir: &Path, args: &[&str], timeout: Duration) -> Result<String,
 }
 
 /// What `dir` is by now, with who is signed in to GitHub where that matters.
-pub(super) fn look(dir: &Path, gh_bin: &Path) -> Here {
+pub(super) fn look(dir: &Path, known: Option<String>, gh_bin: &Path) -> Here {
     let mut is = here(dir);
+    if let Here::Repo(repo) = &is {
+        let pushed = git_out(dir, &["for-each-ref", "--count=1", "refs/remotes"]);
+        if pushed.is_some_and(|r| r.trim().is_empty()) {
+            return Here::Unpushed {
+                dir: dir.to_owned(),
+                repo: repo.clone(),
+            };
+        }
+    }
     if let Here::Only { login, .. } = &mut is {
+        if known.is_some() {
+            *login = known;
+            return is;
+        }
         let got = gh(gh_bin, dir, &["api", "user", "--jq", ".login"], GH_TIMEOUT);
         let name = got.ok().map(|t| t.trim().to_owned());
         let valid = |n: &String| {

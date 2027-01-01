@@ -366,10 +366,10 @@ async fn look(state: &Shared, a: &Assistant, profile: &str, now: u64) -> Value {
             && s.info.profile.as_deref() == Some(profile)
             && s.info.session_id != a.session.info.session_id
     };
-    let sessions = state.snapshot().sessions.into_iter().filter(of);
-    let rows: Vec<String> = sessions.take(30).map(|s| row(&s, now)).collect();
+    let sessions: Vec<FleetSession> = (state.snapshot().sessions.into_iter()).filter(of).collect();
+    looked.sessions = sessions.len() as u64;
+    let rows: Vec<String> = sessions.iter().take(30).map(|s| row(s, now)).collect();
     let _ = write!(out, "\nSessions of the project: {}", rows.len());
-    looked.sessions = rows.len() as u64;
     for r in rows {
         let _ = write!(out, "\n- {r}");
     }

@@ -9,8 +9,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventK
 use super::input::Input;
 use super::model::{
     command_suggestions, entries, file_suggestions, mention_suggestions, move_landed, move_phase,
-    move_under_way, pick_repo, session_repo, step_words, word_at, Entry, Filter, Group, GroupKey,
-    Head, MovePhase, NewSession, ProfileFilter, RowId, Suggestion, Targets, ViewMode,
+    move_under_way, needs_owner, pick_repo, session_repo, step_words, word_at, Entry, Filter,
+    Group, GroupKey, Head, MovePhase, NewSession, ProfileFilter, RowId, Suggestion, Targets,
+    ViewMode,
 };
 use super::relay::End;
 use crate::fleet::proto::{
@@ -916,10 +917,23 @@ impl App {
         let assists = |s: &FleetSession| self.list_of(s).is_some();
         let (filter, mode) = (self.filter(), self.mode);
         let mut all = entries(&self.snap, &filter, mode, collapsed, &hidden, assists);
+        let key = GroupKey::State(Group::Assistants);
+        // Those that wait for their owner come first.
+        if matches!(all.first(), Some(Entry::Header(h)) if h.key == key) {
+            let end = all[1..].iter().position(|e| matches!(e, Entry::Header(_)));
+            let end = end.map_or(all.len(), |i| i + 1);
+            all[1..end].sort_by_key(|e| match e {
+                Entry::Session(i) => {
+                    let s = &self.snap.sessions[*i];
+                    let ready = self.list_of(s).is_some_and(|h| h.is_ready());
+                    !(ready || needs_owner(&s.info))
+                }
+                _ => true,
+            });
+        }
         if !self.offers_set_up() {
             return all;
         }
-        let key = GroupKey::State(Group::Assistants);
         let its = |e: &Entry| matches!(e, Entry::Header(h) if h.key == key);
         if !all.first().is_some_and(its) {
             let head = Head {
@@ -1034,6 +1048,7 @@ impl App {
         self.ask_saw_places();
         self.ask_sync();
         self.page_sync();
+        self.start_follow();
     }
 
     /// The owner pressed a key at the list: the news that was up whole for long enough is seen.

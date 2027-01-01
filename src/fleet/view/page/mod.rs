@@ -727,6 +727,7 @@ impl App {
                 if first || self.lists.heads != heads {
                     self.lists.heads = heads;
                     self.fix_selection();
+                    self.start_follow();
                 }
                 if let Some(p) = &mut self.lists.page {
                     match self.lists.heads.iter().find(|h| h.id == p.list) {

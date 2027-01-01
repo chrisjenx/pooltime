@@ -885,6 +885,15 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
     if app.selected == Some(RowId::SetUp) {
         return "enter to open · ctrl+x to hide · ? for shortcuts".into();
     }
+    let unapproved = |s: &&FleetSession| {
+        let is = |h: &super::page::Head| {
+            h.setup.is_some() && h.running == crate::fleet::list::Running::SettingUp
+        };
+        app.list_of(s).is_some_and(is)
+    };
+    if app.ask.is_none() && app.selected_session().filter(unapproved).is_some() {
+        return "enter to open · ctrl+x to stop it · ? for shortcuts".into();
+    }
     if let Some(h) = head {
         let fold = if h.collapsed {
             "enter to expand"

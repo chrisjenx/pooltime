@@ -3401,8 +3401,8 @@ Its rules files (`rules/*.md`) and `decisions.md` stay in the `assistant` folder
 
 An assistant is a session that runs a project's other sessions for you
 ([#434](https://github.com/chrisjenx/pooltime/issues/434)). Its list, what you asked for and how far it is, lives
-on the fleet server, so it outlives the session and its machine. This part is being built: the server can
-[set one up](#setting-up-an-assistant), but no command or screen does so yet, and without a list nothing is kept. In `pooltime view` a list has [a page](#the-page-of-a-list).
+on the fleet server, so it outlives the session and its machine. This part is being built:
+`pooltime assistant` [sets one up](#setting-up-an-assistant), and without a list nothing is kept. In `pooltime view` a list has [a page](#the-page-of-a-list).
 
 A list belongs to one Claude Code profile and one project, or to none. The routes, all under
 `/fleet/v1/lists` and only with the token of a view or admin you joined; a machine's token, which is all
@@ -3450,7 +3450,7 @@ far it is, and `Enter` on that opens the page once it is ready. Nothing has to b
 | `gh` isn't signed in on that Mac, or its account can't see the repository | offers to start without, if the Mac has a clone; the assistant then can't see issues, pull requests or merges |
 | Claude Code there doesn't trust the folder | names the folder. `1. Trust the folder and start reading` trusts just that one, in that profile on that Mac; it stays trusted also if the start fails, and isn't passed on to your other machines |
 | the pooltime plugin there | says so, and adds it in the background once the assistant has started; with [config sync](#through-the-fleet-server) it reaches your other machines as your other plugins do |
-| the repository is only on this Mac | offers to make a private one on GitHub with your `gh` and push the current branch; only when you choose that |
+| the repository is only on this Mac | offers to make a private one on GitHub with your `gh` and push the current branch; only when you choose that. If the push fails it says how to push |
 | it is elsewhere than on GitHub | says that it isn't possible yet |
 
 As long as you haven't approved its page, `Ctrl+X` on its row or while it reads asks whether to stop it: then its session and what it
