@@ -456,6 +456,9 @@ fn builds_that_are_open_locked_or_unknown_stay_and_a_report_frees_nothing() {
     };
     go(&quiet(), &report_caches, 100 * KIB);
     assert!(cached.exists() && !blob.exists());
+    let env = put(&wt, "build/x/.env", 5);
+    go(&quiet(), &no_caches, ALL);
+    assert!(env.exists(), "a file of this machine's own");
 }
 
 #[test]
