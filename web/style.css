@@ -219,6 +219,7 @@ td.barcell { width: 34%; }
 .toolbar .grow-right { margin-left: auto; font-size: 12.5px; }
 .table-wrap { overflow-x: auto; }
 /* A column of words is at least as wide as they are, up to 260px: an unseen copy holds it open. */
+.fit { display: inline-block; vertical-align: top; }
 .fit::before {
   content: attr(data-text);
   display: block;
@@ -318,7 +319,7 @@ table.accounts tr.sev-needs_login td:first-child, table.accounts tr.sev-billing 
 .windows { display: grid; grid-template-columns: 92px minmax(60px, 1fr) minmax(0, auto); gap: 6px 10px; align-items: center; font-size: 13px; }
 .windows .label { color: var(--muted); white-space: nowrap; }
 .windows .val { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12.5px; }
-.windows .own { grid-column: 2 / -1; }
+.windows.under .fill, .windows.under .val { grid-column: 2 / -1; }
 .card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; padding-top: 4px; }
 
 .warn-text { color: var(--warn); }
@@ -338,10 +339,17 @@ table.accounts tr.sev-needs_login td:first-child, table.accounts tr.sev-billing 
 .panel-head h2 { margin-bottom: 0; }
 .route-summary { font-size: 15px; font-weight: 500; margin: 4px 0 6px; }
 table.routing td, table.routing th { padding-right: 12px; }
+/* Many columns: the last one, which says who is next, stays in sight in a full-size window. */
+@media (min-width: 761px) {
+  table.routing th { white-space: normal; }
+  table.routing .fit::before { max-width: 150px; }
+}
 table.routing tr.excluded td { color: var(--muted); }
 table.routing tr.next td:first-child { box-shadow: inset 3px 0 0 var(--ok); padding-left: 8px; }
 td.scorecell { width: 14%; min-width: 90px; }
 .bar.score > span { background: var(--ok); }
+
+table.list td.words { overflow-wrap: anywhere; }
 
 /* ---- usage by project ---- */
 
@@ -377,7 +385,7 @@ dialog {
 dialog::backdrop { background: rgba(10, 14, 20, 0.45); }
 dialog h2 { font-size: 17px; }
 dialog .step { color: var(--muted); margin: 6px 0 0; }
-dialog .status-line { font-weight: 500; }
+dialog .status-line { font-weight: 500; overflow-wrap: anywhere; }
 dialog form { margin: 12px 0; }
 dialog form label { width: 100%; color: var(--muted); font-size: 13px; }
 dialog form input { flex: 1; min-width: 200px; }
@@ -406,6 +414,7 @@ dialog form input { flex: 1; min-width: 200px; }
   table.list td { padding: 0; border: none; }
   table.list td:last-child { margin-left: auto; }
   table.list td.words { order: 1; flex-basis: 100%; }
+  table.list td.nowrap { white-space: normal; overflow-wrap: anywhere; }
   table.list .fit::before { display: none; }
 }
 

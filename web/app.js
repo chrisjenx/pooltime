@@ -130,7 +130,7 @@
   // A short list, whose words (`td.words`) go under the rest of their row on a phone.
   function listTable(rows) { return h("div", { class: "table-wrap" }, h("table", { class: "list" }, h("tbody", null, rows))); }
   // Text in such a table: it keeps a readable width, where the table would squeeze it to a word a line.
-  function fit(text) { return h("div", { class: "fit", "data-text": text, text }); }
+  function fit(text) { return h("span", { class: "fit", "data-text": text, text }); }
   function $(id) { return document.getElementById(id); }
 
   // ---- time & number formatting -------------------------------------------------------------
@@ -1528,6 +1528,8 @@
     return "resets " + when + (r.assumed ? ", assumed (awaiting usage check)" : w.reset_estimated ? ", estimated" : "");
   }
 
+  function usedText(w) { return pct(w.utilization) + " used · " + resetText(w, true); }
+
   // One row of the Overview accounts table.
   function accountRow(a) {
     const used5 = unusable(a) ? null : fiveHourUsed(a), used7 = unusable(a) ? null : sevenDayUsed(a);
@@ -1586,16 +1588,12 @@
     const windows = !wins.length
       ? h("p", { class: "dim usage-none", text: dead ? "— (no usage shown while logged out)"
           : unusable(a) ? "— (no usage shown while it cannot be used)" : "—" })
-      : h("div", { class: "windows" }, wins.map((w) => {
-          const said = pct(w.utilization) + " used · " + resetText(w, true);
-          // Words too long for the room beside the bar go under it.
-          const own = said.length > 40 ? " own" : "";
-          return [
-            h("span", { class: "label", text: windowLabel(w.key, w.model) }),
-            h("div", { class: "fill" + own }, bar(w.utilization)),
-            h("span", { class: "val" + own, text: said }),
-          ];
-        }));
+      // Words too long for the room beside a bar go under it, in the whole card: its bars stay comparable.
+      : h("div", { class: "windows" + (wins.some((w) => usedText(w).length > 40) ? " under" : "") }, wins.map((w) => [
+          h("span", { class: "label", text: windowLabel(w.key, w.model) }),
+          h("div", { class: "fill" }, bar(w.utilization)),
+          h("span", { class: "val", text: usedText(w) }),
+        ]));
     const fresh = [
       a.usage_updated_at ? "snapshot " + rel(a.usage_updated_at) : null,
       a.unified_status ? "status " + a.unified_status : null,
