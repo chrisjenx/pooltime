@@ -2468,7 +2468,7 @@ default. A restart costs the session's MCP connections and monitors, like a rewi
 ### Changing it while the session works: `fleet_tune`
 
 A session can change another one's model and effort (or its own) with the fleet's MCP tool
-`fleet_tune {session, model?, effort?}`, such as down to a smaller model once the hard part is done
+`fleet_tune {session, model?, effort?}`, such as down to a lower effort once the hard part is done
 and only CI is left to watch. Nothing restarts and the session's own flags stay: the pooltime plugin
 has a hook in the session that sends its requests on the model and effort its agent wrote to the
 job's folder
@@ -2495,8 +2495,11 @@ job's folder
 - Claude Code's own fallback model stands. Compaction goes by the window of the model Claude Code
   takes for the session's own, so a conversation can outgrow a smaller tuned model.
 - The answer says what the session last ran on, when the change applies and how many tokens its
-  conversation has: another model reads all of them anew once, so for a long conversation with little
-  left to do, a small new session may be cheaper.
+  conversation has.
+- A new effort keeps the prompt cache. Another model loses it and reads the whole conversation anew,
+  so in a long session it only pays with much work left, or after the session slept over an hour (the
+  cache is gone then anyway). A small rest is cheapest handed to a new small session with a short
+  hand-over, and sessions are told so.
 
 It is refused, with the reason:
 
@@ -6334,7 +6337,17 @@ a call to one answers with that pointer.
   `machine`, `model`, `effort` (`low`, `medium`, `high`, `xhigh` or `max`), `automated` and
   `started_by` are optional (the last two: [Automated sessions](#automated-sessions-fleet_tag)), and so is
   `work`, `light` or `build`, for the machine picked ([A light machine](#a-light-machine)).
-  Without `model` or `effort` the session runs on the profile's. `project` is `owner/repo[/subdir]`, as in the session's
+  Without `model` or `effort` the session runs on the profile's. Sessions are told to name both, the
+  smallest that does the job: `haiku` at low effort for merging, watching checks, docs and cleaning
+  up; `sonnet` at medium as the normal case (a fix with a known cause, a small feature with a plan, a
+  release); `opus` at medium for an unknown cause, several parts of the system, lost data or security;
+  `opus` at high only for design and audits; `xhigh` and `max` only when you ask. On other models
+  (Codex) the same goes for their small, middle and large one. The tool's descriptions of `model` and
+  `effort` say this, and the fleet rule and an assistant's instructions say it in short. The tool's
+  `prompt` says how to write the job: one per session, for somebody who has read nothing, with what
+  the user wants in their words, what is known and what is guessed, when it is done and how that is
+  shown, what is not allowed, and whom to report to and where to wait for a go, but no method the
+  session can choose itself. The better it is described, the smaller the model can be. `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
   sessions (on a remote machine, unless [`start_on`](#where-new-sessions-start) says otherwise), among the machines that accept starts; `machine` may also be `@remote` or `@local`,
