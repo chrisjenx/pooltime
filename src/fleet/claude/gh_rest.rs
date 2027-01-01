@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -13,6 +14,14 @@ use crate::secrets::Secret;
 
 /// Answers remembered at most; past it all are forgotten, which costs one counted read each.
 const MOST: usize = 2000;
+
+/// GitHub answered, but not with what was asked for: about this path only.
+pub(crate) const REFUSED: &str = "GitHub refused it";
+/// There is no such commit, branch or tag.
+pub(crate) const NO_COMMIT: &str = "GitHub knows no such commit, branch or tag";
+
+/// How long a project's owner is taken to stay the same.
+const OWNER_FOR: Duration = Duration::from_secs(6 * 3600);
 
 struct Seen {
     etag: String,
@@ -78,8 +87,74 @@ pub(crate) fn get(
             Ok(answer)
         }
         Some((404, _, _)) => Err(NOT_SEEN.into()),
-        _ => Err(failure_reason(&format!("{out}\n{err}"))),
+        Some((422, _, _)) => Err(NO_COMMIT.into()),
+        // Without the headers: a token that expires has one that reads like a failed sign-in.
+        Some((_, _, body)) => Err(match failure_reason(&format!("{body}\n{err}")) {
+            why if why == FAILED => REFUSED.into(),
+            why => why,
+        }),
+        None => Err(failure_reason(&format!("{out}\n{err}"))),
     })
+}
+
+/// Owners by the `gh` asked and the project, with when they were read.
+type Owners = HashMap<(PathBuf, String), (String, Instant)>;
+
+static OWNERS: LazyLock<Mutex<Owners>> = LazyLock::new(Mutex::default);
+
+/// Who `project` (`owner/repo`) belongs to now: a checkout's address may be from before it moved, which
+/// GitHub forwards, but not in a filter.
+fn owner(gh: &Path, project: &str, signin: Option<&Secret>) -> Result<String, String> {
+    let owners = || OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (gh.to_owned(), project.to_owned());
+    if let Some((who, at)) = owners().get(&key) {
+        if at.elapsed() < OWNER_FOR {
+            return Ok(who.clone());
+        }
+    }
+    let of = |v: &Value| v["owner"]["login"].clone();
+    let who = get(gh, &format!("repos/{project}"), signin, of)?;
+    let who = who.as_str().ok_or(FAILED)?.to_owned();
+    owners().insert(key, (who.clone(), Instant::now()));
+    Ok(who)
+}
+
+/// The newest `most` pull requests of `project` from its own `branch`, as [`pull`] gives them; `state`:
+/// `all` or `closed`. One from a fork's branch is not among them.
+pub(crate) fn of_branch(
+    gh: &Path,
+    project: &str,
+    branch: &str,
+    state: &str,
+    most: usize,
+    signin: Option<&Secret>,
+) -> Result<Value, String> {
+    let owner = owner(gh, project, signin)?;
+    // `gh api` puts the checkout's own names in place of `:owner`, `:repo` and `:branch`: no colon.
+    let path = format!(
+        "repos/{project}/pulls?head={owner}%3A{}&state={state}&per_page={most}",
+        query_value(branch)
+    );
+    get(gh, &path, signin, |v| {
+        v.as_array().into_iter().flatten().map(pull).collect()
+    })
+}
+
+/// `text` as a value in an address.
+fn query_value(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
 }
 
 /// What is kept of a pull request as the API gives it. `state`: `open`, `draft`, `merged` or `closed`.
@@ -111,7 +186,8 @@ pub(crate) mod tests {
         fake_gh(
             dir,
             &format!(
-                "case \"$*\" in *'If-None-Match: \"t1\"'*) printf 'HTTP/2.0 304 Not Modified\\r\\nEtag: \"t1\"\\r\\n\\r\\n'; \
+                "case \"$*\" in 'api -i repos/acme/app' | 'api -i repos/a/b') printf 'HTTP/2.0 200 OK\\n\\n\
+                 {{\"owner\":{{\"login\":\"Now\"}}}}'; exit;; *'If-None-Match: \"t1\"'*) printf 'HTTP/2.0 304 Not Modified\\r\\nEtag: \"t1\"\\r\\n\\r\\n'; \
                  echo 'gh: HTTP 304' >&2; exit 1;; esac\n\
                  printf 'HTTP/2.0 200 OK\\r\\nEtag: \"t1\"\\r\\nX-Other: 1\\r\\n\\r\\n'; cat '{}/body'",
                 dir.display()
@@ -154,6 +230,14 @@ pub(crate) mod tests {
             ),
             (r"printf 'HTTP/2.0 200 OK\r\n\r\nnot json'", FAILED),
             ("echo 'error connecting' >&2; exit 1", FAILED),
+            (
+                r"printf 'HTTP/2.0 502 Bad Gateway\r\ngithub-authentication-token-expiration: 2027-02-01\r\n\r\n{}'; exit 1",
+                REFUSED,
+            ),
+            (
+                r"printf 'HTTP/2.0 422 Unprocessable Entity\r\n\r\n{}'; exit 1",
+                NO_COMMIT,
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let gh = fake_gh(dir.path(), body);
@@ -163,5 +247,22 @@ pub(crate) mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn a_branch_is_asked_for_by_who_owns_the_project_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = gh_with_tags(dir.path(), "[]");
+        for branch in ["repo-x", "feat/x#1&y"] {
+            of_branch(&gh, "acme/app", branch, "all", 5, None).unwrap();
+        }
+        let c = calls(dir.path());
+        assert_eq!(c[0], "api -i repos/acme/app");
+        assert_eq!(
+            c[1],
+            "api -i repos/acme/app/pulls?head=Now%3Arepo-x&state=all&per_page=5"
+        );
+        assert!(c[2].contains("head=Now%3Afeat/x%231%26y&"), "{}", c[2]);
+        assert_eq!(c.len(), 3, "the owner is asked for once");
     }
 }

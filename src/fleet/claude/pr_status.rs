@@ -28,10 +28,10 @@ pub const PER_QUERY: usize = 50;
 const QUERIES_PER_ROUND: usize = 4;
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
 /// Why a call failed that another sign-in may answer.
-pub(super) const NOT_SIGNED_IN: &str = "gh not signed in";
-pub(super) const NO_GH: &str = "gh not installed";
+pub(crate) const NOT_SIGNED_IN: &str = "gh not signed in";
+pub(crate) const NO_GH: &str = "gh not installed";
 /// The sign-in works, but not for this project.
-pub(super) const NOT_SEEN: &str = "the project can't be seen on GitHub";
+pub(crate) const NOT_SEEN: &str = "the project can't be seen on GitHub";
 pub(super) const FAILED: &str = "PR lookup failed";
 
 const RECHECK_OPEN: Duration = Duration::from_secs(120);
@@ -198,7 +198,9 @@ impl PrStatus {
             let mut failure = None;
             for url in open {
                 match again(&gh, &url, signin.as_ref()) {
-                    Ok(k) => read.push((url, k)),
+                    Ok(k) => read.push((url, Some(k))),
+                    // Only this one: the others are still asked about, and what was known of it stays.
+                    Err(why) if why == super::gh_rest::REFUSED => read.push((url, None)),
                     Err(reason) => {
                         failure = Some(reason);
                         break;
@@ -227,9 +229,12 @@ impl PrStatus {
                     held.known.insert(url, k);
                 }
             }
-            for (url, mut k) in read {
-                k.checked = Some(now);
-                held.known.insert(url, k);
+            for (url, k) in read {
+                let known = held.known.entry(url).or_default();
+                if let Some(k) = k {
+                    *known = k;
+                }
+                known.checked = Some(now);
             }
             held.failure = failure.map(|reason| Failure {
                 retry_at: now + pause_after(&reason),
@@ -328,6 +333,15 @@ fn again(gh: &Path, url: &str, signin: Option<&Secret>) -> Result<Known, String>
 /// What `gh args` printed (stdout, stderr), signed in as `signin` when given, or why it did not
 /// run to its end.
 fn run_gh(gh: &Path, args: &[&str], signin: Option<&Secret>) -> Result<(String, String), String> {
+    run_gh_to_end(gh, args, signin).map(|(_, out, err)| (out, err))
+}
+
+/// [`run_gh`] with the exit code first.
+pub(crate) fn run_gh_to_end(
+    gh: &Path,
+    args: &[&str],
+    signin: Option<&Secret>,
+) -> Result<(Option<i32>, String, String), String> {
     let mut cmd = Command::new(gh);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -359,7 +373,7 @@ fn run_gh(gh: &Path, args: &[&str], signin: Option<&Secret>) -> Result<(String, 
         err.join().unwrap_or_default(),
     );
     match waited {
-        Ok(Some(_)) => Ok((out, err)),
+        Ok(Some(status)) => Ok((status.code(), out, err)),
         Ok(None) => Err("gh timed out".into()),
         Err(_) => Err("PR lookup failed".into()),
     }
@@ -518,6 +532,27 @@ pub(crate) mod tests {
         let c = calls(dir.path());
         assert_eq!(c[0], "api -i repos/acme/app/pulls/55");
         assert!(c[1].contains("If-None-Match"), "{}", c[1]);
+    }
+
+    #[test]
+    fn one_that_github_refuses_holds_up_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            dir.path(),
+            &format!("case \"$*\" in *pulls/55*) printf 'HTTP/2.0 403 Forbidden\\n\\n{{}}'; exit 1;; esac\necho '{ANSWER}'"),
+        );
+        let s = PrStatus::with_gh(gh);
+        let open = Known {
+            title: "Draft one".into(),
+            state: "draft".into(),
+            checked: None,
+        };
+        s.lock().known.insert(B.to_owned(), open);
+        s.want(&[B.to_owned(), A.to_owned()], None);
+        settle(&s);
+        assert_eq!(s.get(A).unwrap().state, "merged");
+        assert_eq!(s.get(B).unwrap().title, "Draft one", "as it was");
+        assert_eq!(s.failure(), "");
     }
 
     #[test]

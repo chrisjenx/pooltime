@@ -188,8 +188,8 @@ pub enum Command {
     /// plain `ssh <machine>`.
     Ssh(ssh::SshArgs),
     /// Wait for the checks of a pull request, branch or commit on GitHub, without using up the hourly
-    /// limits of your account there. Exit code: 0 none failed, 1 one failed or none started, 8 still
-    /// running when the time was up.
+    /// limits of your account there. Exit code: 0 none failed (or it was merged), 1 one failed, none
+    /// started or it was closed, 8 still running when the time was up.
     Checks(checks::ChecksArgs),
 }
 

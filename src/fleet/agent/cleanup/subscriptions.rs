@@ -8,7 +8,9 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::fleet::claude::pr_status::{ask_gh, failure_reason, parse_url, query, PER_QUERY};
+use crate::fleet::claude::pr_status::{
+    ask_gh, failure_reason, parse_url, query, run_gh_to_end, PER_QUERY,
+};
 
 /// With fewer than this there is room, and none is touched.
 const CROWDED: usize = 50;
@@ -62,18 +64,15 @@ pub fn tidy(gh: &Path) -> Result<usize, String> {
         if !parse_url(&s.resource).is_some_and(|of| over.contains(&of)) {
             continue;
         }
-        // Another machine's agent may have been first.
         let delete = ["event", "subscription", "delete", &s.id];
-        gone += usize::from(ask_gh(gh, &delete, None, |_, err| worked(err)).is_ok());
+        match run_gh_to_end(gh, &delete, None)? {
+            (Some(0), ..) => gone += 1,
+            // Another machine's agent was first.
+            (_, _, err) if err.contains("HTTP 404") => {}
+            (_, out, err) => return Err(failure_reason(&format!("{out}\n{err}"))),
+        }
     }
     Ok(gone)
-}
-
-fn worked(err: &str) -> Result<(), String> {
-    match err.contains("HTTP ") || err.contains("error") {
-        true => Err(failure_reason(err)),
-        false => Ok(()),
-    }
 }
 
 #[cfg(test)]

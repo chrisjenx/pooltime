@@ -5353,11 +5353,11 @@ pooltime spends little of them:
 - **The agents' own lookups** (each session's pull requests, every other minute, and merged branches for the
   [cleanup](#safe-worktree-auto-clean)) read REST with "only if it changed"; GitHub doesn't count an answer of "not modified".
 - **Waiting for checks:** `pooltime checks <PR URL>` (or `OWNER/REPO@REF`, for a branch, tag or commit) looks every 30 seconds in
-  the same way, and asks `gh pr checks` once something failed or all are done. It prints that answer, and exits with 0 (none failed), 1
-  (one failed, none started within 10 minutes, or GitHub gave no answer) or 8 (still running after `--timeout` minutes, 300 by
+  the same way, and asks `gh pr checks` once something failed or all are done. It prints that answer, and exits with 0 (none failed, or the pull request was merged), 1
+  (one failed, none started within 10 minutes, the pull request was closed, or GitHub gave no answer) or 8 (still running after `--timeout` minutes, 300 by
   default). The fleet rule tells every session to wait with it.
 - **Event subscriptions:** `gh event listen` leaves its own behind for a day. While 50 or more are taken, the agents delete those
-  of pull requests that are merged or closed, every half hour (not with `[cleanup] gh = false`, nor with the cleanup off).
+  of pull requests that are merged or closed, also one that is still listened to, every half hour (not with `[cleanup] gh = false`, nor with the cleanup off).
 
 GitHub answers from two counters per limit, each with its own reset time, and may refuse when one is full. `gh api rate_limit` can
 show the other one: go by the `x-ratelimit-used` header of a real request (`gh api -i …`).

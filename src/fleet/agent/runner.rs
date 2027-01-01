@@ -62,9 +62,9 @@ static RESULT_SENDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 /// Worktree state (git status per worktree) refresh; new worktrees are sized on discovery.
 const WORKTREE_SCAN_EVERY: Duration = Duration::from_secs(120);
 /// Full re-measure of every worktree's size (a disk walk).
+const SIZE_EVERY: Duration = Duration::from_secs(30 * 60);
 /// How often event subscriptions on GitHub that nobody needs are looked for.
 const SUBSCRIPTIONS_EVERY: Duration = Duration::from_secs(30 * 60);
-const SIZE_EVERY: Duration = Duration::from_secs(30 * 60);
 /// What else takes the disk's space is measured this often (a long walk).
 const DISK_USE_EVERY: Duration = Duration::from_secs(3 * 3600);
 /// First automatic cleanup after the agent starts, so restarts don't postpone it forever.
@@ -3355,16 +3355,15 @@ async fn resource_loop(
             let _ = tokio::task::spawn_blocking(cleanup::temp::recover_left).await;
         }
         if cfg.cleanup.enabled && gh.is_some() && Instant::now() >= next_subscriptions {
-            let tidied =
-                tokio::task::spawn_blocking(|| cleanup::subscriptions::tidy(Path::new("gh")));
-            match tidied.await {
-                Ok(Ok(n)) if n > 0 => {
+            // Up to a hundred calls: on a thread of its own, which nothing waits for.
+            std::thread::spawn(|| match cleanup::subscriptions::tidy(Path::new("gh")) {
+                Ok(0) => {}
+                Ok(n) => {
                     tracing::info!("cleanup: {n} event subscriptions of closed pull requests")
                 }
                 // Not every account has them.
-                Ok(Err(why)) => tracing::debug!("event subscriptions: {why}"),
-                _ => {}
-            }
+                Err(why) => tracing::debug!("event subscriptions: {why}"),
+            });
             next_subscriptions = Instant::now() + SUBSCRIPTIONS_EVERY;
         }
         if cfg.cleanup.enabled && Instant::now() >= next_clean {

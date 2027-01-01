@@ -59,8 +59,13 @@ pub const MAX_CALLS_PER_PASS: usize = 20;
 /// Answers by (repo, branch), with when they were asked.
 type Cache = HashMap<(PathBuf, String), (Instant, Option<Vec<MergedPr>>)>;
 
-/// The project on GitHub of a checkout with no remote but `origin`.
+/// The project on GitHub of a checkout with no remote but `origin`, unless `gh repo set-default` named
+/// another.
 fn only_remote(repo: &Path) -> Option<String> {
+    let chosen = ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"];
+    if crate::fleet::git::git_out(repo, &chosen).is_some_and(|o| !o.trim().is_empty()) {
+        return None;
+    }
     let remotes = crate::fleet::git::git_out(repo, &["remote"])?;
     (remotes.trim() == "origin").then(|| crate::fleet::claude::prs::origin_repo(repo.to_str()?))?
 }
@@ -95,23 +100,15 @@ impl Gh {
 
     /// By a read that is free while nothing changed.
     fn read(&self, project: &str, branch: &str) -> Option<Vec<MergedPr>> {
-        let (owner, _) = project.split_once('/')?;
-        let path = format!(
-            "repos/{project}/pulls?head={owner}:{}&state=closed&per_page=30",
-            crate::fleet::claude::prs::query_value(branch)
-        );
-        let keep = |v: &serde_json::Value| {
-            let all = v.as_array().into_iter().flatten().map(gh_rest::pull);
-            all.filter(|p| p["state"] == "merged").collect()
-        };
-        let merged = gh_rest::get(&self.program, &path, None, keep).ok()?;
+        let closed = gh_rest::of_branch(&self.program, project, branch, "closed", 30, None).ok()?;
         let one = |p: &serde_json::Value| {
             Some(MergedPr {
                 number: p["number"].as_u64()?,
                 head_oid: p["head"].as_str()?.to_owned(),
             })
         };
-        Some(merged.as_array()?.iter().filter_map(one).collect())
+        let merged = closed.as_array()?.iter().filter(|p| p["state"] == "merged");
+        Some(merged.filter_map(one).collect())
     }
 
     /// By `gh pr list`, which finds out whose project a fork's pull requests go to.
@@ -286,10 +283,14 @@ pub(crate) mod tests {
         let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
         let calls: Vec<_> = calls.lines().collect();
         assert_eq!(
-            calls[0],
-            "api -i repos/acme/app/pulls?head=acme:feat/x&state=closed&per_page=30"
+            calls[1],
+            "api -i repos/acme/app/pulls?head=Now%3Afeat/x&state=closed&per_page=30"
         );
-        assert!(calls[1].contains("If-None-Match"), "{}", calls[1]);
+        assert!(calls[2].contains("If-None-Match"), "{}", calls[2]);
+        git(&["config", "remote.origin.gh-resolved", "other/app"]);
+        assert_eq!(only_remote(tmp.path()), None, "another was chosen");
+        git(&["config", "--unset", "remote.origin.gh-resolved"]);
+        assert_eq!(only_remote(tmp.path()).as_deref(), Some("acme/app"));
         // A fork's pull requests are in the other project.
         git(&["remote", "add", "upstream", "git@github.com:other/app.git"]);
         assert_eq!(only_remote(tmp.path()), None);

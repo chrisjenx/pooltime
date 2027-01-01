@@ -117,23 +117,15 @@ fn gh_branch_prs(repo: &str, branch: &str, signin: Option<&Secret>) -> Option<Ve
 }
 
 /// The newest 5 pull requests of `repo` from its own `branch`, by a read that is free while they stay as
-/// they are ([`super::gh_rest`]): every session's branch is asked about every other minute.
+/// they are ([`super::gh_rest`]): every session's branch is asked about every other minute. One from a
+/// fork's branch is found only by its link in the transcript.
 fn branch_prs_by(
     gh: &Path,
     repo: &str,
     branch: &str,
     signin: Option<&Secret>,
 ) -> Option<Vec<BranchPr>> {
-    let (owner, _) = repo.split_once('/')?;
-    let path = format!(
-        "repos/{repo}/pulls?head={owner}:{}&state=all&per_page=5",
-        query_value(branch)
-    );
-    let rows = super::gh_rest::get(gh, &path, signin, |v| {
-        let rows = v.as_array().into_iter().flatten();
-        rows.map(super::gh_rest::pull).collect()
-    })
-    .ok()?;
+    let rows = super::gh_rest::of_branch(gh, repo, branch, "all", 5, signin).ok()?;
     Some(
         (rows.as_array()?.iter())
             .filter_map(|r| {
@@ -146,23 +138,6 @@ fn branch_prs_by(
             })
             .collect(),
     )
-}
-
-/// `text` as a value in an address.
-pub(crate) fn query_value(text: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
-                out.push(b as char)
-            }
-            _ => {
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
-    out
 }
 
 #[derive(Debug, Default)]
@@ -1286,23 +1261,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("good"), "made-up-1").unwrap();
         let list = format!(
-            "HTTP/2.0 200 OK\n\n[{{\"number\":22,\"html_url\":\"{B}\",\"title\":\"Ship\",\
-             \"state\":\"open\",\"draft\":true}}]"
+            r#"[{{"number":22,"html_url":"{B}","title":"Ship","state":"open","draft":true}}]"#
         );
-        let gh = gh_without_signin(dir.path(), &list);
+        for (file, body) in [
+            ("list", list.as_str()),
+            ("project", r#"{"owner":{"login":"a"}}"#),
+        ] {
+            std::fs::write(dir.path().join(file), format!("HTTP/2.0 200 OK\n\n{body}")).unwrap();
+        }
+        let d = dir.path().display();
+        let answer = format!(
+            r#"'"$(case "$*" in (*pulls*) cat '{d}/list';; (*) cat '{d}/project';; esac)"'"#
+        );
+        let gh = gh_without_signin(dir.path(), &answer);
         let find = |t: Option<&str>| branch_prs_by(&gh, "a/b", "fix", t.map(Secret::new).as_ref());
         assert_eq!(find(None), None);
         assert_eq!(find(Some("made-up-0")), None);
         assert_eq!(find(Some("made-up-1")).unwrap()[0].state, "DRAFT");
         assert_eq!(
             signed_in_as(dir.path()),
-            ["none", "none", "refused", "none", "given"]
+            ["none", "none", "refused", "none", "given", "none", "given"]
         );
         let asked = calls(dir.path());
         assert!(!asked.join(" ").contains("made-up"));
         assert_eq!(
-            asked[0],
-            "api -i repos/a/b/pulls?head=a:fix&state=all&per_page=5"
+            asked.last().unwrap(),
+            "api -i repos/a/b/pulls?head=a%3Afix&state=all&per_page=5"
         );
         // A failure is asked again at once when another sign-in is there, else after a while.
         let failed = BranchScan {
@@ -1342,8 +1326,8 @@ mod tests {
             "the same from what it had"
         );
         let c = calls(dir.path());
-        assert!(c[0].contains("head=a:feat/x%231%26y&"), "{}", c[0]);
-        assert!(c[1].contains("If-None-Match"), "{}", c[1]);
+        assert!(c[1].contains("head=Now%3Afeat/x%231%26y&"), "{}", c[1]);
+        assert!(c[2].contains("If-None-Match"), "{}", c[2]);
     }
 
     #[test]

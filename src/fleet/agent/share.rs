@@ -125,10 +125,11 @@ no other session uses it. Give every wait and poll loop a time limit.
 ```
 pooltime checks <PR URL>            # with no pull request (main, a deploy): OWNER/REPO@main
 ```
-Exit 0: none failed (look for cancelled ones); 8: still pending; 1: read the output: one failed,
-none started (a merge conflict?), or GitHub gave no answer. For reviews, merges and pushes:
+Exit 0: none failed (look for cancelled ones), or it was merged; 8: still pending; 1: read the output:
+one failed, none started (a merge conflict?), it was closed, or GitHub gave no answer. For reviews, merges and pushes:
 `gh event listen` (its `--help` lists them). The account has 100 subscriptions for all sessions, and
-yours stays when the wait ends: delete it then (`gh event subscription list`, `delete <id>`).
+yours stays when the wait ends: delete it then (`gh event subscription list`, `delete <id>`). Those of closed pull requests may go
+while in use.
 
 **Other machines.** `pooltime ssh <machine> -- <cmd>`, or `ssh`/`scp`/`rsync` to
 `<machine>.pooltime`, reach any fleet machine that is up and takes shells, the laptop too, through
@@ -1178,7 +1179,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "bcc6757c6e469206aad7fcefb181e32d703008fdb0ec6764660bced003a67398"
+            "7d475fa98bed0fbd5439d2fb36774a938ceaa901f55b29e8caa9692fa0482618"
         );
     }
 

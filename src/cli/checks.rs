@@ -11,6 +11,7 @@ use clap::Args;
 use serde_json::{json, Value};
 
 use crate::fleet::claude::gh_rest;
+use crate::fleet::claude::pr_status::{run_gh_to_end, NOT_SEEN, NOT_SIGNED_IN, NO_GH};
 use crate::fleet::proto::valid_github_project;
 
 /// Between two looks.
@@ -19,6 +20,8 @@ const EVERY: Duration = Duration::from_secs(30);
 const AFTER_A_FAILURE: Duration = Duration::from_secs(120);
 /// So many such looks in a row end the wait.
 const MOST_FAILURES: u32 = 10;
+/// The same where GitHub says there is no such thing: what was just pushed may take a moment.
+const MOST_UNKNOWN: u32 = 4;
 /// Before `gh pr checks` is asked again about the same checks.
 const ASK_AGAIN: Duration = Duration::from_secs(10 * 60);
 /// How long checks may take to show up.
@@ -80,7 +83,8 @@ struct Check {
 enum Look {
     /// The pull request was merged or closed.
     Over(String),
-    Checks(Vec<Check>),
+    /// Of this commit, or what the branch has now.
+    Checks(String, Vec<Check>),
 }
 
 fn bucket(status: &str, conclusion: &str) -> &'static str {
@@ -151,7 +155,7 @@ fn look(gh: &Path, what: &What) -> Result<Look, String> {
             }
         }
     };
-    checks(gh, repo, &commit).map(Look::Checks)
+    checks(gh, repo, &commit).map(|all| Look::Checks(commit, all))
 }
 
 fn table(checks: &[Check]) -> String {
@@ -169,19 +173,10 @@ fn said_by_gh(gh: &Path, what: &What) -> Option<(String, i32)> {
         return None;
     };
     let url = format!("https://github.com/{repo}/pull/{number}");
-    let mut cmd = std::process::Command::new(gh);
-    cmd.args(["pr", "checks", &url]).env("NO_COLOR", "1");
-    let out = crate::util::spawn_retrying(
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null()),
-    )
-    .ok()?
-    .wait_with_output()
-    .ok()?;
-    let said = String::from_utf8_lossy(&out.stdout).trim_end().to_owned();
+    let (code, out, _) = run_gh_to_end(gh, &["pr", "checks", &url], None).ok()?;
+    let said = out.trim_end().to_owned();
     // Without a table it is an error, which has the same exit code as a check that failed.
-    (!said.is_empty()).then(|| Some((said, out.status.code()?)))?
+    (!said.is_empty()).then_some((said, code?))
 }
 
 /// The wait's end: what to print, and the exit code.
@@ -203,20 +198,31 @@ impl Waiter {
         let mut before: Option<Vec<Check>> = None;
         // What `gh pr checks` didn't take for the end, and when it said so.
         let mut not_yet: Option<(Vec<Check>, Duration)> = None;
+        // The commit without checks, and since when.
+        let mut none_yet: Option<(String, Duration)> = None;
         loop {
             let began = Instant::now();
             let mut pause = EVERY;
             match look(&self.gh, &self.what) {
                 Err(why) => {
                     failures += 1;
-                    let for_good = matches!(why.as_str(), "gh not signed in" | "gh not installed");
-                    if for_good || failures >= MOST_FAILURES {
-                        return (format!("GitHub can't be asked: {why}"), FAILED);
+                    let most = match why.as_str() {
+                        NOT_SIGNED_IN | NO_GH => 1,
+                        NOT_SEEN | gh_rest::NO_COMMIT => MOST_UNKNOWN,
+                        _ => {
+                            pause = AFTER_A_FAILURE;
+                            MOST_FAILURES
+                        }
+                    };
+                    if failures >= most {
+                        return (format!("The checks can't be read: {why}"), FAILED);
                     }
-                    pause = AFTER_A_FAILURE;
                 }
-                Ok(Look::Over(state)) => return (format!("The pull request is {state}."), PASSED),
-                Ok(Look::Checks(now)) => {
+                Ok(Look::Over(state)) => {
+                    let code = if state == "merged" { PASSED } else { FAILED };
+                    return (format!("The pull request is {state}."), code);
+                }
+                Ok(Look::Checks(commit, now)) => {
                     failures = 0;
                     let any = |b: &str| now.iter().any(|c| c.bucket == b);
                     // Done on two looks in a row: one workflow may start another.
@@ -233,10 +239,17 @@ impl Waiter {
                             }
                         }
                     }
-                    if now.is_empty() && waited >= TO_START {
-                        let why = "No checks have started. A merge conflict?".to_owned();
-                        return (why, FAILED);
-                    }
+                    none_yet = match none_yet {
+                        _ if !now.is_empty() => None,
+                        Some((of, since)) if of == commit => {
+                            if waited >= since + TO_START {
+                                let why = "No checks have started. A merge conflict?";
+                                return (why.into(), FAILED);
+                            }
+                            Some((of, since))
+                        }
+                        _ => Some((commit, waited)),
+                    };
                     before = Some(now);
                 }
             }
@@ -244,8 +257,8 @@ impl Waiter {
                 let so_far = before.map(|b| table(&b)).unwrap_or_default();
                 return (so_far, PENDING);
             }
-            (self.sleep)(pause);
             waited += pause + began.elapsed();
+            (self.sleep)(pause);
         }
     }
 }
@@ -272,6 +285,14 @@ pub fn run(args: ChecksArgs) -> anyhow::Result<i32> {
 mod tests {
     use super::*;
     use crate::fleet::claude::pr_status::tests::{calls, fake_gh};
+
+    thread_local! {
+        static SLEPT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    }
+
+    fn slept() -> u64 {
+        SLEPT.with(|s| s.get().as_secs())
+    }
 
     const PR: &str = "https://github.com/acme/app/pull/7";
 
@@ -327,8 +348,9 @@ esac"#,
             gh: fake_gh(d, &body),
             what: What::parse(what).unwrap(),
             timeout: Duration::from_secs(3600),
-            sleep: |_| {},
+            sleep: |d| SLEPT.with(|s| s.set(s.get() + d)),
         };
+        SLEPT.with(|s| s.set(Duration::ZERO));
         (waiter.run(), calls(d))
     }
 
@@ -370,6 +392,7 @@ esac"#,
         ];
         let ((_, code), calls) = wait(PR, "open", &looks, "a\\tpending", PENDING);
         assert_eq!(code, PENDING, "the time is up");
+        assert!((3300..=3600).contains(&slept()), "{} s", slept());
         // Not at each of the 120 looks of an hour.
         assert!((2..=8).contains(&asked_gh(&calls)), "{}", asked_gh(&calls));
     }
@@ -388,11 +411,12 @@ esac"#,
         let ((said, code), _) = wait(PR, "closed", &[runs(&[])], "", 1);
         assert_eq!(
             (said.as_str(), code),
-            ("The pull request is closed.", PASSED)
+            ("The pull request is closed.", FAILED)
         );
         let ((said, code), _) = wait(PR, "open", &[runs(&[])], "", 1);
         assert_eq!(code, FAILED);
         assert!(said.starts_with("No checks have started"));
+        assert!((500..=600).contains(&slept()), "{} s", slept());
         let waiter = Waiter {
             gh: "/nonexistent/gh".into(),
             what: What::parse(PR).unwrap(),
@@ -400,6 +424,32 @@ esac"#,
             sleep: |_| {},
         };
         assert_eq!(waiter.run().1, FAILED);
+    }
+
+    #[test]
+    fn a_new_commit_has_its_own_time_to_start() {
+        // Half an hour of checks, then a push whose checks take a moment to show up.
+        let mut looks = vec![runs(&[("a", "queued", "")]); 60];
+        looks.extend(vec![runs(&[]); 3]);
+        looks.push(runs(&[("a", "completed", "success")]));
+        let ((_, code), _) = wait("acme/app@main", "", &looks, "", 1);
+        assert_eq!(code, PASSED);
+    }
+
+    #[test]
+    fn what_github_does_not_know_is_said_soon() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = r"printf 'HTTP/2.0 422 Unprocessable Entity\r\n\r\n{}'; exit 1";
+        let waiter = Waiter {
+            gh: fake_gh(dir.path(), gone),
+            what: What::parse("acme/app@no-such").unwrap(),
+            timeout: Duration::from_secs(3600),
+            sleep: |_| {},
+        };
+        let (said, code) = waiter.run();
+        assert_eq!(code, FAILED);
+        assert!(said.ends_with(gh_rest::NO_COMMIT), "{said}");
+        assert_eq!(calls(dir.path()).len(), MOST_UNKNOWN as usize);
     }
 
     #[test]
