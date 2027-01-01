@@ -15,6 +15,7 @@ mod drawn;
 mod jump;
 mod leaves;
 mod levels;
+mod links;
 mod press;
 mod scripts;
 pub(in crate::fleet::view) mod setup;

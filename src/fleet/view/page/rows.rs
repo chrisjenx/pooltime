@@ -28,6 +28,7 @@ use super::super::model::{age, plain, wrap};
 use super::super::news::cut;
 use super::super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
 use super::data::{self, Read};
+use super::links::{self, Files};
 use super::{asked::Reading, message, need, Fold, Held, HeldState, Key, Need, Page, Shut, Spot};
 use crate::fleet::list::closing::Closing;
 use crate::fleet::list::levels::Area;
@@ -177,6 +178,9 @@ pub struct Builder<'a> {
     part: Part,
     group: usize,
     out: Vec<Row>,
+    /// The session whose files the text being built names, and the addresses of its links.
+    files: Option<String>,
+    urls: Vec<String>,
     /// The open prompt, once it is among them.
     prompt: Option<Drawn>,
     /// How each request stands, and in which group its row is.
@@ -206,6 +210,8 @@ impl<'a> Builder<'a> {
             part: Part::Needs,
             group: 0,
             out: Vec::new(),
+            files: None,
+            urls: Vec::new(),
             prompt: None,
             states: data::states(app, read, at),
             groups: Vec::new(),
@@ -218,21 +224,39 @@ impl<'a> Builder<'a> {
         self.all_counts()
     }
 
-    /// The lines, and the open prompt as it is in them.
-    pub fn build(mut self) -> (Vec<Row>, Option<Drawn>) {
+    /// The lines, the open prompt as it is in them, and the addresses of their links.
+    pub fn build(mut self) -> (Vec<Row>, Option<Drawn>, Vec<String>) {
         if let Some(find) = &self.page.find {
             self.found_by(&find.text.trim().to_lowercase());
-            return (self.out, None);
+            return (self.out, None, self.urls);
         }
         if self.page.behind.is_some() {
             self.itself();
-            return (self.out, None);
+            return (self.out, None, self.urls);
         }
         self.needs_you();
         self.since();
         self.work();
         self.leads_to_itself();
-        (self.out, self.prompt)
+        (self.out, self.prompt, self.urls)
+    }
+
+    /// The paths that the text being built names.
+    fn files(&mut self) -> Files<'_> {
+        Files {
+            app: self.app,
+            session: self.files.as_deref(),
+            urls: &mut self.urls,
+        }
+    }
+
+    /// `rows` of `source`, the paths in it linked.
+    fn linked(&mut self, rows: Vec<String>, source: &str, style: Style) -> Vec<Vec<Span<'static>>> {
+        let rows = rows.into_iter().map(|l| vec![Span::styled(l, style)]);
+        let mut rows: Vec<_> = rows.collect();
+        let found = self.files().text(source);
+        links::carry(&mut rows, source, &found);
+        rows
     }
 
     fn on(&self, spot: &Spot) -> bool {
@@ -359,8 +383,9 @@ impl<'a> Builder<'a> {
     }
 
     fn text(&mut self, text: &str, indent: usize, style: Style, spot: Option<Spot>) {
-        for l in wrap(text, self.width.saturating_sub(indent + 1)) {
-            let line = vec![Span::raw(" ".repeat(indent)), Span::styled(l, style)];
+        let rows = wrap(text, self.width.saturating_sub(indent + 1));
+        for l in self.linked(rows, text, style) {
+            let line = [vec![Span::raw(" ".repeat(indent))], l].concat();
             self.push(line, spot.clone());
         }
     }
@@ -599,9 +624,15 @@ impl<'a> Builder<'a> {
             of => format!("   question {at} of {of}"),
         };
         let beside = 4 + place.width() + width(&right).max(6);
-        let mut title = wrap(name, self.width.saturating_sub(beside));
+        // Whose files its words name: the session that asks, or the list's assistant.
+        self.files = match r.key.session() {
+            Some(id) => Some(id.to_owned()),
+            None => self.read.whole.about.assistant.clone(),
+        };
+        let title = wrap(name, self.width.saturating_sub(beside));
+        let mut title = self.linked(title, name, bold());
         if title.is_empty() {
-            title.push(String::new());
+            title.push(vec![Span::styled(String::new(), bold())]);
         }
         let rest = match q.is_some() && title.len() > TITLE {
             true => title.split_off(TITLE),
@@ -614,7 +645,7 @@ impl<'a> Builder<'a> {
                 0 => self.sign(&Spot::Nowhere, "?", Style::new().fg(AMBER)),
                 _ => vec![Span::raw("   ")],
             };
-            left.push(Span::styled(t, bold()));
+            left.extend(t);
             let right = if i == 0 { right.clone() } else { Vec::new() };
             let red = Span::styled("   can't be undone", Style::new().fg(RED));
             let fits = width(&left) + red.width() + 2 + width(&right) <= self.width;
@@ -633,6 +664,7 @@ impl<'a> Builder<'a> {
             Some(q) => self.asked_by_list(&r.key, &q, start, rest),
             None => self.asked_by_session(&r.key, &head, start),
         }
+        self.files = None;
         if self.height >= LOW {
             self.gap();
         }
@@ -710,7 +742,18 @@ impl<'a> Builder<'a> {
             };
             // Before a choice there is room for the cursor's sign.
             let indent = if i < choose { 3 } else { 1 };
-            let spans = [vec![Span::raw(" ".repeat(indent))], line.spans.clone()].concat();
+            let mut spans = line.spans.clone();
+            for (_, before, text, cells) in d.call.iter().filter(|c| c.0 == i) {
+                let found = self.files().text(text);
+                let here = found.into_iter().filter_map(|(at, n)| {
+                    let from = at.start.max(cells.start);
+                    let to = at.end.min(cells.end);
+                    let at = |c| before + c - cells.start;
+                    (from < to).then(|| (at(from)..at(to), n))
+                });
+                links::put(&mut spans, &here.collect::<Vec<_>>());
+            }
+            let spans = [vec![Span::raw(" ".repeat(indent))], spans].concat();
             let line = Line::from(spans).style(line.style);
             self.push(line, Some(spot));
         }
@@ -723,15 +766,21 @@ impl<'a> Builder<'a> {
     }
 
     /// All of question `q`, but for its title; `rest` is what of that had no room.
-    fn asked_by_list(&mut self, key: &Key, q: &Question, start: usize, rest: Vec<String>) {
+    fn asked_by_list(
+        &mut self,
+        key: &Key,
+        q: &Question,
+        start: usize,
+        rest: Vec<Vec<Span<'static>>>,
+    ) {
         let head = Spot::Question(key.clone());
         let blank = self.height >= LOW;
         let all = self.page.all.contains(key);
-        let rest = rest.into_iter().map(|l| vec![Span::styled(l, bold())]);
-        let mut detail: Vec<Vec<Span<'static>>> = rest.collect();
+        let mut detail = rest;
         let plan = matches!(key, Key::Need(_, Need::Plan(_)));
         if plan {
-            detail.extend(message::rows(&q.detail, self.width.saturating_sub(4)));
+            let room = self.width.saturating_sub(4);
+            detail.extend(message::rows(&q.detail, room, &mut self.files()));
         }
         for l in q.detail.lines().filter(|_| !plan) {
             match l.trim().is_empty() {
@@ -740,9 +789,14 @@ impl<'a> Builder<'a> {
                 false if key.session().is_some() => {
                     let l = need::visible(l).replace(char::is_control, " ");
                     let rows = wrap(&l, self.width.saturating_sub(4));
-                    detail.extend(rows.into_iter().map(|l| vec![Span::raw(l)]));
+                    detail.extend(self.linked(rows, &l, Style::new()));
                 }
-                false => detail.extend(marked(l, self.width.saturating_sub(4))),
+                false => {
+                    let mut rows = marked(l, self.width.saturating_sub(4));
+                    let found = self.files().text(l);
+                    links::carry(&mut rows, l, &found);
+                    detail.extend(rows);
+                }
             }
         }
 
@@ -752,7 +806,8 @@ impl<'a> Builder<'a> {
             if !detail.is_empty() && !matches!(key, Key::Session(_)) {
                 detail.push(Vec::new());
             }
-            let rows = message::rows(&need::visible(&b.said), self.width.saturating_sub(6));
+            let room = self.width.saturating_sub(6);
+            let rows = message::rows(&need::visible(&b.said), room, &mut self.files());
             let rows = rows.into_iter();
             detail.extend(rows.map(|r| [vec![message::bar()], r].concat()));
         }
@@ -911,18 +966,14 @@ impl<'a> Builder<'a> {
         if !beside {
             self.text(label, 3, white, Some(head.clone()));
         }
-        for (i, l) in wrap(text, self.width.saturating_sub(indent + 1))
-            .into_iter()
-            .enumerate()
-        {
+        let rows = wrap(text, self.width.saturating_sub(indent + 1));
+        for (i, l) in self.linked(rows, text, white).into_iter().enumerate() {
             let lead = match beside && i == 0 {
                 true => format!("   {label}  "),
                 false => " ".repeat(indent),
             };
-            self.push(
-                Line::styled(format!("{lead}{l}"), white),
-                Some(head.clone()),
-            );
+            let line = [vec![Span::styled(lead, white)], l].concat();
+            self.push(Line::from(line).style(white), Some(head.clone()));
         }
     }
 
@@ -1043,6 +1094,7 @@ impl<'a> Builder<'a> {
             };
             let room = self.width.saturating_sub(6 + boxed);
             let label = few(wrap(&o.label, room), room);
+            let label = self.linked(label, &o.label, style);
             for (i, l) in label.iter().enumerate() {
                 let lead = match i {
                     0 => {
@@ -1051,7 +1103,7 @@ impl<'a> Builder<'a> {
                     }
                     _ => vec![Span::raw(" ".repeat(5 + boxed))],
                 };
-                let mut line = [lead, vec![Span::styled(l.clone(), style)]].concat();
+                let mut line = [lead, l.clone()].concat();
                 if q.pick == Some(n) && i + 1 == label.len() {
                     let why = format!("✦ the assistant's pick: {}", plain(&q.why));
                     let fits = width(&line) + 2 + why.width() < self.width;
@@ -1076,8 +1128,9 @@ impl<'a> Builder<'a> {
             let (indent, text) = (7 + boxed, plain(&o.text));
             if !text.is_empty() {
                 let room = self.width.saturating_sub(indent);
-                for l in few(wrap(&text, room), room) {
-                    let line = vec![Span::raw(" ".repeat(indent)), Span::styled(l, grey())];
+                let rows = few(wrap(&text, room), room);
+                for l in self.linked(rows, &text, grey()) {
+                    let line = [vec![Span::raw(" ".repeat(indent))], l].concat();
                     self.push(line, Some(spot.clone()));
                 }
             }

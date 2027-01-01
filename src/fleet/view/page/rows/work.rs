@@ -12,6 +12,7 @@ use super::super::super::app::within;
 use super::super::super::model::{age, plain, summary, wrap};
 use super::super::super::news::cut;
 use super::super::super::ui::{grey, GREEN, RED};
+use super::super::links;
 use super::super::{data, press, Fold, Open, Spot};
 use super::decides::fill;
 use super::{
@@ -514,6 +515,7 @@ impl Builder<'_> {
         let indent = if narrow { INSIDE } else { INSIDE + LABEL };
         let room = self.width.saturating_sub(indent + 1).max(8);
         let mut rows: Vec<Spans> = vec![Vec::new()];
+        let source: String = text.iter().map(|s| s.content.as_ref()).collect();
         for s in text {
             // A piece goes on where the one before it ended, and breaks between words.
             for word in s.content.split_inclusive(' ') {
@@ -540,6 +542,7 @@ impl Builder<'_> {
                 row.push(Span::styled(" ".repeat(blanks), s.style));
             }
         }
+        links::carry(&mut rows, &source, &self.files().text(&source));
         for (i, row) in rows.into_iter().enumerate() {
             let lead = match i {
                 0 if !narrow => format!("{}{label:<LABEL$}", " ".repeat(INSIDE)),
@@ -557,6 +560,9 @@ impl Builder<'_> {
     /// The open request: their words, how far it is, who is on it, and what can be done.
     pub(super) fn opened(&mut self, n: u64) {
         let head = Spot::Request(n);
+        // What is said here names the files of the session on it, else the assistant's.
+        let on = data::on(self.app, self.read, Some(n)).map(|s| s.info.session_id.clone());
+        self.files = on.or_else(|| self.read.whole.about.assistant.clone());
         let l = &self.read.whole;
         let r = &l.requests[&n];
         let s = self.stood(n);
@@ -625,6 +631,7 @@ impl Builder<'_> {
         if self.height >= LOW {
             self.gap();
         }
+        self.files = None;
         self.deeds(n);
         if self.height >= SMALL {
             self.gap();

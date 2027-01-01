@@ -14,6 +14,7 @@ mod data;
 mod draw;
 mod keys;
 mod levels;
+pub(super) mod links;
 mod message;
 mod need;
 mod pictures;

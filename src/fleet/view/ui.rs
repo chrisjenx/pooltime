@@ -1819,6 +1819,7 @@ impl Hit {
     fn of_page(l: &super::page::Layout) -> Hit {
         Hit {
             page: Some(l.spots.clone()),
+            links: l.links.clone(),
             ..Hit::default()
         }
     }
@@ -1829,11 +1830,14 @@ impl Hit {
             let spot = rows.get(usize::from(y)).copied().flatten();
             return spot.map_or(Pointer::Nothing, Pointer::Start);
         }
+        let on = |l: &&Link| y == l.y && x >= l.x && x < l.x + l.text.width() as u16;
         if let Some(rows) = &self.page {
             let spot = rows.get(usize::from(y)).cloned().flatten();
+            if let Some(l) = self.links.iter().find(on) {
+                return Pointer::PageLink(spot, l.url.clone());
+            }
             return spot.map_or(Pointer::Nothing, Pointer::Page);
         }
-        let on = |l: &&Link| y == l.y && x >= l.x && x < l.x + l.text.width() as u16;
         if let Some(l) = self.links.iter().find(on) {
             return Pointer::Link(l.url.clone());
         }
@@ -1850,6 +1854,11 @@ impl Hit {
             Some(Some(id)) => Pointer::Row(id.clone()),
             _ => Pointer::Nothing,
         }
+    }
+
+    /// Whether the frame is an assistant's page.
+    pub fn on_page(&self) -> bool {
+        self.page.is_some()
     }
 
     /// How many list rows show, for page keys.

@@ -16,7 +16,7 @@ use super::super::input::Input;
 use super::super::ui::{grey, AMBER, LAVENDER, RED};
 use super::keys::Typing;
 use super::rows::{self, Builder, Part, Row, NARROW, SMALL, WIDE};
-use super::{data, levels, Key, Page, Spot, SAID_FOR};
+use super::{data, levels, links, Key, Page, Spot, SAID_FOR};
 
 /// The most rows of the field.
 const FIELD: usize = 6;
@@ -27,6 +27,8 @@ pub struct Layout {
     pub(super) cursor: Option<(usize, usize)>,
     /// What each row of the window is.
     pub spots: Vec<Option<Spot>>,
+    /// The paths in sight that are links ([`links`]).
+    pub links: Vec<super::super::ui::Link>,
     pub(super) shown: (usize, usize),
     pub(super) rows: Vec<Row>,
     /// Rows under those that never scroll away.
@@ -65,16 +67,16 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     let tray = rows::tray(app, page, width, at);
     let foot = field.len() + rules + bottom.len() + failed.len() + usize::from(tray.is_some());
     let room = height.saturating_sub(2 + foot);
-    let (head, rows, prompt) = match &page.read {
+    let (head, rows, prompt, urls) = match &page.read {
         Some(read) => {
             let mut b = Builder::new(app, page, read, (width, room, height), now, at);
             let head = rows::head(page, read, b.counts(), width);
-            let (rows, prompt) = b.build();
-            (head, rows, prompt)
+            let (rows, prompt, urls) = b.build();
+            (head, rows, prompt, urls)
         }
         None => {
             let head = Line::styled("assistant", grey());
-            (head, loading(page), None)
+            (head, loading(page), None, Vec::new())
         }
     };
     let top = scroll(page, &rows, room);
@@ -113,7 +115,9 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     }
     lines.extend(bottom);
     spots.resize(height, None);
+    let links = links::take(&mut lines, &urls, width);
     Some(Layout {
+        links,
         lines,
         cursor,
         spots,
@@ -177,6 +181,7 @@ fn read_script(
         None => super::script::reader_foot(r, width),
     });
     Layout {
+        links: Vec::new(),
         lines,
         cursor: None,
         spots: vec![None; height],
