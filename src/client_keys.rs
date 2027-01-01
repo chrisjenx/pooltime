@@ -1,5 +1,5 @@
-//! Client keys: named keys that buy inference and nothing else, for Claude Code outside the
-//! fleet (in a CI job, say). `pooltime keys` and the dashboard's Keys view add and remove them.
+//! Client keys: named keys that buy inference and nothing else, for programs outside the fleet
+//! (a CI job, a script). `pooltime keys` and the dashboard's Keys view add and remove them.
 //!
 //! `client-keys.json` in the pooltime home (0600, written atomically) holds each key's name, its
 //! SHA-256 and when it was made; the key itself is answered once, when it is made. The file is read
