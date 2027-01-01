@@ -127,6 +127,7 @@ fn machine(name: &str, online: bool, repos: &[&str], profiles: &[&str]) -> Machi
                 claude_version: None,
                 commands: Vec::new(),
                 default_model: None,
+                takes_messages: None,
             })
             .collect(),
     }

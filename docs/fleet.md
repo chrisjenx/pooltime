@@ -1004,8 +1004,9 @@ deploy, a server, a tunnel, a timer or another session is a no.
   or Downloads.
 - **Logs** say only that a check ran and what came of it. The answers are kept in `~/.pooltime/fleet/shell-waits.json`,
   without the commands.
-- **When the shell ends**, a flag of its that showed stays up to 2 minutes, and pushes nothing. The same command
-  started again in that time is the same wait: no second check, no second push, and no flag if you dismissed it.
+- **When the shell ends**, a flag of its that showed goes with the turn that follows, or 15 seconds later where none does.
+  While the session works, or a subagent, another shell or a wake-up of its could start the command again, it stays up to 2 minutes, and
+  pushes nothing. The same command started again within 2 minutes is the same wait: no second check, no second push, and no flag if you dismissed it.
 
 **API:** each session in the snapshot has `needs_you`: `{what, blocked, source, shell_id, since}`, with `source`
 `agent` or `shell` and `since` in Unix milliseconds. `POST /fleet/v1/sessions/{id}/needs-you` with
@@ -3943,12 +3944,16 @@ What holds for all news:
   pooltime's; what came up meanwhile it hears once it goes on. What its machine had fetched when you paused it may
   still arrive: then its tools refuse all but reading.
 - **One that was stopped stays stopped** (`claude stop`, `ctrl+x`), also while its list is `on`. If news waits for it for
-  10 minutes, its row says so, once.
+  10 minutes, its row says so, once, until it runs again.
+- **One that doesn't react** is no secret: after four notices in a row without a call of any of its `fleet_` or `list_` tools, and
+  15 minutes for the last, its row says so. The next call of one takes that back within seconds. A turn alone is no sign, as each notice starts one.
 - **No loop.** What it does itself is no news. The next notice waits until it has looked at its list, or 15 minutes. What stays
   as it is is told again after 4, 8 and 16 hours, then daily; a session that is done again and again ever more seldom.
   At most 6 notices an hour and 40 a day, and 30 an hour with something you said.
-- **If it can't be told**, that is tried three times, then hourly, and its row says once what is wrong. Once it is up again
-  or looks at its list, news goes to it at once. While its machine is away the news waits.
+- **If it can't be told**, that is tried three times, then hourly, and its row says once what is wrong, until that is over: it has been
+  up again for a minute, its profile takes messages, it is on a machine that does, or it reacted to a notice. Once it is up again or looks
+  at its list, news goes to it at once; where it only calls other tools, it is tried again after 15 minutes instead of an hour.
+  While its machine is away the news waits. Nothing of this stays on a session that is no assistant any more.
 - **Macs only**, as [messages between sessions](#sessions-talking-across-machines) are: an assistant on a Linux machine can't be told anything, and
   its row says so.
 

@@ -228,6 +228,7 @@ fn snapshot() -> Snapshot {
                 claude_version: Some("2.1.0".into()),
                 commands: vec![command("standup", "command", "Summarize yesterday", None)],
                 default_model: Some("opus".into()),
+                takes_messages: None,
             },
             ProfileInfo {
                 id: "claude-work".into(),
@@ -238,6 +239,7 @@ fn snapshot() -> Snapshot {
                 claude_version: Some("2.1.0".into()),
                 commands: Vec::new(),
                 default_model: None,
+                takes_messages: None,
             },
         ],
         capacity: Some(6),
