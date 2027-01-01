@@ -408,7 +408,16 @@ impl Page_ {
         self.screen();
     }
 
+    /// A frame, as the view's loop draws it.
     fn buffer(&mut self) -> Buffer {
+        let b = self.drawn();
+        match self.app.land(self.now) {
+            true => self.drawn(),
+            false => b,
+        }
+    }
+
+    fn drawn(&mut self) -> Buffer {
         let mut term = Terminal::new(TestBackend::new(self.size.0, self.size.1)).unwrap();
         term.draw(|f| {
             render(f, &self.app, self.now, NOW);

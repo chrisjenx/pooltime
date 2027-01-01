@@ -207,6 +207,28 @@ pub enum Spot {
     Turn,
 }
 
+impl Spot {
+    /// Whether it is the row of something, on which `enter` only opens, folds or leads on.
+    fn is_row(&self) -> bool {
+        use Spot::*;
+        matches!(
+            self,
+            Question(_)
+                | Request(_)
+                | Fold(_)
+                | Decision(_)
+                | Message(_)
+                | Session(_)
+                | Assistant
+                | Area(_)
+                | Rule(_)
+                | Way(_)
+                | Steps
+                | Turn
+        )
+    }
+}
+
 /// The one thing that is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Open {
@@ -227,6 +249,7 @@ struct Behind {
     open: Option<Open>,
     at: Spot,
     top: usize,
+    trail: Vec<Spot>,
 }
 
 /// An answer that the assistant doesn't have yet.
@@ -438,6 +461,10 @@ struct Page {
     copied: Option<(Key, String)>,
     note: Option<(String, Instant)>,
     esc: Option<Instant>,
+    /// They closed the request that the cursor is on: it goes to what stands for that ([`App::land`]).
+    follow: bool,
+    /// The rows around the cursor as finding began.
+    found_trail: Vec<Spot>,
     /// They had this page open before.
     was_here: bool,
     /// When they last did something here.
@@ -478,6 +505,9 @@ struct View {
     spots: RefCell<Vec<(Spot, bool)>>,
     /// Which of them the cursor was on last.
     index: Cell<usize>,
+    /// The rows after that one then, and the ones before it, the nearest first: where the cursor goes when its
+    /// own row is gone.
+    trail: RefCell<Vec<Spot>>,
     /// The sorted messages that were in view.
     seen: RefCell<BTreeSet<u64>>,
     /// Which rows of the open change were in view, of how many at which width, and whether all were.
@@ -527,6 +557,8 @@ impl Page {
             copied: None,
             note: None,
             esc: None,
+            follow: false,
+            found_trail: Vec::new(),
             was_here: false,
             keyed: None,
             dropping: None,
@@ -929,8 +961,15 @@ impl App {
                     p.open_itself();
                 }
                 p.is_set(now);
-                // The request under the cursor may stand with its question now, or be over.
-                self.land(false, now);
+                // What was asked about one that is over by now isn't asked any more.
+                let over = |n: u64| {
+                    let all = p.read.as_ref().map(|r| &r.whole.requests);
+                    all.and_then(|a| a.get(&n))
+                        .is_none_or(|r| r.closed_at.is_some())
+                };
+                if let Some(n) = p.dropping.filter(|n| over(*n)) {
+                    (p.dropping, p.at) = (None, Spot::Request(n));
+                }
             }
         }
     }

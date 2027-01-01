@@ -235,31 +235,144 @@ fn in_a_small_window_the_rule_names_what_is_out_of_sight_and_never_nothing() {
     p.has("The assistant ──");
 }
 
-/// The row under the cursor goes: it is on another at the same height, never on none.
+/// The cursor is on something that the screen shows.
+fn on_a_row(p: &mut Page_) -> Spot {
+    let screen = p.screen();
+    let at = p.page().at.clone();
+    let spots = p.page().view.spots.borrow();
+    assert!(spots.iter().any(|(s, _)| *s == at), "{at:?}\n{screen}");
+    drop(spots);
+    at
+}
+
+/// Request 2 begins to ask, or is over.
+fn goes(l: &mut Value, over: bool) {
+    if over {
+        l["requests"]["R2"]["closed_at"] = json!(NOW);
+        stands(l, &[(2, json!({"state": "closed"}))]);
+    } else {
+        l["questions"]["Q50"] = question("Which dark?", 0, &["Yes", "No"]);
+        l["questions"]["Q50"]["request"] = json!(2);
+        stands(l, &[(2, json!({"state": "answer", "asks": ["Q50"]}))]);
+    }
+}
+
+/// The row under the cursor goes: it is on the next one, also where a question or another is open.
 #[test]
-fn a_request_that_goes_from_under_the_cursor_leaves_it_on_a_row() {
+fn a_request_that_goes_from_under_the_cursor_leaves_it_on_the_next_row() {
     for over in [false, true] {
+        for open_too in ["", "question", "request"] {
+            let mut l = few();
+            if open_too == "question" {
+                l["questions"]["Q49"] = question("What now?", HOUR, &["Yes", "No"]);
+            }
+            let mut p = open(&l, less(&[]).1, (120, 60));
+            if open_too == "request" {
+                at(&mut p, Spot::Request(1));
+                p.key(KeyCode::Enter);
+            }
+            at(&mut p, Spot::Request(2));
+            let was = p.page().open.clone();
+            assert_eq!(was.is_some(), !open_too.is_empty());
+            goes(&mut l, over);
+            again(&mut p, &mut l, 6);
+            assert_eq!(on_a_row(&mut p), Spot::Request(3), "{over} {open_too}");
+            assert_eq!(p.page().open, was);
+        }
+    }
+}
+
+/// Above the requests stands a yes that can be taken back: an `enter` is not to do that.
+#[test]
+fn the_cursor_never_goes_to_what_acts_by_itself() {
+    let mut l = few();
+    l["requests"].as_object_mut().unwrap().remove("R1");
+    l["requests"].as_object_mut().unwrap().remove("R3");
+    l["changes"] = json!({"C1": change()});
+    let mut p = open(&l, less(&[]).1, (120, 60));
+    at(&mut p, Spot::Question(Key::Change(1)));
+    p.key(KeyCode::Enter);
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    let back = |p: &Page_| {
+        p.page()
+            .view
+            .spots
+            .borrow()
+            .iter()
+            .any(|(s, _)| *s == Spot::Back(1))
+    };
+    p.screen();
+    assert!(back(&p));
+    at(&mut p, Spot::Request(2));
+    goes(&mut l, true);
+    l["about"]["left_at"] = json!(NOW);
+    again(&mut p, &mut l, 6);
+    assert!(on_a_row(&mut p).is_row() && back(&p), "{:?}", p.page().at);
+    p.key(KeyCode::Up);
+    assert!(!p.app.lists.held.is_empty());
+}
+
+/// It went while they looked at something else.
+#[test]
+fn back_from_the_own_page_or_from_finding_the_cursor_is_on_a_row() {
+    for way in ['x', 'f'] {
         let mut l = few();
         let mut p = open(&l, less(&[]).1, (120, 60));
-        at(&mut p, Spot::Request(1));
-        p.key(KeyCode::Down);
-        assert_eq!(p.page().at, Spot::Request(2));
-        if over {
-            l["requests"]["R2"]["closed_at"] = json!(NOW);
-            stands(&mut l, &[(2, json!({"state": "closed"}))]);
-        } else {
-            l["questions"]["Q50"] = question("Which dark?", 0, &["Yes", "No"]);
-            l["questions"]["Q50"]["request"] = json!(2);
-            stands(&mut l, &[(2, json!({"state": "answer", "asks": ["Q50"]}))]);
-        }
+        at(&mut p, Spot::Request(2));
+        p.ctrl(way);
+        goes(&mut l, true);
         again(&mut p, &mut l, 6);
-        p.has("❯");
-        assert!(
-            matches!(p.page().at, Spot::Request(1 | 3)),
-            "{:?}",
-            p.page().at
-        );
+        p.key(KeyCode::Esc);
+        assert_eq!(on_a_row(&mut p), Spot::Request(3), "{way}");
     }
+}
+
+/// With a server of before, a session's prompt alone takes the request's row away.
+#[test]
+fn a_prompt_that_comes_with_the_sessions_leaves_the_cursor_on_a_row() {
+    let (l, f) = less(&[]);
+    let mut p = open(&l, f.clone(), (120, 60));
+    at(&mut p, Spot::Request(9));
+    assert_eq!(on_a_row(&mut p), Spot::Request(9));
+    let id = l["requests"]["R9"]["who"][0]["id"].as_str().unwrap();
+    let mut now = f;
+    let s = now.sessions.iter_mut().find(|s| s.info.session_id == id);
+    let s = &mut s.unwrap().info;
+    (s.state, s.status) = (SessionState::Blocked, Some(SessionStatus::Waiting));
+    s.waiting_for = Some("permission prompt".into());
+    p.app.set_snapshot(now);
+    p.screen();
+    assert_ne!(on_a_row(&mut p), Spot::Request(9));
+}
+
+/// The fold of what is queued goes with the last of it, and a drop with its request.
+#[test]
+fn other_rows_that_go_leave_the_cursor_on_one_too() {
+    let mut l = few();
+    stands(&mut l, &[(3, json!({"state": "queued"}))]);
+    let mut p = open(&l, less(&[]).1, (120, 60));
+    at(&mut p, Spot::Fold(Fold::Queued));
+    stands(&mut l, &[(3, json!({"state": "working"}))]);
+    again(&mut p, &mut l, 6);
+    on_a_row(&mut p);
+
+    at(&mut p, Spot::Request(2));
+    p.key(KeyCode::Enter);
+    at(&mut p, Spot::Drop(2));
+    p.key(KeyCode::Enter);
+    assert_eq!(p.page().dropping, Some(2));
+    goes(&mut l, true);
+    again(&mut p, &mut l, 7);
+    assert_eq!(
+        (p.page().dropping, on_a_row(&mut p)),
+        (None, Spot::Request(2))
+    );
+    p.key(KeyCode::Char('1'));
+    assert!(!matches!(
+        p.key(KeyCode::Enter),
+        Action::Page(Do::Drop { .. })
+    ));
 }
 
 /// Another view says meanwhile that they were here: not before this page was opened.
