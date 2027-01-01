@@ -386,19 +386,21 @@ class AssistantsTest {
     /** In the chat, or writing to one: no other assistant comes in its place by itself. */
     @Test
     fun aQuestionThatGoesLeavesTheChatWhereItIs() {
+        // The next one is another assistant's.
+        server.lists["shop"] = list("shop", mapOf("Q1" to cards), shopWants)
         show()
-        rule.onNodeWithText("Answer 3 questions").performClick()
+        rule.onNodeWithText("Answer 2 questions").performClick()
         shown("Build the cart card like this?")
         rule.onNodeWithTag(CHAT_TAB).performClick()
         shown("I look after the shop.")
+        rule.onNode(hasTestTag(FOR_YOU_TAB) and hasStateDescription("1 waiting")).assertExists()
         server.closes("shop", "Q1")
-        rule.onNode(hasTestTag(FOR_YOU_TAB) and hasStateDescription("2 waiting")).assertExists()
-        until("it is gone") { rule.onAllNodes(hasTestTag(FOR_YOU_TAB) and hasStateDescription("1 waiting")).fetchSemanticsNodes().isNotEmpty() }
+        until("it is gone") { rule.onAllNodes(hasTestTag(FOR_YOU_TAB) and hasStateDescription("1 waiting")).fetchSemanticsNodes().isEmpty() }
         rule.onNodeWithText("shop assistant").assertIsDisplayed()
         rule.onNodeWithTag(COMPOSER_ACTIONS).assertIsDisplayed()
         // Back at the questions they go on.
         rule.onNodeWithTag(FOR_YOU_TAB).performClick()
-        shown("Fix these three tickets now?")
+        shown("Publish the post about the move on Monday?")
     }
 
     @Test

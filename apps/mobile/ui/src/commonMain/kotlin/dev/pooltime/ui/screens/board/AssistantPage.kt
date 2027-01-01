@@ -347,8 +347,10 @@ private fun ToldLine(ui: AssistantUi, vm: AssistantViewModel, onAbout: (String?)
             Text(how, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = if (t?.why != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
             if (t?.why != null) {
                 TextButton(onClick = {
+                    // What is in the field already stays about what it is about.
+                    val empty = vm.message(t.list).isBlank()
                     vm.untell(t)
-                    onAbout(t.about)
+                    if (empty) onAbout(t.about)
                 }) { Text("Edit", maxLines = 1) }
                 TextButton(onClick = { vm.tellAgain(t) }) { Text("Try again", maxLines = 1) }
             }

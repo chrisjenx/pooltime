@@ -196,12 +196,12 @@ class ListAnswers(
         go()
     }
 
-    /** What was refused isn't to be said any more: its words are in the field again when that is empty. */
+    /** What was refused isn't to be said any more: its words are in the field again, after what is there. */
     fun untell(told: Told) = change { s ->
         // One that may be on its way could arrive all the same.
         if (s.told.none { it.id == told.id && it.why != null }) return@change s
         val at = "${told.list}/"
-        s.copy(told = s.told.filterNot { it.id == told.id }, typed = if (s.typed[at].isNullOrBlank()) s.typed + (at to told.text) else s.typed)
+        s.copy(told = s.told.filterNot { it.id == told.id }, typed = s.typed + (at to listOfNotNull(s.typed[at]?.ifBlank { null }, told.text).joinToString("\n")))
     }
 
     /** Send all that waits, one after the other; what failed before is tried again at once. */

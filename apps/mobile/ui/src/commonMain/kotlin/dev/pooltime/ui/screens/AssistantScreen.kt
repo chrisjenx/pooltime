@@ -256,7 +256,7 @@ private fun rememberAssistantPart(vm: AssistantViewModel, ui: AssistantUi, tab: 
     val haptics = rememberHaptics()
     val stays = tab.value == BoardTab.Chat || tellFocus.focused
     LaunchedEffect(vm, stays) { vm.stay(stays) }
-    val actions = remember(vm) {
+    val actions = remember(vm, picture) {
         fun taken(it: Boolean) = it.also { if (it) haptics.confirm() }
         AnswerActions(
             onPick = { _, o ->
