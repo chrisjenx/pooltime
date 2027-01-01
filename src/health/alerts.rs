@@ -15,6 +15,9 @@
 //!   into that state with an unknown `since`, in this process and after restarts alike, until
 //!   retention prunes the row. That is intended: without a start time, re-entries cannot be told
 //!   apart, and at most once beats spam.
+//!   A `billing` problem is also sent at most once a day per account ([`BILLING_QUIET`]): a usage
+//!   check that works clears the state ([`crate::accounts::StateBook::replace_poll_snapshot`]) and
+//!   the next request may be refused again, minutes later and with a new `since`.
 //! - **Runway** (pool-wide): the runway forecast ([`crate::analytics::runway`]) is at risk, i.e.
 //!   at the current burn rate the pool runs out of 7-day quota at least `alerts.runway_warn_hours`
 //!   before capacity comes back (`0` disables it). Key `pool:runway:<cycle>`, where the cycle is
@@ -85,13 +88,24 @@ struct Event {
     /// The account (or `pool` for a pool-wide event).
     subject: String,
     keys: Vec<String>,
-    /// Also suppressed by a recorded `<prefix><unix>` key within [`NEAR_SECS`] of this time
-    /// (the runway's reset cycle, whose `resets_at` jitters by seconds).
-    near: Option<(&'static str, i64)>,
+    /// Also suppressed by what is recorded already.
+    near: Option<Near>,
     message: String,
     action: &'static str,
 }
 
+/// A recorded alert that stands for a new one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Near {
+    /// A `<prefix><unix>` key within [`NEAR_SECS`] of this time (the runway's reset cycle, whose
+    /// `resets_at` jitters by seconds).
+    Time(&'static str, i64),
+    /// A key with this prefix, recorded less than this long ago.
+    Sent(String, Duration),
+}
+
+/// How long an account's billing problem is not sent again, whatever its start.
+const BILLING_QUIET: Duration = Duration::days(1);
 /// Runway keys: `pool:runway:<cycle>`.
 const RUNWAY_PREFIX: &str = "pool:runway:";
 /// Two reset-cycle times this close are the same cycle.
@@ -175,7 +189,7 @@ impl Alerts {
     /// Record `ev`'s keys, then show it when one of them is new (and no key near it was
     /// recorded). `Err` when the keys could not be recorded (nothing shown; logged).
     async fn fire(&self, ev: &Event, now: OffsetDateTime) -> Result<Option<Notification>, ()> {
-        let (keys, near) = (ev.keys.clone(), ev.near);
+        let (keys, near) = (ev.keys.clone(), ev.near.clone());
         let ts = now.unix_timestamp();
         // Recorded before anything is shown; only a key new to the table fires.
         let fresh = self
@@ -183,16 +197,27 @@ impl Alerts {
             .exec(move |conn| {
                 let tx = conn.transaction()?;
                 let mut near_hit = false;
-                if let Some((prefix, at)) = near {
-                    let mut st = tx.prepare(
-                        "SELECT key FROM alerts_sent WHERE substr(key, 1, length(?1)) = ?1",
-                    )?;
-                    let rows = st.query_map([prefix], |r| r.get::<_, String>(0))?;
-                    for k in rows {
-                        near_hit |= k?[prefix.len()..]
-                            .parse::<i64>()
-                            .is_ok_and(|t| (t - at).abs() <= NEAR_SECS);
+                match near {
+                    Some(Near::Time(prefix, at)) => {
+                        let mut st = tx.prepare(
+                            "SELECT key FROM alerts_sent WHERE substr(key, 1, length(?1)) = ?1",
+                        )?;
+                        let rows = st.query_map([prefix], |r| r.get::<_, String>(0))?;
+                        for k in rows {
+                            near_hit |= k?[prefix.len()..]
+                                .parse::<i64>()
+                                .is_ok_and(|t| (t - at).abs() <= NEAR_SECS);
+                        }
                     }
+                    Some(Near::Sent(prefix, quiet)) => {
+                        near_hit = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM alerts_sent
+                             WHERE substr(key, 1, length(?1)) = ?1 AND ts > ?2)",
+                            rusqlite::params![prefix, ts - quiet.whole_seconds()],
+                            |r| r.get(0),
+                        )?;
+                    }
+                    None => {}
                 }
                 if near_hit {
                     return Ok(false);
@@ -257,7 +282,7 @@ fn runway_event(r: &Runway, now: OffsetDateTime, offset: UtcOffset) -> Option<Ev
     Some(Event {
         subject: "pool".into(),
         keys: vec![format!("{RUNWAY_PREFIX}{cycle}")],
-        near: r.cycle.map(|c| (RUNWAY_PREFIX, c)),
+        near: r.cycle.map(|c| Near::Time(RUNWAY_PREFIX, c)),
         message: runway::message(r, now, offset)?,
         action: OPEN,
     })
@@ -289,7 +314,8 @@ fn events(
                 out.push(Event {
                     subject: a.id.to_string(),
                     keys: vec![format!("{}:{label}:{since}", a.id)],
-                    near: None,
+                    near: (a.status == AccountStatus::Billing)
+                        .then(|| Near::Sent(format!("{}:{label}:", a.id), BILLING_QUIET)),
                     message,
                     action,
                 });
