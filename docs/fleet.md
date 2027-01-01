@@ -3636,7 +3636,7 @@ every few seconds as long as the view runs. Pictures of a question that waits op
 wrote runs in either, and neither loads anything from the web.
 
 **What is finished** stands under *Finished: fine to close?*, with since when it is there and where you find it. A row you closed with `1` says *closing…* until the fleet server has it, then *closed just now*, and isn't counted any more. It leaves after 8 seconds, or, while the
-cursor is on it, after a minute: until then, and until you leave the page, `Enter` takes it back, unless the assistant knows already. While the server doesn't answer, the row says so and it is tried again, also after you left the page, as long as the view runs. After `2` the request goes back under *Work* with your words. An opened request has both as lines.
+cursor is on it, after a minute: until then, and until you leave the page, `Enter` takes it back, unless the assistant knows already. While the server doesn't answer, the row says so and it is tried again, also after you left the page, as long as the view runs. After `2` the request goes back under *Work* with your words; while you write them its row stays, also when the assistant asks about it meanwhile. For 1.5 seconds after a row left or changed by itself, a number does nothing: it was for what stood there. An opened request has both as lines.
 A step of yours with more after it is a question, *fine to go on?*, and says where to look and what comes then. Where the assistant first has to read what you said last, there is no `1` yet. Closing needs a fleet server that
 [works out the states](#the-state-of-a-request).
 

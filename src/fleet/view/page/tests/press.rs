@@ -734,3 +734,159 @@ fn in_a_small_window_the_keys_are_said_too() {
         "{says}"
     );
 }
+
+/// The list `at_a_step` shows, where the assistant asks about that step now, beside `others`.
+fn asked_about_it(rev: u64, others: &[(&str, Value)]) -> Value {
+    let (mut l, _) = drawn();
+    let mut r = request("Postcode check", &["on the test shop"], "", DAY);
+    r["stands"] = json!({"state": "answer", "asks": ["Q9"]});
+    let mut q = question("Is the postcode check fine?", 0, &["Yes", "No"]);
+    q["request"] = json!(1);
+    l["questions"] = json!({"Q9": q});
+    l["requests"] = json!({"R1": r});
+    for (key, v) in others {
+        let part = if key.starts_with('Q') {
+            "questions"
+        } else {
+            "requests"
+        };
+        l[part][*key] = v.clone();
+    }
+    l["rev"] = json!(rev);
+    l
+}
+
+/// The assistant asks about the step while they write what is missing at it: their words stay whole, and
+/// about that request.
+#[test]
+fn what_is_missing_is_written_to_its_end_though_a_question_comes() {
+    for open in [false, true] {
+        let mut p = at_a_step(1);
+        if open {
+            p.key(KeyCode::Enter);
+        }
+        p.key(KeyCode::Char('2'));
+        p.write("the day is wro");
+        p.come(&asked_about_it(6, &[]));
+        p.has("? Is the postcode check fine?");
+        p.has("✎ the day is wro");
+        // The question is what counts, beside a permission prompt.
+        p.has("2 to answer");
+        p.hasnt("fine to go on?");
+        p.write("ng on phones");
+        let Action::Page(Do::Say {
+            text,
+            about,
+            missing,
+            send_id,
+            ..
+        }) = p.key(KeyCode::Enter)
+        else {
+            panic!("it was not sent");
+        };
+        assert_eq!(
+            (text.as_str(), about, missing),
+            ("the day is wrong on phones", Some(1), true)
+        );
+        // It didn't get there: the words are where the page says.
+        let got = Err(anyhow::anyhow!("no route"));
+        p.app.said_sent("l1", &send_id, got, p.now);
+        p.has("✎ the day is wrong on phones");
+        p.has("Not sent: the fleet server doesn't answer.");
+    }
+    // Nothing was written: with the line the row goes, and the cursor to the question.
+    let mut p = at_a_step(1);
+    p.key(KeyCode::Char('2'));
+    p.come(&asked_about_it(6, &[]));
+    p.has("what is missing?");
+    p.key(KeyCode::Esc);
+    p.hasnt("what is missing?");
+    assert_eq!(p.page().at, Spot::Question(Key::Asked(9)));
+    assert_ne!(p.page().open_question(), Some(&Key::Asked(9)));
+}
+
+/// No key that was for a row that left, or became another, does anything to what is there now.
+#[test]
+fn no_key_for_a_row_that_left_is_for_another() {
+    let at_it = |works: bool| {
+        let mut p = at_a_step(1);
+        let mut other = request("Wish list", &["on the test shop"], "", DAY);
+        other["stands"] = json!({"state": "pass", "live": {"since": NOW - HOUR},
+            "press": {"title": "Wish list", "closes": false,
+                "items": [{"request": "R5", "title": "Wish list"}]}});
+        let mails = question("Delete the old mails?", 0, &["Yes, delete", "No"]);
+        let others = [("R5", other), ("Q3", mails)];
+        let mut l = asked_about_it(6, &others);
+        let (now, _) = drawn();
+        let mut first = l.clone();
+        first["questions"].as_object_mut().unwrap().remove("Q9");
+        first["requests"]["R1"]["stands"] = json!({"state": "pass", "live": {"since": NOW - 2 * HOUR},
+            "press": {"title": "Postcode check", "closes": false,
+                "items": [{"request": "R1", "title": "Postcode check"}]}});
+        first["about"] = now["about"].clone();
+        p.come(&first);
+        at_spot(&mut p, Spot::Question(Key::Asked(3)));
+        p.key(KeyCode::Enter);
+        at_spot(&mut p, Spot::Request(1));
+        p.key(KeyCode::Down);
+        p.key(KeyCode::Up);
+        assert_eq!(p.page().at, Spot::Request(1));
+        l["rev"] = json!(7);
+        if works {
+            l["requests"]["R1"]["stands"] = json!({"state": "working"});
+            l["questions"].as_object_mut().unwrap().remove("Q9");
+        }
+        p.come(&l);
+        p
+    };
+    for c in ['1', '2'] {
+        let mut p = at_it(false);
+        assert_eq!(p.page().at, Spot::Request(5));
+        assert_eq!(p.quick(KeyCode::Char(c)), Action::None);
+        p.has("not done: it changed just now, press again");
+        assert!(p.page().missing.is_none());
+        // Its row is still there, and wants nothing: then a number would be for the open question.
+        let mut p = at_it(true);
+        assert_eq!(p.page().at, Spot::Request(1));
+        assert_eq!(p.quick(KeyCode::Char(c)), Action::None);
+        p.has("not chosen: a row changed just now, press again");
+        assert_eq!(p.page().at, Spot::Request(1));
+        p.quick(KeyCode::Enter);
+        assert!(p.app.lists.held.is_empty());
+        // A while later it is.
+        let mut p = at_it(true);
+        p.key(KeyCode::Char(c));
+        p.key(KeyCode::Enter);
+        assert_eq!(p.app.lists.held.len(), 1);
+    }
+    // One that was closed before isn't taken back.
+    let mut p = at_it(false);
+    press(p.key(KeyCode::Char('1')));
+    p.now += Duration::from_secs(3);
+    p.page_mut().other = Some(p.now);
+    assert_eq!(p.quick(KeyCode::Enter), Action::None);
+    p.has("not taken back: the rows moved, enter again");
+    // And words that begin so are words.
+    let mut p = at_it(true);
+    for c in "1. fix the cart".chars() {
+        p.quick(KeyCode::Char(c));
+        p.now += Duration::from_millis(50);
+    }
+    assert_eq!(p.page().words.field.text, "1. fix the cart");
+}
+
+/// Held down it is one try, also where the time of a change runs out meanwhile.
+#[test]
+fn a_held_down_number_is_tried_once() {
+    let mut p = at_a_step(1);
+    p.page_mut().other = Some(p.now);
+    p.now += Duration::from_millis(1200);
+    assert_eq!(p.quick(KeyCode::Char('1')), Action::None);
+    p.now += Duration::from_millis(500);
+    for _ in 0..50 {
+        assert_eq!(p.quick(KeyCode::Char('1')), Action::None);
+        p.now += Duration::from_millis(33);
+    }
+    p.has("not done: wait a moment, then press again");
+    press(p.key(KeyCode::Char('1')));
+}

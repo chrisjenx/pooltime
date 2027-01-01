@@ -7,8 +7,9 @@ use serde_json::Value;
 
 use super::super::app::{within, Action, App};
 use super::super::model::plain;
+use super::keys::Typing;
 use super::rows::work::live_since;
-use super::{data, Do, Open, Page, Read, Spot, AGAIN, TOO_SOON};
+use super::{data, Do, Open, Page, Read, Spot, AGAIN, HELD_DOWN, TOO_SOON};
 use crate::fleet::list::state::{State, Stood};
 use crate::fleet::list::work::number;
 use crate::fleet::list::Group;
@@ -201,7 +202,33 @@ fn of(item: &Value) -> Option<u64> {
 impl Page {
     /// Whether what is written of request `n` is what it lacks.
     pub(super) fn lacks(&self, n: u64) -> bool {
-        self.missing == Some(n) || self.words.lacks.contains(&n)
+        self.missing == Some(n) || self.words.lacks.contains_key(&n)
+    }
+
+    /// The group in which the row of request `n` stays while they write under it what is missing.
+    pub(super) fn stays_in(&self, n: u64) -> Option<State> {
+        let open = self.missing == Some(n);
+        self.words.lacks.get(&n).copied().filter(|_| open)
+    }
+
+    /// A number typed just after the row under the cursor became another one is no answer to the question
+    /// that is open.
+    pub(super) fn was_for_another(&mut self, c: char, now: Instant) -> bool {
+        let here = super::draw::open_of(&self.at);
+        let inside = here.is_some() && here == self.open;
+        let free = self.find.is_none() && self.behind.is_none() && self.typing() == Typing::Field;
+        let soon = within(self.other, now, TOO_SOON);
+        if !soon || inside || !free || self.choice(c).is_none() {
+            return false;
+        }
+        self.note("not chosen: a row changed just now, press again", now);
+        self.began = Some(Began {
+            digits: c.into(),
+            n: 0,
+            at: now,
+            pressed: false,
+        });
+        true
     }
 
     /// `c` typed right after numbers that were taken for presses on a request. Where that was how words
@@ -211,13 +238,17 @@ impl Page {
         let soon = within(Some(b.at), now, TYPES_ON);
         // What is missing doesn't begin so.
         let after = " .:)".contains(c);
-        if !soon && !(asks && after) || !asks && self.at != Spot::Request(b.n) {
+        if !soon && !(asks && after) || !asks && self.typing() != Typing::Field {
             return false;
         }
         if b.digits.ends_with(c) {
             // Held down, or `11 orders`: what comes next says it.
-            // Where the first one did nothing, this is the second try.
-            let again = !asks && !self.is_settled(b.n) && b.digits.len() < 3;
+            // Where the first one did nothing, this is the second try, unless it is held down.
+            let nothing = !asks && !self.is_settled(b.n);
+            let again = nothing && b.digits.len() < 3 && !within(Some(b.at), now, HELD_DOWN);
+            if nothing && !again {
+                self.note("not done: wait a moment, then press again", now);
+            }
             if !again {
                 b.digits.push(c);
                 b.at = now;
@@ -317,7 +348,7 @@ impl Page {
     pub(super) fn missing_left(&mut self) {
         let (tell, open) = (&self.words.tell, self.missing);
         let wrote = |n: &u64| tell.get(n).is_some_and(|i| !i.is_empty());
-        self.words.lacks.retain(|n| open == Some(*n) || wrote(n));
+        self.words.lacks.retain(|n, _| open == Some(*n) || wrote(n));
         let Some(n) = open else {
             return;
         };
@@ -481,7 +512,13 @@ impl App {
     /// It is not fine after all. `None`: nothing was said of it here.
     pub(super) fn press_back(&mut self, n: u64, now: Instant) -> Option<Action> {
         let p = self.page();
+        let other = within(p.other, now, TOO_SOON);
         let f = p.words.fine.get_mut(&n)?;
+        if other {
+            // It was for the row that left.
+            p.note("not taken back: the rows moved, enter again", now);
+            return Some(Action::None);
+        }
         if !f.undo && within(Some(f.at), now, TOO_SOON) {
             // Questions are answered with a number and `enter`.
             p.note("it is taken as your yes: enter again takes it back", now);
@@ -508,14 +545,22 @@ impl App {
 
     /// Ask what is missing at request `n`: what they write goes to the assistant as that.
     pub(super) fn say_missing(&mut self, n: u64, now: Instant) {
-        let by_server = self.page_read().is_some_and(data::stands_by_server);
+        let Some(read) = self.page_read() else {
+            return;
+        };
+        let by_server = data::stands_by_server(read);
+        let stood = data::states(self, read, read.now).remove(&n);
+        let stood = stood.and_then(|s| s.state).unwrap_or(State::Close);
         let p = self.page();
         if !by_server {
             let text = "this needs a newer fleet server: say below what is missing";
             return p.note(text, now);
         }
+        if within(p.other, now, TOO_SOON) {
+            return p.note("not done: it changed just now, press again", now);
+        }
         p.missing = Some(n);
-        p.words.lacks.insert(n);
+        p.words.lacks.entry(n).or_insert(stood);
         p.go(Spot::Tell(n));
     }
 

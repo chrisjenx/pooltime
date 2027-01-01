@@ -376,6 +376,8 @@ struct Said {
     about: Option<u64>,
     /// What is missing there ([`Do::Say`]).
     missing: bool,
+    /// The group that request stood in then.
+    stood: Option<State>,
     /// The server has it: in the list of this `rev`.
     kept: Option<u64>,
 }
@@ -452,8 +454,8 @@ struct Words {
     setup: setup::Draft,
     /// The requests that were said to be fine here ([`press`]).
     fine: BTreeMap<u64, press::Fine>,
-    /// The requests of which what is written in `tell` is missing.
-    lacks: HashSet<u64>,
+    /// The requests of which what is written in `tell` is missing, each with the group it stood in then.
+    lacks: HashMap<u64, State>,
     said: Vec<Said>,
     /// Words that didn't arrive, under the id they had: they may be there after all.
     retry: Vec<(String, Option<u64>, String)>,
@@ -983,8 +985,8 @@ impl App {
         let before = self.offered();
         self.list_read(id, got, now);
         let after = self.offered();
-        if let (Some(p), true) = (&mut self.lists.page, after != before && after.is_some()) {
-            // A `1` from just now was for what stood there.
+        if let (Some(p), true) = (&mut self.lists.page, after != before) {
+            // A number from just now was for what stood there.
             p.other = Some(now);
         }
     }
@@ -1691,7 +1693,7 @@ impl App {
             None => &mut words.field,
         };
         put_back(input, &s.text);
-        words.lacks.extend(s.about.filter(|_| s.missing));
+        words.lacks.extend(s.about.zip(s.stood));
         words.retry.push((s.text, s.about, s.send_id));
         let title = self.page_read().and_then(|r| {
             let r = r.whole.requests.get(&s.about?)?;
@@ -1699,6 +1701,7 @@ impl App {
         });
         let mut text = format!("Not sent: {why}.");
         if let Some(p) = self.lists.page.as_mut().filter(|_| open) {
+            p.missing = p.missing.or(s.about.filter(|_| s.missing));
             // The cursor goes back with it, unless it is elsewhere by now.
             if let Some(n) = s.about.filter(|n| p.at == Spot::Request(*n)) {
                 p.missing = s.missing.then_some(n).or(p.missing);

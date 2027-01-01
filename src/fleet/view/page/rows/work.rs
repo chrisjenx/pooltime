@@ -86,7 +86,12 @@ impl Builder<'_> {
                 };
                 // What they said to be fine stays where it was for a moment.
                 let fine = self.page.words.fine.get(n);
-                let state = fine.map_or(state, |f| f.state);
+                let state = match (fine, self.page.stays_in(*n)) {
+                    (Some(f), _) => f.state,
+                    // What they write is still about it as it was.
+                    (None, Some(was)) if !self.waits_for_yes(*n) => was,
+                    _ => state,
+                };
                 let live = fine.map_or_else(|| live_since(&s), |f| f.since);
                 let last = u64::MAX;
                 let order = match state {
@@ -136,6 +141,15 @@ impl Builder<'_> {
         all.extend(new);
         *pinned = Some(all.clone());
         all
+    }
+
+    fn waits_for_yes(&self, n: u64) -> bool {
+        matches!(self.stood(n).state, Some(State::Close | State::Pass))
+    }
+
+    /// Whether request `n` stands where it was only for what they write there.
+    pub(super) fn only_stays(&self, n: u64) -> bool {
+        self.page.stays_in(n).is_some() && !self.waits_for_yes(n)
     }
 
     pub(super) fn at_state(&self, state: State) -> Vec<u64> {

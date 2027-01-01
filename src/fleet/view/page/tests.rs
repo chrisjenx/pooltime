@@ -467,6 +467,10 @@ impl Page_ {
         self.app.lists.page.as_ref().unwrap()
     }
 
+    fn page_mut(&mut self) -> &mut Page {
+        self.app.lists.page.as_mut().unwrap()
+    }
+
     /// The bottom line.
     fn says(&mut self) -> String {
         self.screen().lines().last().unwrap().trim().to_owned()

@@ -81,6 +81,13 @@ impl Builder<'_> {
         let spot = Spot::Request(n);
         let (l, s) = (&self.read.whole, self.stood(n));
         let r = &l.requests[&n];
+        if self.only_stays(n) {
+            // Something else asks about it by now.
+            let mut left = self.sign(&spot, " ", grey());
+            left.push(Span::styled(plain(&r.title), grey()));
+            self.push(Line::from(fit(left, self.width)), Some(spot));
+            return self.missing(n);
+        }
         if self.page.is_settled(n) {
             let (says, _) = self.says_of(n, r, &s);
             let mut left = match self.page.words.fine.contains_key(&n) {
@@ -181,7 +188,7 @@ impl Builder<'_> {
     /// What the page shows of each, in the words of its groups: counted from its own rows, so that the
     /// two never disagree.
     pub(super) fn all_counts(&self) -> Counted {
-        let fine = |n: &u64| self.page.is_settled(*n);
+        let fine = |n: &u64| self.page.is_settled(*n) || self.only_stays(*n);
         let its = || self.groups.iter().filter(|(n, _)| !fine(n));
         let of = |s: State| its().filter(|(_, x)| *x == s).count();
         let waits = |k: &super::Key| self.app.waits(k);

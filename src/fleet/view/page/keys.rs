@@ -707,7 +707,7 @@ impl Page {
     }
 
     /// The choice that the number `c` is.
-    fn choice(&self, c: char) -> Option<Spot> {
+    pub(super) fn choice(&self, c: char) -> Option<Spot> {
         let n = c.to_digit(10)? as usize;
         if let Some(r) = self.dropping {
             return match n {
@@ -1135,6 +1135,9 @@ impl App {
                 if let Some(action) = (!typed).then(|| self.press_digit(c, now)).flatten() {
                     return action;
                 }
+                if !typed && self.page().was_for_another(c, now) {
+                    return Action::None;
+                }
                 self.typed_beside(now);
                 self.page().type_char(c);
             }
@@ -1187,7 +1190,7 @@ impl App {
         if let Typing::Tell(n) = p.typing() {
             if p.typed().is_some() || p.missing == Some(n) {
                 p.missing = None;
-                p.at = Spot::Request(n);
+                (p.at, p.follow) = (Spot::Request(n), true);
                 return Action::None;
             }
         }
@@ -1420,12 +1423,13 @@ impl App {
         // The next `enter` is not to allow what was behind those words.
         p.not_on_allow();
         let missing = about.is_some_and(|n| p.lacks(n));
+        let mut stood = None;
         if let Some(n) = about {
             p.at = Spot::Request(n);
             if missing {
                 // It is not among the finished any more.
                 (p.missing, p.open) = (None, None);
-                p.words.lacks.remove(&n);
+                stood = p.words.lacks.remove(&n);
             }
         }
         // Words that may have arrived go under the id they had: they are kept once.
@@ -1440,6 +1444,7 @@ impl App {
             text: text.clone(),
             about,
             missing,
+            stood,
             kept: None,
         });
         Action::Page(Do::Say {
