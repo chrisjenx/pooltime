@@ -543,19 +543,32 @@ class PendingReplyTest {
         }
     }
 
+    @Test
+    fun whatIsPickedGoesWithItsQuestion() = rig(listOf(asks), """"state":"blocked","status":"waiting"""") {
+        vm.saveQuestion("t1", Picks(chosen = mapOf(0 to setOf("Blue"))), 0)
+        settle()
+        assertNotNull(vm.questionDraft("t1"))
+        rows = rows + """{"offset":30,"uuid":"u2","role":"user","blocks":[{"type":"tool_result","tool_use_id":"t1","text":"User has answered your questions: \"Which color?\"=\"Red\"."}]}"""
+        vm.stopTranscript()
+        vm.startTranscript()
+        settle()
+        assertNull(vm.questionDraft("t1"))
+    }
+
     /** As the picks of a question do: they are still on its card. */
     @Test
     fun editingWhatWasSaidToAPlanGivesItBackToItsCardOnly() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""") {
         answer = offline
-        vm.savePlan(PlanDraft("planA", "Not the lamp ", open = false))
-        vm.answer(cardOf("planA"), "No, keep planning: Not the lamp")
+        // As typed, with what stands around it.
+        vm.savePlan(PlanDraft("planA", " Not the lamp ", open = false))
+        vm.answer(cardOf("planA"), "No, keep planning:  Not the lamp ")
         settle(1)
         vm.editKept(kept.single().kept!!.id)
         settle(1)
         assertEquals("", vm.ui.value.reply)
         assertEquals(emptyList(), kept)
         assertEquals("planA", vm.transcript.value.plan?.id)
-        assertEquals("Not the lamp ", vm.planDraft("planA")?.text)
+        assertEquals(PlanDraft("planA", " Not the lamp ", open = true), vm.planDraft("planA"))
         // Words its card doesn't have go in the composer.
         send("Do the logo first")
         settle(1)

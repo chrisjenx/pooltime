@@ -814,8 +814,13 @@ class SessionDetailViewModel(
         if (m.state == OutState.Sending || (mayBeThere(m) && !neverShown(id))) return tooLate()
         val kept = Outbox.Kept(m, outbox.imagesOf(id))
         // The card still has the picks, or the words about a plan; an approval has none to edit.
-        val onCard = if (m.plan) m.text == PLAN_APPROVED || planDraft(m.card.orEmpty())?.let { m.text == PLAN_REFUSED + it.text.trim() } == true else m.answers.isNotEmpty() && questionDraft(m.card.orEmpty()) != null
-        if (onCard && m.card == openCard(shown())) return outbox.delete(id)
+        val words = if (m.plan) planDraft(m.card.orEmpty())?.takeIf { m.text == (PLAN_REFUSED + it.text).trim() } else null
+        val onCard = if (m.plan) m.text == PLAN_APPROVED || words != null else m.answers.isNotEmpty() && questionDraft(m.card.orEmpty()) != null
+        if (onCard && m.card == openCard(shown())) {
+            // Where they can be edited at once.
+            words?.let { savePlan(it.copy(open = true)) }
+            return outbox.delete(id)
+        }
         val before = local.value
         var next = nextAttachmentId(before.images.map { it.id }, before.files.map { it.id }, setAside())
         var text = m.text
