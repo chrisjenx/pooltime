@@ -3,8 +3,8 @@ name: Tests
 # The tests of one system: compiled once, run in parts on several machines. `ci.yml` calls it.
 #
 # The macOS tests are compiled on Linux. They need 10 GB for that, and GitHub's Macs have 7 and are
-# few (#444, #752); only running them needs a Mac. On main, macOS still compiles everything itself
-# (`check` in ci.yml), and the release is built there.
+# few (#444, #752); only running them needs a Mac. On main, a Mac also compiles the program itself and
+# runs the integration tests with it (`check` in ci.yml), and the release is built there.
 on:
   workflow_call:
     inputs:
