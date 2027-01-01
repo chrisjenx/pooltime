@@ -2350,7 +2350,7 @@ machine's `agent.toml` turns uploads off there (it then refuses any it is sent).
 
 ## The phone app's updates
 
-The server hands the phones joined to it the app of its own release ([mobile.md](mobile.md#updates)):
+The server hands the phones joined to it the app of its own release ([mobile.md](mobile.md)):
 fetched from the GitHub release when a phone first asks, checked against the release's signed
 `SHA256SUMS` as its own updates are, and kept in `fleet/app/` until the server moves to another release.
 
