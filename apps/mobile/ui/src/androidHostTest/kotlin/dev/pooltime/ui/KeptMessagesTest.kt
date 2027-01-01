@@ -53,6 +53,7 @@ import dev.pooltime.ui.screens.transcript.KeptBubble
 import dev.pooltime.ui.screens.transcript.LocalKeptActions
 import dev.pooltime.ui.screens.transcript.QUESTION_CARD
 import dev.pooltime.ui.screens.transcript.QUESTION_SUBMIT
+import dev.pooltime.ui.screens.transcript.keptWords
 import dev.pooltime.ui.theme.PooltimeTheme
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -127,6 +128,17 @@ class KeptMessagesTest {
         kept(long, Delivery.Unsure(), id = "long"),
         kept("Are you done?", Delivery.NotSeen),
     )
+
+    /** The session's machine keeps it, as the session didn't start: nothing says that it was sent. */
+    @Test
+    fun whatItsMachineKeepsIsNotCalledSent() {
+        val d = Delivery.Held(HeldBy.Machine("the reply is queued: the session could not be started. Open it to see why; it gets the reply when it starts"))
+        bubbles(kept("Start with the login page", d))
+        rule.onNodeWithText("Not delivered yet · the reply is queued: the session could not be started. Open it to see why; it gets the reply when it starts").assertIsDisplayed()
+        shot("machine-keeps")
+        assertEquals("2 messages not delivered yet", keptWords(KeptUi("m", d, count = 2, machine = "mini-2")).first)
+        assertEquals("Sent", keptWords(KeptUi("m", Delivery.Held(HeldBy.Work), machine = "mini-2")).first)
+    }
 
     @Test
     fun whereAMessageIsWhenItGoesByItself() {

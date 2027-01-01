@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use super::profiles::{ProfileCli, ProfileSet};
 use crate::fleet::claude::transcript::is_task_notification;
-use crate::fleet::claude::{actions::REPLY_QUEUED, board, lock, state};
+use crate::fleet::claude::{actions::REPLY_QUEUED, board, jobfiles, lock, state};
 use crate::fleet::proto::{NotResumed, RestartResult, SessionInfo, SessionState};
 use crate::util::now_ms;
 use ended::Ended;
@@ -970,21 +970,25 @@ impl Resumer {
         if stopped_since(p, &r).await? {
             return left(r, Reason::Stopped);
         }
-        match file.await.ok()? {
+        let recorded = match file.await.ok()? {
             (false, _) => return left(r, Reason::Removed),
             (true, None) => return left(r, Reason::Damaged),
             (_, Some(j)) if j.state.as_deref() == Some("stopped") => {
                 return left(r, Reason::Stopped);
             }
-            _ => {}
-        }
+            (_, Some(j)) => j.cwd,
+        };
         let (dir, job, keeper) = (p.dir.clone(), r.was.job.clone(), self.keeper.clone());
         let kept = move || board::is_there(&dir, &job) && keeper.is_some_and(|k| k.exists());
         if tokio::task::spawn_blocking(kept).await.ok()? {
             return left(r, Reason::Kept);
         }
         if !Path::new(&r.was.cwd).is_dir() {
-            return left(r, Reason::FolderGone);
+            // Its worktree was removed: it goes on in its project's folder.
+            match recorded.as_deref().and_then(jobfiles::starts_in) {
+                Some(at) => r.was.cwd = at.to_owned(),
+                None => return left(r, Reason::FolderGone),
+            }
         }
         let (row, running) = match p.cli.session_row(&r.session).await {
             Ok(found) => found,

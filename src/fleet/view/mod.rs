@@ -1353,10 +1353,12 @@ fn reply_end(name: &str, r: anyhow::Result<(String, CommandResult)>) -> replies:
     let maybe = |why: &str| Ended::Back(format!("{name} may have your reply already: {why}"));
     let no = |why: &str| Ended::Back(format!("not sent to {name}: {why}"));
     match r {
+        // Its machine has it: sent again, it would be there twice. Only the session doesn't yet.
+        Ok((_, CommandResult { error: Some(e), .. })) if e.contains(REPLY_QUEUED) => {
+            Ended::Arrived(format!("{name}: {e}"), true)
+        }
         Ok((_, r)) if r.ok => Ended::Arrived(format!("sent to {name}"), false),
         Ok((_, r)) => match r.error.as_deref().unwrap_or("refused") {
-            // Its machine has it: sent again, it would be there twice.
-            e if e.contains(REPLY_QUEUED) => Ended::Arrived(format!("{name}: {e}"), true),
             e if e.contains(AT_PROMPT) => {
                 Ended::Back(format!("not sent: a permission prompt came up in {name}"))
             }

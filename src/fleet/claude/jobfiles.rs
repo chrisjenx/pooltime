@@ -122,7 +122,7 @@ pub fn leave_gone_folder(config_dir: &Path, job_id: &str) -> Result<Option<PathB
     };
     let Some(project) = project_left(&cwd) else {
         bail!(
-            "its folder is gone. Make it again on the session's machine, then open it: mkdir -p {}",
+            "its folder is gone. Make it again on the session's machine, then try again: mkdir -p {}",
             crate::util::shell_quote(&cwd)
         );
     };
@@ -139,6 +139,15 @@ pub fn leave_gone_folder(config_dir: &Path, job_id: &str) -> Result<Option<PathB
         true
     })?;
     Ok(Some(project.into()))
+}
+
+/// Where a job recorded in `cwd` starts: there, or in its project's folder once that worktree is gone
+/// ([`leave_gone_folder`]). `None`: nowhere.
+pub(crate) fn starts_in(cwd: &str) -> Option<&str> {
+    match Path::new(cwd).is_dir() {
+        true => Some(cwd),
+        false => project_left(cwd),
+    }
 }
 
 /// Whether nothing is at `folder`. One that can't be looked at (no permission) is not known gone.

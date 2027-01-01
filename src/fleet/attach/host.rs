@@ -21,7 +21,7 @@ use tokio_tungstenite::WebSocketStream;
 use super::frame::{plain_session_id, plain_term, plain_word, Control};
 use super::pty;
 use crate::fleet::agent::profiles::ProfileSet;
-use crate::fleet::claude::{jobfiles, ClaudeCli};
+use crate::fleet::claude::ClaudeCli;
 use crate::fleet::tunnel::client::{Dialer, Ws};
 
 /// Attach streams open at once on one agent: the server's per-machine limit.
@@ -261,10 +261,7 @@ async fn spawn(profiles: &ProfileSet, start: &Start) -> anyhow::Result<Spawned> 
     let mut cwd = PathBuf::from(&info.cwd);
     // Asleep: Claude Code starts it again only in a folder that is there.
     if info.pid.is_none() {
-        let (dir, job) = (p.cli.resolved_config_dir(), info.job_id.clone());
-        let left = tokio::task::spawn_blocking(move || jobfiles::leave_gone_folder(&dir, &job));
-        if let Some(project) = left.await.context("looking for its folder")?? {
-            tracing::info!(job = %info.job_id, "its worktree is gone; it opens in its project's folder");
+        if let Some(project) = p.cli.leave_gone_folder(&info.job_id).await? {
             cwd = project;
         }
         // A move may have begun meanwhile.
