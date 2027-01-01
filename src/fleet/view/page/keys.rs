@@ -1213,7 +1213,7 @@ impl App {
             Some(Open::Question(k)) => p.at = Spot::Question(k),
             Some(Open::Request(n)) => {
                 p.at = Spot::Request(n);
-                self.land(n, now);
+                self.land(true, now);
             }
             Some(Open::Decision(n)) => {
                 p.at = Spot::Decision(n);
@@ -1236,41 +1236,43 @@ impl App {
         Action::None
     }
 
-    /// Request `n` is closed again. One from finding may have no row of its own: then the cursor goes to
-    /// what stands for it, or stays at its height.
-    fn land(&mut self, n: u64, now: Instant) {
-        let (width, height) = self.page().view.size.get();
+    /// The request that the cursor is on may have no row of its own: it was found, stands with its question
+    /// now, or is over. Then the cursor goes to what stands for it, with `follow`, or stays at its height.
+    pub(super) fn land(&mut self, follow: bool, now: Instant) {
+        let Some(p) = &self.lists.page else { return };
+        let Spot::Request(n) = p.at else { return };
+        if p.open.is_some() || p.find.is_some() || p.behind.is_some() {
+            return;
+        }
+        let Some(read) = &p.read else { return };
+        let (width, height) = p.view.size.get();
+        let (top, anchor) = (p.view.top.get(), p.view.anchor.take());
+        let marks = (p.view.jumped.get(), p.view.unfolds.get());
         let area = ratatui::layout::Rect::new(0, 0, width, height.max(1000));
-        let index = self.page().view.index.get();
-        let kept = (self.page().view.top.get(), self.page().view.anchor.take());
-        let all: Vec<Spot> = layout(self, area, now, now_ms())
-            .map(|l| l.spots.into_iter().flatten().collect())
-            .unwrap_or_default();
-        let p = self.page();
+        let all = layout(self, area, now, now_ms());
+        let mut all: Vec<Spot> =
+            all.map_or(Vec::new(), |l| l.spots.into_iter().flatten().collect());
+        all.dedup();
         p.view.size.set((width, height));
-        p.view.top.set(kept.0);
-        p.view.anchor.replace(kept.1);
+        p.view.top.set(top);
+        p.view.anchor.replace(anchor);
+        p.view.jumped.set(marks.0);
+        p.view.unfolds.set(marks.1);
         if all.contains(&p.at) {
             return;
         }
-        let asks = p.rows.iter().map(|r| &r.key).find(|k| {
-            let q = |q: &u64| p.read.as_ref()?.whole.questions.get(q)?.request;
-            matches!(k, Key::Asked(m) if q(m) == Some(n))
-        });
-        let finished = Spot::Fold(Fold::Finished);
-        let over = (p.read.as_ref())
-            .and_then(|r| r.whole.requests.get(&n))
-            .is_some_and(|r| r.closed_at.is_some_and(|at| at > p.since));
-        p.at = match asks {
-            Some(k) => Spot::Question(k.clone()),
-            None if over && all.contains(&finished) => finished,
-            None => {
-                let mut once = all.clone();
-                once.dedup();
-                let last = once.len().saturating_sub(1);
-                once.get(index.min(last)).cloned().unwrap_or(Spot::Nowhere)
-            }
-        };
+        let asks = data::states(self, read, now_ms()).remove(&n);
+        let asks = asks.map(|s| s.asks).unwrap_or_default();
+        let question = p.rows.iter().find(|r| asks.contains(&data::called(&r.key)));
+        let question = question.map(|r| Spot::Question(r.key.clone()));
+        let mut builder = Builder::new(self, p, read, (0, 0, 0), now, now_ms());
+        builder.counts();
+        let finished =
+            (builder.finished_since().contains(&n)).then_some(Spot::Fold(Fold::Finished));
+        let to = question.or(finished).filter(|s| follow && all.contains(s));
+        let last = all.len().saturating_sub(1);
+        let to = to.or_else(|| all.get(p.view.index.get().min(last)).cloned());
+        self.page().at = to.unwrap_or(Spot::Nowhere);
     }
 
     fn page_enter(&mut self, now: Instant) -> Action {
@@ -1560,7 +1562,10 @@ impl App {
                 let finds = self.page().find.is_some();
                 match (!finds).then(|| self.press_back(n, now)).flatten() {
                     Some(action) => return action,
-                    None => self.enter_request(n),
+                    None => {
+                        self.enter_request(n);
+                        self.land(true, now);
+                    }
                 }
             }
             Spot::Fine(n) => return self.press_fine(n, now),
@@ -1598,10 +1603,9 @@ impl App {
                 }
                 (p.dropping, p.open) = (None, None);
                 p.at = Spot::Request(n);
-                return Action::Page(Do::Drop {
-                    list: p.list.clone(),
-                    request: n,
-                });
+                let list = p.list.clone();
+                self.land(true, now);
+                return Action::Page(Do::Drop { list, request: n });
             }
             Spot::DropNo(n) => {
                 let p = self.page();

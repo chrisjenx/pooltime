@@ -3599,9 +3599,9 @@ The server [works out how each request stands](#the-state-of-a-request). With on
 | `↑`/`↓`, `PgUp`/`PgDn` | move by one, by a page |
 | `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups, as in the session list: to the first row under the next heading, or the next line that unfolds or leads on, such as *It is on*. `↑` goes to the start of its own group first, and at either end it stays |
 | a number, then `Enter` | answers the open question. `Enter` alone never does, nor within 1.5 seconds after the question came up |
-| `Enter` once more | only for what can't be undone: the first asks, the second sends. Any other key takes the first back |
+| `Enter` once more | only for what can't be undone: the first asks, under the answer too, the second sends. Any other key takes the first back, and an `Enter` held down is no second one |
 | the last number | answers in your own words |
-| `1` on what is finished | *fine, close it*: it is closed at once, with its parts. On *fine to go on?* only your step passes, and it goes on. `Enter` on the row takes it back |
+| `1` on what is finished | *fine, close it*: it is closed at once, with its parts. On *fine to go on?* only your step passes, and it goes on. `Enter` on the row takes it back. Words that begin so close nothing: type on, and `1. fix the cart` is text |
 | `2` there | something is missing: write what, and `Enter` tells the assistant |
 | type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |
 | `→` on an empty field | opens the session of that row |
@@ -3611,16 +3611,16 @@ The server [works out how each request stands](#the-state-of-a-request). With on
 | `Esc` | clears typed text (twice), then closes what is open, then goes back to the sessions |
 | `←` with nothing typed where the cursor is | one step back, as `Esc`: closes what is open, then goes back to the sessions. In text it moves the cursor |
 
-An answer goes out at once. The next question opens, and the cursor stays on your answer: until the assistant has read it, `Enter` there opens it again to change it. Only one that can't be undone can't be changed.
+An answer goes out at once. The next question opens, and the cursor stays on your answer: until the assistant has read it, `Enter` there opens it again to change it. An answer to a question that can't be undone stays as it is.
 Its row says *not read yet* and since when, then that it was read, and leaves by itself 5 seconds later. Was it read before your change got there, the page says so and puts your words into the field. A wish or question that you typed stands in a line over the field until the assistant has sorted it: then it is under *Work*, or is answered under *Since you were here*. A question that ended without
 you keeps its row, with the reason, until you leave the page. A click within 1.5 seconds after a row left does nothing. Leaving the page
 doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. While the fleet server can't be reached it is tried again
 every few seconds as long as the view runs. Pictures of a question that waits open [with it in your browser](#answering-in-the-browser), where you can answer it too; those of one that is done open as one page from a private temporary folder. Nothing a session
 wrote runs in either, and neither loads anything from the web.
 
-**What is finished** stands under *Finished: fine to close?*, with since when it is there and where you find it. A row you closed with `1` says *closed just now* and isn't counted any more. It leaves after 8 seconds, or, while the
-cursor is on it, after a minute: until then `Enter` takes it back, unless the assistant knows already. After `2` the request goes back under *Work* with your words. An opened request has both as lines.
-A step of yours with more after it is a question, *fine to go on?*, and says what comes then. Where the assistant first has to read what you said last, there is no `1` yet. Closing needs a fleet server that
+**What is finished** stands under *Finished: fine to close?*, with since when it is there and where you find it. A row you closed with `1` says *closing…* until the fleet server has it, then *closed just now*, and isn't counted any more. It leaves after 8 seconds, or, while the
+cursor is on it, after a minute: until then, and until you leave the page, `Enter` takes it back, unless the assistant knows already. While the server doesn't answer, the row says so and it is tried again. After `2` the request goes back under *Work* with your words. An opened request has both as lines.
+A step of yours with more after it is a question, *fine to go on?*, and says where to look and what comes then. Where the assistant first has to read what you said last, there is no `1` yet. Closing needs a fleet server that
 [works out the states](#the-state-of-a-request).
 
 **What other sessions wait for** stands among the questions: each dialog and each permission prompt of a session on the list's

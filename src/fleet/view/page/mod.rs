@@ -460,7 +460,7 @@ struct Page {
     /// The level that the open levels were shown from.
     level_was: Level,
     /// The level that they set, until the list says that it is so.
-    setting: Option<levels::Setting>,
+    setting: BTreeMap<Area, levels::Setting>,
     /// The decision that they are asked about whether to undo it.
     undoing: Option<u64>,
     /// How reading the dialogs goes that aren't read yet.
@@ -473,6 +473,8 @@ struct Page {
     copied: Option<(Key, String)>,
     note: Option<(String, Instant)>,
     esc: Option<Instant>,
+    /// They had this page open before.
+    was_here: bool,
     /// When they last did something here.
     keyed: Option<Instant>,
     dropping: Option<u64>,
@@ -567,7 +569,7 @@ impl Page {
             scripts: script::Scripts::default(),
             behind: None,
             level_was: Level::Ask,
-            setting: None,
+            setting: BTreeMap::new(),
             undoing: None,
             reading: HashMap::new(),
             titles: HashMap::new(),
@@ -575,6 +577,7 @@ impl Page {
             copied: None,
             note: None,
             esc: None,
+            was_here: false,
             keyed: None,
             dropping: None,
             fine: BTreeMap::new(),
@@ -955,6 +958,7 @@ impl App {
                 if first {
                     p.opened = read.now;
                     p.since = read.whole.about.left_at.unwrap_or(read.made_at);
+                    p.was_here = read.whole.about.left_at.is_some();
                 }
                 (p.trouble, p.unread) = (None, None);
                 let there = |s: &Said| s.kept.is_some_and(|rev| rev <= read.rev);
@@ -984,13 +988,18 @@ impl App {
                 let begins = self.setup_came(was.as_ref(), now);
                 self.page_sync();
                 if begins {
+                    // A question that opens is not to be hidden behind it.
+                    self.page().leave_behind();
                     self.page_begin(now);
                 }
                 let p = self.lists.page.as_mut().expect("it is open");
-                if std::mem::take(&mut p.to_itself) {
+                // One that is being set up has no such page yet.
+                if std::mem::take(&mut p.to_itself) && p.setting_up().is_none() {
                     p.open_itself();
                 }
                 p.is_set(now);
+                // The request under the cursor may stand with its question now, or be over.
+                self.land(false, now);
             }
         }
     }
@@ -1122,6 +1131,9 @@ impl App {
 
     /// The questions that the owner has dealt with leave the page, each after its row said so for a while.
     pub(super) fn answers_leave(&mut self, now: Instant) {
+        if let Some(p) = &mut self.lists.page {
+            p.setting.retain(|_, s| s.flies(now));
+        }
         let Some(p) = &self.lists.page else {
             return;
         };
@@ -1662,7 +1674,7 @@ impl App {
         self.lists_changed();
         match (why, &mut self.lists.page) {
             (Some(why), Some(p)) => {
-                p.setting = None;
+                p.setting.clear();
                 p.words.failed = Some(why);
             }
             (Some(why), None) => self.set_status(why, true, now),

@@ -180,7 +180,11 @@ fn what_the_assistant_knows_already_is_not_taken_back() {
     p.has("closed just now");
     p.goes_by(Duration::from_secs(20));
     p.hasnt("Postcode check");
-    assert!(p.says().starts_with("↑↓ to choose"), "{}", p.says());
+    // The cursor is on the next one, which the key that was meant for this one doesn't close.
+    assert_eq!(p.page().at, Spot::Request(21));
+    assert_eq!(p.quick(KeyCode::Char('1')), Action::None);
+    p.has("not done: it changed just now, press again");
+    press(p.key(KeyCode::Char('1')));
 }
 
 #[test]

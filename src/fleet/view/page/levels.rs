@@ -13,7 +13,7 @@ use super::data::Read;
 use super::rows::Row;
 use super::script;
 use super::{Behind, Do, Held, HeldState, Key, Open, Page, Send, Spot, GIVE_UP, TOO_SOON};
-use crate::fleet::list::levels::{Area, Change, Decision, Level, Said, What};
+use crate::fleet::list::levels::{Area, Change, Decision, Level, Said, Sum, What};
 
 /// What a change can be answered with, before the owner's own words.
 pub(super) const SAYS: [&str; 3] = [
@@ -307,7 +307,7 @@ impl Page {
 
     /// Whether a change of `a` is on its way.
     pub(super) fn sets(&self, a: Area) -> bool {
-        self.setting.as_ref().is_some_and(|s| s.area == a)
+        self.setting.contains_key(&a)
     }
 
     /// `Releases stays at “ask about some”`
@@ -329,12 +329,18 @@ impl Page {
         a.from_now(level).filter(|_| a.does(level) == Some(does))
     }
 
-    /// The level they set is so: the bottom line says what that means.
+    /// What they set is so: the bottom line says what that means.
     pub(super) fn is_set(&mut self, now: Instant) {
-        let Some((s, read)) = self.setting.as_ref().zip(self.read.as_ref()) else {
+        let all: Vec<(Area, Level)> = self.setting.iter().map(|(a, s)| (*a, s.level)).collect();
+        for (a, l) in all {
+            self.is_at(a, l, now);
+        }
+    }
+
+    fn is_at(&mut self, a: Area, l: Level, now: Instant) {
+        let Some((s, read)) = self.setting.get(&a).zip(self.read.as_ref()) else {
             return;
         };
-        let (a, l) = (s.area, s.level);
         // Another limit is no other level.
         let same = a == Area::Money && read.whole.moved(a).map(|m| m.at) == s.moved_at;
         if read.whole.level(a) != l || same {
@@ -348,18 +354,24 @@ impl Page {
             (_, Some(t)) => format!("Set: from now on {t}."),
             (_, None) => format!("Set: {} is at “{}” now.", a.name(), l.name()),
         };
-        self.setting = None;
+        self.setting.remove(&a);
         self.note(says, now);
     }
 }
 
 /// A level that was set here and isn't on the list yet.
 pub(super) struct Setting {
-    area: Area,
     level: Level,
     /// When the area was last changed before that.
     moved_at: Option<u64>,
     at: Instant,
+}
+
+impl Setting {
+    /// Whether it may still come.
+    pub(super) fn flies(&self, now: Instant) -> bool {
+        within(Some(self.at), now, GIVE_UP)
+    }
 }
 
 impl App {
@@ -485,8 +497,7 @@ impl App {
         let does = read.does(area, level).map(|o| o.does.clone());
         let p = self.page();
         let money = (area, level) == (Area::Money, Level::All);
-        let flies = p.setting.as_ref().filter(|s| s.area == area);
-        if let Some(s) = flies.filter(|s| within(Some(s.at), now, GIVE_UP)) {
+        if let Some(s) = p.setting.get(&area).filter(|s| s.flies(now)) {
             let text = format!("not changed: “{}” is still on its way", s.level.name());
             p.note(text, now);
             return Action::None;
@@ -503,18 +514,29 @@ impl App {
             p.note("type the limit first, such as 50 €", now);
             return Action::None;
         }
+        // The server says nothing of a limit that is so already.
+        let same = (p.read.as_ref().and_then(|r| r.whole.limit()))
+            .filter(|most| money && Sum::read(&limit).is_ok_and(|sum| sum == **most));
+        if let Some(text) =
+            same.map(|most| format!("Nothing changed: the limit is {most} already."))
+        {
+            p.words.limit.clear();
+            p.fold_area(false, now);
+            p.note(text, now);
+            return Action::None;
+        }
         let mut body = json!({ "area": area, "level": level, "from": from, "does": does });
         if money {
             body["limit"] = limit.into();
         } else {
             p.fold_area(false, now);
         }
-        p.setting = Some(Setting {
-            area,
+        let set = Setting {
             level,
             moved_at,
             at: now,
-        });
+        };
+        p.setting.insert(area, set);
         p.set("levels".into(), body, "Not changed", now)
     }
 

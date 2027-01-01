@@ -114,7 +114,7 @@ impl Chat {
                         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
                     }
                     // One that can't be read is not asked for again and again.
-                    Err(e) => rev = e.rev.unwrap_or(rev),
+                    Err(e) => (rev, mark) = (e.rev.unwrap_or(h.rev), h.mark),
                 }
             }
         }

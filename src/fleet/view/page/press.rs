@@ -544,11 +544,17 @@ impl App {
                 rev < at || within(Some(f.at), now, shown)
             }
         });
-        for (n, back) in all {
-            // One that was taken back stays where it is.
-            if !back && !p.fine.contains_key(&n) {
-                p.left = Some(now);
-            }
+        // One that was taken back stays where it is.
+        let left = |(n, back): &(u64, bool)| !back && !p.fine.contains_key(n);
+        if !all.iter().any(left) {
+            return;
+        }
+        p.left = Some(now);
+        self.land(false, now);
+        let p = self.page();
+        if p.on_request() != here {
+            // What is pressed now was for the row that left.
+            p.other = Some(now);
         }
     }
 }
