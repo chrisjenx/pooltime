@@ -2139,6 +2139,10 @@ it starts and once a day (see [Through the fleet server](#through-the-fleet-serv
 that runs already keeps the hooks it started with until it is restarted or you type
 `/reload-plugins` there.
 
+**When a dialog or a plan is over**, its hook is let go and the session has no `dialog_hook` or `plan` any more. Two signs say so,
+either of them enough: the session's transcript has the answer, or Claude Code says that the session does nothing (`idle`) for 5 seconds.
+At a dialog it says `waiting`. The second sign doesn't count for a dialog of a subagent, whose session may do nothing meanwhile.
+
 **When the agent restarts**, as it does for every update, the waiting hooks stay and go to the next agent,
 which has them within seconds. So does the hook of a dialog that opened while no agent was there. A hook
 looks for an agent every second for up to an hour, and ends when the dialog is answered meanwhile,

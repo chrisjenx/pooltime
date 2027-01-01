@@ -1240,6 +1240,8 @@ async fn report_loop(
                     );
                 }
                 refs.apply(&mut sessions);
+                let default = profiles.default().id.as_str();
+                profiles.dialogs().look(&sessions, &listing.failed, default);
                 profiles.dialogs().mark(&mut sessions);
                 profiles.prompts().mark(&mut sessions);
                 shell_checks.look(profiles, &mut sessions, complete, crate::util::now_ms());
