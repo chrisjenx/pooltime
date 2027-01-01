@@ -148,11 +148,11 @@ impl Builder<'_> {
     }
 
     /// Whether request `n` stands where it was only for what they write there.
-    pub(super) fn only_stays(&self, n: u64) -> bool {
+    pub(in super::super) fn only_stays(&self, n: u64) -> bool {
         self.page.stays_in(n).is_some() && !self.waits_for_yes(n)
     }
 
-    pub(super) fn at_state(&self, state: State) -> Vec<u64> {
+    pub(in super::super) fn at_state(&self, state: State) -> Vec<u64> {
         let all = self.groups.iter().filter(|(_, s)| *s == state);
         all.map(|(n, _)| *n).collect()
     }

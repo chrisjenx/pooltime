@@ -175,6 +175,8 @@ struct Tab {
     key: String,
     who: String,
     pages: Pages,
+    /// The step that the page says it is on.
+    step: usize,
     told: Arc<Mutex<Vec<Tell>>>,
     /// What the view hears of the fleet's sessions.
     listed: watch::Sender<Option<Arc<Snapshot>>>,
@@ -185,6 +187,11 @@ struct Tab {
 
 impl Tab {
     async fn of(f: &Fake, of: Of) -> Tab {
+        Tab::on(f, of, None).await
+    }
+
+    /// A page opened from the assistant's page of `list`, where that is given.
+    async fn on(f: &Fake, of: Of, list: Option<&str>) -> Tab {
         let dir = tempfile::tempdir().unwrap();
         let cert = dir.path().join("cert.pem");
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
@@ -203,12 +210,13 @@ impl Tab {
         let links = links::serve(client.clone()).unwrap();
         let (listed, its) = watch::channel(None);
         let pages = Pages::new(client, links, its, dir.path().into(), tell);
-        let (key, file) = pages.make(of).await.unwrap();
+        let (key, file) = pages.make(of, list.map(str::to_owned)).await.unwrap();
         Tab {
             port: *pages.0.port.get().unwrap(),
             key,
             who: "page-one".into(),
             pages,
+            step: 0,
             told,
             listed,
             file,
@@ -245,6 +253,7 @@ impl Tab {
         for (k, v) in [("origin", "null"), (KEY, &self.key), (WHO, &self.who)] {
             h.insert(axum::http::HeaderName::from_static(k), v.parse().unwrap());
         }
+        h.insert("x-pooltime-step", self.step.into());
         h
     }
 
@@ -279,7 +288,7 @@ impl Tab {
 
     /// The page is up for long enough to take an answer.
     fn settled(&self) {
-        for p in self.pages.all().values() {
+        for p in self.pages.slots() {
             let mut n = p.now();
             n.came_up = n.came_up.and_then(|t| t.checked_sub(SETTLED));
         }
@@ -307,7 +316,7 @@ impl Tab {
 
     /// The question is read again at the next call.
     fn later(&self) {
-        for p in self.pages.all().values() {
+        for p in self.pages.slots() {
             p.now().read_at = None;
         }
     }
@@ -486,7 +495,7 @@ async fn a_key_is_for_one_question_and_one_page() {
         .starts_with(".page.tmp-"));
     // None so soon: where a browser had read the file already, its page ends the key before that.
     let version = t.version().await;
-    for p in t.pages.all().values() {
+    for p in t.pages.slots() {
         // However long this took.
         p.now().came_up = Some(Instant::now());
     }
@@ -526,7 +535,7 @@ async fn a_key_that_no_page_used_ends() {
         session: "s".into(),
         id: None,
     };
-    let (_, file) = pages.make(of).await.unwrap();
+    let (_, file) = pages.make(of, None).await.unwrap();
     assert!(file.exists() && pages.all().len() == 1);
     tokio::time::sleep(COMES_UP + Duration::from_secs(1)).await;
     assert!(!file.exists() && pages.all().is_empty());
@@ -712,9 +721,10 @@ async fn nothing_brings_an_ended_key_back() {
     // The question is being read.
     *f.slow_read.lock().unwrap() = slow;
     let t = Tab::dialog(&f).await;
-    let page = t.pages.all().values().next().unwrap().clone();
+    let page = t.pages.slots().remove(0);
+    let tab = t.pages.all().values().next().unwrap().clone();
     let ((status, _), ()) = tokio::join!(t.call("now", json!({})), async {
-        until(|| page.now().by.is_some()).await;
+        until(|| tab.by.lock().unwrap().is_some()).await;
         other(&t).await;
     });
     assert_eq!(status, 403);
@@ -1149,7 +1159,7 @@ async fn the_view_ends_only_when_nothing_is_on_its_way() {
         session: "s-lead".into(),
         id: None,
     };
-    let (_, file) = t.pages.make(of).await.unwrap();
+    let (_, file) = t.pages.make(of, None).await.unwrap();
     assert!(file.exists());
     t.pages.tidy();
     assert!(!file.exists());
@@ -1486,4 +1496,449 @@ async fn a_long_plan_is_read_whole_before_its_yes() {
             state == "open"
         );
     }
+}
+
+/// Three questions on the list, all of them open.
+fn three() -> Value {
+    let mut list = a_list(false);
+    let q = |text: &str| json!({"text": text, "options": [{"label": "Yes"}, {"label": "No"}], "kind": "look", "at": 1});
+    list["questions"]["Q8"] = q("Which colour?");
+    list["questions"]["Q9"] = q("Send it Friday?");
+    list
+}
+
+fn waits(n: u64, title: &str) -> Waiting {
+    let list = "l1".to_owned();
+    Waiting {
+        key: Some(super::super::page::Key::Asked(n)),
+        of: Some(Of::List { list, n }),
+        title: title.into(),
+    }
+}
+
+/// A page for the first of three, opened from the assistant's page.
+async fn stack(f: &Fake) -> Tab {
+    *f.list.lock().unwrap() = three();
+    let (list, n) = ("l1".into(), 7);
+    let t = Tab::on(f, Of::List { list, n }, Some("l1")).await;
+    let all = vec![
+        waits(7, "Build it?"),
+        waits(8, "Which colour?"),
+        waits(9, "Send it Friday?"),
+    ];
+    t.pages.waiting("l1", all);
+    t
+}
+
+impl Tab {
+    async fn move_on(&mut self, what: &str, body: Value) -> Value {
+        let (status, v) = self.call(what, body).await;
+        assert_eq!(status, 200, "{v}");
+        self.step = v["step"].as_u64().unwrap_or_default() as usize;
+        v
+    }
+
+    async fn next(&mut self) -> Value {
+        self.move_on("next", json!({})).await
+    }
+
+    async fn skip(&mut self) -> Value {
+        self.move_on("next", json!({"skip": true})).await
+    }
+
+    async fn yes(&self) {
+        let (status, v) = self.answer(json!({"picked": [1]})).await;
+        assert_eq!((status, &v["state"]), (200, &json!("sent")), "{v}");
+    }
+}
+
+fn asked(v: &Value) -> &str {
+    v["ask"]["questions"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+}
+
+fn went_to(f: &Fake) -> Vec<String> {
+    f.sent().into_iter().map(|(to, _)| to).collect()
+}
+
+#[tokio::test]
+async fn after_an_answer_the_page_goes_on_until_none_is_left() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    assert_eq!(t.now().await["stack"]["more"], 2);
+    t.yes().await;
+    let v = t.next().await;
+    assert_eq!(
+        (asked(&v), &v["stack"]["more"]),
+        ("Which colour?", &json!(1)),
+        "{v}"
+    );
+    let line = &v["stack"]["lines"][0];
+    assert_eq!(
+        (
+            &line["state"],
+            &line["said"],
+            &line["step"],
+            &line["change"]
+        ),
+        (&json!("sent"), &json!("Yes"), &json!(0), &json!(true))
+    );
+    t.yes().await;
+    assert_eq!(asked(&t.next().await), "Send it Friday?");
+    t.yes().await;
+    let v = t.next().await;
+    assert_eq!(v["stack"]["end"], true, "{v}");
+    assert_eq!(went_to(&f), ["list l1 Q7", "list l1 Q8", "list l1 Q9"]);
+}
+
+/// An answer reaches the question that was on the screen when it was given, and no other.
+#[tokio::test]
+async fn no_answer_reaches_another_question() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    let first = t.version().await;
+    t.yes().await;
+    t.next().await;
+    let second = t.version().await;
+    t.settled();
+    let body = |v: &str| json!({"version": v, "answers": [{"picked": [2]}]});
+    // A press that was for the first, late.
+    assert_eq!(t.call("answer", body(&second)).await.0, 200);
+    let sent = went_to(&f);
+    assert_eq!(sent, ["list l1 Q7", "list l1 Q8"]);
+    t.step = 0;
+    let (status, why) = t.call("answer", body(&first)).await;
+    assert_eq!(status, 409, "{why}");
+    assert_eq!(t.send("picture", t.headers(), PNG).await.0, 409);
+    t.step = 1;
+    assert_eq!(t.call("answer", body(&first)).await.0, 409);
+    assert_eq!(went_to(&f), sent);
+}
+
+/// A double click or a held Enter: the page moves once, and the next question takes nothing at once.
+#[tokio::test]
+async fn a_second_press_moves_once_and_answers_nothing() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    // Nothing is answered: "next" is no skip.
+    t.now().await;
+    assert_eq!(t.next().await["step"], 0);
+    t.yes().await;
+    let (one, two) = tokio::join!(t.call("next", json!({})), t.call("next", json!({})));
+    assert_eq!(
+        (one.1["step"].as_u64(), two.1["step"].as_u64()),
+        (Some(1), Some(1))
+    );
+    t.step = 1;
+    let version = t.version().await;
+    let body = json!({"version": version, "answers": [{"picked": [1]}]});
+    let (status, why) = t.call("answer", body).await;
+    assert_eq!(
+        (status, why),
+        (409, json!("Not sent yet. Press Send again."))
+    );
+    assert_eq!(went_to(&f), ["list l1 Q7"]);
+    // Skip twice, from the same screen.
+    let (a, b) = tokio::join!(
+        t.call("next", json!({"skip": true})),
+        t.call("next", json!({"skip": true}))
+    );
+    assert_eq!(
+        (a.1["step"].as_u64(), b.1["step"].as_u64()),
+        (Some(2), Some(2))
+    );
+}
+
+#[tokio::test]
+async fn a_question_that_changes_or_is_over_takes_no_old_answer() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    t.yes().await;
+    t.next().await;
+    let version = t.version().await;
+    t.settled();
+    f.list.lock().unwrap()["questions"]["Q8"]["text"] = json!("Which size?");
+    let body = json!({"version": version, "answers": [{"picked": [1]}]});
+    let (_, v) = t.call("answer", body).await;
+    assert_eq!(
+        (asked(&v), &v["state"]),
+        ("Which size?", &json!("open")),
+        "{v}"
+    );
+    // Answered elsewhere while it is on the screen: it says so, and stays until they go on.
+    f.list.lock().unwrap()["questions"]["Q8"]["settled_at"] = json!(3);
+    t.later();
+    let v = t.now().await;
+    assert_eq!(
+        (&v["state"], &v["step"]),
+        (&json!("over"), &json!(1)),
+        "{v}"
+    );
+    assert_eq!(asked(&t.next().await), "Send it Friday?");
+    assert_eq!(went_to(&f), ["list l1 Q7"]);
+}
+
+/// What was answered elsewhere drops out, what the page can't answer is named at the end, and nothing beside
+/// what waits on that assistant's page is ever shown.
+#[tokio::test]
+async fn it_shows_only_what_waits_there_and_can_be_answered() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    {
+        let mut l = f.list.lock().unwrap();
+        l["questions"]["Q8"]["settled_at"] = json!(3);
+        l["questions"]["Q9"]["for_good"] = json!(true);
+        l["questions"]["Q10"] = l["questions"]["Q7"].clone();
+    }
+    let prompt = Waiting {
+        key: None,
+        of: None,
+        title: "Shop wants to run a command".into(),
+    };
+    let all = vec![
+        waits(7, "Build it?"),
+        waits(8, "Which colour?"),
+        waits(9, "Send it Friday?"),
+        prompt,
+    ];
+    t.pages.waiting("l1", all);
+    t.yes().await;
+    let v = t.next().await;
+    assert_eq!(
+        (&v["stack"]["end"], &v["step"]),
+        (&json!(true), &json!(0)),
+        "{v}"
+    );
+    assert_eq!(
+        v["stack"]["only"],
+        json!(["Shop wants to run a command", "Send it Friday?"])
+    );
+    // There is no step to go to but those that were shown.
+    assert_eq!(t.move_on("go", json!({"to": 3})).await["step"], 0);
+
+    // A new one joins, and comes when they go on.
+    let mut all = vec![waits(7, "Build it?"), waits(10, "Build it?")];
+    t.pages.waiting("l1", all.clone());
+    let v = t.now().await;
+    assert_eq!(
+        (&v["step"], &v["stack"]["more"]),
+        (&json!(0), &json!(1)),
+        "{v}"
+    );
+    assert_eq!(t.next().await["step"], 1);
+
+    // A page that a session's question opened has its one question.
+    let mut alone = Tab::list(&f).await;
+    all.push(waits(9, "Send it Friday?"));
+    alone.pages.waiting("l1", all);
+    alone.yes().await;
+    let v = alone.move_on("next", json!({})).await;
+    assert_eq!((v.get("stack"), v.get("step")), (None, None), "{v}");
+}
+
+#[tokio::test]
+async fn a_skipped_one_is_offered_at_the_end_and_an_earlier_answer_can_be_changed() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    t.now().await;
+    assert_eq!(asked(&t.skip().await), "Which colour?");
+    t.yes().await;
+    t.next().await;
+    t.yes().await;
+    let v = t.next().await;
+    assert_eq!(v["stack"]["end"], true);
+    assert_eq!(
+        v["stack"]["skipped"],
+        json!([{"step": 0, "title": "Build it?"}])
+    );
+    let v = t.move_on("go", json!({"to": 0})).await;
+    assert_eq!(
+        (&v["step"], &v["stack"]["end"]),
+        (&json!(0), &json!(false)),
+        "{v}"
+    );
+    t.yes().await;
+    assert_eq!(went_to(&f), ["list l1 Q8", "list l1 Q9", "list l1 Q7"]);
+}
+
+/// On its way still, an earlier one can be taken back from the next; one that fails later says so.
+#[tokio::test]
+async fn an_earlier_answer_that_waits_can_be_taken_back() {
+    let f = Fake::new();
+    *f.dialog.lock().unwrap() = json!([one("Build the card like this?")]);
+    *f.refuses.lock().unwrap() = Some((503, json!({"error": "it is busy", "code": "try_again"})));
+    *f.list.lock().unwrap() = three();
+    let (session, dialog) = ("s-cards".into(), "toolu_1".into());
+    let of = Of::Dialog {
+        session,
+        dialog,
+        of: None,
+    };
+    let mut t = Tab::on(&f, of, Some("l1")).await;
+    t.pages.waiting("l1", vec![waits(8, "Which colour?")]);
+    let (_, v) = t.answer(json!({"picked": [1]})).await;
+    assert_eq!(v["state"], "waiting", "{v}");
+    let v = t.next().await;
+    assert_eq!(asked(&v), "Which colour?");
+    let line = &v["stack"]["lines"][0];
+    assert_eq!(
+        (&line["state"], &line["back"]),
+        (&json!("waiting"), &json!(true)),
+        "{v}"
+    );
+    t.step = 0;
+    t.call("back", json!({})).await;
+    t.step = 1;
+    let v = t.move_on("go", json!({"to": 0})).await;
+    assert_eq!(v["state"], "open", "{v}");
+    until(|| matches!(t.told.lock().unwrap().last(), Some(Tell::Back(_)))).await;
+}
+
+#[tokio::test]
+async fn a_second_page_ends_every_step() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    t.yes().await;
+    t.next().await;
+    let version = t.version().await;
+    t.settled();
+    let first = std::mem::replace(&mut t.who, "page-two".into());
+    assert_eq!(t.call("now", json!({})).await.0, 403);
+    t.who = first;
+    let body = json!({"version": version, "answers": [{"picked": [1]}]});
+    assert_eq!(t.call("answer", body).await.0, 403);
+    assert_eq!(t.call("next", json!({})).await.0, 403);
+    assert_eq!(went_to(&f), ["list l1 Q7"]);
+}
+
+/// While a session is open the view says nothing of what was answered in it: the page reads for itself then.
+#[tokio::test]
+async fn while_a_session_is_open_the_page_reads_what_became_of_an_answer() {
+    let f = Fake::new();
+    let t = Tab::dialog(&f).await;
+    t.version().await;
+    let mut its = Here {
+        list: None,
+        key: super::super::page::Key::Dialog("s-cards".into(), "toolu_1".into()),
+        said: "No".into(),
+        arrived: false,
+    };
+    t.pages.here(|| vec![its.clone()]);
+    t.pages.away();
+    assert_eq!(t.now().await["state"], "there", "it is still on its way");
+    // It was refused: the question is as open as before.
+    tokio::time::sleep(AWAY * 2).await;
+    t.later();
+    t.comes_to("open").await;
+    // Back in the view, which has the last word again.
+    its.arrived = true;
+    t.pages.here(|| vec![its.clone()]);
+    assert_eq!(t.now().await["state"], "there");
+}
+
+/// Nothing was heard of it, and another answer is there by the next try: it is not called unsent.
+#[tokio::test]
+async fn an_answer_that_may_have_arrived_is_not_called_unsent() {
+    let f = Fake::new();
+    *f.list.lock().unwrap() = a_list(false);
+    *f.lost.lock().unwrap() = true;
+    let t = Tab::list(&f).await;
+    t.answer(json!({"picked": [2]})).await;
+    f.list.lock().unwrap()["questions"]["Q7"]["answer"] =
+        json!({"picked": 1, "at": 2, "source": "pressed"});
+    until(|| matches!(t.told.lock().unwrap().last(), Some(Tell::Back(_)))).await;
+    let v = t.now().await;
+    assert_eq!(v["maybe"], true, "{v}");
+    assert!(!v["note"].as_str().unwrap().starts_with("Not sent"), "{v}");
+}
+
+/// Left for an earlier answer, a question is not lost: the page comes back to it before it goes on.
+#[tokio::test]
+async fn one_that_was_left_to_change_an_earlier_answer_comes_back() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    t.yes().await;
+    t.next().await;
+    assert_eq!(t.move_on("go", json!({"to": 0})).await["stack"]["more"], 2);
+    let v = t.next().await;
+    assert_eq!((asked(&v), &v["step"]), ("Which colour?", &json!(1)), "{v}");
+    t.yes().await;
+    assert_eq!(asked(&t.next().await), "Send it Friday?");
+}
+
+/// Whether the answer from here is the one that went is said of the question on the screen.
+#[tokio::test]
+async fn the_page_is_told_whether_its_own_answer_went() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    assert_eq!(t.now().await["ours"], false);
+    t.yes().await;
+    assert_eq!(t.now().await["ours"], true);
+    t.next().await;
+    assert_eq!(t.move_on("go", json!({"to": 0})).await["ours"], true);
+}
+
+/// An earlier one that may have arrived before what is there keeps its line.
+#[tokio::test]
+async fn an_earlier_answer_that_may_have_arrived_keeps_its_line() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    *f.lost.lock().unwrap() = true;
+    t.answer(json!({"picked": [2]})).await;
+    t.next().await;
+    f.list.lock().unwrap()["questions"]["Q7"]["answer"] =
+        json!({"picked": 1, "at": 2, "source": "pressed"});
+    until(|| matches!(t.told.lock().unwrap().last(), Some(Tell::Back(_)))).await;
+    let v = t.now().await;
+    assert_eq!(v["stack"]["lines"][0]["state"], "unsure", "{v}");
+}
+
+/// Answered elsewhere while it is on the screen, also where that answer can still be changed: they go on.
+#[tokio::test]
+async fn next_question_goes_on_from_one_that_was_answered_elsewhere() {
+    // On the phone, say.
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    t.now().await;
+    f.list.lock().unwrap()["questions"]["Q7"]["answer"] =
+        json!({"picked": 1, "at": 2, "source": "pressed"});
+    t.later();
+    let v = t.now().await;
+    assert_eq!(v["ask"]["answer"]["text"], "Yes", "{v}");
+    assert_eq!(asked(&t.next().await), "Which colour?");
+    // Left like that, it is not brought back.
+    t.yes().await;
+    assert_eq!(asked(&t.next().await), "Send it Friday?");
+
+    // In the view.
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    t.now().await;
+    t.pages.here(|| {
+        vec![Here {
+            list: Some("l1".into()),
+            key: super::super::page::Key::Asked(7),
+            said: "No".into(),
+            arrived: true,
+        }]
+    });
+    assert_eq!(t.now().await["state"], "there");
+    assert_eq!(asked(&t.next().await), "Which colour?");
+}
+
+/// Left, and one that the page can't answer by now: it is named at the end.
+#[tokio::test]
+async fn a_left_one_that_takes_no_answer_any_more_is_named_at_the_end() {
+    let f = Fake::new();
+    let mut t = stack(&f).await;
+    t.yes().await;
+    t.next().await;
+    t.move_on("go", json!({"to": 0})).await;
+    f.list.lock().unwrap()["questions"]["Q8"]["for_good"] = json!(true);
+    t.move_on("go", json!({"to": 1})).await;
+    t.later();
+    assert_eq!(t.now().await["state"], "terminal");
+    let v = t.move_on("go", json!({"to": 0})).await;
+    assert_eq!(v["stack"]["only"], json!(["Which colour?"]), "{v}");
 }
