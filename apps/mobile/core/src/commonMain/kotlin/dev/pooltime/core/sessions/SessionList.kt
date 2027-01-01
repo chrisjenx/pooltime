@@ -245,8 +245,8 @@ data class Filter(val text: String = "", val state: String? = null, val name: St
             if (!ok) return false
         }
         return text.isEmpty() || n.contains(text) || summary(s).lowercase().contains(text) ||
-            s.needsYou?.let { oneLine(it.what).lowercase().contains(text) } == true ||
-            s.news?.let { oneLine(it.text).lowercase().contains(text) } == true
+            s.needsYou?.let { plainLine(it.what).lowercase().contains(text) } == true ||
+            s.news?.let { plainLine(it.text).lowercase().contains(text) } == true
     }
 
     companion object {
@@ -304,7 +304,7 @@ private val CODE_OR_BOLD = Regex("(`+)([^`]+)\\1|(?<!\\S)\\*\\*(?=[^\\s*/])(.*?[
  * [text] on one line, without the marks of code and bold. Not by the markdown parser: a row often has
  * bare globs and sums (`2**3`), and those must stay what they are.
  */
-private fun plainLine(text: String): String = unmarked(oneLine(text))
+fun plainLine(text: String): String = unmarked(oneLine(text))
 
 private fun unmarked(line: String): String =
     CODE_OR_BOLD.replace(line) { m -> m.groupValues[2].ifEmpty { unmarked(m.groupValues[3]) } }

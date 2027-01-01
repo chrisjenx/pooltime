@@ -483,5 +483,7 @@ class SessionListTest {
         assertEquals("Should I change src/**/*.kt and lib/**/*.ts?", row("Should I change `src/**/*.kt` and `lib/**/*.ts`?"))
         for (same in listOf("src/**/*.kt and lib/**/*.ts", "**/*.kt and **/*.ts", "2**3 or 2**4", "f(**a) or f(**b)", "2 ** 3 ** 4")) assertEquals(same, row(same))
         assertEquals("Check next", flagLine(s.copy(needsYou = NeedsYou(what = "Check `next`", since = 1)), underNeedsInput = true)?.text?.substringBefore(" · "))
+        // The search finds what the row shows.
+        assertTrue(Filter.parse("check next").matches(s.copy(needsYou = NeedsYou(what = "Check `next`", since = 1))))
     }
 }
