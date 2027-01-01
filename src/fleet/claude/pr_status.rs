@@ -317,9 +317,8 @@ pub(crate) fn query(
 /// The pull request at `url`, by a read that is free while it stays as it is.
 fn again(gh: &Path, url: &str, signin: Option<&Secret>) -> Result<Known, String> {
     let (repo, n) = parse_url(url).ok_or(FAILED)?;
-    let path = format!("repos/{repo}/pulls/{n}");
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-    match super::gh_rest::get(gh, &path, signin, super::gh_rest::pull) {
+    match super::gh_rest::state(gh, &repo, n, signin) {
         Ok(v) => Ok(Known {
             title: text(&v["title"]),
             state: text(&v["state"]),
@@ -530,7 +529,7 @@ pub(crate) mod tests {
         assert_eq!(ask_again(), ("New name".into(), "open".into()));
         assert_eq!(ask_again(), ("New name".into(), "open".into()));
         let c = calls(dir.path());
-        assert_eq!(c[0], "api -i repos/acme/app/pulls/55");
+        assert_eq!(c[0], "api -i repos/acme/app/issues/55");
         assert!(c[1].contains("If-None-Match"), "{}", c[1]);
     }
 
@@ -539,7 +538,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gh = fake_gh(
             dir.path(),
-            &format!("case \"$*\" in *pulls/55*) printf 'HTTP/2.0 403 Forbidden\\n\\n{{}}'; exit 1;; esac\necho '{ANSWER}'"),
+            &format!("case \"$*\" in *issues/55* | *pulls/55*) printf 'HTTP/2.0 403 Forbidden\\n\\n{{}}'; exit 1;; esac\necho '{ANSWER}'"),
         );
         let s = PrStatus::with_gh(gh);
         let open = Known {

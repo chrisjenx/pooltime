@@ -15,7 +15,14 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 
 /** Which assistants' lists there are, without what is on them (`GET /lists`). */
-data class ListHead(val id: String, val rev: Long, /** How far its set-up is: that can change with time alone. */ val setUp: String = "")
+data class ListHead(
+    val id: String,
+    val rev: Long,
+    /** How far its set-up is: that can change with time alone. */
+    val setUp: String = "",
+    /** [OwnerList.sessions]. */
+    val sessions: List<String>? = null,
+)
 
 /** Whether an assistant works, as its owner set it (`list::Running`). */
 enum class Running { SettingUp, On, Paused, Off }
@@ -98,6 +105,8 @@ data class OwnerList(
     val setUp: SetUp? = null,
     /** What its decisions fall under, with the levels there are. */
     val areas: List<Area> = emptyList(),
+    /** The sessions that are its, which only the server's overview of the lists says: null from an older server. */
+    val sessions: List<String>? = null,
 ) {
     /** What is under way: first what stands still, then by the project's stages; within one, as it was asked for. */
     val inWork: List<Wanted> by lazy {
@@ -124,7 +133,7 @@ private val ASKS = setOf("text", "options", "pick", "why", "detail", "pictures",
 fun parseHeads(text: String): List<ListHead> = (root(text)["lists"] as? JsonArray).orEmpty().mapNotNull { e ->
     val o = e as? JsonObject ?: return@mapNotNull null
     val s = o["setup"] as? JsonObject
-    ListHead(o.text("id") ?: return@mapNotNull null, o.long("rev") ?: 0, s?.let { "${it.text("state")} ${it.text("why")}" }.orEmpty())
+    ListHead(o.text("id") ?: return@mapNotNull null, o.long("rev") ?: 0, s?.let { "${it.text("state")} ${it.text("why")}" }.orEmpty(), (o["sessions"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull })
 }
 
 /**

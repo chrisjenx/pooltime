@@ -236,6 +236,29 @@ fn a_pick_in_a_view_takes_back_what_was_set() {
 }
 
 #[test]
+fn a_pick_stands_until_something_is_set_over_it() {
+    let job = Job::new(json!(["--model", "opus"]));
+    let stands = || pick(job.cfg(), "abc", &job.state().respawn_flags);
+    assert_eq!(stands(), None);
+    let day = now_ms() - 24 * 3_600_000;
+    job.put(HOOK_FILE, json!({"pid": 7, "picked": {"model": day}}));
+    assert_eq!(stands(), Some(day));
+    // Another effort is not over the model.
+    job.set(None, Some("low"));
+    assert_eq!(stands(), Some(day));
+    job.set(Some("sonnet"), None);
+    assert_eq!(stands(), None);
+    // It went unanswered, so the session is back on the pick.
+    job.put(
+        HOOK_FILE,
+        json!({"pid": 7, "picked": {"model": day}, "failed": {"at": now_ms() + 1000}}),
+    );
+    assert_eq!(stands(), Some(day));
+    picked(job.cfg(), "abc", false, true).unwrap();
+    assert!(stands().unwrap() > day);
+}
+
+#[test]
 fn what_the_owner_picked_cant_be_tuned_over_for_ten_minutes() {
     const MIN: u64 = 60_000;
     let job = Job::new(json!(["--model", "opus", "--effort", "max"]));

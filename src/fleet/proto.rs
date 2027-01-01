@@ -121,6 +121,8 @@ pub mod capability {
     /// Sends a session's requests on another model and effort without a restart
     /// ([`super::Command::Tune`]) and reports [`super::ModelInfo::tuned`].
     pub const TUNE: &str = "tune";
+    /// Reports that the user picked a session's model or effort ([`super::ModelInfo::picked`]).
+    pub const PICKS: &str = "picks";
     /// Respawns sessions on the installed Claude Code ([`super::Command::Respawn`]) and reports
     /// [`super::SessionInfo::claude`].
     pub const RESPAWN: &str = "respawn";
@@ -1506,6 +1508,10 @@ pub struct ModelInfo {
     /// What `fleet_tune` set for it, while that holds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tuned: Option<Tuned>,
+    /// When the user last picked its model or effort themselves (unix ms), in the session or in a
+    /// view, while that stands. Older agents leave it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picked: Option<u64>,
 }
 
 /// What the session's requests go out on since a `fleet_tune` ([`Command::Tune`]), over its own

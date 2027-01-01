@@ -1368,6 +1368,9 @@ Option then no longer types other characters there, such as the `@` of some keyb
 Option key as it is. Without that, a Mac terminal types `π` for `Opt+P`. On the empty prompt the view takes that for
 the key where there are profiles to switch between, so there no task can start with a `π`.
 
+While a task is typed the list shows no cursor, so the keys for one session (`Ctrl+X`, `Ctrl+T`, `Ctrl+R`, `Ctrl+L`,
+`Ctrl+G`, `Ctrl+P`, `Opt+A`, `Opt+D`) do nothing and say so.
+
 Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
 `Opt+F`). When the prompt or a quick reply spans more than one row on screen, whether from new lines
 or wrapping, `↑`/`↓` move the cursor up or down a row, keeping its column where the row is long
@@ -1390,7 +1393,7 @@ has them. That cache only holds PRs Claude Code looked up itself, and it can go 
 being written, so the agent also asks GitHub: one `gh api graphql` query per repository covers
 up to 50 PRs, and up to 4 queries run per background round. PRs not covered wait for the next
 round. Answers are asked again every 2 minutes for an open PR, every 10 minutes for a closed one
-and every hour for a merged one. GitHub's answer wins over the cache. While a PR's title and state
+and once a day for a merged one. GitHub's answer wins over the cache. While a PR's title and state
 are unknown the view shows a dim `…`. When the lookup fails it adds why: `gh not signed in`,
 `gh not installed`, `rate limited`, `not found` or `PR lookup failed`. A failed round pauses the
 lookups for 1 to 10 minutes, depending on the reason.
@@ -1482,6 +1485,8 @@ why it can't go on, such as an unknown session or a move), or after 2 minutes wi
 the link back, enough for a server update and a pool handover. The list then says why. A
 machine that refuses a session you are opening (at its limit of attach streams, say) ends it at
 once with its reason; one you already had open is asked again until the 2 minutes run out.
+While a session opens, a server that can't be reached is tried for about 10 seconds. A no of the server's (no such
+machine, say) ends it at once.
 
 A lost link ends only the attach client, never the session. An agent that hangs up its
 `claude attach` processes before it restarts onto an update doesn't report that as the
@@ -2143,6 +2148,10 @@ it starts and once a day (see [Through the fleet server](#through-the-fleet-serv
 that runs already keeps the hooks it started with until it is restarted or you type
 `/reload-plugins` there.
 
+**When a dialog or a plan is over**, its hook is let go and the session has no `dialog_hook` or `plan` any more. Two signs say so,
+either of them enough: the session's transcript has the answer, or Claude Code says that the session does nothing (`idle`) for 5 seconds.
+At a dialog it says `waiting`. The second sign doesn't count for a dialog of a subagent, whose session may do nothing meanwhile.
+
 **When the agent restarts**, as it does for every update, the waiting hooks stay and go to the next agent,
 which has them within seconds. So does the hook of a dialog that opened while no agent was there. A hook
 looks for an agent every second for up to an hour, and ends when the dialog is answered meanwhile,
@@ -2431,6 +2440,8 @@ a 60-second lease on its agent (renewed every 20 s); the agent checks the sessio
 file (and its subagents' files) every 250 ms on its own disk and posts what is new. When the
 last view closes, the lease runs out and the agent stops reading. Pass `?after=` (the `after` of
 the last page or batch) to resume after a reconnect without gaps.
+When the session moves, the server ends the stream once the new machine lists it; the view
+reconnects there with the same `after`, as the move carries the transcript byte for byte.
 
 `GET /fleet/v1/sessions/{id}/transcript_page?before=` pages back through older messages
 (`?agent=ID` reads a subagent's transcript, `?machine=` prefers the session's row on that machine
@@ -2517,9 +2528,10 @@ job's folder
 - The answer says what the session last ran on, when the change applies and how many tokens its
   conversation has.
 - A new effort keeps the prompt cache. Another model loses it and reads the whole conversation anew,
-  so in a long session it only pays with much work left, or after the session slept over an hour (the
-  cache is gone then anyway). A small rest is cheapest handed, its work pushed, to a new small session with a
-  short hand-over, and sessions are told so.
+  so in a long session a middle one (`sonnet`) pays only with much work left, or after the session slept over
+  an hour (the cache is gone then anyway). `haiku` pays after a few requests: right for plain waiting, merging
+  and cleaning up. Any other small rest is best handed, its work pushed, to a new small session with a short
+  hand-over, and sessions are told so ([the numbers](#when-another-model-pays)).
 
 It is refused, with the reason:
 
@@ -2539,6 +2551,26 @@ hand it through the hook, tuned or not
 `model_info.tuned` says what was set (`model`, `effort`), what the session ran on before (`from`), who
 set it (`by`: a session's name, or its machine), when (`at`), and since when it is off because it went
 unanswered (`failed`). The agent and the server log each change.
+`model_info.picked` says when you last picked a model or an effort yourself, in the session or in a view, while that
+stands (older agents leave it out).
+
+### When another model pays
+
+Another model reads the whole conversation anew, as each model has a prompt cache of its own. Another effort keeps the
+cache. Claude Code keeps its cache for an hour. So for a session's last steps, by API prices:
+
+- With the cache still there, a smaller model pays only after a number of requests: for 279k tokens some 26 from Opus to
+  Sonnet, some 4 to Haiku. The median session made 16 more once its pull request was up. `fleet_tune`'s answer
+  says the number.
+- After an hour's sleep any model reads all of it anew, so a smaller one costs nothing extra.
+- A small new session for the rest is mostly cheaper than a long one that goes on.
+
+`list_show` tells an [assistant](#assistants-lists) behind each session what it runs on: `Fix login (opus-5-6, medium,
+279k tokens)`, and `your user's pick: leave it` where you picked that. That is how you have one left alone. For at most three
+sessions, those where it saves most, it also says what would pay: a smaller model after an hour's sleep, or a new
+session or lower effort while the checks of its pull request run or are green. Only for a session on Opus or Fable with
+100k tokens or more that is of the list's project, tagged automated, was not tuned yet and asks nothing, and that you
+neither untagged, typed in, nor picked for, on a machine whose agent lists the `picks` capability. These are hints, worked out when the assistant looks: no notice is sent for them, and pooltime changes no model by itself.
 
 ## Rewinding a session
 
@@ -3674,6 +3706,7 @@ The server [works out how each request stands](#the-state-of-a-request). With on
 | `1` on what is finished | *fine, close it*: it is closed at once, with its parts. On *fine to go on?* only your step passes, and it goes on. `Enter` on the row takes it back. Words that begin so close nothing: type on within a second, and `1. fix the cart` is text. An `Enter` within 1.5 seconds after the `1` takes nothing back |
 | `2` there | something is missing: write what, and `Enter` tells the assistant |
 | type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |
+| `Ctrl+V` there, or drop a picture | a screenshot goes with what you tell the assistant, as `[Image #1]` ([below](#pictures-for-the-assistant)) |
 | `→` on an empty field | on a closed question or request opens it, as `Enter` does; once that is open, the next `→` goes into its session, if it has one. Held down it only opens. On what you answered or closed there is nothing to open: it goes into the session at once, and takes nothing back |
 | `Ctrl+F` | finds, also in what is done |
 | `Ctrl+X` | opens [the assistant's own page](#the-assistants-own-page): what it may decide, how work gets done, its sessions, pause or turn off |
@@ -3755,6 +3788,18 @@ off, as does the line on top. `Esc` or `←` leads back to the list, where you w
 - **Its sessions** is one line, which `Enter` unfolds until you leave the list: what each works on, whether it is at work, asks you, is idle or done, and when it was last active. An idle one whose request isn't done is red. Sessions of the
   project that are not the assistant's are under *Others*. `Enter` or `→` on one opens it.
 
+#### Pictures for the assistant
+
+In the line at the bottom of an assistant's page, and in the line that tells it about a request or says what is missing,
+`Ctrl+V` pastes the clipboard's image as `[Image #1]`, and a pasted or dropped image file does the same, as in a quick
+reply (PNG, JPEG, GIF or WebP, up to 25 MB each). Delete the tag to leave the picture out. On `Enter` each picture is
+put into the folder of the assistant's session, also on another machine and while it sleeps, and the message on its list
+names it there (`[Image #1: .pooltime-uploads/picture-1.png]`), so the assistant can look at it. When a picture can't
+go (the assistant's session or its machine isn't there, its agent or the fleet server is too old, the file is too
+large), nothing is sent: your words and pictures are back in the line, and the page says why.
+
+An answer in your own words to a question takes no picture there yet; `Ctrl+P` answers in the browser, with pictures.
+
 ### Answering in the browser
 
 `Ctrl+P` in `pooltime view` opens a question as a page in your browser: on a session with a question dialog or a board, and on the
@@ -3770,10 +3815,20 @@ Linux) anywhere on the page or drop one, and press **Send** (`Cmd+Enter`). The s
 - 8 pictures at most, each up to 10 MB and 40 MB together: PNG, JPEG, GIF or WebP.
 - A question that changed is shown again and needs a new press. One that was answered elsewhere says that it is over; what you wrote stays, to copy.
 - Not on the page: permission prompts, a plan of which only the start is there, dialogs with previews, and a list's question that can't be undone. The page or the view says so.
-- It needs `pooltime view` open on the computer with the browser: the page can't send once the view ended.
+- It needs `pooltime view` open on the computer with the browser: the page can't send once the view ended. While you have a session open in the view, no new questions join.
+
+**It goes on to the next one.** A page that you opened from the assistant's page shows, once your answer is on its way, the next question that waits under *Needs you* there, in that order, until none is left.
+
+- A line at the top says who has your last answer, with **Change it** or **Take back** where that is possible, as above. If it didn't go after all, the line says so and leads back to it.
+- It says how many more wait. **Skip for now** leaves one waiting; the last screen offers it again.
+- What the page can't answer isn't shown in turn; the last screen names it.
+- One that was answered elsewhere is left out. The one on the screen says that it is over and waits for your **Next question**; nothing takes its place by itself. A new one joins behind.
+- The next question takes no answer for a moment after it came up, and nothing is chosen for you, so a double click or a held `Enter` does nothing.
+
+A page that a session's question or board opened has that one question.
 
 **Only your own press sends.** The page is a file that only your user can read, under `~/.pooltime/fleet` with a name that sessions are denied to read. It holds a
-key for this one question, and is deleted once it is shown. The view listens on a port of `127.0.0.1` that serves nothing and takes nothing without that key.
+key for this one question, or for those that wait on the assistant's page that it was opened from, and is deleted once it is shown. The view listens on a port of `127.0.0.1` that serves nothing and takes nothing without that key.
 A second page with the same key ends it. After a reload, open the question again from the view. What a session wrote is only ever drawn as text, under the name of the session that wrote it. A program that runs as your
 user can do what you can, here as in the terminal.
 
@@ -5460,8 +5515,10 @@ All sessions on all machines use one GitHub account, and with it its limits: 5,0
 takes two, `gh pr view` and `gh pr list` one or two), 5,000 calls an hour for REST, and 100 event subscriptions at a time.
 pooltime spends little of them:
 
-- **The agents' own lookups** (each session's pull requests, every other minute, and merged branches for the
-  [cleanup](#safe-worktree-auto-clean)) read REST with "only if it changed"; GitHub doesn't count an answer of "not modified".
+- **The agents' own lookups** read REST with "only if it changed"; GitHub doesn't count an answer of "not modified". How an open pull
+  request stands is asked every 2 minutes, where the answer changes with that one alone. Which pull requests a session's branch
+  has is asked every 2 minutes while there is none, which is free, and then every 10: that answer changes with every push to the
+  repository, and so mostly counts. The same goes for the [cleanup](#safe-worktree-auto-clean)'s look for merged ones.
 - **Waiting for checks:** `pooltime checks <PR URL>` (or `OWNER/REPO@REF`, for a branch, tag or commit) looks every 30 seconds in
   the same way, and asks `gh pr checks` once something failed or all are done. It prints that answer, and exits with 0 (none failed, or the pull request was merged), 1
   (one failed, none started within 10 minutes, the pull request was closed, or GitHub gave no answer) or 8 (still running after `--timeout` minutes, 300 by

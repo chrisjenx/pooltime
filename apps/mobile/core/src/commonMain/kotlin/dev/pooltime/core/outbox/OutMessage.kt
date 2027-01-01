@@ -13,6 +13,7 @@ import dev.pooltime.core.transcript.questionsOf
 import dev.pooltime.core.transcript.standsIn
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlin.time.Instant
 
 /** How far a message has got. */
@@ -160,9 +161,23 @@ data class OutMessage(
     val shown: List<ShownQuestion> = emptyList(),
     /** What its session said last and this answers: it goes while that is so, or nowhere. */
     val follows: After? = null,
+    /** It was kept back (a question, an away machine, no connection, a try that did not go): from then on it goes by itself only as no answer to one. */
+    val waited: Boolean = false,
+    /** Sent as no answer, its session's machine found a question open. */
+    val refused: Boolean = false,
+    /** The last try said nothing of a dialog: where it may have arrived ([maybe]), it is repeated only that way. */
+    val bare: Boolean = false,
+    /** It is on its way as its owner's answer; not kept. */
+    @Transient val answering: Boolean = false,
 ) {
     /** The machine holds it against what its owner saw, so whatever its session does, it is for that machine to say whether it goes. */
     val checked: Boolean get() = shown.isNotEmpty() || follows != null
+
+    /**
+     * A machine looks for what may have arrived on the terms it went by: asked again as no answer, it could miss a try
+     * that said nothing of a dialog, and deliver it twice.
+     */
+    val repeatsBare: Boolean get() = maybe && bare
 
     /** All that it answers on a board. */
     val refs: List<BoardRef> get() = listOfNotNull(board) + also
