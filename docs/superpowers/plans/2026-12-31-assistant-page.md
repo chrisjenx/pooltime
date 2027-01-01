@@ -61,9 +61,14 @@ Of the first part:
 - The band of what it may decide says how often its pick was the owner's, as the page did before.
 - "only you", without "“fine, close it” on the list": comes with part 3.
 - A few words are longer at 80 columns than in the picture.
-- *Its sessions*, once unfolded, stay so until the list is left; no row folds them again (the page before had one).
-- How many requests passed a step and how many wait there stands only in an opened step with a script, no longer beside each step.
-- One area or step is open at a time. Until a level that was set is on the list, that area takes no other.
+
+What the owner can't do any more on that page, for them to hear:
+
+- **Fold the sessions again.** Once *Its sessions* is unfolded it stays so until they leave the list, as the approved picture has no row for it. Nothing stands below the sessions but *Others*.
+- **See beside each step how many requests passed it and how many wait there.** The step now says what shows that it is done, which the picture has in that place. The numbers still stand in a step with a script, once it is opened.
+- **Have an area and a step open at the same time.** Both are on one page now, and `Esc` has to close the one they look at. Opening one closes the other; what was typed there is kept.
+
+Until a level that was set is on the list, that area takes no other.
 
 Of the second part:
 

@@ -275,3 +275,39 @@ fn since_when_stays_what_it_was_as_the_page_opened() {
     p.has(" Since ");
     p.hasnt("Since you were here");
 }
+
+/// Behind the chat: read once for each change, also where it can't be read.
+#[test]
+fn behind_the_chat_a_list_is_read_once_for_each_change() {
+    let head = |rev: u64, mark: Option<&str>| {
+        let mut l = day();
+        (l["rev"], l["mark"]) = (json!(rev), json!(mark));
+        heads(&json!({"lists": [l]})).remove(0)
+    };
+    let broken = || {
+        let mut l = day();
+        (l["rev"], l["about"]) = (json!(6), json!("of a later pooltime"));
+        Read::of(&l, NOW)
+    };
+    assert!(broken().is_err());
+    let good = || {
+        let mut l = day();
+        (l["rev"], l["mark"]) = (json!(6), json!("b"));
+        Read::of(&l, NOW)
+    };
+    for got in [broken(), good()] {
+        let mut known = chat::Known {
+            rev: 5,
+            mark: Some("a".into()),
+        };
+        assert!(!known.is_behind(&head(5, Some("a"))));
+        assert!(!known.is_behind(&head(5, None)));
+        assert!(known.is_behind(&head(5, Some("b"))));
+        let h = head(6, Some("b"));
+        assert!(known.is_behind(&h));
+        known.came(h, &got);
+        assert!(!known.is_behind(&head(6, Some("b"))), "not again");
+        assert!(known.is_behind(&head(6, Some("c"))));
+        assert!(known.is_behind(&head(7, Some("b"))));
+    }
+}
