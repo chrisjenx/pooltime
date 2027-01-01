@@ -2165,9 +2165,10 @@ mod tests {
         let picked = "Job 7 (opus-5-6, medium, 700k tokens; your user's pick: leave it)";
         assert!(said.contains(picked), "{said}");
         // Nor for one that stands at a dialog, is in a turn, or is of another project.
-        let others: [fn(&mut SessionInfo); 3] = [
+        let others: [fn(&mut SessionInfo); 4] = [
             |i| (i.state, i.status) = (SessionState::Working, Some(SessionStatus::Waiting)),
             |i| (i.state, i.status) = (SessionState::Working, Some(SessionStatus::Busy)),
+            |i| i.dialogs = true,
             |i| i.project = "o/other".into(),
         ];
         for (n, other) in others.into_iter().enumerate() {
