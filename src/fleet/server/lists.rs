@@ -13,7 +13,7 @@ mod takeover;
 
 pub(super) use checks::runs_on;
 pub use heard::{Deed, Pressed, Speaker, Told};
-pub(super) use lives::{asks, standing, Known};
+pub(super) use lives::{asks, listed, standing, Known};
 pub(super) use news::{assistants, at_work};
 pub use takeover::{TakenOver, Wish};
 

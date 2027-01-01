@@ -186,6 +186,11 @@ pub struct Look<'a> {
 
 /// Said for what waits only until the assistant has read its owner's words.
 const READS: &str = "the assistant, which has yet to act on what you said";
+/// And until it has seen that nobody is on it any more.
+const SEES: &str = "the assistant, which has it next";
+/// So long the assistant has before something that its session left counts as stuck: it is told of that
+/// within these.
+const SOON: u64 = 5 * 60 * 1000;
 
 impl Stood {
     fn is(state: State) -> Stood {
@@ -219,11 +224,13 @@ impl Stood {
 }
 
 impl Whole {
-    /// The state of every request.
-    pub fn states(&self, look: &Look) -> BTreeMap<u64, Stood> {
+    /// The state of every request that is open, and with `closed` of the others too.
+    pub fn states(&self, look: &Look, closed: bool) -> BTreeMap<u64, Stood> {
         let asks = self.asks_by_request(look.open);
-        let all = self.requests.keys();
-        all.map(|n| (*n, self.state(*n, look, &asks))).collect()
+        let all = self.requests.iter();
+        let all = all.filter(|(_, r)| closed || r.closed_at.is_none());
+        all.map(|(n, _)| (*n, self.state(*n, look, &asks)))
+            .collect()
     }
 
     /// How many there are of each.
@@ -244,7 +251,7 @@ impl Whole {
 
     /// The keys of `open` by the request they are about: what a session waits for is at the first open
     /// one that it is on, so that nothing stands twice.
-    fn asks_by_request(&self, open: &[Open]) -> HashMap<u64, Vec<String>> {
+    pub(super) fn asks_by_request(&self, open: &[Open]) -> HashMap<u64, Vec<String>> {
         let mut out: HashMap<u64, Vec<String>> = HashMap::new();
         // A step of theirs is a state of its own.
         for o in open
@@ -282,7 +289,11 @@ impl Whole {
         });
         let done = [State::Close, State::Pass, State::Finished, State::Closed];
         if s.state.is_some_and(|s| done.contains(&s)) && !r.dropped {
-            let (since, proof) = self.live(n);
+            let pressed = self.press(n).filter(|_| s.press.is_some());
+            let (since, proof) = match &pressed {
+                Some(p) => (p.live().0, p.live().1.map(str::to_owned)),
+                None => self.live(n),
+            };
             s.live = (since.is_some() || proof.is_some()).then_some(Live { since, proof });
         }
         s
@@ -313,14 +324,20 @@ impl Whole {
         if its.iter().all(passed) {
             return Stood::is(State::Finished);
         }
-        // A part whose own work is over holds nothing up; the whole only counts with work of its own.
-        let over = |m: &u64| {
-            let theirs = |s: &&super::Stage| s.group == Group::Yours;
-            staged && *m != n && self.left_of(*m).iter().all(theirs)
+        // One whose own work is over holds nothing up, unless they said that something is missing; and the
+        // whole counts beside its parts only with work of its own.
+        let over = |m: u64| {
+            let over =
+                |s: &&super::Stage| s.group == Group::Yours && !self.still_no_around(m, &s.name);
+            staged && self.left_of(m).iter().all(over)
         };
         let r = &self.requests[&n];
-        let own = its.len() == 1 || !r.who.is_empty() || r.next.is_some();
-        let some = its.iter().filter(|m| !over(m) && (own || **m != n));
+        let pending = r.next.is_some() && self.next_over(n, look.now).is_none();
+        let own = its.len() == 1 || !r.who.is_empty() || pending;
+        let some = its.iter().filter(|m| match **m == n {
+            true => own && (its.len() == 1 || !over(n)),
+            false => !over(**m),
+        });
         let mut all: Vec<Stood> = some.map(|m| self.alone(*m, n, look)).collect();
         if all.is_empty() {
             all.push(self.alone(n, n, look));
@@ -362,19 +379,21 @@ impl Whole {
                 .any(|l| !matches!(l, Life::Still(..)))
         };
         let due = self.due(n, look.now, there);
-        let late = (due.as_ref()).filter(|d| matches!(d.why, Due::Time | Due::Happened));
-        if let Some(next) = &r.next {
+        // With parts open the next step of the whole is not followed up, so it holds nothing either.
+        let followed = self.open_family(n).len() == 1;
+        let late = self.next_over(n, look.now);
+        if let Some(next) = r.next.as_ref().filter(|_| followed || late.is_none()) {
             let told = look.told.get(&format!("due:{n}")).map(|t| t.at);
-            let told = told.filter(|at| late.is_some_and(|d| *at >= d.since));
-            let Some(late) = late else {
+            let told = told.filter(|at| late.is_some_and(|(_, since)| *at >= since));
+            let Some((_, late)) = late else {
                 return Stood::waits(next.waits_for.clone(), Some(next.look));
             };
             // It is given the time to take it up, and is told only by day.
-            let since = told.unwrap_or(late.since);
+            let since = told.unwrap_or(late);
             if look.now.saturating_sub(since) < HOUR || (look.night && told.is_none()) {
                 return Stood::waits(next.waits_for.clone(), Some(next.look));
             }
-            return self.stuck(n, Why::Overdue, Some(late.since), look);
+            return self.stuck(n, Why::Overdue, Some(late), look);
         }
         if let Some((w, s)) = with(&|l| matches!(l, Life::Lately(_))) {
             return Stood::is(State::Working).by(&w.id, s);
@@ -393,10 +412,10 @@ impl Whole {
         if heard.is_some_and(|at| look.now.saturating_sub(at) < HOUR) {
             return Stood::waits(Some(READS.into()), None);
         }
-        if due.as_ref().is_some_and(|d| d.why == Due::Yours) {
-            return self.stuck(n, Why::Ask, due.map(|d| d.since), look);
-        }
-        match with(&|l| matches!(l, Life::Still(..))) {
+        let s = match with(&|l| matches!(l, Life::Still(..))) {
+            _ if due.as_ref().is_some_and(|d| d.why == Due::Yours) => {
+                self.stuck(n, Why::Ask, due.map(|d| d.since), look)
+            }
             Some((w, s)) => {
                 let Life::Still(why, at) = s.life else {
                     unreachable!("it was picked by that")
@@ -404,6 +423,19 @@ impl Whole {
                 self.stuck(n, why, at, look).by(&w.id, s)
             }
             None => self.stuck(n, Why::Nobody, Some(self.got_on(n)), look),
+        };
+        // Until the assistant was told, or should have been.
+        let has = s.stuck.as_ref().is_some_and(|x| {
+            let time = match x.why {
+                Why::Ask | Why::Nobody => HOUR,
+                Why::Ended | Why::Failed => SOON,
+                _ => 0,
+            };
+            x.told_at.is_none() && x.at.is_some_and(|at| look.now.saturating_sub(at) < time)
+        });
+        match has {
+            true => Stood::waits(Some(SEES.into()), None),
+            false => s,
         }
     }
 

@@ -317,7 +317,7 @@ pub fn of_the_owner(l: &Whole, assistant: impl Fn(&str) -> bool, now: u64) -> Ve
             format!("fine:{n}"),
             f.at.to_string(),
             Kind::Said,
-            f.at,
+            f.at + GRACE,
             line,
         ));
     }
@@ -398,7 +398,7 @@ pub fn waits(l: &Whole, n: u64) -> bool {
         .questions
         .values()
         .any(|q| q.request == Some(n) && q.open());
-    asked || l.press(n).is_some() || l.requests.get(&n).is_some_and(|r| r.next.is_some())
+    asked || l.waits_for_press(n) || l.requests.get(&n).is_some_and(|r| r.next.is_some())
 }
 
 /// Since when each thing in `now` is so, as far as this server saw: kept while it is there.
@@ -762,5 +762,36 @@ mod tests {
         let missing = json!({"message": 1, "at": 9, "stages": ["look"]});
         l.requests.get_mut(&1).unwrap().missing = serde_json::from_value(missing).unwrap();
         assert_eq!(of(&l, NOW), ["M1: your user says what is missing of R1"]);
+    }
+
+    /// Though the assistant looked at its list while the press could still be taken back.
+    #[test]
+    fn a_press_is_told_right_after_its_minute() {
+        let mut l = Whole::default();
+        let r = json!({"title": "a", "words": "b", "asked_at": 1, "fine": {"at": NOW}});
+        l.requests.insert(1, serde_json::from_value(r).unwrap());
+        let at = NOW + GRACE;
+        let mut desk = Desk {
+            told_at: NOW,
+            shown_at: NOW + 30 * SECOND,
+            ..Desk::default()
+        };
+        let items = of_the_owner(&l, |_| false, at);
+        assert_eq!(tell(&items, &mut desk, at), ["fine:1"]);
+    }
+
+    /// A part waits with its whole.
+    #[test]
+    fn a_part_of_what_is_finished_waits_for_the_press_too() {
+        let mut l = Whole::default();
+        let stages = json!([{"name": "a", "group": "moving"}, {"name": "b", "group": "yours"}]);
+        l.about.stages = serde_json::from_value(stages).unwrap();
+        let passed = json!({"a": {"by": "session", "proof": "p", "at": 2}});
+        let of = |parent: Option<u64>| {
+            let r = json!({"title": "a", "words": "b", "asked_at": 1, "passed": passed, "parent": parent});
+            serde_json::from_value(r).unwrap()
+        };
+        l.requests = [(1, of(None)), (2, of(Some(1)))].into();
+        assert!(waits(&l, 1) && waits(&l, 2));
     }
 }

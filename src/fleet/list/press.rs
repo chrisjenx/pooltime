@@ -5,8 +5,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use super::checks::says;
 use super::work::{refuse, Done};
-use super::{its_own, left, By, Group, Stage, Whole};
+use super::{its_own, left, By, Group, Request, Stage, Whole};
 
 /// How long the assistant isn't told of a press: so long the owner can surely take it back.
 pub const GRACE: u64 = 60 * 1000;
@@ -52,36 +53,79 @@ pub struct Missing {
     pub more: Map<String, Value>,
 }
 
-/// What a press on *fine* does, and what the owner has before them with it.
+/// A request that a press passes a step of, or closes, as the owner has it before them.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Press {
+pub struct Item {
+    pub request: u64,
     pub title: String,
-    /// Nothing else is left: it is closed with that. Else only their step passes.
-    pub closes: bool,
-    /// The stages that it passes, each with its request.
-    pub passes: Vec<(u64, String)>,
+    /// The stages of theirs that pass.
+    pub stages: Vec<String>,
     /// When the last step before theirs passed.
     pub since: Option<u64>,
     /// Where they find it, or what a check said of it.
     pub proof: Option<String>,
+    /// When the assistant last said where.
+    pub said_at: Option<u64>,
+}
+
+/// What a press on *fine* does, and what the owner has before them with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Press {
+    /// Nothing else is left: it is closed with that, and its parts. Else only one step passes.
+    pub closes: bool,
+    /// The request it is on first; then for one that is closed, its open parts. For a step in the middle
+    /// only the request at that step, which may be a part.
+    pub items: Vec<Item>,
+    /// The title of the request it is on.
+    pub title: String,
+}
+
+impl Item {
+    fn shown(&self) -> Value {
+        json!({
+            "request": format!("R{}", self.request),
+            "title": self.title,
+            "stages": self.stages,
+            "since": self.since,
+            "proof": self.proof,
+            "said_at": self.said_at,
+        })
+    }
 }
 
 impl Press {
-    /// As a view gets it, and sends it back with the press.
+    /// Since when it is there, and where.
+    pub fn live(&self) -> (Option<u64>, Option<&str>) {
+        let first = self.items.first();
+        first.map_or((None, None), |i| (i.since, i.proof.as_deref()))
+    }
+
+    /// As a view gets it, and sends it back with the press: all that it does.
     pub fn shown(&self) -> Value {
-        let step = |(n, s): &(u64, String)| json!({ "request": format!("R{n}"), "stage": s });
+        let (since, proof) = self.live();
+        let step = |i: &Item| {
+            let of = |s: &String| json!({ "request": format!("R{}", i.request), "stage": s });
+            i.stages.iter().map(of).collect::<Vec<_>>()
+        };
         json!({
             "title": self.title,
             "closes": self.closes,
-            "passes": self.passes.iter().map(step).collect::<Vec<_>>(),
-            "since": self.since,
-            "proof": self.proof,
+            "passes": self.items.iter().flat_map(step).collect::<Vec<_>>(),
+            "since": since,
+            "proof": proof,
+            "items": self.items.iter().map(Item::shown).collect::<Vec<_>>(),
         })
     }
 
-    /// Whether it is about `stage` of request `n`.
+    /// Whether it does something to request `n`.
+    pub fn is_on(&self, n: u64) -> bool {
+        self.items.iter().any(|i| i.request == n)
+    }
+
+    /// Whether it passes `stage` of request `n`.
     pub fn passes(&self, n: u64, stage: &str) -> bool {
-        self.passes.iter().any(|(m, s)| *m == n && s == stage)
+        let its = |i: &Item| i.request == n && i.stages.iter().any(|s| s == stage);
+        self.items.iter().any(its)
     }
 }
 
@@ -106,26 +150,43 @@ impl Whole {
         }
     }
 
-    /// When the owner last said what is missing for `stage` of request `n`.
+    /// When the owner last said what is missing for `stage` of request `n`. Where a stage they said it of has
+    /// another name now, nobody can tell which it is: it holds for each of theirs.
     pub(super) fn missing_at(&self, n: u64, stage: &str) -> Option<u64> {
-        let missing = self.requests[&n].missing.as_ref();
-        let missing = missing.filter(|m| m.stages.iter().any(|s| s == stage));
+        let there = |name: &String| self.about.stages.iter().any(|s| s.name == *name);
+        let missing = self.requests.get(&n)?.missing.as_ref();
+        let missing = missing.filter(|m| m.stages.iter().any(|s| s == stage || !there(s)));
         missing.map(|m| m.at)
     }
 
-    /// When they last said no to it: by an answer, or by what is missing.
-    fn no_at(&self, n: u64, stage: &str) -> Option<u64> {
-        let answered = self.turned_down(n, stage).map(|(_, at)| at);
-        answered.max(self.missing_at(n, stage))
+    /// [`Whole::missing_at`] for request `n` or what it is a part of: what is said of the whole holds for
+    /// its parts.
+    pub(super) fn missing_around(&self, n: u64, stage: &str) -> Option<u64> {
+        let parent = self.requests.get(&n).and_then(|r| r.parent);
+        let whole = parent.and_then(|p| self.missing_at(p, stage));
+        self.missing_at(n, stage).max(whole)
     }
 
-    /// Whether the owner said no to `stage` of request `n`, and nothing came of it since.
+    /// Whether the owner said no to `stage` of request `n`, and nothing came of it since: of the whole
+    /// comes what comes of any of its parts.
     pub(super) fn still_no(&self, n: u64, stage: &str) -> bool {
-        let r = &self.requests[&n];
-        let passed = r.passed.values().map(|p| p.at);
-        let built = passed.chain(r.live.as_ref().map(|l| l.at)).max();
-        self.no_at(n, stage)
-            .is_some_and(|at| at >= built.unwrap_or(0))
+        let new = |r: &Request| {
+            let passed = r.passed.values().map(|p| p.at);
+            passed.chain(r.live.as_ref().map(|l| l.at)).max()
+        };
+        let parts = self.parts(n).into_iter().filter(|p| !p.dropped);
+        let all = parts.chain(self.requests.get(&n)).filter_map(new);
+        let built = all.max().unwrap_or(0);
+        let answered = self.turned_down(n, stage).map(|(_, at)| at);
+        answered
+            .max(self.missing_at(n, stage))
+            .is_some_and(|at| at >= built)
+    }
+
+    /// [`Whole::still_no`] for request `n` or what it is a part of.
+    pub(super) fn still_no_around(&self, n: u64, stage: &str) -> bool {
+        let parent = self.requests.get(&n).and_then(|r| r.parent);
+        self.still_no(n, stage) || parent.is_some_and(|p| self.still_no(p, stage))
     }
 
     /// Since when what was done for request `n` is there, and where the owner finds it: by the last stage
@@ -146,6 +207,35 @@ impl Whole {
         (last.map(|p| p.at), said.or(checked))
     }
 
+    /// The steps of the owner's that request `n` and its open parts are at, whatever was said of them: with
+    /// nothing else left, all of them (`true`), else the first that each is at.
+    fn their_steps(&self, n: u64) -> (bool, Vec<(u64, Vec<String>)>) {
+        let yours = |s: &&&Stage| s.group == Group::Yours;
+        let its = self.open_family(n).into_iter();
+        let all: Vec<(u64, Vec<&Stage>)> = its.map(|m| (m, self.left_of(m))).collect();
+        let only_theirs = all.iter().all(|(_, left)| left.iter().all(|s| yours(&s)));
+        let closes = only_theirs && all.iter().any(|(_, left)| !left.is_empty());
+        let steps = all.into_iter().map(|(m, left)| {
+            let count = if closes { left.len() } else { 1 };
+            let its = left.iter().take(count).filter(yours);
+            (m, its.map(|s| s.name.clone()).collect())
+        });
+        (closes, steps.collect())
+    }
+
+    fn item(&self, n: u64, stages: Vec<String>) -> Item {
+        let (since, proof) = self.live(n);
+        let r = &self.requests[&n];
+        Item {
+            request: n,
+            title: says(&r.title),
+            stages,
+            since,
+            proof,
+            said_at: r.live.as_ref().map(|l| l.at),
+        }
+    }
+
     /// What a press on *fine* would do for request `n` now; `None`: nothing of it is the owner's to pass.
     /// A part has none: it goes with what it is a part of.
     pub fn press(&self, n: u64) -> Option<Press> {
@@ -153,49 +243,70 @@ impl Whole {
         if r.closed_at.is_some() || r.parent.is_some() {
             return None;
         }
-        let its = self.open_family(n);
-        let asked = |m: &u64| self.asked_about(*m).iter().any(|(_, q)| q.open());
-        if its.iter().any(asked) {
+        // What they were asked about it comes first, and what the assistant makes of their answer.
+        let busy = |m: &u64| {
+            let asked = self.asked_about(*m).iter().any(|(_, q)| q.open());
+            asked || self.unread(*m).is_some()
+        };
+        if self.open_family(n).iter().any(busy) {
             return None;
         }
-        let yours = |s: &&Stage| s.group == Group::Yours;
-        let all: Vec<(u64, Vec<&Stage>)> = its.iter().map(|m| (*m, self.left_of(*m))).collect();
-        let only_theirs = all.iter().all(|(_, left)| left.iter().all(yours));
-        let closes = only_theirs && all.iter().any(|(_, left)| !left.is_empty());
-        let mut passes = Vec::new();
-        for (m, left) in all {
-            let count = if closes { left.len() } else { 1 };
-            let theirs = left.into_iter().take(count).filter(yours);
-            for s in theirs {
-                match self.still_no(m, &s.name) || self.still_no(n, &s.name) {
-                    true if closes => return None,
-                    true => continue,
-                    false => {}
-                }
-                // In the middle they have to know where to look.
-                if closes || self.requests[&m].live.is_some() {
-                    passes.push((m, s.name.clone()));
-                }
+        let (closes, steps) = self.their_steps(n);
+        let no = |m: u64, stages: &[String]| stages.iter().any(|s| self.still_no_around(m, s));
+        let items: Vec<Item> = match closes {
+            true if steps.iter().any(|(m, s)| no(*m, s)) => return None,
+            true => steps.into_iter().map(|(m, s)| self.item(m, s)).collect(),
+            // One at a time, so that they see what they pass; and only where they know where to look.
+            false => {
+                let mut its = steps.into_iter().filter(|(m, s)| {
+                    !s.is_empty() && self.requests[m].live.is_some() && !no(*m, s)
+                });
+                its.next()
+                    .map(|(m, s)| self.item(m, s))
+                    .into_iter()
+                    .collect()
             }
-        }
-        if passes.is_empty() {
-            return None;
-        }
-        let at = passes.iter().map(|(m, _)| *m).find(|_| !closes);
-        let (since, proof) = self.live(at.unwrap_or(n));
-        Some(Press {
-            title: r.title.clone(),
+        };
+        (!items.is_empty()).then(|| Press {
             closes,
-            passes,
-            since,
-            proof,
+            items,
+            title: says(&r.title),
         })
+    }
+
+    /// What a press would do for what request `n` is a part of, or for itself, where that is about `n`.
+    fn press_around(&self, n: u64) -> Option<Press> {
+        let top = self.requests.get(&n)?.parent.unwrap_or(n);
+        self.press(top).filter(|p| p.is_on(n))
+    }
+
+    /// Whether request `n` only waits for the owner's press.
+    pub(super) fn waits_for_press(&self, n: u64) -> bool {
+        self.press_around(n).is_some()
     }
 
     /// Whether the owner can pass `stage` of request `n` by a press now.
     pub(super) fn is_pressable(&self, n: u64, stage: &str) -> bool {
-        let top = self.requests[&n].parent.unwrap_or(n);
-        self.press(top).is_some_and(|p| p.passes(n, stage))
+        self.press_around(n).is_some_and(|p| p.passes(n, stage))
+    }
+
+    /// Whether what the owner pressed on request `n` is still so.
+    fn fine_holds(&self, n: u64, fine: &Fine) -> bool {
+        let its = self.requests.iter().filter(|(m, r)| {
+            let with = r
+                .fine
+                .as_ref()
+                .is_some_and(|f| f.with == Some(n) && f.at == fine.at);
+            **m == n || with
+        });
+        let holds = |(_, r): (&u64, &Request)| {
+            let passed = |f: &Fine| {
+                let still = |s| r.passed.get(s).is_some_and(|p| p.by == By::Owner);
+                f.passed.iter().all(still)
+            };
+            r.fine.as_ref().is_some_and(passed)
+        };
+        its.into_iter().all(holds)
     }
 
     /// The owner pressed *fine* on request `n`, with just `shown` before them. False: it isn't that, or
@@ -204,42 +315,44 @@ impl Whole {
         let digest = digest(shown);
         // Sent again, as its answer got lost.
         let fine = self.requests.get(&n).and_then(|r| r.fine.as_ref());
-        if fine.is_some_and(|f| f.with.is_none() && f.shown == digest) {
+        let same = |f: &&Fine| f.with.is_none() && f.shown == digest;
+        if fine.filter(same).is_some_and(|f| self.fine_holds(n, f)) {
             return true;
         }
         let Some(press) = self.press(n).filter(|p| p.shown() == *shown) else {
             return false;
         };
-        let its = match press.closes {
-            true => self.open_family(n),
-            false => press.passes.iter().map(|(m, _)| *m).chain([n]).collect(),
-        };
-        for (m, stage) in &press.passes {
-            let proof = "“fine”, pressed on the list's page".to_owned();
-            self.mark(*m, stage, By::Owner, proof, None, now);
+        for i in &press.items {
+            for stage in &i.stages {
+                let proof = "“fine”, pressed on the list's page".to_owned();
+                self.mark(i.request, stage, By::Owner, proof, None, now);
+            }
         }
-        for m in its {
-            let r = self.requests.get_mut(&m).expect("it is open");
-            let its = press.passes.iter().filter(|(p, _)| *p == m);
-            r.fine = Some(Fine {
-                at: now,
-                passed: its.map(|(_, s)| s.clone()).collect(),
-                with: (m != n).then_some(n),
-                shown: if m == n {
-                    digest.clone()
-                } else {
-                    String::new()
-                },
-                told_at: None,
-                more: Map::new(),
-            });
+        let fine = |passed: &[String], with: Option<u64>| Fine {
+            at: now,
+            passed: passed.to_vec(),
+            with,
+            shown: match with {
+                Some(_) => String::new(),
+                None => digest.clone(),
+            },
+            told_at: None,
+            more: Map::new(),
+        };
+        if !press.is_on(n) {
+            let r = self.requests.get_mut(&n).expect("it was pressed");
+            r.fine = Some(fine(&[], None));
+        }
+        for i in &press.items {
+            let r = self.requests.get_mut(&i.request).expect("it is open");
+            r.fine = Some(fine(&i.stages, (i.request != n).then_some(n)));
             if press.closes {
                 r.closed_at = Some(now);
-                r.note = Some(match &press.proof {
+                r.note = Some(match &i.proof {
                     Some(p) => format!("you said it is fine · {p}"),
                     None => "you said it is fine".into(),
                 });
-                self.off_with(m, now);
+                self.off_with(i.request, now);
             }
         }
         true
@@ -266,7 +379,10 @@ impl Whole {
                 continue;
             };
             for s in &fine.passed {
-                r.passed.remove(s);
+                // An answer since then stays.
+                if r.passed.get(s).is_some_and(|p| p.at == at) {
+                    r.passed.remove(s);
+                }
             }
             if r.closed_at == Some(at) {
                 r.closed_at = None;
@@ -276,29 +392,66 @@ impl Whole {
         Ok(())
     }
 
+    /// The list as its assistant is to see it: without the presses that it isn't told of yet, as the owner
+    /// may still take them back.
+    pub fn as_told(&self) -> Whole {
+        let mut l = self.clone();
+        let new = |r: &Request| {
+            r.fine
+                .as_ref()
+                .is_some_and(|f| f.with.is_none() && f.told_at.is_none())
+        };
+        let all: Vec<u64> = (self
+            .requests
+            .iter()
+            .filter(|(_, r)| new(r))
+            .map(|(n, _)| *n))
+        .collect();
+        for n in all {
+            let _ = l.unsay_fine(n);
+        }
+        l
+    }
+
     /// Whether the assistant was told that request `n` is fine.
     pub fn told_fine(&self, n: u64) -> bool {
         let fine = self.requests.get(&n).and_then(|r| r.fine.as_ref());
         fine.is_some_and(|f| f.told_at.is_some())
     }
 
-    /// Message `message` of the owner's says what is missing of request `n`: a no to each step that a press
-    /// on *fine* would pass. Where there is none (any more), it is a word about it like any other.
+    /// Message `message` of the owner's says what is missing of request `n`: a no to each step of theirs that
+    /// it is at, also where a question about it came up meanwhile. Where it is at none (any more), it is a
+    /// word about it like any other.
     pub fn say_missing(&mut self, n: u64, message: u64, now: u64) {
-        let Some(press) = self.press(n) else { return };
-        for (m, stage) in press.passes {
-            let r = self.requests.get_mut(&m).expect("it is open");
-            if !r.turned_down.contains(&stage) {
-                r.turned_down.push(stage.clone());
+        let open = |r: &Request| r.closed_at.is_none() && r.parent.is_none();
+        if !self.requests.get(&n).is_some_and(open) {
+            return;
+        }
+        let (closes, steps) = self.their_steps(n);
+        // Of a finished one they speak of the whole; else of the one that they had before them.
+        let on: Vec<(u64, Vec<String>)> = match (closes, self.press(n)) {
+            (true, _) => {
+                let mut all: Vec<String> = steps.into_iter().flat_map(|(_, s)| s).collect();
+                all.sort();
+                all.dedup();
+                vec![(n, all)]
             }
-            let new = Missing {
+            (false, Some(p)) => p.items.into_iter().map(|i| (i.request, i.stages)).collect(),
+            (false, None) => steps.into_iter().filter(|(_, s)| !s.is_empty()).collect(),
+        };
+        for (m, stages) in on {
+            let r = self.requests.get_mut(&m).expect("it is open");
+            for s in &stages {
+                if !r.turned_down.contains(s) {
+                    r.turned_down.push(s.clone());
+                }
+            }
+            r.missing = Some(Missing {
                 message,
                 at: now,
-                stages: Vec::new(),
+                stages,
                 more: Map::new(),
-            };
-            let was = r.missing.take().filter(|x| x.message == message);
-            r.missing.insert(was.unwrap_or(new)).stages.push(stage);
+            });
         }
     }
 }
