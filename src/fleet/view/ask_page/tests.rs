@@ -1580,6 +1580,14 @@ async fn no_picture_found_is_not_said_above_pictures() {
     let t = Tab::dialog(&f).await;
     let wrote = t.now().await["ask"]["wrote"].as_str().unwrap().to_owned();
     assert_eq!(wrote, "The card is built.");
+    // A note that was all one question had leaves nothing behind.
+    *f.belongs.lock().unwrap() = json!([
+        {"said": none, "shown": []},
+        {"said": "The card is built.", "shown": [picture]}
+    ]);
+    let t = Tab::dialog(&f).await;
+    let wrote = t.now().await["ask"]["wrote"].as_str().unwrap().to_owned();
+    assert_eq!(wrote, "The card is built.");
 }
 
 /// Three questions on the list, all of them open.

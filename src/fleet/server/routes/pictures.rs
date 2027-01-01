@@ -25,8 +25,8 @@ const LARGEST: u64 = crate::fleet::agent::files::MAX_SPAN;
 const TOGETHER: usize = 40 << 20;
 /// How long one picture is waited for when its question is asked.
 const WAIT: Duration = Duration::from_secs(20);
-/// The same for all of them.
-const IN_ALL: Duration = Duration::from_secs(60);
+/// The same for all of them: less than a caller waits for the answer.
+const IN_ALL: Duration = Duration::from_secs(40);
 /// How many pictures are on their way at once: a question has 20, and each takes memory until it is kept.
 const AT_ONCE: usize = 3;
 
@@ -53,6 +53,8 @@ enum Got {
     TooLarge,
     /// Its machine didn't answer, so nobody knows whether it is there.
     Unreached,
+    /// The others took all the time there is: nobody asked for it, or not for long enough.
+    Late,
     /// Why nobody will see it.
     Missing(String),
 }
@@ -87,14 +89,42 @@ fn is_one(bytes: &[u8]) -> bool {
     if webp || starts.iter().any(|s| bytes.starts_with(s)) {
         return true;
     }
-    // An SVG is text, whatever stands before its first tag.
-    let text = String::from_utf8_lossy(bytes);
-    let text = text.trim_start_matches('\u{feff}').trim_start();
-    text.starts_with('<') && text.contains("<svg")
+    is_svg(&String::from_utf8_lossy(bytes))
+}
+
+/// Whether the first element of `text` is an `svg`, with a prefix or without.
+fn is_svg(text: &str) -> bool {
+    let mut rest = text.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        // What may stand before it: declarations, comments and the type of the document.
+        let end = match () {
+            () if rest.starts_with("<?") => "?>",
+            () if rest.starts_with("<!--") => "-->",
+            () if rest.starts_with("<!") => {
+                let open = rest.find('>').is_some_and(|to| rest[..to].contains('['));
+                if open {
+                    "]>"
+                } else {
+                    ">"
+                }
+            }
+            () => break,
+        };
+        let Some((_, after)) = rest.split_once(end) else {
+            return false;
+        };
+        rest = after.trim_start();
+    }
+    let Some(tag) = rest.strip_prefix('<') else {
+        return false;
+    };
+    let name = tag.split(|c: char| c.is_whitespace() || c == '>' || c == '/');
+    let name = name.into_iter().next().unwrap_or_default();
+    name.rsplit(':').next() == Some("svg")
 }
 
 /// Read `p` where its session runs, by the same rules as for its owner.
-async fn fetch(state: &Shared, p: &Picture) -> Got {
+async fn fetch(state: &Shared, p: &Picture, end: Instant) -> Got {
     let its = p.session.as_deref().unwrap_or_default();
     let snap = state.snapshot();
     let Some(s) = session(&snap, its) else {
@@ -112,9 +142,20 @@ async fn fetch(state: &Shared, p: &Picture) -> Got {
     if snap.offline_sessions.iter().any(|o| o.info.is(its)) {
         return Got::Unreached;
     }
+    let since = Instant::now();
+    if since >= end {
+        return Got::Late;
+    }
     let span = (Some(0), Some(LARGEST));
     let its = Some(s.info.session_id.clone());
-    let got = read_file(state, &s.machine, &p.path, its, span, Instant::now()).await;
+    let until = end.min(since + WAIT);
+    let read = read_file(state, &s.machine, &p.path, its, span, since);
+    let Ok(got) = tokio::time::timeout_at(until.into(), read).await else {
+        return match until == end {
+            true => Got::Late,
+            false => Got::Unreached,
+        };
+    };
     let (result, from) = match got {
         Ok(got) => got,
         // Not when a machine that may have it was not heard from.
@@ -150,17 +191,14 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
     }
     let (state, list) = (state.clone(), list.to_owned());
     let work = tokio::spawn(async move {
-        let end = tokio::time::Instant::now() + IN_ALL;
-        let one = async |p: &Picture| {
-            let until = end.min(tokio::time::Instant::now() + WAIT);
-            let got = tokio::time::timeout_at(until, fetch(&state, p)).await;
-            got.unwrap_or(Got::Unreached)
-        };
+        // What needs no machine is told of each, however long the others took.
+        let end = Instant::now() + IN_ALL;
+        let one = async |p: &Picture| fetch(&state, p, end).await;
         // In their order, and only as many read ahead as are on their way.
         let mut got = futures_util::stream::iter(pictures.iter().map(one)).buffered(AT_ONCE);
         let (mut kept, mut room) = (Vec::new(), TOGETHER);
-        let [mut missing, mut large, mut no_room, mut others, mut private, mut unreached] =
-            [const { String::new() }; 6];
+        let [mut missing, mut large, mut no_room, mut others, mut private, mut unreached, mut late] =
+            [const { String::new() }; 7];
         let mut failed = false;
         let mut each = pictures.iter().enumerate();
         while let Some(got) = got.next().await {
@@ -181,6 +219,9 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
                 }
                 Got::Unreached => {
                     let _ = write!(unreached, "\n- {}", p.path);
+                }
+                Got::Late => {
+                    let _ = write!(late, "\n- {}", p.path);
                 }
                 Got::Missing(why) => {
                     let _ = write!(missing, "\n- {}: {why}", p.path);
@@ -236,7 +277,12 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
             ),
             (
                 unreached,
-                "Their machine didn't answer, so there is no copy of these yet".into(),
+                "Their machine didn't answer, so there is no copy of these".into(),
+            ),
+            (
+                late,
+                "There was no time left to copy these, and nobody knows whether they are there"
+                    .into(),
             ),
         ] {
             if !these.is_empty() {
@@ -293,4 +339,36 @@ pub(super) async fn show(
         }
     };
     Ok(([("content-type", "application/octet-stream")], bytes).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_is_known_by_how_it_starts() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+        let pictures = [
+            "\u{feff}<?xml version=\"1.0\"?>\n<!-- drawn -->\n<!DOCTYPE svg [ <!ENTITY a \"b\"> ]>\n<svg/>",
+            r#"<ns0:svg xmlns:ns0="http://www.w3.org/2000/svg"/>"#,
+            svg,
+            "GIF89a",
+            "RIFF\0\0\0\0WEBPVP8 ",
+        ];
+        for p in pictures {
+            assert!(is_one(p.as_bytes()), "{p}");
+        }
+        assert!(is_one(b"\x89PNG\r\n\x1a\n") && is_one(b"\xff\xd8\xff\xe0"));
+        let others = [
+            "",
+            "what I know",
+            "<!doctype html><html><body><svg/></body></html>",
+            "<notes>about <svg></notes>",
+            "<!-- <svg> -->",
+            "RIFF\0\0\0\0WAVEfmt ",
+        ];
+        for o in others {
+            assert!(!is_one(o.as_bytes()), "{o}");
+        }
+    }
 }

@@ -332,6 +332,7 @@ fn belonging(
         for s in &mut said {
             *s = without_none_found(s).to_owned();
         }
+        said.retain(|s| !s.trim().is_empty());
     }
     (said.join("\n\n"), shown)
 }
