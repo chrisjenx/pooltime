@@ -1,6 +1,9 @@
 package dev.pooltime.ui
 
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
+import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
+import androidx.compose.material3.adaptive.layout.PaneScaffoldDirective
+import androidx.compose.material3.adaptive.layout.calculatePaneScaffoldDirective
 import androidx.compose.material3.adaptive.navigation.BackNavigationBehavior
 import androidx.compose.material3.adaptive.navigation3.ListDetailSceneStrategy
 import androidx.compose.material3.adaptive.navigation3.rememberListDetailSceneStrategy
@@ -62,6 +65,7 @@ internal fun AppNavDisplay(
         entries = shown,
         sceneStrategies = listOf(
             rememberListDetailSceneStrategy(
+                directive = withoutFocus(calculatePaneScaffoldDirective(currentWindowAdaptiveInfoV2())),
                 // The default (pop until the scaffold's layout changes) treats the list beside an
                 // open session as the same layout as the list beside the placeholder, so it finds
                 // nothing to go back to and back closes the app. One back per route instead: an
@@ -74,3 +78,19 @@ internal fun AppNavDisplay(
         onBack = onBack,
     )
 }
+
+/**
+ * [d], but the open pane doesn't get the focus by itself: its first field would take it, so a phone turned
+ * on its side raised the keyboard over a session that was only being read.
+ */
+@OptIn(ExperimentalMaterial3AdaptiveApi::class)
+private fun withoutFocus(d: PaneScaffoldDirective) = PaneScaffoldDirective(
+    maxHorizontalPartitions = d.maxHorizontalPartitions,
+    horizontalPartitionSpacerSize = d.horizontalPartitionSpacerSize,
+    maxVerticalPartitions = d.maxVerticalPartitions,
+    verticalPartitionSpacerSize = d.verticalPartitionSpacerSize,
+    defaultPanePreferredWidth = d.defaultPanePreferredWidth,
+    defaultPanePreferredHeight = d.defaultPanePreferredHeight,
+    excludedBounds = d.excludedBounds,
+    shouldAutoFocusCurrentDestination = false,
+)
