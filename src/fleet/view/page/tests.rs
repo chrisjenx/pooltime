@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 mod arrow;
 mod asked;
 mod at_once;
+mod back;
 mod behind;
 mod drawn;
 mod jump;
@@ -439,6 +440,7 @@ impl Page_ {
 
     /// Press `code` a while after the last key, and draw.
     fn key(&mut self, code: KeyCode) -> Action {
+        self.app.page_shown(self.now);
         self.now += Duration::from_secs(2);
         self.quick(code)
     }
@@ -962,7 +964,7 @@ fn left_goes_back_to_the_sessions_a_step_at_a_time() {
     assert!(p.page().open_question().is_some());
     p.quick(KeyCode::Left);
     assert!(p.app.on_page() && p.page().open_question().is_none());
-    p.quick(KeyCode::Left);
+    p.key(KeyCode::Left);
     assert!(!p.app.on_page());
     let own = p.app.snap.sessions[0].info.session_id.clone();
     assert_eq!(p.app.selected, Some(RowId::Session(own)));
