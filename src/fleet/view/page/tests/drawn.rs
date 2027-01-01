@@ -365,6 +365,15 @@ fn answered(rev: u64, taken: bool) -> Value {
     l
 }
 
+/// `1`, and the fleet server has it.
+fn press_arrives(p: &mut Page_) {
+    let Action::Page(Do::Press(ask)) = p.key(KeyCode::Char('1')) else {
+        panic!("nothing was pressed");
+    };
+    p.app.pressed(&ask, Ok(5), p.now);
+    p.screen();
+}
+
 /// What is finished closed with `1`, what is missing of it, and a wish.
 fn closed_and_wished(size: (u16, u16)) -> Vec<(&'static str, Page_)> {
     let on_it = || {
@@ -374,7 +383,7 @@ fn closed_and_wished(size: (u16, u16)) -> Vec<(&'static str, Page_)> {
         p
     };
     let mut closed = on_it();
-    closed.key(KeyCode::Char('1'));
+    press_arrives(&mut closed);
     let mut missing = on_it();
     missing.key(KeyCode::Char('2'));
     let mut wish = list(size);
@@ -444,7 +453,7 @@ fn all() -> Vec<(String, Page_)> {
         }
         let mut p = at_their_step(size);
         take("pass", at_their_step(size));
-        p.key(KeyCode::Char('1'));
+        press_arrives(&mut p);
         take("passed", p);
         let mut p = list(size);
         p.key(KeyCode::Esc);
