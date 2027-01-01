@@ -318,6 +318,7 @@ fun QuestionPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHan
     val item = ui.current
     val now = rememberNow(counting(ui))
     val alone = item != null && alone(ui, item)
+    val brief = typing && !roomy()
     Scaffold(
         modifier = Modifier.testTag(QUESTION_PANE),
         topBar = {
@@ -325,10 +326,10 @@ fun QuestionPane(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkHan
                 title = {
                     Column {
                         Text(if (item.stand == Stand.Asks) "Question ${placeOf(ui, item)}" else placeOf(ui, item), maxLines = 1)
-                        if (!typing) AskerLine(ui, item, now, onOpenSession, room = 0.dp)
+                        if (!brief) AskerLine(ui, item, now, onOpenSession, room = 0.dp)
                     }
                 },
-                expandedHeight = barHeight(lines = if (typing || (item.question == null && item.prompt == null)) 1 else 2, compact = typing),
+                expandedHeight = barHeight(lines = if (brief || (item.question == null && item.prompt == null)) 1 else 2, compact = brief),
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },

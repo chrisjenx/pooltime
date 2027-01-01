@@ -311,8 +311,13 @@ class QuestionLayoutTest {
         rule.onNodeWithTag(OWN_WORDS).performTextInput("Change them on 4 January, but tell the 23 customers today, before the prices are in the shop.")
         keyboard(900)
         still()
-        // What stood over the field still does.
-        assertTrue(whole(last))
+        // The field is over the keyboard, to the end of what is typed and its Send, also when that grows.
+        assertTrue(whole("Change them on 4 January, but tell the 23 customers today, before the prices are in the shop."))
+        rule.onNodeWithTag(OWN_WORDS).performTextInput(" And put a line about it on the front page, for a week.")
+        rule.waitForIdle()
+        val end = rule.onNodeWithTag(ANSWERS).fetchSemanticsNode().positionInRoot.y
+        assertTrue(rule.onNodeWithTag(OWN_WORDS).fetchSemanticsNode().let { it.positionInRoot.y + it.size.height } <= end)
+        assertTrue(rule.onNodeWithContentDescription("Send").fetchSemanticsNode().let { it.positionInRoot.y + it.size.height } <= end)
         shot("steps-typing")
         row(labels[3]).performClick()
         rule.waitForIdle()
@@ -346,6 +351,8 @@ class QuestionLayoutTest {
         })
         try {
             show(steps)
+            assertTrue(rule.onNodeWithTag(OWN_WORDS).performScrollTo().fetchSemanticsNode().boundsInRoot.top >= 1200f)
+            row(labels[0]).performScrollTo()
             shot("steps-tabletop")
             assertTrue(row(labels[0]).fetchSemanticsNode().boundsInRoot.top >= 1200f)
             // The sentence that asks wasn't on screen yet: a tap shows it, the next one answers.
@@ -391,7 +398,7 @@ class QuestionLayoutTest {
         rule.onNodeWithTag(OWN_WORDS).performClick()
         rule.onNodeWithTag(OWN_WORDS).performTextInput("None")
         keyboard(900)
-        assertTrue(whole("The pictures open from a line under the price."))
+        assertTrue(whole("None"))
         rule.runOnUiThread { rule.activity.currentFocus?.clearFocus() }
         keyboard(0)
         assertEquals(end, range().value())
