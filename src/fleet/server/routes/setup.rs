@@ -1454,7 +1454,8 @@ async fn see_to_all(state: &Arc<FleetState>) {
 }
 
 /// Tell the registry which sessions are of assistants that are paused, or off and about to let go of them:
-/// what those ask stands among what waits for the owner, and is pushed.
+/// what those ask stands among what waits for the owner. What one asks while its assistant is paused is pushed;
+/// what it asked before it was turned off, if the push sees it in between.
 pub(super) async fn note_paused(state: &FleetState) {
     /// What was read first never takes the place of what was read after it.
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

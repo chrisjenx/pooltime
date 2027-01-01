@@ -274,13 +274,14 @@ impl Detector {
         for s in &snap.sessions {
             let known_machine = self.machines.contains_key(&s.machine);
             let mut before = self.known.get(&s.info.session_id).cloned();
-            // Its assistant was to answer it until now: nothing of what it waits for was told.
+            // Its assistant was to answer it until now, so what it waits for is news: but for what a push
+            // told of already, as its tag also comes and goes with the boards that have its question.
             if let Some(b) = before
                 .as_mut()
                 .filter(|b| b.automated && s.info.handed_over)
             {
-                (b.waiting, b.own, b.guessed) = (false, false, false);
-                (b.question, b.board, b.blocks) = (None, None, None);
+                (b.waiting, b.own, b.blocks) = (false, false, None);
+                b.board = b.board.take().filter(|a| a.told);
                 b.flags.clear();
             }
             let before = before.as_ref();
@@ -1467,6 +1468,27 @@ mod tests {
                 assert_eq!(events(&told), [("a", PushEvent::NeedsInput)], "{flag}");
                 assert!(d.next(&snap(vec![theirs.clone()]), now).is_empty(), "once");
             }
+        }
+        // What a push told of stays told while its tag comes and goes with a board that has its question.
+        let asks = |f: fn(&mut SessionInfo)| {
+            let mut s = sess("a", SessionState::Blocked);
+            s.info.needs = Some("Which colour?".into());
+            f(&mut s.info);
+            snap(vec![s])
+        };
+        let theirs = asks(|i| i.handed_over = true);
+        let covered = asks(|i| {
+            i.automated = Some(Default::default());
+            i.with = Some(With::default());
+        });
+        let mut d = Detector::default();
+        d.next(&snap(vec![sess("a", SessionState::Working)]), now);
+        d.next(&asks(|i| i.automated = Some(Default::default())), now);
+        assert_eq!(d.next(&theirs, now).len(), 1);
+        d.told_question("a");
+        for _ in 0..2 {
+            assert!(d.next(&covered, now).is_empty());
+            assert!(d.next(&theirs, now).is_empty(), "told already");
         }
     }
 
