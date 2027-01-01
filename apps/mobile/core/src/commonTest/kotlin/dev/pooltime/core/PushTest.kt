@@ -9,6 +9,7 @@ import dev.pooltime.core.push.PushConfig
 import dev.pooltime.core.push.PushProvider
 import dev.pooltime.core.push.PushRegistrar
 import dev.pooltime.core.push.PushStatus
+import dev.pooltime.core.push.draws
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.SettingsRepository
 import dev.pooltime.core.store.CredentialStore
@@ -26,6 +27,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
@@ -60,8 +62,12 @@ class PushTest {
         }
     }
 
+    /** Nobody is reached. */
+    private var down = false
+
     private fun setup(store: MemoryStore = MemoryStore()): Triple<ConnectionRepository, SettingsRepository, Preferences> {
         val engine = MockEngine { req ->
+            if (down) error("no way there")
             val body = req.body.toByteArray().decodeToString()
             calls += "${req.method.value} ${req.url.encodedPath} $body".trim()
             when (req.url.encodedPath) {
@@ -144,6 +150,30 @@ class PushTest {
         calls.clear()
         reg.unregisterNow()
         assertEquals(listOf("""POST /fleet/v1/push/unregister {"token":"tok-1"}"""), calls)
+    }
+
+    /** Settings said that they were off, and the pushes went on until the app was started again. */
+    @Test
+    fun turned_off_without_a_connection_the_server_hears_it_later() = runTest {
+        val (conn, settings, prefs) = setup()
+        val reg = PushRegistrar(conn, settings, prefs, FakeProvider("tok-1"), backgroundScope, MutableStateFlow(null))
+        reg.sync()
+        calls.clear()
+        reg.retry()
+        assertEquals(emptyList(), calls, "nothing failed")
+        settings.setNotifications(false)
+        down = true
+        reg.sync()
+        assertIs<PushStatus.Failed>(reg.status.value)
+        down = false
+        reg.retry()
+        assertEquals(listOf("""POST /fleet/v1/push/unregister {"token":"tok-1"}"""), calls)
+        assertEquals(PushStatus.Off, reg.status.value)
+        // What comes until then isn't drawn; what takes one away counts all the same.
+        assertFalse(draws("needs_input", visible = false, on = false))
+        assertFalse(draws("needs_input", visible = true, on = true))
+        assertTrue(draws("needs_input", visible = false, on = true))
+        assertTrue(draws("clear", visible = true, on = false))
     }
 
     @Test

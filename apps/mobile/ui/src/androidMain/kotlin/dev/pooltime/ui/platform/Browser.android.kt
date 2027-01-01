@@ -18,11 +18,13 @@ import androidx.compose.ui.viewinterop.AndroidView
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-actual fun BrowserView(url: String, reload: Int, clearData: Boolean, onCleared: () -> Unit, modifier: Modifier) {
+actual fun BrowserView(url: String, start: String, reload: Int, clearData: Boolean, onCleared: () -> Unit, onPage: (String) -> Unit, modifier: Modifier) {
     var view by remember { mutableStateOf<WebView?>(null) }
     // Nothing loads until another machine's data is gone.
     var clean by remember { mutableStateOf(!clearData) }
     val cleared by rememberUpdatedState(onCleared)
+    val page by rememberUpdatedState(onPage)
+    var loaded by remember { mutableStateOf<String?>(null) }
     AndroidView(
         factory = { ctx ->
             WebView(ctx).apply {
@@ -34,7 +36,9 @@ actual fun BrowserView(url: String, reload: Int, clearData: Boolean, onCleared: 
                 settings.displayZoomControls = false
                 CookieManager.getInstance().setAcceptCookie(true)
                 // Links and redirects stay in this view (a dev server's own pages).
-                webViewClient = WebViewClient()
+                webViewClient = object : WebViewClient() {
+                    override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) = page(url)
+                }
                 view = this
             }
         },
@@ -53,7 +57,12 @@ actual fun BrowserView(url: String, reload: Int, clearData: Boolean, onCleared: 
             cleared()
         }
     }
-    LaunchedEffect(view, url, clean) { if (clean) view?.loadUrl(url) }
+    LaunchedEffect(view, url, clean) {
+        val v = view
+        if (!clean || v == null || loaded == url) return@LaunchedEffect
+        v.loadUrl(if (loaded == null) start else url)
+        loaded = url
+    }
     LaunchedEffect(view, reload) { if (reload > 0 && clean) view?.reload() }
     DisposableEffect(Unit) {
         onDispose {
