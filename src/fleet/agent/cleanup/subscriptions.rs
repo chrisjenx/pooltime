@@ -68,7 +68,7 @@ pub fn tidy(gh: &Path) -> Result<usize, String> {
         match run_gh_to_end(gh, &delete, None)? {
             (Some(0), ..) => gone += 1,
             // Another machine's agent was first.
-            (_, _, err) if err.contains("HTTP 404") => {}
+            (_, _, err) if err.contains("was not found") || err.contains("HTTP 404") => {}
             (_, out, err) => return Err(failure_reason(&format!("{out}\n{err}"))),
         }
     }
@@ -104,7 +104,7 @@ mod tests {
             dir,
             &format!(
                 "cd '{}'\ncase \"$*\" in\n  *'subscription list'*) cat subs;;\n  *graphql*p1:*) cat first;;\n  \
-                 *graphql*) cat rest;;\n  *sub_3) echo 'gh: Not Found (HTTP 404)' >&2; exit 1;;\nesac",
+                 *graphql*) cat rest;;\n  *sub_3) echo 'subscription sub_3 was not found; it may have expired or been deleted' >&2; exit 1;;\nesac",
                 dir.display()
             ),
         )

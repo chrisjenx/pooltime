@@ -127,9 +127,8 @@ pooltime checks <PR URL>            # with no pull request (main, a deploy): OWN
 ```
 Exit 0: none failed (look for cancelled ones), or it was merged; 8: still pending; 1: read the output:
 one failed, none started (a merge conflict?), it was closed, or GitHub gave no answer. For reviews, merges and pushes:
-`gh event listen` (its `--help` lists them). The account has 100 subscriptions for all sessions, and
-yours stays when the wait ends: delete it then (`gh event subscription list`, `delete <id>`). Those of closed pull requests may go
-while in use.
+`gh event listen` (its `--help` lists them). Sessions that wait on the same pull request share a
+subscription, so leave it: when they run short, pooltime deletes those of closed ones, used or not.
 
 **Other machines.** `pooltime ssh <machine> -- <cmd>`, or `ssh`/`scp`/`rsync` to
 `<machine>.pooltime`, reach any fleet machine that is up and takes shells, the laptop too, through
@@ -1179,7 +1178,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "7d475fa98bed0fbd5439d2fb36774a938ceaa901f55b29e8caa9692fa0482618"
+            "cc1e1bcfdb1d9d5e4a0fe6a4666c93407ed9ea37597530e7c8f9d6ce64ab9777"
         );
     }
 

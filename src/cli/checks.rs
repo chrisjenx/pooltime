@@ -196,6 +196,8 @@ impl Waiter {
         let mut waited = Duration::ZERO;
         let mut failures = 0;
         let mut before: Option<Vec<Check>> = None;
+        // Why the last look failed, if it did.
+        let mut trouble: Option<String> = None;
         // What `gh pr checks` didn't take for the end, and when it said so.
         let mut not_yet: Option<(Vec<Check>, Duration)> = None;
         // The commit without checks, and since when.
@@ -217,6 +219,7 @@ impl Waiter {
                     if failures >= most {
                         return (format!("The checks can't be read: {why}"), FAILED);
                     }
+                    trouble = Some(why);
                 }
                 Ok(Look::Over(state)) => {
                     let code = if state == "merged" { PASSED } else { FAILED };
@@ -224,6 +227,7 @@ impl Waiter {
                 }
                 Ok(Look::Checks(commit, now)) => {
                     failures = 0;
+                    trouble = None;
                     let any = |b: &str| now.iter().any(|c| c.bucket == b);
                     // Done on two looks in a row: one workflow may start another.
                     let done = !now.is_empty() && !any("pending") && before.as_ref() == Some(&now);
@@ -233,6 +237,8 @@ impl Waiter {
                         match said_by_gh(&self.gh, &self.what) {
                             Some((_, PENDING)) => not_yet = Some((now.clone(), waited)),
                             Some(end) => return end,
+                            // It may know of a later run in place of the failed one.
+                            None if any("pending") => not_yet = Some((now.clone(), waited)),
                             None => {
                                 let code = if any("fail") { FAILED } else { PASSED };
                                 return (table(&now), code);
@@ -254,7 +260,10 @@ impl Waiter {
                 }
             }
             if waited >= self.timeout {
-                let so_far = before.map(|b| table(&b)).unwrap_or_default();
+                let mut so_far = before.map(|b| table(&b)).unwrap_or_default();
+                if let Some(why) = trouble {
+                    so_far.push_str(&format!("\nThe last look failed: {why}"));
+                }
                 return (so_far, PENDING);
             }
             waited += pause + began.elapsed();
@@ -378,10 +387,14 @@ esac"#,
         let looks = [runs(&[("a", "completed", "failure"), ("b", "queued", "")])];
         let ((said, code), _) = wait(PR, "open", &looks, "a\\tfail", 1);
         assert_eq!((said.as_str(), code), ("a\tfail", FAILED));
-        // `gh pr checks` refused (its limit is used up): by what was read.
+        // `gh pr checks` refused (its limit is used up): by what was read, once all are done.
+        let looks = [
+            looks[0].clone(),
+            runs(&[("a", "completed", "failure"), ("b", "completed", "success")]),
+        ];
         let ((said, code), _) = wait(PR, "open", &looks, "", 1);
         assert_eq!(code, FAILED);
-        assert_eq!(said, "a\tfail\thttps://x/a\nb\tpending\thttps://x/b");
+        assert_eq!(said, "a\tfail\thttps://x/a\nb\tpass\thttps://x/b");
     }
 
     #[test]
