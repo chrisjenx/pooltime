@@ -75,10 +75,11 @@ can find something:
   list is `profile.ci-macos` in `.config/nextest.toml`. On `main`, macOS runs every test, so what only macOS shows in
   those parts comes up there, before the release.
 - On `main`, macOS jobs that still wait give way to a newer merge's, and show as cancelled;
-  the newer ones test both. Before merging the release pull request, see that `macos / run` (both parts) and
-  `check (macos-latest)` are green on the newest commit on `main` where they ran (a release or docs commit shows them as
-  skipped: look further back), and that the last daily compat run passed. If that newest one's show as cancelled, re-run
-  them: an older commit's re-run can take their place in the queue.
+  the newer ones test both. Before merging the release pull request, see that `macos` (`macos / build` and both
+  `macos / run`) and `check (macos-latest)` are green on the newest commit on `main` that needed them, and that the last
+  daily compat run passed. Look further back only past a commit where `macos` itself is skipped (a release or docs
+  commit): where `macos / build` failed, its runs show as skipped too, and that is red. If that newest one's show as
+  cancelled, re-run them: an older commit's re-run can take their place in the queue.
 
 ### Review and merge
 
