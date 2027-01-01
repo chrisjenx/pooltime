@@ -11,7 +11,6 @@ use super::super::input::Input;
 use super::super::model::plain;
 use super::super::ui::input_room;
 use super::levels::SAYS;
-use super::rows::Part;
 use super::{
     asked, attach, data, pictures, put_back, Asks, Digit, Do, Fold, HeldState, Key, Open, Page,
     Said, Spot, TOO_SOON,
@@ -440,27 +439,29 @@ impl Page {
         }
     }
 
-    /// To the first place of the next part of the page, or of the one before.
-    fn jump(&mut self, down: bool) {
+    /// To where the next group begins, or the one before; from inside a group, back goes to its own
+    /// start first. At the ends it stays, as the session list's does.
+    pub(super) fn jump(&mut self, down: bool) {
+        let Some(at) = self.index() else {
+            // On nothing, or its row is gone: to where a step goes.
+            return self.step(0);
+        };
         let to = {
             let spots = self.view.spots.borrow();
-            let at = self.index().unwrap_or(0);
-            let Some(part) = spots.get(at).map(|(_, p)| *p) else {
-                return;
+            let mut starts = (0..spots.len()).filter(|i| spots[*i].1);
+            let to = match down {
+                true => starts.find(|i| *i > at),
+                false => starts.rfind(|i| *i < at),
             };
-            let start = |p: Part| spots.iter().position(|(_, x)| *x == p);
-            match down {
-                true => spots[at..]
-                    .iter()
-                    .position(|(_, p)| *p != part)
-                    .map(|i| at + i),
-                false if start(part) != Some(at) => start(part),
-                false => at.checked_sub(1).and_then(|i| start(spots[i].1)),
-            }
-            .map(|i| spots[i].0.clone())
+            to.map(|i| spots[i].0.clone())
         };
-        if let Some(to) = to {
-            self.go(to);
+        match to {
+            Some(to) => {
+                self.go(to);
+                self.view.jumped.set(true);
+            }
+            // The wheel may have moved the page away from it.
+            None => self.view.loose.set(false),
         }
     }
 
