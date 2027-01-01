@@ -19,10 +19,10 @@ use super::super::news::cut;
 use super::super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
 use super::data::{self, Became, Place, Read};
 use super::{asked::Reading, message, Fold, Held, HeldState, Key, Page, Spot};
-use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::list::closing::Closing;
 use crate::fleet::list::levels::{Moved, Mover, Said, What};
 use crate::fleet::list::{By, Question, Running, Source};
+use crate::fleet::proto::FleetSession;
 
 /// Under this many rows the questions beside the open one are one line, and the field has one rule.
 pub const SMALL: usize = 20;
@@ -30,6 +30,9 @@ pub const SMALL: usize = 20;
 pub const LOW: usize = 30;
 /// Under this many columns there is no room for more than a title.
 pub const NARROW: usize = 60;
+/// At the end of an answer's row, before its age and the way to change it.
+const WAITS: &str = "waits for the assistant";
+const CHANGE: &str = " · enter to change it";
 
 /// Where a line belongs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,6 +327,7 @@ impl<'a> Builder<'a> {
             return self.push(line, Some(spot));
         }
         let held = self.app.held(&r.key);
+        let here = self.on(&spot);
         let n = match &r.key {
             Key::Asked(n) => *n,
             _ if held.is_none() => return self.over(r, &spot),
@@ -354,16 +358,16 @@ impl<'a> Builder<'a> {
                 true => format!("answered in the list before: {answer}"),
                 false => format!("answered in its session: {answer}"),
             };
-            let right = right(self);
+            let right = match q.filter(|q| q.unread()) {
+                Some(q) => self.read_yet(q, here),
+                None => right(self),
+            };
             return self.ended(&spot, ("–", grey()), &r.title, (how, grey()), right, 0);
         }
-        let here = self.on(&spot);
-        let right = match held {
-            Some(h) => self.on_its_way(h, &r.who, here, &r.key),
-            None if q.is_some_and(|q| q.taken_at.is_none()) && here => {
-                vec![Span::styled("enter to change it", grey())]
-            }
-            _ => Vec::new(),
+        let right = match (held, q) {
+            (Some(h), _) => self.on_its_way(h, &r.who, here, &r.key),
+            (None, Some(q)) => self.read_yet(q, here),
+            (None, None) => Vec::new(),
         };
         // As much as is said there at most, so that the row stays as it is once that is gone.
         let to = if r.who.is_empty() {
@@ -372,9 +376,25 @@ impl<'a> Builder<'a> {
             &r.who
         };
         let goes = format!("goes to {to} · ↑ enter to change it");
-        let most = goes.width().max(43);
+        let most = goes.width().max(WAITS.len() + 5 + CHANGE.len());
         let answer = (answer, Style::new());
         self.ended(&spot, ("✓", green()), &r.title, answer, right, most);
+    }
+
+    /// Whether the assistant has read the answer to `q`, for the end of its row.
+    fn read_yet(&self, q: &Question, here: bool) -> Vec<Span<'static>> {
+        if q.taken() {
+            return vec![Span::styled("the assistant has read it", grey())];
+        }
+        let since = q.answer.as_ref().map_or(self.at, |a| a.at);
+        let mut text = self.rests().unwrap_or_else(|| WAITS.into());
+        if self.at.saturating_sub(since) >= 60_000 {
+            text += &format!(", {}", age(self.at, Some(since)));
+        }
+        if here {
+            text += CHANGE;
+        }
+        vec![Span::styled(text, grey())]
     }
 
     /// Where an answer to `key` is, for the end of its row.
@@ -434,7 +454,7 @@ impl<'a> Builder<'a> {
             };
             return self.ended(spot, sign, &r.title, (how, style), right, 0);
         }
-        if let Some(c) = self.closed_in(r) {
+        if let Some(c) = self.read.closed_in(r) {
             let how = (closed_by(c), grey());
             return self.ended(spot, ("–", grey()), &r.title, how, right, 0);
         }
@@ -445,19 +465,6 @@ impl<'a> Builder<'a> {
             None => "no longer waits for you".into(),
         };
         self.ended(spot, ("–", grey()), &r.title, (how, grey()), right, 0);
-    }
-
-    /// What of `r` the assistant closed.
-    fn closed_in(&self, r: &super::Row) -> Option<&'a Closing> {
-        match &r.key {
-            Key::Session(s) => self.read.closing(s, r.at),
-            Key::Dialog(s, id) => self.read.closed.iter().rev().find(|c| {
-                // Closed under the id of its call, it may have been read before it had that.
-                let same = is_stand_in(id) && plain(&c.asked) == r.title;
-                c.session == *s && (c.dialog == *id || same)
-            }),
-            _ => None,
-        }
     }
 
     /// The row of a question that waits no longer, with how it ended. Where `right`, or the `most`
@@ -889,7 +896,13 @@ impl<'a> Builder<'a> {
     fn since(&mut self) {
         self.part = Part::Since;
         let (opened, since) = (self.page.opened, self.page.since);
-        let told: Vec<u64> = data::told(self.read).collect();
+        // An answer that still stands among the questions says it there.
+        let stands = |n: &u64| {
+            let to = self.read.whole.messages[n].to.map(Key::Asked);
+            to.is_some_and(|k| self.page.rows.iter().any(|r| r.key == k))
+        };
+        let told = data::told(self.read).filter(|n| !stands(n));
+        let told: Vec<u64> = told.collect();
         let is_new = |n: &u64| self.read.whole.messages[n].at >= opened;
         let (new, old): (Vec<u64>, Vec<u64>) = told.into_iter().partition(is_new);
         let went: Vec<u64> = {
@@ -904,7 +917,7 @@ impl<'a> Builder<'a> {
         // One that stands among the questions says it there.
         let stands = |c: &Closing| {
             let mut rows = self.page.rows.iter();
-            rows.any(|r| !self.app.waits(&r.key) && self.closed_in(r) == Some(c))
+            rows.any(|r| !self.app.waits(&r.key) && self.read.closed_in(r) == Some(c))
         };
         let closed = self.read.closed.iter().filter(|c| c.at > since);
         let closed: Vec<Closing> = closed.filter(|c| !stands(c)).cloned().collect();
@@ -961,7 +974,7 @@ impl<'a> Builder<'a> {
                 self.message(n);
             }
             for s in &self.page.words.said {
-                self.words(&s.text, s.about, None, 3);
+                self.words(&self.about(s.about), &s.text, None, 3);
                 self.push(Line::styled("     ✻ on its way", grey()), None);
             }
         }
@@ -980,16 +993,19 @@ impl<'a> Builder<'a> {
     }
 
     fn quoted(&self, text: &str, about: Option<u64>) -> String {
-        let about = about.and_then(|r| self.read.whole.requests.get(&r));
-        let about = about.map_or(String::new(), |r| format!("{}: ", plain(&r.title)));
+        let about = self.about(about);
         let room = self.width.saturating_sub(5 + about.width());
         format!("{about}“{}”", cut(&plain(text), room))
     }
 
-    /// What the owner wrote, on `most` rows.
-    fn words(&mut self, text: &str, about: Option<u64>, spot: Option<Spot>, most: usize) {
-        let about = about.and_then(|r| self.read.whole.requests.get(&r));
-        let about = about.map_or(String::new(), |r| format!("{}: ", plain(&r.title)));
+    /// The request that words are about, to stand before them.
+    fn about(&self, request: Option<u64>) -> String {
+        let r = request.and_then(|r| self.read.whole.requests.get(&r));
+        r.map_or(String::new(), |r| format!("{}: ", plain(&r.title)))
+    }
+
+    /// What the owner wrote, after what it is `about`, on `most` rows.
+    fn words(&mut self, about: &str, text: &str, spot: Option<Spot>, most: usize) {
         let lines = wrap(
             &format!("{about}“{}”", plain(text)),
             self.width.saturating_sub(6),
@@ -1020,7 +1036,12 @@ impl<'a> Builder<'a> {
                 true => usize::MAX,
                 false => 3,
             };
-            self.words(&m.text, m.about, Some(spot.clone()), most);
+            let to = m.to.and_then(|q| self.read.whole.questions.get(&q));
+            let about = match to {
+                Some(q) => format!("{} ", plain(&q.text)),
+                None => self.about(m.about),
+            };
+            self.words(&about, &m.text, Some(spot.clone()), most);
             let state = self.sorting();
             return self.push(Line::styled(format!("     {state}"), grey()), Some(spot));
         }
@@ -1068,16 +1089,28 @@ impl<'a> Builder<'a> {
 
     /// What becomes of words that the assistant hasn't sorted: never more than is so.
     fn sorting(&self) -> String {
+        let works = |s: &FleetSession| work_group(&s.info) == Work::Working;
+        self.rests().unwrap_or_else(|| {
+            match data::assistant(self.app, self.read).is_some_and(works) {
+                true => "✻ being sorted".into(),
+                false => "kept: the assistant sorts it when it next looks at the list".into(),
+            }
+        })
+    }
+
+    /// Why the assistant reads nothing now, if it can't.
+    fn rests(&self) -> Option<String> {
         match self.read.whole.about.running {
-            Running::Paused => return "kept until the assistant goes on".into(),
-            Running::Off => return "kept: the assistant is turned off".into(),
+            Running::Paused => return Some("kept until the assistant goes on".into()),
+            Running::Off => return Some("kept: the assistant is turned off".into()),
             Running::SettingUp | Running::On => {}
         }
         match data::assistant(self.app, self.read) {
-            None => "kept until the assistant is there".into(),
-            Some(s) if s.offline_since.is_some() => format!("waits for {}", plain(&s.machine)),
-            Some(s) if work_group(&s.info) == Work::Working => "✻ being sorted".into(),
-            Some(_) => "kept: the assistant sorts it when it next looks at the list".into(),
+            None => Some("kept until the assistant is there".into()),
+            Some(s) if s.offline_since.is_some() => {
+                Some(format!("waits for {}", plain(&s.machine)))
+            }
+            Some(_) => None,
         }
     }
 
