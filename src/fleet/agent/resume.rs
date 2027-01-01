@@ -1089,6 +1089,12 @@ impl Resumer {
             (r.first, r.lost, r.unsure) = (None, false, None);
             return Some(r);
         }
+        // It may have gone a moment ago, before this agent started, say, to a process that takes a while to
+        // come up and write it down.
+        let coming = |at: u64| now_ms().saturating_sub(at) < self.timing.ended.as_millis() as u64;
+        if !seen.told && r.unsure.is_some_and(coming) {
+            return later(r, Reason::Later, None);
+        }
         if running && r.lost {
             let since = now_ms().saturating_sub(r.tries.last().copied().unwrap_or(0));
             match row.status {

@@ -1376,6 +1376,68 @@ async fn one_that_may_have_got_it_the_second_time_is_not_told_again() {
     }
 }
 
+/// The agent ended as the message went, and the next one is there before the slow process has written it
+/// down: it waits for that, but not for ever.
+#[tokio::test]
+async fn one_whose_process_is_still_coming_up_is_not_told_again() {
+    let job = "aa000049";
+    let (m, a, taken) = resumed_with_a_message(job, false, QUICK).await;
+    drop(a);
+    let first = message(&m, job);
+    let as_it_was = |r: &mut Resume| {
+        (r.step, r.heard, r.armed) = (Step::Sending, false, None);
+        (r.unsure, r.why, r.later) = (Some(r.tries[0]), None, None);
+    };
+    let slow = Timing {
+        ended: Duration::from_secs(3600),
+        ..QUICK
+    };
+    // Its process is listed, or not even that.
+    for pid in [Some(8), None] {
+        runs_as(&m, job, pid, "working");
+        m.edit(job, as_it_was);
+        let a = m.agent_with(true, slow);
+        m.look(&a).await;
+        a.r.reached();
+        for _ in 0..3000 {
+            if m.of(job).unwrap().why == Some(Reason::Later) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        m.wait().await;
+        let r = m.of(job).unwrap();
+        assert_eq!((r.why, r.tries.len()), (Some(Reason::Later), 1), "{r:?}");
+        assert_eq!(
+            (taken.lock().unwrap().len(), m.starts(job)),
+            (0, 1),
+            "{pid:?}"
+        );
+    }
+    // It has read it: that is all.
+    runs_as(&m, job, Some(8), "working");
+    let (at, before) = (
+        m.talk_of(job),
+        std::fs::read_to_string(m.talk_of(job)).unwrap(),
+    );
+    talked_on(&m, job, &[asked(&first)]);
+    m.edit(job, as_it_was);
+    let a = m.agent_with(true, slow);
+    m.look(&a).await;
+    a.r.reached();
+    m.until(&a, job, Step::Resumed).await;
+    assert_eq!((taken.lock().unwrap().len(), m.starts(job)), (0, 1));
+    drop(a);
+    // It never does, and the time is over.
+    std::fs::write(at, before).unwrap();
+    m.edit(job, as_it_was);
+    let a = m.agent();
+    m.look(&a).await;
+    a.r.reached();
+    given(&m, job, 2).await;
+    assert_eq!(taken.lock().unwrap().len(), 1);
+}
+
 /// What it is given goes nowhere: after the last try it is given up, and not taken for one that goes on
 /// because its process sits there. Once the service is well again, it gets it.
 #[tokio::test]
