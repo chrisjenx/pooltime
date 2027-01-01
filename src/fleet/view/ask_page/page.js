@@ -241,7 +241,8 @@ const own = () => mine && (mine.text === undefined || mine.text === ask.answer?.
 // Whether `has` is what `all` says: another one could have taken its place before it was read.
 function fits([g], has) {
   if (!g.words.trim() && !g.pictures.length) return g.picked.has(has.picked);
-  return !has.picked && plain(has.text).includes(g.words.trim()) && images(has.text) === g.pictures.length;
+  const says = [[...g.picked].map(n => ask.questions[0].options[n - 1]?.label).join(', '), g.words.trim()].filter(Boolean).join(' — ');
+  return !has.picked && plain(has.text).trim() === says && images(has.text) === g.pictures.length;
 }
 function answer() {
   if (own()) return answers(mine.given);

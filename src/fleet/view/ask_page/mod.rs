@@ -34,6 +34,7 @@ use super::client::Client;
 use super::links::Links;
 use super::page::{self, Came, FromWeb, Here};
 use crate::fleet::proto::Snapshot;
+use crate::fleet::retry;
 use crate::fsutil;
 
 const STYLE: &str = include_str!("page.css");
@@ -772,14 +773,22 @@ impl Pages {
         if matches!(it.to, To::List { .. }) {
             let mut of = page.of.lock().await;
             let read = question::read(&self.0.client, &self.0.links, self.listed(), &mut of).await;
-            let read = read.map_err(|_| Came::Later { maybe: true })?;
-            if let Read::Open(new) | Read::Answered(new, _) = &read {
+            let read = match read {
+                Ok(read) => Some(read),
+                // The list is gone: the server says that of the answer too.
+                Err(e) if retry::refused(&e).is_some_and(|r| r.status == 404) => None,
+                Err(_) => return Err(Came::Later { maybe: true }.into()),
+            };
+            if let Some(Read::Open(new) | Read::Answered(new, _)) = &read {
                 let had = new.ask.answer.as_ref();
                 if had.is_some_and(|had| it.is_answer(given, way, had)) {
                     return Ok(new.rev);
                 }
             }
-            if !matches!(&read, Read::Open(new) if new.ask.version == it.ask.version) {
+            // The one that is there may say the same as before, and still be a later one.
+            let same =
+                |new: &Loaded| new.ask.version == it.ask.version && new.ask.answer == it.ask.answer;
+            if let Some(read) = read.filter(|r| !matches!(r, Read::Open(new) if same(new))) {
                 return Err(Stop::Now(Box::new(read)));
             }
         }

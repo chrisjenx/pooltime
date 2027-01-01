@@ -166,8 +166,6 @@ async fn an_answer_shows_in_the_open_view_and_one_from_there_in_the_browser() {
             .then_some(())
     })
     .await;
-    let (status, why) = page.call("null", "answer", answer(2)).await;
-    assert_eq!(status, 409, "{why}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

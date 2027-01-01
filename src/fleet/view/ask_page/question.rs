@@ -65,6 +65,9 @@ pub struct Had {
     /// From 1.
     pub picked: Option<usize>,
     pub text: String,
+    /// When it was given: the same one can be given again.
+    #[serde(skip)]
+    pub at: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -424,6 +427,7 @@ async fn list_question(
     ask.answer = q.answer.as_ref().map(|a| Had {
         picked: a.picked,
         text: visible(&read.whole.answered(q).unwrap_or_default()),
+        at: a.at,
     });
     let (fixed, answered) = (q.for_good || q.taken(), ask.answer.is_some());
     let pictures = q.pictures.iter().map(|p| {

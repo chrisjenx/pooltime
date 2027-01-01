@@ -263,6 +263,15 @@ const tests = {
     await p.poll();
     assert.match(p.main.textContent, /has your answer.*No/s);
     assert.ok(!/Yes|Not sent/.test(p.main.textContent));
+    now = asks('v1', 'Build it?');
+    const q = await open({ now: () => now, answer: () => ({ state: 'sent' }) });
+    q.pick(0);
+    q.write('in green');
+    q.wait(2000);
+    await q.send();
+    now = asks('v2', 'Build it?', has(null, 'Yes — in green, but only next week'));
+    await q.poll();
+    assert.match(q.main.textContent, /but only next week/);
   },
   async 'a change that had to wait is said to have arrived'() {
     let now = asks('v2', 'Build it?', has(1, 'Yes')), waits = { state: 'waiting', why: 'Away.', back: true };

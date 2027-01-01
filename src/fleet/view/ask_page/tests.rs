@@ -32,6 +32,8 @@ struct Fake {
     slow_read: Arc<Mutex<Duration>>,
     /// The next answer to a list is taken, and nothing is heard of it.
     lost: Arc<Mutex<bool>>,
+    /// The replies that began to come.
+    began: Arc<Mutex<usize>>,
     /// What a reply is refused with.
     refuses: Arc<Mutex<Option<(u16, Value)>>>,
 }
@@ -97,6 +99,7 @@ impl Fake {
         };
         let f = self.clone();
         let reply = async move |Path(id): Path<String>, Json(b): Json<Value>| {
+            *f.began.lock().unwrap() += 1;
             let slow = *f.slow.lock().unwrap();
             tokio::time::sleep(slow).await;
             f.got.lock().unwrap().push((format!("reply {id}"), b));
@@ -110,10 +113,16 @@ impl Fake {
         let f = self.clone();
         let file = async move || f.board.lock().unwrap().to_string();
         let f = self.clone();
-        let list = async move || Json(f.list.lock().unwrap().clone());
+        let list = async move || match f.list.lock().unwrap().clone() {
+            Value::Null => StatusCode::NOT_FOUND.into_response(),
+            l => Json(l).into_response(),
+        };
         let f = self.clone();
         let answer = async move |Path((id, q)): Path<(String, String)>, Json(b): Json<Value>| {
             f.got.lock().unwrap().push((format!("list {id} {q}"), b));
+            if f.list.lock().unwrap().is_null() {
+                return StatusCode::NOT_FOUND.into_response();
+            }
             match std::mem::take(&mut *f.lost.lock().unwrap()) {
                 true => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 false => Json(json!({"rev": 2})).into_response(),
@@ -660,6 +669,29 @@ async fn a_lists_answer_tried_again_replaces_no_later_one() {
     }
 }
 
+#[tokio::test]
+async fn a_lists_answer_tried_again_ends_where_another_says_the_same_as_before_or_the_list_is_gone()
+{
+    let yes = |at: u64| json!({"picked": 1, "at": at, "source": "pressed"});
+    for gone in [false, true] {
+        let f = Fake::new();
+        *f.list.lock().unwrap() = a_list(false);
+        f.list.lock().unwrap()["questions"]["Q7"]["answer"] = yes(2);
+        *f.lost.lock().unwrap() = true;
+        let t = Tab::list(&f).await;
+        let (_, waits) = t.answer(json!({"picked": [2]})).await;
+        assert_eq!(waits["state"], "waiting");
+        // It had arrived, and the owner went back to their first one on the phone.
+        match gone {
+            false => f.list.lock().unwrap()["questions"]["Q7"]["answer"] = yes(5),
+            true => *f.list.lock().unwrap() = Value::Null,
+        }
+        until(|| matches!(t.told.lock().unwrap().last(), Some(Tell::Back(_)))).await;
+        assert!(!t.pages.going());
+        assert_eq!(f.sent().len(), if gone { 2 } else { 1 });
+    }
+}
+
 /// Whatever was on its way when a second page ended the key.
 #[tokio::test]
 async fn nothing_brings_an_ended_key_back() {
@@ -667,7 +699,6 @@ async fn nothing_brings_an_ended_key_back() {
     let f = Fake::new();
     let slow = Duration::from_millis(300);
     let other = async |t: &Tab| {
-        tokio::time::sleep(slow / 3).await;
         let mut h = t.headers();
         h.insert(WHO, "page-two".parse().unwrap());
         assert_eq!(t.send("now", h, "{}").await.0, 403);
@@ -676,7 +707,10 @@ async fn nothing_brings_an_ended_key_back() {
     *f.slow_read.lock().unwrap() = slow;
     let t = Tab::dialog(&f).await;
     let page = t.pages.all().values().next().unwrap().clone();
-    let ((status, _), ()) = tokio::join!(t.call("now", json!({})), other(&t));
+    let ((status, _), ()) = tokio::join!(t.call("now", json!({})), async {
+        until(|| page.now().by.is_some()).await;
+        other(&t).await;
+    });
     assert_eq!(status, 403);
     assert!(page.now().it.is_none() && page.now().is != Is::Open);
 
@@ -699,6 +733,7 @@ async fn nothing_brings_an_ended_key_back() {
     s.write_all(format!("{head}{}", &body[..9]).as_bytes())
         .await
         .unwrap();
+    tokio::time::sleep(slow / 3).await;
     other(&t).await;
     s.write_all(&body.as_bytes()[9..]).await.unwrap();
     let mut got = String::new();
@@ -710,7 +745,10 @@ async fn nothing_brings_an_ended_key_back() {
     *f.slow.lock().unwrap() = slow;
     let t = Tab::dialog(&f).await;
     let given = json!({"picked": [1]});
-    let ((status, _), ()) = tokio::join!(t.answer(given), other(&t));
+    let ((status, _), ()) = tokio::join!(t.answer(given), async {
+        until(|| *f.began.lock().unwrap() == 1).await;
+        other(&t).await;
+    });
     assert_eq!(status, 403);
     until(|| f.sent().len() == 1).await;
     let told = t.told.lock().unwrap();
