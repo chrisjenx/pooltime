@@ -13,10 +13,11 @@ use super::super::ui::input_room;
 use super::levels::SAYS;
 use super::rows::{first_of_more, Builder, NoTurn};
 use super::{
-    asked, attach, data, pictures, put_back, Asks, Behind, Digit, Do, Fold, HeldState, Key, Open,
-    Page, Read, Said, Spot, TOO_SOON,
+    asked, attach, data, pictures, Asks, Behind, Digit, Do, Fold, HeldState, Key, Open, Page, Read,
+    Said, Spot, TOO_SOON,
 };
 use crate::fleet::list::levels::{Area, Level};
+use crate::fleet::list::state::State;
 use crate::fleet::list::{Running, MAX_TEXT};
 use crate::fleet::prompt::MAX_WORDS;
 use crate::util::now_ms;
@@ -159,29 +160,13 @@ impl Page {
             Typing::Limit => return vec!["type the limit, then enter".into(), chat],
             Typing::Field if typed => {
                 let tell = say("enter to tell the assistant", "enter: tell it");
-                return match self.open_question().filter(|k| self.options(k).is_some()) {
-                    Some(k) => {
-                        let who = self.rows.iter().find(|r| r.key == *k);
-                        let who = who.map(|r| r.who.clone()).filter(|w| !w.is_empty());
-                        let to = who.map_or(String::new(), |w| format!(" to {w}"));
-                        let long = match k {
-                            Key::Prompt(..) => "tab to deny with this".to_owned(),
-                            _ => format!("tab to make it your answer{to}"),
-                        };
-                        let brief = match k {
-                            Key::Prompt(..) => "tab: deny with it",
-                            _ => "tab: your answer",
-                        };
-                        vec![tell, say(&long, brief)]
-                    }
-                    None => vec![tell, line],
-                };
+                return vec![tell, line];
             }
             Typing::Field => {}
         }
         let opens = self
             .leads_to(app)
-            .map(|(_, name)| format!("→ opens {name}"));
+            .map(|(_, name)| format!("→ opens the session {name}"));
         let with = |first: Vec<String>| {
             let opens = opens.clone().filter(|_| !short);
             first
@@ -194,13 +179,15 @@ impl Page {
             let n = self.options(k).unwrap_or(0) + 1;
             match n {
                 n if self.several(k) && n > 1 => format!("1–{} to tick", n - 1),
-                1 => "1 to choose".to_owned(),
-                n => format!("1–{n} to choose"),
+                1 if short => "1, enter: answer".to_owned(),
+                1 => "1, then enter, to answer".to_owned(),
+                n if short => format!("1–{n}, enter: answer"),
+                n => format!("1–{n}, then enter, to answer"),
             }
         };
         // Without the yes while there is none.
         let answers = |n: &u64| match self.scripts.no_yes.get() {
-            Some(_) => "2–4 to choose".to_owned(),
+            Some(_) => say("2–4, then enter, to answer", "2–4, enter: answer"),
             None => choose(&Key::Change(*n)),
         };
         match &self.at {
@@ -249,16 +236,10 @@ impl Page {
                 Some(n) => with(vec![match n {
                     0 => "1 or ↓ to answer in your own words".to_owned(),
                     _ if self.several(k) => format!("{}, then enter", choose(k)),
-                    // Without the yes while there is none.
-                    n => {
-                        let yes =
-                            matches!(k, Key::Change(_)) && self.scripts.no_yes.get().is_some();
-                        format!(
-                            "{}–{} or ↓ to choose, then enter",
-                            1 + usize::from(yes),
-                            n + 1
-                        )
-                    }
+                    _ => match k {
+                        Key::Change(n) => answers(n),
+                        k => choose(k),
+                    },
                 }]),
                 None => match opens {
                     Some(o) => vec![o, chat],
@@ -408,8 +389,23 @@ impl Page {
                 };
                 vec![label.into(), chat]
             }
-            Spot::Request(n) if self.open == Some(Open::Request(*n)) => {
-                with(vec!["↓ for what you can do".into()])
+            Spot::Request(n) if self.open == Some(Open::Request(*n)) => vec![
+                "↓ for what you can do".into(),
+                say("opt+↑↓ next part", "opt+↑↓ part"),
+                chat,
+            ]
+            .into_iter()
+            .chain(
+                opens
+                    .clone()
+                    .filter(|_| !short && !self.has_deed_for(app, *n)),
+            )
+            .collect(),
+            Spot::Request(_) => {
+                let part = say("opt+↑↓ next part", "opt+↑↓ part");
+                let opens = opens.clone().filter(|_| !short);
+                let all = [Some("enter opens it".into()), opens, Some(part), Some(chat)];
+                all.into_iter().flatten().collect()
             }
             Spot::On(..) => vec!["enter to open the session".into(), chat],
             Spot::Link(..) => vec!["enter to open it in your browser".into(), chat],
@@ -427,13 +423,15 @@ impl Page {
                 };
                 vec![says.into(), chat]
             }
-            Spot::Question(_)
-            | Spot::Request(_)
-            | Spot::Fold(_)
-            | Spot::Tell(_)
-            | Spot::Decision(_)
-            | Spot::Rule(_)
-            | Spot::HowTo(_) => {
+            Spot::Question(_) => with(vec!["enter opens it".into()]),
+            Spot::Fold(f) => {
+                let says = match self.unfolded.contains(f) {
+                    true => "enter closes it",
+                    false => "enter shows them",
+                };
+                vec![says.into(), say("opt+↑↓ next part", "opt+↑↓ part"), chat]
+            }
+            Spot::Tell(_) | Spot::Decision(_) | Spot::Rule(_) | Spot::HowTo(_) => {
                 vec!["↑↓ to choose, enter to open".into(), chat]
             }
         }
@@ -457,7 +455,6 @@ impl Page {
         let typed = self.typed().is_some();
         match self.typing() {
             Typing::Find => return say("esc ends finding", "esc ends"),
-            Typing::Own(_) if self.lifted.is_some() => return say("esc puts it back", "esc: back"),
             Typing::Own(_) | Typing::Tell(_) | Typing::Rule(_) | Typing::Limit if typed => {
                 return say("esc keeps it for later", "esc keeps it")
             }
@@ -466,9 +463,11 @@ impl Page {
         match &self.open {
             _ if self.dropping.is_some() => say("esc keeps it", "esc keeps it"),
             _ if self.undoing.is_some() => say("esc keeps it", "esc keeps it"),
-            Some(Open::Question(Key::Change(_))) => say("esc closes it", "esc closes"),
-            Some(Open::Question(_)) => say("esc closes the question", "esc closes"),
-            Some(Open::Request(_)) => say("esc closes the request", "esc closes"),
+            Some(Open::Question(Key::Change(_))) => {
+                say("← or esc: fold it, then leave", "esc folds it")
+            }
+            Some(Open::Question(_)) => say("← or esc: fold it, then leave", "esc folds it"),
+            Some(Open::Request(_)) => say("← or esc closes it", "esc closes it"),
             Some(Open::Levels(a)) if self.sets(*a) => say("← or esc closes it", "esc closes"),
             Some(Open::Levels(a)) if matches!(self.at, Spot::Level(..)) => (
                 format!("esc changes nothing: {}", self.stays(*a)),
@@ -501,6 +500,17 @@ impl Page {
                 None => say("← or esc: back to your sessions", "← esc: sessions"),
             },
         }
+    }
+
+    /// Whether the open request `n` has a line that leads to the session `→` opens.
+    fn has_deed_for(&self, app: &App, n: u64) -> bool {
+        let (Some((id, _)), Some(read)) = (self.leads_to(app), &self.read) else {
+            return false;
+        };
+        let who = read.whole.requests.get(&n).map(|r| &r.who);
+        who.into_iter()
+            .flatten()
+            .any(|w| data::session(app, &w.id).is_some_and(|s| s.info.session_id == id))
     }
 
     fn in_open_area(&self, a: Area) -> bool {
@@ -539,9 +549,6 @@ impl Page {
 
     pub(super) fn go(&mut self, to: Spot) {
         self.view.loose.set(false);
-        if !matches!(self.at, Spot::Choice(..)) || !matches!(to, Spot::Choice(..)) {
-            self.lifted = None;
-        }
         self.at = to;
     }
 
@@ -692,6 +699,9 @@ impl Page {
     /// Finding ends where it began.
     pub(super) fn found_nothing(&mut self) {
         self.find = None;
+        self.view
+            .trail
+            .replace(std::mem::take(&mut self.found_trail));
         let from = std::mem::replace(&mut self.found_from, Spot::Nowhere);
         // What it was in may be over, or closed.
         self.at = self.still(from);
@@ -778,6 +788,7 @@ impl App {
             return self.setup_mouse(kind, at, now);
         }
         self.prompt_before();
+        self.page().keyed = Some(now);
         let action = self.page_mouse_at(kind, at, now);
         self.ask_sync();
         self.prompt_follow();
@@ -837,6 +848,7 @@ impl App {
             return self.setup_key(key, now);
         }
         self.prompt_before();
+        self.page().keyed = Some(now);
         let wrote = !self.page().words.field.is_empty();
         let action = self.page_key_in(key, now);
         if let Some(p) = &mut self.lists.page {
@@ -947,6 +959,7 @@ impl App {
                         p.leave_behind();
                         p.find = Some(Input::default());
                         p.found_from = std::mem::replace(&mut p.at, Spot::Nowhere);
+                        p.found_trail = p.view.trail.take();
                     }
                 }
             }
@@ -1027,7 +1040,7 @@ impl App {
             KeyCode::Right if !typed => {
                 let to = self.lists.page.as_ref().and_then(|p| p.leads_to(self));
                 return match to {
-                    Some((id, _)) => attach(self, &id, now),
+                    Some((id, _)) => self.attach_there(&id, now),
                     None => Action::None,
                 };
             }
@@ -1051,30 +1064,10 @@ impl App {
         Action::None
     }
 
-    /// The chat; with words in the field and a question open, those become the answer to it.
+    /// The chat. What is typed stays in the field.
     fn page_tab(&mut self, now: Instant) -> Action {
         let p = self.page();
         p.digit = None;
-        let open = p.open_question().cloned();
-        let own = open.and_then(|k| Some((p.options(&k)? + 1, k)));
-        if let Some((n, key)) =
-            own.filter(|_| !p.words.field.is_empty() && p.typing() == Typing::Field)
-        {
-            let text = std::mem::take(&mut p.words.field.text);
-            p.words.field = Input::default();
-            let own = p.words.own.entry(key.clone()).or_default();
-            match own.is_empty() {
-                true => own.set(&text),
-                false => {
-                    let end = own.text.len();
-                    own.put_line(end, &text);
-                    own.end();
-                }
-            }
-            p.go(Spot::Choice(key.clone(), n));
-            p.lifted = Some(key);
-            return Action::None;
-        }
         let read = self.page_read();
         match read
             .and_then(|r| data::assistant(self, r))
@@ -1097,12 +1090,6 @@ impl App {
             return Action::None;
         }
         if let Typing::Own(key) = p.typing() {
-            if p.lifted.take().is_some() {
-                let own = p.words.own.remove(&key).unwrap_or_default();
-                put_back(&mut p.words.field, &own.text);
-                p.at = Spot::Question(key);
-                return Action::None;
-            }
             if p.typed().is_some() {
                 p.at = Spot::Question(key);
                 return Action::None;
@@ -1129,7 +1116,9 @@ impl App {
         }
         match p.open.take() {
             Some(Open::Question(k)) => p.at = Spot::Question(k),
-            Some(Open::Request(n)) => p.at = Spot::Request(n),
+            Some(Open::Request(n)) => {
+                (p.at, p.follow) = (Spot::Request(n), true);
+            }
             Some(Open::Decision(n)) => {
                 p.at = Spot::Decision(n);
                 p.in_area();
@@ -1153,6 +1142,74 @@ impl App {
             },
         }
         Action::None
+    }
+
+    /// After each frame: a cursor whose row isn't on the page any more goes on to one that is, so that `enter`
+    /// never does what the screen doesn't show. Whether it went. A question's row leaves by its own rule
+    /// ([`Page::step`]).
+    pub(in crate::fleet::view) fn land(&mut self, now: Instant) -> bool {
+        let Some(p) = &mut self.lists.page else {
+            return false;
+        };
+        let follow = std::mem::take(&mut p.follow);
+        let asks = matches!(p.at, Spot::Question(_));
+        let other = p.find.is_some() || p.scripts.reader.is_some() || p.setting_up().is_some();
+        if p.at == Spot::Nowhere || asks || other || p.read.is_none() {
+            return false;
+        }
+        let spots = p.view.spots.borrow();
+        let there = |s: &Spot| spots.iter().any(|(x, _)| x == s);
+        if spots.is_empty() || there(&p.at) {
+            return false;
+        }
+        // Of what is still there, it stays in that.
+        let read = match &p.at {
+            // Another window has other pieces of it: they read on where they were.
+            Spot::Read(k, n) => (0..*n).rev().map(|m| Spot::Read(k.clone(), m)).find(there),
+            _ => None,
+        };
+        let own = read.or_else(|| p.at.row().filter(|s| there(s)));
+        let next = own.or_else(|| p.view.trail.borrow().iter().find(|s| there(s)).cloned());
+        let first = || (spots.iter().map(|(s, _)| s)).find(|s| s.is_row()).cloned();
+        let to = next.or_else(first).unwrap_or(Spot::Nowhere);
+        drop(spots);
+        let became = match p.at {
+            Spot::Request(n) if follow => self.became(n, now),
+            _ => None,
+        };
+        let p = self.page();
+        let became = became.filter(|s| p.view.spots.borrow().iter().any(|(x, _)| x == s));
+        let to = became.unwrap_or(to);
+        if !follow && to.row().as_ref().unwrap_or(&to) != p.at.row().as_ref().unwrap_or(&p.at) {
+            p.landed = Some(now);
+        }
+        p.at = to;
+        true
+    }
+
+    /// Open the session that the cursor leads to, but not with a key that was for a row that just went.
+    fn attach_there(&mut self, id: &str, now: Instant) -> Action {
+        let p = self.page();
+        if within(p.landed, now, TOO_SOON) {
+            p.note("not opened: what was there is gone, press again", now);
+            return Action::None;
+        }
+        attach(self, id, now)
+    }
+
+    /// What stands for request `n` where it has no row of its own: its question, or what is finished.
+    fn became(&self, n: u64, now: Instant) -> Option<Spot> {
+        let p = self.lists.page.as_ref()?;
+        let read = p.read.as_ref()?;
+        let asks = data::states(self, read, now_ms()).remove(&n)?.asks;
+        let question = (p.rows.iter()).find(|r| asks.contains(&data::called(&r.key)));
+        if let Some(r) = question {
+            return Some(Spot::Question(r.key.clone()));
+        }
+        let mut builder = Builder::new(self, p, read, (0, 0, 0), now, now_ms());
+        builder.counts();
+        let finished = builder.finished_since().contains(&n);
+        finished.then_some(Spot::Fold(Fold::Finished))
     }
 
     fn page_enter(&mut self, now: Instant) -> Action {
@@ -1400,9 +1457,12 @@ impl App {
                 p.at = first.map_or(Spot::Area(a), Spot::Decision);
             }
             Spot::Fold(f) => self.page().toggle(f),
-            Spot::Request(n) => self.enter_request(n),
+            Spot::Request(n) => {
+                self.enter_request(n);
+                self.page().follow = true;
+            }
             Spot::Tell(_) | Spot::Approve | Spot::Wrong => {}
-            Spot::On(_, id) | Spot::Session(id) => return attach(self, &id, now),
+            Spot::On(_, id) | Spot::Session(id) => return self.attach_there(&id, now),
             Spot::Link(n, i) => {
                 let r = self.page_read().and_then(|r| r.whole.requests.get(&n));
                 let link = r.and_then(|r| r.links.get(i)).cloned();
@@ -1433,11 +1493,9 @@ impl App {
                     return Action::None;
                 }
                 (p.dropping, p.open) = (None, None);
-                p.at = Spot::Request(n);
-                return Action::Page(Do::Drop {
-                    list: p.list.clone(),
-                    request: n,
-                });
+                (p.at, p.follow) = (Spot::Request(n), true);
+                let list = p.list.clone();
+                return Action::Page(Do::Drop { list, request: n });
             }
             Spot::DropNo(n) => {
                 let p = self.page();
@@ -1493,26 +1551,9 @@ impl App {
     }
 
     fn enter_message(&mut self, n: u64) {
-        let Some(read) = self.page_read() else {
-            return;
-        };
-        let became = match read.whole.messages.contains_key(&n) {
-            true => data::became(read, n),
-            false => Vec::new(),
-        };
-        let said = |b: &data::Became| matches!(b, data::Became::Said { .. });
-        let request = became.iter().find_map(|b| match b {
-            data::Became::Request(r) => Some(*r),
-            data::Became::Said { .. } => None,
-        });
-        match request.filter(|_| !became.iter().any(said)) {
-            Some(r) => self.enter_request(r),
-            None => {
-                let p = self.page();
-                if !p.whole.remove(&n) {
-                    p.whole.insert(n);
-                }
-            }
+        let p = self.page();
+        if !p.whole.remove(&n) {
+            p.whole.insert(n);
         }
     }
 
@@ -1525,20 +1566,15 @@ impl App {
             return;
         };
         let top = read.whole.requests[&n].parent.unwrap_or(n);
-        let place = data::place(self, read, top, now_ms());
+        let stood = data::states(self, read, now_ms());
+        let queued = (stood.get(&top)).is_some_and(|s| s.state == Some(State::Queued));
         let p = self.page();
         let found = p.find.take().is_some();
         if p.open == Some(Open::Request(top)) && !found {
             p.open = None;
             return;
         }
-        p.unfolded.extend(match place {
-            data::Place::Waits => Some(Fold::Waits),
-            data::Place::NotStarted => Some(Fold::NotStarted),
-            data::Place::Done => Some(Fold::Done),
-            data::Place::Found => Some(Fold::Found),
-            _ => None,
-        });
+        p.unfolded.extend(queued.then_some(Fold::Queued));
         p.open = Some(Open::Request(top));
         p.dropping = None;
         p.view.loose.set(false);

@@ -15,6 +15,7 @@ mod levels;
 mod scripts;
 pub(in crate::fleet::view) mod setup;
 pub(in crate::fleet::view) mod shots;
+mod stands;
 mod web;
 
 use super::*;
@@ -111,6 +112,12 @@ fn next(mut r: Value, what: &str, look: u64) -> Value {
 fn question(text: &str, ago: u64, options: &[&str]) -> Value {
     let options: Vec<_> = options.iter().map(|l| json!({"label": l})).collect();
     json!({"text": text, "at": NOW - ago, "kind": "look", "options": options})
+}
+
+/// Put the cursor on `spot`.
+fn at_spot(p: &mut Page_, spot: Spot) {
+    p.app.lists.page.as_mut().unwrap().at = spot;
+    p.screen();
 }
 
 /// The day of the pictures: 8 questions (7 on the list, one of a session's) and 25 requests.
@@ -401,7 +408,16 @@ impl Page_ {
         self.screen();
     }
 
+    /// A frame, as the view's loop draws it.
     fn buffer(&mut self) -> Buffer {
+        let b = self.drawn();
+        match self.app.land(self.now) {
+            true => self.drawn(),
+            false => b,
+        }
+    }
+
+    fn drawn(&mut self) -> Buffer {
         let mut term = Terminal::new(TestBackend::new(self.size.0, self.size.1)).unwrap();
         term.draw(|f| {
             render(f, &self.app, self.now, NOW);
@@ -476,54 +492,58 @@ fn lines(text: &str) -> Vec<String> {
 #[test]
 fn in_a_small_window_the_open_question_is_whole() {
     let want = r#"
-shop assistant                                          8 to answer · 12 in work
+shop                 8 to answer · 3 stuck · 1 worked on · 8 waiting · 12 queued
 
+ Needs you ──────────────────────────────────────────────── who asks · since ──
  ? Show the delivery day in the cart like this?                       cart    3h
    Today the cart says “2 to 4 days”. 9 customers asked for the day last month.
- ❯ ▣ See 2 pictures: today, new
-   1 Yes  ✦ my pick: you wanted less to read, and this is one line
+ ❯ ▣ See 2 pictures: today, new   in your browser
+   1 Yes  ✦ the assistant's pick: you wanted less to read, and this is one line
    2 Yes, but only on phones
    3 No, leave it as it is
    4 ✎ In my own words
-
  ? Which line for the empty cart?                                     cart    2h
- ? Release now? 2 fixes, both checked                                         1h
+ ? Release now? 2 fixes, both checked                        the assistant    1h
  ? Delete the 340 test orders from last spring?               clean orders    1h
  ? images wants your permission                                     images   40m
  ? Can people still buy without an account when the login changes?   login   31m
- ? Pay for the address service? About 12 € a month                           20m
+ ? Pay for the address service? About 12 € a month           the assistant   20m
  ? Show the old price beside the sale price?                          sale    5m
+ Since you were here (yesterday 11:00) ────────────────────────────────────────
+ ▸ finished  2   Faster search · Postcode check                           2h ago
 
-Since yesterday, 11:00
- ▸ went out  2   Postcode check, Faster search
-─────────────────────────────────────────────────────────────── ↓ 25 requests ──
+────────────────────────────────────────────────────── ↓ work · the assistant ──
 ❯ a wish, an idea or a question for the assistant
 ────────────────────────────────────────────────────────────────────────────────
-  enter to see the pictures · 1–4 to choose · tab: chat              esc closes"#;
-    // In the time zone of whoever runs this.
-    let left = data::when(NOW - 14 * HOUR, NOW, None);
-    let want = want.replace("yesterday, 11:00", &left);
+  enter: pictures · 1–4, enter: answer · tab: chat                 esc folds it"#;
+    // When they were here is in the time zone of whoever runs this.
+    let name = " Since you were here ";
+    let timeless = |text: &str| -> Vec<String> {
+        let all = lines(text).into_iter();
+        let cut = all.map(|l| if l.starts_with(name) { name.into() } else { l });
+        cut.collect()
+    };
     let mut p = Page_::open(&day(), (80, 24));
-    let got = lines(&p.screen());
-    assert_eq!(got, lines(&want), "\n{}", got.join("\n"));
+    let got = p.screen();
+    assert_eq!(timeless(&got), timeless(want), "\n{got}");
 
     let want = r#"
-shop assistant                         8 to answer
+shop           8 to answer · 3 stuck · 1 worked on
 
+ Needs you ───────────────────────────── since ──
  ? Show the delivery day in the cart like       3h
    this?
    Today the cart says “2 to 4 days”. 9 customers
    asked for the day last month.
- ❯ ▣ See 2 pictures: today, new
-   1 Yes  ✦ my pick
+ ❯ ▣ See 2 pictures: today, new   in your browser
+   1 Yes  ✦ its pick
    2 Yes, but only on phones
    3 No, leave it as it is
    4 ✎ In my own words
  ▸ 7 more questions
-
-───────────────────────────────── ↓ 25 requests ──
+── ↓ since you were here · work · the assistant ──
 ❯ a wish, an idea or a question
-  enter: pictures · 1–4 to choose      esc closes"#;
+  enter: pictures                    esc folds it"#;
     let got = Page_::open(&day(), (50, 16)).screen();
     assert_eq!(lines(&got), lines(want), "\n{got}");
 }
@@ -537,7 +557,9 @@ fn a_number_and_enter_answer_and_the_next_question_opens() {
     assert!(p.app.lists.held.is_empty());
     p.key(KeyCode::Char('1'));
     p.has(" ❯ 1 Yes");
-    assert!(p.says().starts_with("enter to answer: Yes · → opens cart"));
+    assert!(p
+        .says()
+        .starts_with("enter to answer: Yes · → opens the session cart"));
     p.quick(KeyCode::Enter);
     p.has("7 to answer");
     p.has("✓ Show the delivery day in the cart like this?  Yes");
@@ -649,7 +671,7 @@ fn words_from_a_list_before_say_so() {
     p.quick(KeyCode::Esc);
     p.app.lists.page.as_mut().unwrap().at = Spot::Request(8);
     p.key(KeyCode::Enter);
-    p.has("You, in the list before: “people should be able to use two coupons at once");
+    p.has("In the list  “people should be able to use two coupons at once");
 }
 
 /// While it stands open here, it was answered in the app, or its asker needs it no longer.
@@ -689,14 +711,7 @@ fn typing_on_after_a_number_makes_it_text() {
     p.write(" new wishes");
     assert_eq!(p.page().words.field.text, "23 new wishes");
     assert_eq!(p.page().at, Spot::Pictures(Key::Asked(1)));
-    assert!(p.says().contains("tab to make it your answer to cart"));
-    // Tab makes it the answer, Esc puts it back.
-    p.quick(KeyCode::Tab);
-    p.has(" ❯ 4 ✎ 23 new wishes");
-    p.has("❯ you are typing in the question above");
-    p.quick(KeyCode::Esc);
-    assert_eq!(p.page().words.field.text, "23 new wishes");
-    p.hasnt("✎ 23 new wishes");
+    assert!(p.says().starts_with("enter to tell the assistant"));
     // Esc closes the question, then clears at the second press, and ctrl+y brings it back.
     p.quick(KeyCode::Esc);
     assert!(p.page().open.is_none());
@@ -729,9 +744,7 @@ fn a_wish_is_there_at_once_and_becomes_what_it_is() {
         panic!("it was not sent");
     };
     assert_eq!((list.as_str(), text.as_str(), about), ("l1", wish, None));
-    p.has("Just now");
-    p.has(&format!("“{wish}”"));
-    p.has("✻ on its way");
+    p.has(&format!(" sent just now: “{wish}”   on its way"));
     // It didn't arrive: back in the field, and the same again under the same id.
     p.app
         .said_sent("l1", &send_id, Err(anyhow::anyhow!("no route")), p.now);
@@ -747,14 +760,14 @@ fn a_wish_is_there_at_once_and_becomes_what_it_is() {
     now["rev"] = json!(6);
     now["messages"]["M2"] = json!({"text": wish, "at": NOW + 1, "source": "pressed"});
     p.come(&now);
-    p.has("✻ being sorted");
+    p.has("”   being sorted");
     p.hasnt("on its way");
     // The assistant is idle: nobody sorts it now, and the page doesn't say so.
     let mut idle = fleet();
     idle.sessions[0].info.state = SessionState::Done;
     idle.sessions[0].info.status = None;
     p.app.set_snapshot(idle);
-    p.has("kept: the assistant sorts it when it next looks at the list");
+    p.has(" it becomes work");
 
     now["rev"] = json!(7);
     now["messages"]["M2"]["sorted_at"] = json!(NOW + 2);
@@ -764,16 +777,11 @@ fn a_wish_is_there_at_once_and_becomes_what_it_is() {
     (r["from"], r["words"]) = (json!(2), json!("the receipt should show the day"));
     now["requests"]["R90"] = r;
     p.come(&now);
-    let s = p.screen();
-    let at = |t: &str| {
-        s.lines()
-            .position(|l| l.trim() == t)
-            .unwrap_or_else(|| panic!("{t}\n{s}"))
-    };
-    let first = at("Receipt shows the day");
-    assert_eq!(at("not started"), first + 1);
-    assert_eq!(at("“is the address step out?”"), first + 2);
-    assert_eq!(at("Not yet: one remark is left."), first + 3);
+    // What is work stands there, and only what was asked is answered.
+    p.hasnt("sent just now");
+    p.has("queued  13");
+    p.has("   you asked: “is the address step out?”");
+    p.has("answered just now\n     Not yet: one remark is left.");
     // It was in view: once the page is left, it is seen.
     p.key(KeyCode::Esc);
     let left = p.app.page_left(false).unwrap();
@@ -788,22 +796,20 @@ fn a_request_opens_and_takes_words_and_is_dropped_only_after_a_question() {
     p.app.lists.page.as_mut().unwrap().at = Spot::Request(8);
     p.key(KeyCode::Enter);
     p.has(" ❯▾ Coupons can be combined".trim_start());
-    p.has("You: “people should be able to use two coupons at once, but never below zero”");
-    p.has("✓ planned   building, 3 of 5   ○ in review");
-    p.has("Done: two fields ✓, the sum ✓, never below zero ✓. Left: mail, refund.");
-    p.has("→ The session on it: coupons");
+    p.has("You asked    “people should be able to use two coupons at once, but never below zero”");
+    p.has("How far      ✓ planned → ● building → ○ in review");
+    p.has("Its 5 parts  ✓ two fields  ✓ the sum");
     p.has("▣ Pull request #229   in your browser");
-    p.quick(KeyCode::Down);
+    at_spot(&mut p, Spot::Tell(8));
     p.write("2 of them at most");
     p.has("   ❯ ✎ 2 of them at most");
     let Action::Page(Do::Say { about, .. }) = p.key(KeyCode::Enter) else {
         panic!("it was not sent");
     };
     assert_eq!(about, Some(8));
-    p.has("Coupons can be combined: “2 of them at most”");
-    for _ in 0..4 {
-        p.quick(KeyCode::Down);
-    }
+    p.has("You wrote    “2 of them at most”   on its way");
+    at_spot(&mut p, Spot::Tell(8));
+    p.quick(KeyCode::Down);
     assert_eq!(p.page().at, Spot::Drop(8));
     assert_eq!(p.key(KeyCode::Enter), Action::None);
     p.has("Drop it? It goes off the list, with its 2 open parts");
@@ -825,14 +831,19 @@ fn a_request_opens_and_takes_words_and_is_dropped_only_after_a_question() {
 /// the cursor doesn't move it.
 #[test]
 fn nothing_moves_under_the_cursor() {
-    let row = |p: &mut Page_, t: &str| p.screen().lines().position(|l| l.contains(t)).unwrap();
-    let mut p = Page_::open(&day(), (104, 40));
+    let row = |p: &mut Page_, t: &str| {
+        let s = p.screen();
+        let at = s.lines().position(|l| l.contains(t));
+        at.unwrap_or_else(|| panic!("{t} is not in\n{s}"))
+    };
+    let mut p = Page_::open(&day(), (104, 30));
     p.quick(KeyCode::Esc);
     p.app.lists.page.as_mut().unwrap().at = Spot::Request(11);
-    let was = row(&mut p, "❯  Sort by delivery time");
+    let was = row(&mut p, " ❯ Sort by delivery time");
     let mut now = day();
     now["rev"] = json!(6);
-    now["requests"]["R11"]["passed"]["building"] = json!({"by": "check", "proof": "x", "at": NOW});
+    now["requests"]["R11"]["next"].take();
+    now["requests"]["R11"]["who"] = now["requests"]["R9"]["who"].clone();
     now["questions"]["Q9"] = question("One more?", 0, &["Yes"]);
     now["requests"]["R91"] = request(
         "Asked before",
@@ -841,14 +852,11 @@ fn nothing_moves_under_the_cursor() {
         9 * DAY,
     );
     p.come(&now);
-    assert_eq!(row(&mut p, "❯  Sort by delivery time"), was);
-    let s = p.screen();
-    let building = s.lines().position(|l| l.trim() == "building  5").unwrap();
-    let review = s.lines().position(|l| l.trim() == "in review  3").unwrap();
-    assert!((building..review).contains(&was), "{s}");
-    // Away from the requests, it goes where it belongs.
+    assert_eq!(row(&mut p, " ❯ Sort by delivery time"), was);
+    // It is worked on now, and stays where it was as long as the cursor is among them.
+    p.has("1 worked on · 8 waiting");
     p.app.lists.page.as_mut().unwrap().at = Spot::Question(Key::Asked(2));
-    p.has("in review  4");
+    p.has("2 worked on · 7 waiting");
 }
 
 #[test]
@@ -859,8 +867,7 @@ fn the_chat_and_the_sessions_open_and_the_page_is_still_there() {
         other => panic!("{other:?}"),
     };
     p.write("half a wish");
-    // A question is open, so Tab would make the words its answer.
-    p.quick(KeyCode::Esc);
+    // Tab is the chat, whatever is open and typed.
     assert_eq!(opened(p.quick(KeyCode::Tab)), "s-assistant");
     assert_eq!(p.page().words.field.text, "half a wish");
     p.ctrl('u');
@@ -869,7 +876,7 @@ fn the_chat_and_the_sessions_open_and_the_page_is_still_there() {
     p.app.lists.page.as_mut().unwrap().at = Spot::Question(Key::Session("s-images".into()));
     p.key(KeyCode::Enter);
     p.has("You can't pick this one here: → opens its session, pick there.");
-    assert!(p.says().starts_with("→ opens images"));
+    assert!(p.says().starts_with("→ opens the session images"));
     assert_eq!(opened(p.quick(KeyCode::Right)), "s-images");
     let mut now = fleet();
     now.sessions
@@ -949,8 +956,8 @@ fn finding_looks_in_what_is_done_too() {
     p.hasnt("Faster search");
     p.quick(KeyCode::Down);
     p.key(KeyCode::Enter);
-    p.has("▾ done  3");
-    p.has("Done: out, checked in the shop");
+    p.has("❯▾ Postcode check");
+    p.has("out, checked in the shop");
     p.quick(KeyCode::Esc);
     p.quick(KeyCode::Esc);
     assert!(!p.app.on_page());
@@ -1040,10 +1047,8 @@ fn nothing_waits_and_nothing_is_left() {
     p.screen();
     p.come(&l);
     p.has("  Nothing waits for you.");
-    p.has("▾ not started  8");
-    p.has("▸ done before  1");
-    p.quick(KeyCode::Down);
-    p.has("❯  Slow product images");
+    p.has("▸ queued  12");
+    p.hasnt("to answer");
     for (_, r) in l["requests"].as_object_mut().unwrap() {
         r["closed_at"] = json!(NOW - DAY);
     }
@@ -1082,7 +1087,11 @@ fn nothing_is_dropped_by_a_second_click() {
     p.quick(KeyCode::Esc);
     p.app.lists.page.as_mut().unwrap().at = Spot::Request(8);
     p.key(KeyCode::Enter);
-    let row = |p: &mut Page_, t: &str| p.screen().lines().position(|l| l.contains(t)).unwrap();
+    let row = |p: &mut Page_, t: &str| {
+        let s = p.screen();
+        let at = s.lines().position(|l| l.contains(t));
+        at.unwrap_or_else(|| panic!("{t} is not in\n{s}"))
+    };
     let click = |p: &mut Page_, y: usize| {
         let area = ratatui::layout::Rect::new(0, 0, 104, 60);
         let l = layout(&p.app, area, p.now, NOW).unwrap();
@@ -1252,6 +1261,29 @@ fn a_failed_read_is_tried_again() {
     assert_eq!(p.page().read.as_ref().unwrap().rev, 6);
 }
 
+/// A session alone can change how a request stands: the list keeps its `rev` then, and is read again once.
+#[test]
+fn a_list_whose_requests_stand_otherwise_is_read_again_once() {
+    let mut p = Page_::open(&day(), (104, 52));
+    let mut list = day();
+    let known = |p: &mut Page_, l: &Value| {
+        p.app.lists.flying = false;
+        let now = p.now;
+        p.app.lists_came(Ok(heads(&json!({"lists": [l]}))), now);
+    };
+    list["mark"] = json!("a");
+    known(&mut p, &list);
+    assert_eq!(p.app.lists_wanted(p.now), Some(Want::List("l1".into())));
+    // It changed once more on the way: what came is the newest all the same.
+    list["mark"] = json!("b");
+    p.come(&list);
+    p.now += EVERY;
+    assert_eq!(p.app.lists_wanted(p.now), Some(Want::Heads));
+    known(&mut p, &list);
+    p.now += EVERY;
+    assert_eq!(p.app.lists_wanted(p.now), Some(Want::Heads));
+}
+
 /// While a session is open an answer goes by itself; back in time, it can still be changed.
 #[test]
 fn an_answer_held_when_a_session_opens_is_held_again_when_it_closes() {
@@ -1282,9 +1314,9 @@ fn rows_that_nothing_opens_are_shown_too() {
     }
     let mut p = Page_::open(&l, (104, 24));
     p.quick(KeyCode::Esc);
-    p.app.lists.page.as_mut().unwrap().at = Spot::Fold(Fold::WentOut);
+    p.app.lists.page.as_mut().unwrap().at = Spot::Fold(Fold::Finished);
     p.key(KeyCode::Enter);
-    p.has("▾ went out");
+    p.has("▾ finished  3");
     p.has("   Postcode check");
 }
 

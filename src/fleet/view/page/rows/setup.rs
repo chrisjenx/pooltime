@@ -34,7 +34,7 @@ impl Row {
         Row {
             line,
             spot: None,
-            part: super::Part::Questions,
+            part: super::Part::Needs,
             group: 0,
             cursor: None,
             seen: None,

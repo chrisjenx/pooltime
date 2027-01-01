@@ -637,7 +637,8 @@ fn a_prompt_is_allowed_only_by_going_there() {
 ";
     p.has(want);
     assert!(
-        p.says().starts_with("↓ to choose · → opens images"),
+        p.says()
+            .starts_with("↓ to choose · → opens the session images"),
         "{}",
         p.says()
     );
@@ -887,7 +888,7 @@ fn the_reply_fits_what_the_machine_checks() {
 
 // The row over the chat.
 
-fn row_text(chat: &chat::Chat, cols: u16) -> String {
+pub(super) fn row_text(chat: &chat::Chat, cols: u16) -> String {
     let mut p = vt100::Parser::new(2.try_into().unwrap(), cols.try_into().unwrap(), 0);
     p.process(&chat.row(cols));
     let ground = p.screen().cell(0, cols - 1).unwrap().bgcolor();

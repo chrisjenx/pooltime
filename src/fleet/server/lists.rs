@@ -6,7 +6,7 @@ pub(super) mod asking;
 mod checks;
 mod closings;
 mod heard;
-mod lives;
+pub mod lives;
 pub(super) mod news;
 mod pulls;
 mod reads;

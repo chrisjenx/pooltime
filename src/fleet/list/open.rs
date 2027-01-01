@@ -106,24 +106,30 @@ impl Whole {
         let changes = self.changes.iter().filter(|(_, c)| c.open());
         let changes = changes.map(|(n, c)| own(format!("C{n}"), Kind::Change, &c.in_short(), c.at));
         let mut all: Vec<Open> = asked.chain(changes).collect();
-        let listed = self.questions.values().any(|q| q.open());
         for s in sessions.iter().filter(|s| s.offline_since.is_none()) {
             let assistant = self.is_assistant(&s.info);
             if !assistant && !self.has_session(profile, project, &s.info) {
                 continue;
             }
-            // The same as what alerts their phone. What the assistant says beside its questions is about them.
-            let beside = assistant && listed;
-            let for_assistant = covers::for_assistant(&s.info) && (!assistant || listed);
-            let asks = needs_input(s) && !for_assistant;
-            // The assistant's own flag is its session's, not the list's: it has its own words and push.
-            let flag = s.info.needs_you.as_ref().is_some_and(|f| !f.ended) && !assistant;
-            if asks || flag || (on_board(s) && !beside) {
+            if let Some(asks) = self.waits_at(s) {
                 all.extend(self.waits_of(s, asks, assistant));
             }
         }
         all.sort_by_key(|o| o.at.unwrap_or(u64::MAX));
         all
+    }
+
+    /// Whether `s`, a session of this list, waits for the owner, and then whether with a question of its own:
+    /// the same as what alerts their phone. What the assistant says beside its questions is about them.
+    pub fn waits_at(&self, s: &FleetSession) -> Option<bool> {
+        let assistant = self.is_assistant(&s.info);
+        let listed = self.questions.values().any(|q| q.open());
+        let beside = assistant && listed;
+        let for_assistant = covers::for_assistant(&s.info) && (!assistant || listed);
+        let asks = needs_input(s) && !for_assistant;
+        // The assistant's own flag is its session's, not the list's: it has its own words and push.
+        let flag = s.info.needs_you.as_ref().is_some_and(|f| !f.ended) && !assistant;
+        (asks || flag || (on_board(s) && !beside)).then_some(asks)
     }
 
     /// [`Whole::open`], and what else they can press: a no to what is announced, and each request that is at

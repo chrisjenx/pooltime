@@ -645,7 +645,10 @@ fn ui_turns(
                 io::stdout().write_all(relay::SYNC_BEGIN)?;
                 execute!(io::stdout(), Clear(ClearType::All))?;
             }
-            let size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
+            let mut size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
+            if app.land(now) {
+                size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
+            }
             paint_links(&hit.links)?;
             app.reading.drawn(&hit.news, Instant::now());
             if first {

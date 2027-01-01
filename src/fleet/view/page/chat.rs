@@ -12,8 +12,10 @@ use super::super::app::App;
 use super::super::client::Client;
 use super::super::newest::Newest;
 use super::super::ui::AMBER;
+use super::levels::here;
 use super::rows::ends;
-use super::{data, questions_of, Key, Page, Read};
+use super::{data, questions_of, Head, Key, NotRead, Page, Read};
+use crate::fleet::list::state::State;
 use crate::fleet::proto::{FleetSession, Snapshot};
 
 /// The row's own ground, as the approved picture has it.
@@ -56,8 +58,9 @@ impl App {
         app.lists.just = self.lists.just.clone();
         app.lists.given = self.lists.given.clone();
         // What is over for the owner though the fleet's list still has it.
-        let listed = data::listed(&app, read);
-        given.extend(listed.into_iter().filter(|k| !self.waits(k)));
+        let listed = data::listed(&app, read).into_iter();
+        let listed = listed.chain(page.changes.iter().map(|n| Key::Change(*n)));
+        given.extend(listed.filter(|k| !self.waits(k)));
         let mut own = Page::new(page.list.clone());
         own.read = Some(read.clone());
         app.lists.page = Some(own);
@@ -74,6 +77,29 @@ impl App {
     }
 }
 
+/// The list as it was asked for last: another is read only once its head says something else.
+pub(super) struct Known {
+    pub rev: u64,
+    pub mark: Option<String>,
+}
+
+impl Known {
+    pub fn is_behind(&self, h: &Head) -> bool {
+        // A head without a mark says nothing of how its requests stand.
+        h.rev > self.rev || (h.mark.is_some() && h.mark != self.mark)
+    }
+
+    /// What came for `h` is as new as that says, or newer. One that can't be read isn't asked for again
+    /// either, until it is another.
+    pub fn came(&mut self, h: Head, got: &Result<Read, NotRead>) {
+        let (rev, mark) = match got {
+            Ok(read) => (read.rev, read.mark.clone()),
+            Err(e) => (e.rev.unwrap_or(h.rev), None),
+        };
+        (self.rev, self.mark) = (rev, h.mark.or(mark));
+    }
+}
+
 impl Chat {
     /// Read the list again and again, until this is dropped or stopped.
     pub(in crate::fleet::view) fn follow(
@@ -82,24 +108,28 @@ impl Chat {
     ) -> impl std::future::Future<Output = ()> + std::marker::Send + 'static {
         let (list, slot) = (self.list.clone(), self.read.clone());
         let page = self.app.lists.page.as_ref();
-        let mut rev = page.and_then(|p| p.read.as_ref()).map_or(0, |r| r.rev);
+        let read = page.and_then(|p| p.read.as_ref());
+        let mut known = Known {
+            rev: read.map_or(0, |r| r.rev),
+            mark: read.and_then(|r| r.mark.clone()),
+        };
         async move {
             loop {
                 tokio::time::sleep(EVERY).await;
                 let heads = client.lists().await.unwrap_or_default();
-                if !heads.iter().any(|h| h.id == list && h.rev > rev) {
+                let Some(h) = heads.into_iter().find(|h| h.id == list) else {
+                    continue;
+                };
+                if !known.is_behind(&h) {
                     continue;
                 }
                 let Ok(got) = client.list(&list).await else {
                     continue;
                 };
-                match Read::of(&got, crate::util::now_ms()) {
-                    Ok(read) => {
-                        rev = read.rev;
-                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
-                    }
-                    // One that can't be read is not asked for again and again.
-                    Err(e) => rev = e.rev.unwrap_or(rev),
+                let got = Read::of(&got, crate::util::now_ms());
+                known.came(h, &got);
+                if let Ok(read) = got {
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
                 }
             }
         }
@@ -131,7 +161,15 @@ impl Chat {
         };
         let all = questions_of(&self.app, read);
         let waits = |k: &&Key| self.app.waits(k) && !self.given.contains(k);
-        self.waits = all.iter().filter(waits).count();
+        // As the page counts ([`super::rows::Builder::all_counts`]).
+        let (l, now) = (&read.whole, crate::util::now_ms());
+        let open = l.changes.iter().filter(|(_, c)| c.open() && here(c));
+        let changes: Vec<Key> = open.map(|(n, _)| Key::Change(*n)).collect();
+        let coming = l.decisions.values().filter(|d| d.waits(now)).count();
+        let steps = data::states(&self.app, read, now).into_iter();
+        let steps = steps.filter(|(_, s)| !s.part && s.state == Some(State::Pass));
+        let keys = all.iter().chain(&changes);
+        self.waits = keys.filter(waits).count() + coming + steps.count();
     }
 
     /// The row in `cols`, with its colours.

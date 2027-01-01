@@ -1045,6 +1045,16 @@ fn what_goes_wrong_later_stands_in_its_row() {
     w.lists(&asks);
     w.has("✻ shop 2 changes to approve · Merging: “don't ask”");
     w.has("2 awaiting input");
+    // The same number as on its page: a step of theirs is a question.
+    asks["asks"] = json!({"open": 1, "steps": 1, "announced": 1, "close": 3,
+        "first": "May I close #188?"});
+    w.lists(&asks);
+    w.has("✻ shop 2 questions · 1 that can't be undone · 3 to close · May I close #188?");
+    // What only wants their yes is said, but nothing waits for it.
+    asks["asks"] = json!({"open": 0, "close": 3, "first": "Postcode check"});
+    w.lists(&asks);
+    w.has(" shop 3 to close");
+    w.has("1 awaiting input");
     // All answered: as before, with the view open all through.
     w.lists(&works("on"));
     w.hasnt("to approve");

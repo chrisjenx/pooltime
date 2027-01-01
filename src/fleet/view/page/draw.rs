@@ -62,19 +62,25 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     let failed = failed(page, width);
     let bottom = bottom(app, page, width, now);
     let rules = if height < SMALL { 1 } else { 2 };
-    let foot = field.len() + rules + bottom.len() + failed.len();
+    let tray = rows::tray(app, page, width, at);
+    let foot = field.len() + rules + bottom.len() + failed.len() + usize::from(tray.is_some());
     let room = height.saturating_sub(2 + foot);
-    let (rows, prompt) = match &page.read {
-        Some(read) => Builder::new(app, page, read, (width, room, height), now, at).build(),
-        None => (loading(page), None),
+    let (head, rows, prompt) = match &page.read {
+        Some(read) => {
+            let mut b = Builder::new(app, page, read, (width, room, height), now, at);
+            let head = rows::head(page, read, b.counts(), width);
+            let (rows, prompt) = b.build();
+            (head, rows, prompt)
+        }
+        None => {
+            let head = Line::styled("assistant", grey());
+            (head, loading(page), None)
+        }
     };
     let top = scroll(page, &rows, room);
     page.view.size.set((area.width, area.height));
 
-    let mut lines = vec![
-        rows::head(app, page, width, at),
-        rows::trouble(app, page, width),
-    ];
+    let mut lines = vec![head, rows::trouble(app, page, width)];
     let mut spots = vec![None, None];
     let mut cursor = None;
     for r in rows.iter().skip(top).take(room) {
@@ -96,7 +102,8 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
     let end = height.saturating_sub(foot);
     lines.resize(end, Line::default());
     lines.extend(failed);
-    lines.push(rows::rule(width, &below(app, page, &rows, shown)));
+    lines.push(rows::rule(width, &below(page, &rows, shown)));
+    lines.extend(tray);
     if let Some((line, col)) = field_cursor {
         cursor = Some((lines.len() + line, col));
     }
@@ -209,6 +216,10 @@ pub fn paint(frame: &mut Frame, app: &App, l: Layout) {
         }
         if let Some(i) = spots.iter().position(|(s, _)| *s == page.at) {
             page.view.index.set(i);
+            let (before, after) = (&spots[..i], &spots[i + 1..]);
+            let near = after.iter().chain(before.iter().rev()).map(|(s, _)| s);
+            let near = near.filter(|s| s.is_row()).cloned().collect();
+            page.view.trail.replace(near);
         }
         page.view.spots.replace(spots);
         levels::was_read(page, &l.rows, l.shown);
@@ -241,7 +252,7 @@ fn loading(page: &Page) -> Vec<Row> {
     vec![Row {
         line: Line::styled(format!("  {text}"), style),
         spot: None,
-        part: Part::Questions,
+        part: Part::Needs,
         group: 0,
         cursor: None,
         seen: None,
@@ -340,70 +351,39 @@ pub(super) fn open_of(spot: &Spot) -> Option<super::Open> {
 }
 
 /// What is under the window, in a few words.
-fn below(app: &App, page: &Page, rows: &[Row], (top, end): (usize, usize)) -> String {
+fn below(page: &Page, rows: &[Row], (top, end): (usize, usize)) -> String {
     let rest = &rows[end..];
-    if rest.is_empty() {
-        return String::new();
-    }
-    if page.behind.is_some() {
-        let all = parts(rest).join(" · ");
-        return match usize::from(page.view.size.get().0) >= WIDE && !all.is_empty() {
-            true => format!("opt+↓ next part: {all}"),
-            false => all,
-        };
-    }
+    let wide = usize::from(page.view.size.get().0) >= WIDE;
     let mut out = Vec::new();
     let open = |r: &Row| page.open.is_some() && r.spot.as_ref().and_then(open_of) == page.open;
-    if page.open_question().is_some() && rest.iter().any(open) {
-        let what = match page.open_question() {
-            Some(Key::Change(_)) => "more of this change",
-            _ => "more of this question",
-        };
-        out.push(what.to_owned());
+    let more = page.open_question().is_some() && rest.iter().any(open);
+    if more {
+        out.push("more of this question".to_owned());
     }
-    let above = |spot: &Spot| rows[..end].iter().any(|r| r.spot.as_ref() == Some(spot));
-    let (mut asked, mut changes): (Vec<&Key>, usize) = (Vec::new(), 0);
-    for r in rest {
-        if let Some(Spot::Question(k)) = &r.spot {
-            if app.waits(k) && !asked.contains(&k) && !above(&Spot::Question(k.clone())) {
-                match k {
-                    Key::Change(_) => changes += 1,
-                    _ => asked.push(k),
-                }
-            }
-        }
-    }
-    match asked.len() {
-        0 => {}
-        1 => out.push("1 question".to_owned()),
-        n => out.push(format!("{n} questions")),
-    }
-    match changes {
-        0 => {}
-        1 => out.push("1 change".to_owned()),
-        n => out.push(format!("{n} changes")),
-    }
-    if rest.iter().any(|r| r.part == Part::Asked) {
-        let seen = rows[top..end]
-            .iter()
-            .any(|r| r.part == Part::Asked && r.spot.is_some());
-        let all = page.read.as_ref().map_or(0, Builder::open_requests);
-        out.push(match (seen, all) {
-            (true, _) => "more requests".into(),
-            (false, 0) => "what is done".into(),
-            (false, 1) => "1 request".into(),
-            (false, n) => format!("{n} requests"),
+    let rest: Vec<&Row> = rest.iter().filter(|r| !(more && open(r))).collect();
+    // One that is in view goes on.
+    let seen = parts(rows[top..end].iter());
+    let its = parts(rest.into_iter());
+    let goes_on = |p: &String| seen.contains(p) && p != "for you";
+    // With little room it names what nothing else shows, if there is any.
+    let brief = !wide && its.iter().any(|p| !goes_on(p));
+    for p in its.into_iter().filter(|p| !(brief && goes_on(p))) {
+        out.push(match p == "for you" || goes_on(&p) {
+            true => format!("more {p}"),
+            false => p,
         });
-        return out.join(" · ");
     }
-    out.extend(parts(rest));
-    out.join(" · ")
+    let all = out.join(" · ");
+    match wide && !all.is_empty() {
+        true => format!("opt+↓ next part: {all}"),
+        false => all,
+    }
 }
 
 /// The parts of the page that `rows` are of, by their names.
-fn parts(rows: &[Row]) -> Vec<String> {
+fn parts<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for r in rows.iter().filter(|r| r.spot.is_some()) {
+    for r in rows.filter(|r| r.spot.is_some()) {
         let Some(name) = r.part.name() else { continue };
         if out.last().is_none_or(|l| l != name) {
             out.push(name.to_owned());
