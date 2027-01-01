@@ -3537,6 +3537,9 @@ project. You answer it there, and the answer goes straight to that session, not 
 - A dialog's questions come one after the other, `question 2 of 3` behind the open one, and go as one reply after the last. `Enter` on one
   you answered goes back to it. In a question that takes several, a number ticks and `Enter` sends what is ticked; `Space`
   or a click ticks too. Your own words go along with the ticks.
+- Under a question stands the one message that its session wrote for it, whole, with a bar at its left, and a line that opens the
+  pictures and files the two name. A long message shows its start and opens with `Enter` on *Show all of it*. The session's machine picks it from
+  all that was said since your last word: notes and reports on the work are left out, and where no message belongs to the question, none is there.
 - A permission prompt has the rules of [Allow and Deny from a view](#allow-and-deny-from-a-view): `↓` leads to *Allow once* only after all of the call was in view,
   no number answers it, and what you type on *Deny* goes with it. It goes at once: there is no way back.
 - An answer goes only to the very dialog or prompt you read, once, and into a dialog only if its machine finds the same words there. If the session was

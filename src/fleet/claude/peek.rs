@@ -92,6 +92,13 @@ impl ClaudeCli {
             if let Some(u) = unwritten.filter(|u| dialogs_seen.stays(u)) {
                 peek.question = Some(u.question());
             }
+            if let Some((q, path)) = peek.question.as_ref().zip(path.as_deref()) {
+                let live = super::chain::open(path).ok();
+                peek.belongs = super::belongs::read(path, q, |uuid| {
+                    live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
+                })
+                .unwrap_or_default();
+            }
             peek.suggested_reply = state
                 .as_ref()
                 .and_then(|s| s.get("suggestedReply"))
@@ -565,7 +572,7 @@ pub fn redact_prefix(s: &str, max: usize) -> String {
     crate::redact::redact_prefix(s, HIDDEN, max)
 }
 
-fn cut(s: &str, max: usize) -> String {
+pub(super) fn cut(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_owned()
     } else {
@@ -767,7 +774,7 @@ pub(super) fn written_at(row: &Value) -> Option<u64> {
 }
 
 /// The first text of a message row, a plain string or its first block.
-fn first_text(row: &Value) -> &str {
+pub(super) fn first_text(row: &Value) -> &str {
     let content = row.pointer("/message/content");
     content
         .and_then(Value::as_str)

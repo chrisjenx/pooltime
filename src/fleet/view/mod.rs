@@ -136,7 +136,7 @@ enum Msg {
     DialogRead {
         session: String,
         dialog: String,
-        got: Result<Option<pooltime_plugin::OpenQuestion>, String>,
+        got: Result<Box<pooltime_plugin::Peek>, String>,
     },
     /// What came of words for an assistant.
     ListSaid {
@@ -694,7 +694,7 @@ fn ui_turns(
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
                 let got = c.peek(&session, Some(0)).await;
-                let got = got.map(|(_, p)| p.question).map_err(|e| refusal(&e));
+                let got = got.map(|(_, p)| Box::new(p)).map_err(|e| refusal(&e));
                 let _ = tx.send(Msg::DialogRead {
                     session,
                     dialog,
@@ -1503,7 +1503,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
                 session,
                 dialog,
                 got,
-            } => app.dialog_read(&session, &dialog, got, now),
+            } => app.dialog_read(&session, &dialog, got.map(|p| *p), now),
             Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got, now),
             Msg::ListTold(why) => app.page_told(why, now),
             Msg::SetupTold { list, ask, got } => app.setup_told(&list, &ask, got, now),
