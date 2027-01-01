@@ -5323,7 +5323,7 @@ impl KnownVersion {
             0 => VERSION_REFRESH,
             n => (VERSION_AGAIN * (1 << (n - 1).min(4))).min(VERSION_REFRESH),
         };
-        // Once, not every minute for a Claude Code that isn't there.
+        // Said once, not at each try, for a Claude Code that isn't there.
         if failed == 1 {
             tracing::warn!(
                 "`claude --version` gave no version; asked again in {} s",
