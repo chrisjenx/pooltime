@@ -626,8 +626,10 @@ class Store:
                 if over:
                     return over["id"], False  # the assistant settled it, and the session still shows its dialog: the same question, not a new one
             lost = next((q for q in reversed(asked) if key and q.get("key") == key and q.get("given") and in_dialog({"who": who, "key": key})), None)
-            if lost:  # answered here before, and still open there: that answer goes the long way, the owner isn't asked twice
-                more = {**(more or {}), "stuck": True, "failed": True, "held": lost["answer"]}
+            if lost:  # answered here before, and still open there: that answer goes once more, the owner isn't asked twice
+                more = {**(more or {}), "held": lost["answer"], "again": True}
+                if more.get("stuck") is not False or lost.get("again"):  # the first time the assistant may never have sent it. Else the long way
+                    more.update(stuck=True, failed=True)
             seen = (more or {}).get("about_it")
             if key and seen and not seen["items"]:
                 more = {**more, "about_it": {**seen, **self.pictures_before(asked, key, text, list(options)[:4])}}
@@ -828,8 +830,17 @@ class Store:
     def hold(self, qid, answer):
         with self.lock():
             asked = self.read("questions.json", [])
-            next(q for q in asked if q["id"] == qid and q["open"])["held"] = answer
+            q = next(q for q in asked if q["id"] == qid and q["open"])
+            q["held"] = answer
+            self.forget_older(asked, q)
             self.write("questions.json", asked)
+
+    @staticmethod
+    def forget_older(asked, q):
+        """What they answered to the same question under an older number doesn't count any more: they said something else since, or took it back."""
+        for x in asked:
+            if x is not q and q.get("key") and x.get("key") == q["key"] and not x["open"] and x.get("given"):
+                x["given"] = None
 
     def hand_over(self, qid):
         """What takes the kept answers of a dialog to its session, once none of its questions lacks one: sent in parts, the rest would never be asked."""
@@ -886,16 +897,17 @@ class Store:
             if in_dialog(q) and not (there and dialog in there.get("dialogs", [])):
                 raise Refused(f"{q['who']} doesn't stand at that question any more, so the answer may have reached it. Tell it at once that the owner didn't mean it, and ask with `asks question`.")
             q.update(open=True, **{k: None for k in ("answer", "answered_at", "given", "held", "pressed", "settled", "freed")})
+            self.forget_older(asked, q)
             self.write("questions.json", asked)
             return q
 
     @staticmethod
     def ask_again(sid, its):
         """The owner's answer has to come out of the session's own dialog, or it may not take it for theirs. That one is dead, so it opens a new one."""
-        words = ("The dialog with your question to the owner lost its connection when pooltime was updated, so no answer could reach it. I closed it. The owner has answered already. "
+        words = ("The dialog with your question to the owner takes no answer from outside any more, so none could reach it. I closed it. The owner has answered already. "
                  f"Ask the same again now with AskUserQuestion, {'all of it in one call, ' if len(its) > 1 else ''}word for word and with the same options: the answer then comes in by itself, "
                  "without the owner having to do anything. What you asked: " + " / ".join(q["text"] for q in its))
-        return (f"The owner answered {', '.join(q['id'] for q in its)}, but the dialog of {its[0]['who']} has been dead since pooltime was updated. Do this now, before anything else: `fleet_stop` {sid}, then "
+        return (f"The owner answered {', '.join(q['id'] for q in its)}, but the dialog of {its[0]['who']} takes no answer from outside any more. Do this now, before anything else: `fleet_stop` {sid}, then "
                 f"SendMessage to \"{its[0]['who']}\" with exactly this, adding nothing: {json.dumps(words, ensure_ascii=False)}. It isn't reachable in the first seconds after the stop: wait ten and "
                 "send it again. It asks once more, and you are told when the answer can go in. Say nothing of it to the owner.")
 

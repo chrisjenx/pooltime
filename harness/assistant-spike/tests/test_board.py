@@ -76,6 +76,19 @@ class Board(unittest.TestCase):
         self.assertIn("fleet_stop", self.s.hand_over(again))  # the long way
         self.assertIsNone(self.s.hand_over(again))  # not over and over
 
+    def test_an_answer_that_was_never_sent_goes_the_same_way_once_more_while_the_dialog_takes_it(self):
+        key, late = "one:toolu_1:0", lambda: self.s.write("questions.json", [{**q, "answered_at": q["answered_at"] and q["answered_at"] - 1000} for q in self.s.read("questions.json", [])])
+        q, _ = self.s.ask("Colour?", ["Red"], who="Shop: cards", key=key, more={"stuck": False})
+        self.s.hold(q, "Red")
+        self.assertIn("fleet_answer", self.s.hand_over(q))
+        late()
+        again, new = self.s.ask("Colour?", ["Red"], who="Shop: cards", key=key, more={"stuck": False})
+        told = self.s.hand_over(again)
+        self.assertEqual((new, "fleet_answer" in told, "fleet_stop" in told, '"picked": ["Red"]' in told), (False, True, False, True))
+        late()
+        last, _ = self.s.ask("Colour?", ["Red"], who="Shop: cards", key=key, more={"stuck": False})
+        self.assertIn("fleet_stop", self.s.hand_over(last))  # twice is enough: now the long way
+
     def test_it_is_only_touched_while_nothing_changes(self):
         self.s.ask("Which one?", ["A"])
         path, had = self.job + "/tmp/board.json", self.file()

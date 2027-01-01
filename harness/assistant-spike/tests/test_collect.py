@@ -667,6 +667,16 @@ class Collect(unittest.TestCase):
         self.assertIn("Their answer, word for word: A", self.events()[-1])
         self.assertEqual([(q["open"], q["answer"]) for q in self.s.read("questions.json", [])], [(False, "A")])
 
+    def test_an_answer_that_got_in_after_all_is_not_told_again(self):
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        self.took(session(takes=False, tempo="blocked", dialogs=[{"key": "t1", "questions": [{"question": "Q?", "options": [{"label": "A"}]}]}]))
+        self.s.hold("Q1", "A")
+        self.s.hand_over("Q1")
+        had = len(self.events())
+        self.took(session(tempo="active", answered=[{"key": "t1", "question": "Q?", "answer": "A"}]))
+        self.assertEqual([(q["open"], q["answer"], q["freed"]) for q in self.s.read("questions.json", [])], [(False, "A", None)])
+        self.assertEqual(len(self.events()), had)
+
     def test_a_question_taken_over_outlives_other_words(self):
         waits = dict(state="blocked", tempo="blocked")
         self.took(session(**waits, needs="Which tag?"))

@@ -456,6 +456,43 @@ class Hooks(unittest.TestCase):
         self.assertIsNone(refused.refused(failed, self.s))  # not for ever
         self.assertEqual(self.s.held(), [])
 
+    def test_an_answer_whose_dialog_is_closed_is_done_or_goes_as_a_message(self):
+        import refused
+        self.s.write("settings.json", {**self.s.settings(), "answers": True})
+        self.s.write("sessions.json", {"sessions": [{"name": "check", "id": "c3", "machine": ".", "running": [], "dialogs": ["t1"]}]})
+        for n, text in enumerate(("Which colour?", "Which size?")):
+            self.s.ask(text, ["A", "B"], who="check", key=f"c3:t1:{n}")
+        failed = {"tool_input": {"session": "c3", "dialog": "t1"}, "error": '"check" has no question dialog open now, as far as can be seen: it was answered, or the session went on'}
+        told = lambda seen: refused.refused(failed, self.s, lambda *_: seen)  # noqa: E731
+        hear.hear("Q1: 2", self.s)
+        self.assertIsNone(told({"answered": [], "dialogs": []}))  # nothing was handed over: no answer is made up
+        hear.hear("Q2: as big as it gets", self.s)
+        had = self.s.read("questions.json", [])
+        there = [{"key": "t1", "question": "Which colour?", "answer": "B"}, {"key": "t1", "question": "Which size?", "answer": "as big as it gets"}]
+        self.assertIn("done, no fault", told({"answered": there, "dialogs": []}))
+        self.assertNotIn("otherwise", told({"answered": there, "dialogs": []}))
+        self.assertIn("that counts: Q1 there: A", told({"answered": [{**there[0], "answer": "A"}, there[1]], "dialogs": []}))
+        self.assertIn("can't be read", told(None))
+        for seen in ([], [{**a, "key": "t0"} for a in there]):  # an older dialog's answers are not this one's
+            said = told({"answered": seen, "dialogs": []})
+            words = json.loads(said[said.index("adding nothing: ") + 16:])
+            self.assertEqual(words.count("Their answer, word for word: "), 2)
+            for part in ("Your question: Which colour?\nTheir answer, word for word: B", "Your question: Which size?\nTheir answer, word for word: as big as it gets"):
+                self.assertIn(part, words)
+        self.assertEqual(self.s.read("questions.json", []), had)
+        self.assertIn("still open", told({"answered": [], "dialogs": [{"key": "t1"}]}))
+        self.assertEqual([q["held"] for q in self.s.held()], ["B", "as big as it gets"])
+
+    def test_an_answer_they_took_back_or_changed_does_not_come_again(self):
+        for how in (lambda: self.s.reopen("Q2"), lambda: self.s.hold("Q2", "A")):
+            self.s.write("questions.json", [])
+            self.unarrived("Which colour?")
+            how()
+            self.change(lambda q: q.update(open=False, held=None, settled="no longer asked there"), "Q2")  # one look missed the dialog
+            self.s.ask("Which colour?", ["A", "B"], who="check", key="c3:t1:0", more={"stuck": True})
+            self.assertEqual((self.s.held(), [q["id"] for q in self.s.asked()]), ([], ["Q3"]))  # theirs to say again, never the old one
+            self.assertIn("isn't settled", self.stop())
+
     def test_an_answer_they_did_not_mean_is_theirs_again(self):
         self.s.write("settings.json", {**self.s.settings(), "answers": True})
         there = {"name": "check", "id": "c3", "machine": ".", "running": [], "dialogs": ["t1"]}

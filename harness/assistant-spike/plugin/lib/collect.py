@@ -39,6 +39,13 @@ def run_on(machine, ask, limit=20):
         return None
 
 
+def dialogs_of(store, sid, limit=30):
+    """A session as its whole conversation has it: what the owner `answered` in its dialogs, and the `dialogs` open now. None: it can't be read."""
+    s, its = store.settings(), next((x for x in store.read("sessions.json", {"sessions": []})["sessions"] if x["id"] == sid), None)
+    got = its and run_on(its["machine"], {"profile": s["profile"], "project": s["project"], "name": sid, "far": True}, limit)
+    return got or None
+
+
 class Collector:
     """`took` turns what the machines said into files and events. `look` asks them."""
 
@@ -290,10 +297,13 @@ class Collector:
                         self.event(state, f"{q['who']} went on without an answer to {q['id']} ({one_line(q['text'], 90)}). Answered there, or no longer needed: `asks settle {q['id']} --why …`. "
                                           "Else leave it.", key=f"on:{q['id']}")
                 elif q["open"] and q.get("freed") and q["key"].split(":")[0] in reached:  # its dead dialog was closed: it asks again
-                    if now() - q["freed"] < FREED:
+                    there = None if q["key"] in open_keys else told.get((*q["key"].split(":")[:2], q["text"]))
+                    if not there and now() - q["freed"] < FREED:
                         continue
                     if q["key"] in open_keys:
                         q.update(freed=None, tried=False)  # nobody closed it: once more
+                    elif there:  # it got in after all: nothing is left to hand over
+                        q.update(open=False, answer=there, held=None, answered_at=now(), freed=None, settled=GONE)
                     else:
                         q.update(open=False, answer=q.pop("held", None), answered_at=now(), freed=None)
                         self.event(state, f"{q['who']} didn't ask {q['id']} again. Give it the owner's answer yourself: SendMessage to \"{q['who']}\" with exactly this, adding nothing: "
