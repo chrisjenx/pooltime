@@ -675,7 +675,8 @@ fn ui_turns(
         let mut wait = if app.has_linked() {
             Duration::ZERO
         } else {
-            FRAME
+            let left = app.left_waits(Instant::now());
+            left.map_or(FRAME, |left| left.min(FRAME))
         };
         // Whether an event since the frame may have moved what is on screen.
         let mut moved = false;
@@ -696,6 +697,9 @@ fn ui_turns(
         }
         app.begun.tell(app.answers_begun(), client, rt);
         let now = Instant::now();
+        if action == Action::None {
+            app.left_due(now);
+        }
         // Before `drain`, which then takes in all that they had to say.
         let idle = rt.idle();
         if drain(app, places, rx, now) | std::mem::take(&mut spent) {

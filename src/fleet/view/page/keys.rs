@@ -876,6 +876,9 @@ impl App {
         at: Option<Spot>,
         now: Instant,
     ) -> Action {
+        if matches!(kind, MouseEventKind::Down(_)) {
+            self.page().back = None;
+        }
         if self.reads_script() {
             self.reader_mouse(kind);
             return Action::None;
@@ -904,6 +907,7 @@ impl App {
                 };
                 let p = self.page();
                 (p.stroke, p.began, p.arrow) = (Stroke::Click, None, None);
+
                 if p.at != spot {
                     p.sure = None;
                 }
