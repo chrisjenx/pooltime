@@ -1608,6 +1608,19 @@ pub struct Hosted {
     pool: Arc<std::sync::OnceLock<Pool>>,
     /// Set to true by [`Hosted::linger`]: requests still being served end.
     ended: Arc<watch::Sender<bool>>,
+    /// Set to true by [`Hosted::end_waits`].
+    waits: Waits,
+}
+
+/// On every request, for those that only wait for news: each holds a receiver, which turns true
+/// when they are to answer with what there is.
+#[derive(Clone)]
+pub(super) struct Waits(Arc<watch::Sender<bool>>);
+
+impl Waits {
+    pub(super) fn wait(&self) -> watch::Receiver<bool> {
+        self.0.subscribe()
+    }
 }
 
 impl Hosted {
@@ -1675,6 +1688,7 @@ impl Hosted {
             },
             pool: Arc::default(),
             ended: Arc::new(watch::channel(false).0),
+            waits: Waits(Arc::new(watch::channel(false).0)),
         })
     }
 
@@ -1728,6 +1742,37 @@ impl Hosted {
     /// Port tunnels, attach streams and SSH connections being paired or open.
     pub fn pairings(&self) -> &tunnel::Pairings {
         &self.settings.pairings
+    }
+
+    /// Before this process exits for a newer generation: answer the command polls that wait here,
+    /// which the exit would cut (a proxy in front makes that a 500). Only once the newer
+    /// generation listens, or the agents' next polls would find nobody: for at most `max`.
+    pub async fn end_waits(&self, max: Duration) {
+        if self.waits.0.receiver_count() == 0 {
+            return;
+        }
+        let mut at = self.addr;
+        if at.ip().is_unspecified() {
+            at.set_ip(match at {
+                SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        let _ = tokio::time::timeout(max, async {
+            while tokio::net::TcpStream::connect(at).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        self.waits.0.send_replace(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while self.waits.0.receiver_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        // The answers are made; let them leave.
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
     /// After [`Hosted::run`]'s task was dropped for a newer generation: end the requests still
@@ -1796,7 +1841,8 @@ impl Hosted {
         if let Some(p) = &state.settings.local_pool {
             tokio::spawn(p.clone().watch());
         }
-        serve_until_ended(listener, self.tls, router(state), self.ended.subscribe()).await
+        let router = router(state).layer(axum::Extension(self.waits));
+        serve_until_ended(listener, self.tls, router, self.ended.subscribe()).await
     }
 
     /// Bind, retrying while the port is taken (the generation before this one may still hold
@@ -1839,18 +1885,6 @@ pub async fn serve(
 }
 
 /// [`serve`]; once the task is dropped, the requests still open are cut when `ended` turns true.
-/// On every request: resolves once this server takes no more connections (a newer generation has
-/// the port), for the requests that only wait.
-#[derive(Clone)]
-pub(super) struct Closing(watch::Receiver<()>);
-
-impl Closing {
-    pub(super) async fn wait(&mut self) {
-        // Only ever an error: the sender is never used, only dropped.
-        while self.0.changed().await.is_ok() {}
-    }
-}
-
 async fn serve_until_ended(
     listener: TcpListener,
     tls: Arc<rustls::ServerConfig>,
@@ -1863,7 +1897,6 @@ async fn serve_until_ended(
     // machine's next inference call opens a connection to the server that serves now rather
     // than reaching this one's pool on an old HTTP/2 connection.
     let (_open, closing) = watch::channel(());
-    let router = router.layer(axum::Extension(Closing(closing.clone())));
     loop {
         // Transient errors (ECONNABORTED, EMFILE) must not end the loop and take the server down.
         let tcp = match listener.accept().await {
@@ -2082,9 +2115,10 @@ mod tests {
             port: 0,
             ..Default::default()
         };
-        let hosted = Hosted::open(dir.path(), &cfg).unwrap();
+        let mut hosted = Hosted::open(dir.path(), &cfg).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        hosted.addr = addr;
         let serving = tokio::spawn(hosted.clone().serve_on(listener));
         let pem = std::fs::read_to_string(dir.path().join("tls/cert.pem")).unwrap();
         let token = hosted.auth.issue_internal("m:test", Role::Machine).unwrap();
@@ -2111,15 +2145,31 @@ mod tests {
         .unwrap();
         let commands = format!("https://{addr}/fleet/v1/commands?wait=60&ack=");
         let mut poll = std::pin::pin!(ask(client.get(commands)));
-        let early = tokio::time::timeout(Duration::from_millis(500), poll.as_mut()).await;
-        assert!(early.is_err(), "a poll waits for a command");
+        tokio::select! {
+            _ = poll.as_mut() => panic!("a poll waits for a command"),
+            () = async {
+                while hosted.waits.0.receiver_count() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
 
+        // Handed off, and nobody listens yet: the poll waits on.
         serving.abort();
         let _ = serving.await;
+        let ending = {
+            let hosted = hosted.clone();
+            tokio::spawn(async move { hosted.end_waits(Duration::from_secs(60)).await })
+        };
+        let early = tokio::time::timeout(Duration::from_millis(500), poll.as_mut()).await;
+        assert!(early.is_err(), "its next poll would be refused");
+        // The next generation takes the port.
+        let _next = TcpListener::bind(addr).await.unwrap();
         let answer = tokio::time::timeout(Duration::from_secs(30), poll)
             .await
             .expect("the poll ends with the handover, not with its own time")
             .unwrap();
+        ending.await.unwrap();
         assert_eq!(answer.status(), 200);
         assert!(answer
             .headers()

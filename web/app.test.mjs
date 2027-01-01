@@ -158,6 +158,20 @@ const tests = {
     assert.equal(page.view().all('input').find((i) => i.type === 'checkbox').checked, true);
   },
 
+  async 'a switch stays as it was put while it is being saved'() {
+    const [answer, go] = later();
+    const pool = { [STATUS]: status(), 'POST /api/v1/mappings': () => answer };
+    const page = await open(pool, { hash: '#mappings' });
+    const box = () => page.view().all('input').find((i) => i.type === 'checkbox');
+    await page.tick(box(), false);
+    await page.wait(4000);
+    assert.equal(box().checked, false);
+    pool[STATUS] = status({ mapping: { enabled: false, mappings: [] } });
+    go({});
+    await page.settle();
+    assert.equal(box().checked, false);
+  },
+
   async 'a pool that does not answer at first is said to be unreachable'() {
     const pool = { [STATUS]: { status: 500, message: 'nobody there' } };
     const page = await open(pool);
@@ -228,8 +242,13 @@ const tests = {
     const page = await open({ [STATUS]: status() }, { hash: '#routing' });
     const field = page.labelled('weight of alpha');
     field.focus();
+    field.value = '3';
+    field.fire('input');
     await page.wait(4000);
     assert.ok(page.labelled('weight of alpha') === field);
+    field.blur();
+    await page.wait(4000);
+    assert.equal(page.labelled('weight of alpha').value, '3');
   },
 
   async 'an older answer never replaces a newer one'() {

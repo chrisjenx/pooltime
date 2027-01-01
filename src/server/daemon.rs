@@ -104,7 +104,10 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
     health::check_bro_shadow(&registry, health::BRO_PORT, flags.i_stopped_bro).await?;
 
     let store = Arc::new(Store::open(&paths.db)?);
-    let state = Arc::new(state_book(store.clone(), &cfg.timeouts)?);
+    let state = state_book(store.clone(), &cfg.timeouts)?;
+    // One whose `account.toml` has a slip is still there.
+    state.forget_removed(|id| registry.get(id).is_some() || registry.taken(id));
+    let state = Arc::new(state);
     let sessions = Arc::new(Sessions::load(store.clone(), cfg.timeouts.session_idle));
     let reservations = Reservations::new(HashMap::from([
         (ProviderId::Anthropic, cfg.routing.anthropic_max_inflight),
@@ -254,14 +257,25 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
 /// How often a lingering worker tells the supervisor so ([`FromWorker::Lingering`]).
 const LINGER_SAY: Duration = Duration::from_secs(60);
 
-/// Handed off and drained: carry the SSH connections and port tunnels this generation's fleet
-/// server joined until they end, for at most [`LINGER_MAX`]. They are spliced sockets of this
-/// process, so its exit would cut them (a copy stops halfway), while the generation that serves
-/// now can't take them over. Ends at once when the service stops or the supervisor is gone.
+/// How long an exiting worker waits for the newer one's fleet server before it answers the polls
+/// waiting at its own.
+const END_WAITS_MAX: Duration = Duration::from_secs(5);
+
+/// Handed off and drained: answer the agents' polls that wait here, then carry the SSH connections
+/// and port tunnels this generation's fleet server joined until they end, for at most
+/// [`LINGER_MAX`]. They are spliced sockets of this process, so its exit would cut them (a copy
+/// stops halfway), while the generation that serves now can't take them over. Ends at once when
+/// the service stops or the supervisor is gone.
 async fn linger(app: &AppState, ctl: &Control) {
     let Some(fleet) = app.fleet.as_ref() else {
         return;
     };
+    let mut rx = ctl.orders();
+    tokio::select! {
+        biased;
+        _ = until(&mut rx, |o| o.stop || o.force || o.orphaned) => {}
+        () = fleet.end_waits(END_WAITS_MAX) => {}
+    }
     let open = fleet.pairings().carried();
     if open == 0 {
         return;
