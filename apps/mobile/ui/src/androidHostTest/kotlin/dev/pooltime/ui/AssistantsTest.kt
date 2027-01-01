@@ -560,6 +560,20 @@ class AssistantsTest {
         shown("Question 1 of 2")
     }
 
+    @Test
+    @Config(qualifiers = "w884dp-h1104dp-xhdpi")
+    fun whatIsNoLongerAskedIsSaidOnce() {
+        show()
+        open("shop")
+        tagged(QUESTION_PANE)
+        server.closes("shop", "Q1")
+        shown("No longer asked: ")
+        rule.onAllNodesWithText("No longer asked: ", substring = true).assertCountEquals(1)
+        tap("No")
+        until("held") { rule.onAllNodesWithTag(HOLD_BAR).fetchSemanticsNodes().isNotEmpty() }
+        rule.onAllNodesWithTag(HOLD_BAR).assertCountEquals(1)
+    }
+
     /** Half open and lying flat, with a dialog of the assistant's own session under the fold: the answer can still be taken back. */
     @Test
     fun onAFoldTheLastAnswerIsTakenBackBesideItsDialog() {

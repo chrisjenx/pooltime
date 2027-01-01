@@ -200,7 +200,7 @@ class AssistantPart internal constructor(
     /** Under [Body]. [fill]: on the lower half of a fold that lies flat, with the choices. */
     @Composable
     internal fun Bottom(modifier: Modifier, typing: Boolean, fill: Boolean = false) {
-        if (asking && !wide) Answers(modifier, typing, fill) else TellBar(ui, vm, about, tellFocus, actions, modifier)
+        if (asking && !wide) Answers(modifier, typing, fill) else TellBar(ui, vm, about, tellFocus, actions, modifier, news = chatBeside)
     }
 
     /** An answer that can still be taken back, where something else has the place of [Bottom]. */

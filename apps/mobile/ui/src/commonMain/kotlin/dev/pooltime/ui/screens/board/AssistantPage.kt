@@ -258,11 +258,11 @@ private fun Fold(name: String, n: Int, open: Boolean, onClick: () -> Unit) {
  * said so there), what became of what they said last, and an answer that can still be taken back.
  */
 @Composable
-internal fun TellBar(ui: AssistantUi, vm: AssistantViewModel, about: MutableState<String?>, focus: ComposerFocus, actions: AnswerActions, modifier: Modifier = Modifier) {
+internal fun TellBar(ui: AssistantUi, vm: AssistantViewModel, about: MutableState<String?>, focus: ComposerFocus, actions: AnswerActions, modifier: Modifier = Modifier, /** They don't stand beside it. */ news: Boolean = true) {
     val a = ui.shown ?: return
     val c = MaterialTheme.colorScheme
     Column(modifier.fillMaxWidth()) {
-        NewsBars(ui.board, actions, heldOnly = ui.board.notice == null)
+        if (news) NewsBars(ui.board, actions, heldOnly = ui.board.notice == null)
         OfflineStrip(ui)
         Surface(color = c.surfaceContainerLowest) {
             Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))) {
