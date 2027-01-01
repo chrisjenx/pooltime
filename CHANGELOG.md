@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.90.0](https://github.com/chrisjenx/pooltime/compare/v1.89.0...v1.90.0) (2027-01-01)
+
+
+### Features
+
+* **app:** the app reads the assistants' lists, and answers wait for the connection ([#758](https://github.com/chrisjenx/pooltime/issues/758)) ([4f16d66](https://github.com/chrisjenx/pooltime/commit/4f16d6655d2e2f4a200ad715ef61662de6f83c4d))
+* **view:** one command starts the assistant of a list that was taken over ([#745](https://github.com/chrisjenx/pooltime/issues/745)) ([49efacf](https://github.com/chrisjenx/pooltime/commit/49efacfbb98ab24bb47e8f6c499da066a9066acc))
+
 ## [1.89.0](https://github.com/chrisjenx/pooltime/compare/v1.88.0...v1.89.0) (2027-01-01)
 
 
