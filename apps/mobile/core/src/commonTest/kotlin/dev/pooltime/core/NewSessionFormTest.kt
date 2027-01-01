@@ -117,4 +117,20 @@ class NewSessionFormTest {
         runCurrent()
         assertTrue(vm.ui.value.prompt.startsWith("Look at this"))
     }
+
+    /** Shared while the form says "Starting…": it went with the form when that was done. */
+    @Test
+    fun whatIsSharedWhileItStartsWaitsForTheNextOne() = runTest {
+        val vm = form()
+        vm.addImage("jpg", "AAAA")
+        vm.setRepo("shop")
+        vm.setPrompt("Look at [Image #1]")
+        vm.start()
+        drafts.replace(DraftKeys.NEW_SESSION, drafts.load(DraftKeys.NEW_SESSION).withShared(Shared("https://example.com/lamp", listOf(DraftImage(1, "image/jpeg", "BBBB"))), session = true))
+        runCurrent()
+        assertEquals(1, sent.size)
+        assertEquals("https://example.com/lamp [Image #2]", vm.ui.value.prompt)
+        assertEquals(listOf("BBBB"), vm.ui.value.images.map { it.data })
+        assertEquals("https://example.com/lamp [Image #2]", drafts.load(DraftKeys.NEW_SESSION).text)
+    }
 }

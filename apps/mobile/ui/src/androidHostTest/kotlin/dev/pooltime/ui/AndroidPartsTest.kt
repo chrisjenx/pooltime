@@ -26,6 +26,7 @@ import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.ui.platform.BrowserView
 import dev.pooltime.ui.platform.downscaleJpeg
 import dev.pooltime.ui.platform.rememberPlayer
+import dev.pooltime.ui.screens.pageToOpen
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
@@ -118,6 +119,9 @@ class AndroidPartsTest {
         }
         restore.emulateSavedInstanceStateRestore()
         rule.runOnIdle { assertEquals(home + "orders/7", shadowOf(web()).lastLoadedUrl) }
+        assertEquals(home + "orders/7", pageToOpen(home, home + "orders/7"))
+        // Another port's page may have no tunnel any more.
+        assertEquals(home, pageToOpen(home, "http://127.0.0.1:8080/orders/7"))
         // Another port opens at its own start.
         url = "http://127.0.0.1:8080/"
         rule.runOnIdle { assertEquals("http://127.0.0.1:8080/", shadowOf(web()).lastLoadedUrl) }

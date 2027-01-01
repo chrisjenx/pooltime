@@ -77,9 +77,12 @@ fun BrowserScreen(machine: String, session: String, port: Int, onBack: () -> Uni
         onReload = vm::reload,
         onOpenPort = vm::openPort,
         onNoticeShown = vm::noticeShown,
-        page = { url, reload, m -> BrowserView(url, at, reload, ui.clearWebData, vm::webDataCleared, { if (it.startsWith("http")) at = it }, m) },
+        page = { url, reload, m -> BrowserView(url, pageToOpen(url, at), reload, ui.clearWebData, vm::webDataCleared, { if (it.startsWith("http")) at = it }, m) },
     )
 }
+
+/** The page to open [url]'s port at: [last], the one it showed, when that is of this port. After the app was killed another one may not be open any more. */
+internal fun pageToOpen(url: String, last: String): String = last.takeIf { it.startsWith(url) } ?: url
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

@@ -131,12 +131,13 @@ private fun closing(s: String, from: Int, n: Int): Int {
 /** The cells of a table's row; `\|` is a bar in one, also in its code. */
 private fun cells(row: String): List<String> = row.split(Regex("(?<!\\\\)\\|")).map { it.replace("\\|", "|") }
 
-/** Where the address of a link that begins at [from] ends, its own pairs of brackets in it (`app/(shop)/page.tsx`); -1 without an end. */
+/** Where the address of a link that begins at [from] ends, its own pairs of brackets in it (`app/(shop)/page.tsx`); -1 without an end. With a space in it the first bracket ends it. */
 private fun addressEnd(s: String, from: Int): Int {
     var open = 0
     for (i in from until s.length) when (s[i]) {
         '(' -> open++
         ')' -> if (open-- == 0) return i
+        ' ', '\n' -> break
     }
     return s.indexOf(')', from)
 }

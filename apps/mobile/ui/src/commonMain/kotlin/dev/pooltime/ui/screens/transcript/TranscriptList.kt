@@ -110,9 +110,9 @@ fun TranscriptList(
     var stick by rememberSaveable { mutableStateOf(true) }
     var reading by rememberSaveable { mutableStateOf<String?>(null) }
     var generation by rememberSaveable { mutableIntStateOf(ui.generation) }
-    var unread by remember { mutableIntStateOf(0) }
+    var unread by rememberSaveable { mutableIntStateOf(0) }
     // The newest item seen: only items after it are new (older pages prepend and are not news).
-    var lastKey by remember { mutableStateOf(ui.items.lastOrNull()?.key) }
+    var lastKey by rememberSaveable { mutableStateOf(ui.items.lastOrNull()?.key) }
     val canOlder by rememberUpdatedState(ui.canLoadOlder)
     val loadingOlder by rememberUpdatedState(ui.loadingOlder)
     val olderFailed by rememberUpdatedState(ui.olderError != null)

@@ -225,12 +225,16 @@ class NewSessionViewModel(
             local.update { it.copy(error = e.message) }
             return
         }
+        val sent = local.value.prompt
         local.update { it.copy(sending = true, error = null) }
         viewModelScope.launch {
             try {
                 val out = repo.dispatch(r.repo, r.name, r.prompt, r.machine, r.subdir, local.value.tagged(), r.profile, r.folder, r.model, r.effort)
-                local.value = NewSessionUi()
-                drafts.clear(DraftKeys.NEW_SESSION)
+                // What was shared into the form meanwhile is for the next one.
+                val now = local.value
+                val rest = if (now.prompt.startsWith(sent)) now.prompt.removePrefix(sent).trim() else ""
+                local.value = NewSessionUi(prompt = rest, images = now.images.filter { "[Image #${it.id}]" in rest })
+                if (rest.isEmpty()) drafts.clear(DraftKeys.NEW_SESSION) else saveDraft()
                 _started.tryEmit(Started(out.machine, out.result.sessionId, out.placement))
             } catch (e: CancellationException) {
                 throw e

@@ -88,6 +88,15 @@ class ReadersPlaceTest {
     }
 
     @Test
+    fun whatCameMeanwhileIsAnnounced() {
+        val screen = show()
+        readOlder()
+        anew = messages(0, 203)
+        screen.emulateSavedInstanceStateRestore()
+        rule.onNodeWithText("3 new", substring = true).assertIsDisplayed()
+    }
+
+    @Test
     fun aRowThatIsGoneLeadsToTheNewestMessage() {
         val screen = show()
         readOlder()

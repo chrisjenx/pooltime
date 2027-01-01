@@ -110,6 +110,8 @@ class MarkdownTest {
         assertEquals(listOf(Span.Text("use "), Span.Code("a `b` c"), Span.Text(" here")), parseInline("use `` a `b` c `` here"))
         assertEquals(listOf(Span.Text("``` lone")), parseInline("``` lone"))
         assertEquals(listOf(Span.Link("the page", "app/(shop)/page.tsx"), Span.Text(" (new)")), parseInline("[the page](app/(shop)/page.tsx) (new)"))
+        // It takes nothing of the sentence after it.
+        assertEquals(listOf(Span.Link("x", "https://e.com/a(b"), Span.Text(" and more)")), parseInline("[x](https://e.com/a(b) and more)"))
         assertEquals(listOf(Span.Link("a", "b("), Span.Text(" c")), parseInline("[a](b() c"))
     }
 }
