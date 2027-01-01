@@ -420,7 +420,7 @@ class Outbox(
      * Whether the next try of [m] can go as no answer. Nor can what stands behind one that can't: it would go ahead of it.
      */
     fun canGuard(m: OutMessage): Boolean = guards(m.session) && !m.repeatsBare && _messages.value.takeWhile { it.id != m.id }
-        .none { it.session == m.session && it.state == OutState.Waiting && it.card == null && !it.checked && it.repeatsBare }
+        .none { it.session == m.session && it.state == OutState.Waiting && it.card == null && !it.checked && it.repeatsBare && !held(it) }
 
     /** Whether a message to [session] can say that it answers nothing: else it is dropped, and the message could answer. */
     fun guards(session: String): Boolean = once(session) == true
