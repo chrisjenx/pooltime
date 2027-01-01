@@ -488,6 +488,8 @@ struct Page {
     came_up: Option<Instant>,
     /// When words came into the field by themselves.
     moved: Option<Instant>,
+    /// When the cursor went to another row by itself, as its own was gone ([`App::land`]).
+    landed: Option<Instant>,
     /// The questions on the page in their order: one that ended without the owner stays until the page
     /// is left, one that they answered leaves by itself ([`App::answers_leave`]).
     rows: Vec<Row>,
@@ -611,6 +613,7 @@ impl Page {
             digit: None,
             came_up: None,
             moved: None,
+            landed: None,
             rows: Vec::new(),
             leaving: HashMap::new(),
             elsewhere: None,

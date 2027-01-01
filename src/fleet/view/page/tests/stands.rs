@@ -541,3 +541,51 @@ fn a_drop_that_is_over_takes_no_words_from_where_they_are_written() {
     assert_eq!(p.page().words.tell[&2].text, "still needed because");
     assert!(p.page().words.field.is_empty());
 }
+
+/// More room makes fewer pieces of a long proposal: they go on reading about where they were.
+#[test]
+fn another_window_begins_a_long_proposal_not_anew() {
+    let (mut l, f) = less(&[]);
+    let mut c = super::levels::rule_change();
+    c["what"]["today"] = json!("It asks you about each of them. ".repeat(80));
+    l["changes"] = json!({"C1": c});
+    let mut p = open(&l, f, (90, 24));
+    let key = Key::Change(1);
+    at(&mut p, Spot::Question(key.clone()));
+    p.key(KeyCode::Enter);
+    let last = |p: &mut Page_| {
+        p.screen();
+        let spots = p.page().view.spots.borrow();
+        let its = spots.iter().filter_map(|(s, _)| match s {
+            Spot::Read(_, n) => Some(*n),
+            _ => None,
+        });
+        its.max().expect("it is longer than the window")
+    };
+    let before = last(&mut p);
+    at(&mut p, Spot::Read(key.clone(), before));
+    p.size = (90, 30);
+    let after = last(&mut p);
+    assert!(after < before, "{after} {before}");
+    assert_eq!(p.page().at, Spot::Read(key, after));
+}
+
+/// The cursor is on the next session by itself: what they pressed was for the one that is gone.
+#[test]
+fn no_key_for_a_session_that_is_gone_opens_the_next() {
+    for key in [KeyCode::Enter, KeyCode::Right] {
+        let (l, mut f) = less(&[]);
+        let mut p = open(&l, f.clone(), (120, 60));
+        p.ctrl('x');
+        at(&mut p, Spot::Fold(Fold::Sessions));
+        p.key(KeyCode::Enter);
+        at(&mut p, Spot::Session("s-login".into()));
+        f.sessions.retain(|s| s.info.session_id != "s-login");
+        p.app.set_snapshot(f);
+        p.screen();
+        assert!(matches!(&p.page().at, Spot::Session(s) if s != "s-login"));
+        assert_eq!(p.quick(key), Action::None);
+        p.has("not opened: what was there is gone, press again");
+        assert!(matches!(p.key(key), Action::Attach(_)));
+    }
+}
