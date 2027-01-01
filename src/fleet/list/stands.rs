@@ -46,7 +46,7 @@ impl Place {
 }
 
 /// `text` on one line, without control characters.
-fn plain(text: &str) -> String {
+pub(super) fn plain(text: &str) -> String {
     let shown = text.replace(char::is_control, " ");
     shown.split_whitespace().collect::<Vec<_>>().join(" ")
 }
