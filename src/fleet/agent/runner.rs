@@ -47,7 +47,8 @@ const WAKE_GAP: Duration = Duration::from_millis(300);
 const POLL_TIMEOUT: Duration = Duration::from_secs(40);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const VERSION_REFRESH: Duration = Duration::from_secs(600);
-/// The same once it couldn't be asked. A call may take 20 s, and a report waits for it.
+/// The same once it couldn't be asked, and twice as long after each further time. A call may take 20 s, and a
+/// report waits for it.
 const VERSION_AGAIN: Duration = Duration::from_secs(60);
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -5308,8 +5309,8 @@ struct KnownVersion {
     version: Option<String>,
     /// When it is asked again.
     due: Instant,
-    /// It couldn't be asked the last time.
-    failed: bool,
+    /// How often in a row it couldn't be asked.
+    failed: u32,
 }
 
 impl KnownVersion {
@@ -5318,13 +5319,16 @@ impl KnownVersion {
     /// a machine without one can't be written to from the others: what was known stays, and it is asked
     /// again soon.
     fn after(before: Option<KnownVersion>, said: Option<String>) -> KnownVersion {
-        let wait = match said {
-            Some(_) => VERSION_REFRESH,
-            None => VERSION_AGAIN,
+        let failed = match said {
+            Some(_) => 0,
+            None => before.as_ref().map_or(0, |b| b.failed).saturating_add(1),
         };
-        let failed = said.is_none();
+        let wait = match failed {
+            0 => VERSION_REFRESH,
+            n => (VERSION_AGAIN * (1 << (n - 1).min(4))).min(VERSION_REFRESH),
+        };
         // Once, not every minute for a Claude Code that isn't there.
-        if failed && !before.as_ref().is_some_and(|b| b.failed) {
+        if failed == 1 {
             tracing::warn!(
                 "`claude --version` gave no version; asked again in {} s",
                 wait.as_secs()
@@ -7478,13 +7482,15 @@ esac
         let known = KnownVersion::after(None, Some("2.1.353".into()));
         assert!(!soon(&known));
         let mut known = known;
-        for _ in 0..3 {
+        for minutes in [1, 2, 4, 8, 10, 10] {
             known = KnownVersion::after(Some(known), None);
             assert_eq!(known.version.as_deref(), Some("2.1.353"));
-            assert!(soon(&known));
+            let wait = known.due - Instant::now();
+            assert!(wait <= VERSION_AGAIN * minutes && wait > VERSION_AGAIN * (minutes - 1));
         }
         known = KnownVersion::after(Some(known), Some("2.1.360".into()));
         assert_eq!(known.version.as_deref(), Some("2.1.360"));
+        assert!(soon(&KnownVersion::after(Some(known), None)));
         assert_eq!(KnownVersion::after(None, None).version, None);
     }
 
