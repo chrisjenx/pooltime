@@ -3430,7 +3430,7 @@ that runs as your user on a machine with a view could use that view's token:
 
 | Route | Does |
 |---|---|
-| `GET /fleet/v1/lists` | the lists there are. One whose assistant is `on` or `paused` also has `sessions`, the ids of those that work for it, and `asks`, what its row says: how many questions wait for you (`open`), how many proposals of the assistant (`changes`), and the `first`. A dialog or permission prompt of an automated session on the list is one of them; what a session of your own asks isn't, as that has its own row |
+| `GET /fleet/v1/lists` | the lists there are. One whose assistant is `on` or `paused` also has `sessions`, the ids of those that work for it, and `asks`, what its row says: how many questions wait for you (`open`), how many proposals of the assistant (`changes`), the `first`, and `since` when the oldest waits. What an automated session of the list's project, or on an open request, waits for is one of them; what a session of your own asks isn't, as that has its own row |
 | `POST /fleet/v1/lists` `{profile, project, title}` | makes one |
 | `POST /fleet/v1/lists/take-over` `{files, areas, without, shown}` | what [taking over a try-out's list](#taking-over-a-try-outs-list) would do (`plan`) and its `digest`. Sent again with that as `shown`, it does just that; when the files or the list would give another plan by then it is refused (409) |
 | `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at and how it `stands` for you (`at`: `still`, `stage`, `in_work`, `closing`, `waits`, `not_started`, `found` or `done`; what happens with it in a `line`; `since` when), `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), whether its pooltime is new enough to (`sends_words`), and to run [checks](#checks) (`runs_checks`). `own_checks` are pooltime's four; what a stage's check last said stands in the request's `waiting` |
@@ -3542,8 +3542,8 @@ session that is already at work on a machine that can't be reached goes on there
 can't [move](#moving-a-session) or be rewound.
 
 **When it needs you**, its row in the group *Assistants* turns amber within about 5 seconds and says what for: `5 questions · May I close #188?`,
-`1 change to approve · …`, also while it works, sleeps or has stopped. What a session it runs asks counts too; what a session of your own asks has its
-own row under *Needs input*. The count at the top includes it, and the row goes back once nothing is open. A paused one stays grey and says `paused · 5 questions · …`.
+`1 change to approve · …`, with how long the oldest has waited. It does so while the assistant works or sleeps too, and with `stopped · ` or `failed · ` before it once its session is over. What an automated session of its project asks counts too; what a session of your own asks has its
+own row under *Needs input*. With a flag of its own it says both: `2 questions · needs you: plug the phone in`. The count at the top and the folded group include it, and the row goes back once nothing is open. A paused one stays grey and says `paused · 5 questions · …`.
 
 **When something is wrong later**, its row in the group *Assistants* says it, in place of what it works on: its machine is offline, it
 stopped or failed, your plan is used up until a time, it is paused, or reading stopped and why (`Enter` tries again).

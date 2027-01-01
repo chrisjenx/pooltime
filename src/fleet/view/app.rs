@@ -928,6 +928,20 @@ impl App {
         let (filter, mode) = (self.filter(), self.mode);
         let mut all = entries(&self.snap, &filter, mode, collapsed, &hidden, assists);
         let key = GroupKey::State(Group::Assistants);
+        // Folded, the group says how many wait.
+        if matches!(all.first(), Some(Entry::Header(h)) if h.key == key && h.collapsed) {
+            let open = entries(&self.snap, &filter, mode, &HashSet::new(), &hidden, assists);
+            let its = open.iter().skip(1);
+            let its = its.take_while(|e| !matches!(e, Entry::Header(_)));
+            let waits = its.filter(|e| match e {
+                Entry::Session(i) => self.assistant_waits(&self.snap.sessions[*i]),
+                _ => false,
+            });
+            let n = waits.count();
+            if let (Entry::Header(h), 1..) = (&mut all[0], n) {
+                h.inside = format!("{n} waiting");
+            }
+        }
         // Those that wait for their owner come first.
         if matches!(all.first(), Some(Entry::Header(h)) if h.key == key) {
             let end = all[1..].iter().position(|e| matches!(e, Entry::Header(_)));

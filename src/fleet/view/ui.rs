@@ -103,7 +103,9 @@ pub(super) fn tone_color(tone: PrTone) -> Color {
 /// The session counts in `width` columns: those at the end that have no room are left out.
 fn counts_line(app: &App, width: usize) -> Vec<Span<'static>> {
     let c = super::model::counts_for(&app.snap, &app.profile, |s| {
-        app.list_of(s).is_some_and(|h| h.waits())
+        // The row of one that is offline says only what of its list waits.
+        let says = |h: &super::page::Head| s.offline_since.is_none() || !h.is_ready();
+        app.list_of(s).is_some_and(|h| h.waits() && says(h))
     });
     let mut parts = vec![format!("{} awaiting input", c.blocked)];
     if c.news > 0 {
@@ -416,8 +418,14 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     if cols.pr > 0 {
         spans.extend(pr_span(&s.info.prs, cols.pr));
     }
+    // Of what the row says: how long that waits.
+    let asks = app.list_of(s).map(|h| &h.asks);
+    let asked = asks
+        .filter(|w| its.is_some() && w.any())
+        .and_then(|w| w.since);
+    let since = asked.or_else(|| row_age(&s.info));
     spans.push(Span::styled(
-        format!("  {:>w$}", age(now_ms, row_age(&s.info)), w = AGE_WIDTH),
+        format!("  {:>w$}", age(now_ms, since), w = AGE_WIDTH),
         grey(),
     ));
     Drawn {
@@ -482,24 +490,28 @@ impl Its {
     }
 }
 
-/// What of its list waits for its owner: how much, and the first.
-fn waits_for(w: &super::page::Waits) -> String {
+/// What of its list waits for its owner, after `lead`: how much, and the first. In less than `room`
+/// columns what a change is for goes, so that more is left of the first.
+fn waits_for(lead: &str, w: &super::page::Waits, room: usize) -> String {
     let of = |n: u64, one: &str, more: &str| match n {
         0 => None,
         1 => Some(format!("1 {one}")),
         n => Some(format!("{n} {more}")),
     };
-    let all = [
-        of(w.questions, "question", "questions"),
-        of(w.changes, "change to approve", "changes to approve"),
-        Some(w.first.clone()).filter(|f| !f.is_empty()),
-    ];
-    all.into_iter().flatten().collect::<Vec<_>>().join(" · ")
-}
-
-/// It has a flag up, and waits for no answer.
-fn flag_alone(s: &FleetSession) -> bool {
-    s.info.needs_you.is_some() && !super::model::needs_input(&s.info)
+    let text = |change: &str, changes: &str| {
+        let all = [
+            of(w.questions, "question", "questions"),
+            of(w.changes, change, changes),
+            Some(w.first.clone()).filter(|f| !f.is_empty()),
+        ];
+        let all: Vec<String> = all.into_iter().flatten().collect();
+        format!("{lead}{}", all.join(" · "))
+    };
+    let whole = text("change to approve", "changes to approve");
+    match whole.width() > room && w.questions > 0 {
+        true => text("change", "changes"),
+        false => whole,
+    }
 }
 
 /// How it is with the assistant `s`, in `room` columns; `None`: as its session says itself.
@@ -520,7 +532,7 @@ fn assistant_says(app: &App, s: &FleetSession, room: usize) -> Option<Its> {
                     let why = super::model::offline_words(&s.machine, &app.snap, local);
                     format!("paused · {why}")
                 }
-                asks if asks.any() => format!("paused · {}", waits_for(asks)),
+                asks if asks.any() => waits_for("paused · ", asks, room),
                 _ => app.sessions_say(h).unwrap_or_default(),
             };
             Some(Its::rest(says).sign('‖', grey()))
@@ -528,17 +540,28 @@ fn assistant_says(app: &App, s: &FleetSession, room: usize) -> Option<Its> {
         Running::On if away => {
             let why = super::model::offline_words(&s.machine, &app.snap, app.local_machine());
             let its = match h.asks.any() {
-                true => Its::lead(format!("{why}. {}", waits_for(&h.asks)), amber, ""),
+                true => Its::lead(waits_for(&format!("{why}. "), &h.asks, room), amber, ""),
                 false => Its::lead(format!("{why}."), amber, " Waits for it"),
             };
             Some(its.sign('!', amber))
         }
         Running::On if s.info.moving.is_some() => None,
-        // A flag of its own says by itself what it needs, and counts as one.
-        Running::On if flag_alone(s) && h.asks.questions + h.asks.changes < 2 => None,
-        // With what it needs itself. What they can do comes first, also where its session is over.
+        Running::On if app.dismissed(s).is_some() => None,
+        // What they can do comes first, also where its session is over.
         Running::On if h.asks.any() => {
-            Some(Its::lead(waits_for(&h.asks), amber, "").sign('✻', amber))
+            let mut asks = h.asks.clone();
+            // Nothing else says what its own flag is about.
+            if let Some(flag) = &s.info.needs_you {
+                let what = super::model::plain(&flag.what);
+                asks.first = format!("{}{what}", super::model::NEEDS_YOU);
+            }
+            // It works on none of the answers.
+            let over = match s.info.state {
+                SessionState::Failed => "failed · ",
+                SessionState::Stopped => "stopped · ",
+                _ => "",
+            };
+            Some(Its::lead(waits_for(over, &asks, room), amber, "").sign('✻', amber))
         }
         Running::On if super::model::needs_owner(&s.info) => None,
         // It answers to nothing any more, whatever its sessions do.

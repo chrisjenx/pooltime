@@ -1038,6 +1038,10 @@ fn what_goes_wrong_later_stands_in_its_row() {
     asks["asks"] = json!({"open": 5, "changes": 1, "first": "May I close #188?"});
     w.lists(&asks);
     w.has("✻ shop 5 questions · 1 change to approve · May I close #188?");
+    // The age is that of what waits.
+    asks["asks"]["since"] = json!(NOW - 14 * MINUTE);
+    w.lists(&asks);
+    w.has("May I close #188? mini-1 14m");
     asks["asks"] = json!({"open": 0, "changes": 2, "first": "Merging: “don't ask”"});
     w.lists(&asks);
     w.has("✻ shop 2 changes to approve · Merging: “don't ask”");
@@ -1082,7 +1086,7 @@ fn what_goes_wrong_later_stands_in_its_row() {
         (w.app).lists_came(Ok(heads(&json!({ "lists": [l] }))), w.now);
     };
     came(&mut w, &asks);
-    w.has("✻ shop 1 question · Coupon");
+    w.has("✻ shop failed · 1 question · Coupon");
     // A flag of its own says what it is.
     let its = snap.sessions.iter_mut();
     its.filter(|s| s.info.name == "Assistant for shop")
@@ -1094,11 +1098,11 @@ fn what_goes_wrong_later_stands_in_its_row() {
             });
         });
     w.app.set_snapshot(snap);
+    w.has("✻ shop 1 question · needs you: plug the phone in");
+    came(&mut w, &works("on"));
     w.has("✻ shop needs you: plug the phone in");
     assert_eq!(w.colour("needs you: plug"), Some(AMBER));
     asks["asks"]["open"] = json!(2);
-    came(&mut w, &asks);
-    w.has("✻ shop 2 questions · Coupon");
     w.app.set_snapshot(was);
     // Its machine goes.
     w.lists(&works("on"));
@@ -1113,6 +1117,9 @@ fn what_goes_wrong_later_stands_in_its_row() {
     came(&mut w, &asks);
     w.has("! shop mini-1 is offline. 2 questions · Coupon");
     w.has("1 awaiting input");
+    // Its row can't say that its page is ready, so that isn't counted.
+    came(&mut w, &list(json!({"state": "ready"})));
+    w.has("0 awaiting input");
     w.app
         .lists_came(Ok(heads(&json!({"lists": [works("paused")]}))), w.now);
     w.has("‖ shop paused · mini-1 is offline");
@@ -1141,6 +1148,14 @@ fn how_it_goes_stands_in_its_row() {
     w.key(KeyCode::Enter);
     w.has("Assistants 1");
     w.hasnt("Set up another");
+    w.hasnt("1 waiting");
+    let mut asks = works("on");
+    asks["asks"] = json!({"open": 5, "changes": 1, "first": "May I close the coupon issue?"});
+    w.lists(&asks);
+    w.has("Assistants 1 · 1 waiting");
+    w.key(KeyCode::Enter);
+    // With little room more is left of the question.
+    w.has("✻ shop 5 questions · 1 change · May I close the");
 }
 
 #[test]
