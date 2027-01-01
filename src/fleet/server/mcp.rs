@@ -412,9 +412,20 @@ impl McpStore {
 
     /// Put back what an adoption of `k` replaced, while its row is still the one marked
     /// [`BEING_ADOPTED`] (a sign-out or a sign-in since stays as it is): the previous row, or
-    /// none. Whether anything was put back.
+    /// none. Whether anything was put back. With nothing kept aside it only reads, so it needs no
+    /// turn to write.
     fn restore_adopting(&self, k: &Key) -> anyhow::Result<bool> {
         let mut conn = self.conn();
+        let kept = conn
+            .query_row(
+                "SELECT 1 FROM mcp_adopting WHERE profile = ?1 AND name = ?2 AND repo = ?3",
+                params![k.0, k.1, k.2],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if kept.is_none() {
+            return Ok(false);
+        }
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let kp = params![k.0, k.1, k.2];
         let had: Option<bool> = tx
@@ -1138,14 +1149,8 @@ impl Broker {
             let Ok(Some(_held)) = held else {
                 continue;
             };
-            match self.store.restore_adopting(&k) {
-                Ok(true) => {
-                    tracing::warn!(profile = %k.0, server = %k.1, repo = %k.2, "mcp broker: an adoption the server stopped during was undone");
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::error!(profile = %k.0, server = %k.1, error = %format!("{e:#}"), "mcp broker: an unfinished adoption couldn't be undone");
-                }
+            if let Err(e) = undo_unfinished(&self.store, &k) {
+                tracing::error!(profile = %k.0, server = %k.1, error = %format!("{e:#}"), "mcp broker: an unfinished adoption couldn't be undone");
             }
         }
     }
@@ -1710,13 +1715,23 @@ pub const ADOPT_WORST_CASE: Duration = Duration::from_secs(
         + SAVE_TRIES as u64 * 7,
 );
 
+/// Put back what an adoption of `k` that never finished replaced: its server stopped, or its
+/// tokens couldn't be stored. Only under `k`'s lock, so never one still running.
+fn undo_unfinished(s: &McpStore, k: &Key) -> anyhow::Result<()> {
+    if s.restore_adopting(k)? {
+        tracing::warn!(profile = %k.0, server = %k.1, repo = %k.2, "mcp broker: an adoption that never finished was undone");
+    }
+    Ok(())
+}
+
 /// Work on the store, run off the async runtime.
 type StoreJob = Box<dyn FnOnce(&McpStore) -> anyhow::Result<bool> + Send>;
 
 /// Whether the broker took the sign-in whose refresh token hashes to `hash` for
 /// `profile`/`name` (bound to `repo`), as [`adopt`] answers `adopted-before`. Waits for an adopt
 /// of the name still running (it holds the name's lock), so a lost answer's adopt is settled
-/// first. Hands nothing over and changes nothing.
+/// first, and puts back what one that never finished replaced (the note of an earlier hand-over
+/// counts only beside its own sign-in). Hands nothing over.
 pub async fn adopted_before(
     b: &Broker,
     profile: &str,
@@ -1738,10 +1753,13 @@ pub async fn adopted_before(
         .map_err(|_| AdoptError::Failed(format!("{name} is busy on the fleet server: try again")))?
         .map_err(|e| AdoptError::Failed(format!("{e:#}")))?;
     let s = b.store.clone();
-    let got = tokio::task::spawn_blocking(move || s.adopted_hash(&k))
-        .await
-        .map_err(|e| AdoptError::Failed(e.to_string()))?
-        .map_err(|e| AdoptError::Failed(format!("{e:#}")))?;
+    let got = tokio::task::spawn_blocking(move || {
+        undo_unfinished(&s, &k)?;
+        s.adopted_hash(&k)
+    })
+    .await
+    .map_err(|e| AdoptError::Failed(e.to_string()))?
+    .map_err(|e| AdoptError::Failed(format!("{e:#}")))?;
     Ok(got.as_deref() == Some(hash))
 }
 
@@ -1857,6 +1875,9 @@ pub async fn adopt(
     let hash = crate::fleet::sync::sha256_hex(req.refresh_token.as_bytes());
     let (s, kk) = (b.store.clone(), k.clone());
     let (existing, adopted) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        // First, or this adoption would keep an unfinished one's row aside instead of what that
+        // one replaced.
+        undo_unfinished(&s, &kk)?;
         Ok((s.grant_at(&kk.0, &kk.1, &kk.2)?, s.adopted_hash(&kk)?))
     })
     .await
