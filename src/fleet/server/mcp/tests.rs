@@ -1937,7 +1937,7 @@ async fn an_adopt_whose_machine_stops_waiting_after_the_refresh_still_stores_the
         _ = fx.adopt(&fx.machine, &f, json!({})) => panic!("answered before the drop"),
         _ = rotated.notified() => {}
     }
-    // The hand-over is ticked off a moment after the tokens are stored.
+    // The adoption goes on without the machine.
     for _ in 0..400 {
         let g = b.store.grant("claude-personal", "linear").unwrap();
         if g.is_some_and(|g| g.status == Status::Ok)
@@ -1964,6 +1964,185 @@ async fn an_adopt_whose_machine_stops_waiting_after_the_refresh_still_stores_the
     let a: Value = serde_json::from_slice(&text(r).await).unwrap();
     assert_eq!(a["outcome"], "adopted-before");
     assert_eq!(f.refreshes.load(Ordering::SeqCst), 1);
+}
+
+/// From here on `mcp.db` refuses `write` (`INSERT ON mcp_adopted`, say): what is on disk then is
+/// what a server that stopped right before that write leaves behind.
+fn stop_before(fleet_dir: &Path, write: &str) {
+    Connection::open(fleet_dir.join(DB_FILE))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER stopped BEFORE {write} BEGIN SELECT RAISE(ABORT, 'stopped'); END;"
+        ))
+        .unwrap();
+}
+
+/// `mcp.db` takes what [`stop_before`] had it refuse again.
+fn writes_again(fleet_dir: &Path) {
+    Connection::open(fleet_dir.join(DB_FILE))
+        .unwrap()
+        .execute_batch("DROP TRIGGER stopped")
+        .unwrap();
+}
+
+/// The server starts again on what [`stop_before`] left.
+fn start_again(fleet_dir: &Path) -> Broker {
+    writes_again(fleet_dir);
+    Broker::open(fleet_dir).unwrap()
+}
+
+#[tokio::test]
+async fn a_server_that_stops_while_it_stores_an_adoption_never_holds_tokens_it_says_it_did_not_take(
+) {
+    // Each write after the refresh. Together: each waits out the store's retries.
+    let stops = [
+        "UPDATE ON mcp_grants WHEN NEW.status = 'ok'",
+        "INSERT ON mcp_adopted",
+        "DELETE ON mcp_adopting WHEN (SELECT status FROM mcp_grants) = 'ok'",
+    ];
+    futures_util::future::join_all(stops.map(|write| async move {
+        let f = fake_upstream().await;
+        *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+        let fx = fleet();
+        fx.allow("mini-1");
+        let dir = fx._dir.path();
+        stop_before(dir, write);
+        let r = fx.adopt(&fx.machine, &f, json!({})).await;
+        assert_eq!(r.status(), 409, "{write}: the stop was reached");
+        assert_eq!(f.refreshes.load(Ordering::SeqCst), 1, "{write}");
+
+        let b = start_again(dir);
+        let hash = crate::fleet::sync::sha256_hex(b"RT-LAPTOP");
+        let taken = adopted_before(&b, "claude-personal", "linear", "", &hash)
+            .await
+            .unwrap();
+        let held = b.store.grant("claude-personal", "linear").unwrap();
+        // Holding the new tokens while the machine is told to go on with its used-up copy is
+        // what gets both revoked.
+        assert_eq!(
+            (held.map(|g| g.status), taken),
+            (None, false),
+            "{write}: all of it or nothing"
+        );
+        assert!(b.store.unfinished_adoptions().unwrap().is_empty());
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_hand_over_after_one_that_could_not_be_stored_still_puts_back_what_was_there_first() {
+    // With a sign-in there before (one that may work again), and with none.
+    futures_util::future::join_all([true, false].map(|signed_in| async move {
+        let f = fake_upstream().await;
+        let fx = fleet();
+        fx.allow("mini-1");
+        let store = &fx.state.mcp.as_ref().unwrap().store;
+        if signed_in {
+            fx.sign_in(&f).await;
+            let mut g = store.grant("claude-personal", "linear").unwrap().unwrap();
+            g.status = Status::Error;
+            store.save(&g).unwrap();
+        }
+        let before = store.grant("claude-personal", "linear").unwrap();
+        assert_eq!(before.is_some(), signed_in);
+
+        *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+        stop_before(fx._dir.path(), "INSERT ON mcp_adopted");
+        assert_eq!(fx.adopt(&fx.machine, &f, json!({})).await.status(), 409);
+        // The store works again, the server never stopped, and the machine hands its copy, used
+        // up by now, over once more.
+        writes_again(fx._dir.path());
+        let r = fx
+            .adopt(&fx.machine, &f, json!({"refresh_token": "RT-LAPTOP"}))
+            .await;
+        assert_eq!(r.status(), 422);
+        // Not `assert_eq`: a failure would be told without the rows.
+        assert!(
+            store.grant("claude-personal", "linear").unwrap() == before,
+            "signed in before: {signed_in}"
+        );
+        assert!(store.unfinished_adoptions().unwrap().is_empty());
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_resent_hand_over_is_known_while_the_store_takes_no_writes() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    assert_eq!(fx.adopt(&fx.machine, &f, json!({})).await.status(), 200);
+    let other = Connection::open(fx._dir.path().join(DB_FILE)).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let r = fx
+        .adopt(&fx.machine, &f, json!({"refresh_token": "RT-LAPTOP"}))
+        .await;
+    assert_eq!(r.status(), 200);
+    let a: Value = serde_json::from_slice(&text(r).await).unwrap();
+    assert_eq!(a["outcome"], "adopted-before");
+}
+
+#[tokio::test]
+async fn a_sign_in_taken_before_is_known_behind_another_machines_that_could_not_be_stored() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    assert_eq!(fx.adopt(&fx.machine, &f, json!({})).await.status(), 200);
+    let b = fx.state.mcp.as_ref().unwrap();
+    let mut g = b.store.grant("claude-personal", "linear").unwrap().unwrap();
+    g.status = Status::Error;
+    b.store.save(&g).unwrap();
+    // It was made with another client than the next one (the fake upstream takes one only).
+    Connection::open(fx._dir.path().join(DB_FILE))
+        .unwrap()
+        .execute_batch(
+            "UPDATE mcp_grants SET client_id = 'cid-0'; UPDATE mcp_adopted SET client_id = 'cid-0'",
+        )
+        .unwrap();
+    // Another machine's sign-in to the same server, used up but not stored.
+    *f.refresh.lock().unwrap() = "RT-OTHER".into();
+    stop_before(fx._dir.path(), "INSERT ON mcp_adopted");
+    assert_eq!(fx.adopt(&fx.machine, &f, json!({})).await.status(), 409);
+    assert_eq!(f.refreshes.load(Ordering::SeqCst), 2, "both were used up");
+    writes_again(fx._dir.path());
+    let hash = crate::fleet::sync::sha256_hex(b"RT-LAPTOP");
+    assert!(
+        adopted_before(b, "claude-personal", "linear", "", &hash)
+            .await
+            .unwrap(),
+        "the broker still holds what it took first"
+    );
+}
+
+#[tokio::test]
+async fn a_sign_out_that_stops_halfway_changes_nothing() {
+    let f = fake_upstream().await;
+    *f.refresh.lock().unwrap() = "RT-LAPTOP".into();
+    let fx = fleet();
+    fx.allow("mini-1");
+    assert_eq!(fx.adopt(&fx.machine, &f, json!({})).await.status(), 200);
+    let dir = fx._dir.path();
+    stop_before(dir, "DELETE ON mcp_grants");
+    let store = &fx.state.mcp.as_ref().unwrap().store;
+    assert!(store.remove("claude-personal", "linear").is_err());
+
+    let b = start_again(dir);
+    let hash = crate::fleet::sync::sha256_hex(b"RT-LAPTOP");
+    assert!(b
+        .store
+        .grant("claude-personal", "linear")
+        .unwrap()
+        .is_some());
+    assert!(
+        adopted_before(&b, "claude-personal", "linear", "", &hash)
+            .await
+            .unwrap(),
+        "still signed in, so still known as taken from the machine"
+    );
+    assert!(b.store.remove("claude-personal", "linear").unwrap());
+    assert!(!b.store.remove("claude-personal", "linear").unwrap());
 }
 
 #[test]
