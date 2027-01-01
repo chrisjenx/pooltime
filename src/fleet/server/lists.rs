@@ -6,6 +6,7 @@ pub(super) mod asking;
 mod checks;
 mod closings;
 mod heard;
+mod lives;
 pub(super) mod news;
 mod pulls;
 mod reads;
@@ -13,6 +14,7 @@ mod takeover;
 
 pub(super) use checks::runs_on;
 pub use heard::{Deed, Pressed, Speaker, Told};
+pub(super) use lives::{asks, listed, standing, Known};
 pub(super) use news::{assistants, at_work, is_ours};
 pub use takeover::{TakenOver, Wish};
 
@@ -59,6 +61,8 @@ pub enum ListError {
     Said,
     /// The question isn't what the owner was shown.
     NotShown,
+    /// The assistant has read already what the owner would change.
+    Read(String),
     /// Not as the rules of a list have it; said to whoever asked, as it is.
     Bad(String),
     Failed(anyhow::Error),

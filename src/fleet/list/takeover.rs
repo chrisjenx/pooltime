@@ -995,6 +995,9 @@ impl Work<'_> {
                 passed,
                 waiting: BTreeMap::new(),
                 turned_down: Vec::new(),
+                live: None,
+                fine: None,
+                missing: None,
                 closed_at: r.done_at.map(|at| self.past(at)),
                 // Without all of its stages it got nowhere, whoever said so.
                 dropped: r.done_at.is_some() && by_owner,
@@ -1159,6 +1162,7 @@ impl Work<'_> {
         };
         Some(Next {
             what,
+            waits_for: None,
             look,
             after,
             said_at: Some(self.past(next.at)),
