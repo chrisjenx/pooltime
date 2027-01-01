@@ -63,6 +63,8 @@ static RESULT_SENDS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 const WORKTREE_SCAN_EVERY: Duration = Duration::from_secs(120);
 /// Full re-measure of every worktree's size (a disk walk).
 const SIZE_EVERY: Duration = Duration::from_secs(30 * 60);
+/// How often event subscriptions on GitHub that nobody needs are looked for.
+const SUBSCRIPTIONS_EVERY: Duration = Duration::from_secs(30 * 60);
 /// What else takes the disk's space is measured this often (a long walk).
 const DISK_USE_EVERY: Duration = Duration::from_secs(3 * 3600);
 /// First automatic cleanup after the agent starts, so restarts don't postpone it forever.
@@ -3135,6 +3137,7 @@ async fn resource_loop(
     let (mut next_others, mut other_worktrees) = (start, Vec::new());
     let mut next_size = start + SIZE_EVERY;
     let mut next_clean = start + FIRST_CLEANUP_AFTER;
+    let mut next_subscriptions = start + FIRST_CLEANUP_AFTER;
     let clean_every = Duration::from_secs(cfg.cleanup.interval_minutes.max(1) * 60);
     let mut last_clean: Option<Instant> = None;
     let mut moved = moves.finished();
@@ -3350,6 +3353,18 @@ async fn resource_loop(
         if recover_at.is_some_and(|at| Instant::now() >= at) {
             recover_at = None;
             let _ = tokio::task::spawn_blocking(cleanup::temp::recover_left).await;
+        }
+        if cfg.cleanup.enabled && gh.is_some() && Instant::now() >= next_subscriptions {
+            // Up to a hundred calls: on a thread of its own, which nothing waits for.
+            std::thread::spawn(|| match cleanup::subscriptions::tidy(Path::new("gh")) {
+                Ok(0) => {}
+                Ok(n) => {
+                    tracing::info!("cleanup: {n} event subscriptions of closed pull requests")
+                }
+                // Not every account has them.
+                Err(why) => tracing::debug!("event subscriptions: {why}"),
+            });
+            next_subscriptions = Instant::now() + SUBSCRIPTIONS_EVERY;
         }
         if cfg.cleanup.enabled && Instant::now() >= next_clean {
             // An update restarts the agent: not while entries are set aside.
@@ -4844,15 +4859,18 @@ async fn handle(
                 peek.shown = checked(cfg, profiles, p, session_id, peek.shown).await;
             }
             let p = routed.unwrap_or(default);
-            let each = peek.belongs.iter_mut().filter(|b| !b.shown.is_empty());
-            let each = each.map(|b| async move {
-                let shown = std::mem::take(&mut b.shown);
-                b.shown = checked(cfg, profiles, p, session_id, shown).await;
+            let each = peek.belongs.iter_mut().map(|b| &mut b.shown);
+            let each = each.chain(peek.last.iter_mut().map(|l| &mut l.shown));
+            let each = each.filter(|its| !its.is_empty()).map(|its| async move {
+                *its = checked(cfg, profiles, p, session_id, std::mem::take(its)).await;
                 // Only what opens is offered.
-                b.shown.retain(|s| s.wont.is_none());
+                its.retain(|s| s.wont.is_none());
             });
             futures_util::future::join_all(each).await;
             profiles.dialogs().fill(&mut peek.question);
+            if *shown {
+                peek.plan = profiles.dialogs().plans.whole(session_id);
+            }
             peek.machine = cfg.machine.clone();
             Ok(CommandResult {
                 ok: true,
@@ -6632,6 +6650,11 @@ esac
                 ),
             ];
             std::fs::write(&file, rows.concat()).unwrap();
+            // Its plan is too long for the list of sessions, and another session has one too.
+            let long = format!("{}the end", "- a step\n".repeat(2000));
+            let plans = &t.set.dialogs().plans;
+            plans.hold(SA, "p1", &long);
+            plans.hold(SB, "p2", "another");
             for shown in [true, false] {
                 let cmd = Command::Peek {
                     session_id: SA.into(),
@@ -6639,7 +6662,16 @@ esac
                     shown,
                 };
                 let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
-                let got = r.peek.unwrap().shown;
+                let peek = r.peek.unwrap();
+                let plan = peek
+                    .plan
+                    .map(|p| (p.id, p.cut, p.text.ends_with("the end")));
+                assert_eq!(plan, shown.then(|| ("p1".into(), false, true)));
+                // With its last message goes what opens of that.
+                let last: Vec<_> = peek.last.iter().flat_map(|l| &l.shown).collect();
+                assert_eq!(last.len(), usize::from(shown), "{last:?}");
+                assert!(last.iter().all(|s| s.target.ends_with("/cart.png")));
+                let got = peek.shown;
                 if !shown {
                     assert_eq!(got, []);
                     continue;

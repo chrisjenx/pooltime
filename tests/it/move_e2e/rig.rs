@@ -792,6 +792,7 @@ impl Rig {
                 std::os::unix::fs::symlink(exe, bin.join("pooltime")).unwrap();
             }
             pooltime::fleet::server::lists::spawn(&server.state);
+            pooltime::fleet::server::notices::spawn(&server.state);
         }
         let view = View::new(&server).await;
         let mut rig = Rig {

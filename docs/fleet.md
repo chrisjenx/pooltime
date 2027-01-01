@@ -17,6 +17,7 @@ until you run one of them.
 | `pooltime view` | wherever you work | a terminal screen that copies Claude Code's `claude agents` view, with every machine's sessions in it |
 | `pooltime fleet` | wherever you joined as an admin view | manages the fleet: `onboard` sets up a machine over SSH, `update` updates every machine, `move` and `respawn` act on sessions |
 | `pooltime ssh` | any fleet machine | a shell, a command, `scp` or `rsync` on another fleet machine, through the fleet server |
+| `pooltime checks` | any machine with `gh` signed in | waits for a pull request's checks, next to free for [GitHub's hourly limits](#githubs-hourly-limits) |
 | `pooltime assistant` | a repository's folder | sets up an assistant for that repository, or opens its page |
 
 One machine can be server, agent and view at once.
@@ -743,8 +744,10 @@ the background and keeps the last value when a read fails. `pool_status = false`
 ### Profiles in the view
 
 When agents serve several Claude Code profiles ([Profiles](#profiles)), the header names the one
-shown beside "Claude Code fleet" ("Work ▾", or "All profiles"). `p` on an empty prompt switches:
-all profiles, then each profile the fleet knows, then all again.
+shown beside "Claude Code fleet" ("Work ▾", or "All profiles"). `Opt+P` switches: all profiles, then
+each profile the fleet knows, then all again. It works with a task typed too, which then starts in
+the profile shown, and not while a box is open (`Space`, a new name, a place to choose). `--profile ID` and
+`--all-profiles` say it at the start.
 
 - Sessions from agents that report no profile (older ones) show under every profile. In "All
   profiles", with more than one profile in the fleet, each row names its profile beside its
@@ -981,6 +984,20 @@ wait for you.
 - `what`: what you have to do, on one line that starts with a verb. Up to 120 characters are kept.
 - `blocked: true`: it can do nothing else until then.
 - `settled: true`: it is done, or no longer needed. Takes the agent's flag down.
+
+**When it forgets to settle.** You did it and told the session, but the flag is still up: a minute after you wrote,
+and not before its turn has ended, pooltime tells the session so, with the flag's own words. Once for each flag, also after a
+restart of the server. The notice is marked as pooltime's, never as yours, and the session decides: what you
+wrote never takes a flag down by itself.
+
+- **What counts:** any message of yours in the session, and an answer in a question dialog. Not a slash command, nor what a
+  command (`pooltime view reply`), another session or pooltime itself sent there. Nor may what you write shortly before that
+  or within 2 minutes after it. After a restart of the server, one such text from before it can count as yours, once.
+- **Left out:** a session that asks you something else, sleeps, moves, was stopped or is automated; a script's flag; one
+  that another session has on its [board](#a-sessions-board) or its list; an assistant you paused; and a machine that takes no messages for the
+  session (an older pooltime, Linux, or a profile whose `crossSessionInbound` isn't `accept`).
+- **Clocks:** the machine says when you wrote, the server when the flag came up. Where the two clocks differ, the notice can come
+  for what you wrote just before the flag, or not for what you wrote just after it.
 
 A new `what` replaces the one before. A session tagged [automated](#automated-sessions-fleet_tag) can't
 raise a flag, and its shells aren't checked. Nor can one the fleet doesn't list: `claude` in a terminal, or a
@@ -1327,7 +1344,7 @@ acme/shop
 | `/` | slash command or skill (completions appear); in a quick reply, the session's machine and repo's own |
 | `Tab` (or `Enter`), `↑`/`↓`, `Esc` with completions open | take the highlighted one, move between them, hide them |
 | `Ctrl+O` | choose where new sessions start: `@remote`, `@local` or a machine (the fleet's default is marked); remembered for the next run ([Where new sessions start](#where-new-sessions-start)) |
-| `p` on an empty prompt | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
+| `Opt+P` | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
 | `Ctrl+G` | move the session to another machine: `@remote`, `@local` or a machine; on a moving session, abort the move ([Moving a session](#moving-a-session)) |
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group. An [assistant](#setting-up-an-assistant) that you haven't approved: asks whether to stop it |
 | `Ctrl+P` | answer the session's question on a page in your browser, with its pictures and yours ([Answering in the browser](#answering-in-the-browser)) |
@@ -1340,6 +1357,12 @@ acme/shop
 | `Esc` | close what is open; on typed text press it twice to clear (`Ctrl+Y` brings it back); with nothing open, quit |
 | `Ctrl+C` | clear typed text, in a quick reply, the find box and a name too; on an empty prompt press it twice to quit |
 | `Ctrl+Z`, `/exit`, `/quit` | quit |
+
+`Opt` with a letter, a digit or `Enter` needs a terminal that sends Option as Meta (`Esc`): in Terminal, Settings →
+Profiles → Keyboard → "Use Option as Meta Key"; in iTerm2, Settings → Profiles → Keys → Left Option key: "Esc+".
+Option then no longer types other characters there, such as the `@` of some keyboards; iTerm2 can leave the right
+Option key as it is. Without that, a Mac terminal types `π` for `Opt+P`. On the empty prompt the view takes that for
+the key where there are profiles to switch between, so there no task can start with a `π`.
 
 Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
 `Opt+F`). When the prompt or a quick reply spans more than one row on screen, whether from new lines
@@ -1688,20 +1711,24 @@ Your browser opens the file:
 images, HTML mocks, PDFs and text show in place.
 
 A path too long for its line, which Claude Code breaks over two or more, is one link to the whole
-file on each of them, in answers, lists, quotes, tables, tool calls and their output, and the
-prompt. The view takes the end of one line and the start of the next for one path only when the
+file on each of them, in answers, lists, quotes, tables, tool calls and their output, the prompt,
+and a question Claude asks you (its text and its options; a click there opens the file and chooses
+nothing). The view takes the end of one line and the start of the next for one path only when the
 first ends exactly where a full line of that kind of text does (Claude Code leaves 1 column free in
-your messages and in tables, 2 in the prompt, 5 in a tool's output, none elsewhere), the next
-starts where that text wraps to, and the two together would not have fit on a line (Claude Code
-breaks no word that does). Where it can't tell (a whole file name that ends right at the edge over
-a line that starts with another, or text whose first line is scrolled away), it links neither
-rather than the wrong file. The same goes for the rest of a path whose first line is scrolled off
-the top: it keeps its link if you scrolled there from the whole path a few lines at a time, else it
-stays text. One case can't be told apart and links wrongly: a folder's path that happens to fill
-its line exactly, with nothing after it, over a line that starts with a file name of its own
-(`/Users/you/docs/onboarding` over `README.md is new` then links to `…/onboardingREADME.md`). A web
-address broken over lines is linked only when Claude Code links it itself, which it does in
-terminals it knows to show links.
+your messages and in tables, 2 in the prompt and in a question, 5 in a tool's output, none
+elsewhere), the next starts where that text wraps to, and the two together would not have fit on a
+line (Claude Code breaks no word that does). Where it can't tell (a whole file name that ends right
+at the edge over a line that starts with another, or text whose first line is scrolled away), it
+links neither rather than the wrong file. The same goes for the rest of a path whose first line is
+scrolled off the top: it keeps its link if you scrolled there from the whole path a few lines at a
+time, else it stays text. A question shows Markdown as it was written: in
+`[mail.png](/Users/you/app/mail.png)` the address is the link, not the name, unless both are the
+same file. In a question taller than the screen a broken path may have no link while you are
+scrolled to where its title and its keys don't show. One case can't be told apart and links wrongly:
+a folder's path that happens to fill its line exactly, with nothing after it, over a line that
+starts with a file name of its own (`/Users/you/docs/onboarding` over `README.md is new` then links
+to `…/onboardingREADME.md`). A web address broken over lines is linked only when Claude Code links
+it itself, which it does in terminals it knows to show links.
 
 To add a link the view draws those characters again in place, so it does that only where it is
 sure what your terminal shows. After a resize links are back once Claude Code has redrawn the
@@ -2453,7 +2480,7 @@ default. A restart costs the session's MCP connections and monitors, like a rewi
 ### Changing it while the session works: `fleet_tune`
 
 A session can change another one's model and effort (or its own) with the fleet's MCP tool
-`fleet_tune {session, model?, effort?}`, such as down to a smaller model once the hard part is done
+`fleet_tune {session, model?, effort?}`, such as down to a lower effort once the hard part is done
 and only CI is left to watch. Nothing restarts and the session's own flags stay: the pooltime plugin
 has a hook in the session that sends its requests on the model and effort its agent wrote to the
 job's folder
@@ -2480,8 +2507,11 @@ job's folder
 - Claude Code's own fallback model stands. Compaction goes by the window of the model Claude Code
   takes for the session's own, so a conversation can outgrow a smaller tuned model.
 - The answer says what the session last ran on, when the change applies and how many tokens its
-  conversation has: another model reads all of them anew once, so for a long conversation with little
-  left to do, a small new session may be cheaper.
+  conversation has.
+- A new effort keeps the prompt cache. Another model loses it and reads the whole conversation anew,
+  so in a long session it only pays with much work left, or after the session slept over an hour (the
+  cache is gone then anyway). A small rest is cheapest handed, its work pushed, to a new small session with a
+  short hand-over, and sessions are told so.
 
 It is refused, with the reason:
 
@@ -3573,7 +3603,8 @@ session that is already at work on a machine that can't be reached goes on there
 can't [move](#moving-a-session) or be rewound.
 
 **When it needs you**, its row in the group *Assistants* turns amber within about 5 seconds and says what for: `5 questions · May I close #188?`,
-`1 change to approve · …`, with how long the oldest question or proposal has waited. It does so while the assistant works or sleeps too, and with `stopped · ` or `failed · ` before it once its session is over. What an automated session of its project asks counts too; what a session of your own asks has its
+`1 change to approve · …`, `1 that can't be undone` for what it will do for good unless you say no, with how long the oldest of them has waited. A step that only you pass counts as a question. What is finished and only wants your
+yes stands there too (`3 to close`), but nothing waits for that, so it doesn't turn the row amber. It does so while the assistant works or sleeps too, and with `stopped · ` or `failed · ` before it once its session is over. What an automated session of its project asks counts too; what a session of your own asks has its
 own row under *Needs input*. With a flag of its own it says both: `2 questions · needs you: plug the phone in`. The count at the top and the folded group include it, and the row goes back once nothing is open. A paused one stays grey and says `paused · 5 questions · …`.
 
 **When something is wrong later**, its row in the group *Assistants* says it, in place of what it works on: its machine is offline, it
@@ -3603,37 +3634,59 @@ The first that fits counts:
 - `ask` is a step of yours in the middle of the work where nobody asked you, or said where to look.
 - **You are asked once.** After your press, or your word on what is missing, the assistant can't ask about that request until it knows of it, and there is no second question about a step
   while one is open or your answer to it unread. What you say is missing also settles an open question about that step.
+- **Nor does a session ask beside the list.** The assistant can say that its question stands for what a session waits with at that moment: what it asks in its text, or the flag it raised
+  (*Needs you: …*). That one need then shows nowhere else, nor once you answered the question, also when the request is closed or the assistant paused. The session has to be one of the
+  assistant's project, or one that it started or had on a request. The need shows again when the question is taken back, or the assistant is stopped or offline for 10 minutes. Whatever the
+  session needs after that shows, the same flag raised again after your answer too, and dialogs and permission prompts always do.
+  One gap: where a session goes on and asks again in exactly the same words while the server can't see it (its machine is offline, the server restarts, or within a few seconds), that counts as the first question.
 
 ### The page of a list
 
-`Enter` on an assistant in `pooltime view` opens its list over the whole window: what waits for your answer, what happened since you
-were last there, what you asked for by stage, and the field at the bottom. `Tab` opens the chat, `←` there on an empty line brings you back. An
+`Enter` on an assistant in `pooltime view` opens its list over the whole window, in four parts, and the field at the bottom. `Tab` opens the chat, `←` there on an empty line brings you back. An
 assistant without a list opens as any session. The bottom line always says what `Enter` does. The phone app has [a shorter page](mobile.md#your-assistants), and the questions of all assistants in one run.
+
+| Part | What stands there |
+|---|---|
+| **Needs you** | only what you can press: questions, permission prompts, what the assistant proposes, what it will do for good unless you say no, a step that only you pass, and what is *Finished: fine to close?* |
+| **Since you were here** | what it decided without you, what it says to what you asked, and what is finished |
+| **Work** | every other open request once: `!` *stuck* with the reason and when the assistant was told, `●` *being worked on* with its session, when that was last active and what it says, `◷` *waiting* with for what and when somebody looks next, `▸` *queued*, which `Enter` unfolds |
+| **The assistant** | one line, which leads to [its own page](#the-assistants-own-page) |
+
+The top row counts what stands below, in the same words. A request about which something waits for you has no row of its own under *Work*: it stands with its question.
+`Enter` on a request opens it in place: what you asked for, how far it is, its parts, who is on it, what you wrote about it, and what you can do. What is closed is not on the page; `Ctrl+F` finds it.
+The server [works out how each request stands](#the-state-of-a-request). With one older than this, `pooltime view` does it, and can't say when the assistant was told that something is stuck.
 
 | Key | Does |
 |---|---|
 | `↑`/`↓`, `PgUp`/`PgDn` | move by one, by a page |
 | `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups, as in the session list: to the first row under the next heading, or the next line that unfolds or leads on, such as *It is on*. `↑` goes to the start of its own group first, and at either end it stays |
 | a number, then `Enter` | answers the open question. `Enter` alone never does, nor within 1.5 seconds after the question came up |
+| `Enter` once more | only for what can't be undone: the first asks, under the answer too, the second sends. Any other key takes the first back, and an `Enter` held down is no second one |
 | the last number | answers in your own words |
+| `1` on what is finished | *fine, close it*: it is closed at once, with its parts. On *fine to go on?* only your step passes, and it goes on. `Enter` on the row takes it back. Words that begin so close nothing: type on within a second, and `1. fix the cart` is text. An `Enter` within 1.5 seconds after the `1` takes nothing back |
+| `2` there | something is missing: write what, and `Enter` tells the assistant |
 | type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |
-| `Tab` with text in the field and a question open | makes the text your answer to it; `Esc` puts it back |
-| `→` on an empty field | opens the session of that row |
+| `→` on an empty field | on a closed question or request opens it, as `Enter` does; once that is open, the next `→` goes into its session, if it has one. Held down it only opens. On what you answered or closed there is nothing to open: it goes into the session at once, and takes nothing back |
 | `Ctrl+F` | finds, also in what is done |
 | `Ctrl+X` | opens [the assistant's own page](#the-assistants-own-page): what it may decide, how work gets done, its sessions, pause or turn off |
 | `Ctrl+P` | opens the open question [in your browser](#answering-in-the-browser), to answer it there |
-| `Esc` | closes what is open, then clears typed text (twice), then goes back to the sessions |
-| `←` with nothing typed where the cursor is | one step back, as `Esc`: closes what is open, then goes back to the sessions. In text it moves the cursor |
+| `Esc` | clears typed text (twice), then closes what is open, then goes back to the sessions |
+| `←` with nothing typed where the cursor is | one step back, as `Esc`: closes what is open, then goes back to the sessions. Held down it goes back one step only, also out of the chat or a session: then the page stays as it was. Each tap is a step; one that could also be the key held down acts a tenth of a second later. A key let go after its first or second repeat counts as taps, and so does a keyboard that repeats slower than about 9 times a second. Three or more very fast taps can count as the key held down. In text it moves the cursor |
 
-An answer goes out after 5 seconds, 10 for what can't be undone; until then, and until the assistant has read it, `Enter` on it opens it again. Its row says that it waits for the assistant and since when,
-and leaves by itself 5 seconds after that has read it. An answer in your own words then stands under *Just now* until it is sorted. A question that ended without
+An answer goes out at once. The next question opens, and the cursor stays on your answer: until the assistant has read it, `Enter` there opens it again to change it. An answer that can't be undone stays as it is.
+Its row says *not read yet* and since when, then that it was read, and leaves by itself 5 seconds later. Was it read before your change got there, the page says so and puts your words into the field. A wish or question that you typed stands in a line over the field until the assistant has sorted it: then it is under *Work*, or is answered under *Since you were here*. A question that ended without
 you keeps its row, with the reason, until you leave the page. A click within 1.5 seconds after a row left does nothing. Leaving the page
-doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. An answer still held then goes at once. While the fleet server can't be reached it is tried again
+doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. While the fleet server can't be reached it is tried again
 every few seconds as long as the view runs. Pictures of a question that waits open [with it in your browser](#answering-in-the-browser), where you can answer it too; those of one that is done open as one page from a private temporary folder. Nothing a session
 wrote runs in either, and neither loads anything from the web.
 
-**What other sessions wait for** stands among the questions: each dialog and each permission prompt of a session on the list's
-project. You answer it there, and the answer goes straight to that session, not to the assistant.
+**What is finished** stands under *Finished: fine to close?*, with since when it is there and where you find it. A row you closed with `1` says *closing…* until the fleet server has it, then *closed just now*, and isn't counted any more. It leaves after 8 seconds, or, while the
+cursor is on it, after a minute: until then, and until you leave the page, `Enter` takes it back, unless the assistant knows already. While the server doesn't answer, the row says so and it is tried again, also after you left the page, as long as the view runs. After `2` the request goes back under *Work* with your words; while you write them its row stays, also when the assistant asks about it meanwhile. For 1.5 seconds after a row left or changed by itself, a number does nothing: it was for what stood there. An opened request has both as lines.
+A step of yours with more after it is a question, *fine to go on?*, and says where to look and what comes then. Where the assistant first has to read what you said last, there is no `1` yet. Closing needs a fleet server that
+[works out the states](#the-state-of-a-request).
+
+**What other sessions wait for** stands among the questions: each dialog, permission prompt and plan of a session on the list's
+project, each question it only wrote in its text, and each *Needs you*. You answer it there, and the answer goes straight to that session, not to the assistant.
 
 - A dialog's questions come one after the other, `question 2 of 3` behind the open one, and go as one reply after the last. `Enter` on one
   you answered goes back to it. In a question that takes several, a number ticks and `Enter` sends what is ticked; `Space`
@@ -3646,18 +3699,30 @@ project. You answer it there, and the answer goes straight to that session, not 
   no number answers it, and what you type on *Deny* goes with it. It goes at once: there is no way back.
 - An answer goes only to the very dialog or prompt you read, once, and into a dialog only if its machine finds the same words there. If the session was
   answered elsewhere first, the row says so and yours is not used.
-- What the page can't show whole, such as an option with a preview, or what the session's machine takes no answer for, says that you
-  can't pick it there: `→` opens the session. What is hidden because it looks like a password or key says so (`•••`).
+- **A question in a session's text** has the question as its title, and under it the end of what the session wrote; *Show all it wrote* opens the rest. It has choices only
+  where the question asks which one and the text plainly lists them, and your own words always.
+- **A *Needs you*** has *Done* and your own words. *Done* goes to the session as a message, and takes the flag away once the session has it. Your own words
+  leave the flag up for the session to take down; the row is gone meanwhile, for 10 minutes at most, and what the session asks back in its text stands there.
+- **A plan** has *Yes, do it like this* and *No, this should be different*, with what. A long plan (over 8 KB) is fetched whole from its
+  machine when you open it. Where that can't be reached, has an older pooltime, or the plan is over 256 KB, only its start is there, and then no yes: that you give in the session.
+- These answers go only after what you read. A machine that can tell refuses one once its session wrote or was told something else; with an older one the view reads the session
+  again right before, and your answer quotes the question. A flag is compared before each try. A refused one was not sent, and the page says so: read the question again, your own words are still in it.
+  If what you answered is over, they are in the field; if they may have arrived, they stand in the row. When nobody knows whether it arrived, the same answer goes again under the same id, and is taken once.
+- A question is read again each time it opens. Does it ask something else by then, no number that you pressed before counts, and what you were writing goes on in your own words.
+- A question in text that its session still waits with a minute after your answer stands there again.
+- **What can't be answered there** still shows what it is about, and says why: pooltime on that machine or on the fleet server is too old, or it has more to it than can be
+  shown, such as an option with a preview. Once it is open, `→` goes into the session. One whose machine went offline stays while the page is open, isn't counted, and is answered once the machine is back.
+- What is hidden because it looks like a password or key says so (`•••`).
 
 **The chat** has a row of pooltime's on top: the project, how many questions wait for you, and the way back, which a click on the row
 is too, if the session takes the mouse. The session gets a window that is one row lower.
 
-**When the assistant proposes to decide more by itself**, or a new rule, that stands apart under the questions with `⇄`, and is counted by itself (`1 change`). It never opens
+**When the assistant proposes to decide more by itself**, or a new rule, that is a question like the others: *May it decide more by itself?* It never opens
 by itself. Opened, it is in a frame: what it does today, what from now on, and why, with answers of yours and what would have happened instead (that last is the assistant's word, as is all after *It says*). A number and `Enter` answer it;
-in a small window a yes counts only once all of it was in view. A yes goes out after 10 seconds. The frame then says what holds and since when, and *Take it back*
+in a small window a yes counts only once all of it was in view. A yes goes out at once. The frame then says what holds and since when, and *Take it back*
 undoes it, until you leave the page.
 
-**When it proposes a script** that tells whether a stage is done, or other stages, that stands there too (`How work gets done: …`). The frame of a script says that it would run by itself, why, what it does,
+**When it proposes a script** that tells whether a stage is done, or other stages, that is a question there too. The frame of a script says that it would run by itself, why, what it does,
 on which machines, and what the [automatic check](#checks) found, or that nothing checked it. Then the script itself: in the frame where it has room, else behind *Read the script*, over the whole window.
 
 - **A yes is to the text you had in view.** Until all of the script was, `1` is grey and says so, and so it is while the check reads it. Lines that seem to delete are red, and the yes counts them.
@@ -3665,8 +3730,8 @@ on which machines, and what the [automatic check](#checks) found, or that nothin
 - **When it changes while you have it open**, nothing moves: `1` turns grey, and *See what is new* leads to the new one. When it changed before your yes got there, the frame says *Not approved*.
 - "*Why*" and "*What it does*" are the words of whoever wrote it, which *Who wrote it* says. Only *Checked* is pooltime's.
 
-**What it decided without you** since you were last there is one line under "Since …", and so is each level that changed, with who changed it. `Enter` on a decision offers to undo
-it, and says first what that takes, or to be asked again. What can't be undone stands openly under the questions for the 24 hours before it is done, with a way to say no.
+**What it decided without you** since you were last there is one line under *Since you were here*. Where it asks you more again, because you undid something or chose otherwise, that stands there too; what you set yourself is on its own page. `Enter` on a decision offers to undo
+it, and says first what that takes, or to be asked again. What can't be undone stands under *Needs you* for the 24 hours before it is done, with a way to say no.
 
 #### The assistant's own page
 
@@ -3685,7 +3750,7 @@ off, as does the line on top. `Esc` or `←` leads back to the list, where you w
 ### Answering in the browser
 
 `Ctrl+P` in `pooltime view` opens a question as a page in your browser: on a session with a question dialog or a board, and on the
-open question of [a list's page](#the-page-of-a-list). There you see its pictures, pick an option or write, paste a screenshot with `Cmd+V` (`Ctrl+V` on
+open question of [a list's page](#the-page-of-a-list), what a session only wrote, its *Needs you* and its plan too. There you see its pictures, pick an option or write, paste a screenshot with `Cmd+V` (`Ctrl+V` on
 Linux) anywhere on the page or drop one, and press **Send** (`Cmd+Enter`). The session that asked gets your words, and your pictures in its folder.
 
 - The answer goes at once, the way one from the terminal does: into the very dialog you saw or nowhere,
@@ -3693,10 +3758,10 @@ Linux) anywhere on the page or drop one, and press **Send** (`Cmd+Enter`). The s
   The page says who has it once they do. While it can't be handed over the page says so, tries again and offers **Take back**; `Enter` on the question on its open list's page does the same. Once it may have arrived it can't be taken back.
 - The page of a list that is open in `pooltime view` shows your answer from the press on; without one the view says who has it once they do. And what you answer there or on the phone shows on the page. It takes no other answer then, except to change one of a list.
 - An answer to a list's question can be changed until the assistant has read it, with **Change it**, and the page says which answer that replaces. One to a session's own question can't: the session goes on with it.
-- An option with words or pictures added goes as words that begin with the option: "Yes, but ..." is never a plain yes.
+- An option with words or pictures added goes as words that begin with the option: "Yes, but ..." is never a plain yes. The yes to a plan goes alone.
 - 8 pictures at most, each up to 10 MB and 40 MB together: PNG, JPEG, GIF or WebP.
 - A question that changed is shown again and needs a new press. One that was answered elsewhere says that it is over; what you wrote stays, to copy.
-- Not on the page: permission prompts, plans, dialogs with previews, and a list's question that can't be undone. The page or the view says so.
+- Not on the page: permission prompts, a plan of which only the start is there, dialogs with previews, and a list's question that can't be undone. The page or the view says so.
 - It needs `pooltime view` open on the computer with the browser: the page can't send once the view ended.
 
 **Only your own press sends.** The page is a file that only your user can read, under `~/.pooltime/fleet` with a name that sessions are denied to read. It holds a
@@ -3851,7 +3916,7 @@ A session can stand at a question that nobody needs answered any more: the work 
 assistant then closes that dialog as no longer needed, with a reason (`list_close_dialog`). The session goes on in the same process, with
 all that runs in it, and reads that nobody answered, that the assistant closed the question and why, and that this is no answer of yours and
 no yes to anything. On the list's page you see what it asked, that the assistant closed it, and why, for up to 30 days: in the
-question's own row, or under "Since …" when you come back later.
+question's own row, or under *Since you were here* when you come back later.
 
 It is refused, and the dialog stays open, when
 
@@ -4337,7 +4402,7 @@ hand:
 
 | Tier | Test | Idle limit |
 |------|------|------------|
-| merged | HEAD is in the remote default branch, or a merged pull request's head commit is exactly HEAD (a squash merge leaves no ancestry; `gh pr list --head <branch> --state merged`, the SHA not the branch name, which may be reused) | `worktree_idle_hours` (24) |
+| merged | HEAD is in the remote default branch, or a merged pull request's head commit is exactly HEAD (a squash merge leaves no ancestry; asked of GitHub with `gh`, the SHA not the branch name, which may be reused) | `worktree_idle_hours` (24) |
 | upstream gone | its branch's upstream was deleted and nothing is unpushed | `worktree_idle_hours` |
 | on a remote | HEAD is on some remote branch, not merged (an open pull request) | `on_remote_days` (30) |
 | subagent | a folder named `agent-<17 hex>` (a Claude Code subagent's), never pushed | `subagent_days` (2) |
@@ -5367,6 +5432,24 @@ pooltime agent credentials adopt --auto off   # stop (what was published stays: 
   the laptop doesn't publish that same value again. A new sign-in there (a different token) is
   published as usual.
 
+### GitHub's hourly limits
+
+All sessions on all machines use one GitHub account, and with it its limits: 5,000 points an hour for GraphQL (`gh pr checks`
+takes two, `gh pr view` and `gh pr list` one or two), 5,000 calls an hour for REST, and 100 event subscriptions at a time.
+pooltime spends little of them:
+
+- **The agents' own lookups** (each session's pull requests, every other minute, and merged branches for the
+  [cleanup](#safe-worktree-auto-clean)) read REST with "only if it changed"; GitHub doesn't count an answer of "not modified".
+- **Waiting for checks:** `pooltime checks <PR URL>` (or `OWNER/REPO@REF`, for a branch, tag or commit) looks every 30 seconds in
+  the same way, and asks `gh pr checks` once something failed or all are done. It prints that answer, and exits with 0 (none failed, or the pull request was merged), 1
+  (one failed, none started within 10 minutes, the pull request was closed, or GitHub gave no answer) or 8 (still running after `--timeout` minutes, 300 by
+  default). The fleet rule tells every session to wait with it.
+- **Event subscriptions:** `gh event listen` leaves its own behind for a day. While 50 or more are taken, the agents delete those
+  of pull requests that are merged or closed, also one that is still listened to, every half hour (not with `[cleanup] gh = false`, nor with the cleanup off).
+
+GitHub answers from two counters per limit, each with its own reset time, and may refuse when one is full. `gh api rate_limit` can
+show the other one: go by the `x-ratelimit-used` header of a real request (`gh api -i …`).
+
 ### MCP servers that sign in (OAuth)
 
 Servers such as linear, slack and sentry sign in with OAuth, and their tokens can't be copied: they
@@ -6278,7 +6361,18 @@ a call to one answers with that pointer.
   `machine`, `model`, `effort` (`low`, `medium`, `high`, `xhigh` or `max`), `automated` and
   `started_by` are optional (the last two: [Automated sessions](#automated-sessions-fleet_tag)), and so is
   `work`, `light` or `build`, for the machine picked ([A light machine](#a-light-machine)).
-  Without `model` or `effort` the session runs on the profile's. `project` is `owner/repo[/subdir]`, as in the session's
+  Without `model` or `effort` the session runs on the profile's. Sessions are told to name both, the
+  smallest that does the job: `haiku` at low effort for merging, watching checks, docs and cleaning
+  up; `sonnet` at medium as the normal case (a fix with a known cause, a small feature with a plan, a
+  release); `opus` at medium for an unknown cause, several parts of the system, lost data or security;
+  `opus` at high only for design and audits; `xhigh` and `max` only when you ask, and what you name is
+  used. On Codex models,
+  Luna stands for `haiku` and Sol for `sonnet` and `opus`. The tool's descriptions of `model` and
+  `effort` say this, and the fleet rule and an assistant's instructions say it in short. The tool's
+  `prompt` says how to write the job: one per session, for somebody who has read nothing, with what
+  the user wants in their words, what is known and what is guessed, when it is done and how that is
+  shown, what is not allowed, and whom to report to and where to wait for a go, but no method the
+  session can choose itself. The better it is described, the smaller the model can be. `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
   sessions (on a remote machine, unless [`start_on`](#where-new-sessions-start) says otherwise), among the machines that accept starts; `machine` may also be `@remote` or `@local`,

@@ -1329,6 +1329,7 @@ impl Work<'_> {
             yes: None,
             areas: BTreeMap::new(),
             rule: None,
+            need: None,
             at: self.past(q.at),
             taken_at: answer.as_ref().map(|a| a.at),
             answer,

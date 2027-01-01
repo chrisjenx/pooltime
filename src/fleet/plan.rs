@@ -4,6 +4,7 @@
 //! Only words that say yes and nothing else approve a plan. Any others go to Claude as what it is to
 //! change, and the session goes on planning.
 
+use pooltime_plugin::WholePlan;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -20,6 +21,8 @@ const REFUSED: &str =
     "The user has not approved this plan: keep planning. In pooltime the user said:\n";
 /// The most of a plan that a view is told, in bytes.
 const MAX_SHOWN: usize = 8 * 1024;
+/// The same for a view that asks for this one plan ([`whole`]).
+const MAX_WHOLE: usize = 256 * 1024;
 
 /// The owner's answer to the plan `dialog`, as the hook beside it is handed it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -76,16 +79,32 @@ pub fn refusal(words: &str) -> String {
 
 /// The plan `text` of the call `id`, as a view is shown it.
 pub fn shown(id: &str, text: &str) -> OpenPlan {
-    let mut text = redact(text.trim());
-    let cut = text.len() > MAX_SHOWN;
-    if cut {
-        text.truncate(text.floor_char_boundary(MAX_SHOWN));
-    }
+    let (text, cut) = start(text, MAX_SHOWN);
     OpenPlan {
         id: id.to_owned(),
         text,
         cut,
     }
+}
+
+/// The same for a view that opened it: all of it, but for one that nobody reads.
+pub fn whole(id: &str, text: &str) -> WholePlan {
+    let (text, cut) = start(text, MAX_WHOLE);
+    WholePlan {
+        id: id.to_owned(),
+        text,
+        cut,
+    }
+}
+
+/// `text`, masked, up to `most` bytes of it, and whether that is only its start.
+fn start(text: &str, most: usize) -> (String, bool) {
+    let mut text = redact(text.trim());
+    let cut = text.len() > most;
+    if cut {
+        text.truncate(text.floor_char_boundary(most));
+    }
+    (text, cut)
 }
 
 #[cfg(test)]
@@ -162,5 +181,13 @@ mod tests {
         assert!(!p.text.contains("FAKE") && !p.cut, "{p:?}");
         let p = shown("p1", &"é".repeat(MAX_SHOWN));
         assert!(p.cut && p.text.len() <= MAX_SHOWN);
+        // The one that was opened is there whole, and masked too.
+        let long = format!(
+            "Use xoxb-FAKE-0000-abcdef\n{}the end",
+            "- a step\n".repeat(2000)
+        );
+        let w = whole("p1", &long);
+        assert!(!w.cut && w.text.ends_with("the end") && !w.text.contains("FAKE"));
+        assert!(whole("p1", &"é".repeat(MAX_WHOLE)).cut);
     }
 }

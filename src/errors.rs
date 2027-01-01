@@ -89,6 +89,26 @@ impl RefreshErrorKind {
     pub fn is_dns(self) -> bool {
         matches!(self, RefreshErrorKind::Network(k) if k.is_dns())
     }
+
+    /// The refresh was refused, and the account is taken out of use for it (`needs_login`, `billing`).
+    pub fn ends_sign_in(self) -> bool {
+        matches!(
+            self,
+            RefreshErrorKind::InvalidGrant
+                | RefreshErrorKind::TokenReused
+                | RefreshErrorKind::AccountOnHold
+        )
+    }
+
+    /// The token endpoint could not be reached or answered with a 5xx: it says nothing about the
+    /// sign-in, and the same refresh may work moments later.
+    pub fn is_passing(self) -> bool {
+        match self {
+            RefreshErrorKind::Network(_) => true,
+            RefreshErrorKind::Server(code) => code >= 500,
+            _ => false,
+        }
+    }
 }
 
 impl FailReason {
@@ -134,13 +154,16 @@ impl FailReason {
     /// Whether failing over to the *other* provider is sensible (INV §5): quota,
     /// surfaced overload, and transport failures yes; `UpstreamRejected` never
     /// (the request itself is bad, the other provider would reject it too). A failed DNS lookup
-    /// is (the other provider is another host).
+    /// and a passing refresh failure are (the other provider is another host).
     pub fn cross_provider_retryable(&self) -> bool {
         self.is_dns()
-            || matches!(
-                self,
-                FailReason::Quota { .. } | FailReason::Overloaded | FailReason::Transport(_)
-            )
+            || match self {
+                FailReason::Quota { .. } | FailReason::Overloaded | FailReason::Transport(_) => {
+                    true
+                }
+                FailReason::Refresh(k) => k.is_passing(),
+                _ => false,
+            }
     }
 }
 
@@ -261,6 +284,31 @@ mod tests {
             FailReason::Refresh(RefreshErrorKind::Network(TransportKind::Dns))
                 .cross_provider_retryable()
         );
+        assert!(FailReason::Refresh(RefreshErrorKind::Server(503)).cross_provider_retryable());
+    }
+
+    #[test]
+    fn only_the_network_and_a_5xx_are_passing_refresh_failures() {
+        use RefreshErrorKind::*;
+        for k in [
+            Network(TransportKind::Dns),
+            Network(TransportKind::IdleTimeout),
+            Server(500),
+            Server(503),
+        ] {
+            assert!(k.is_passing() && !k.ends_sign_in(), "{k:?}");
+        }
+        for k in [
+            InvalidGrant,
+            TokenReused,
+            AccountOnHold,
+            Server(400),
+            Server(403),
+            Other,
+        ] {
+            assert!(!k.is_passing(), "{k:?}");
+            assert_eq!(k.ends_sign_in(), !matches!(k, Server(_) | Other), "{k:?}");
+        }
     }
 
     #[test]

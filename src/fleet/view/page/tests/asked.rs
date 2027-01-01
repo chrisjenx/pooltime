@@ -178,7 +178,7 @@ impl Page_ {
     }
 
     fn held(&mut self) -> Vec<Send> {
-        let t = self.now + HOLD;
+        let t = self.now;
         self.app.answers_due(t, false, false)
     }
 }
@@ -222,7 +222,7 @@ fn a_dialog_is_read_when_it_opens_and_answered_with_what_was_shown() {
     assert!(p.says().starts_with("enter to answer: Green"));
     p.quick(KeyCode::Enter);
     p.has("✓ Which colour for the sale banner?  Green");
-    p.has("goes to sale · enter to change it");
+    p.has("on its way");
     let sent = p.held();
     assert_eq!(sent.len(), 1);
     let r = sent[0].reply.clone().unwrap();
@@ -453,7 +453,11 @@ fn a_dialogs_answer_is_tried_again_as_the_same_one() {
     p.app.set_snapshot(f.clone());
     p.app
         .answer_sent(&first, Err(refused(409, Some("try_again"))), p.now);
-    p.has("waits for mini-1 · enter to change it");
+    p.has("waits for mini-1");
+    assert!(p
+        .says()
+        .starts_with("enter changes your answer, until its session has read it"));
+    p.now += AGAIN;
     let again = p.held().remove(0);
     assert_eq!(again.reply, first.reply);
     let mut lost = again.clone();
@@ -462,6 +466,7 @@ fn a_dialogs_answer_is_tried_again_as_the_same_one() {
     p.has("not confirmed yet, tried again");
     p.key(KeyCode::Enter);
     assert_eq!(p.app.lists.held.len(), 1, "it may be there");
+    p.now += AGAIN;
     let third = p.held().remove(0);
     assert_eq!(
         (third.reply, third.tried),
@@ -497,7 +502,7 @@ fn a_dialog_that_refuses_the_answer_is_left_to_its_session() {
     assert_eq!(p.page().words.field.text, "blue");
     p.ctrl('u');
     p.key(KeyCode::Enter);
-    p.has("You can't pick this one here: → opens its session, pick there.");
+    p.has("You can answer only in the session: nothing takes it from here right now.");
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
     assert!(p.app.lists.held.is_empty());
@@ -515,7 +520,7 @@ fn what_can_not_be_answered_here_says_so() {
         at_dialog(&mut f, "sale", "d1", "Which colour?", 8 * MINUTE);
         let mut p = page_of(f, (104, 52));
         p.read(vec![q]);
-        p.has("You can't pick this one here");
+        p.has("You can answer only in the session: it has more to it than can be shown here.");
         p.key(KeyCode::Char('1'));
         p.key(KeyCode::Enter);
         assert!(p.app.lists.held.is_empty());
@@ -533,7 +538,13 @@ fn what_can_not_be_answered_here_says_so() {
         let mut p = page_of(f, (104, 52));
         // A hook beside another dialog is that one's.
         if i < 3 {
-            p.has("You can't pick this one here");
+            p.has(
+                [
+                    "pooltime on the fleet server is too old",
+                    "pooltime on mini-1 is too old",
+                ][i.min(1)],
+            );
+            p.hasnt("In my own words");
             assert_eq!(p.app.dialog_wanted(p.now), None);
         }
     }
@@ -637,7 +648,8 @@ fn a_prompt_is_allowed_only_by_going_there() {
 ";
     p.has(want);
     assert!(
-        p.says().starts_with("↓ to choose · → opens images"),
+        p.says()
+            .starts_with("↓ to choose · → opens the session images"),
         "{}",
         p.says()
     );
@@ -887,7 +899,7 @@ fn the_reply_fits_what_the_machine_checks() {
 
 // The row over the chat.
 
-fn row_text(chat: &chat::Chat, cols: u16) -> String {
+pub(super) fn row_text(chat: &chat::Chat, cols: u16) -> String {
     let mut p = vt100::Parser::new(2.try_into().unwrap(), cols.try_into().unwrap(), 0);
     p.process(&chat.row(cols));
     let ground = p.screen().cell(0, cols - 1).unwrap().bgcolor();

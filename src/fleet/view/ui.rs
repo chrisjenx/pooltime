@@ -506,8 +506,10 @@ fn waits_for(lead: &str, w: &super::page::Waits, room: usize) -> String {
     };
     let text = |change: &str, changes: &str| {
         let all = [
-            of(w.questions, "question", "questions"),
+            of(w.questions + w.steps, "question", "questions"),
+            of(w.announced, "that can't be undone", "that can't be undone"),
             of(w.changes, change, changes),
+            of(w.close, "to close", "to close"),
             Some(w.first.clone()).filter(|f| !f.is_empty()),
         ];
         let all: Vec<String> = all.into_iter().flatten().collect();
@@ -584,7 +586,13 @@ fn assistant_says(app: &App, s: &FleetSession, room: usize) -> Option<Its> {
                 let text = format!("waits: your Claude plan is used up{until}");
                 Some(Its::rest(text).sign('✻', grey()))
             }
-            _ => app.sessions_say(h).map(Its::rest),
+            // Nothing stands still for what only wants their yes: that is said, and isn't amber.
+            _ => {
+                let close = Some(h.asks.close).filter(|n| *n > 0);
+                let close = close.map(|n| format!("{n} to close"));
+                let all: Vec<String> = close.into_iter().chain(app.sessions_say(h)).collect();
+                (!all.is_empty()).then(|| Its::rest(all.join(" · ")))
+            }
         },
     }
 }
@@ -1208,7 +1216,7 @@ fn help_cells(app: &App) -> Vec<&'static str> {
         _ => "opt+a to mark automated",
     };
     let extra = [
-        (app.profiles().len() > 1, "p to switch profiles"),
+        (app.profiles().len() > 1, "opt+p to switch profiles"),
         (app.can_move(), "ctrl+g to move"),
         (app.can_respawn(), "ctrl+l to respawn"),
         (app.can_automate(), automated),

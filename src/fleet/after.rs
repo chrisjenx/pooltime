@@ -38,25 +38,7 @@ pub fn fits(said: &str, after: &After, answer: &DialogAnswer) -> Result<(), &'st
     let line = after.line.as_str();
     // As the owner saw it, too: what is hidden may only show as such in the whole.
     let masked = redact(said);
-    let once = |text: &str| text.lines().filter(|l| l.trim() == line).count() == 1;
-    if line.trim().is_empty() || !once(said) || !once(&masked) {
-        return Err("the line is not in the message, or not once");
-    }
-    if line.chars().count() > MAX_LINE {
-        return Err("the line is too long");
-    }
-    if line.contains(HIDDEN) || redact(line) != line {
-        return Err("a part of the line is hidden");
-    }
-    if quotes(line) {
-        return Err("the line has a quotation mark");
-    }
-    if line.chars().any(char::is_control) || hides_something(line) {
-        return Err("the line has a character that doesn't show");
-    }
-    if means_more(line) {
-        return Err("the line has something that Claude Code reads as more than words");
-    }
+    quotable(&[said, &masked], line)?;
     if answer.question != line {
         return Err("the answer is for another line");
     }
@@ -77,6 +59,45 @@ pub fn fits(said: &str, after: &After, answer: &DialogAnswer) -> Result<(), &'st
         }
     }
     Ok(())
+}
+
+/// Whether the answer to a message can quote `line` of it, in each of its copies `of`.
+fn quotable(of: &[&str], line: &str) -> Result<(), &'static str> {
+    let once = |text: &&str| text.lines().filter(|l| l.trim() == line).count() == 1;
+    if line.trim().is_empty() || !of.iter().all(once) {
+        return Err("the line is not in the message, or not once");
+    }
+    if line.chars().count() > MAX_LINE {
+        return Err("the line is too long");
+    }
+    if line.contains(HIDDEN) || redact(line) != line {
+        return Err("a part of the line is hidden");
+    }
+    if quotes(line) {
+        return Err("the line has a quotation mark");
+    }
+    if line.chars().any(char::is_control) || hides_something(line) {
+        return Err("the line has a character that doesn't show");
+    }
+    match means_more(line) {
+        true => Err("the line has something that Claude Code reads as more than words"),
+        false => Ok(()),
+    }
+}
+
+/// Whether `line` is a line of `said` that an answer can quote, as far as a view can tell.
+pub fn said_once(said: &str, line: &str) -> bool {
+    quotable(&[said], line).is_ok()
+}
+
+/// Whether `text` can go to a session as an answer: Claude Code reads no more in it than words.
+pub fn sayable(text: &str) -> bool {
+    let command = super::agent::replies::slash_command(text);
+    !text.trim().is_empty()
+        && !command
+        && !means_more(text)
+        && !hides_something(text)
+        && !text.contains(HIDDEN)
 }
 
 /// Whether `text` has a mark that could end the quote around it, or begin one. An apostrophe inside a
@@ -141,7 +162,7 @@ fn choices(text: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 /// What a list item says: `- `, `* `, `+ ` or `• `, or a number or letter with `.` or `)`.
-fn list_item(line: &str) -> Option<&str> {
+pub(super) fn list_item(line: &str) -> Option<&str> {
     let line = line.trim();
     let (mark, rest) = line.split_once(char::is_whitespace)?;
     let counts = |m: &str| {

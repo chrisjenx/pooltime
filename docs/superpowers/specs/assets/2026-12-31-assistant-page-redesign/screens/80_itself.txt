@@ -1,0 +1,24 @@
+shop assistant › its settings and sessions
+
+ ● It is on   on mini-1, since 1 December
+ ▸ Pause it or turn it off…
+ What it may decide by itself ─────────────────────────────────────────────────
+❯  Merging          ●●○ ask about some  merges fixes, once all checks are gre…
+   Releases         ●●○ ask about some  releases fixes, once all checks are g…
+   Visible changes  ●○○ ask me          shows you pictures first, also for a …
+   Starting work    ●○○ ask me          what it finds waits for you
+   Cleaning up      ●●○ ask about some  removes its own finished sessions
+   Spending money   ●○○ ask me          anything beyond your Claude plan
+   Can't be undone  ●○○ ask me          before it deletes data or the like
+   Your rules       2   a newer version of a library is a fix · nothing is …
+ ▸ You said never to suggest  1   raising Cleaning up to “don't ask”
+ How work gets done here ──────────────────────────────────────────────────────
+   planned → building → in review → merged → live → you look
+   building         its session says so
+   in review        its session says so
+   merged           GitHub says the pull request is merged
+   live             a script you approved looks at the shop
+───────────────────────────────────────── ↓ how work gets done · its sessions ──
+❯ a wish, an idea or a question for the assistant
+────────────────────────────────────────────────────────────────────────────────
+  ↑↓ · enter: an area's three levels · tab: chat                    ← esc: back

@@ -73,11 +73,11 @@ enum Is {
 }
 
 /// How `s` is; `asked`: a question on the list is about what it works on.
-fn is(s: &FleetSession, asked: bool) -> Is {
+fn is(read: &data::Read, s: &FleetSession, asked: bool) -> Is {
     if s.offline_since.is_some() {
         return Is::Offline;
     }
-    if data::asks(s) {
+    if data::asks(Some(read), s) {
         return Is::Asks;
     }
     match work_group(&s.info) {
@@ -523,7 +523,17 @@ impl<'a> Builder<'a> {
         match (x.group, x.check.as_deref().and_then(Fact::of)) {
             (Group::Yours, _) => match x.area.filter(|a| l.level(*a) > Level::Ask) {
                 Some(a) => format!("you, or it decides by itself ({})", a.name()),
-                None => "only you".into(),
+                None => {
+                    let all = &l.about.stages;
+                    let at = all.iter().position(|y| y.name == x.name);
+                    let both = |y: &&Stage| {
+                        let one = y.kinds.iter().any(|k| x.kinds.contains(k));
+                        y.kinds.is_empty() || x.kinds.is_empty() || one
+                    };
+                    let later = at.and_then(|i| all[i + 1..].iter().find(both));
+                    let press = if later.is_some() { "go on" } else { "close it" };
+                    format!("only you: “fine, {press}” on the list")
+                }
             },
             (_, Some(Fact::Merged)) => "GitHub says the pull request is merged".into(),
             (_, Some(Fact::Green)) => "GitHub says all checks are green".into(),
@@ -660,7 +670,11 @@ impl<'a> Builder<'a> {
     fn is(&self, s: &FleetSession) -> Is {
         let l = &self.read.whole;
         let asked = |n: u64| l.asked_about(n).iter().any(|(_, q)| q.open());
-        is(s, data::works_on(self.read, s).is_some_and(asked))
+        is(
+            self.read,
+            s,
+            data::works_on(self.read, s).is_some_and(asked),
+        )
     }
 
     /// The first of its sessions, as they stand there.

@@ -27,7 +27,7 @@ use serde_json::json;
 use sha2::Digest;
 use tokio::sync::watch;
 
-pub use question::Of;
+pub use question::{visible, Of};
 use question::{Given, Loaded, Picture, Read, To, Way};
 
 use super::client::Client;

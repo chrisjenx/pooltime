@@ -181,7 +181,7 @@ fn a_yes_goes_with_the_page_as_it_came() {
     l["setup"] = json!({"state": "approved", "waits": "mini-1 is offline"});
     l["rev"] = json!(6);
     p.come(&l);
-    p.has("shop assistant");
+    p.has("2 to answer");
     p.has("? Which line for the empty cart?");
     p.has("The assistant hasn't started yet: mini-1 is offline.");
     p.hasnt("Approve and start");
@@ -419,7 +419,10 @@ fn left_leaves_the_page_but_not_what_is_typed() {
     p.quick(KeyCode::Left);
     assert!(p.app.on_page() && p.page().setup.open.is_none());
     next(&mut p, json!({"state": "reading", "started_at": NOW}));
+    // Held down it is the same press still.
     p.quick(KeyCode::Left);
+    assert!(p.app.on_page());
+    p.key(KeyCode::Left);
     assert!(!p.app.on_page());
 }
 

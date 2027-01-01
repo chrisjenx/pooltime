@@ -141,6 +141,11 @@ enum Msg {
         dialog: String,
         got: Result<Box<pooltime_plugin::Peek>, String>,
     },
+    /// What a session wrote that waits without a dialog, or why that couldn't be read.
+    NeedRead {
+        key: page::Key,
+        got: Result<Box<pooltime_plugin::Peek>, String>,
+    },
     /// What came of words for an assistant.
     ListSaid {
         list: String,
@@ -149,6 +154,11 @@ enum Msg {
     },
     /// What came of something else done on a list's page; none: it went well.
     ListTold(Option<String>),
+    /// A request was said to be fine, or that no more.
+    ListPressed {
+        ask: page::PressAsk,
+        got: anyhow::Result<u64>,
+    },
     /// What they set was not taken; `area`: whose level it was.
     ListNotSet { area: Option<Area>, why: String },
     /// What came of the owner's word to the page of a set-up.
@@ -160,7 +170,7 @@ enum Msg {
     /// What came of something on the way to an assistant.
     Start(start::Came),
     /// From a question's page in the browser.
-    Web(ask_page::Tell),
+    Web(Box<ask_page::Tell>),
     /// The answer to the start `client_ref`: the new session, none when it did not start.
     Started {
         client_ref: String,
@@ -330,7 +340,7 @@ pub async fn run(
         let tx = std::sync::Mutex::new(tx.clone());
         let tell = move |what| {
             let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = tx.send(Msg::Web(what));
+            let _ = tx.send(Msg::Web(Box::new(what)));
         };
         ask_page::Pages::new(client.clone(), links, listed, fleet_dir.to_path_buf(), tell)
     });
@@ -645,9 +655,13 @@ fn ui_turns(
                 io::stdout().write_all(relay::SYNC_BEGIN)?;
                 execute!(io::stdout(), Clear(ClearType::All))?;
             }
-            let size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
+            let mut size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
+            if app.land(now) {
+                size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
+            }
             paint_links(&hit.links)?;
             app.reading.drawn(&hit.news, Instant::now());
+            app.page_shown(Instant::now());
             if first {
                 io::stdout().write_all(relay::SYNC_END)?;
                 io::stdout().flush()?;
@@ -661,7 +675,8 @@ fn ui_turns(
         let mut wait = if app.has_linked() {
             Duration::ZERO
         } else {
-            FRAME
+            let left = app.left_waits(Instant::now());
+            left.map_or(FRAME, |left| left.min(FRAME))
         };
         // Whether an event since the frame may have moved what is on screen.
         let mut moved = false;
@@ -682,6 +697,9 @@ fn ui_turns(
         }
         app.begun.tell(app.answers_begun(), client, rt);
         let now = Instant::now();
+        if action == Action::None {
+            app.left_due(now);
+        }
         // Before `drain`, which then takes in all that they had to say.
         let idle = rt.idle();
         if drain(app, places, rx, now) | std::mem::take(&mut spent) {
@@ -733,6 +751,15 @@ fn ui_turns(
                     dialog,
                     got,
                 });
+            });
+        }
+
+        if let Some(key) = app.need_wanted(now) {
+            let (c, tx) = (client.clone(), tx.clone());
+            rt.spawn(async move {
+                let got = c.peek_shown(key.session().unwrap_or_default()).await;
+                let got = got.map(Box::new).map_err(|e| route::in_words(&e));
+                let _ = tx.send(Msg::NeedRead { key, got });
             });
         }
 
@@ -943,13 +970,15 @@ fn ui_turns(
                 text,
                 send_id,
                 about,
+                missing,
             }) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 answers.push(rt.spawn(async move {
-                    let got = c.list_say(&list, &text, &send_id, about).await;
+                    let got = c.list_say(&list, &text, &send_id, about, missing).await;
                     let _ = tx.send(Msg::ListSaid { list, send_id, got });
                 }));
             }
+            Action::Page(page::Do::Press(ask)) => answers.push(send_press(rt, client, tx, ask)),
             Action::Page(page::Do::Drop { list, request }) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 answers.push(rt.spawn(async move {
@@ -1040,6 +1069,10 @@ fn ui_turns(
             answers.push(send_dismissal(rt, client, tx, s));
         }
         app.answers_leave(now);
+        app.fine_leaves(now);
+        for ask in app.presses_due(now) {
+            answers.push(send_press(rt, client, tx, ask));
+        }
         for s in app.answers_due(now, attach.is_some(), false) {
             answers.push(send_answer(rt, client, tx, s));
         }
@@ -1170,6 +1203,21 @@ fn send_dismissal(
     })
 }
 
+/// What they said of a finished request; what comes of it is a [`Msg::ListPressed`].
+fn send_press(
+    rt: &Tasks,
+    client: &Client,
+    tx: &Sender<Msg>,
+    ask: page::PressAsk,
+) -> tokio::task::JoinHandle<()> {
+    let (c, tx) = (client.clone(), tx.clone());
+    rt.spawn(async move {
+        let (list, what, body) = ask.call();
+        let got = c.list_change(list, &what, body).await;
+        let _ = tx.send(Msg::ListPressed { ask, got });
+    })
+}
+
 /// Hand an answer over once it was held for its time; what comes of it is a [`Msg::ListAnswered`].
 fn send_answer(
     rt: &Tasks,
@@ -1204,7 +1252,7 @@ fn send_answer(
                     (got, again)
                 }
                 Some(reply) => {
-                    let got = c.answer_dialog(reply, s.tried.map(|t| t.elapsed())).await;
+                    let got = c.answer_session(reply, s.tried.map(|t| t.elapsed())).await;
                     let maybe = got.as_ref().err().and_then(page::tried_again);
                     if maybe == Some(true) {
                         s.tried.get_or_insert(asked);
@@ -1554,19 +1602,23 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
                 dialog,
                 got,
             } => app.dialog_read(&session, &dialog, got.map(|p| *p), now),
+            Msg::NeedRead { key, got } => app.need_read(&key, got.map(|p| *p), now),
             Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got, now),
             Msg::ListTold(why) => app.page_told(why, now),
+            Msg::ListPressed { ask, got } => app.pressed(&ask, got, now),
             Msg::ListNotSet { area, why } => app.not_set(area, why, now),
             Msg::SetupTold { list, ask, got } => app.setup_told(&list, &ask, got, now),
             Msg::Start(came) => app.start_came(came, now),
-            Msg::Web(ask_page::Tell::Trouble(text)) => app.set_status(text, true, now),
-            Msg::Web(ask_page::Tell::Goes(a)) => app.web_goes(a),
-            Msg::Web(ask_page::Tell::Waits { id, back }) => app.web_waits(&id, back),
-            Msg::Web(ask_page::Tell::Again { id }) => app.web_again(&id),
-            Msg::Web(ask_page::Tell::Back(a)) => app.web_back(&a),
-            Msg::Web(ask_page::Tell::Arrived { who, answer, rev }) => {
-                app.web_arrived(&who, answer, rev, now);
-            }
+            Msg::Web(what) => match *what {
+                ask_page::Tell::Trouble(text) => app.set_status(text, true, now),
+                ask_page::Tell::Goes(a) => app.web_goes(a),
+                ask_page::Tell::Waits { id, back } => app.web_waits(&id, back),
+                ask_page::Tell::Again { id } => app.web_again(&id),
+                ask_page::Tell::Back(a) => app.web_back(&a),
+                ask_page::Tell::Arrived { who, answer, rev } => {
+                    app.web_arrived(&who, answer, rev, now);
+                }
+            },
             Msg::Started {
                 client_ref,
                 text,

@@ -1399,6 +1399,9 @@ struct PinOrderRequest {
 struct PeekRequest {
     #[serde(default)]
     tools: Option<u32>,
+    /// Also what the session showed, and what goes with its last message.
+    #[serde(default)]
+    shown: bool,
 }
 
 #[derive(Deserialize)]
@@ -1722,7 +1725,7 @@ async fn session_action(
             Command::Peek {
                 session_id: session_id.clone(),
                 tools: req.tools.map(|t| t.min(50)),
-                shown: false,
+                shown: req.shown,
             }
         }
         "model" => {

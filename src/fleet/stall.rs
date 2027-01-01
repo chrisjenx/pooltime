@@ -306,7 +306,7 @@ fn asks_to_pick(asks: &str) -> Option<Vec<String>> {
 }
 
 /// All that a message asks the owner, with what it closes on, and where each stands in it.
-fn all_asks(message: &str) -> Vec<(String, Range<usize>)> {
+pub(super) fn all_asks(message: &str) -> Vec<(String, Range<usize>)> {
     let asks = owner_asks(message).into_iter();
     let mut asks: Vec<_> = asks.map(|q| (q.to_owned(), span_in(message, q))).collect();
     if let (Some(c), Some(at)) = (closing_ask(message), closing_span(message)) {
