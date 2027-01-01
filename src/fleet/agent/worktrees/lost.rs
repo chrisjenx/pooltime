@@ -51,7 +51,7 @@ pub(super) fn find(repo: &str, repo_path: &Path, entries: &[Entry]) -> Vec<Workt
     rd.flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.path())
-        .filter(|p| !known(p) && git_leads_nowhere(p))
+        .filter(|p| !known(p) && (git_leads_nowhere(p) || replaced(p)))
         .map(|path| {
             let (touched, holds) = look(&path, repo_path);
             Worktree {
@@ -88,11 +88,60 @@ pub(super) fn find(repo: &str, repo_path: &Path, entries: &[Entry]) -> Vec<Workt
         .collect()
 }
 
+/// There is nothing at `p`.
+pub(super) fn gone(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Git's folder for the worktree at `dir`, which its `.git` file names.
+fn record(dir: &Path) -> Option<PathBuf> {
+    let file = dir.join(".git");
+    let plain = std::fs::symlink_metadata(&file).ok()?.is_file();
+    let text = plain.then(|| std::fs::read_to_string(&file).ok())??;
+    let to = text.strip_prefix("gitdir:")?.trim();
+    dir.join(to).canonicalize().ok()
+}
+
+/// Where the worktree is whose folder in git is `record`.
+fn place(record: &Path) -> Option<PathBuf> {
+    let file = std::fs::read_to_string(record.join("gitdir")).ok()?;
+    let file = record.join(file.trim_end_matches(['\n', '\r']));
+    file.ends_with(".git")
+        .then(|| file.parent().map(Path::to_path_buf))?
+}
+
+/// The same path; there needn't be anything.
+fn same(a: &Path, b: &Path) -> bool {
+    let real = |p: &Path| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?));
+    a == b || real(a).is_some_and(|a| Some(a) == real(b))
+}
+
+/// Another worktree has the folder in git that `dir` names: made where this one was, or copied.
+pub(super) fn replaced(dir: &Path) -> bool {
+    let Some(record) = record(dir) else {
+        return false;
+    };
+    place(&record).is_some_and(|p| !same(&p, dir) && self::record(&p) == Some(record))
+}
+
+/// The `.git` of the worktree at `dir`, or put aside there, is the one that the checkout at `repo` made
+/// for it. Git itself takes any other for it too, and then says what is so in that repository.
+pub(super) fn is_its_own(dir: &Path, repo: &Path) -> bool {
+    let Some(record) = record(dir) else {
+        return false;
+    };
+    let all = git_out(repo, &["rev-parse", "--git-common-dir"])
+        .map(|d| repo.join(d.trim_end_matches('\n')).join("worktrees"))
+        .and_then(|d| d.canonicalize().ok());
+    let here = |p: PathBuf| same(&p, dir) || aside::place_of(dir).is_some_and(|d| same(&p, &d));
+    all.is_some()
+        && record.parent() == all.as_deref()
+        && place(&record).is_some_and(here)
+        && !replaced(dir)
+}
+
 /// `dir` has no `.git`, or one that names a folder which is gone.
 pub(super) fn git_leads_nowhere(dir: &Path) -> bool {
-    let gone = |p: &Path| {
-        std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    };
     let dot_git = dir.join(".git");
     if gone(&dot_git) {
         return true;

@@ -4387,7 +4387,8 @@ Whatever the tier, a worktree is removed only when all of these hold:
   machine's own setup (`.env*`, `CLAUDE.local.md`, `.claude/settings.local.json`,
   `local.properties`) at any depth, and no git-ignored folder that holds a repo (a bare one too) or worktree of its
   own. What tools make again doesn't count: a `local.properties` that names only SDK folders,
-  `.env.example` and the like, such files inside `node_modules`, and clones whose remotes, on other
+  `.env.example` and the like, such files inside `node_modules`, a copy that a build packed of one
+  further up in the same worktree (that one counts by itself), and clones whose remotes, on other
   machines, have all there is in them (no change, stash or commit of their own), nor the checkouts and copies of
   Swift's package manager. Nor does a setup file that the main checkout has too, byte for byte, at the
   same place. The search
@@ -4403,9 +4404,11 @@ Whatever the tier, a worktree is removed only when all of these hold:
   then), and no file in it is marked `skip-worktree` or `assume-unchanged`, whose changes git doesn't show;
 - it holds no checked-out submodule and no file in the folder of one that isn't checked out, and no folder with tracked files has
   a repo of its own in it (`git status` of the worktree shows neither);
-- every file in it is one that git knows: tracked, ignored or listed as untracked;
+- every file in it is one that git knows: tracked, ignored or listed as untracked (sockets and named pipes aside);
+- git keeps a history of what was checked out in it (`core.logAllRefUpdates` isn't off);
 - it has no refs of its own (`refs/worktree/…`, which git deletes with it);
-- it has a `.git` of its own, and no other worktree inside it (a worktree made from inside another
+- it has a `.git` of its own, which is the one that the project's repo made for it (not another repo's, as after
+  `rm .git && git init`: git would answer for that one), and no other worktree inside it (a worktree made from inside another
   goes first);
 - nothing uses it (fail closed: a check that fails or can't be shown to work counts as "in use"):
   no process of this user has its working directory inside it (the process list must show the
@@ -4427,7 +4430,8 @@ removal. Then the agent puts it aside: it renames the folder, in one step, to
 whether it still holds nothing of its own and whether the same commit and branch are checked out. If not, the folder goes back, with
 git's own files and its idle time as they were. Should something else be in its place by then, it stays aside, `git worktree list` shows it
 there, nobody removes it, it is reported as an abandoned worktree, and it goes back once its place is free. When the agent ends in
-between, the next look at the project's worktrees puts it back.
+between, the next look at the project's worktrees puts it back. Should somebody let git forget it while it is aside and make a new worktree in
+its place, the new one is left alone, and the one aside counts as a folder git no longer knows (below).
 
 Removal deletes the folder, its build output with it, and git's record of it (`git worktree remove`), then `git branch -d` for its branch unless that is the default branch (git refuses it for
 unmerged work, so that branch stays too, and so does one whose log names commits nothing else has,
@@ -4440,7 +4444,8 @@ after `stale_days` when a session has it or that can't be told, when nothing use
 but files in `build`, `target`, `.build`, `.gradle`, `.kotlin`, `DerivedData`, `node_modules` or `__pycache__`
 folders, or an IDE's `.idea/*.xml` and `*.iml`, when git's ignore rules in the main checkout (your own for every repo too) cover every one of them and none is a
 `.env` or the like. One with any other file in it stays whole, and is reported as an abandoned worktree (below). One that
-is itself a git repository, or a worktree of another, is left alone, and so is a `.claude/worktrees` that is
+is itself a git repository, or a worktree of another, is left alone (but one whose `.git` names a
+worktree that is somewhere else counts as unknown), and so is a `.claude/worktrees` that is
 a link.
 
 **When a session is done with it.** The agent also removes a session's worktree at once, without

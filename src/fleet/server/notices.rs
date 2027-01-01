@@ -264,7 +264,8 @@ fn about_worktrees(repo: &str, left: &[Left], now_ms: u64) -> String {
          anything private. Remove a worktree (`git worktree remove`, without --force) only once all \
          of it is on the remote, nothing runs in it and no other session took it over. A clean `git \
          status` is not enough, as git deletes these without a word: ignored files such as a `.env`; \
-         a repo inside any of its folders; files in the folder of a submodule that isn't checked out, \
+         a repo in it, be it at its top in place of its own `.git` file, or a repo inside any of its \
+         folders; files that git lists nowhere, as in a broken repo; files in the folder of a submodule that isn't checked out, \
          which `git status` doesn't show; commits on a detached HEAD, or that only a ref in \
          `refs/worktree` has; edits it was told to overlook (`git ls-files -v` marks those \
          files `S` or in lower case); and a paused rebase, merge or bisect with the changes it set \

@@ -453,10 +453,13 @@ pub fn discover(repo: &str, repo_path: &Path) -> anyhow::Result<Vec<Worktree>> {
     }
     let lost = lost::find(repo, repo_path, &entries);
     let mut out = inspect_all(repo, repo_path, entries, None);
-    // Nobody looks for it there: it stays until it can go back, or somebody has looked.
+    let now = SystemTime::now();
     for w in &mut out {
         if aside::place_of(&w.path).is_some() {
+            // Nobody looks for it there: it stays until it can go back, or somebody has looked.
             w.hidden_work = Some(ASIDE);
+        } else if quiet(w, now) && holds(w).is_empty() && unaccounted(&w.path) {
+            w.hidden_work = Some(UNACCOUNTED);
         }
     }
     out.extend(lost);
@@ -550,14 +553,18 @@ fn inspect(
         )
         .map(|s| !s.trim().is_empty()),
     };
+    let has_git = std::fs::symlink_metadata(wt.join(".git")).is_ok();
     Worktree {
         ignored_local,
-        hidden_work: hidden_work(wt),
+        hidden_work: match has_git && !lost::is_its_own(wt, repo_path) {
+            true => Some(OTHER_GIT),
+            false => hidden_work(wt).or_else(|| no_history(wt)),
+        },
         by_hand: false,
         lost: None,
         claimed: true,
         by: By::Session,
-        has_git: std::fs::symlink_metadata(wt.join(".git")).is_ok(),
+        has_git,
         has_upstream,
         head: e.head.clone(),
         lock_reason: e.lock_reason.clone(),
@@ -623,6 +630,7 @@ fn is_own_file(wt: &Path, main: &Path, path: &Path) -> bool {
     is_local_file(&path.to_string_lossy())
         && !only_sdk_paths(path)
         && !leftover::copy_of_main(wt, main, path)
+        && !leftover::copy_of_outer(wt, path)
 }
 
 /// Keep reasons for work `git status` doesn't show.
@@ -636,6 +644,9 @@ pub const SUBMODULE: &str = "holds a submodule's checkout";
 pub const SUBMODULE_FILES: &str = "holds files in the folder of a submodule";
 pub const UNACCOUNTED: &str = "holds files that git says nothing of";
 pub const INNER_REPO: &str = "holds another repo in a folder with tracked files";
+/// All that git says of such a one is about that repository.
+pub const OTHER_GIT: &str = "its .git is another repo's";
+pub const NO_HISTORY: &str = "git keeps no history of what was checked out in it";
 pub const OWN_REFS: &str = "has refs that go with it (refs/worktree)";
 pub const ASIDE: &str = "a cleanup put it aside, and its place was taken";
 pub const HIDDEN_UNKNOWN: &str = "whether git hides changes in it is unknown";
@@ -706,6 +717,13 @@ fn hidden_work(wt: &Path) -> Option<&'static str> {
         .then_some(OVERLOOKED)
 }
 
+/// With `core.logAllRefUpdates` off, commits made on a detached HEAD and left have no name, and nobody
+/// can say whether there are any. (`git log -g` would take the branch's log for it.)
+fn no_history(wt: &Path) -> Option<&'static str> {
+    let has = git_out(wt, &["reflog", "exists", "HEAD"]).is_some();
+    (!has).then_some(NO_HISTORY)
+}
+
 /// `dir` has anything in it but folders, or that can't be told.
 fn holds_files(dir: &Path) -> bool {
     let Ok(mut rd) = std::fs::read_dir(dir) else {
@@ -720,7 +738,7 @@ fn holds_files(dir: &Path) -> bool {
 /// can't be told: whatever git overlooks, removal would delete unseen. Blocking: reads every folder but
 /// the ignored ones, which [`ignored_dirs_hold_local`] does.
 pub fn unaccounted(wt: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let args = [
         "--porcelain",
         "-z",
@@ -769,6 +787,8 @@ pub fn unaccounted(wt: &Path) -> bool {
             }
             match kind.is_dir() {
                 true => todo.push(path),
+                // Git never lists them, and they hold nothing.
+                false if kind.is_socket() || kind.is_fifo() => {}
                 false if rel.is_some_and(|r| names.contains(r)) => {}
                 false => unknown.push(path),
             }
@@ -1166,11 +1186,7 @@ const ABANDONED_AFTER: Duration = Duration::from_secs(86_400);
 /// has to look. Empty when it isn't abandoned (used, locked by anything but a move that left it,
 /// touched in the last day, or one that goes by its idle limit).
 pub fn abandoned(wt: &Worktree, in_use: bool, now: SystemTime) -> Vec<String> {
-    let quiet = wt.touched.is_some()
-        && wt
-            .changed()
-            .is_some_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) >= ABANDONED_AFTER);
-    let left = !wt.claimed && !in_use && quiet;
+    let left = !wt.claimed && !in_use && quiet(wt, now);
     if let Some(holds) = wt.lost {
         let look = left && holds == Lost::Files;
         return look.then(|| LOST.to_owned()).into_iter().collect();
@@ -1180,7 +1196,17 @@ pub fn abandoned(wt: &Worktree, in_use: bool, now: SystemTime) -> Vec<String> {
     if !left || wt.by_hand || !wt.has_git || locked {
         return Vec::new();
     }
-    // Without its idle time, what is left are the reasons that don't pass by waiting.
+    holds(wt)
+}
+
+/// Nothing in it changed in the last day.
+fn quiet(wt: &Worktree, now: SystemTime) -> bool {
+    let old = |t| now.duration_since(t).unwrap_or(Duration::ZERO) >= ABANDONED_AFTER;
+    wt.touched.is_some() && wt.changed().is_some_and(old)
+}
+
+/// The reasons to keep it that are in it: not those that pass by waiting, nor who uses it.
+fn holds(wt: &Worktree) -> Vec<String> {
     keep_reasons(wt, false, Some(Duration::MAX), &Limits::all(Duration::ZERO))
 }
 
@@ -1385,13 +1411,7 @@ fn remove_aside(
     }
     now.merged_pr = wt.merged_pr;
     now.path = wt.path.clone();
-    // Without its idle time and who has it, what is left are the reasons in it.
-    let keep = keep_reasons(
-        &now,
-        false,
-        Some(Duration::MAX),
-        &Limits::all(Duration::ZERO),
-    );
+    let keep = holds(&now);
     if !keep.is_empty() {
         bail!("kept after a last check: {}", keep.join(", "));
     }
@@ -1406,12 +1426,14 @@ fn remove_aside(
         bail!("kept after a last check: {UNACCOUNTED}");
     }
     let deleted = std::fs::remove_dir_all(aside);
-    // With its folder gone git only forgets it. It refuses when there is another one in its place.
     let path = wt.path.to_string_lossy();
-    let out = git(&wt.repo_path, &["worktree", "remove", &path]).context("run git")?;
-    if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr);
-        tracing::warn!("git worktree remove {path}: {}", why.trim());
+    // With its folder gone git only forgets it. What somebody made in its place meanwhile is theirs.
+    if lost::gone(&wt.path) {
+        let out = git(&wt.repo_path, &["worktree", "remove", &path]).context("run git")?;
+        if !out.status.success() {
+            let why = String::from_utf8_lossy(&out.stderr);
+            tracing::warn!("git worktree remove {path}: {}", why.trim());
+        }
     }
     deleted.with_context(|| format!("delete {path}"))
 }

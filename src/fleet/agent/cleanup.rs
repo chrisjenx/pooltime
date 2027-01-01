@@ -2554,15 +2554,17 @@ mod tests {
     /// Backdate everything the idle clock reads.
     fn age(wt: &Path, by: Duration) {
         let t = filetime::FileTime::from_system_time(SystemTime::now() - by);
-        let gitdir = std::fs::read_to_string(wt.join(".git")).unwrap();
-        let gitdir = wt.join(gitdir.trim().strip_prefix("gitdir:").unwrap().trim());
-        for p in [
-            wt.to_path_buf(),
-            wt.join(".git"),
-            gitdir.join("HEAD"),
-            gitdir.join("logs/HEAD"),
-        ] {
+        let gitdir = match std::fs::read_to_string(wt.join(".git")) {
+            Ok(to) => wt.join(to.trim().strip_prefix("gitdir:").unwrap().trim()),
+            // A repository of its own.
+            Err(_) => wt.join(".git"),
+        };
+        for p in [wt.to_path_buf(), wt.join(".git"), gitdir.join("HEAD")] {
             filetime::set_file_times(&p, t, t).unwrap();
+        }
+        let log = gitdir.join("logs/HEAD");
+        if log.exists() {
+            filetime::set_file_times(&log, t, t).unwrap();
         }
     }
 
@@ -4068,8 +4070,35 @@ mod tests {
             sh_git(&dir, &["commit", "-qm", "moved"]);
         }
         type Do = fn(&Path);
-        let cases: [(&'static str, Do); 9] = [
+        let cases: [(&'static str, Do); 12] = [
             ("in-tracked", |p| repo_in(p.join("a/b"))),
+            // Git takes the folder for the worktree all the same, and answers for that repository.
+            ("at-the-top", |p| {
+                std::fs::remove_file(p.join(".git")).unwrap();
+                repo_in(p.to_path_buf());
+            }),
+            ("a-clones-git-folder", |p| {
+                let (app, to) = (p.ancestors().nth(3).unwrap(), p.join("../../../../clone"));
+                let remote = app.parent().unwrap().join("remote.git");
+                let to = to.to_str().unwrap();
+                sh_git(app, &["clone", "-q", remote.to_str().unwrap(), to]);
+                sh_git(Path::new(to), &["checkout", "-q", "-b", "side"]);
+                commit(Path::new(to), "only-here");
+                sh_git(Path::new(to), &["checkout", "-q", "main"]);
+                std::fs::remove_file(p.join(".git")).unwrap();
+                std::fs::rename(Path::new(to).join(".git"), p.join(".git")).unwrap();
+                sh_git(p, &["reset", "-q", "--hard"]);
+                sh_git(p, &["clean", "-fdq"]);
+            }),
+            ("a-worktree-of-another", |p| {
+                let other = p.ancestors().nth(4).unwrap().join("other");
+                std::fs::create_dir(&other).unwrap();
+                repo_in(other.clone());
+                std::fs::remove_dir_all(p).unwrap();
+                let to = p.to_str().unwrap();
+                sh_git(&other, &["worktree", "add", "-q", "--detach", to]);
+                commit(p, "detached");
+            }),
             ("above-tracked", |p| repo_in(p.join("a"))),
             ("git-folder-elsewhere", |p| {
                 let to = p.ancestors().nth(4).unwrap().join("elsewhere.git");
@@ -4110,8 +4139,9 @@ mod tests {
             put(p);
         }
         let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
-        for (name, _) in &cases {
-            assert!(f.wt[name].is_dir(), "{name} was removed");
+        let gone: Vec<_> = names.iter().filter(|n| !f.wt[*n].is_dir()).collect();
+        assert!(gone.is_empty(), "removed: {gone:?}");
+        for name in names {
             assert!(!by_name(&f, &pass, name).keep.is_empty(), "{name}");
         }
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
@@ -4179,8 +4209,14 @@ mod tests {
     #[test]
     fn what_happens_right_before_the_removal_keeps_a_worktree() {
         type Do = fn(&Path);
-        let cases: [(&str, Do); 10] = [
+        let cases: [(&str, Do); 11] = [
             ("a commit on a branch", |p| commit(p, "late")),
+            ("another repository in its place", |p| {
+                std::fs::remove_file(p.join(".git")).unwrap();
+                sh_git(p, &["init", "-q"]);
+                sh_git(p, &["add", "."]);
+                sh_git(p, &["commit", "-qm", "only here"]);
+            }),
             ("a commit on a detached HEAD", |p| {
                 sh_git(p, &["checkout", "-q", "--detach"]);
                 commit(p, "late");
@@ -4394,6 +4430,128 @@ mod tests {
         }
     }
 
+    /// While the worktree was aside somebody let git forget it, and made another one in its place, which
+    /// git keeps under the same name.
+    #[test]
+    fn a_new_worktree_in_the_place_of_one_put_aside_is_no_part_of_it() {
+        for (name, killed) in [("removed", false), ("killed", true)] {
+            let f = unlisted(&["w"]);
+            let wt = &f.wt["w"];
+            let (folder, to) = (wt.parent().unwrap(), wt.to_str().unwrap());
+            let again = || {
+                sh_git(&f.repo, &["worktree", "prune"]);
+                sh_git(&f.repo, &["worktree", "add", "-q", to, "w"]);
+                std::fs::create_dir(wt.join("build")).unwrap();
+                std::fs::write(wt.join("build/notes"), "x").unwrap();
+                Default::default()
+            };
+            if killed {
+                let aside = format!("{to}.removing-{}-0a1b2c", ended());
+                std::fs::rename(wt, aside).unwrap();
+                again();
+                pass_as_is(&f, &CleanupConfig::default(), &Has(&[]));
+            } else {
+                let late = Late::new(3, &again);
+                unlisted_pass(&f, &CleanupConfig::default(), &late);
+                assert_eq!(late.looks.get(), 3, "while it was aside");
+            }
+            assert!(wt.join("build/notes").is_file(), "{name}");
+            let all = git_says(&f.repo, &["worktree", "list", "--porcelain"]);
+            let line = format!("worktree {to}");
+            assert!(all.lines().any(|l| l == line), "{name}: {all}");
+            // The first one is no worktree any more, but somebody hears of it.
+            let wts = scan_more(&[("app".into(), f.repo.clone())]);
+            let other = wts.iter().find(|w| w.path != *wt).expect("it is seen");
+            assert!(other.path.starts_with(folder) && other.path.join("w").is_file());
+            assert_eq!(other.lost, Some(worktrees::Lost::Files), "{name}");
+        }
+    }
+
+    /// The agent was killed while the worktree was aside, and somebody had locked it there.
+    #[test]
+    fn a_locked_worktree_left_aside_comes_back() {
+        let f = unlisted(&["w"]);
+        let wt = &f.wt["w"];
+        let to = wt.to_str().unwrap();
+        sh_git(&f.repo, &["worktree", "lock", to]);
+        std::fs::rename(wt, format!("{to}.removing-{}-0a1b2c", ended())).unwrap();
+        pass_as_is(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(wt.join("w").is_file());
+        in_its_place(&f, wt);
+    }
+
+    /// Git can write the paths between a worktree and its folder in git relative, or by way of a link.
+    #[test]
+    fn a_worktree_git_names_in_another_way_goes_too() {
+        let f = unlisted(&[]);
+        let link = f.repo.parent().unwrap().join("link");
+        std::os::unix::fs::symlink(&f.repo, &link).unwrap();
+        let mut paths = Vec::new();
+        for (name, by, relative) in [("rel", &f.repo, "true"), ("linked", &link, "false")] {
+            let p = by.join(".claude/worktrees").join(name);
+            // An older git knows only the other way.
+            let how = format!("worktree.useRelativePaths={relative}");
+            let to = p.to_str().unwrap();
+            sh_git(by, &["-c", &how, "worktree", "add", "-q", "-b", name, to]);
+            commit(&p, name);
+            f.lands_over(name);
+            age(&p, 400 * DAY);
+            paths.push(p);
+        }
+        let pass = pass_as_is(&f, &CleanupConfig::default(), &Has(&[]));
+        let keep: Vec<_> = pass.worktrees.iter().map(|v| &v.keep).collect();
+        assert!(paths.iter().all(|p| !p.exists()), "{keep:?}");
+        let all = git_says(&f.repo, &["worktree", "list", "--porcelain"]);
+        assert_eq!(all.matches("worktree ").count(), 1, "{all}");
+    }
+
+    /// Git says nothing of them, and nothing is in them.
+    #[test]
+    fn a_socket_keeps_no_worktree() {
+        // Not in the worktree's own path, which can be too long for one.
+        let short = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = short.path().join("s");
+        let _open = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let f = unlisted(&["w"]);
+        let wt = &f.wt["w"];
+        std::fs::rename(&socket, wt.join("o.sock")).unwrap();
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(!wt.exists(), "{:?}", by_name(&f, &pass, "w").keep);
+    }
+
+    /// A file git says nothing of keeps its worktree: somebody hears of it, as of any other work.
+    #[test]
+    fn a_worktree_with_files_git_says_nothing_of_is_reported() {
+        let f = unlisted(&["w"]);
+        let wt = &f.wt["w"];
+        let inner = wt.join("new/inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        sh_git(&inner, &["init", "-q"]);
+        commit(&inner, "only-here");
+        std::fs::remove_file(inner.join(".git/HEAD")).unwrap();
+        std::fs::remove_file(inner.join("only-here")).unwrap();
+        age(wt, 400 * DAY);
+        let mut wts = scan_more(&[("app".into(), f.repo.clone())]);
+        wts[0].claimed = false;
+        let why = worktrees::abandoned(&wts[0], false, SystemTime::now());
+        assert_eq!(why, [worktrees::UNACCOUNTED]);
+    }
+
+    /// With git's logs switched off nobody can tell what was made on a detached HEAD and left.
+    #[test]
+    fn a_worktree_whose_history_git_does_not_keep_stays() {
+        let f = unlisted(&["w"]);
+        let wt = &f.wt["w"];
+        sh_git(&f.repo, &["config", "core.logAllRefUpdates", "false"]);
+        std::fs::remove_file(f.repo.join(".git/worktrees/w/logs/HEAD")).unwrap();
+        sh_git(wt, &["checkout", "-q", "--detach"]);
+        commit(wt, "only-here");
+        sh_git(wt, &["checkout", "-q", "w"]);
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(wt.is_dir());
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    }
+
     /// A pid that nobody has any more.
     fn ended() -> u32 {
         let mut c = Command::new("true").spawn().unwrap();
@@ -4482,6 +4640,38 @@ mod tests {
         assert!(wt.is_dir());
         assert!(!pass.builds.is_empty(), "the other ones go");
         assert!(env.is_file(), "{:?}", pass.builds);
+    }
+
+    /// A build packs the project's setup file (Flutter does, when it is an asset): that one is still
+    /// where it was.
+    #[test]
+    fn a_copy_of_a_local_file_in_build_output_goes() {
+        let f = unlisted(&["same", "other", "link"]);
+        let ignored = ".claude/\nbuild/\n.env\n";
+        std::fs::write(f.repo.join(".git/info/exclude"), ignored).unwrap();
+        for (name, wt) in &f.wt {
+            std::fs::create_dir_all(wt.join("app/assets")).unwrap();
+            commit(wt, &format!("app/{name}.kt"));
+            f.lands_over(name);
+            make_builds(wt);
+            let packed = wt.join("app/build/flutter_assets/assets/.env");
+            std::fs::create_dir_all(packed.parent().unwrap()).unwrap();
+            std::fs::write(&packed, "KEY=x").unwrap();
+            let own = wt.join("app/assets/.env");
+            match *name {
+                "same" => std::fs::write(&own, "KEY=x").unwrap(),
+                "other" => std::fs::write(&own, "KEY=y").unwrap(),
+                _ => std::os::unix::fs::symlink(&packed, &own).unwrap(),
+            }
+            age_tracked(wt, 2 * DAY);
+            age_builds(wt, 2 * DAY);
+        }
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        for (name, wt) in &f.wt {
+            let there = wt.join("app/build").is_dir();
+            assert_eq!(there, *name != "same", "{name}: {:?}", pass.builds);
+            assert!(wt.join("app/assets/.env").exists(), "{name}");
+        }
     }
 
     /// A commit dropped long ago: only the far end of the branch's long log has it.

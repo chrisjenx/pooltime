@@ -76,8 +76,9 @@ pub(super) fn bring_back(repo: &Path, aside: &Path, place: &Path) -> anyhow::Res
         let all = entries(repo).unwrap_or_default();
         all.iter().any(|e| e.path == at && !e.prunable)
     };
-    // What a removal left that failed in the middle is no worktree any more.
-    if !lost::git_leads_nowhere(at) && !known() {
+    // What a removal left that failed in the middle is no worktree any more, nor is one whose folder in
+    // git somebody's new one has: a repair would take it from that.
+    if !lost::git_leads_nowhere(at) && !lost::replaced(at) && !known() {
         let out = git(repo, &["worktree", "repair", &at.to_string_lossy()]);
         if !known() {
             let why = out.map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned());
@@ -109,7 +110,8 @@ pub(super) fn recover(repo: &Path, entries: &[Entry]) -> bool {
     for e in entries.iter().skip(1) {
         let (place, aside) = match place_of(&e.path) {
             Some(place) => (place, Some(e.path.clone())),
-            None if e.prunable => (e.path.clone(), beside(&e.path)),
+            // Git calls a locked one never prunable.
+            None if e.prunable || lost::gone(&e.path) => (e.path.clone(), beside(&e.path)),
             None => continue,
         };
         let aside = aside.filter(|a| a.is_dir());
