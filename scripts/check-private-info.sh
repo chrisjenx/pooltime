@@ -159,7 +159,7 @@ fi
 if [ "$author_findings" = 1 ]; then
     echo "check-private-info: set up git in this checkout as AGENTS.md says (\"Set up a checkout\");" \
         "in a fork your own address is fine. Refused commits: put the branch's whole change into one" \
-        "commit on a new branch from main, with a message of your own (git merge --squash <old branch>," \
+        "commit on a new branch from origin/main, with a message of your own (git merge --squash <old branch>," \
         "then git commit -m)." >&2
 fi
 

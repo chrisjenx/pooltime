@@ -137,7 +137,7 @@ where it touches sign-ins, permissions or starting sessions. (A release pull req
   It also checks who commits are by (`author`), and never prints an address. `--staged` refuses when git has no
   configured address; any configured one passes. In CI, a pull request from this repository may only have commits with
   GitHub's addresses or the project's (the authors of the squash merges on `main`, bots aside); forks are not checked.
-  If it refuses a commit there, set up the checkout (above) and, on a new branch from `main`, run
+  If it refuses a commit there, set up the checkout (above) and, on a new branch from a freshly fetched `origin/main`, run
   `git merge --squash <old branch>` and `git commit -m "<message>"`: one commit for all, also where the old ones came
   from a branch that is merged already. Without `-m`, git's text for it lists the old addresses.
 
