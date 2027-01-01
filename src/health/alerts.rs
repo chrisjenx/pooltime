@@ -572,6 +572,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_short_outage_of_the_token_host_alerts_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("p.db")).unwrap());
+        let rec = Arc::new(RecordingNotifier::default());
+        let mut a = alerts(&store, &rec, true);
+        let pool = |class: &str, since| -> Vec<AlertInput> {
+            let class = class.to_string();
+            let err = AccountStatus::Erroring { class, count: 3 };
+            let of = |name| acct(name, err.clone(), since, None);
+            vec![of("one"), of("two")]
+        };
+        let at = |min| NOW + Duration::minutes(min);
+        let ready = [acct("one", AccountStatus::Ready, None, None)];
+        for class in ["refresh:server:503", "refresh:network:connect"] {
+            // Nobody can do anything about it, and it is over after some minutes.
+            for min in [1, 5, 9] {
+                let fired = a.evaluate(&pool(class, Some(NOW)), at(min)).await;
+                assert!(fired.is_empty(), "{class} after {min} min");
+            }
+            assert!(a.evaluate(&ready, at(9)).await.is_empty());
+        }
+        assert!(rows(&store).is_empty(), "nothing is kept of it");
+        // One that lasts is said, once; so is an unknown start.
+        let class = "refresh:server:503";
+        assert!(a.evaluate(&pool(class, Some(NOW)), at(5)).await.is_empty());
+        assert_eq!(a.evaluate(&pool(class, Some(NOW)), at(10)).await.len(), 2);
+        assert!(a.evaluate(&pool(class, Some(NOW)), at(11)).await.is_empty());
+        a.evaluate(&ready, at(12)).await;
+        assert_eq!(a.evaluate(&pool(class, None), at(12)).await.len(), 2);
+        // Anything else is said at once.
+        a.evaluate(&ready, at(20)).await;
+        for class in [
+            "status:401",
+            "access_denied",
+            "refresh:other",
+            "refresh:server:403",
+        ] {
+            a.evaluate(&ready, at(20)).await;
+            let since = Some(at(20) + Duration::seconds(class.len() as i64));
+            assert_eq!(
+                a.evaluate(&pool(class, since), at(20)).await.len(),
+                2,
+                "{class}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn notify_off_or_failing_send_still_records_once() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&dir.path().join("p.db")).unwrap());

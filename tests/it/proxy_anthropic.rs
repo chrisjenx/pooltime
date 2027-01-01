@@ -1648,6 +1648,7 @@ mod inference {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
+    use pooltime::accounts::{RateLimitSnapshot, Window, WindowStatus};
     use pooltime::models::ModelTable;
     use pooltime::providers::ProviderId;
     use pooltime::server::classifier::MARKER;
@@ -2227,6 +2228,84 @@ mod inference {
         let (reason, chain) = reasons(booted.addr, &resp).await;
         assert_eq!(reason, "refresh:server:503");
         assert_eq!(chain, ["refresh:server:503", "refresh:invalid_grant"]);
+    }
+
+    #[tokio::test]
+    async fn refused_refresh_never_hides_a_limit_from_an_earlier_request() {
+        // `work` can't serve since an earlier request, so this one only tries `second`, whose
+        // sign-in turns out to have ended.
+        let now = OffsetDateTime::now_utc();
+        type Before = Box<dyn Fn(&Pool)>;
+        let cases: [(&str, Before, u16); 5] = [
+            ("limited", Box::new(|p| limited(p, "work")), 503),
+            (
+                "its window for this model is spent",
+                Box::new(move |p| {
+                    let snapshot = RateLimitSnapshot {
+                        unified_status: None,
+                        windows: vec![Window {
+                            key: "7d-sonnet".into(),
+                            model: Some("sonnet".into()),
+                            status: WindowStatus::Rejected,
+                            utilization: 1.0,
+                            reset: Some(now + time::Duration::days(2)),
+                            reset_synthetic: false,
+                        }],
+                        updated_at: now,
+                    };
+                    p.state.merge_header_snapshot(&p.meta.id, snapshot);
+                }),
+                503,
+            ),
+            // Nothing to wait for: the 401, as before.
+            (
+                "denied",
+                Box::new(move |p| p.state.mark_access_denied(&p.meta.id, now)),
+                401,
+            ),
+            (
+                "billing",
+                Box::new(move |p| p.state.mark_billing(&p.meta.id, now)),
+                401,
+            ),
+            (
+                "another provider's limit",
+                Box::new(|p| {
+                    p.reg.remove(&p.meta.id).unwrap();
+                    p.add_account("codex1", ProviderId::OpenAi, 100, "tok-codex");
+                    limited(p, "codex1");
+                }),
+                401,
+            ),
+        ];
+        for (name, before, want) in cases {
+            let fake = FakeAnthropic::start().await;
+            fake.script(TOKEN, vec![refused()]);
+            let pool = Pool::new();
+            let second = pool.add_account("second", ProviderId::Anthropic, 200, ACCESS);
+            expire(&pool, "second");
+            before(&pool);
+            let booted = pool
+                .boot(Boot::default().provider(anthropic(&pool, &fake)))
+                .await;
+            let resp = post(booted.addr, &simple_body()).await;
+            assert_eq!(resp.status, want, "{name}: {}", resp.text());
+            let (reason, chain) = reasons(booted.addr, &resp).await;
+            assert_eq!(chain, ["refresh:invalid_grant"], "{name}");
+            // The ended sign-in is reported as before.
+            let status = |now| pool.state.status(&second.id, true, now);
+            assert_eq!(status(OffsetDateTime::now_utc()), AccountStatus::NeedsLogin);
+            if want == 503 {
+                // Exactly what the next request gets, which finds no usable account.
+                let next = post(booted.addr, &simple_body()).await;
+                assert_eq!((next.status, next.text()), (503, resp.text()), "{name}");
+                assert_eq!(resp.json()["error"]["message"], ALL_UNAVAILABLE_MESSAGE);
+                assert_eq!(reason, "no_account");
+            } else {
+                assert_eq!(resp.json()["error"]["type"], "authentication_error");
+                assert_eq!(reason, "refresh:invalid_grant");
+            }
+        }
     }
 
     #[tokio::test]
