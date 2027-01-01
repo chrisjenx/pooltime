@@ -101,6 +101,7 @@ fn an_empty_list_offers_only_what_can_be_done() {
     let text = screen(&empty(false), 100, 24);
     assert!(text.contains("once a machine is online"), "{text}");
     assert!(!text.contains("below to start one"), "{text}");
+    assert!(!text.contains("ctrl+o"), "{text}");
 }
 
 #[test]

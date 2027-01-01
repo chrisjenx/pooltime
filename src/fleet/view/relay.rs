@@ -2216,7 +2216,7 @@ impl Notice {
         due
     }
 
-    /// In `room` columns: how to leave stays longest.
+    /// In `room` columns: how to leave stays longest, then that keys are lost.
     fn text(&self, now: Instant, room: usize) -> String {
         let since = now.duration_since(self.since);
         let spin = super::model::spinner((since.as_millis() / 80) as u64);
@@ -2234,6 +2234,14 @@ impl Notice {
         let all = format!("{lead} · keys typed now are dropped · ctrl+] leaves");
         if all.width() <= room {
             return all;
+        }
+        let keys = " · keys are dropped · ctrl+] leaves";
+        let short = format!("{spin} reconnecting…{keys}");
+        if let Some(t) = [format!("{lead}{keys}"), short]
+            .into_iter()
+            .find(|t| t.width() <= room)
+        {
+            return t;
         }
         let leave = " · ctrl+] leaves";
         let lead = super::news::cut(&lead, room.saturating_sub(leave.width()));
@@ -5020,10 +5028,15 @@ mod tests {
             "{text}"
         );
         // How to leave is the last thing to go.
-        for room in [24, 40, 60, 70] {
+        for room in [24, 40, 50, 60, 70] {
             let text = n.text(later, room);
             assert!(text.width() <= room, "{room}: {text}");
             assert!(text.ends_with(" · ctrl+] leaves"), "{room}: {text}");
+            assert_eq!(
+                text.contains("keys are dropped"),
+                room > 48,
+                "{room}: {text}"
+            );
         }
         let b = String::from_utf8(n.bytes(later, 30, 20)).unwrap();
         assert!(b.starts_with("\x1b7\x1b[30;1H"), "{b:?}");

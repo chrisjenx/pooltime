@@ -1583,7 +1583,14 @@ fn hint_rows(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Vec<
         None => status_lines(app, now, width),
     };
     let mut lines = said.unwrap_or_else(|| vec![footer(app, now, width, head)]);
-    if app.peek || app.opening.is_some() || app.place_pick.is_some() || lines.len() != 1 {
+    // Nor is there a place while no machine is online.
+    let nowhere = app.connected && !app.snap.machines.iter().any(|m| m.online);
+    if app.peek
+        || app.opening.is_some()
+        || app.place_pick.is_some()
+        || lines.len() != 1
+        || (nowhere && app.input.is_empty())
+    {
         return lines;
     }
     let line = &mut lines[0];
