@@ -1,6 +1,9 @@
 # A message contract and better tests: the proposal
 
-1 January 2027. Nothing is built yet. Numbers, sources and doubts: [the evidence](2027-01-01-contract-and-tests-evidence.md).
+**Accepted on 1 January 2027:** all four, one after the other, the faster releases first. The work is in a pull request
+of its own for 1, and in the issues [#949](https://github.com/chrisjenx/pooltime/issues/949) for 2, [#950](https://github.com/chrisjenx/pooltime/issues/950) for 3 and [#951](https://github.com/chrisjenx/pooltime/issues/951) for 4.
+
+Written before any of it was built. Numbers, sources and doubts: [the evidence](2027-01-01-contract-and-tests-evidence.md).
 
 ## Recommended: keep today's messages, make deploys faster, and add two checks
 
@@ -32,8 +35,8 @@ them. So finish that, and test the real app and a real server together.
 | Added by 3 | – | seconds |
 | Added by 4 | – | nothing, it runs at night |
 
-- **1 may not work as it is:** GitHub's Macs have little memory. If it is too much for them, a milder setting saves
-  less. The program gets about a quarter bigger and perhaps a little slower.
+- **1 makes the program about a quarter bigger.** It was no slower in a test, and the build needs less memory than
+  today. Not yet tried on GitHub's Macs.
 - **2 moves some risk:** a fault that only a Mac shows can come up after the merge. Five checks failed only
   on a Mac in the 19 hours looked at; whether those were real faults is open.
 - Changes to the phone app still wait for the iPhone check (11 min, now and then 27).

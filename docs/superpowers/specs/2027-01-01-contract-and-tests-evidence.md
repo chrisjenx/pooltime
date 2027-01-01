@@ -165,8 +165,17 @@ as GitHub's Macs have 3 cores:
 
 - **Estimate:** at the same rate the Mac build goes from 24–38 min to 8–12, and the Linux ones from 17 to 6.
   A release would then take about 15 min, plus what it waits for a Mac.
-- **Not known:** GitHub's Macs have 7 GB of memory, and 16 parts need more at once than one. If that is too much, 4 is
-  the next try. Nor how much slower the program gets; it mostly waits for the network, so probably little.
+- **Memory and speed**, measured later the same day at c381e185, all three built at once on a busy machine, so the
+  times count only against each other:
+
+  | Parts | Build | Most memory one compiler step takes | Size | Added delay per request, median | Memory with 50 open answers |
+  |---|---|---|---|---|---|
+  | 1 (today) | 1104 s | 9.3 GB | 49.9 MB | 0.23–0.44 ms (4 runs) | 31–33 MB |
+  | 4 | 744 s | 8.7 GB | 56.1 MB | not run | not run |
+  | 16 | 723 s | 6.7 GB | 61.9 MB | 0.22–0.33 ms (4 runs) | 35–36 MB |
+
+  The differences in delay are noise. GitHub's Macs have 7 GB, less than today's setting wants, which may be why
+  their builds take so long. That is a guess until it is tried there.
 - **How to try it without releasing:** the Release workflow started by hand without a tag builds everything and
   publishes nothing.
 - The wait for a Mac (16 min for 1.95.0) gets shorter with the rule above.
@@ -231,6 +240,6 @@ sequences hold them.
 
 - Whether the five failures on Macs alone were real.
 - Why the real waits are longer than the replay with five Macs.
-- What the release setting does on GitHub's Macs, and to the program's speed.
+- What the release setting does on GitHub's Macs.
 - The sequences' time and steadiness on GitHub's machines.
 - iPhone: no sequence runs there.
