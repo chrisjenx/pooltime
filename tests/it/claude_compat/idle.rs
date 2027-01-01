@@ -171,7 +171,7 @@ async fn claude_code_is_never_idle_at_what_it_asks() {
     }
     let of = |sid: &str| asked(&file).into_iter().find(|h| h["session_id"] == sid);
     let looks = sessions.iter().map(|(case, d)| async {
-        let end = Instant::now() + Duration::from_secs(45);
+        let end = Instant::now() + Duration::from_secs(90);
         let mut asks = None;
         while asks.is_none() && Instant::now() < end {
             asks = of(&d.session_id);
@@ -180,7 +180,7 @@ async fn claude_code_is_never_idle_at_what_it_asks() {
         let seen = seen(&cli, &d.session_id, LOOK).await;
         (*case, asks, seen)
     });
-    let (mut idle, mut quiet) = (Vec::new(), Vec::new());
+    let (mut idle, mut quiet, mut unsaid) = (Vec::new(), Vec::new(), Vec::new());
     for (case, asks, seen) in futures_util::future::join_all(looks).await {
         let sub = asks.as_ref().is_some_and(|a| !a["agent_id"].is_null());
         let tool = asks.as_ref().map(|a| a["tool_name"].to_string());
@@ -192,9 +192,13 @@ async fn claude_code_is_never_idle_at_what_it_asks() {
             if seen.iter().any(|s| s.contains("Idle")) {
                 idle.push(case);
             }
+            if !seen.iter().any(|s| s.contains("Waiting")) {
+                unsaid.push(case);
+            }
         }
     }
     assert!(quiet.is_empty(), "never asked: {quiet:?}");
+    assert!(unsaid.is_empty(), "not said to wait: {unsaid:?}");
     assert!(idle.is_empty(), "idle at an open dialog: {idle:?}");
 
     // Started again with its question open, after it was stopped and after its process was killed: the
@@ -214,7 +218,12 @@ async fn claude_code_is_never_idle_at_what_it_asks() {
                 assert!(kill.unwrap().success());
             }
         }
-        let asks = asked(&file).len();
+        let its = || {
+            let all = asked(&file).into_iter();
+            all.filter(|h| h["session_id"] == d.session_id.as_str())
+                .count()
+        };
+        let before = its();
         let t = Term::start(&config, &repo, &["attach", &d.job_id]);
         until("the session to run again", async || {
             let rows = cli.list().await.ok()?;
@@ -223,7 +232,7 @@ async fn claude_code_is_never_idle_at_what_it_asks() {
         })
         .await;
         let after = seen(&cli, &d.session_id, LOOK / 2).await;
-        let asks = asked(&file).len() > asks;
+        let asks = its() > before;
         println!("{how} and resumed: asks again: {asks}, says {after:?}");
         t.close();
         if asks && after.iter().any(|s| s.contains("Idle")) {

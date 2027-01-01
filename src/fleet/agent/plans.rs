@@ -18,7 +18,9 @@ use tokio::io::{AsyncWriteExt, BufReader, Take};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{oneshot, Notify};
 
-use super::dialogs::{gone, of_subagent, say, whose, Changes, Rest, Word, CONFIRM, FIND, LOOK};
+use super::dialogs::{
+    gone, of_subagent, row_of, say, whose, Changes, Rest, Word, CONFIRM, FIND, LOOK,
+};
 use super::profiles::ProfileSet;
 use super::prompts::Asked;
 use super::replies::NOT_CONFIRMED;
@@ -82,7 +84,7 @@ impl Plans {
     pub fn mark(&self, sessions: &mut [SessionInfo]) {
         let rests = |h: &Held| h.rest.as_ref().is_some_and(Rest::rests);
         for h in (self.held().values()).filter(|h| h.give.is_some() && !rests(h)) {
-            if let Some(s) = sessions.iter_mut().find(|s| s.is(&h.session)) {
+            if let Some(s) = row_of(sessions, &h.session).map(|i| &mut sessions[i]) {
                 s.plan = Some(h.shown.clone());
             }
         }

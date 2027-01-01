@@ -1968,6 +1968,25 @@ mod tests {
         assert!(s.sent().is_empty());
     }
 
+    /// As with a question: a session that does nothing waits at no plan.
+    #[tokio::test]
+    async fn a_session_that_does_nothing_has_no_plan_open() {
+        use crate::fleet::agent::dialogs::{GONE, LOOK};
+        use crate::fleet::proto::SessionStatus::{Idle, Waiting};
+        let s = Session::new().await;
+        s.plan("p1");
+        let c = s.plan_hook("p1").await;
+        for status in [Waiting, Idle] {
+            s.rig.look(Some(status));
+            assert!(s.rig.reported().plan.is_some(), "one look: {status:?}");
+            tokio::time::sleep(GONE + LOOK).await;
+        }
+        s.rig.look(Some(Idle));
+        let said = heard(c).await;
+        assert!(said.ends_with("\"let_go\"\n"), "{said}");
+        until(|| s.rig.reported().plan.is_none()).await;
+    }
+
     /// Claude Code ended the process, or the machine restarted: the plan is open nowhere, and the words
     /// wake the session.
     #[tokio::test]

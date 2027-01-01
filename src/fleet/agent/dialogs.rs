@@ -190,20 +190,28 @@ impl Rest {
             self.since = None;
             return;
         }
-        // Not by one look: it may be from right before the dialog came up.
-        if self.since.get_or_insert_with(Instant::now).elapsed() >= GONE {
+        self.since.get_or_insert_with(Instant::now);
+        if self.rests() {
             self.over.notify_one();
         }
     }
 
-    /// Whether the session did nothing when it was last looked at.
+    /// Whether the session has done nothing for [`GONE`]. One look doesn't tell: it may be from right before
+    /// the dialog came up.
     pub(super) fn rests(&self) -> bool {
-        self.since.is_some()
+        self.since.is_some_and(|since| since.elapsed() >= GONE)
     }
 
     pub(super) fn over(&self) -> Arc<Notify> {
         self.over.clone()
     }
+}
+
+/// Which of `sessions` a hook's `session` is: the one with that id, or else one that had it before. Another
+/// session may have gone on from it, and has the id among its own.
+pub(super) fn row_of(sessions: &[SessionInfo], session: &str) -> Option<usize> {
+    let own = sessions.iter().position(|s| s.session_id == session);
+    own.or_else(|| sessions.iter().position(|s| s.is(session)))
 }
 
 /// A hook that waits beside a dialog.
@@ -364,19 +372,22 @@ impl Dialogs {
         self.listening.load(Ordering::Relaxed)
     }
 
-    /// Look what the processes of `sessions`, just listed, say of themselves: where one does nothing, no
-    /// dialog or plan of it is open, whatever its transcript seems to say ([`Rest`]).
-    pub fn look<'a>(&self, sessions: impl Iterator<Item = &'a SessionInfo>) {
+    /// Look what the processes of `sessions` say of themselves: where one does nothing, no dialog or plan
+    /// of it is open, whatever its transcript seems to say ([`Rest`]). Not those of the `failed` profiles
+    /// (by the `default` one's id where a session has none): their listing is an old one, and knows
+    /// nothing of a dialog that came up since.
+    pub fn look(&self, sessions: &[SessionInfo], failed: &[String], default: &str) {
+        let status = |session: &str| {
+            let s = &sessions[row_of(sessions, session)?];
+            let profile = s.profile.as_deref().unwrap_or(default);
+            (!failed.iter().any(|f| f == profile)).then_some(s.status)
+        };
         let (mut held, mut plans) = (self.held(), self.plans.held());
-        if held.is_empty() && plans.is_empty() {
-            return;
-        }
-        for s in sessions {
-            let its = held.values_mut().filter(|h| s.is(&h.session));
-            let rests = its.filter_map(|h| h.rest.as_mut());
-            let its = plans.values_mut().filter(|h| s.is(&h.session));
-            for rest in rests.chain(its.filter_map(|h| h.rest.as_mut())) {
-                rest.saw(s.status);
+        let its = held.values_mut().map(|h| (&h.session, &mut h.rest));
+        let all = its.chain(plans.values_mut().map(|h| (&h.session, &mut h.rest)));
+        for (session, rest) in all {
+            if let (Some(rest), Some(status)) = (rest, status(session)) {
+                rest.saw(status);
             }
         }
     }
@@ -388,7 +399,7 @@ impl Dialogs {
         let held = self.held();
         let rests = |h: &Held| h.rest.as_ref().is_some_and(Rest::rests);
         for (id, h) in (held.iter()).filter(|(_, h)| h.give.is_some() && !rests(h)) {
-            if let Some(s) = sessions.iter_mut().find(|s| s.is(&h.session)) {
+            if let Some(s) = row_of(sessions, &h.session).map(|i| &mut sessions[i]) {
                 s.dialogs |= s.dialog_hook.replace(id.clone()).is_some();
                 h.fill(id, &mut s.question);
             }
@@ -1371,7 +1382,7 @@ pub(super) mod tests {
                 status,
                 ..SessionInfo::default()
             };
-            self.profiles.dialogs().look([&s].into_iter());
+            self.profiles.dialogs().look(&[s], &[], "a");
         }
 
         /// The session as it is reported.
@@ -1741,11 +1752,38 @@ pub(super) mod tests {
             look(status);
             assert_eq!(rig.marked().as_deref(), Some("t1"), "{status:?}");
         }
-        // One look may be from before the dialog came up: the hook stays.
+        // One look may be from before the dialog came up, and one between two is no end.
+        for status in [SessionStatus::Idle, SessionStatus::Waiting] {
+            look(Some(status));
+            tokio::time::sleep(GONE + LOOK).await;
+        }
         look(Some(SessionStatus::Idle));
-        assert_eq!(rig.marked(), None);
-        look(Some(SessionStatus::Waiting));
         assert_eq!(rig.marked().as_deref(), Some("t1"));
+        // Nor an old listing, or what another session says that went on from this one.
+        let s = |sid: &str, status| SessionInfo {
+            session_id: sid.into(),
+            other_ids: vec![rig.sid.clone()],
+            profile: Some("b".into()),
+            status: Some(status),
+            ..SessionInfo::default()
+        };
+        look(Some(SessionStatus::Waiting));
+        let d = rig.profiles.dialogs();
+        let old = [s(&rig.sid, SessionStatus::Idle)];
+        let other = [
+            s("another", SessionStatus::Idle),
+            s(&rig.sid, SessionStatus::Waiting),
+        ];
+        for _ in 0..2 {
+            d.look(&old, &["b".into()], "a");
+            d.look(&other, &[], "a");
+            tokio::time::sleep(GONE + LOOK).await;
+        }
+        d.look(&old, &["b".into()], "a");
+        let mut both = other;
+        d.mark(&mut both);
+        assert_eq!(both[0].dialog_hook, None);
+        assert_eq!(both[1].dialog_hook.as_deref(), Some("t1"));
         look(Some(SessionStatus::Idle));
         tokio::time::sleep(GONE + LOOK).await;
         look(Some(SessionStatus::Idle));
