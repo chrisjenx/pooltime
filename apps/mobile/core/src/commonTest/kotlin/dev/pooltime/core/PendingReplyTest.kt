@@ -2,6 +2,7 @@ package dev.pooltime.core
 
 import dev.pooltime.core.drafts.DraftStore
 import dev.pooltime.core.drafts.PlanDraft
+import dev.pooltime.core.drafts.QuestionDraft
 import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.outbox.Delivery
 import dev.pooltime.core.outbox.DialogAnswer
@@ -17,6 +18,7 @@ import dev.pooltime.core.store.CredentialStore
 import dev.pooltime.core.store.Credentials
 import dev.pooltime.core.store.MemoryStore
 import dev.pooltime.core.transcript.Item
+import dev.pooltime.core.transcript.Picks
 import dev.pooltime.core.transcript.questionsOf
 import dev.pooltime.core.vm.SessionDetailViewModel
 import androidx.lifecycle.viewModelScope
@@ -31,12 +33,17 @@ import io.ktor.http.headersOf
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -47,6 +54,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -106,13 +114,30 @@ class PendingReplyTest {
         val repo = SessionsRepository(conn, scope.backgroundScope, clock = { scope.testScheduler.currentTime })
         private val drafts = DraftStore(testDriver(), scope.backgroundScope)
         val outbox = Outbox(testDriver(), repo, scope.backgroundScope) { scope.testScheduler.currentTime }
-        val vm = SessionDetailViewModel(
-            "s1", repo, conn, drafts, compute = StandardTestDispatcher(scope.testScheduler), clock = { scope.testScheduler.currentTime }, outbox = outbox,
+        val vm = screen()
+
+        /** The session's screen, opened (once more); its rows are built on [compute]. */
+        fun screen(compute: CoroutineDispatcher = StandardTestDispatcher(scope.testScheduler)) = SessionDetailViewModel(
+            "s1", repo, conn, drafts, compute = compute, clock = { scope.testScheduler.currentTime }, outbox = outbox,
         )
 
         init {
             scope.backgroundScope.launch { vm.messages.collect { messages += it } }
             scope.backgroundScope.launch { vm.undo.collect { undos += it } }
+        }
+
+        /** Where building the rows takes its time: the first to start there does that. */
+        fun slowRows() = object : CoroutineDispatcher() {
+            private var rows: Job? = null
+
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (rows == null) rows = context[Job]
+                val slow = context[Job] === rows
+                scope.backgroundScope.launch {
+                    if (slow) delay(50)
+                    block.run()
+                }
+            }
         }
 
         suspend fun open() {
@@ -181,6 +206,25 @@ class PendingReplyTest {
         settle()
         assertEquals(emptyList(), kept)
         assertEquals("Also rename the tab", (vm.transcript.value.items.last() as Item.UserText).text)
+    }
+
+    /** Its screen was left and opened again before the conversation had it: the app crashed, each time. */
+    @Test
+    fun aSessionOpensAgainWhileAMessageToItIsNotInTheConversationYet() = rig {
+        send("Also rename the tab")
+        settle()
+        assertEquals(1, sent.size)
+        // On a device what a screen starts runs at once, and its rows can be there before the rest of it is.
+        val atOnce = UnconfinedTestDispatcher(scope.testScheduler)
+        Dispatchers.setMain(atOnce)
+        val again = screen(atOnce)
+        try {
+            again.startTranscript()
+            settle()
+            assertEquals(listOf("Also rename the tab"), again.transcript.value.items.filterIsInstance<Item.UserText>().map { it.text })
+        } finally {
+            again.viewModelScope.cancel()
+        }
     }
 
     /** What went wrong in #451: with a question open the message was shown nowhere, and lost to its owner. */
@@ -468,6 +512,71 @@ class PendingReplyTest {
         vm.startTranscript()
         settle()
         assertNull(vm.planDraft("planA"))
+    }
+
+    /** The server's word is there before the rows are built from it: a plan or question not among them yet isn't over. */
+    @Test
+    fun whatIsWrittenIsThereAfterTheAppWasKilled() {
+        rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""") {
+            val words = PlanDraft("planA", "Not the lamp", open = true)
+            vm.savePlan(words)
+            settle()
+            val again = screen(slowRows())
+            settle()
+            again.startTranscript()
+            settle()
+            assertEquals("planA", again.transcript.value.plan?.id)
+            assertEquals(words, again.planDraft("planA"))
+            again.viewModelScope.cancel()
+        }
+        rig(listOf(asks), """"state":"blocked","status":"waiting"""") {
+            val picks = QuestionDraft("t1", Picks(chosen = mapOf(0 to setOf("Blue"))))
+            vm.saveQuestion("t1", picks.picks, picks.page)
+            settle()
+            val again = screen(slowRows())
+            settle()
+            again.startTranscript()
+            settle()
+            assertEquals("t1", again.transcript.value.question?.id)
+            assertEquals(picks, again.questionDraft("t1"))
+            again.viewModelScope.cancel()
+        }
+    }
+
+    /** As the picks of a question do: they are still on its card. */
+    @Test
+    fun editingWhatWasSaidToAPlanGivesItBackToItsCardOnly() = rig(listOf(plan("planA", 10)), """"state":"blocked","status":"waiting"""") {
+        answer = offline
+        vm.savePlan(PlanDraft("planA", "Not the lamp ", open = false))
+        vm.answer(cardOf("planA"), "No, keep planning: Not the lamp")
+        settle(1)
+        vm.editKept(kept.single().kept!!.id)
+        settle(1)
+        assertEquals("", vm.ui.value.reply)
+        assertEquals(emptyList(), kept)
+        assertEquals("planA", vm.transcript.value.plan?.id)
+        assertEquals("Not the lamp ", vm.planDraft("planA")?.text)
+        // Words its card doesn't have go in the composer.
+        send("Do the logo first")
+        settle(1)
+        vm.editKept(kept.single().kept!!.id)
+        settle(1)
+        assertEquals("Do the logo first", vm.ui.value.reply)
+    }
+
+    /** It came into the conversation in the moment its card was tapped. */
+    @Test
+    fun anAnswerToAQuestionThatJustCameIntoTheConversationIsFoundThere() = rig(listOf(asks), """"state":"blocked","status":"waiting"""") {
+        val card = assertNotNull(vm.transcript.value.question).copy(id = "unwritten:1")
+        vm.answer(card, "Red", listOf(DialogAnswer("Which color?", listOf("Red"))))
+        settle()
+        assertEquals("t1", sent.single()["dialog"]!!.jsonPrimitive.content)
+        assertNull(vm.transcript.value.question)
+        rows = rows + """{"offset":30,"uuid":"u2","role":"user","blocks":[{"type":"tool_result","tool_use_id":"t1","text":"User has answered your questions: \"Which color?\"=\"Red\". You can now continue."}]}"""
+        vm.stopTranscript()
+        vm.startTranscript()
+        settle()
+        assertEquals(emptyList(), kept)
     }
 
     /** Where the machine takes an approval only for its own plan, it needs no open screen, and says which plan. */

@@ -63,6 +63,8 @@ import dev.pooltime.core.transcript.groupTools
 import dev.pooltime.core.transcript.mentionSuggestions
 import dev.pooltime.core.transcript.sessionCommands
 import dev.pooltime.core.transcript.openPlan
+import dev.pooltime.core.transcript.questionsOf
+import dev.pooltime.core.transcript.openQuestion
 import dev.pooltime.core.transcript.Picks
 import dev.pooltime.core.transcript.onlyInSession
 import dev.pooltime.core.transcript.questionNow
@@ -84,6 +86,7 @@ import dev.pooltime.core.outbox.Surroundings
 import dev.pooltime.core.outbox.answeredElsewhere
 import dev.pooltime.core.outbox.arrivals
 import dev.pooltime.core.outbox.PLAN_APPROVED
+import dev.pooltime.core.outbox.PLAN_REFUSED
 import dev.pooltime.core.outbox.asksOwner
 import dev.pooltime.core.outbox.heldByQuestion
 import dev.pooltime.core.outbox.mayBeThere
@@ -405,16 +408,7 @@ class SessionDetailViewModel(
         .conflate()
         .stateIn(viewModelScope, SharingStarted.Eagerly, TranscriptUi())
 
-    init {
-        viewModelScope.launch {
-            transcript.collect { t ->
-                for (i in t.items) if (i is Item.UserText) i.kept?.let { outbox.unseen(it.id, it.delivery == Delivery.NotSeen) }
-            }
-        }
-        viewModelScope.launch { combine(built, outbox.messages, transcriptRepo.state, repo.state, tick) { b, all, t, _, _ -> Triple(b, mine(all), t) }.collect { (b, sent, t) -> settle(b, sent, t) } }
-    }
-
-    /** The messages whose time to show up is being waited for. */
+    /** The messages whose time to show up is being waited for. Above what follows: [settle] can run before the rest of this is there. */
     private val timed = HashSet<String>()
 
     /** The rows last looked through for the words of kept messages, and those messages. */
@@ -424,11 +418,21 @@ class SessionDetailViewModel(
     /** Older pages loaded to find a kept message. */
     private var lookedBack = 0
 
+    init {
+        viewModelScope.launch {
+            transcript.collect { t ->
+                for (i in t.items) if (i is Item.UserText) i.kept?.let { outbox.unseen(it.id, it.delivery == Delivery.NotSeen) }
+            }
+        }
+        viewModelScope.launch { combine(built, outbox.messages, transcriptRepo.state, repo.state, tick) { b, all, t, _, _ -> Triple(b, mine(all), t) }.collect { (b, sent, t) -> settle(b, sent, t) } }
+    }
+
     /** Let go of the kept messages the conversation shows, and look further back for the others. */
     private fun settle(b: Built, sent: List<OutMessage>, t: TranscriptState) {
         val items = b.items
         val open = openCard(items)
         outbox.shows(currentId, open.takeIf { current(b, t) })
+        if (current(b, t)) forget(items)
         if (sent.isEmpty()) return
         val arrived = arrivals(sent, items)
         for ((session, of) in sent.filter { it.id in arrived }.groupBy { it.session }) outbox.arrived(session, of.associate { it.id to arrived.getValue(it.id) })
@@ -453,6 +457,20 @@ class SessionDetailViewModel(
                 tick.update { it + 1 }
             }
         }
+    }
+
+    /**
+     * Picks for a question, and words about a plan, that [items] no longer have open (answered elsewhere,
+     * the turn ended, or another one came) go. Only by the server's word, with the rows built from it. Also
+     * while a card is away because an answer to it is kept, they stay: that can be taken back.
+     */
+    private fun forget(items: List<Item>) {
+        drafts.planDraft(sessionId)?.let { if (questionDraftStale(it.callId, openPlan(items)?.id, settled = true)) drafts.clearPlanDraft(sessionId) }
+        val saved = drafts.questionDraft(sessionId) ?: return
+        // Only the session's own word tells of one the conversation doesn't have.
+        // It doesn't while something is in front of that.
+        val known = !standsIn(saved.callId) || sessionNow()?.let { it.question != null || !asks(it) } == true
+        if (questionDraftStale(saved.callId, questionNow(sessionNow(), items)?.id, settled = known)) drafts.clearQuestionDraft(sessionId)
     }
 
     /** The screen is visible: the transcript follows then, unless the session's machine is offline. */
@@ -723,7 +741,7 @@ class SessionDetailViewModel(
         val s = ui.value.session
         // One that takes no message as its answer holds it back until it is over.
         val message = card == null && t.takesNoText
-        val of = card ?: if (message) null else t.question ?: t.plan
+        val of = card?.let { inConversation(it, items) } ?: if (message) null else t.question ?: t.plan
         return keeping {
             // Nothing is taken from the composer or the card when it fails.
             outbox.add(
@@ -738,6 +756,13 @@ class SessionDetailViewModel(
                 images,
             )
         }
+    }
+
+    /** [card], or its own call where it came into the conversation [items] after it was shown. */
+    private fun inConversation(card: ToolCall, items: List<Item>): ToolCall {
+        if (!standsIn(card.id)) return card
+        fun asked(c: ToolCall) = questionsOf(c.input).map { it.question }
+        return openQuestion(items)?.takeIf { asked(it) == asked(card) } ?: card
     }
 
     /** Send kept message [id] again, or now if it waits. */
@@ -788,8 +813,8 @@ class SessionDetailViewModel(
         val m = outbox.messages.value.firstOrNull { it.id == id } ?: return
         if (m.state == OutState.Sending || (mayBeThere(m) && !neverShown(id))) return tooLate()
         val kept = Outbox.Kept(m, outbox.imagesOf(id))
-        // The card still has the picks; an approval has no words to edit.
-        val onCard = if (m.plan) m.text == PLAN_APPROVED else m.answers.isNotEmpty() && questionDraft(m.card.orEmpty()) != null
+        // The card still has the picks, or the words about a plan; an approval has none to edit.
+        val onCard = if (m.plan) m.text == PLAN_APPROVED || planDraft(m.card.orEmpty())?.let { m.text == PLAN_REFUSED + it.text.trim() } == true else m.answers.isNotEmpty() && questionDraft(m.card.orEmpty()) != null
         if (onCard && m.card == openCard(shown())) return outbox.delete(id)
         val before = local.value
         var next = nextAttachmentId(before.images.map { it.id }, before.files.map { it.id }, setAside())
@@ -840,29 +865,6 @@ class SessionDetailViewModel(
     fun planDraft(callId: String): PlanDraft? = drafts.planDraft(sessionId)?.takeIf { it.callId == callId }
 
     fun savePlan(draft: PlanDraft) = drafts.savePlanDraft(sessionId, draft)
-
-    init {
-        // And what was written about a plan that isn't.
-        viewModelScope.launch {
-            transcript.collect { t ->
-                val saved = drafts.planDraft(sessionId) ?: return@collect
-                if (questionDraftStale(saved.callId, openPlan(t.items.filterNot { it is Item.UserText && it.pending })?.id, settled = t.loaded && !t.cached)) drafts.clearPlanDraft(sessionId)
-            }
-        }
-        // Picks for a question that is no longer open (answered elsewhere, the turn ended, or
-        // another question came) go.
-        viewModelScope.launch {
-            transcript.collect { t ->
-                val saved = drafts.questionDraft(sessionId) ?: return@collect
-                // Also while its card is away because an answer to it is kept: that can be taken back.
-                val open = questionNow(sessionNow(), t.items.filterNot { it is Item.UserText && it.pending })?.id
-                // Only the session's own word tells of one the conversation doesn't have.
-                // It doesn't while something is in front of that.
-                val known = !standsIn(saved.callId) || sessionNow()?.let { it.question != null || !asks(it) } == true
-                if (questionDraftStale(saved.callId, open, settled = t.loaded && !t.cached && known)) drafts.clearQuestionDraft(sessionId)
-            }
-        }
-    }
 
     /** A file the transcript links to, from the session's machine. */
     suspend fun loadFile(path: String): ByteArray {
