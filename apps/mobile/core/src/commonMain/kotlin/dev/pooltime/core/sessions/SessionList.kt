@@ -245,8 +245,8 @@ data class Filter(val text: String = "", val state: String? = null, val name: St
             if (!ok) return false
         }
         return text.isEmpty() || n.contains(text) || summary(s).lowercase().contains(text) ||
-            s.needsYou?.let { oneLine(it.what).lowercase().contains(text) } == true ||
-            s.news?.let { oneLine(it.text).lowercase().contains(text) } == true
+            s.needsYou?.let { plainLine(it.what).lowercase().contains(text) } == true ||
+            s.news?.let { plainLine(it.text).lowercase().contains(text) } == true
     }
 
     companion object {
@@ -293,12 +293,26 @@ fun summaryIn(s: FleetSession, fits: (String) -> Boolean): String {
 
 private fun summary(s: FleetSession, with: String?): String {
     val raw = if (asks(s)) question(s) ?: s.detail else s.detail
-    val text = oneLine(raw ?: "")
+    val text = plainLine(raw ?: "")
     val held = s.automated?.let { t -> t.waitingOn?.let { "waiting on $it" } ?: t.kept?.let { "not removed: $it" } }
     return listOfNotNull(boardLine(s), with, held, activityLabel(s), text).filter { it.isNotEmpty() }.joinToString(" · ")
 }
 
+private val CODE_OR_BOLD = Regex("(`+)([^`]+)\\1|(?<!\\S)\\*\\*(?=[^\\s*/])(.*?[^\\s*/])\\*\\*(?![\\w/*])")
+
+/**
+ * [text] on one line, without the marks of code and bold. Not by the markdown parser: a row often has
+ * bare globs and sums (`2**3`), and those must stay what they are.
+ */
+fun plainLine(text: String): String = unmarked(oneLine(text))
+
+private fun unmarked(line: String): String =
+    CODE_OR_BOLD.replace(line) { m -> m.groupValues[2].ifEmpty { unmarked(m.groupValues[3]) } }
+
 private fun oneLine(text: String): String = text.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+
+/** What a session is called where its name is asked for; without one, the short id it has in every list. */
+fun nameOrId(s: FleetSession): String = s.name.ifBlank { s.sessionId.take(8) }
 
 /** [s] as its row says it in [mode]: under the Idle header the word "idle" would say that again. */
 fun asListed(s: FleetSession, mode: ViewMode): FleetSession {
@@ -319,7 +333,7 @@ data class NewsLine(
 /** The row's words for the news of [s]; null without any, and where something newer has the row. [away]: its machine is offline. */
 fun newsLine(s: FleetSession, mode: ViewMode, away: Boolean = false): NewsLine? {
     val news = s.news?.takeIf { s.automated == null } ?: return null
-    val text = oneLine(news.text).ifEmpty { return null }
+    val text = plainLine(news.text).ifEmpty { return null }
     val under = away || asks(s) || s.needsYou != null || boardAsks(s) > 0 || s.moving != null
     if (under) return if (news.seen) null else NewsLine("", text, unseen = true, under = true)
     val waits = if (activityOf(s) == ActivityKind.Idle) null else activityLabel(s)
@@ -353,7 +367,7 @@ data class FlagLine(
 fun flagLine(s: FleetSession, underNeedsInput: Boolean): FlagLine? {
     val flag = s.needsYou ?: return null
     val lead = if (underNeedsInput) "" else NEEDS_YOU
-    fun words(with: String?) = lead + listOf(oneLine(flag.what), if (asks(s)) summary(s, with) else "").filter { it.isNotEmpty() }.joinToString(" · ")
+    fun words(with: String?) = lead + listOf(plainLine(flag.what), if (asks(s)) summary(s, with) else "").filter { it.isNotEmpty() }.joinToString(" · ")
     val spoken = if (asks(s) && s.with != null) words(withSpoken(s)) else null
     return FlagLine(words(withLine(s, NAME_LEAST)), if (stillWorking(s)) STILL_WORKING else "", lead.length + WHAT_LEAST, spoken)
 }

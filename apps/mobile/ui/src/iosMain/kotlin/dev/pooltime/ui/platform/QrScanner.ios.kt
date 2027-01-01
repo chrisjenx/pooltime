@@ -16,6 +16,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.UIKitView
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -117,7 +118,7 @@ actual fun QrScanner(onResult: (String) -> Unit, onClose: () -> Unit) {
             } else {
                 Text(
                     "No camera available (or camera access is off in Settings). Paste the code instead.",
-                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                    color = Color.White,
                     modifier = Modifier.align(Alignment.Center).padding(24.dp),
                 )
             }
