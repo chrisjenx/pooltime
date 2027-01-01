@@ -309,6 +309,27 @@ const tests = {
     assert.match(old, /2025/);
   },
 
+  async 'an account\'s card counts cached tokens once'() {
+    // Codex's input holds its cached tokens, Anthropic's does not: both cards say what was new.
+    const window = { requests: 3, input_tokens: 100, output_tokens: 7, cache_read: 80, cache_write: 0 };
+    const of = async (provider, w = window) => (await open({ [STATUS]: status({ accounts: [account('alpha', { provider, counters: { window: w } })] }) }, { hash: '#accounts' })).text();
+    assert.match(await of('openai'), /\b20 in · 7 out · 80 cache read/);
+    assert.match(await of('anthropic'), /\b100 in · 7 out · 80 cache read/);
+    assert.match(await of('openai', { ...window, input_tokens: 80 }), /\b0 in · 7 out · 80 cache read/);
+  },
+
+  async 'a key is averaged over the time the journal still holds'() {
+    const ago = (days) => new Date(Date.now() - days * 864e5).toISOString();
+    const use = { requests: 9, errors: 0, tokens: 900, sessions: 1, est_subs: 0.1 };
+    const key = { name: 'ci', client: 'key:ci', created_at: ago(90), last_used: ago(0), last_24h: use, last_7d: use, last_30d: { ...use, est_subs: 0.6 } };
+    const text = async (recorded_since) => (await open({ [STATUS]: status(), 'GET /api/v1/keys': { keys: [key], pool: { accounts: 1 }, recorded_since } }, { hash: '#keys' })).text();
+    assert.match(await text(ago(60)), /14% a week on average/);
+    assert.match(await text(ago(21)), /20% a week on average/);
+    assert.doesNotMatch(await text(ago(10)), /a week on average/, 'too short for an average');
+    assert.match(await text(ago(60)), /last 7 days · 1 session/);
+    assert.match(await text(ago(3)), /last 3 days, as far back as requests are kept/);
+  },
+
   async 'an account that cannot be used shows no usage in any view'() {
     const blocked = account('alpha', { status: 'billing', windows: [{ key: '7d', utilization: 0.3, reset: null }], seven_day_used: 0.3 });
     for (const hash of ['', '#accounts']) {

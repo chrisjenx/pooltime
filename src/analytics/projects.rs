@@ -708,6 +708,81 @@ mod tests {
         assert!((r.quota.unwrap().consumed - 0.05).abs() < 1e-9);
     }
 
+    /// The journal goes back 10 days: what was used before that is nobody's, not theirs.
+    #[test]
+    fn a_short_journal_gets_only_what_was_used_since_it_begins() {
+        use crate::store::journal::{self, AttemptRow, RequestRow};
+        use crate::store::usage_history::{insert_sample, Point};
+        const DAY: i64 = 86_400;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("pooltime.db")).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(store.exec(|c| {
+            // acct-a: 2.0 before the journal begins, 1.0 since. acct-b: 0.5, all before.
+            for (account, end, used) in [
+                ("acct-a", NOW - 22 * DAY, 1.0),
+                ("acct-a", NOW - 14 * DAY, 1.0),
+                ("acct-a", NOW - 2 * DAY, 1.0),
+                ("acct-b", NOW - 14 * DAY, 0.5),
+            ] {
+                let reset = Some(end + DAY);
+                for (ts, util) in [(end - 4 * DAY, 0.0), (end, used)] {
+                    insert_sample(c, account, WINDOW_7D, &Point { ts, util, reset })?;
+                }
+            }
+            for (id, ts, client, account) in [
+                ("a", NOW - 10 * DAY, Some("key:ci"), "acct-a"),
+                ("b", NOW - 3 * DAY, None, "acct-a"),
+                ("c", NOW - 3 * DAY, Some("key:late"), "acct-b"),
+            ] {
+                let row = RequestRow {
+                    id: id.into(),
+                    ts,
+                    path: Some("/v1/messages".into()),
+                    outcome: "completed".into(),
+                    client: client.map(str::to_string),
+                    output_tokens: Some(10),
+                    ..RequestRow::default()
+                };
+                let attempt = AttemptRow {
+                    n: 1,
+                    account: account.into(),
+                    provider: "anthropic".into(),
+                    outcome: "completed".into(),
+                    ..AttemptRow::default()
+                };
+                journal::insert(c, &row, &[attempt])?;
+            }
+            Ok(())
+        }))
+        .unwrap();
+        let near = |got: Option<f64>, want: f64| {
+            assert!((got.unwrap() - want).abs() < 1e-9, "{got:?} is not {want}");
+        };
+
+        let now = OffsetDateTime::from_unix_timestamp(NOW).unwrap();
+        let r = report(&store, now, Range::Month).unwrap();
+        let q = r.quota.unwrap();
+        near(Some(q.consumed), 3.5);
+        near(r.projects[0].est_subs, 1.0);
+        near(Some(q.unattributed), 2.5);
+
+        let clients = [("key:ci".to_string(), 0), ("key:late".to_string(), 0)];
+        let since = [NOW - 30 * DAY, NOW - 7 * DAY];
+        let q = client_quota(&store, NOW, &clients, &since).unwrap();
+        near(q[0].pool, 3.5);
+        near(q[0].clients[0], 0.5);
+        assert_eq!(
+            q[0].clients[1], None,
+            "acct-b was not seen used since the journal begins"
+        );
+        // A range the journal covers is split as before.
+        near(q[1].pool, 1.0);
+        near(q[1].clients[0], 0.0);
+    }
+
     #[test]
     fn attribute_follows_the_directory_not_just_the_session() {
         let r = |ts: i64, s: Option<&str>, c: Option<&str>| UsageRow {

@@ -572,6 +572,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn billing_that_comes_and_goes_alerts_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("p.db");
+        let rec = Arc::new(RecordingNotifier::default());
+        let held = |since| vec![acct("held", AccountStatus::Billing, since, None)];
+        let ready = |at| vec![acct("held", AccountStatus::Ready, Some(at), None)];
+        {
+            let store = Arc::new(Store::open(&db).unwrap());
+            let mut a = alerts(&store, &rec, true);
+            assert_eq!(a.evaluate(&held(Some(NOW)), NOW).await.len(), 1);
+            // Each usage check clears the refusal, and the next request meets it again.
+            for h in 1..24 {
+                let at = NOW + Duration::hours(h);
+                a.evaluate(&ready(at), at).await;
+                let fired = a.evaluate(&held(Some(at)), at).await;
+                assert!(fired.is_empty(), "again after {h} h");
+            }
+            // Another account, and another problem of this one, are alerts of their own.
+            let at = NOW + Duration::hours(2);
+            let other = vec![
+                acct("held", AccountStatus::NeedsLogin, Some(at), None),
+                acct("held2", AccountStatus::Billing, Some(at), None),
+            ];
+            assert_eq!(a.evaluate(&other, at).await.len(), 2);
+        }
+        // Across a restart, and with an unknown start.
+        let store = Arc::new(Store::open(&db).unwrap());
+        let at = NOW + Duration::hours(3);
+        for since in [Some(at), None] {
+            let mut a = alerts(&store, &rec, true);
+            assert!(a.evaluate(&held(since), at).await.is_empty(), "{since:?}");
+        }
+        // A day after the alert it is said again, once.
+        let later = NOW + Duration::hours(25);
+        let mut a = alerts(&store, &rec, true);
+        assert_eq!(a.evaluate(&held(Some(later)), later).await.len(), 1);
+        let after = later + Duration::minutes(5);
+        a.evaluate(&ready(after), after).await;
+        assert!(a.evaluate(&held(Some(after)), after).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn notify_off_or_failing_send_still_records_once() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&dir.path().join("p.db")).unwrap());
