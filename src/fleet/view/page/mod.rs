@@ -877,7 +877,7 @@ impl App {
                 // Answered elsewhere while it stands open here: that is no answer opened to change it.
                 let behind = p.behind.as_ref().and_then(|b| b.open.as_ref());
                 if let (Some(Open::Question(Key::Asked(n))), Some(was)) =
-                    (p.open.as_ref().or(behind), &p.read)
+                    (behind.or(p.open.as_ref()), &p.read)
                 {
                     let q = |r: &Read, is: fn(&Question) -> bool| {
                         r.whole.questions.get(n).is_some_and(is)

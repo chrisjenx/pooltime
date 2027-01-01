@@ -63,6 +63,7 @@ fn an_answer_says_that_it_waits_and_leaves_once_it_is_read() {
     // The cursor was on it: `enter` does nothing to what stands there now, and ↓ goes there.
     assert_eq!(p.quick(KeyCode::Enter), Action::None);
     assert!(p.app.lists.held.is_empty() && p.page().open.is_none());
+    assert_eq!(p.quick(KeyCode::Right), Action::None);
     p.quick(KeyCode::Down);
     assert_eq!(p.page().at, Spot::Question(Key::Asked(2)));
     // Nor does it come back.
@@ -129,6 +130,8 @@ fn what_was_being_written_is_not_lost_when_the_answer_comes_from_elsewhere() {
         p.come(&with(6, its.clone()));
         assert_eq!(p.page().open_question(), None);
         p.has("That question is over: what you wrote is in the field.");
+        // The page takes the clock for it.
+        assert!(p.page().moved.is_some(), "{its}");
         p.app.lists.page.as_mut().unwrap().moved = Some(p.now);
         assert_eq!(p.quick(KeyCode::Enter), Action::None, "{its}");
         let all = [before, "Only on pho"].map(str::to_owned);
@@ -140,15 +143,22 @@ fn what_was_being_written_is_not_lost_when_the_answer_comes_from_elsewhere() {
 /// The same while they look at what the assistant decides: it isn't open again when they come back.
 #[test]
 fn one_that_is_answered_elsewhere_does_not_come_back_open() {
-    let mut p = Page_::open(&day(), (104, 60));
-    assert_eq!(p.page().open_question(), Some(&Key::Asked(1)));
-    p.app.do_levels(Spot::Decides, p.now);
-    assert!(p.page().behind.is_some());
-    p.come(&with(6, json!({"answer": yes(NOW)})));
-    p.key(KeyCode::Esc);
-    assert!(p.page().behind.is_none());
-    assert_eq!(p.page().open_question(), None);
-    p.has("waits for the assistant");
+    for inside in [None, Some(Open::Levels(Area::Merge)), Some(Open::Rule(1))] {
+        let mut p = Page_::open(&day(), (104, 60));
+        assert_eq!(p.page().open_question(), Some(&Key::Asked(1)));
+        p.app.do_levels(Spot::Decides, p.now);
+        assert!(p.page().behind.is_some());
+        p.app.lists.page.as_mut().unwrap().open = inside.clone();
+        p.come(&with(6, json!({"answer": yes(NOW)})));
+        for _ in 0..4 {
+            if p.page().behind.is_some() {
+                p.key(KeyCode::Esc);
+            }
+        }
+        assert!(p.page().behind.is_none());
+        assert_eq!(p.page().open_question(), None, "{inside:?}");
+        p.has("waits for the assistant");
+    }
 }
 
 /// However narrow the window: what was asked can be told, and that the answer waits.
