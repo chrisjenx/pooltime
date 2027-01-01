@@ -493,5 +493,10 @@ impl App {
 
 fn said(text: String, at: Instant) -> Status {
     let error = true;
-    Status { text, error, at }
+    Status {
+        text,
+        error,
+        good: false,
+        at,
+    }
 }

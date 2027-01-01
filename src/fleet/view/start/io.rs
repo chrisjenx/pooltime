@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use super::super::client::Client;
 use crate::fleet::claude::prs::parse_remote;
 use crate::fleet::git::git_out;
+use crate::fleet::list::Running;
 use crate::fleet::proto::valid_github_project;
 use crate::fleet::retry;
 
@@ -178,6 +179,11 @@ pub enum Do {
     Stop {
         list: String,
     },
+    /// Pause the assistant of a list, let it go on or turn it off.
+    Turn {
+        list: String,
+        to: Running,
+    },
 }
 
 /// What came of it.
@@ -204,6 +210,12 @@ pub enum Came {
     Stopped {
         list: String,
         got: Result<bool, String>,
+    },
+    /// Why its machine hasn't done so yet, if it hasn't; or why it isn't so: none when nobody said.
+    Turned {
+        list: String,
+        to: Running,
+        got: Result<Option<String>, Option<String>>,
     },
 }
 
@@ -237,6 +249,13 @@ pub async fn ask(c: &Client, what: Do) -> Came {
         Do::Stop { list } => {
             let got = c.setup_stop(&list).await.map_err(|e| why(&e));
             Came::Stopped { list, got }
+        }
+        Do::Turn { list, to } => {
+            let got = match c.assistant_turn(&list, to).await {
+                Ok(waits) => Ok(waits.map(|w| super::shown(w.trim_end_matches('.')))),
+                Err(e) => Err(sure(&e).then(|| why(&e))),
+            };
+            Came::Turned { list, to, got }
         }
         Do::Look { n, dir, login } => {
             let got = apart(move || look(&dir, login, Path::new("gh"))).await;

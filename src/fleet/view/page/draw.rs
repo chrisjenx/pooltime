@@ -395,6 +395,9 @@ fn below(app: &App, page: &Page, rows: &[Row], (top, end): (usize, usize)) -> St
     {
         out.push("sessions".into());
     }
+    if out.is_empty() && rest.iter().any(|r| r.spot == Some(Spot::Turn)) {
+        out.push("pause or turn off".into());
+    }
     out.join(", ")
 }
 

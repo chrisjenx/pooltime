@@ -347,6 +347,7 @@ impl Page {
             | Spot::Ways
             | Spot::Area(_)
             | Spot::Rule(_)
+            | Spot::Turn
             | Spot::HowTo(_) => {
                 vec!["↑↓ to choose, enter to open".into(), chat]
             }
@@ -824,6 +825,7 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('x') if ctrl => self.page_turn(now),
             KeyCode::Char('p') if ctrl => {
                 let of = p.open_question().cloned().and_then(|k| p.in_browser(&k));
                 match of {
@@ -1121,6 +1123,12 @@ impl App {
         })
     }
 
+    /// The box that pauses the assistant or turns it off.
+    fn page_turn(&mut self, now: Instant) {
+        let list = self.page().list.clone();
+        self.ask_to_turn_list(&list, now);
+    }
+
     /// What `enter` does where the cursor is.
     fn page_do(&mut self, now: Instant) -> Action {
         let at = self.page().at.clone();
@@ -1215,6 +1223,7 @@ impl App {
             | Spot::HowTo(_)
             | Spot::Rule(_)
             | Spot::EndRule(_) => return self.do_levels(at, now),
+            Spot::Turn => self.page_turn(now),
             Spot::Message(n) => self.enter_message(n),
             Spot::Fold(Fold::Others) => {
                 let p = self.lists.page.as_ref().expect("a page is open");

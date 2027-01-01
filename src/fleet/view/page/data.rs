@@ -32,9 +32,19 @@ pub struct Head {
     pub running: Running,
     /// How far its set-up is, for one that was set up.
     pub setup: Option<Short>,
+    /// The sessions that it started and that are still its own, while it works or is paused. `None` from a
+    /// server that doesn't say so.
+    pub sessions: Option<Vec<String>>,
+    /// How many questions of its list are open, and the first of them.
+    pub asks: (u64, String),
 }
 
 impl Head {
+    /// It can't go on without them: its page waits for their yes, or a question of its list for an answer.
+    pub fn waits(&self) -> bool {
+        self.is_ready() || (self.running == Running::On && self.asks.0 > 0)
+    }
+
     /// Its page waits for their yes.
     pub fn is_ready(&self) -> bool {
         let ready = self.setup.as_ref().is_some_and(|s| s.is == "ready");
@@ -105,6 +115,11 @@ pub fn heads(v: &Value) -> Vec<Head> {
             title: plain(v["about"]["title"].as_str().unwrap_or_default()),
             running: Running::deserialize(&v["about"]["running"]).unwrap_or_default(),
             setup: short(&v["setup"]),
+            sessions: Option::deserialize(&v["sessions"]).unwrap_or_default(),
+            asks: (
+                v["asks"]["open"].as_u64().unwrap_or(0),
+                plain(v["asks"]["first"].as_str().unwrap_or_default()),
+            ),
         })
     };
     let all = v["lists"].as_array();
