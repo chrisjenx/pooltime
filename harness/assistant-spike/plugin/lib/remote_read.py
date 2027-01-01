@@ -410,14 +410,14 @@ def before_asking(path, keys):
 
 def said_since(path, start, keys):
     """That, from a place in the file on, and whether the owner's last word before each of them lies behind that place."""
-    every, said, out, known, had = {}, [], {}, start == 0, set()
+    every, said, out, known, had, noted = {}, [], {}, start == 0, set(), False
     whole = {"": known}
     with open(path, "rb") as f:
         f.seek(start)
         if start:
             f.readline()  # begins in the middle
         for raw in f:
-            if not (b'"human"' in raw or b'"answers"' in raw or b'"assistant"' in raw and (b'"text"' in raw or b'"updates"' in raw or b"AskUserQuestion" in raw)):
+            if not (b'"human"' in raw or b'"answers"' in raw or b'"assistant"' in raw and (b'"text"' in raw or b'"updates"' in raw or b"AskUserQuestion" in raw or noted)):
                 continue
             try:
                 row = json.loads(raw)
@@ -442,12 +442,15 @@ def said_since(path, start, keys):
                     # What it wrote right before a tool or a dialog mostly comes back from the API so (since Opus 5.5): a summary in a few sentences. The text itself and its
                     # links are written nowhere. With this display the thinking itself is empty, so what has words is never that.
                     said.append({"at": row.get("timestamp"), "text": b["thinking"].strip().encode("utf-8", "replace").decode(), "short": True, "in": message.get("id")})
+                    noted = True  # for the tool that comes next: another one before the dialog, and it isn't about that
                 elif b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion" and b.get("id"):
                     asked = (b.get("input") or {}).get("questions")
                     every[b["id"]] = [q for q in asked if isinstance(q, dict)] if isinstance(asked, list) else []
                     if b["id"] in keys:
-                        led = said and said[-1].get("short") and said[-1]["in"] and said[-1]["in"] == message.get("id")  # written together with the dialog
+                        led = noted and said and said[-1].get("short") and said[-1]["in"] and said[-1]["in"] == message.get("id")  # written together with the dialog
                         out[b["id"]], whole[b["id"]] = kept([*said[:-1], {**said[-1], "led": True}] if led else said), known
+                if b.get("type") == "tool_use":
+                    noted = False
     whole[""] = known
     return {**out, "": kept(said)}, all(whole.get(k) for k in ("", *keys))
 

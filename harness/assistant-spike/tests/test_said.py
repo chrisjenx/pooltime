@@ -125,7 +125,9 @@ class Said(unittest.TestCase):
                 self.assertEqual([m["text"] for m in look.belonging(q)], [PRICES], (ask, left))
 
     def test_thinking_and_an_update_before_another_tool_are_not_the_message_before_the_dialog(self):
-        for rows_ in ([*update(self.LOST, of="m8"), *works()], update(self.LOST, thinkingDisplay="summarized"), update(self.LOST, isSidechain=True)):
+        beside = works()[0]  # two tools in one message, and the note is for the first
+        beside["message"]["id"] = "m9"
+        for rows_ in ([*update(self.LOST, of="m8"), *works()], [*update(self.LOST), beside], update(self.LOST, thinkingDisplay="summarized"), update(self.LOST, isSidechain=True)):
             self.s.write("questions.json", [])
             self.assertEqual(look.belonging(self.look(owner("go"), *rows_, asks_in("m9", self.POINTS))), [])
 
