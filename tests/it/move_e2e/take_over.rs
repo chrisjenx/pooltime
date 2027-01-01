@@ -46,6 +46,24 @@ fn model(rig: &Rig) {
     });
 }
 
+/// The profile has the fleet's MCP server, which an agent enters only for a server at a public https URL.
+fn has_the_fleets_tools(rig: &Rig) {
+    use pooltime::fleet::agent::mcp::{fleet_entry, header_command, FLEET_MCP_NAME};
+    let cfg = &rig.mini.cfg;
+    let helper = header_command(
+        Path::new(env!("CARGO_BIN_EXE_pooltime")),
+        cfg.cert.parent().unwrap(),
+    );
+    let file = rig.mini.config.join(".claude.json");
+    let mut v: Value = serde_json::from_str(&read(&file)).unwrap();
+    v["mcpServers"][FLEET_MCP_NAME] = fleet_entry(&cfg.server, &PROFILE[1..], &helper);
+    write(&file, &v.to_string());
+    let file = rig.mini.config.join("settings.json");
+    let mut v: Value = serde_json::from_str(&read(&file)).unwrap();
+    v["permissions"] = json!({"allow": ["Read", format!("mcp__{FLEET_MCP_NAME}")]});
+    write(&file, &v.to_string());
+}
+
 async fn ask(rig: &Rig, method: &str, path: &str, body: Value) -> (u16, Value) {
     let r = rig.view.req(method, &format!("/fleet/v1/lists{path}"));
     let r = r.json(&body).send().await.unwrap();
@@ -119,6 +137,7 @@ async fn e2e_a_list_that_was_taken_over_gets_its_assistant_and_goes_back() {
     };
     let rig = Rig::new(setup).await;
     model(&rig);
+    has_the_fleets_tools(&rig);
     let d = tempfile::tempdir().unwrap();
     let dir = shop(d.path());
     let file = dir.join("settings.json");
