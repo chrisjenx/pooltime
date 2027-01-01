@@ -1387,7 +1387,7 @@
         (pool.accounts === 1 ? " subscription." : " subscriptions."));
     }
     if (!parts.length) return null;
-    const cut = active.some(cutShort) ? " No request from before the last " + spanOf(recorded()) + " is recorded, so keys count from then." : "";
+    const cut = active.some(cutShort) ? " No request from before " + clock(ui.keys.doc.recorded_since) + " is recorded, so keys count from then." : "";
     return [h("p", { class: "keysum", text: "Last 7 days: " + parts.join(" ") + cut }),
       h("p", { class: "section-note last", text: "Subscription use is an estimate: what each account used of its weekly allowance, " +
         "split between the requests it served by their tokens. 100% is all one subscription may use in a week." })];
@@ -1411,7 +1411,7 @@
   // The time a key's 7 days cover: the numbers of a younger key, or of a shorter record, are never
   // scaled up.
   function keySpan(k) {
-    if (cutShort(k)) return "last " + spanOf(recorded()) + ", nothing older is recorded";
+    if (cutShort(k)) return "since " + clock(ui.keys.doc.recorded_since) + ", nothing older is recorded";
     return keyAge(k) < 7 * DAY_MS ? "its first " + spanOf(keyAge(k)) : "last 7 days";
   }
 

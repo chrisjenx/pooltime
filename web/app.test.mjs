@@ -326,10 +326,10 @@ const tests = {
     assert.match(await text(ago(60)), /14% a week on average/);
     assert.match(await text(ago(21)), /20% a week on average/);
     assert.doesNotMatch(await text(ago(10)), /a week on average/, 'too short for an average');
-    const older = /No request from before the last 3 days is recorded/;
+    const older = /No request from before [^.]+ is recorded, so keys count from then/;
     assert.match(await text(ago(60)), /last 7 days · 1 session/);
     assert.doesNotMatch(await text(ago(60)), older);
-    assert.match(await text(ago(3)), /last 3 days, nothing older is recorded/);
+    assert.match(await text(ago(3)), /since [^·]+, nothing older is recorded · 1 session/);
     assert.match(await text(ago(3)), older, 'beside what the whole pool used in 7 days');
     // A new pool's first request comes a little after its first key.
     Object.assign(key, { created_at: ago(3.01) });

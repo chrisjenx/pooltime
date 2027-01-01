@@ -167,16 +167,16 @@ impl Alerts {
                 Ok(Some(n)) => due.push(n),
                 Ok(None) => {}
                 Err(()) => {
-                    // Retried next time (the account is not marked as seen).
+                    // Retried next time: the account counts as not seen, unless it was in this
+                    // state before (then the state's own alert is not the one that is owed).
                     let id = accounts
                         .iter()
                         .map(|a| &a.id)
                         .find(|id| id.as_str() == ev.subject);
                     if let Some(id) = id {
-                        match self.prev.get(id) {
-                            Some(p) => seen.insert(id.clone(), p),
-                            None => seen.remove(id),
-                        };
+                        if self.prev.get(id) != seen.get(id) {
+                            seen.remove(id);
+                        }
                     }
                 }
             }
@@ -653,6 +653,14 @@ mod tests {
             let at = later + Duration::hours(hours);
             let got = a.evaluate(&held(Some(after)), at).await.len();
             assert_eq!(got, fired, "{hours} h after the alert");
+        }
+        // While one is held back, the account's other problems are still said, each time.
+        for hours in [61, 63, 65, 67] {
+            let at = later + Duration::hours(hours);
+            let dead = [acct("held", AccountStatus::NeedsLogin, Some(at), None)];
+            assert_eq!(a.evaluate(&dead, at).await.len(), 1, "{hours} h");
+            let back = at + Duration::hours(1);
+            a.evaluate(&held(Some(back)), back).await;
         }
     }
 
