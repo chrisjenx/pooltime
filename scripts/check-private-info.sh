@@ -19,6 +19,12 @@
 #             Actions secret in CI) or, locally, the file $POOLTIME_PRIVATE_TERMS_FILE
 #             (default ~/.config/pooltime/private-terms). Blank lines and `#` lines are ignored.
 #             A match prints only `file:line: matches private term #N`, never the term.
+#   author    who the commits are by, as every commit publishes an address. --staged: refuses when
+#             git has no configured address and would fail or make one up from the login and machine
+#             name; any configured one passes. --base, only with CHECK_AUTHORS=true (CI, for pull
+#             requests from this repository): each commit's author and committer must have one of
+#             GitHub's addresses or the project's, which are the authors of the squash merges that
+#             <ref> holds, bots aside. Never prints an address.
 #
 # Repository-wide exceptions (placeholder values, files a check does not apply to) live in
 # `.private-info-allow`. A single line is exempt from the checks above, except `term`, when it
@@ -103,6 +109,60 @@ if ! printf '%s\n' "$PRIVATE_TERMS" | grep -q '^[[:space:]]*[^#[:space:]]'; then
         echo "::warning::PRIVATE_TERMS is not available here (fork or Dependabot PR): private terms were not checked"
 fi
 
+# Whether the next commit's $1 (AUTHOR or COMMITTER) has an address git was given, not one it made up.
+# user.useConfigOnly makes git refuse $EMAIL, and a missing name too: `git var` has the last word.
+has_address() {
+    case $1 in
+    AUTHOR) given=${GIT_AUTHOR_EMAIL:-$(git config author.email || true)} ;;
+    *) given=${GIT_COMMITTER_EMAIL:-$(git config committer.email || true)} ;;
+    esac
+    [ -n "${given:-$(git config user.email || true)}${EMAIL:-}" ] || return 1
+    # Its error message can name the login and the machine.
+    git var "GIT_$1_IDENT" >/dev/null 2>&1
+}
+
+author_finding() {
+    author_findings=1
+    echo "$1"
+    [ "${GITHUB_ACTIONS:-}" != true ] || echo "::error::$1"
+}
+
+author_findings=0
+if [ "$mode" = staged ]; then
+    for who in AUTHOR COMMITTER; do
+        has_address "$who" ||
+            author_finding "next commit: git has no configured name or address for the $(echo "$who" | tr '[:upper:]' '[:lower:]') (author)"
+    done
+elif [ "$mode" = base ] && [ "${CHECK_AUTHORS:-}" = true ]; then
+    # Only GitHub's own squash merges, `title (#N)`: their author is the address of a GitHub
+    # account. Other commits on main can hold any address.
+    project=$(git log --fixed-strings --committer='<noreply@github.com>' --format='%ae%x09%an%x09%s' "$base" --) || exit 2
+    project=$(printf '%s\n' "$project" |
+        awk -F '\t' '$1 != "" && $2 !~ /\[bot\]$/ && $3 ~ /\(#[0-9]+\)$/ { print $1 }' | sort -u)
+    commits=$(git log --format='%h author %ae%n%h committer %ce' "$base..HEAD" --) || exit 2
+    while read -r id who address; do
+        case $address in
+        noreply@github.com | *@users.noreply.github.com) continue ;;
+        esac
+        [ -n "$id" ] || continue
+        if [ -z "$project" ]; then
+            echo "check-private-info: no squash merge in the history of the base, so the project's" \
+                "address is unknown: fetch all of main (a shallow clone?)" >&2
+            exit 2
+        fi
+        printf '%s\n' "$project" | grep -Fxiq -e "$address" ||
+            author_finding "commit $id: $who address is neither GitHub's nor the project's (author)"
+    done <<EOF
+$commits
+EOF
+fi
+if [ "$author_findings" = 1 ]; then
+    echo "check-private-info: set up git in this checkout as AGENTS.md says (\"Set up a checkout\");" \
+        "in a fork your own address is fine. Refused commits: put the branch's whole change into one" \
+        "commit on a new branch from origin/main, with a message of your own (git merge --squash <old branch>," \
+        "then git commit -m)." >&2
+fi
+
 # Produce `path<TAB>line<TAB>text` records for the lines to check.
 records() {
     case $mode in
@@ -153,6 +213,7 @@ records() {
     esac
 }
 
+status=0
 records "$@" | awk -v allow_file="$allow_file" -v gha="${GITHUB_ACTIONS:-}" '
 function glob_re(g,    r, i, c) {
     r = "^"
@@ -390,4 +451,6 @@ END {
         exit 1
     }
     printf "check-private-info: %d line(s) checked, nothing found\n", NR > "/dev/stderr"
-}'
+}' || status=$?
+[ "$status" != 0 ] || status=$author_findings
+exit "$status"

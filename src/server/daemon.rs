@@ -257,11 +257,7 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
 /// How often a lingering worker tells the supervisor so ([`FromWorker::Lingering`]).
 const LINGER_SAY: Duration = Duration::from_secs(60);
 
-/// How long an exiting worker waits for the newer one's fleet server before it answers the polls
-/// waiting at its own.
-const END_WAITS_MAX: Duration = Duration::from_secs(5);
-
-/// Handed off and drained: answer the agents' polls that wait here, then carry the SSH connections
+/// Handed off and drained: see the hand-over to the newer fleet server through, then carry the SSH connections
 /// and port tunnels this generation's fleet server joined until they end, for at most
 /// [`LINGER_MAX`]. They are spliced sockets of this process, so its exit would cut them (a copy
 /// stops halfway), while the generation that serves now can't take them over. Ends at once when
@@ -274,7 +270,7 @@ async fn linger(app: &AppState, ctl: &Control) {
     tokio::select! {
         biased;
         _ = until(&mut rx, |o| o.stop || o.force || o.orphaned) => {}
-        () = fleet.end_waits(END_WAITS_MAX) => {}
+        () = fleet.leave() => {}
     }
     let open = fleet.pairings().carried();
     if open == 0 {
@@ -532,6 +528,11 @@ async fn serve_supervised(
                 release(&app, bg).await;
                 tracing::info!("background work released for the handoff");
                 ctl.send(&FromWorker::Released);
+                // What follows the fleet server here moves to the newer one now, not after
+                // the drain. [`linger`] waits for it too.
+                if let Some(fleet) = app.fleet.clone() {
+                    tokio::spawn(async move { fleet.hand_over().await });
+                }
             }
         }
     });

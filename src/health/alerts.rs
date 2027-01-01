@@ -14,7 +14,12 @@
 //!   makes the key `<account>:<state>:unknown`; once recorded it suppresses every later entry
 //!   into that state with an unknown `since`, in this process and after restarts alike, until
 //!   retention prunes the row. That is intended: without a start time, re-entries cannot be told
-//!   apart, and at most once beats spam. An account that is `erroring` with its token host down as
+//!   apart, and at most once beats spam.
+//!   A `billing` problem is also sent at most once a day per account ([`BILLING_QUIET`]): a usage
+//!   check that works clears the state ([`crate::accounts::StateBook::replace_poll_snapshot`]) and
+//!   the next request may be refused again, minutes later and with a new `since`. One that is still
+//!   there when the day is over is sent then.
+//!   An account that is `erroring` with its token host down as
 //!   the latest failure ([`is_outage`]) is alerted once that has lasted [`OUTAGE_GRACE`]: it hits every
 //!   account at once, nobody can do anything about it, and it is mostly over sooner.
 //! - **Runway** (pool-wide): the runway forecast ([`crate::analytics::runway`]) is at risk, i.e.
@@ -91,13 +96,33 @@ struct Event {
     /// The account (or `pool` for a pool-wide event).
     subject: String,
     keys: Vec<String>,
-    /// Also suppressed by a recorded `<prefix><unix>` key within [`NEAR_SECS`] of this time
-    /// (the runway's reset cycle, whose `resets_at` jitters by seconds).
-    near: Option<(&'static str, i64)>,
+    /// Also suppressed by what is recorded already.
+    near: Option<Near>,
     message: String,
     action: &'static str,
 }
 
+/// A recorded alert that stands for a new one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Near {
+    /// A `<prefix><unix>` key within [`NEAR_SECS`] of this time (the runway's reset cycle, whose
+    /// `resets_at` jitters by seconds).
+    Time(&'static str, i64),
+    /// A key with this prefix, recorded less than this long ago.
+    Sent(String, Duration),
+}
+
+/// What [`Alerts::fire`] finds of an event.
+enum Fresh {
+    Yes,
+    /// Sent before.
+    No,
+    /// Not now, but if it is still so when the quiet time is over.
+    Later,
+}
+
+/// How long an account's billing problem is not sent again, whatever its start.
+const BILLING_QUIET: Duration = Duration::days(1);
 /// Runway keys: `pool:runway:<cycle>`.
 const RUNWAY_PREFIX: &str = "pool:runway:";
 /// Two reset-cycle times this close are the same cycle.
@@ -171,16 +196,16 @@ impl Alerts {
                 Ok(Some(n)) => due.push(n),
                 Ok(None) => {}
                 Err(()) => {
-                    // Not recorded: retried next time (the account is not marked as seen).
+                    // Retried next time: the account counts as not seen, unless it was in this
+                    // state before (then the state's own alert is not the one that is owed).
                     let id = accounts
                         .iter()
                         .map(|a| &a.id)
                         .find(|id| id.as_str() == ev.subject);
                     if let Some(id) = id {
-                        match self.prev.get(id) {
-                            Some(p) => seen.insert(id.clone(), p),
-                            None => seen.remove(id),
-                        };
+                        if self.prev.get(id) != seen.get(id) {
+                            seen.remove(id);
+                        }
                     }
                 }
             }
@@ -201,29 +226,42 @@ impl Alerts {
     }
 
     /// Record `ev`'s keys, then show it when one of them is new (and no key near it was
-    /// recorded). `Err` when the keys could not be recorded (nothing shown; logged).
+    /// recorded). `Err` when it is to be tried again: the keys could not be recorded (nothing
+    /// shown; logged), or it is too soon after another one ([`Near::Sent`]).
     async fn fire(&self, ev: &Event, now: OffsetDateTime) -> Result<Option<Notification>, ()> {
-        let (keys, near) = (ev.keys.clone(), ev.near);
+        let (keys, near) = (ev.keys.clone(), ev.near.clone());
         let ts = now.unix_timestamp();
         // Recorded before anything is shown; only a key new to the table fires.
-        let fresh = self
+        match self
             .store
             .exec(move |conn| {
                 let tx = conn.transaction()?;
                 let mut near_hit = false;
-                if let Some((prefix, at)) = near {
-                    let mut st = tx.prepare(
-                        "SELECT key FROM alerts_sent WHERE substr(key, 1, length(?1)) = ?1",
-                    )?;
-                    let rows = st.query_map([prefix], |r| r.get::<_, String>(0))?;
-                    for k in rows {
-                        near_hit |= k?[prefix.len()..]
-                            .parse::<i64>()
-                            .is_ok_and(|t| (t - at).abs() <= NEAR_SECS);
+                let later = matches!(near, Some(Near::Sent(..)));
+                match near {
+                    Some(Near::Time(prefix, at)) => {
+                        let mut st = tx.prepare(
+                            "SELECT key FROM alerts_sent WHERE substr(key, 1, length(?1)) = ?1",
+                        )?;
+                        let rows = st.query_map([prefix], |r| r.get::<_, String>(0))?;
+                        for k in rows {
+                            near_hit |= k?[prefix.len()..]
+                                .parse::<i64>()
+                                .is_ok_and(|t| (t - at).abs() <= NEAR_SECS);
+                        }
                     }
+                    Some(Near::Sent(prefix, quiet)) => {
+                        near_hit = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM alerts_sent
+                             WHERE substr(key, 1, length(?1)) = ?1 AND ts > ?2)",
+                            rusqlite::params![prefix, ts - quiet.whole_seconds()],
+                            |r| r.get(0),
+                        )?;
+                    }
+                    None => {}
                 }
                 if near_hit {
-                    return Ok(false);
+                    return Ok(if later { Fresh::Later } else { Fresh::No });
                 }
                 let mut fresh = false;
                 for k in &keys {
@@ -233,18 +271,17 @@ impl Alerts {
                     )? == 1;
                 }
                 tx.commit()?;
-                Ok(fresh)
+                Ok(if fresh { Fresh::Yes } else { Fresh::No })
             })
-            .await;
-        let fresh = match fresh {
-            Ok(f) => f,
+            .await
+        {
+            Ok(Fresh::Yes) => {}
+            Ok(Fresh::No) => return Ok(None),
+            Ok(Fresh::Later) => return Err(()),
             Err(e) => {
                 tracing::warn!(subject = %ev.subject, error = %format!("{e:#}"), "could not record alert");
                 return Err(());
             }
-        };
-        if !fresh {
-            return Ok(None);
         }
         let n = Notification {
             message: ev.message.clone(),
@@ -285,7 +322,7 @@ fn runway_event(r: &Runway, now: OffsetDateTime, offset: UtcOffset) -> Option<Ev
     Some(Event {
         subject: "pool".into(),
         keys: vec![format!("{RUNWAY_PREFIX}{cycle}")],
-        near: r.cycle.map(|c| (RUNWAY_PREFIX, c)),
+        near: r.cycle.map(|c| Near::Time(RUNWAY_PREFIX, c)),
         message: runway::message(r, now, offset)?,
         action: OPEN,
     })
@@ -323,7 +360,8 @@ fn events(
                 out.push(Event {
                     subject: a.id.to_string(),
                     keys: vec![format!("{}:{label}:{since}", a.id)],
-                    near: None,
+                    near: (a.status == AccountStatus::Billing)
+                        .then(|| Near::Sent(format!("{}:{label}:", a.id), BILLING_QUIET)),
                     message,
                     action,
                 });
@@ -603,6 +641,62 @@ mod tests {
             vec!["flaky is erroring", "held has a billing problem"]
         );
         assert!(rec.sent().iter().all(|n| n.action == "open pooltime"));
+    }
+
+    #[tokio::test]
+    async fn billing_that_comes_and_goes_alerts_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("p.db");
+        let rec = Arc::new(RecordingNotifier::default());
+        let held = |since| vec![acct("held", AccountStatus::Billing, since, None)];
+        let ready = |at| vec![acct("held", AccountStatus::Ready, Some(at), None)];
+        {
+            let store = Arc::new(Store::open(&db).unwrap());
+            let mut a = alerts(&store, &rec, true);
+            assert_eq!(a.evaluate(&held(Some(NOW)), NOW).await.len(), 1);
+            // Each usage check clears the refusal, and the next request meets it again.
+            for h in 1..24 {
+                let at = NOW + Duration::hours(h);
+                a.evaluate(&ready(at), at).await;
+                let fired = a.evaluate(&held(Some(at)), at).await;
+                assert!(fired.is_empty(), "again after {h} h");
+            }
+            // Another account, and another problem of this one, are alerts of their own.
+            let at = NOW + Duration::hours(2);
+            let other = vec![
+                acct("held", AccountStatus::NeedsLogin, Some(at), None),
+                acct("held2", AccountStatus::Billing, Some(at), None),
+            ];
+            assert_eq!(a.evaluate(&other, at).await.len(), 2);
+        }
+        // Across a restart, and with an unknown start.
+        let store = Arc::new(Store::open(&db).unwrap());
+        let at = NOW + Duration::hours(3);
+        for since in [Some(at), None] {
+            let mut a = alerts(&store, &rec, true);
+            assert!(a.evaluate(&held(since), at).await.is_empty(), "{since:?}");
+        }
+        // A day after the alert it is said again, once.
+        let later = NOW + Duration::hours(25);
+        let mut a = alerts(&store, &rec, true);
+        assert_eq!(a.evaluate(&held(Some(later)), later).await.len(), 1);
+        let after = later + Duration::minutes(5);
+        a.evaluate(&ready(after), after).await;
+        assert!(a.evaluate(&held(Some(after)), after).await.is_empty());
+        // One that stays is not lost: it is said when the day is over, and once.
+        for (hours, fired) in [(1, 0), (23, 0), (24, 1), (25, 0), (60, 0)] {
+            let at = later + Duration::hours(hours);
+            let got = a.evaluate(&held(Some(after)), at).await.len();
+            assert_eq!(got, fired, "{hours} h after the alert");
+        }
+        // While one is held back, the account's other problems are still said, each time.
+        for hours in [61, 63, 65, 67] {
+            let at = later + Duration::hours(hours);
+            let dead = [acct("held", AccountStatus::NeedsLogin, Some(at), None)];
+            assert_eq!(a.evaluate(&dead, at).await.len(), 1, "{hours} h");
+            let back = at + Duration::hours(1);
+            a.evaluate(&held(Some(back)), back).await;
+        }
     }
 
     #[tokio::test]

@@ -212,12 +212,17 @@ class TranscriptRepository(
 
     private suspend fun follow() {
         var wait = backoffMin
+        // The server ended a stream it had served: a newer one has taken over.
+        var ended = false
         while (true) {
             val api = connection.api() ?: return
-            _state.update { if (it.link is Link.Reconnecting) it else it.copy(link = Link.Connecting) }
+            if (!ended) _state.update { if (it.link is Link.Reconnecting) it else it.copy(link = Link.Connecting) }
+            ended = false
             var error: ApiError? = null
+            var heard = false
             try {
                 api.transcript(sessionId, after).flowOn(io).collect { ev ->
+                    heard = true
                     wait = backoffMin
                     when (ev) {
                         is TranscriptEvent.History -> {
@@ -247,6 +252,12 @@ class TranscriptRepository(
                 error = e
             } catch (e: Exception) {
                 error = FleetApi.mapNetworkError(e)
+            }
+            // Asked again at once, and nothing is said of it.
+            if (error == null && heard) {
+                ended = true
+                delay(AGAIN_AFTER_END)
+                continue
             }
             // Nothing shown yet: say why rather than spin (the attempts go on, and Retry asks at once).
             if (error != null && !_state.value.loaded && !error.machineOffline()) {

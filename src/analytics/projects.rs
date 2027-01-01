@@ -16,6 +16,10 @@
 //! estimate: accounts are sampled, not metered per request, and an account's consumption with no
 //! journaled tokens behind it stays unattributed (`quota.unattributed`). Without any sampled
 //! consumption in the range the estimate is `null`; nothing is made up.
+//!
+//! The journal can be shorter than the range (`journal_days`, `journal_max_requests`,
+//! `journal_max_mb`, a young pool). Only what was consumed since its oldest request is split then ([`Consumed`]); what came
+//! before is unattributed too, since the requests it went to are not there any more.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -24,9 +28,10 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use super::attribution::UNKNOWN;
-use super::burn::consumed_between;
+use super::burn::{consumed_between, consumed_since};
+use crate::store::journal;
 use crate::store::projects::{for_each_usage_row, projects as cwd_projects, usage_rows, UsageRow};
-use crate::store::usage_history::{self, WINDOW_7D};
+use crate::store::usage_history::{self, HistRow, WINDOW_7D};
 use crate::store::Store;
 
 /// Sessions listed (most usage first); `sessions_total` counts them all.
@@ -170,7 +175,8 @@ pub struct Quota {
     /// Subscriptions consumed by all sampled accounts in the range.
     #[serde(serialize_with = "round4")]
     pub consumed: f64,
-    /// The part spent on accounts with no journaled tokens in the range.
+    /// The part with no journaled tokens behind it: spent on accounts that have none in the
+    /// range, or before the journal's oldest request.
     #[serde(serialize_with = "round4")]
     pub unattributed: f64,
 }
@@ -251,7 +257,27 @@ impl Acc {
     }
 }
 
-/// Per account: its consumption in the range and its total weighted tokens.
+/// What the accounts consumed in a range, per account.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Consumed {
+    /// In the whole range.
+    pub range: BTreeMap<String, f64>,
+    /// In the part of it that the journal covers: what its requests can have used.
+    pub journaled: BTreeMap<String, f64>,
+}
+
+impl Consumed {
+    /// From usage `history`, for the range `[from, to]` and a journal whose oldest request is at
+    /// `oldest` (`None`: it is empty).
+    fn between(history: &[HistRow], from: i64, to: i64, oldest: Option<i64>) -> Consumed {
+        Consumed {
+            range: consumed_between(history, from, to),
+            journaled: consumed_since(history, from, to, oldest.unwrap_or(from)),
+        }
+    }
+}
+
+/// Per account: its consumption in the journaled part of the range and its total weighted tokens.
 struct QuotaSplit {
     by_account: BTreeMap<String, (f64, f64)>,
     known: bool,
@@ -259,13 +285,14 @@ struct QuotaSplit {
 
 impl QuotaSplit {
     /// From each account's consumption and all its weighted tokens in the same range.
-    fn new(consumed: &BTreeMap<String, f64>, weights: &BTreeMap<String, f64>) -> QuotaSplit {
+    fn new(consumed: &Consumed, weights: &BTreeMap<String, f64>) -> QuotaSplit {
         QuotaSplit {
             by_account: consumed
+                .journaled
                 .iter()
                 .map(|(a, c)| (a.clone(), (*c, weights.get(a).copied().unwrap_or(0.0))))
                 .collect(),
-            known: !consumed.is_empty(),
+            known: !consumed.range.is_empty(),
         }
     }
 
@@ -296,13 +323,8 @@ fn by_usage(a: &Line, b: &Line) -> std::cmp::Ordering {
 }
 
 /// Build the report from journal `rows` (oldest first) and each account's 7-day consumption in
-/// the range (`consumed`, from [`consumed_between`]).
-pub fn compute(
-    rows: &[UsageRow],
-    consumed: &BTreeMap<String, f64>,
-    range: Range,
-    now: i64,
-) -> ProjectReport {
+/// the range.
+pub fn compute(rows: &[UsageRow], consumed: &Consumed, range: Range, now: i64) -> ProjectReport {
     let mut totals = Usage::default();
     let mut account_weight: BTreeMap<String, f64> = BTreeMap::new();
     let mut projects: BTreeMap<String, Acc> = BTreeMap::new();
@@ -329,13 +351,17 @@ pub fn compute(
     }
 
     let unattributed: f64 = consumed
+        .range
         .iter()
-        .filter(|(a, _)| account_weight.get(*a).copied().unwrap_or(0.0) <= 0.0)
-        .map(|(_, c)| c)
+        .map(|(a, c)| {
+            let served = account_weight.get(a).copied().unwrap_or(0.0) > 0.0;
+            let split = consumed.journaled.get(a).filter(|_| served);
+            (c - split.copied().unwrap_or(0.0)).max(0.0)
+        })
         .sum();
     let quota_split = QuotaSplit::new(consumed, &account_weight);
     let quota = quota_split.known.then(|| Quota {
-        consumed: consumed.values().sum(),
+        consumed: consumed.range.values().sum(),
         unattributed,
     });
 
@@ -431,7 +457,8 @@ pub fn report(store: &Store, now: OffsetDateTime, range: Range) -> anyhow::Resul
     let known = store.read(cwd_projects)?;
     attribute(&mut rows, &known);
     let history = store.read(|c| usage_history::rows_since(c, WINDOW_7D, since))?;
-    let consumed = consumed_between(&history, since, now);
+    let oldest = store.read(journal::oldest)?;
+    let consumed = Consumed::between(&history, since, now, oldest);
     Ok(compute(&rows, &consumed, range, now))
 }
 
@@ -484,15 +511,16 @@ pub fn client_quota(
         })
     })?;
     let history = store.read(|c| usage_history::rows_since(c, WINDOW_7D, oldest))?;
+    let begins = store.read(journal::oldest)?;
     let none = HashMap::new();
     Ok(since
         .iter()
         .zip(&windows)
         .map(|(from, (all, by_client))| {
-            let consumed = consumed_between(&history, *from, now);
+            let consumed = Consumed::between(&history, *from, now, begins);
             let split = QuotaSplit::new(&consumed, all);
             ClientQuota {
-                pool: split.known.then(|| consumed.values().sum()),
+                pool: split.known.then(|| consumed.range.values().sum()),
                 clients: (0..clients.len())
                     .map(|i| {
                         let used = by_client.get(&i).unwrap_or(&none);
@@ -500,7 +528,7 @@ pub fn client_quota(
                         let weighs = used.values().any(|w| *w > 0.0);
                         let measured = used
                             .iter()
-                            .any(|(a, w)| *w > 0.0 && consumed.contains_key(a));
+                            .any(|(a, w)| *w > 0.0 && consumed.journaled.contains_key(a));
                         split.estimate(used).filter(|_| measured || !weighs)
                     })
                     .collect(),
@@ -552,7 +580,7 @@ mod tests {
 
     #[test]
     fn totals_shares_and_accounts_per_project() {
-        let r = compute(&fixture(), &BTreeMap::new(), Range::Day, NOW);
+        let r = compute(&fixture(), &Consumed::default(), Range::Day, NOW);
         assert_eq!(r.range, "24h");
         assert_eq!(r.totals.requests, 6);
         assert_eq!(r.totals.tokens, 2300 + 100 + 20 + 10);
@@ -603,6 +631,10 @@ mod tests {
             ("acct-b".to_string(), 0.1),
             ("idle".to_string(), 0.05),
         ]);
+        let consumed = Consumed {
+            range: consumed.clone(),
+            journaled: consumed,
+        };
         let r = compute(&fixture(), &consumed, Range::Week, NOW);
         let q = r.quota.clone().unwrap();
         assert!((q.consumed - 0.45).abs() < 1e-9);
@@ -642,7 +674,7 @@ mod tests {
                 (5, 0, 0, 0),
             ),
         ];
-        let r = compute(&rows, &BTreeMap::new(), Range::Day, NOW);
+        let r = compute(&rows, &Consumed::default(), Range::Day, NOW);
         let labels: Vec<&str> = r.projects.iter().map(|p| p.project.as_str()).collect();
         assert_eq!(labels, ["acme (aaaa)", "acme (bbbb)"]);
         assert_eq!(r.sessions[1].project, "acme (bbbb)");
@@ -650,7 +682,7 @@ mod tests {
 
     #[test]
     fn empty_journal() {
-        let r = compute(&[], &BTreeMap::new(), Range::Month, NOW);
+        let r = compute(&[], &Consumed::default(), Range::Month, NOW);
         assert_eq!(r.totals, Usage::default());
         assert!(r.projects.is_empty() && r.sessions.is_empty());
         assert_eq!(r.since, rfc3339(NOW - 30 * 86_400));
@@ -659,7 +691,7 @@ mod tests {
     #[test]
     fn report_reads_journal_and_usage_history() {
         use crate::analytics::attribution::Project;
-        use crate::store::journal::{self, AttemptRow, RequestRow};
+        use crate::store::journal::{AttemptRow, RequestRow};
         use crate::store::usage_history::{insert_sample, Point};
 
         let dir = tempfile::tempdir().unwrap();
@@ -708,6 +740,81 @@ mod tests {
         assert!((r.quota.unwrap().consumed - 0.05).abs() < 1e-9);
     }
 
+    /// The journal goes back 10 days: what was used before that is nobody's, not theirs.
+    #[test]
+    fn a_short_journal_gets_only_what_was_used_since_it_begins() {
+        use crate::store::journal::{AttemptRow, RequestRow};
+        use crate::store::usage_history::{insert_sample, Point};
+        const DAY: i64 = 86_400;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("pooltime.db")).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(store.exec(|c| {
+            // acct-a: 2.0 before the journal begins, 1.0 since. acct-b: 0.5, all before.
+            for (account, end, used) in [
+                ("acct-a", NOW - 22 * DAY, 1.0),
+                ("acct-a", NOW - 14 * DAY, 1.0),
+                ("acct-a", NOW - 2 * DAY, 1.0),
+                ("acct-b", NOW - 14 * DAY, 0.5),
+            ] {
+                let reset = Some(end + DAY);
+                for (ts, util) in [(end - 4 * DAY, 0.0), (end, used)] {
+                    insert_sample(c, account, WINDOW_7D, &Point { ts, util, reset })?;
+                }
+            }
+            for (id, ts, client, account) in [
+                ("a", NOW - 10 * DAY, Some("key:ci"), "acct-a"),
+                ("b", NOW - 3 * DAY, None, "acct-a"),
+                ("c", NOW - 3 * DAY, Some("key:late"), "acct-b"),
+            ] {
+                let row = RequestRow {
+                    id: id.into(),
+                    ts,
+                    path: Some("/v1/messages".into()),
+                    outcome: "completed".into(),
+                    client: client.map(str::to_string),
+                    output_tokens: Some(10),
+                    ..RequestRow::default()
+                };
+                let attempt = AttemptRow {
+                    n: 1,
+                    account: account.into(),
+                    provider: "anthropic".into(),
+                    outcome: "completed".into(),
+                    ..AttemptRow::default()
+                };
+                journal::insert(c, &row, &[attempt])?;
+            }
+            Ok(())
+        }))
+        .unwrap();
+        let near = |got: Option<f64>, want: f64| {
+            assert!((got.unwrap() - want).abs() < 1e-9, "{got:?} is not {want}");
+        };
+
+        let now = OffsetDateTime::from_unix_timestamp(NOW).unwrap();
+        let r = report(&store, now, Range::Month).unwrap();
+        let q = r.quota.unwrap();
+        near(Some(q.consumed), 3.5);
+        near(r.projects[0].est_subs, 1.0);
+        near(Some(q.unattributed), 2.5);
+
+        let clients = [("key:ci".to_string(), 0), ("key:late".to_string(), 0)];
+        let since = [NOW - 30 * DAY, NOW - 7 * DAY];
+        let q = client_quota(&store, NOW, &clients, &since).unwrap();
+        near(q[0].pool, 3.5);
+        near(q[0].clients[0], 0.5);
+        assert_eq!(
+            q[0].clients[1], None,
+            "acct-b was not seen used since the journal begins"
+        );
+        // A range the journal covers is split as before.
+        near(q[1].pool, 1.0);
+        near(q[1].clients[0], 0.0);
+    }
+
     #[test]
     fn attribute_follows_the_directory_not_just_the_session() {
         let r = |ts: i64, s: Option<&str>, c: Option<&str>| UsageRow {
@@ -752,7 +859,7 @@ mod tests {
                 None
             ]
         );
-        let report = compute(&rows, &BTreeMap::new(), Range::Day, NOW);
+        let report = compute(&rows, &Consumed::default(), Range::Day, NOW);
         let names: Vec<&str> = report.projects.iter().map(|p| p.project.as_str()).collect();
         assert!(
             names.contains(&"acme") && names.contains(&"widgets"),
@@ -775,7 +882,7 @@ mod tests {
     /// Each window splits its own consumption, and a key counts only from when it was made.
     #[test]
     fn clients_get_their_part_of_each_window() {
-        use crate::store::journal::{self, AttemptRow, RequestRow};
+        use crate::store::journal::{AttemptRow, RequestRow};
         use crate::store::usage_history::{insert_sample, Point};
         const DAY: i64 = 86_400;
         let dir = tempfile::tempdir().unwrap();
