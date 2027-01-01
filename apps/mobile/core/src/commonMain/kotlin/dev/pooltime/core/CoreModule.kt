@@ -92,7 +92,7 @@ val coreModule: Module = module {
     single { dev.pooltime.core.lists.ListAnswers(get<SessionsRepository>().state, get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) { get<ConnectionRepository>().api() } }
     single { dev.pooltime.core.lists.Assistants(get(), get(), get<SessionsRepository>().state, CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
     single { dev.pooltime.core.lists.SetUps(get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) { get<ConnectionRepository>().api() } }
-    viewModel { (project: String) -> dev.pooltime.core.vm.SetUpViewModel(project.ifEmpty { null }, get<SessionsRepository>().state, get(), get(), get(), get()) }
+    viewModel { (project: String, profile: String) -> dev.pooltime.core.vm.SetUpViewModel(project.ifEmpty { null }, profile.ifEmpty { null }, get<SessionsRepository>().state, get(), get(), get(), get()) }
     viewModel { (first: String, answering: Boolean) -> dev.pooltime.core.vm.AssistantViewModel(first, answering, get<SessionsRepository>().state, get(), get(), get<dev.pooltime.core.board.Boards>().pictures, get()) }
     single { dev.pooltime.core.repo.Presence(get(), get(), get(), CoroutineScope(SupervisorJob() + Dispatchers.Main), getOrNull(), get()) }
     // Permission prompts: an answer under way outlives the screen. On the main thread, as its words' drafts are.

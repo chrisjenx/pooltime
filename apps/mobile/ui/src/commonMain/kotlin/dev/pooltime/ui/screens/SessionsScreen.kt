@@ -174,7 +174,7 @@ fun SessionsScreen(
     /** Answer what the assistants ask, one after the other. */
     onAnswer: () -> Unit = {},
     /** Set an assistant up for a project, or for one to be chosen. */
-    onSetUp: (project: String) -> Unit = {},
+    onSetUp: (project: String, profile: String) -> Unit = { _, _ -> },
     onNew: () -> Unit,
     onSettings: () -> Unit,
     vm: SessionsViewModel = koinViewModel(),
@@ -528,7 +528,7 @@ private fun Counts(ui: SessionsUi, modifier: Modifier) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, selectedId: String?, onOpen: (FleetSession) -> Unit, onAnswer: () -> Unit, onSetUp: (String) -> Unit, vm: SessionsViewModel, contentPadding: PaddingValues) {
+private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, selectedId: String?, onOpen: (FleetSession) -> Unit, onAnswer: () -> Unit, onSetUp: (String, String) -> Unit, vm: SessionsViewModel, contentPadding: PaddingValues) {
     // Push-to-screen latency: logged when the list composes a new snapshot.
     val shown = ui.updatedAt
     SideEffect { shown?.let { debugLog("composed snapshot of $it at ${nowMs()} (+${nowMs() - it} ms)") } }
@@ -581,9 +581,9 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
                 val waiting = if (ui.query.isEmpty()) ui.assistants.sumOf { it.asks.size } else 0
                 if (waiting > 0) item(key = "answer") { AnswerButton(waiting, onAnswer) }
                 items(ui.assistants, key = { "a:${it.list.id}" }) { a -> AssistantRow(a, ui.offline[a.id], now, a.id == selectedId, kept[a.id], clear) { onOpen(a.session ?: FleetSession(sessionId = a.id, name = a.list.title)) } }
-                items(ui.settingUp, key = { "u:${it.list.project}" }) { u -> SettingUpRow(u, u.id.isNotEmpty() && u.id == selectedId) { if (u.id.isEmpty() || u.setUp.state == SetUpState.Failed) onSetUp(u.list.project) else onOpen(u.session ?: FleetSession(sessionId = u.id, name = u.list.title)) } }
-                items(ui.begun, key = { "b:${it.project}" }) { b -> BegunRow(b) { onSetUp(b.project) } }
-                ui.offer?.let { o -> item(key = "offer") { OfferRow(o, { onSetUp(o.project.orEmpty()) }, vm::hideOffer) } }
+                items(ui.settingUp, key = { "u:${it.list.id}" }) { u -> SettingUpRow(u, u.id.isNotEmpty() && u.id == selectedId) { if (u.id.isEmpty() || u.setUp.state == SetUpState.Failed) onSetUp(u.list.project, u.list.profile) else onOpen(u.session ?: FleetSession(sessionId = u.id, name = u.list.title)) } }
+                items(ui.begun, key = { "b:${it.project}" }) { b -> BegunRow(b) { onSetUp(b.project, b.profile) } }
+                ui.offer?.let { o -> item(key = "offer") { OfferRow(o, { onSetUp(o.project.orEmpty(), "") }, vm::hideOffer) } }
             }
         }
         if (ui.sections.isEmpty() && ui.query.isEmpty()) item(key = "none") {

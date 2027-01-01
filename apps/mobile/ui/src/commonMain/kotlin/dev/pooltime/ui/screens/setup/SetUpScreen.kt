@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -90,8 +91,8 @@ const val REPOSITORY_FIND = "set-up-find"
  * missing, with one button to start. Once it is there, [onOpen] takes its session.
  */
 @Composable
-fun SetUpScreen(project: String, onClose: () -> Unit, onOpen: (session: String) -> Unit) {
-    val vm: SetUpViewModel = koinViewModel(key = "set-up:$project") { parametersOf(project) }
+fun SetUpScreen(project: String, profile: String, onClose: () -> Unit, onOpen: (session: String) -> Unit) {
+    val vm: SetUpViewModel = koinViewModel(key = "set-up:$profile:$project") { parametersOf(project, profile) }
     val ui by vm.ui.collectAsStateWithLifecycle()
     DisposableEffect(vm) {
         vm.shown()
@@ -111,7 +112,7 @@ private fun Start(ui: SetUpUi, vm: SetUpViewModel, onClose: () -> Unit) {
     val c = ui.checked
     // What they say yes to is another: it has to be read anew.
     val reading = rememberReading(c, ui.begun == null)
-    var read by remember(c) { mutableStateOf(false) }
+    var read by remember(reading) { mutableStateOf(false) }
     LaunchedEffect(reading) {
         reading.untilRead()
         read = true
@@ -148,7 +149,7 @@ private fun ColumnScope.Fields(ui: SetUpUi, vm: SetUpViewModel, onChoose: () -> 
     if (ui.project == null) return
     Gap(12)
     val machine = ui.begun?.machine?.ifEmpty { null } ?: c?.machine
-    val where = machine ?: if (c != null) "No machine for it" else if (ui.trouble != null) "Not known" else "Looking…"
+    val where = machine ?: if (c != null) (if (c.stop?.what == "answer") "Not known" else "No machine for it") else if (ui.trouble != null) "Not known" else "Looking…"
     val machines = c?.machines.orEmpty()
     // Only where there is another.
     if (machines.size > 1 && ui.begun == null) Picker("Runs on", where, machines.map { (name, says) -> PickerOption(name, name, says) }, vm::pickMachine)
@@ -171,7 +172,7 @@ private fun ColumnScope.Says(ui: SetUpUi, last: Modifier) {
     val c = ui.checked
     Gap(16)
     ui.failed?.let {
-        Heed("It didn't start: $it.", "Nothing was started.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        Heed(if (it.unsure) "Nobody knows whether it started: ${it.why}." else "It didn't start: ${it.why}.", if (it.unsure) "Look at your sessions before you try again." else null, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         Gap(12)
     }
     ui.trouble?.let {
@@ -186,7 +187,8 @@ private fun ColumnScope.Says(ui: SetUpUi, last: Modifier) {
         Gap(12)
     }
     if (stop != null) return
-    Column(last) {
+    // The last line stays clear of the button.
+    Column(last.padding(bottom = Spacing.m)) {
         Lead("First it only reads,", " for a few minutes. Then you get one page to approve. Before that it changes nothing and starts nothing.")
         Gap(12)
         Lead("It uses your Claude plan:", " its sessions count as yours. You can pause it or turn it off at any time. It adds no files to the repository.")
@@ -260,7 +262,7 @@ private fun Begin(ui: SetUpUi, c: Checked, settled: Boolean, onBegin: (keep: Boo
     else {
         Main(says("go on with that list"), enabled = settled) { onBegin(true) }
         Gap(8)
-        OutlinedButton({ onBegin(false) }, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = settled) { Text(says("start with an empty list")) }
+        OutlinedButton({ onBegin(false) }, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = settled, colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(says("start with an empty list")) }
     }
 }
 

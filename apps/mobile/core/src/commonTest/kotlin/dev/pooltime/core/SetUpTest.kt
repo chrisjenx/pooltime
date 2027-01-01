@@ -77,6 +77,10 @@ class SetUpTest {
             SetUpLists.page(more = ""","trusts":true"""),
             SetUpLists.page(stages = """[{"name":"x","group":"moving","runs":"rm"}]"""),
             SetUpLists.page(stages = """[{"name":"x","group":"soon"}]"""),
+            // What it knows, but not as it knows it.
+            SetUpLists.page(stages = """[{"name":"x","group":"moving","check":{"script":"x"}}]"""),
+            SetUpLists.page(stages = """[{"name":"x","group":"yours","kinds":{"not":["fix"]}}]"""),
+            SetUpLists.page(levels = SetUpLists.LEVELS.replace("\"does\":\"It does all.\"}", "\"does\":\"It does all.\",\"at_once\":true}")),
             SetUpLists.page(stages = """[{"name":"x","group":"yours","area":"moon"}]"""),
             SetUpLists.page(levels = SetUpLists.LEVELS.replace("\"kept\":false}", "\"kept\":false,\"limit\":5}")),
             // Other words than those the level has.
@@ -116,6 +120,8 @@ class SetUpTest {
             checked(trust, """{"trust":"~/git/shop","plugin":true}"""), checked(plugin, """{"plugin":false}"""), checked("", """{"runs":"x"}"""), checked("", """"all""""),
         )
         for (c in not) assertEquals("newer", c.stop?.what, c.toString())
+        // A folder with something in its name that can't be seen shows as another.
+        assertEquals("newer", checked(trust.replace("git/shop", "git/sh\u200Bop"), """{"trust":"~/git/sh\u200Bop"}""").stop?.what)
         // What nobody knows stops as well.
         assertEquals("moon", checked("""{"what":"moon","says":"?"}""", null).stop?.what)
     }

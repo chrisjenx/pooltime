@@ -70,7 +70,7 @@ class SetUpsTest {
             else respond(texts.getValue(path.substringAfterLast('/')), headers = json)
         }
         private val api = FleetApi(engine, "https://fleet.example.lan:3470", "ptf_t")
-        private val state = MutableStateFlow(SessionsState(Snapshot(serverCapabilities = listOf(ServerCapability.LISTS)), Link.Live))
+        val state = MutableStateFlow(SessionsState(Snapshot(serverCapabilities = listOf(ServerCapability.LISTS)), Link.Live))
         private val now = { scope.testScheduler.currentTime }
         val lists = Lists(state, scope.backgroundScope, now) { api }.also { it.watch(list = true) }
         private val driver = testDriver()
@@ -96,6 +96,7 @@ class SetUpsTest {
         f.has(SetUpLists.text(SetUpLists.ready()))
         val pick = f.page.picks[0]
         assertFalse(f.ups.approve("shop", f.page), "the levels were not on the screen")
+        f.ups.reads("shop", f.page)
         f.ups.saw("shop", f.page)
         f.ups.set("shop", pick, pick.area.offered[2])
         assertEquals("all" to true, f.ups.state.value.level("shop", pick).let { it.first.id to it.second })
@@ -194,7 +195,7 @@ class SetUpsTest {
         f.answer = HttpStatusCode.BadGateway to """{"error":"the session did not start on mini: no room"}"""
         f.ups.begin("example/shop", checked, keep = true)
         runCurrent()
-        assertEquals("the session did not start on mini: no room", f.ups.state.value.failed["example/shop"])
+        assertEquals("the session did not start on mini: no room", f.ups.state.value.failed["example/shop"]?.why)
         // Nobody knows: the lists tell, or after a while that they don't.
         f.answer = null
         f.ups.begin("example/shop", checked, keep = true)
@@ -202,11 +203,72 @@ class SetUpsTest {
         assertNull(f.ups.state.value.failed["example/shop"])
         advanceTimeBy(SetUps.LOST_MS + 2 * Lists.OFTEN_MS)
         runCurrent()
-        assertTrue(f.ups.state.value.failed.getValue("example/shop").startsWith("the fleet server didn't say"))
+        assertEquals("the fleet server didn't say whether it did" to true, f.ups.state.value.failed.getValue("example/shop").let { it.why to it.unsure })
+        // It did after all.
+        f.has(SetUpLists.text(reading))
+        assertEquals(emptyMap(), f.ups.state.value.failed)
+        f.texts.clear()
+        f.lists.reload()
+        runCurrent()
         f.ups.begin("example/shop", checked, keep = true)
         runCurrent()
         f.has(SetUpLists.text(reading))
         assertEquals(emptyMap(), f.ups.state.value.begun + f.ups.state.value.failed)
+    }
+
+    /** Neither a proxy's words nor a machine that didn't answer in time say that it didn't start. */
+    @Test
+    fun aStartThatMayGoOnIsNotOver() = runTest {
+        for (said in listOf(HttpStatusCode(524, "") to "error code: 524", HttpStatusCode.GatewayTimeout to """{"error":"machine mini did not answer in time"}""")) {
+            val f = Fleet(this)
+            f.answer = said
+            f.ups.begin("example/shop", checked, keep = null)
+            runCurrent()
+            assertEquals(setOf("example/shop") to emptyMap(), f.ups.state.value.run { begun.keys to failed })
+        }
+    }
+
+    /** While this phone has no connection nobody looked: nothing is known to have failed. */
+    @Test
+    fun withoutAConnectionNoStartIsOver() = runTest {
+        val f = Fleet(this)
+        f.answer = null
+        f.ups.begin("example/shop", checked, keep = null)
+        runCurrent()
+        f.state.value = f.state.value.copy(link = Link.Idle)
+        advanceTimeBy(2 * SetUps.LOST_MS)
+        assertEquals(setOf("example/shop") to emptyMap(), f.ups.state.value.run { begun.keys to failed })
+    }
+
+    /** A yes is to the page they know that they read, also where another one fits the same screen. */
+    @Test
+    fun aPageThatChangedIsReadAnewFirst() = runTest {
+        val f = Fleet(this)
+        f.has(SetUpLists.text(SetUpLists.ready()))
+        f.ups.reads("shop", f.page)
+        f.ups.saw("shop", f.page)
+        f.has(SetUpLists.text(SetUpLists.ready(SetUpLists.page().replace("your last 5", "your last 6")), rev = 2))
+        assertTrue(f.ups.state.value.changed("shop", f.page))
+        f.ups.saw("shop", f.page)
+        assertFalse(f.ups.approve("shop", f.page))
+        f.ups.reads("shop", f.page)
+        assertFalse(f.ups.approve("shop", f.page))
+        f.ups.saw("shop", f.page)
+        assertTrue(f.ups.approve("shop", f.page))
+    }
+
+    /** The answer got lost, the words didn't: the list has them. */
+    @Test
+    fun wordsThatTheListHasAreThere() = runTest {
+        val f = Fleet(this)
+        f.has(SetUpLists.text(SetUpLists.ready()))
+        f.ups.type("shop", "On Fridays")
+        f.answer = null
+        f.ups.wrong("shop")
+        runCurrent()
+        assertTrue("shop" in f.ups.state.value.refused)
+        f.has(SetUpLists.text(reading, rev = 2, messages = """{"M1":{"text":"On Fridays","at":1,"of_page":true}}"""))
+        assertEquals(Triple(emptyMap(), emptyMap(), setOf("shop")), f.ups.state.value.run { Triple(pages, refused, corrects) })
     }
 
     /** The one that failed is on the list until the new one is. */

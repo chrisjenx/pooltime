@@ -918,7 +918,8 @@ Different from the pictures, each small:
 - After the yes its page opens (#662), with what it asks first. Pausing and turning off are not in its menu yet.
 - The notification is the one of any session that needs its owner: "Assistant for shop", "Needs you: one page to approve. Nothing starts before you do."
 - **Proposed:** the yes needs how work gets done and all levels on the screen, for just that page, and 1.5 seconds more; the start needs all that it says
-  on the screen in the same way. A remark typed and not sent holds the yes back. A yes goes at once or not at all: nothing waits on the phone to be sent later.
+  on the screen in the same way. When another page comes meanwhile,
+  it says so and has to be read again. A remark typed and not sent holds the yes back. A yes goes at once or not at all: nothing waits on the phone to be sent later.
 - **Proposed:** a page with something on it that the app doesn't know takes no yes from it, nor does a start that would do something it can't show.
 
 ### How much it decides

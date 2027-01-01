@@ -6,6 +6,7 @@ import dev.pooltime.core.lists.Assistants
 import dev.pooltime.core.lists.Begun
 import dev.pooltime.core.lists.Checked
 import dev.pooltime.core.lists.Lists
+import dev.pooltime.core.lists.NotStarted
 import dev.pooltime.core.lists.OwnerList
 import dev.pooltime.core.lists.Running
 import dev.pooltime.core.lists.SetUps
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -82,7 +84,7 @@ data class SetUpUi(
     /** The start that is on its way. */
     val begun: Begun? = null,
     /** Why the last one didn't start. */
-    val failed: String? = null,
+    val failed: NotStarted? = null,
     /** It is being set up already: its page stands in the place of all this. */
     val its: SettingUp? = null,
     /** It has an assistant that works: its session. */
@@ -92,6 +94,7 @@ data class SetUpUi(
 /** The start screen for an assistant of a repository: where it would run, and what is missing. */
 class SetUpViewModel(
     first: String?,
+    profile: String?,
     private val fleet: StateFlow<SessionsState>,
     private val lists: Lists,
     private val setUps: SetUps,
@@ -103,7 +106,7 @@ class SetUpViewModel(
         val checked: Checked? = null, val looking: Boolean = false, val trouble: String? = null, val note: String? = null,
     )
 
-    private val picked = MutableStateFlow(Picked(first?.lowercase()?.takeIf(::isProject)))
+    private val picked = MutableStateFlow(Picked(first?.lowercase()?.takeIf(::isProject), profile))
     private var look: Job? = null
 
     private fun filter(snap: Snapshot?): ProfileFilter = effectiveFilter(profiles.current(), snap?.let(::profileCounts).orEmpty())
@@ -128,9 +131,18 @@ class SetUpViewModel(
         viewModelScope.launch { ui.map { it.failed }.distinctUntilChanged().collect { if (it != null) check() } }
     }
 
-    fun shown() = lists.watch(list = true)
+    /** They look at it. */
+    private val open = MutableStateFlow(false)
 
-    fun left() = lists.unwatch(list = true)
+    fun shown() {
+        open.value = true
+        lists.watch(list = true)
+    }
+
+    fun left() {
+        open.value = false
+        lists.unwatch(list = true)
+    }
 
     fun pickProject(project: String) = pick { Picked(project, profile = it.profile) }
 
@@ -174,6 +186,7 @@ class SetUpViewModel(
                 // A machine may come while they look on.
                 if (picked.value.checked?.machine != null) return@launch
                 delay(AGAIN_MS)
+                combine(open, fleet) { on, f -> on && f.link == Link.Live }.first { it }
             }
         }
     }

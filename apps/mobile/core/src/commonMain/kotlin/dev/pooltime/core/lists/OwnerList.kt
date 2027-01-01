@@ -234,8 +234,16 @@ private fun fenced(text: String): String {
     return "$fence\n$text\n$fence"
 }
 
-/** On one line, without control characters. */
-internal fun plain(text: String?): String = text.orEmpty().map { if (it.isISOControl()) ' ' else it }.joinToString("").split(' ').filter { it.isNotEmpty() }.joinToString(" ")
+/** Shows nothing itself, or only a blank that isn't a space: as the server's `proto::hides`, and the halves of its marks beyond 16 bits. */
+private fun hides(c: Char): Boolean = c.code.let {
+    it == 0xAD || it == 0x61C || it == 0x180E || it in 0x200B..0x200F || it in 0x2028..0x202E || it in 0x2060..0x206F || it == 0xFEFF ||
+        it == 0x115F || it == 0x1160 || it == 0x2800 || it == 0x3164 || it == 0xFFA0 || it == 0xDB40
+}
+
+/** On one line, without what can't be seen. */
+internal fun plain(text: String?): String = text.orEmpty().replace(TAG, " ").map { if (it.isISOControl() || it.isWhitespace() || hides(it)) ' ' else it }.joinToString("").split(' ').filter { it.isNotEmpty() }.joinToString(" ")
+
+private val TAG = Regex("\uDB40[\uDC00-\uDFFF]")
 
 /** `{"R1": {…}, "R12": {…}}` by their numbers. */
 private fun JsonObject.numbered(name: String): List<Pair<String, JsonObject>> = (this[name] as? JsonObject).orEmpty()

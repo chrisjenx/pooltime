@@ -160,6 +160,12 @@ class SetUpScreensTest {
         rule.onNodeWithTag(tag).performClick()
     }
 
+    private fun pick(level: String) {
+        until("it takes a tap") { runCatching { rule.onNodeWithTag(levelTag(level)).assertIsEnabled() }.isSuccess }
+        rule.onNodeWithTag(levelTag(level)).performClick()
+        gone(LEVELS)
+    }
+
     private fun sent(path: String) = server.sent.filter { it.substringBefore(" ") == path }.map { Json.parseToJsonElement(it.substringAfter(' ')).jsonObject }
 
     private fun started(): JsonObject = until("the start") { sent("/assistants").isNotEmpty() }.let { sent("/assistants").single() }
@@ -257,8 +263,36 @@ class SetUpScreensTest {
         says(APPROVE, "Approve and start")
         writes(page(found = 1))
         until("the new one") { rule.onAllNodesWithText("Product images load slowly").fetchSemanticsNodes().isEmpty() }
+        press(APPROVE, "Read it again")
         says(APPROVE, "See all levels")
         assertEquals(emptyList<Any>(), sent("/lists/shop/setup/approve"))
+    }
+
+    /** Also where all of it fits: they are told, and the yes takes another tap. */
+    @Test
+    fun aPageThatChangesUnderThemSaysSo() {
+        openPage()
+        says(APPROVE, "Approve and start")
+        writes(page(found = 1))
+        shown("The page changed: read it again.")
+        rule.onNodeWithText("Approve and start").assertDoesNotExist()
+        shot("page-anew")
+        press(APPROVE, "Read it again")
+        rule.onNodeWithTag(APPROVE).assertIsNotEnabled()
+        press(APPROVE, "Approve and start")
+        until("the yes") { sent("/lists/shop/setup/approve").size == 1 }
+        assertEquals(1, sent("/lists/shop/setup/approve").single()["shown"]!!.jsonObject["found"]!!.jsonArray.size)
+    }
+
+    /** One project in two profiles: two rows, each its own. */
+    @Test
+    fun theSameRepositoryInTwoProfiles() {
+        writes()
+        server.becomes("other", JsonObject(list("""{"state":"failed","why":"it ended"}""") + Json.parseToJsonElement("""{"id":"other","profile":"work"}""").jsonObject))
+        show()
+        shown("Ready: one page for you to approve")
+        rule.onNodeWithText("No page: it ended").performClick()
+        shown("There is no page: it ended.")
     }
 
     @Test
@@ -267,10 +301,11 @@ class SetUpScreensTest {
         shot("page")
         rule.onNodeWithTag(areaTag("merge")).performScrollTo().performClick()
         tagged(LEVELS)
+        // Not by a second tap on the row.
+        rule.onNodeWithTag(levelTag("all")).assertIsNotEnabled()
         shown("Set from how you worked: you merged your last 14 fixes without changing anything.")
         shot("levels")
-        rule.onNodeWithTag(levelTag("ask")).performClick()
-        gone(LEVELS)
+        pick("ask")
         shown("You changed it, from “ask about some”")
         shot("page-changed")
         // More money takes a limit: it isn't to be had here.
@@ -278,8 +313,7 @@ class SetUpScreensTest {
         tagged(LEVELS)
         rule.onNodeWithTag(levelTag("all")).assertDoesNotExist()
         shown("set a limit")
-        rule.onNodeWithTag(levelTag("ask")).performClick()
-        gone(LEVELS)
+        pick("ask")
         rule.onNode(hasScrollAction()).performTouchInput { swipeUp() }
         rule.onNodeWithText("Leaves alone").performScrollTo()
         shot("page-end")
@@ -508,7 +542,7 @@ class SetUpScreensTest {
     private companion object {
         val READING = """{"state":"reading","started_at":${System.currentTimeMillis()},"looked":{"github":true,"issues":12,"pulls":3,"sessions":3}}"""
         const val STAGES = """[{"name":"asked","group":"waiting"},{"name":"building","group":"moving"},{"name":"2 checks pass","group":"moving","check":"pr-checks"},{"name":"merged","group":"moving","check":"pr-merged"},{"name":"released","group":"done"}]"""
-        const val TRUST = "Claude Code on mini-1 doesn't trust the folder ~/git/shop yet, and starts sessions only in folders you trust. Trust it only if you know what is in this repository."
+        const val TRUST = "Claude Code on mini-1 doesn't trust the folder ~/git/shop yet, and starts sessions only in folders it trusts. Starting trusts it: sessions there may then run what is in the repository."
         const val GITHUB = """{"what":"github","stops":false,"says":"GitHub isn't signed in on mini-1. Without it the assistant can't see your issues and pull requests, or whether something is merged.","todo":"In a terminal: pooltime ssh mini-1, then gh auth login --insecure-storage"}"""
         val STOPS = listOf(
             Triple("no_machine", "An assistant runs on a second Mac that stays on, so that it goes on while the one you work at sleeps. You have no other machine in pooltime yet.", "Add a Mac: pooltime fleet onboard you@that-mac"),

@@ -8,6 +8,7 @@ import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +42,9 @@ data class Begun(
     val lost: Long? = null,
 )
 
+/** Why one didn't start. */
+data class NotStarted(val why: String, val profile: String, /** Nobody knows whether it did. */ val unsure: Boolean = false)
+
 /** What its owner said to the page of a list that the list doesn't show yet. */
 enum class Says { Yes, Wrong, Stop }
 
@@ -64,7 +68,7 @@ data class SetUpsState(
     /** By repository. */
     val begun: Map<String, Begun> = emptyMap(),
     /** Why one didn't start, by repository, until it is tried again. */
-    val failed: Map<String, String> = emptyMap(),
+    val failed: Map<String, NotStarted> = emptyMap(),
     /** By list. */
     val pages: Map<String, OnPage> = emptyMap(),
     val saying: Map<String, Says> = emptyMap(),
@@ -72,7 +76,14 @@ data class SetUpsState(
     val refused: Map<String, String> = emptyMap(),
     /** The page of each list whose owner had all of it on the screen that a yes needs. */
     val seen: Map<String, JsonObject> = emptyMap(),
+    /** The page of each list that its owner knows they are reading. */
+    val reads: Map<String, JsonObject> = emptyMap(),
+    /** The lists whose page they said something is wrong with. */
+    val corrects: Set<String> = emptySet(),
 ) {
+    /** Another page took the place of the one they were reading. */
+    fun changed(list: String, page: SetUpPage): Boolean = reads[list].let { it != null && it != page.raw }
+
     fun hasSeen(list: String, page: SetUpPage): Boolean = seen[list] == page.raw
 
     /** The level of [pick]'s area that a yes sets, and whether the owner changed it. */
@@ -104,6 +115,16 @@ class SetUps(
     /** The list has what was said once it is at this `rev`. */
     private val until = HashMap<String, Long>()
     private var looking: Job? = null
+
+    /** What is under way at the server. */
+    private val going = mutableSetOf<Job>()
+
+    private fun go(what: suspend () -> Unit) {
+        val job = scope.launch(start = CoroutineStart.LAZY) { what() }
+        going += job
+        job.invokeOnCompletion { going -= job }
+        job.start()
+    }
 
     init {
         scope.launch { lists.state.collect(::settle) }
@@ -152,7 +173,7 @@ class SetUps(
 
     private fun start(b: Begun, more: JsonObjectBuilder.() -> Unit) {
         _state.update { it.copy(begun = it.begun + (b.project to b), failed = it.failed - b.project) }
-        scope.launch {
+        go {
             try {
                 val to = api() ?: throw IllegalStateException("not connected yet")
                 val out = root(to.startAssistant(buildJsonObject {
@@ -166,7 +187,7 @@ class SetUps(
                 throw e
             } catch (e: Exception) {
                 val why = refusal(e, start = true)
-                if (why == null) put(b.copy(lost = clock())) else fail(b.project, why)
+                if (why == null) put(b.copy(lost = clock())) else fail(b, why)
             }
             lists.reload()
             look()
@@ -180,7 +201,7 @@ class SetUps(
 
     private fun put(b: Begun) = _state.update { if (b.project in it.begun) it.copy(begun = it.begun + (b.project to b)) else it }
 
-    private fun fail(project: String, why: String) = _state.update { it.copy(begun = it.begun - project, failed = it.failed + (project to why.trimEnd('.'))) }
+    private fun fail(b: Begun, why: String, unsure: Boolean = false) = _state.update { it.copy(begun = it.begun - b.project, failed = it.failed + (b.project to NotStarted(why.trimEnd('.'), b.profile, unsure))) }
 
     /** A start whose end nobody knows is looked for in the lists. */
     private fun look() {
@@ -188,14 +209,19 @@ class SetUps(
         looking = scope.launch {
             while (_state.value.begun.values.any { it.lost != null }) {
                 delay(Lists.OFTEN_MS)
-                _state.value.begun.values.filter { it.lost != null && clock() - it.lost > LOST_MS }.forEach { fail(it.project, "the fleet server didn't say whether it did. Look again in a while") }
                 lists.reload()
+                // Only once the lists were read after all that time: without a connection nobody looked.
+                val read = lists.state.value.takeIf { it.error == null }?.at ?: continue
+                _state.value.begun.values.filter { it.lost != null && read - it.lost > LOST_MS }.forEach { fail(it, "the fleet server didn't say whether it did", unsure = true) }
             }
         }
     }
 
     /** The owner had all of the page on the screen that a yes needs: how work gets done, and every level. */
-    fun saw(list: String, page: SetUpPage) = _state.update { it.copy(seen = it.seen + (list to page.raw)) }
+    fun saw(list: String, page: SetUpPage) = _state.update { if (it.changed(list, page)) it else it.copy(seen = it.seen + (list to page.raw)) }
+
+    /** They read [page] from now on: the first one, or they were told that it is another. */
+    fun reads(list: String, page: SetUpPage) = _state.update { it.copy(reads = it.reads + (list to page.raw), corrects = it.corrects - list) }
 
     /** Put [pick]'s area at [level]: that counts with the yes, and not before. */
     fun set(list: String, pick: Pick, level: Level) = change(list) { p ->
@@ -206,7 +232,7 @@ class SetUps(
 
     /** The owner's yes to [page]. False when it isn't one: not all of it was on the screen. */
     fun approve(list: String, page: SetUpPage): Boolean {
-        if (!_state.value.hasSeen(list, page) || list in _state.value.saying) return false
+        if (!_state.value.hasSeen(list, page) || _state.value.changed(list, page) || list in _state.value.saying) return false
         val now = _state.value
         val set = page.picks.mapNotNull { p -> now.level(list, p).takeIf { it.second }?.let { p.area.id to it.first } }
         say(list, Says.Yes, "/setup/approve", buildJsonObject {
@@ -254,11 +280,11 @@ class SetUps(
     private fun say(list: String, what: Says, path: String, body: JsonObject) {
         until -= list
         _state.update { it.copy(saying = it.saying + (list to what), refused = it.refused - list) }
-        scope.launch {
+        go {
             try {
                 val to = api() ?: throw IllegalStateException("not connected yet")
                 val rev = root(to.setUp(list, path, body)).long("rev") ?: 0
-                if (what == Says.Wrong) change(list) { it.copy(wrong = if (it.wrong.trim() == it.sent) "" else it.wrong, sent = null, sentId = null) }
+                if (what == Says.Wrong) arrived(list)
                 until[list] = rev
                 settle(lists.state.value)
             } catch (e: CancellationException) {
@@ -268,6 +294,12 @@ class SetUps(
             }
             lists.reload()
         }
+    }
+
+    /** The words that went are there; those typed since stay. */
+    private fun arrived(list: String) {
+        _state.update { it.copy(corrects = it.corrects + list) }
+        change(list) { it.copy(wrong = if (it.wrong.trim() == it.sent) "" else it.wrong, sent = null, sentId = null) }
     }
 
     private fun refuse(list: String, what: Says, e: Exception) {
@@ -292,16 +324,28 @@ class SetUps(
         val by = s.lists.associateBy { it.id }
         fun there(b: Begun) = s.lists.any { l ->
             val same = l.project.equals(b.project, ignoreCase = true) && l.profile == b.profile && l.running != Running.Off && l.id !in s.old
-            same && if (b.session != null) l.assistant == b.session else b.lost != null && !l.assistant.isNullOrEmpty() && l.setUp?.state != SetUpState.Failed
+            same && b.lost != null && (b.session != null && l.assistant == b.session || !l.assistant.isNullOrEmpty() && l.setUp?.state != SetUpState.Failed)
+        }
+        // It did, as it turns out.
+        fun started(project: String, n: NotStarted) = s.lists.any { l ->
+            l.project.equals(project, ignoreCase = true) && l.profile == n.profile && l.running != Running.Off && l.id !in s.old && !l.assistant.isNullOrEmpty() && l.setUp?.state != SetUpState.Failed
+        }
+        // Nor was the answer to what they wrote needed: the list has it.
+        for ((list, p) in _state.value.pages) if (p.sent != null && list !in _state.value.saying && by[list]?.setUp?.said?.trim() == p.sent) {
+            arrived(list)
+            _state.update { it.copy(refused = it.refused - list) }
         }
         // The list that stopped, or whose set-up is over, needs none of this any more.
         val open = by.filterValues { it.running == Running.SettingUp && it.setUp?.state != SetUpState.Approved }.keys + s.old
         _state.update { now ->
             now.copy(
                 begun = now.begun.filterValues { !there(it) },
+                failed = now.failed.filter { (project, n) -> !started(project, n) },
                 saying = now.saying.filter { (list, _) -> list in open && until[list]?.let { rev -> (by[list]?.rev ?: 0) < rev } != false },
                 refused = now.refused.filterKeys { it in open },
                 seen = now.seen.filterKeys { it in open },
+                reads = now.reads.filterKeys { it in open },
+                corrects = now.corrects.filterTo(HashSet()) { it in open },
             )
         }
         if (_state.value.saying.isEmpty()) until.clear()
@@ -310,8 +354,8 @@ class SetUps(
 
     /** Why it was refused; null where nobody knows whether it arrived. */
     private fun refusal(e: Exception, start: Boolean): String? = when (e) {
-        // A gateway's own page says nothing of a start; the server's does, with the same status.
-        is ApiError.Server -> e.message?.takeIf { e.status in 400..499 && e.status != 408 || start && !it.startsWith("<") && !it.startsWith("HTTP ") }
+        // What a gateway says tells nothing of a start; the server's words do, with the same status, but for a machine that it waited for in vain.
+        is ApiError.Server -> e.message?.takeIf { e.status in 400..499 && e.status != 408 || start && e.own && e.status != 504 }
         is ApiError.Unauthorized, is ApiError.Forbidden, is ApiError.VersionMismatch, is ApiError.CertificateMismatch, is IllegalStateException -> e.message
         else -> null
     }
@@ -319,6 +363,7 @@ class SetUps(
     /** Leaving the fleet forgets it all; the drafts go with theirs. */
     fun clearAll() {
         looking?.cancel()
+        going.toList().forEach { it.cancel() }
         until.clear()
         _state.value = SetUpsState()
     }

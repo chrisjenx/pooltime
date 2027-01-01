@@ -2,6 +2,8 @@ package dev.pooltime.core.lists
 
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.JsonPrimitive
@@ -100,17 +102,24 @@ internal fun setUpOf(top: JsonObject, areas: List<Area>): SetUp? {
     )
 }
 
-private val PAGE = setOf("how", "stages", "levels", "from", "found", "sessions")
-private val LEVEL = setOf("area", "name", "level", "does", "why", "kept", "suggests")
-private val STAGE = setOf("name", "group", "check", "words", "kinds", "area")
-private val FOUND = setOf("title", "words", "link")
-private val SESSION = setOf("id", "name", "watch", "why")
+private val TEXT = { e: JsonElement -> e is JsonPrimitive && e.isString }
+private val FLAG = { e: JsonElement -> e is JsonPrimitive && e.booleanOrNull != null && !e.isString }
+private val MANY = { e: JsonElement -> e is JsonArray }
+private val SUGGESTS = mapOf("level" to TEXT, "does" to TEXT)
+private val PAGE = mapOf("how" to TEXT, "stages" to MANY, "levels" to MANY, "from" to TEXT, "found" to MANY, "sessions" to MANY)
+private val LEVEL = mapOf("area" to TEXT, "name" to TEXT, "level" to TEXT, "does" to TEXT, "why" to TEXT, "kept" to FLAG, "suggests" to { e -> e is JsonObject && e.isOf(SUGGESTS) })
+private val STAGE = mapOf("name" to TEXT, "group" to TEXT, "check" to TEXT, "words" to FLAG, "kinds" to { e: JsonElement -> e is JsonArray && e.all(TEXT) }, "area" to TEXT)
+private val FOUND = mapOf("title" to TEXT, "words" to TEXT, "link" to TEXT)
+private val SESSION = mapOf("id" to TEXT, "name" to TEXT, "watch" to FLAG, "why" to TEXT)
+
+/** It has nothing but what [known] says, each as it says. */
+private fun JsonObject.isOf(known: Map<String, (JsonElement) -> Boolean>): Boolean = all { (k, v) -> v is JsonNull || known[k]?.invoke(v) == true }
 private val GROUPS = setOf("waiting", "moving", "yours", "done")
 
 /** Null where not all of it can be shown for what it is: a yes would go to something unseen. */
 private fun pageOf(p: JsonObject, areas: List<Area>): SetUpPage? {
-    fun each(name: String, known: Set<String>): List<JsonObject>? = (p[name] as? JsonArray)?.map { (it as? JsonObject)?.takeIf { o -> known.containsAll(o.keys) } ?: return null }
-    if (!PAGE.containsAll(p.keys)) return null
+    fun each(name: String, known: Map<String, (JsonElement) -> Boolean>): List<JsonObject>? = (p[name] as? JsonArray)?.map { (it as? JsonObject)?.takeIf { o -> o.isOf(known) } ?: return null }
+    if (!p.isOf(PAGE)) return null
     val stages = each("stages", STAGE) ?: return null
     val picks = (each("levels", LEVEL) ?: return null).map { l ->
         val area = areas.firstOrNull { it.id == l.text("area") } ?: return null

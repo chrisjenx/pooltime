@@ -26,7 +26,7 @@ sealed interface Route {
     @Serializable data object Answers : Route
 
     /** Setting up an assistant for [project]; empty: one is to be chosen. */
-    @Serializable data class SetUp(val project: String = "") : Route
+    @Serializable data class SetUp(val project: String = "", /** The Claude Code profile it is for; empty: the one that shows. */ val profile: String = "") : Route
 
     @Serializable data object NewSession : Route
 

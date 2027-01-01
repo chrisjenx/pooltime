@@ -314,7 +314,7 @@ private fun Main() {
                     selectedId = nav.openSessionId,
                     onOpen = { go(Route.Session(it.sessionId)) },
                     onAnswer = { go(Route.Answers) },
-                    onSetUp = { go(Route.SetUp(it)) },
+                    onSetUp = { project, profile -> go(Route.SetUp(project, profile)) },
                     onNew = { go(Route.NewSession) },
                     onSettings = { go(Route.Settings) },
                 )
@@ -326,11 +326,11 @@ private fun Main() {
             val onSession = { id: String -> nav = nav.openSessionFrom(id) }
             val up = settingUp.firstOrNull { it.goesBy(r.id) }
             // Approved, it is an assistant, in the same place.
-            if (up != null) SetUpPageScreen(up, ::back, onAgain = { nav = nav.replace(r, Route.SetUp(up.list.project)) }, onStop = ::back)
+            if (up != null) SetUpPageScreen(up, ::back, onAgain = { nav = nav.replace(r, Route.SetUp(up.list.project, up.list.profile)) }, onStop = ::back)
             else if (assistants.any { it.goesBy(r.id) }) AssistantScreen(r.id, answering = false, ::back, onFile, onPort, onSession)
             else SessionDetailScreen(r.id, ::back, onFile, onPort, onSession)
         }
-        entry<Route.SetUp> { r -> SetUpScreen(r.project, onClose = ::back, onOpen = { nav = nav.replace(r, Route.Session(it)) }) }
+        entry<Route.SetUp> { r -> SetUpScreen(r.project, r.profile, onClose = ::back, onOpen = { nav = nav.replace(r, Route.Session(it)) }) }
         entry<Route.Answers> {
             AssistantScreen(
                 "", answering = true, ::back,

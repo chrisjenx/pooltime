@@ -30,9 +30,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -43,6 +43,7 @@ import dev.pooltime.ui.theme.LocalStatusColors
 import dev.pooltime.ui.theme.Spacing
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlin.math.ceil
 
 /** A button whose meaning just changed, or whose page did, takes no tap for so long. */
 internal const val TOO_SOON_MS = 1_500L
@@ -57,8 +58,13 @@ internal class Reading(val scroll: ScrollState) {
     /** All of it is, or was on the way there, as it can only be scrolled through from its top. */
     private val all: Boolean get() = end > 0 && room > 0 && scroll.value + room >= end
 
-    /** On the last child that has to be read, of the column that scrolls. */
-    val last: Modifier = Modifier.onGloballyPositioned { end = (it.positionInParent().y + it.size.height).toInt() }
+    private var content: LayoutCoordinates? = null
+
+    /** On the column that scrolls. */
+    val whole: Modifier = Modifier.onGloballyPositioned { content = it }
+
+    /** On the last thing in it that has to be read. */
+    val last: Modifier = Modifier.onGloballyPositioned { at -> content?.takeIf { it.isAttached }?.let { end = ceil(it.localBoundingBoxOf(at, clipBounds = false).bottom).toInt() } }
 
     val window: Modifier = Modifier.onSizeChanged { room = it.height }
 
@@ -91,7 +97,7 @@ internal fun settled(vararg of: Any?): Boolean {
 @Composable
 internal fun Page(reading: Reading, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) =
     Box(modifier.fillMaxSize().then(reading.window), contentAlignment = Alignment.TopCenter) {
-        Column(Modifier.widthIn(max = WIDEST).fillMaxSize().verticalScroll(reading.scroll).padding(horizontal = Spacing.edge), content = content)
+        Column(Modifier.widthIn(max = WIDEST).fillMaxSize().verticalScroll(reading.scroll).then(reading.whole).padding(horizontal = Spacing.edge), content = content)
     }
 
 /** The answers at the bottom, which stay. */

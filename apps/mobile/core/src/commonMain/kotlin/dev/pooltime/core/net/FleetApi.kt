@@ -780,7 +780,7 @@ class FleetApi(
 
     private suspend fun checked(resp: HttpResponse): HttpResponse {
         if (resp.status.isSuccess()) return resp
-        throw statusError(resp.status.value, errorText(resp), errorCode(resp))
+        throw statusError(resp.status.value, errorText(resp), errorCode(resp), own = errorBody(resp)?.error != null)
     }
 
     companion object {
@@ -870,14 +870,16 @@ class FleetApi(
         }
 
         /** The error's `code`, which stays the same whatever its text says. */
-        private suspend fun errorCode(resp: HttpResponse): String? =
-            runCatching { FleetJson.decodeFromString(ErrorBody.serializer(), resp.bodyAsText()).code }.getOrNull()
+        private suspend fun errorCode(resp: HttpResponse): String? = errorBody(resp)?.code
 
-        internal fun statusError(status: Int, msg: String, code: String? = null): ApiError = when (status) {
+        private suspend fun errorBody(resp: HttpResponse): ErrorBody? =
+            runCatching { FleetJson.decodeFromString(ErrorBody.serializer(), resp.bodyAsText()) }.getOrNull()
+
+        internal fun statusError(status: Int, msg: String, code: String? = null, own: Boolean = true): ApiError = when (status) {
             401 -> ApiError.Unauthorized(msg)
             403 -> ApiError.Forbidden(msg)
             426 -> ApiError.VersionMismatch(msg)
-            else -> ApiError.Server(status, msg, code)
+            else -> ApiError.Server(status, msg, code, own)
         }
 
         internal fun <T> decode(text: String, s: kotlinx.serialization.KSerializer<T>): T = try {

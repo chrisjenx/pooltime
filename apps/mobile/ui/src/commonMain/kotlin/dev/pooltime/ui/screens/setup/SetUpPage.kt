@@ -121,12 +121,21 @@ fun SetUpPageScreen(up: SettingUp, onBack: () -> Unit, /** It is started again: 
     val saying = state.saying[list]
     val page = up.setUp.page
     val reading = rememberReading(page)
-    if (page != null) LaunchedEffect(reading, page) {
-        reading.untilRead()
-        ups.saw(list, page)
-    }
     var menu by remember { mutableStateOf(false) }
     var stops by rememberSaveable { mutableStateOf(false) }
+    var wrong by rememberSaveable { mutableStateOf(false) }
+    var area by rememberSaveable(page) { mutableStateOf<String?>(null) }
+    // What something stands over isn't read.
+    val covered = menu || stops || wrong || area != null
+    val changed = page != null && state.changed(list, page)
+    if (page != null) {
+        if (list !in state.reads) LaunchedEffect(page) { ups.reads(list, page) }
+        LaunchedEffect(reading, page, covered, changed) {
+            if (covered || changed) return@LaunchedEffect
+            reading.untilRead()
+            ups.saw(list, page)
+        }
+    }
     Scaffold(
         modifier = Modifier.testTag(SET_UP_PAGE),
         topBar = {
@@ -151,19 +160,19 @@ fun SetUpPageScreen(up: SettingUp, onBack: () -> Unit, /** It is started again: 
             )
         },
         bottomBar = {
-            if (page != null) PageAnswers(list, page, state, ups, reading)
+            if (page != null) PageAnswers(list, page, state, ups, reading, covered) { wrong = true }
             else if (up.setUp.state == SetUpState.Failed) Answers {
                 Button(onClick = { if (ups.again(up)) onAgain() }, Modifier.fillMaxWidth().heightIn(min = 52.dp), enabled = saying == null) { Text("Start again") }
             }
         },
     ) { pad ->
         Page(reading, Modifier.padding(pad)) {
-            if (page == null) (state.refused[list] ?: state.failed[up.list.project]?.let { "It didn't start: $it." })?.let {
+            if (page == null) (state.refused[list] ?: state.failed[up.list.project]?.let { if (it.unsure) "Nobody knows whether it started: ${it.why}." else "It didn't start: ${it.why}." })?.let {
                 Heed(it, null)
                 Gap(12)
             }
             when {
-                page != null -> Proposed(list, up, page, state, ups, reading)
+                page != null -> Proposed(list, up, page, state, ups, reading, area) { area = it }
                 up.setUp.state == SetUpState.Reading -> Reads(up.setUp)
                 up.setUp.state == SetUpState.Failed -> {
                     Heed("There is no page: ${up.setUp.why ?: "it ended too early"}.", null)
@@ -173,6 +182,11 @@ fun SetUpPageScreen(up: SettingUp, onBack: () -> Unit, /** It is started again: 
             }
         }
     }
+    // Also over the reading that follows: what they type isn't lost to a page that changes.
+    if (wrong && page != null) Wrong(state.pages[list]?.wrong.orEmpty(), { ups.type(list, it) }, onSend = {
+        wrong = false
+        ups.wrong(list)
+    }) { wrong = false }
     if (stops) AlertDialog(
         onDismissRequest = { stops = false },
         title = { Text(if (up.setUp.state == SetUpState.Reading) "Stop reading ${up.list.title}?" else "Stop setting up the assistant for ${up.list.title}?") },
@@ -243,8 +257,7 @@ private fun Looks(name: String, says: String, done: Boolean, bad: Boolean = fals
 private fun YouWrote(text: String) = Text("You wrote: “$text”", Modifier.padding(top = Spacing.m), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
 @Composable
-private fun ColumnScope.Proposed(list: String, up: SettingUp, page: SetUpPage, state: SetUpsState, ups: SetUps, reading: Reading) {
-    var open by rememberSaveable(page) { mutableStateOf<String?>(null) }
+private fun ColumnScope.Proposed(list: String, up: SettingUp, page: SetUpPage, state: SetUpsState, ups: SetUps, reading: Reading, open: String?, onArea: (String?) -> Unit) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     Part("How work gets done here") {
         Text(
@@ -260,13 +273,13 @@ private fun ColumnScope.Proposed(list: String, up: SettingUp, page: SetUpPage, s
         Quiet(sentence(page.how))
         Quiet(page.checked)
     }
-    Part("How much it decides by itself", reading.last) {
+    Part("How much it decides by itself") {
         Quiet("When two of these apply, the stricter counts")
         Gap(4)
         for (p in page.picks) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             val (level, changed) = state.level(list, p)
-            AreaRow(p, level, changed, enabled = list !in state.saying) { open = p.area.id }
+            AreaRow(p, level, changed, enabled = list !in state.saying, if (p == page.picks.last()) reading.last else Modifier) { onArea(p.area.id) }
         }
     }
     if (page.found.isNotEmpty()) Part("Found, and put on your list") {
@@ -285,7 +298,7 @@ private fun ColumnScope.Proposed(list: String, up: SettingUp, page: SetUpPage, s
     }
     Gap(4)
     val pick = page.picks.firstOrNull { it.area.id == open }
-    if (pick != null) Levels(pick, state.level(list, pick), { ups.set(list, pick, it) }) { open = null }
+    if (pick != null) Levels(pick, state.level(list, pick), { ups.set(list, pick, it) }) { onArea(null) }
 }
 
 @Composable
@@ -302,8 +315,8 @@ private fun Quiet(text: String) = Text(text, style = MaterialTheme.typography.bo
 
 /** An area with its level and what the assistant then does; a tap leads to its other levels. */
 @Composable
-private fun AreaRow(p: Pick, level: Level, changed: Boolean, enabled: Boolean, onClick: () -> Unit) =
-    Row(Modifier.fillMaxWidth().clickable(enabled = enabled, onClickLabel = "Change the level", role = Role.Button, onClick = onClick).testTag(areaTag(p.area.id)).heightIn(min = 48.dp).padding(vertical = Spacing.s)) {
+private fun AreaRow(p: Pick, level: Level, changed: Boolean, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) =
+    Row(modifier.fillMaxWidth().clickable(enabled = enabled, onClickLabel = "Change the level", role = Role.Button, onClick = onClick).testTag(areaTag(p.area.id)).heightIn(min = 48.dp).padding(vertical = Spacing.s)) {
         Column(Modifier.weight(1f)) {
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(p.area.name, Modifier.padding(end = Spacing.s), style = MaterialTheme.typography.bodyLarge)
@@ -321,7 +334,7 @@ private fun AreaRow(p: Pick, level: Level, changed: Boolean, enabled: Boolean, o
 @Composable
 private fun LevelName(level: Level, strong: Boolean = false) = Row(verticalAlignment = Alignment.CenterVertically) {
     val c = MaterialTheme.colorScheme
-    repeat(3) { Box(Modifier.padding(end = 3.dp).size(8.dp).clip(CircleShape).background(if (it < level.dots) c.onSurface else c.outlineVariant)) }
+    repeat(3) { Box(Modifier.padding(end = 3.dp).size(8.dp).clip(CircleShape).background(if (it < level.dots) c.onSurface else c.outline.copy(alpha = 0.6f))) }
     Text(level.name, Modifier.padding(start = Spacing.xs), style = MaterialTheme.typography.bodyMedium, fontWeight = if (strong) FontWeight.SemiBold else null, color = c.onSurface)
 }
 
@@ -345,6 +358,8 @@ private fun Levels(p: Pick, now: Pair<Level, Boolean>, onSet: (Level) -> Unit, o
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     val (level, changed) = now
+    // A second tap on the row isn't one on a level.
+    val ready = settled(p.area.id)
     val why = when {
         changed -> "You changed it here, from “${p.level.name}”."
         p.kept -> "You set it like this before."
@@ -363,7 +378,7 @@ private fun Levels(p: Pick, now: Pair<Level, Boolean>, onSet: (Level) -> Unit, o
             Gap(8)
             Column(Modifier.selectableGroup()) {
                 for (l in can) Row(
-                    Modifier.fillMaxWidth().selectable(l == level, role = Role.RadioButton) {
+                    Modifier.fillMaxWidth().selectable(l == level, enabled = ready, role = Role.RadioButton) {
                         if (l != level) haptics.confirm()
                         onSet(l)
                         scope.launch { sheet.hide() }.invokeOnCompletion { onClose() }
@@ -387,25 +402,33 @@ private fun Levels(p: Pick, now: Pair<Level, Boolean>, onSet: (Level) -> Unit, o
 
 /** The two answers, which stay at the bottom. The yes is shut until all levels were on the screen. */
 @Composable
-private fun PageAnswers(list: String, page: SetUpPage, state: SetUpsState, ups: SetUps, reading: Reading) {
+private fun PageAnswers(list: String, page: SetUpPage, state: SetUpsState, ups: SetUps, reading: Reading, covered: Boolean, onWrong: () -> Unit) {
     val haptics = rememberHaptics()
     val scope = rememberCoroutineScope()
     val overlap = with(LocalDensity.current) { 48.dp.roundToPx() }
-    var wrong by rememberSaveable { mutableStateOf(false) }
     val saying = state.saying[list]
     val seen = state.hasSeen(list, page)
-    val settled = settled(page, seen)
+    val changed = state.changed(list, page)
+    // For just what they would say yes to, in their sight.
+    val settled = settled(page, seen, changed, covered, state.pages[list]?.levels)
     val typed = state.pages[list]?.wrong.orEmpty()
     Answers {
         state.refused[list]?.let { Text(it, Modifier.padding(bottom = Spacing.s).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error) }
         if (typed.isNotBlank() && saying == null) Text("You wrote that something is wrong. Send that, or clear it, before you approve.", Modifier.padding(bottom = Spacing.s), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (changed) Text(if (list in state.corrects) "It corrected the page: read it again." else "The page changed: read it again.", Modifier.padding(bottom = Spacing.s).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium, color = LocalStatusColors.current.needsInput)
+        // In large text each has a line of its own.
+        val wide = if (LocalDensity.current.fontScale > 1.3f) Modifier.fillMaxWidth() else Modifier
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.spacedBy(Spacing.xs), itemVerticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { wrong = true }, enabled = saying == null) { Text("Something is wrong…") }
-            if (!seen) Button(onClick = {
+            TextButton(onClick = onWrong, wide, enabled = saying == null) { Text("Something is wrong…") }
+            if (changed) Button(onClick = {
+                haptics.tap()
+                ups.reads(list, page)
+            }, wide.heightIn(min = 48.dp).testTag(APPROVE)) { Text("Read it again") }
+            else if (!seen) Button(onClick = {
                 haptics.tap()
                 scope.launch { reading.on(overlap) }
-            }, Modifier.heightIn(min = 48.dp).testTag(APPROVE)) { Text("See all levels") }
-            else Button(onClick = { if (ups.approve(list, page)) haptics.confirm() }, Modifier.heightIn(min = 48.dp).testTag(APPROVE), enabled = settled && saying == null && typed.isBlank()) {
+            }, wide.heightIn(min = 48.dp).testTag(APPROVE)) { Text("See all levels") }
+            else Button(onClick = { if (ups.approve(list, page)) haptics.confirm() }, wide.heightIn(min = 48.dp).testTag(APPROVE), enabled = settled && saying == null && typed.isBlank()) {
                 when (saying) {
                     Says.Yes -> Text("Starting…")
                     Says.Wrong -> Text("Sending…")
@@ -415,10 +438,6 @@ private fun PageAnswers(list: String, page: SetUpPage, state: SetUpsState, ups: 
             }
         }
     }
-    if (wrong) Wrong(typed, { ups.type(list, it) }, onSend = {
-        wrong = false
-        ups.wrong(list)
-    }) { wrong = false }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

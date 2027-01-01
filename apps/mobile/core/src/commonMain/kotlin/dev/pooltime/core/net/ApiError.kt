@@ -43,7 +43,7 @@ sealed class ApiError(message: String, cause: Throwable? = null) : Exception(mes
     class VersionMismatch(detail: String) : ApiError("The fleet server speaks another protocol version: update pooltime or the app. ($detail)")
 
     /** Any other non-2xx: the server's own `{ "error": ... }` text, and its `code` when it gave one. */
-    class Server(val status: Int, detail: String, val code: String? = null) : ApiError(detail)
+    class Server(val status: Int, detail: String, val code: String? = null, /** In the server's own words, not those of something before it. */ val own: Boolean = true) : ApiError(detail)
 
     /** A 2xx whose body this build cannot read. */
     open class Decode protected constructor(message: String, cause: Throwable?) : ApiError(message, cause) {
