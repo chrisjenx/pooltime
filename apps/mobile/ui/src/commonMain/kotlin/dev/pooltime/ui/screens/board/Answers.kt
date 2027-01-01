@@ -158,8 +158,8 @@ internal fun rememberNow(counting: Boolean): Long {
 }
 
 /**
- * The bottom of the questions, in the composer's place: what happens to the answer just given, then
- * the owner's own words for the question shown, whose choices stand under it. [viewer]: under a
+ * The bottom of the questions, in the composer's place: what happens to the answer just given. The
+ * choices stand under the question. [viewer]: under a
  * picture, so with the question and its choices, folding to one line. [choices]: they stand here, for
  * the question has a place of its own.
  */
@@ -172,12 +172,14 @@ internal fun AnswerArea(ui: BoardUi, actions: AnswerActions, focus: ComposerFocu
         NewsBars(if (viewer) ui.copy(notice = null) else ui, actions, heldOnly = typing)
         if (item == null) return@Column
         if (ui.finishing) LookingBar(askerOf(item), actions.onBack)
-        Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
-            val q = item.question?.takeIf { item.stand == Stand.Asks && desk == null }
+        val q = item.question?.takeIf { item.stand == Stand.Asks && desk == null }
+        // Nothing to say under the question: only what keeps its choices clear of the keyboard.
+        val bare = q != null && !viewer && ui.finished == null && (choices != null || (item.answer == null && !ui.offline))
+        Surface(color = if (bare) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.surfaceContainer, tonalElevation = if (bare) 0.dp else 2.dp) {
             val place = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)).testTag(ANSWERS)
             val finished = ui.finished
             if (finished != null) AskPanel(place) { FinishedPanel(ui, item, finished, actions) }
-            else if (q != null && !viewer) Box(place) { key(questionKey(item)) { WordsBar(ui, item, q, actions, focus, typing, choices) } }
+            else if (q != null && !viewer) Box(place) { key(questionKey(item)) { StateBar(ui, item, q, actions, focus, typing, choices) } }
             else AskPanel(place) {
                 if (desk != null) PromptChoices(desk, focus) else if (q != null) key(questionKey(item)) { Answers(ui, item, q, actions, focus, typing) } else StandPanel(ui, item, actions)
             }
@@ -261,20 +263,18 @@ private fun AnswerState(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions:
 }
 
 /**
- * Under a question: the owner's own words, always in reach. [choices]: on a fold that lies flat the
- * question has the upper half, and its choices stand here.
+ * Under a question: what came of the answer given before, and why nothing can go now. [choices]: on a
+ * fold that lies flat the question has the upper half, and its choices stand here.
  */
 @Composable
-private fun WordsBar(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, choices: Reading?) {
+private fun StateBar(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, choices: Reading?) {
     Column {
         if (choices != null) {
             val scroll = rememberScrollState()
             val pane = remember(scroll) { Pane(scroll) }
             Column(Modifier.weight(1f).then(pane.modifier()).verticalScroll(scroll)) { Choices(ui, item, q, actions, focus, typing, choices, pane) }
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        AnswerState(ui, item, q, actions, Modifier.heightIn(max = windowShare(0.3f, max = Dp.Infinity)).verticalScroll(rememberScrollState()).padding(horizontal = Spacing.m).padding(top = Spacing.s))
-        OwnWords(ui, item, q, actions, focus, takeFocus = false, modifier = Modifier.padding(horizontal = Spacing.m, vertical = Spacing.xxs))
+        AnswerState(ui, item, q, actions, Modifier.fillMaxWidth().heightIn(max = windowShare(0.3f, max = Dp.Infinity)).verticalScroll(rememberScrollState()).padding(horizontal = Spacing.m, vertical = Spacing.s))
     }
 }
 
@@ -449,7 +449,7 @@ private fun Option(
 
 /** The owner's own answer: kept as it is typed, and until the session is known to have it. */
 @Composable
-private fun OwnWords(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: AnswerActions, focus: ComposerFocus, takeFocus: Boolean, modifier: Modifier = Modifier) {
+internal fun OwnWords(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: AnswerActions, focus: ComposerFocus, takeFocus: Boolean, modifier: Modifier = Modifier) {
     // Each question's own ([questionKey]), also after the app was stopped: never another one's words.
     var text by rememberSaveable(stateSaver = TextFieldValue.Saver) {
         mutableStateOf(actions.words(q).let { TextFieldValue(it, TextRange(it.length)) })
@@ -458,7 +458,6 @@ private fun OwnWords(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: An
     val through = ui.through(text.text)
     Column(modifier) {
         Row(verticalAlignment = Alignment.Bottom) {
-            Icon(Icons.Default.Edit, null, Modifier.padding(start = Spacing.xs, bottom = 14.dp).size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             BasicTextField(
                 value = text,
                 onValueChange = {
@@ -470,7 +469,7 @@ private fun OwnWords(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: An
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                 modifier = Modifier.weight(1f).heightIn(min = 48.dp, max = windowShare(0.35f, max = Dp.Infinity, min = 72.dp)).composerFocus(focus).testTag(OWN_WORDS),
                 decorationBox = { inner ->
-                    Box(Modifier.padding(horizontal = Spacing.m, vertical = Spacing.m), contentAlignment = Alignment.CenterStart) {
+                    Box(Modifier.padding(end = Spacing.m).padding(vertical = Spacing.m), contentAlignment = Alignment.CenterStart) {
                         if (text.text.isEmpty()) Text("In my own words…", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         inner()
                     }
@@ -492,7 +491,7 @@ private fun OwnWords(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: An
                 it,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = Spacing.xs, vertical = Spacing.xs),
+                modifier = Modifier.padding(bottom = Spacing.s),
             )
         }
     }

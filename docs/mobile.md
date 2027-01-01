@@ -436,8 +436,8 @@ what it is doing (the Sessions badge counts the session once), and it opens on *
   that asks, or on the one of the session that keeps the board when it is in that one's own folder.
 - The choices follow the question in the same scroll, as numbered rows with what each means in grey. The
   session's pick has its number filled, and **why** under it opens the reason. An option that sends
-  anything but its label or number says what it sends. **In my own words** stands where the message field
-  is, always in reach, and its text is kept per question.
+  anything but its label or number says what it sends. **In my own words** is the last of them, with a number
+  too: a tap on it types there, and its text is kept per question. **Chat** stays in reach while you type.
 - One tap answers. The next question shows at once, and for 5 seconds a bar says "“Yes” goes to shop
   in 4 s" with **Undo**. Answering the next one, or leaving the questions, sends it at once; leaving the
   app too, which stays connected for up to 9 seconds for that. What can't go by then goes when you
