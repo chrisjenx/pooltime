@@ -2641,7 +2641,7 @@ mod tests {
     }
 
     #[test]
-    fn truncate_and_pad_count_characters() {
+    fn truncate_and_pad_count_columns() {
         assert_eq!(truncate("abcdef", 4), "abc…");
         assert_eq!(truncate("abc", 3), "abc");
         assert_eq!(truncate("ab", 0), "");
