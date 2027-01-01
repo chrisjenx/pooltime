@@ -503,18 +503,13 @@ fn best_answer(
     }
 }
 
-/// Whether an account of provider `pid` not in `tried` only waits for its limit: its own, or that
-/// of the model `family` asked for.
-async fn limited_elsewhere(
-    app: &Arc<AppState>,
-    pid: ProviderId,
-    family: Option<&str>,
-    tried: &HashSet<AccountId>,
-) -> bool {
+/// Whether an account of provider `pid` only waits for its limit: its own, or that of the model
+/// `family` asked for.
+async fn limited_account(app: &Arc<AppState>, pid: ProviderId, family: Option<&str>) -> bool {
     let accts = load_accounts(app, OffsetDateTime::now_utc()).await;
     accts
         .iter()
-        .filter(|a| a.meta.provider == pid && !tried.contains(&a.meta.id))
+        .filter(|a| a.meta.provider == pid)
         .any(|a| match a.status {
             AccountStatus::RateLimited { .. } => true,
             AccountStatus::Ready => family.is_some_and(|f| a.spent.iter().any(|s| s == f)),
@@ -735,10 +730,10 @@ pub(super) async fn serve_provider(
         "no account left to serve the request"
     );
     let mut answer = best_answer(last, passing);
-    // Still the refused refresh, while an account benched before this request only waits for its
+    // Still an ended sign-in, which takes its account out, while another one only waits for its
     // limit: answer now what the next request gets, which finds no usable account.
-    if let Some((FailReason::Refresh(_), r)) = &answer {
-        if !worth_waiting_for(r) && limited_elsewhere(app, pid, family, &tried).await {
+    if let Some((FailReason::Refresh(k), _)) = &answer {
+        if k.ends_sign_in() && limited_account(app, pid, family).await {
             answer = None;
         }
     }

@@ -2308,6 +2308,77 @@ mod inference {
         }
     }
 
+    /// `work` benched by an earlier request, `last` with a sign-in the token host answers `token`.
+    async fn limit_then(pool: &Pool, fake: &FakeAnthropic, token: Reply) {
+        fake.script(TOKEN, vec![token]);
+        pool.add_account("last", ProviderId::Anthropic, 200, ACCESS);
+        expire(pool, "last");
+        limited(pool, "work");
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_that_ends_no_sign_in_is_still_a_401_beside_a_limit() {
+        // `last` stays usable, so the next request tries it again and must say the same.
+        let fake = FakeAnthropic::start().await;
+        let pool = Pool::new();
+        let odd = Reply::error(400, "invalid_request_error", "no");
+        limit_then(&pool, &fake, odd).await;
+        let booted = pool
+            .boot(Boot::default().provider(anthropic(&pool, &fake)))
+            .await;
+        for _ in 0..2 {
+            let resp = post(booted.addr, &simple_body()).await;
+            assert_eq!(resp.status, 401, "{}", resp.text());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limit_answered_with_another_status_counts_too() {
+        // `work` answers its limit as a 403, and is benched for it by this very request.
+        let fake = FakeAnthropic::start().await;
+        let worded = Reply::error(403, "permission_error", "You have hit your rate limit");
+        fake.script(MESSAGES, vec![worded]);
+        fake.script(TOKEN, vec![refused()]);
+        let pool = Pool::new();
+        pool.add_account("last", ProviderId::Anthropic, 200, ACCESS);
+        expire(&pool, "last");
+        let booted = pool
+            .boot(Boot::default().provider(anthropic(&pool, &fake)))
+            .await;
+        let resp = post(booted.addr, &simple_body()).await;
+        let (_, chain) = reasons(booted.addr, &resp).await;
+        assert_eq!(chain, ["quota", "refresh:invalid_grant"]);
+        assert_eq!(resp.status, 503, "{}", resp.text());
+    }
+
+    #[tokio::test]
+    async fn a_mapped_request_hops_when_a_limit_is_behind_a_refused_refresh() {
+        let fake = FakeAnthropic::start().await;
+        let pool = Pool::new();
+        limit_then(&pool, &fake, refused()).await;
+        pool.add_account("codex1", ProviderId::OpenAi, 300, "tok-codex");
+        let codex = FakeProvider::new(ProviderId::OpenAi, |_, _| done(json!({"from": "codex"})));
+        let booted = pool
+            .boot(Boot {
+                models: Some(mapped_models()),
+                ..Boot::default()
+                    .provider(anthropic(&pool, &fake))
+                    .provider(codex.clone())
+            })
+            .await;
+        // The session was on `last`, so the request starts there.
+        let last = "last".parse().unwrap();
+        let now = OffsetDateTime::now_utc();
+        booted
+            .app
+            .sessions
+            .set(ProviderId::Anthropic, "sess-hop", &last, now);
+        let resp = post(booted.addr, &body_with_user("sess-hop")).await;
+        assert_eq!(resp.status, 200, "{}", resp.text());
+        assert_eq!(resp.json()["from"], "codex");
+        assert_eq!(fake.requests_to(TOKEN).len(), 1);
+    }
+
     #[tokio::test]
     async fn refused_refresh_after_a_denied_account() {
         // A denial (403) is nothing to wait for: the refused refresh answers, unless an account

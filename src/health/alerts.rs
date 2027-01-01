@@ -14,8 +14,8 @@
 //!   makes the key `<account>:<state>:unknown`; once recorded it suppresses every later entry
 //!   into that state with an unknown `since`, in this process and after restarts alike, until
 //!   retention prunes the row. That is intended: without a start time, re-entries cannot be told
-//!   apart, and at most once beats spam. An account that is `erroring` only because its token host
-//!   is down ([`is_outage`]) is alerted once that has lasted [`OUTAGE_GRACE`]: it hits every
+//!   apart, and at most once beats spam. An account that is `erroring` with its token host down as
+//!   the latest failure ([`is_outage`]) is alerted once that has lasted [`OUTAGE_GRACE`]: it hits every
 //!   account at once, nobody can do anything about it, and it is mostly over sooner.
 //! - **Runway** (pool-wide): the runway forecast ([`crate::analytics::runway`]) is at risk, i.e.
 //!   at the current burn rate the pool runs out of 7-day quota at least `alerts.runway_warn_hours`
@@ -111,6 +111,9 @@ pub struct Alerts {
     notify: bool,
     url: String,
     prev: HashMap<AccountId, &'static str>,
+    /// Since when each account is `erroring` because its token host is down, as far as seen: the
+    /// state's own start moves on while requests go on failing.
+    outages: HashMap<AccountId, OffsetDateTime>,
 }
 
 impl Alerts {
@@ -129,6 +132,7 @@ impl Alerts {
             notify,
             url,
             prev: HashMap::new(),
+            outages: HashMap::new(),
         }
     }
 
@@ -139,15 +143,30 @@ impl Alerts {
         accounts: &[AlertInput],
         now: OffsetDateTime,
     ) -> Vec<Notification> {
-        // One held back is not seen yet: it is alerted if it lasts. Once alerted it stays seen,
-        // though the start of its streak may move.
+        self.outages = accounts
+            .iter()
+            .filter_map(|a| {
+                let since = outage_since(a)?;
+                let known = self.outages.get(&a.id);
+                Some((a.id.clone(), known.map_or(since, |k| since.min(*k))))
+            })
+            .collect();
+        // An outage too young to be said raises nothing now, and is not seen yet: it is if it lasts.
+        let young = |a: &AlertInput| {
+            self.prev.get(&a.id) != Some(&a.status.label())
+                && (self.outages.get(&a.id)).is_some_and(|since| now - *since < OUTAGE_GRACE)
+        };
+        let mut prev = self.prev.clone();
+        for a in accounts.iter().filter(|a| young(a)) {
+            prev.insert(a.id.clone(), a.status.label());
+        }
         let mut seen: HashMap<AccountId, &'static str> = accounts
             .iter()
-            .filter(|a| !held_back(a, now) || self.prev.get(&a.id) == Some(&a.status.label()))
+            .filter(|a| !young(a))
             .map(|a| (a.id.clone(), a.status.label()))
             .collect();
         let mut due = Vec::new();
-        for ev in events(accounts, &self.warn_days, &self.prev, now) {
+        for ev in events(accounts, &self.warn_days, &prev, now) {
             match self.fire(&ev, now).await {
                 Ok(Some(n)) => due.push(n),
                 Ok(None) => {}
@@ -272,10 +291,10 @@ fn runway_event(r: &Runway, now: OffsetDateTime, offset: UtcOffset) -> Option<Ev
     })
 }
 
-/// Whether `a` is `erroring` only since a moment ago and because its token host is down.
-fn held_back(a: &AlertInput, now: OffsetDateTime) -> bool {
-    matches!(&a.status, AccountStatus::Erroring { class, .. } if is_outage(class))
-        && a.since.is_some_and(|s| now - s < OUTAGE_GRACE)
+/// Since when `a` is `erroring`, when its latest failure was its token host being down.
+fn outage_since(a: &AlertInput) -> Option<OffsetDateTime> {
+    a.since
+        .filter(|_| matches!(&a.status, AccountStatus::Erroring { class, .. } if is_outage(class)))
 }
 
 /// The events `accounts` raise at `now`, given the states seen at the previous evaluation.
@@ -292,7 +311,7 @@ fn events(
             a.status,
             AccountStatus::NeedsLogin | AccountStatus::Billing | AccountStatus::Erroring { .. }
         ) {
-            if prev.get(&a.id) != Some(&label) && !held_back(a, now) {
+            if prev.get(&a.id) != Some(&label) {
                 let since = a
                     .since
                     .map_or("unknown".to_string(), |s| s.unix_timestamp().to_string());
@@ -632,6 +651,33 @@ mod tests {
                 "{class}"
             );
         }
+    }
+
+    /// A streak remembers only its last failures: on a busy pool its start moves with the clock.
+    #[tokio::test]
+    async fn a_long_outage_is_alerted_however_many_requests_fail() {
+        use crate::health::states::ErrorStreak;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("p.db")).unwrap());
+        let rec = Arc::new(RecordingNotifier::default());
+        let mut a = alerts(&store, &rec, true);
+        let mut streak = ErrorStreak::default();
+        let mut alerted = Vec::new();
+        for min in 0..40 {
+            let at = NOW + Duration::minutes(min);
+            for s in 0..20 {
+                streak.record("refresh:server:503".into(), at + Duration::seconds(s));
+            }
+            let now = at + Duration::seconds(30);
+            let e = streak.current(now).unwrap();
+            let (class, count) = (e.class, e.count);
+            let err = AccountStatus::Erroring { class, count };
+            let pool = [acct("busy", err, Some(e.since), None)];
+            if !a.evaluate(&pool, now).await.is_empty() {
+                alerted.push(min);
+            }
+        }
+        assert_eq!(alerted, [10]);
     }
 
     #[tokio::test]
