@@ -13,6 +13,7 @@ mod data;
 mod draw;
 mod keys;
 mod levels;
+mod message;
 mod pictures;
 mod rows;
 mod script;
