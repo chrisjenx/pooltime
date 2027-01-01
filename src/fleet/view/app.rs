@@ -2195,6 +2195,9 @@ impl App {
         self.ask_before(key, now);
         let empty = self.reply.is_empty();
         let action = self.key(key, now);
+        if key.code == KeyCode::Right {
+            self.arrow_opened_page(now);
+        }
         self.reply_begins(empty);
         self.reply_done();
         self.ask_after(key);
