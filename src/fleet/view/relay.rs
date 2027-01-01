@@ -903,14 +903,40 @@ fn write_ready(fd: RawFd, data: &[u8]) -> io::Result<usize> {
     }
 }
 
-/// Write all of `data` to the session, keeping what it writes meanwhile in `ahead`: one that is
-/// writing itself reads nothing until that is taken, and would wait for us as we for it.
-fn send(m: RawFd, mut data: &[u8], ahead: &mut Vec<u8>) -> io::Result<()> {
+/// What goes between the view and the session beyond what is read and written at once.
+#[derive(Default)]
+struct Between {
+    /// What it wrote while something was sent to it, still to be shown.
+    ahead: Vec<u8>,
+    /// What it has not taken yet, as it reads nothing.
+    unsent: Vec<u8>,
+}
+
+/// How long a session that takes nothing and says nothing is waited for, before the view goes on
+/// and sends the rest as it is taken.
+const TAKES_NOTHING: Duration = Duration::from_millis(500);
+/// The most that is kept for it. What is typed beyond that is lost, as in any terminal.
+const UNSENT_MAX: usize = 4 << 20;
+
+/// Write `data` to the session, keeping what it writes meanwhile in `it.ahead`: one that is
+/// writing itself reads nothing until that is taken, and would wait for us as we for it. What one that
+/// reads nothing at all doesn't take stays in `it.unsent`, so that keys of the view's own are still read.
+fn send(m: RawFd, data: &[u8], it: &mut Between) -> io::Result<()> {
+    if it.unsent.len() + data.len() <= UNSENT_MAX {
+        it.unsent.extend_from_slice(data);
+    }
+    push_on(m, it, TAKES_NOTHING)
+}
+
+/// Send on what is in `it.unsent`, until nothing was taken or said for `patience`.
+fn push_on(m: RawFd, it: &mut Between, patience: Duration) -> io::Result<()> {
     let mut buf = [0u8; 16 * 1024];
-    while !data.is_empty() {
-        let n = write_ready(m, data)?;
-        data = &data[n..];
+    let (mut done, mut last) = (0, Instant::now());
+    while done < it.unsent.len() {
+        let n = write_ready(m, &it.unsent[done..])?;
+        done += n;
         if n > 0 {
+            last = Instant::now();
             continue;
         }
         let mut fds = [libc::pollfd {
@@ -918,15 +944,22 @@ fn send(m: RawFd, mut data: &[u8], ahead: &mut Vec<u8>) -> io::Result<()> {
             events: libc::POLLIN | libc::POLLOUT,
             revents: 0,
         }];
-        wait_readable(&mut fds, 20);
+        wait_readable(&mut fds, 20.min(patience.as_millis() as i32));
         if fds[0].revents & libc::POLLIN != 0 {
             match read_fd(m, &mut buf) {
-                Ok(n) if n > 0 => ahead.extend_from_slice(&buf[..n]),
+                Ok(n) if n > 0 => it.ahead.extend_from_slice(&buf[..n]),
                 // It ended, as the loop finds too.
-                _ => return Ok(()),
+                _ => {
+                    it.unsent.clear();
+                    return Ok(());
+                }
             }
+            last = Instant::now();
+        } else if last.elapsed() >= patience {
+            break;
         }
     }
+    it.unsent.drain(..done);
     Ok(())
 }
 
@@ -1753,7 +1786,7 @@ fn pump(
     // an Enter never sends the prompt without it.
     let mut held: Vec<Vec<u8>> = Vec::new();
     // What the session wrote while something was sent to it ([`send`]).
-    let mut ahead: Vec<u8> = Vec::new();
+    let mut it = Between::default();
     // The image those were typed after is not on the session's screen: it never came.
     let mut no_image = false;
     loop {
@@ -1812,7 +1845,11 @@ fn pump(
             let ms = due.saturating_duration_since(Instant::now()).as_millis();
             wait = wait.min(ms.max(1) as i32);
         }
-        if !ahead.is_empty() {
+        if !it.unsent.is_empty() {
+            push_on(m, &mut it, Duration::ZERO)?;
+            wait = wait.min(20);
+        }
+        if !it.ahead.is_empty() {
             wait = 0;
         }
         wait_readable(&mut fds, wait);
@@ -1822,8 +1859,8 @@ fn pump(
         if let Some(keys) = replies.flush(now, &queries).filter(|_| !unlinked) {
             match soften(gate.judge(&keys, waiting || out.waiting(), now), reattach) {
                 Gated::Cancel => return Ok((End::Returned, false)),
-                Gated::Replies => send(m, &only_replies(&keys), &mut ahead)?,
-                Gated::Pass => send(m, &keys, &mut ahead)?,
+                Gated::Replies => send(m, &only_replies(&keys), &mut it)?,
+                Gated::Pass => send(m, &keys, &mut it)?,
             }
         }
         // While the link is down a held frame stays held: what the attach that went drew is
@@ -1883,7 +1920,7 @@ fn pump(
                     pasting = None;
                     no_image = false;
                     out.overlay(&own_bottom_line(screen.screen()))?;
-                    send(m, &pasted_path(&path), &mut ahead)?;
+                    send(m, &pasted_path(&path), &mut it)?;
                 }
                 Some(Err(why)) => {
                     drop_from_enter(&mut held);
@@ -1917,13 +1954,13 @@ fn pump(
                         Typed::Nothing => {}
                         Typed::Leave(_) => {
                             left.press(now);
-                            send(m, &keys, &mut ahead)?;
+                            send(m, &keys, &mut it)?;
                         }
                         Typed::Keys { data, left_key } => {
                             if left_key {
                                 left.press(now);
                             }
-                            send(m, &data, &mut ahead)?;
+                            send(m, &data, &mut it)?;
                         }
                     }
                 }
@@ -2047,17 +2084,17 @@ fn pump(
                         left.press(now);
                         replies.expect(now + LEFT_REPLIES);
                     }
-                    send(m, &data, &mut ahead)?;
+                    send(m, &data, &mut it)?;
                 }
             }
         }
-        if fds[1].revents != 0 || !ahead.is_empty() {
-            let first = ahead.len().min(buf.len());
+        if fds[1].revents != 0 || !it.ahead.is_empty() {
+            let first = it.ahead.len().min(buf.len());
             let got = match first {
                 0 => read_fd(m, &mut buf),
                 n => {
-                    buf[..n].copy_from_slice(&ahead[..n]);
-                    ahead.drain(..n);
+                    buf[..n].copy_from_slice(&it.ahead[..n]);
+                    it.ahead.drain(..n);
                     Ok(n)
                 }
             };
@@ -2127,7 +2164,7 @@ fn pump(
                 }
                 if left.saw_agent_view(screen.screen(), Instant::now()) {
                     // Agent view is on screen, so the Esc lands there and leaves `claude attach`.
-                    send(m, ESC, &mut ahead)?;
+                    send(m, ESC, &mut it)?;
                     return Ok((End::Returned, true));
                 }
                 let holding_first = reveal.hold_until.is_some();
@@ -4708,9 +4745,12 @@ mod tests {
         read_until(fd, "READY");
         let (tx, sent) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut ahead = Vec::new();
-            let r = send(m.as_raw_fd(), &vec![b'x'; n + 1], &mut ahead);
-            let _ = tx.send((r.is_ok(), ahead, m));
+            let mut it = Between::default();
+            let mut r = send(m.as_raw_fd(), &vec![b'x'; n + 1], &mut it);
+            while r.is_ok() && !it.unsent.is_empty() {
+                r = push_on(m.as_raw_fd(), &mut it, TAKES_NOTHING);
+            }
+            let _ = tx.send((r.is_ok(), it.ahead, m));
         });
         let got = sent.recv_timeout(Duration::from_secs(60));
         if got.is_err() {
@@ -4725,6 +4765,52 @@ mod tests {
             ahead.extend_from_slice(&buf[..got]);
         }
         assert_eq!(ahead.iter().filter(|b| **b == b'y').count(), n);
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// A session whose program reads nothing doesn't hold up the view: more than its terminal takes is
+    /// typed, and `ctrl+]` still leaves. What it reads later it gets whole.
+    #[test]
+    fn a_session_that_reads_nothing_can_be_left_and_gets_all_of_it_later() {
+        let n = 300_000;
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        let run = spawn_pty(
+            &sh(&format!(
+                "stty raw -echo; printf READY; while [ ! -e {} ]; do sleep 0.05; done; \
+                 head -c {n} | wc -c; sleep 30",
+                go.display()
+            )),
+            None,
+            None,
+        )
+        .unwrap();
+        let (m, mut child) = (run.master, run.child);
+        let fd = m.as_raw_fd();
+        read_until(fd, "READY");
+        let (tx, sent) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut it = Between::default();
+            let r = send(m.as_raw_fd(), &vec![b'x'; n], &mut it);
+            let _ = tx.send((r.is_ok(), it, m));
+        });
+        let got = sent.recv_timeout(Duration::from_secs(60));
+        if got.is_err() {
+            child.kill().unwrap();
+        }
+        let (ok, mut it, m) = got.expect("the view waits for a session that reads nothing");
+        assert!(ok && !it.unsent.is_empty());
+        std::fs::write(&go, "").unwrap();
+        while !String::from_utf8_lossy(&it.ahead).contains(&n.to_string()) {
+            push_on(m.as_raw_fd(), &mut it, Duration::from_millis(50)).unwrap();
+            if it.unsent.is_empty() {
+                let mut buf = [0u8; 4096];
+                let got = read_fd(m.as_raw_fd(), &mut buf).unwrap();
+                assert!(got > 0);
+                it.ahead.extend_from_slice(&buf[..got]);
+            }
+        }
         child.kill().unwrap();
         child.wait().unwrap();
     }
