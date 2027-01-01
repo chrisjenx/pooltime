@@ -40,6 +40,7 @@ import dev.pooltime.ui.screens.board.AssistantPage
 import dev.pooltime.ui.screens.board.BoardTab
 import dev.pooltime.ui.screens.board.Choices
 import dev.pooltime.ui.screens.board.Pane
+import dev.pooltime.ui.screens.board.OfflineStrip
 import dev.pooltime.ui.screens.board.PictureViewer
 import dev.pooltime.ui.screens.board.QUESTIONS_SHEET
 import dev.pooltime.ui.screens.board.QUESTION_PANE
@@ -194,8 +195,10 @@ class AssistantPart internal constructor(
     }
 
     @Composable
-    internal fun Answers(modifier: Modifier, typing: Boolean, fill: Boolean = false, viewer: Boolean = false) =
-        AnswerArea(ui.board, actions, focus, typing, modifier, viewer = viewer, choices = reading.takeIf { fill })
+    internal fun Answers(modifier: Modifier, typing: Boolean, fill: Boolean = false, viewer: Boolean = false) = Column(modifier) {
+        if (!typing) OfflineStrip(ui)
+        AnswerArea(ui.board, actions, focus, typing, if (fill) Modifier.weight(1f) else Modifier, viewer = viewer, choices = reading.takeIf { fill })
+    }
 
     /** The open question beside the page. */
     @OptIn(ExperimentalMaterial3Api::class)

@@ -191,10 +191,12 @@ fun QuestionHead(ui: BoardUi, item: BoardItem, now: Long, onList: () -> Unit, on
 @Composable
 internal fun Steps(ui: BoardUi, item: BoardItem, onStep: (Int) -> Unit) {
     if (ui.items.size < 2) return
-    val at = ui.items.indexOfFirst { it.id == item.id }
+    // Of several lists' questions only those that wait are on the way.
+    val along = if (item.of != null && item.waits) ui.asks else ui.items
+    val at = along.indexOfFirst { it.id == item.id }
     StepButton(Icons.Default.KeyboardArrowLeft, "Previous question", at > 0) { onStep(-1) }
     Spacer(Modifier.width(Spacing.s))
-    StepButton(Icons.Default.KeyboardArrowRight, "Next question", at < ui.items.lastIndex) { onStep(1) }
+    StepButton(Icons.Default.KeyboardArrowRight, "Next question", at < along.lastIndex) { onStep(1) }
 }
 
 /** `1 of 7` among those that need an answer, else how it stands. */

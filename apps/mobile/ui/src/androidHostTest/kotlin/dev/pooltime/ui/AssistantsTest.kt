@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import androidx.activity.compose.setContent
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasStateDescription
@@ -99,7 +100,7 @@ class AssistantsTest {
         """{"title":"$title","words":"$title, please","asked_at":$since,"stands":{"at":"$at","line":"$line","since":$since${stage?.let { ""","stage":"$it"""" }.orEmpty()}}$more}"""
 
     private val shopWants = mapOf(
-        "R1" to wanted("Cart card", "waits", ago(hour), "drawn, waits for your answer", more = ""","who":[{"id":"cards","name":"cart cards"}]"""),
+        "R1" to wanted("Cart card", "waits", ago(hour), "drawn, waits for your answer", more = ""","who":[{"id":"cards","name":"cart cards"}]""").replace("Cart card, please", "The price has to be the first thing I see."),
         "R2" to wanted("Login with a code by mail", "stage", ago(4 * hour), "tests are running", "building"),
         "R3" to wanted("Coupons can be combined", "stage", ago(25 * hour), "3 of 5 parts done", "building", ""","who":[{"id":"coupons","name":"coupons"}]""").replace("Coupons can be combined, please", "People should be able to use two coupons at once, but never below zero."),
         "R4" to wanted("Search by colour", "still", ago(6 * hour), "its session ended, a new one starts"),
@@ -133,7 +134,7 @@ class AssistantsTest {
     private val snapshot = Snapshot(
         machines = listOf(MachineInfo(name = "mini-1", online = true, capabilities = listOf("reply")), MachineInfo(name = "mini-2", online = true, capabilities = listOf("reply"))),
         sessions = listOf(
-            session("shop-1", "shop assistant"), session("blog-1", "blog assistant", "blog"),
+            session("shop-1", "shop assistant").copy(color = "orange"), session("blog-1", "blog assistant", "blog").copy(color = "green"),
             session("fix", "Fix the flaky reconnect test").copy(state = SessionState.Blocked, needs = "Approve: run ./gradlew :core:test"),
             session("cards", "cart cards"), session("coupons", "coupons"), session("notes", "Release notes", "blog"),
         ),
@@ -220,6 +221,7 @@ class AssistantsTest {
         rule.onNodeWithText("1 of 3").assertIsDisplayed()
         rule.onNodeWithText("shop").assertIsDisplayed()
         rule.onNodeWithText("cart cards").assertIsDisplayed()
+        rule.onNodeWithText("The price has to be the first thing I see.").assertIsDisplayed()
         until("the pictures") { server.filesRead.any { it.startsWith("mini-1 $folder/1.png cards") } }
         drawn()
         rule.onNodeWithText("shop’s pick · why").performClick()
@@ -231,6 +233,7 @@ class AssistantsTest {
         // The next one is the other assistant's, and so is the bar over it.
         shown("Publish the post about the move on Monday?")
         rule.onNodeWithText("blog assistant").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Next question").assertIsNotEnabled()
         rule.onNodeWithTag(OWN_WORDS).performScrollTo().performTextInput("Yes, but in the afternoon")
         shot("words-light")
         Thread.sleep(550)
@@ -354,6 +357,7 @@ class AssistantsTest {
         rule.onNodeWithText("Fix these three tickets now?").performClick()
         tap("Yes, all three")
         shown("Publish the post about the move on Monday?")
+        rule.onNodeWithText("“Yes, all three” goes to shop once this phone is connected again").assertIsDisplayed()
         shot("offline-question-light")
         assertEquals(emptyList<String>(), server.sent)
         server.mend()

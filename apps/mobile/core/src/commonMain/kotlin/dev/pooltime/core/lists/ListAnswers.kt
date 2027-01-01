@@ -292,7 +292,7 @@ class ListAnswers(
 
         /** For what can't be undone. */
         const val HOLD_FOR_GOOD_MS = 10_000L
-        const val CHANGED = "the question has changed: look at it again"
+        const val CHANGED = "the question has changed meanwhile"
         private val AGAIN_MS = listOf(1_000L, 3_000L, 10_000L, 30_000L)
     }
 }

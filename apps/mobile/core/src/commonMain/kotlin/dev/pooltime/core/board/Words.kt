@@ -36,7 +36,7 @@ fun standLine(item: BoardItem, board: String, now: Long, offset: (Long) -> Long 
             else -> if (item.question?.prepared == false) "Asked by ${askerOf(item)} itself, not prepared by $name" else null
         }
         Stand.OnItsWay -> when (a?.step) {
-            AnswerStep.Holding -> "${quoted(a.label)} goes to $to in ${secondsLeft(a.at, now, item.holds)} s"
+            AnswerStep.Holding -> if (a.why != null) "${quoted(a.label)} goes to $to ${a.why}" else "${quoted(a.label)} goes to $to in ${secondsLeft(a.at, now, item.holds)} s"
             AnswerStep.Sent -> if (a.straight) "$to has ${quoted(a.label)} since ${clockTime(a.at, now, offset)}" else "$name has ${quoted(a.label)} since ${clockTime(a.at, now, offset)}" + item.reads?.takeIf { !a.read }?.let { " and reads it $it" }.orEmpty()
             AnswerStep.AtMachine -> "Its machine keeps ${quoted(a.label)} for $to: ${a.why}"
             AnswerStep.NotSeen -> "$to took ${quoted(a.label)}, but its chat doesn't show it"

@@ -237,7 +237,7 @@ fun SessionsScreen(
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
                 LinkBanner(ui.link, vm::reconnect)
-                HeldAnswer(vm)
+                HeldAnswer(vm, ui.assistants)
                 kept.values.filter { it.stuck }.takeIf { it.isNotEmpty() }?.let { notes ->
                     KeptBar(notes) { haptics.tap(); onOpen(dev.pooltime.core.proto.FleetSession(sessionId = it.session, name = it.name)) }
                 }
@@ -534,7 +534,9 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
     val clear = remember(floats) { { listEnd - floats } }
     // News on a row listed here needs no banner over it.
     val reader = LocalNewsReader.current
-    val listed = remember(ui.sections, ui.collapsed) { ui.sections.filter { it.key !in ui.collapsed }.flatMapTo(HashSet()) { sec -> sec.sessions.map { it.sessionId } } }
+    val listed = remember(ui.sections, ui.assistants, ui.collapsed) {
+        ui.sections.filter { it.key !in ui.collapsed }.flatMapTo(HashSet()) { sec -> sec.sessions.map { it.sessionId } }.apply { if (ASSISTANTS_KEY !in ui.collapsed) ui.assistants.mapTo(this) { it.id } }
+    }
     DisposableEffect(reader, listed) {
         reader?.listed = listed
         onDispose { reader?.listed = emptySet() }
@@ -569,7 +571,7 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
             if (!folded) {
                 val waiting = if (ui.query.isEmpty()) ui.assistants.sumOf { it.asks.size } else 0
                 if (waiting > 0) item(key = "answer") { AnswerButton(waiting, onAnswer) }
-                items(ui.assistants, key = { "a:${it.list.id}" }) { a -> AssistantRow(a, ui.offline[a.id], now, a.id == selectedId, kept[a.id]) { onOpen(a.session ?: FleetSession(sessionId = a.id, name = a.list.title)) } }
+                items(ui.assistants, key = { "a:${it.list.id}" }) { a -> AssistantRow(a, ui.offline[a.id], now, a.id == selectedId, kept[a.id], clear) { onOpen(a.session ?: FleetSession(sessionId = a.id, name = a.list.title)) } }
             }
         }
         for (sec in ui.sections) {
@@ -654,7 +656,7 @@ private fun AnswerButton(n: Int, onClick: () -> Unit) {
 
 /** An assistant: what it waits for, else what it has under way. */
 @Composable
-private fun AssistantRow(a: Assistant, offline: OfflineMark?, now: Long, selected: Boolean, kept: KeptNote?, onOpen: () -> Unit) {
+private fun AssistantRow(a: Assistant, offline: OfflineMark?, now: Long, selected: Boolean, kept: KeptNote?, clear: () -> Float, onOpen: () -> Unit) {
     val s = a.session
     val c = MaterialTheme.colorScheme
     val needs = LocalStatusColors.current.needsInput
@@ -676,6 +678,8 @@ private fun AssistantRow(a: Assistant, offline: OfflineMark?, now: Long, selecte
                     if (a.asks.isNotEmpty()) questions(a.asks.size) else own ?: if (offline != null) "${offlineNote(offline, now)} · ${underWay(a.list)}" else underWay(a.list),
                     style = MaterialTheme.typography.bodyMedium, color = if (a.waits) needs else c.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
+                // What it last told its owner, until they have seen it.
+                s?.let { newsLine(it, ViewMode.State, away = offline != null) }?.takeIf { it.unseen }?.let { NewsText(s, it, clear) }
                 kept?.let { KeptLine(it) }
             }
         }
@@ -685,12 +689,12 @@ private fun AssistantRow(a: Assistant, offline: OfflineMark?, now: Long, selecte
 
 /** The answer given last, after which its questions were over: it can still be taken back. */
 @Composable
-private fun HeldAnswer(vm: SessionsViewModel) {
+private fun HeldAnswer(vm: SessionsViewModel, all: List<Assistant>) {
     val given by vm.held.collectAsStateWithLifecycle()
     val held = given ?: return
     val now = rememberNow(counting = true)
     dev.pooltime.ui.components.ActionBar(MaterialTheme.colorScheme.primary, Modifier.testTag(HELD_ANSWER), content = MaterialTheme.colorScheme.onSurface, actions = { TextButton(onClick = vm::undoAnswer) { Text("Undo", maxLines = 1) } }) {
-        Text("${quoted(held.label)} goes out in ${secondsLeft(held.goes, now, ListAnswers.HOLD_FOR_GOOD_MS)} s", style = MaterialTheme.typography.bodyMedium)
+        Text("${quoted(held.label)} goes to ${all.firstOrNull { it.list.id == held.list }?.list?.title ?: "the assistant"} in ${secondsLeft(held.goes, now, ListAnswers.HOLD_FOR_GOOD_MS)} s", style = MaterialTheme.typography.bodyMedium)
     }
 }
 

@@ -128,9 +128,10 @@ class AssistantViewModel(
     }
 
     private fun item(a: Assistant, q: ListQuestion, g: Given?): BoardItem {
+        val later = if (live) null else "once this phone is connected again"
         val (step, why) = when (g?.step) {
-            null, GivenStep.Holding -> AnswerStep.Holding to null
-            GivenStep.Going -> if (live) AnswerStep.Sending to null else AnswerStep.Waiting to "once this phone is connected again"
+            null, GivenStep.Holding -> AnswerStep.Holding to later
+            GivenStep.Going -> (if (live) AnswerStep.Sending else AnswerStep.Waiting) to later
             GivenStep.There -> AnswerStep.Sent to null
             GivenStep.Failed -> AnswerStep.Failed to g.why
         }

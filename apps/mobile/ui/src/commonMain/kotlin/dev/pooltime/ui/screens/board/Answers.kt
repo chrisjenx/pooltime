@@ -572,7 +572,7 @@ fun NewsBars(ui: BoardUi, actions: AnswerActions, modifier: Modifier = Modifier,
                     trackColor = Color.Transparent,
                 )
                 // Read out once, not each second.
-                BarText(standLine(held, ui.name, now).orEmpty(), spoken = "${quoted(a.label)} goes to ${goesTo(held, ui.name)} in ${held.holds / 1000} seconds")
+                BarText(standLine(held, ui.name, now).orEmpty(), spoken = if (a.why != null) null else "${quoted(a.label)} goes to ${goesTo(held, ui.name)} in ${held.holds / 1000} seconds")
                 TextButton(onClick = actions.onUndo) { Text("Undo", maxLines = 1) }
             }
         }

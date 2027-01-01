@@ -520,6 +520,8 @@ fun SessionDetailScreen(
     val page = part == SessionPart.Page
     val questions = part == SessionPart.Questions || page
     // This bar is the session's only one: on a wide window over the questions too.
+    // In large text an assistant's name needs two lines.
+    val tall = assistant != null && !typing && LocalDensity.current.fontScale > 1.3f
     val whole = !questions || (forYou.wide && !page)
     // A prompt is open under these bars, and needs the room.
     val overPrompt = promptOpen || (questions && boardDesk != null)
@@ -599,7 +601,7 @@ fun SessionDetailScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (s != null) dev.pooltime.ui.components.SessionColorMark(s, Modifier.padding(end = Spacing.s), height = if (typing) 20.dp else 32.dp)
                             Column {
-                                Text(s?.name ?: kept.firstOrNull()?.session?.ifEmpty { null } ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(s?.name ?: kept.firstOrNull()?.session?.ifEmpty { null } ?: "Session", maxLines = if (tall) 2 else 1, overflow = TextOverflow.Ellipsis)
                                 // Compact while typing (D52): one line, a lower bar, no banner.
                                 if (s != null && !typing) {
                                     Text(
@@ -673,7 +675,7 @@ fun SessionDetailScreen(
                         }
                     },
                     // Tall enough for both lines at any font scale; one line and lower while typing.
-                    expandedHeight = barHeight(lines = if (typing || s == null) 1 else 2, compact = typing),
+                    expandedHeight = barHeight(lines = if (typing || s == null) 1 else if (tall) 4 else 2, compact = typing),
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
                 if (overPanel) Column(Modifier.heightIn(max = barsMost).verticalScroll(rememberScrollState())) { bars() } else if (!givesWay) bars()

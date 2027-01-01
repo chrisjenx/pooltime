@@ -4,6 +4,7 @@ import dev.pooltime.core.board.Asker
 import dev.pooltime.core.board.BoardOption
 import dev.pooltime.core.board.BoardPicture
 import dev.pooltime.core.board.BoardQuestion
+import dev.pooltime.core.board.Said
 import dev.pooltime.core.proto.FleetJson
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -129,9 +130,9 @@ fun parseList(text: String): OwnerList {
     val top = root(text)
     val about = top["about"] as? JsonObject ?: throw ListUnreadable("the list is not readable")
     val wanted = top.numbered("requests").mapNotNull { (id, r) -> wantedOf(id, r) }
-    val who = wanted.associate { it.id to it.who.firstOrNull() }
+    val of = wanted.associateBy { it.id }
     val open = top.numbered("questions").filter { (_, q) -> q.bool("open") == true }
-    val questions = open.mapNotNull { (id, q) -> questionOf(id, q, who) }.sortedBy { it.question.at ?: Long.MAX_VALUE }
+    val questions = open.mapNotNull { (id, q) -> questionOf(id, q, of) }.sortedBy { it.question.at ?: Long.MAX_VALUE }
     return OwnerList(
         id = top.text("id") ?: throw ListUnreadable("the list is not readable"),
         profile = top.text("profile").orEmpty(),
@@ -187,7 +188,8 @@ private fun wantedOf(id: String, r: JsonObject): Wanted? {
     )
 }
 
-private fun questionOf(id: String, q: JsonObject, who: Map<String, Asker?>): ListQuestion? {
+/** [of]: what was asked for, by id: who is on it, and the owner's own words for it. */
+private fun questionOf(id: String, q: JsonObject, of: Map<String, Wanted>): ListQuestion? {
     val pick = q.long("pick")?.toInt()
     val about = q.long("request")?.let { "R$it" }
     val pictures = q.list("pictures").mapNotNull { it as? JsonObject }
@@ -205,7 +207,8 @@ private fun questionOf(id: String, q: JsonObject, who: Map<String, Asker?>): Lis
             detail = detail.joinToString("\n\n"),
             why = q.text("why").orEmpty(),
             at = q.long("at"),
-            from = about?.let { who[it] },
+            from = of[about]?.who?.firstOrNull(),
+            said = listOfNotNull(of[about]?.words?.ifBlank { null }?.let { Said(it) }),
             options = options,
             pictures = pictures.mapNotNull { p -> BoardPicture(p.text("path")?.ifBlank { null } ?: return@mapNotNull null, p.text("caption").orEmpty()) },
         ),

@@ -262,11 +262,7 @@ internal fun TellBar(ui: AssistantUi, vm: AssistantViewModel, about: MutableStat
     val c = MaterialTheme.colorScheme
     Column(modifier.fillMaxWidth()) {
         NewsBars(ui.board, actions, heldOnly = ui.board.notice == null)
-        if (ui.offline) Text(
-            "No connection. What you write or answer is kept and goes out when it is back.",
-            Modifier.fillMaxWidth().background(c.surfaceContainerHigh).padding(horizontal = Spacing.edge, vertical = Spacing.s).semantics { liveRegion = LiveRegionMode.Polite },
-            style = MaterialTheme.typography.labelMedium, color = c.onSurfaceVariant,
-        )
+        OfflineStrip(ui)
         Surface(color = c.surfaceContainerLowest) {
             Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))) {
                 HorizontalDivider(color = c.outlineVariant)
@@ -280,6 +276,16 @@ internal fun TellBar(ui: AssistantUi, vm: AssistantViewModel, about: MutableStat
             }
         }
     }
+}
+
+/** Without a connection: that nothing is lost. */
+@Composable
+internal fun OfflineStrip(ui: AssistantUi) {
+    if (ui.offline) Text(
+        "No connection. What you write or answer is kept and goes out when it is back.",
+        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(horizontal = Spacing.edge, vertical = Spacing.s).semantics { liveRegion = LiveRegionMode.Polite },
+        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable

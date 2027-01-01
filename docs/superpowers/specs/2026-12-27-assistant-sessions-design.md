@@ -500,9 +500,14 @@ and what leaves the worktree are never a kind. A yes to a kind given inside a se
 and a few seconds to take an answer back. Its chat is one tap away. It reads the same board as the server, so any session can use
 it. **Try-out:** in an assistant's chat, `ask me` brings the questions as dialogs, one by one.
 
-**Left** (#453): the field for own words looks like the message field of a chat; the way to the chat is hidden while typing; with
-a question open there is no field to write to the assistant. Later: the list of work, a chat without the steps, a push for each
-question.
+**Built** (#662, 31 December, [as approved](assets/2026-12-31-phone/approved.png), [other moments](assets/2026-12-31-phone/approved-other.png),
+[as it is](assets/2026-12-31-phone/built.png), [other moments](assets/2026-12-31-phone/built-other.png)): the assistants stand on top of the session list,
+*Answer 3 questions* leads through what all of them ask, and each has a page with its questions, what the owner asked for and how far it is, and a field to
+write to it. With that the three points of #453 are settled: own words are the last numbered answer, the chat stays in reach while typing, and the page has the
+field for the assistant. What sessions ask by themselves, and their approvals, stay under *Needs input*, as in the approved picture.
+
+**Left:** changes of what an assistant decides and its scripts on the phone (pictures 14 and 21 of the list's page), what happened since the owner was last
+there, and set-up (#658). Later: a chat without the steps, a push for each question.
 
 ### Starting again
 
@@ -768,7 +773,7 @@ until the owner asks. Different from the pictures:
 - One script is for one step, and none takes the place of a check of pooltime's own.
 - *How work gets done here* says what a script last said of a request that waits, in place of when it last ran.
 
-**Not built:** the phone (#662), sessions to take on as a change, and schedules (#663).
+**Not built:** the phone, sessions to take on as a change, and schedules (#663).
 
 Checked twice by somebody who had never seen such a script. What that changed: nothing said who vouches for it, "read" claimed more than anybody
 can know, and a line that deletes could hide among the unchanged ones.

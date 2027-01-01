@@ -3505,7 +3505,7 @@ can't [move](#moving-a-session) or be rewound.
 
 `Enter` on an assistant in `pooltime view` opens its list over the whole window: what waits for your answer, what happened since you
 were last there, what you asked for by stage, and the field at the bottom. `Tab` opens the chat, `←` there on an empty line brings you back. An
-assistant without a list opens as any session. The bottom line always says what `Enter` does.
+assistant without a list opens as any session. The bottom line always says what `Enter` does. The phone app has [a shorter page](mobile.md#your-assistants), and the questions of all assistants in one run.
 
 | Key | Does |
 |---|---|

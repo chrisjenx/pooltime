@@ -420,6 +420,29 @@ stops following it and a button jumps back to the latest.
 |---|---|---|
 | ![](img/mobile/android-chat-list.png) | ![](img/mobile/android-chat-search.png) | ![](img/mobile/android-chat.png) |
 
+## Your assistants
+
+[Assistants](fleet.md#assistants-lists) that are on (or paused) stand on top of the session list, in a group of their own: each
+with how many questions it has for you, or else what it has under way ("5 under way, 1 stands still"). Their sessions aren't
+listed again below, and the counts take one with questions as waiting for you.
+
+- **Answer 3 questions** leads through what all of them ask, the oldest first, and back to the list after the last one. Over each
+  question stands whose it is ("shop · cart cards · 1h"), and the screen's title is the assistant that asks. **1 of 3**
+  opens all of them. A choice or your own words answer as [described below](#questions-a-session-keeps-for-you);
+  what can't be undone can be taken back for 10 seconds instead of 5. The last answer can be taken back over the list.
+- **An assistant's row** opens its page: its questions (three, the others a tap away; a tap goes on through all that wait, and then
+  back here), then **What you asked for**: what stands still, what waits for you, and the rest by the project's stages, each
+  with a line on what happens with it and since when it is so. What isn't started and what is done are folded. A tap on a thing shows
+  your own words, which of its parts are done and left, and the sessions on it, and lets you say something about just that.
+- **The field at the bottom** tells the assistant what you want. What you sent shows over it until the assistant has it.
+  **Chat** has the session as always. A question dialog or an approval of the assistant's own session takes the field's place on the page.
+- **Without a connection** the last lists show with their time, also after the app was closed. What you answer or write is kept
+  on the phone and goes out when the connection is back. An answer goes only to the question as you saw it: when that has changed
+  meanwhile, it comes back and says so. Words typed for a question that is no longer asked move into the field for its assistant.
+
+What other sessions ask by themselves, and their approvals, stay under **Needs input**. What an assistant came across by
+itself, how much it decides, its scripts, and setting one up are in `pooltime view` only. On a wide window the page stands beside the open question or the chat.
+
 ## Questions a session keeps for you
 
 A session can publish a board: a `board.json` with the questions it keeps for you, each with its
