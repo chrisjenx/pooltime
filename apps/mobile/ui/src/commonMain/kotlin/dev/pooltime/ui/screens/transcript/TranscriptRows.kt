@@ -462,7 +462,7 @@ private fun ResultText(call: ToolCall, onLink: LinkHandler, maxLines: Int = 40, 
     } else if (r.text.isNotBlank()) {
         ResultBlock(r.text + if (r.truncated) "\n…" else "", onLink, lang, maxLines)
     }
-    if (r.images > 0) Text("${r.images} image(s) in the result", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (r.images > 0) Text("${if (r.images == 1) "1 image" else "${r.images} images"} in the result", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 /** A result as a code block with tappable paths; JSON pretty-printed, folded to a few lines until "Show all". */
