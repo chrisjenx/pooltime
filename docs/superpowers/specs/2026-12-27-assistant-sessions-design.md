@@ -1005,6 +1005,8 @@ Ids are for the server; the words are what people see. A level that isn't descri
 - The box opens on its first choice; `enter` counts only after 1.5 seconds. *Set-up* leads to the assistant's page, to change what was approved.
 - **As proposed**, in the way that can be changed later: a paused assistant's session loses the tag only in what views and pushes get, and only while it
   waits for its owner. The stored tag stays, so after *Resume* all is as before.
+- What waits for the owner is amber on the row, not only its star (1 January, after they had missed five questions in the list), and counts proposals and what
+  the assistant's own sessions ask: `3 questions · 1 change to approve · May I close #188?`. One that stopped or is offline says it too.
 - A turned-off assistant's own session stays among the completed ones, as *turned off*: removing it would lose what was said.
 - **Proposed:** a paused assistant's session can't call `fleet_needs_you`, as no automated one can. It asks in a dialog, which is pushed.
 

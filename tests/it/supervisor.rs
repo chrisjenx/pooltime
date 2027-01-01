@@ -1024,6 +1024,35 @@ async fn an_ssh_connection_through_the_fleet_server_outlasts_restarts() {
     tokio::task::block_in_place(|| wait_gone(gen2));
 }
 
+/// An agent's command poll that waits at the old generation: its exit used to cut it (a 500 through
+/// a proxy). It is answered with nothing, and not before the agent's next one finds somebody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_answers_the_command_polls_that_wait() {
+    use pooltime::fleet::proto::{PROTOCOL_VERSION, VERSION_HEADER};
+    let fake = upstream(Duration::from_millis(100)).await;
+    let f = FleetHome::new(&fake.url());
+    let sup = tokio::task::block_in_place(|| f.h.supervise());
+    let mini = f.machine("mini").await;
+    let poll = |wait: u64| {
+        let http = pooltime::fleet::tls::pinned_client(&f.tls().cert_pem).unwrap();
+        http.get(format!("{}/fleet/v1/commands?wait={wait}&ack=", f.base))
+            .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
+            .bearer_auth(&mini)
+            .send()
+    };
+    let (waiting, next) = (poll(60), poll(0));
+    let waiting = tokio::spawn(async move {
+        let r = waiting.await.expect("not cut");
+        let status = r.status();
+        (status, r.text().await.unwrap(), next.await.map(|_| ()))
+    });
+    let gen1 = tokio::task::block_in_place(|| restarted(&f.h, &sup, "-HUP", 1));
+    tokio::task::block_in_place(|| wait_gone(gen1));
+    let (status, text, next) = waiting.await.unwrap();
+    assert_eq!((status.as_u16(), text.as_str()), (200, "[]"));
+    next.expect("the newer generation listens by then");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_the_service_doesnt_wait_for_ssh_connections() {
     let fake = upstream(Duration::from_millis(100)).await;
