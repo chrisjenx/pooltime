@@ -2194,6 +2194,139 @@ mod tests {
         assert_eq!(lingering.await.unwrap(), 0);
     }
 
+    /// A conversation's stream ends for a session that moved and for a server that hands over,
+    /// also when both happen at once, and each time cleanly, so that its view opens it again.
+    #[tokio::test]
+    async fn a_conversation_stream_ends_for_a_moved_session_and_for_a_newer_server() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = FleetCfg {
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            ..Default::default()
+        };
+        let mut hosted = Hosted::open(dir.path(), &cfg).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        hosted.addr = addr;
+        let serving = tokio::spawn(hosted.clone().serve_on(listener));
+        let pem = std::fs::read_to_string(dir.path().join("tls/cert.pem")).unwrap();
+        let client = tls::pinned_client(&pem).unwrap();
+        let token = |name: &str, role| hosted.auth.issue_internal(name, role).unwrap();
+        let (one, two) = (token("m:one", Role::Machine), token("m:two", Role::Machine));
+        let view = token("v:phone", Role::View);
+        let req = |method: reqwest::Method, path: String, token: &str| {
+            client
+                .request(method, format!("https://{addr}/fleet/v1/{path}"))
+                .header(
+                    crate::fleet::proto::VERSION_HEADER,
+                    crate::fleet::proto::PROTOCOL_VERSION.to_string(),
+                )
+                .bearer_auth(token)
+        };
+        // Both machines' sessions, as their next reports list them.
+        let report = async |token: &str, sessions: &[&str]| {
+            let name = if token == one { "m:one" } else { "m:two" };
+            let report = crate::fleet::proto::MachineReport {
+                machine: name.into(),
+                capabilities: vec!["transcript".into()],
+                sessions: (sessions.iter())
+                    .map(|id| crate::fleet::proto::SessionInfo {
+                        session_id: (*id).into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            req(reqwest::Method::POST, "report".into(), token)
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&report).unwrap())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        };
+        report(&one, &["moves", "stays", "both"]).await;
+        report(&two, &[]).await;
+        // Both agents: every command is answered with an empty page.
+        let agents = async {
+            loop {
+                for token in [&one, &two] {
+                    let cmds: Vec<serde_json::Value> =
+                        req(reqwest::Method::GET, "commands?wait=0".into(), token)
+                            .send()
+                            .await
+                            .unwrap()
+                            .json()
+                            .await
+                            .unwrap();
+                    for c in cmds {
+                        let id = c["id"].as_str().unwrap();
+                        req(
+                            reqwest::Method::POST,
+                            format!("commands/{id}/result"),
+                            token,
+                        )
+                        .header("content-type", "application/json")
+                        .body(r#"{"ok":true,"transcript":{"entries":[],"after":100}}"#)
+                        .send()
+                        .await
+                        .unwrap();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        // The stream's answer, once its history came.
+        let open = async |session: &str| {
+            let path = format!("sessions/{session}/transcript");
+            let r = req(reqwest::Method::GET, path, &view).send().await.unwrap();
+            assert_eq!(r.status(), 200, "{session}");
+            let mut body = r.bytes_stream().boxed();
+            assert!(!body.next().await.unwrap().unwrap().is_empty());
+            body
+        };
+        // Whether the body ends cleanly in time (a cut one is an error).
+        type Body = futures_util::stream::BoxStream<'static, reqwest::Result<bytes::Bytes>>;
+        let ends = async |mut body: Body| {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while let Some(chunk) = body.next().await {
+                    chunk.expect("cut, not ended");
+                }
+            })
+            .await
+            .expect("the stream goes on");
+        };
+        let opened = async {
+            let (moves, mut stays, mut both) =
+                (open("moves").await, open("stays").await, open("both").await);
+            // A move alone ends its session's stream and no other.
+            report(&two, &["moves"]).await;
+            report(&one, &["stays", "both"]).await;
+            ends(moves).await;
+            for other in [&mut stays, &mut both] {
+                let more = tokio::time::timeout(Duration::from_millis(100), other.next()).await;
+                assert!(more.is_err(), "{more:?}");
+            }
+            // Opened again, on the new machine.
+            (open("moves").await, stays, both)
+        };
+        let (moved, stays, both) = tokio::select! {
+            streams = opened => streams,
+            () = agents => unreachable!("the agents never end"),
+        };
+
+        // A session moves just as the server hands over: both endings are due for its stream,
+        // and the hand-over's for the others. (What `hand_over` sends, without its pause first,
+        // which the move would always win.)
+        hosted.follows.0.send_replace(true);
+        report(&two, &["moves", "both"]).await;
+        report(&one, &["stays"]).await;
+        tokio::join!(ends(moved), ends(stays), ends(both));
+        serving.abort();
+    }
+
     /// A pool generation that handed off and exits once drained: its exit would cut the command
     /// polls that wait, which a proxy in front answers with an error.
     #[tokio::test]
