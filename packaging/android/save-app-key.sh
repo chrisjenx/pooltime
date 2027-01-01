@@ -4,7 +4,7 @@
 # and the certificate's fingerprint, never the key.
 #
 #   save-app-key.sh <owner/repo> <collection> [command to reach the owner's laptop...]
-#   save-app-key.sh chrisjenx/pooltime Releases pooltime ssh laptop --
+#   save-app-key.sh chrisjenx/pooltime <collection> pooltime ssh <laptop> --
 #
 # With the owner there: Touch ID comes twice on their laptop, to save the key and to check what was saved.
 # The key exists only in this process until Bitwarden has it, so give it time (no short time limit), and
