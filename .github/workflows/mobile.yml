@@ -72,7 +72,7 @@ jobs:
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO build
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.konan.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.konan.outputs.cache-hit != 'true'
         with:
           path: ~/.konan
           key: ${{ steps.konan.outputs.cache-primary-key }}
