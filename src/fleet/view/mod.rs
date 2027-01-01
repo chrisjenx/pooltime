@@ -1220,7 +1220,7 @@ fn send_left(rt: &Tasks, client: &Client, left: page::Left) -> tokio::task::Join
     let c = client.clone();
     rt.spawn(async move {
         if let Err(e) = c.list_left(&left).await {
-            relay::debug_log(&format!("a list's page was left: {}", route::in_words(&e)));
+            relay::debug_log(&format!("a list's page was left: {e:#}"));
         }
     })
 }

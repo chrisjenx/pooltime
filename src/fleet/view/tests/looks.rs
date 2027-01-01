@@ -33,6 +33,8 @@ fn one_machine(change: impl FnOnce(&mut MachineInfo, &mut Snapshot)) -> App {
     a
 }
 
+const LONG: &str = "acme/a-much-longer-name-of-a-project";
+
 /// A load that `projects` make.
 fn busy_with(projects: &[&str]) -> Load {
     let group = |p: &&str| UsageGroup {
@@ -215,7 +217,7 @@ fn a_narrow_machines_screen_loses_no_words() {
     let a = one_machine(|m, snap| {
         m.resources.share = Some(share);
         m.resources.worktrees = vec![tree; 3];
-        m.load = busy_with(&["acme/shop", "acme/shop-web", "acme/a-long-name"]);
+        m.load = busy_with(&["acme/shop", "acme/shop-web", LONG]);
         snap.update_problem = Some(UpdateProblem {
             machine: "another-machine".into(),
             version: "1.93.0".into(),
@@ -225,8 +227,10 @@ fn a_narrow_machines_screen_loses_no_words() {
     });
     for w in [50, 60, 80, 140] {
         let shown = screen(&a, w, 60);
-        let whole = |l: &str| l.contains("acme/shop-web 3.0 cores 4.0 GB");
-        assert!(shown.lines().any(whole), "{w}\n{shown}");
+        for project in ["acme/shop-web ", "acme/a-much-lon"] {
+            let whole = |l: &str| l.contains(project) && l.contains(" 3.0 cores 4.0 GB");
+            assert!(shown.lines().any(whole), "{w} {project}\n{shown}");
+        }
         let text = words(&shown);
         for said in [
             "waits for another-machine to update",
@@ -234,7 +238,7 @@ fn a_narrow_machines_screen_loses_no_words() {
             "3 safe to remove (3.0 GB) · 3 with unsaved work",
             "acme/shop 3.0 cores 4.0 GB",
             "acme/shop-web 3.0 cores 4.0 GB",
-            "acme/a-long-name 3.0 cores 4.0 GB",
+            "acme/a-much-lon",
         ] {
             assert!(text.contains(said), "{w}: {said}\n{text}");
         }
@@ -261,6 +265,9 @@ fn the_way_to_the_machines_is_as_many_presses_as_it_takes() {
         KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
     );
     assert!(screen(&a, 100, 24).contains("ctrl+s twice to see the machines"));
+    let narrow = screen(&a, 50, 24);
+    let ends = |l: &str| l.trim_end().ends_with("did not resume · ctrl+s twice");
+    assert!(narrow.lines().any(ends), "{narrow}");
     a.handle_key(key, now);
     assert!(screen(&a, 100, 24).contains("· ctrl+s to see the machines"));
     a.handle_key(key, now);

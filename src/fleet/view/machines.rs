@@ -10,7 +10,6 @@ use unicode_width::UnicodeWidthStr;
 use super::app::App;
 use super::model::{age, pad, state_group, truncate, Group};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, GREY};
-
 use crate::fleet::agent::usage::{DISPOSABLE, SIMULATOR};
 use crate::fleet::proto::{
     capability, Cleanup, DiskUse, MachineInfo, MachineUpdate, NotResumed, RestartResult,
@@ -418,13 +417,13 @@ fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line
     if busy && !projects.is_empty() {
         let mut projects: Vec<_> = projects.into_iter().collect();
         projects.sort_by_key(|(_, (c, m))| (-tenths(*c), std::cmp::Reverse(m >> 27)));
-        let text: Vec<String> = projects
-            .iter()
-            .map(|(p, (c, m))| format!("{p} {} {}", cores_text(*c), human_bytes(*m, true)))
-            .collect();
         let mut lead = format!("{INDENT}by project  ");
         let room = width.saturating_sub(lead.width());
-        // A project's numbers stay beside it.
+        // A project's numbers stay beside it, whole.
+        let text = projects.iter().map(|(p, (c, m))| {
+            let uses = format!(" {} {}", cores_text(*c), human_bytes(*m, true));
+            format!("{}{uses}", truncate(p, room.saturating_sub(uses.width())))
+        });
         let mut lines: Vec<String> = Vec::new();
         for t in text {
             match lines.last_mut() {
@@ -657,7 +656,7 @@ fn failed_lines(p: &UpdateProblem, local: bool, width: usize, out: &mut Vec<Line
     out.push(Line::styled(format!("{INDENT}{next}"), grey()));
 }
 
-/// ` · update to 1.84.0 on its way`, or what keeps it from coming, and whether that needs a look.
+/// `update to 1.84.0 on its way`, or what keeps it from coming, and whether that needs a look.
 fn update_text(u: &MachineUpdate) -> Option<(String, bool)> {
     if !u.auto_update {
         return None;
@@ -819,10 +818,9 @@ pub(super) fn restart_banner(app: &App, m: &MachineInfo, width: usize) -> Option
         super::model::ViewMode::State => "ctrl+s twice",
         _ => "ctrl+s",
     };
-    Some(format!(
-        "{}: {n} did not resume · {keys} to see the machines",
-        m.name
-    ))
+    let line = format!("{}: {n} did not resume · {keys}", m.name);
+    let all = format!("{line} to see the machines");
+    Some(if all.width() <= width { all } else { line })
 }
 
 /// `lost`: what is said once for the whole fleet, under the first machine it is about.
