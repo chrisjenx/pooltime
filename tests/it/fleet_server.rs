@@ -2509,7 +2509,7 @@ async fn peek_routes_to_the_holder_needs_the_capability_and_returns_the_peek() {
                 .post(url)
                 .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
                 .bearer_auth(token)
-                .json(&json!({"tools": 500}))
+                .json(&json!({"tools": 500, "shown": true}))
                 .send()
                 .await
                 .unwrap()
@@ -2529,17 +2529,24 @@ async fn peek_routes_to_the_holder_needs_the_capability_and_returns_the_peek() {
         FleetCommand::Peek {
             session_id: "new-s0".into(),
             tools: Some(50),
-            shown: false,
+            shown: true,
         }
     );
     let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);
     let result = json!({"ok": true, "peek": {"last_text": "done?", "transcript": true,
+        "last": {"id": "m1", "text": "done?", "shown": [{"label": "the cart", "target": "/w/cart.png"}]},
+        "plan": {"id": "p1", "text": "1. Draw it"},
         "owner_said": {"text": "go on", "at": 5, "lines": ["0a1b"]},
         "typed_before": [{"text": "", "at": 4, "lines": ["1a1b"]}]}});
     f.req("POST", &path, Some(&new), Some(result)).await;
     let out = peek.await.unwrap();
     assert_eq!(out["machine"], "new");
     assert_eq!(out["result"]["peek"]["last_text"], "done?");
+    assert_eq!(
+        out["result"]["peek"]["last"]["shown"][0]["target"],
+        "/w/cart.png"
+    );
+    assert_eq!(out["result"]["peek"]["plan"]["text"], "1. Draw it");
     let said = json!({"text": "go on", "at": 5});
     assert_eq!(out["result"]["peek"]["owner_said"], said);
 }

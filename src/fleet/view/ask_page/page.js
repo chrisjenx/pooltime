@@ -161,7 +161,7 @@ function one(q, i) {
     el('button', { type: 'button', className: 'quiet', on: { click: () => file.click() } }, 'choose them')));
   g.hint = () => {
     const picked = [...g.picked].map(n => q.options[n - 1].label).join(', ');
-    words.placeholder = !q.options.length ? 'Your answer' : picked ? `Add to “${picked}” (optional)` : 'Or write your own answer';
+    words.placeholder = !q.options.length ? 'Your answer' : q.alone ? 'Or write what should be different' : picked ? `Add to “${picked}” (optional)` : 'Or write your own answer';
   };
   g.hint();
   const thumbs = () => {
@@ -220,8 +220,10 @@ const unsent = () => given.some(full) && !(base && same(given, base));
 let button, said;
 function changed() {
   typed = Date.now();
-  button.disabled = !given.every(full) || (changing && !unsent());
-  said.textContent = '';
+  // A yes with words beside it would be no yes.
+  const mixed = ask.questions.find((q, i) => q.alone && given[i].picked.size && (given[i].words.trim() || given[i].pictures.length));
+  button.disabled = !given.every(full) || (changing && !unsent()) || !!mixed;
+  said.textContent = mixed ? `“${mixed.options[[...given[ask.questions.indexOf(mixed)].picked][0] - 1].label}” goes alone: take it back, or what you added.` : '';
   for (const g of given) g.hint();
 }
 
