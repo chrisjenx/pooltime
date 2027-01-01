@@ -698,7 +698,8 @@ A click on a row is that row and `enter`. All else is as in the session list, a 
 - **An answered question leaves by itself** once the assistant, or the session that asked, has the answer: its row says so for 5 seconds
   first. Until the assistant has read it the row says that the answer waits, and since when, also after they left the page and came
   back. What it led to stands at the request. An answer in their own words stands under *Just now* until it is sorted, and not before
-  its question has left.
+  its question has left. A session's question leaves also when that goes on without saying why: mostly it was answered there, and the row
+  could only say that it no longer waits.
 - **A question that ends without them** keeps its row, with how it ended, until they leave the page.
 
 ### A change of what the assistant decides

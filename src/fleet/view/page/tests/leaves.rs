@@ -60,10 +60,11 @@ fn an_answer_says_that_it_waits_and_leaves_once_it_is_read() {
     p.has(ASKS);
     p.wait(LEAVES);
     p.hasnt(ASKS);
-    // The cursor was on it: no key does anything to what stands there now.
-    assert_eq!(p.page().at, Spot::Nowhere);
+    // The cursor was on it: `enter` does nothing to what stands there now, and ↓ goes there.
     assert_eq!(p.quick(KeyCode::Enter), Action::None);
     assert!(p.app.lists.held.is_empty() && p.page().open.is_none());
+    p.quick(KeyCode::Down);
+    assert_eq!(p.page().at, Spot::Question(Key::Asked(2)));
     // Nor does it come back.
     p.come(&read);
     p.hasnt(ASKS);
@@ -73,16 +74,12 @@ fn an_answer_says_that_it_waits_and_leaves_once_it_is_read() {
 /// Left and opened again before the assistant read it: it isn't lost, and can still be changed.
 #[test]
 fn an_answer_that_nobody_read_is_there_when_the_page_is_opened_again() {
-    for (running, says) in [
-        ("on", "waits for the assistant, 12m"),
-        ("paused", "kept until the assistant goes on, 12m"),
-        ("off", "kept: the assistant is turned off, 12m"),
-    ] {
+    for running in ["on", "paused", "off"] {
         let mut l = with(6, json!({"answer": yes(NOW - 12 * MINUTE)}));
         l["about"]["running"] = json!(running);
         let mut p = Page_::open(&l, (104, 60));
         p.has(&format!("✓ {ASKS}"));
-        p.has(says);
+        p.has("waits for the assistant, 12m");
         p.has("7 to answer");
         assert_ne!(p.page().open_question(), Some(&Key::Asked(1)));
         p.app.lists.page.as_mut().unwrap().at = Spot::Question(Key::Asked(1));
@@ -110,6 +107,88 @@ fn one_that_is_answered_elsewhere_shows_the_answer_at_once() {
     assert_eq!(p.page().open_question(), Some(&Key::Asked(1)));
     p.come(&with(8, json!({"answer": yes(NOW), "taken_at": NOW})));
     assert_eq!(p.page().open_question(), None);
+}
+
+/// What they were writing there when the answer came from elsewhere is in the field, all of it, and an
+/// `enter` that was meant for the question doesn't send it.
+#[test]
+fn what_was_being_written_is_not_lost_when_the_answer_comes_from_elsewhere() {
+    for (before, its) in [
+        ("", json!({"answer": yes(NOW)})),
+        ("my wish", json!({"answer": yes(NOW)})),
+        ("", json!({"answer": yes(NOW), "taken_at": NOW})),
+        (
+            "my wish",
+            json!({"settled_at": NOW, "settled": "not needed"}),
+        ),
+    ] {
+        let mut p = Page_::open(&day(), (104, 60));
+        p.write(before);
+        p.app.lists.page.as_mut().unwrap().at = Spot::Choice(Key::Asked(1), 4);
+        p.write("Only on pho");
+        p.come(&with(6, its.clone()));
+        assert_eq!(p.page().open_question(), None);
+        p.has("That question is over: what you wrote is in the field.");
+        p.app.lists.page.as_mut().unwrap().moved = Some(p.now);
+        assert_eq!(p.quick(KeyCode::Enter), Action::None, "{its}");
+        let all = [before, "Only on pho"].map(str::to_owned);
+        let field = p.page().words.field.text.clone();
+        assert!(all.iter().all(|t| field.contains(t)), "{its}: {field}");
+    }
+}
+
+/// The same while they look at what the assistant decides: it isn't open again when they come back.
+#[test]
+fn one_that_is_answered_elsewhere_does_not_come_back_open() {
+    let mut p = Page_::open(&day(), (104, 60));
+    assert_eq!(p.page().open_question(), Some(&Key::Asked(1)));
+    p.app.do_levels(Spot::Decides, p.now);
+    assert!(p.page().behind.is_some());
+    p.come(&with(6, json!({"answer": yes(NOW)})));
+    p.key(KeyCode::Esc);
+    assert!(p.page().behind.is_none());
+    assert_eq!(p.page().open_question(), None);
+    p.has("waits for the assistant");
+}
+
+/// However narrow the window: what was asked can be told, and that the answer waits.
+#[test]
+fn the_question_can_be_told_in_a_narrow_window() {
+    for (width, there, here) in [
+        (50, "not read, 12m", "enter to change it"),
+        (80, "waits for the assistant, 12m", "enter to change it"),
+        (
+            104,
+            "waits for the assistant, 12m",
+            "waits for the assistant · enter to change it",
+        ),
+    ] {
+        let answered = json!({"answer": yes(NOW - 12 * MINUTE)});
+        let mut p = Page_::open(&with(6, answered), (width, 40));
+        for says in [there, here] {
+            let screen = p.screen();
+            let row = screen
+                .lines()
+                .find(|l| l.contains("✓ Show the delivery day"));
+            assert!(row.is_some_and(|r| r.ends_with(says)), "{width}\n{screen}");
+            p.app.lists.page.as_mut().unwrap().at = Spot::Question(Key::Asked(1));
+        }
+    }
+}
+
+/// An answer that waits for the assistant is nothing that waits for the owner.
+#[test]
+fn with_only_an_unread_answer_nothing_waits() {
+    let mut l = with(6, json!({"answer": yes(NOW)}));
+    let q = l["questions"].as_object_mut().unwrap();
+    q.retain(|k, _| k == "Q1");
+    let mut p = page_of(able(), (104, 60));
+    p.app.lists.page = None;
+    let own = p.app.snap.sessions[0].clone();
+    assert!(p.app.open_page(&own));
+    p.come(&l);
+    assert!(p.page().quiet);
+    p.has("Gift wrapping");
 }
 
 /// How a question ended without the owner is news to them.

@@ -32,7 +32,7 @@ use super::app::{within, Action, App};
 use super::input::Input;
 use super::model::RowId;
 use crate::fleet::list::levels::{Area, Level};
-use crate::fleet::list::Running;
+use crate::fleet::list::{Question, Running};
 use crate::fleet::proto::{server_capability, FleetSession};
 use crate::fleet::retry;
 
@@ -406,6 +406,8 @@ struct Page {
     rows: Vec<Row>,
     /// Since when the page shows that nothing is left to do for one.
     leaving: HashMap<Key, Instant>,
+    /// The open question that has its answer from elsewhere since the last list, until that is dealt with.
+    elsewhere: Option<Key>,
     /// When rows last left: a click may have been meant for what stood there before.
     left: Option<Instant>,
     /// The changes that waited while it was open: one that is over stays too.
@@ -496,6 +498,7 @@ impl Page {
             moved: None,
             rows: Vec::new(),
             leaving: HashMap::new(),
+            elsewhere: None,
             left: None,
             changes: Vec::new(),
             scripts: script::Scripts::default(),
@@ -872,13 +875,16 @@ impl App {
                 let has = |h: &Held| matches!(h.state, HeldState::Sent(rev) if rev <= read.rev);
                 self.lists.held.retain(|h| h.list != id || !has(h));
                 // Answered elsewhere while it stands open here: that is no answer opened to change it.
-                let open = |r: &Read, n: &u64| r.whole.questions.get(n).is_some_and(|q| q.open());
-                let elsewhere = match (p.open_question(), &p.read) {
-                    (Some(Key::Asked(n)), Some(was)) => open(was, n) && !open(&read, n),
-                    _ => false,
-                };
-                if elsewhere {
-                    p.close_question();
+                let behind = p.behind.as_ref().and_then(|b| b.open.as_ref());
+                if let (Some(Open::Question(Key::Asked(n))), Some(was)) =
+                    (p.open.as_ref().or(behind), &p.read)
+                {
+                    let q = |r: &Read, is: fn(&Question) -> bool| {
+                        r.whole.questions.get(n).is_some_and(is)
+                    };
+                    if q(was, Question::open) && q(&read, Question::unread) {
+                        p.elsewhere = Some(Key::Asked(*n));
+                    }
                 }
                 let was = p.read.replace(read);
                 let begins = self.setup_came(was.as_ref(), now);
@@ -941,7 +947,9 @@ impl App {
         };
         let over = |k: &Key| !self.can_change(k) && self.held(k).is_none() && !self.waits(k);
         // One that was answered elsewhere, or that nobody needs any more, says so in its row.
-        let closes = p.open_question().filter(|k| over(k)).cloned();
+        let closes = p.open_question();
+        let closes = closes.filter(|k| over(k) || p.elsewhere.as_ref() == Some(k));
+        let closes = closes.cloned();
         // What the owner was writing there goes on in the field.
         let mut kept: Vec<Key> = (p.words.own.iter())
             .filter(|(_, i)| !i.is_empty())
@@ -961,7 +969,8 @@ impl App {
         let gone: Vec<String> = p.words.asks.keys().filter(gone).cloned().collect();
         // Of another question only once that is in nobody's way.
         let quiet = p.words.field.is_empty() && (p.open_question().is_none() || closes.is_some());
-        let goes = |k: &Key| over(k) && (quiet || closes.as_ref() == Some(k));
+        let now = |k: &Key| closes.as_ref() == Some(k) || p.elsewhere.as_ref() == Some(k);
+        let goes = |k: &Key| now(k) || (over(k) && quiet);
         let mut lost: Vec<Key> = kept.into_iter().filter(goes).collect();
         lost.sort_by_key(|k| p.rows.iter().position(|r| r.key == *k));
         let p = self.lists.page.as_mut().expect("it is open");
@@ -974,6 +983,12 @@ impl App {
         }
         if closes.is_some() {
             p.close_question();
+        }
+        if let Some(key) = p.elsewhere.take().map(Open::Question) {
+            // It doesn't come back open from behind "What it decides".
+            if let Some(b) = p.behind.as_mut().filter(|b| b.open.as_ref() == Some(&key)) {
+                b.open = None;
+            }
         }
         for key in lost.iter().rev() {
             let own = p.words.own.remove(key).map(|i| i.text);
@@ -1026,10 +1041,8 @@ impl App {
         }
         p.rows.retain(|r| !gone.contains(&r.key));
         p.leaving.retain(|k, _| !gone.contains(k));
+        // A cursor that was on one goes on from what stands there now ([`Page::step`]).
         p.left = Some(now);
-        if matches!(&p.at, Spot::Question(k) if gone.contains(k)) {
-            p.at = Spot::Nowhere;
-        }
     }
 
     /// Whether nothing is left to do for the owner about `r`, nor to know: whoever asked has their answer.
@@ -1062,7 +1075,11 @@ impl App {
         if !self.open_next(None, now) {
             // Nothing waits: there is room for what else is of interest, as long as the page is open.
             let p = self.lists.page.as_mut().expect("it is open");
-            p.quiet = p.rows.is_empty();
+            p.quiet = p.rows.iter().all(|r| match &r.key {
+                Key::Asked(n) => (p.read.as_ref())
+                    .is_some_and(|l| l.whole.questions.get(n).is_some_and(|q| q.unread())),
+                _ => false,
+            });
             if p.quiet {
                 p.unfolded.insert(Fold::NotStarted);
             }
@@ -1159,7 +1176,7 @@ impl App {
         self.lists.page.as_ref()?.read.as_ref()
     }
 
-    fn question(&self, n: u64) -> Option<&crate::fleet::list::Question> {
+    fn question(&self, n: u64) -> Option<&Question> {
         self.page_read()?.whole.questions.get(&n)
     }
 

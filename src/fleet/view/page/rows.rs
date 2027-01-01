@@ -22,7 +22,6 @@ use super::{asked::Reading, message, Fold, Held, HeldState, Key, Page, Spot};
 use crate::fleet::list::closing::Closing;
 use crate::fleet::list::levels::{Moved, Mover, Said, What};
 use crate::fleet::list::{By, Question, Running, Source};
-use crate::fleet::proto::FleetSession;
 
 /// Under this many rows the questions beside the open one are one line, and the field has one rule.
 pub const SMALL: usize = 20;
@@ -387,14 +386,21 @@ impl<'a> Builder<'a> {
             return vec![Span::styled("the assistant has read it", grey())];
         }
         let since = q.answer.as_ref().map_or(self.at, |a| a.at);
-        let mut text = self.rests().unwrap_or_else(|| WAITS.into());
-        if here {
-            // In place of the age: that row needs no more room than while the answer was held.
-            text += CHANGE;
-        } else if self.at.saturating_sub(since) >= 60_000 {
-            text += &format!(", {}", age(self.at, Some(since)));
-        }
-        vec![Span::styled(text, grey())]
+        let ago = match self.at.saturating_sub(since) {
+            0..60_000 => String::new(),
+            _ => format!(", {}", age(self.at, Some(since))),
+        };
+        // Without the age, so that it needs no more room than while the answer was held.
+        let (long, short) = match here {
+            true => (
+                format!("{WAITS}{CHANGE}"),
+                CHANGE.trim_start_matches(" · ").to_owned(),
+            ),
+            false => (format!("{WAITS}{ago}"), format!("not read{ago}")),
+        };
+        // The question is what the row is about.
+        let fits = long.width() <= self.width / 2;
+        vec![Span::styled(if fits { long } else { short }, grey())]
     }
 
     /// Where an answer to `key` is, for the end of its row.
@@ -1089,28 +1095,16 @@ impl<'a> Builder<'a> {
 
     /// What becomes of words that the assistant hasn't sorted: never more than is so.
     fn sorting(&self) -> String {
-        let works = |s: &FleetSession| work_group(&s.info) == Work::Working;
-        self.rests().unwrap_or_else(|| {
-            match data::assistant(self.app, self.read).is_some_and(works) {
-                true => "✻ being sorted".into(),
-                false => "kept: the assistant sorts it when it next looks at the list".into(),
-            }
-        })
-    }
-
-    /// Why the assistant reads nothing now, if it can't.
-    fn rests(&self) -> Option<String> {
         match self.read.whole.about.running {
-            Running::Paused => return Some("kept until the assistant goes on".into()),
-            Running::Off => return Some("kept: the assistant is turned off".into()),
+            Running::Paused => return "kept until the assistant goes on".into(),
+            Running::Off => return "kept: the assistant is turned off".into(),
             Running::SettingUp | Running::On => {}
         }
         match data::assistant(self.app, self.read) {
-            None => Some("kept until the assistant is there".into()),
-            Some(s) if s.offline_since.is_some() => {
-                Some(format!("waits for {}", plain(&s.machine)))
-            }
-            Some(_) => None,
+            None => "kept until the assistant is there".into(),
+            Some(s) if s.offline_since.is_some() => format!("waits for {}", plain(&s.machine)),
+            Some(s) if work_group(&s.info) == Work::Working => "✻ being sorted".into(),
+            Some(_) => "kept: the assistant sorts it when it next looks at the list".into(),
         }
     }
 
