@@ -370,6 +370,17 @@ class PendingReplyTest {
         assertEquals("", sent.single()["dialog"]!!.jsonPrimitive.content)
     }
 
+    /** With no question to show, nobody can have meant it as the answer: it goes at once, and as none. */
+    @Test
+    fun oneForASessionThatIsOnlyMarkedAsWaitingGoesAtOnceAsNoAnswer() = rig(session = """"state":"blocked","status":"waiting","dialog_hook":"t9"""") {
+        // The screen is on: it knows what the session does as the message is written.
+        scope.backgroundScope.launch { vm.ui.collect {} }
+        settle()
+        send("Also rename the tab")
+        settle()
+        assertEquals("", sent.single()["dialog"]!!.jsonPrimitive.content)
+    }
+
     @Test
     fun aDeletedOneComesBackAsItWas() = rig(session = """"state":"done"""", once = false) {
         answer = { respond("""{"error":"no"}""", HttpStatusCode.GatewayTimeout, json) }
