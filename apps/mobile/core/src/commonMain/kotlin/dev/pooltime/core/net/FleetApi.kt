@@ -867,7 +867,7 @@ class FleetApi(
                 }
             }.getOrNull()
             // A proxy's error page is no text to read.
-            if (parsed == null && anthropic == null && text.trimStart().startsWith("<")) return "HTTP ${resp.status.value}"
+            if (parsed == null && anthropic == null && text.trimStart().startsWith("<")) return "an error page came instead of an answer (HTTP ${resp.status.value})"
             return parsed ?: anthropic ?: text.take(200).ifBlank { "HTTP ${resp.status.value}" }
         }
 

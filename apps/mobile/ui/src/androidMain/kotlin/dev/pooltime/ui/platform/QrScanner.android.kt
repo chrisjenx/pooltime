@@ -100,7 +100,7 @@ actual fun QrScanner(onResult: (String) -> Unit, onClose: () -> Unit) {
                     view
                 })
                 Text(
-                    "Point the camera at the QR code from `pooltime server add-view --qr`",
+                    "Point the camera at the QR code from pooltime server add-view --qr",
                     color = Color.White,
                     modifier = Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(24.dp),
                 )

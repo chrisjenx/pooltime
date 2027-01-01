@@ -1,6 +1,5 @@
 package dev.pooltime.core
 
-import dev.pooltime.core.sessions.withoutMarks
 import dev.pooltime.core.board.BoardInfo
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
@@ -480,6 +479,9 @@ class SessionListTest {
     fun aRowsLineHasNoMarks() {
         val s = sess("fix", SessionState.Blocked, 1)
         assertEquals("Should next win over the default?", summary(s.copy(needs = "Should `next` win over the **default**?", status = SessionStatus.Waiting)).substringAfterLast(" · "))
-        assertEquals("src/**/*.kt and 2 ** 3 ** 4", withoutMarks("src/**/*.kt and 2 ** 3 ** 4"))
+        fun row(text: String) = summary(s.copy(needs = text, status = SessionStatus.Waiting)).substringAfterLast(" · ")
+        assertEquals("Should I change src/**/*.kt and lib/**/*.ts?", row("Should I change `src/**/*.kt` and `lib/**/*.ts`?"))
+        for (same in listOf("src/**/*.kt and lib/**/*.ts", "**/*.kt and **/*.ts", "2**3 or 2**4", "f(**a) or f(**b)", "2 ** 3 ** 4")) assertEquals(same, row(same))
+        assertEquals("Check next", flagLine(s.copy(needsYou = NeedsYou(what = "Check `next`", since = 1)), underNeedsInput = true)?.text?.substringBefore(" · "))
     }
 }

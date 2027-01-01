@@ -119,11 +119,15 @@ class MarkdownTest {
     /** Each showed its marks. */
     @Test
     fun struckTextAddressesAndEntitiesReadAsMeant() {
-        assertEquals(listOf(Span.Struck("the old "), Span.Code("way"), Span.Text(" the new")), parseInline("~~the old `way`~~ the new"))
+        assertEquals(listOf(Span.Struck(listOf(Span.Text("the old "), Span.Code("way"))), Span.Text(" the new")), parseInline("~~the old `way`~~ the new"))
         assertEquals(listOf(Span.Text("about ~~ 5 ~~ or ~6")), parseInline("about ~~ 5 ~~ or ~6"))
         assertEquals(listOf(Span.Text("see "), Span.Link("https://example.com/a", "https://example.com/a"), Span.Text(".")), parseInline("see <https://example.com/a>."))
         assertEquals(listOf(Span.Text("a & b <c> \"d\" &copy; "), Span.Code("&amp;")), parseInline("a &amp; b &lt;c&gt; &quot;d&quot; &copy; `&amp;`"))
         assertEquals(listOf(MdBlock.Quote(listOf(Span.Text("one"))), MdBlock.Quote(listOf(Span.Text("two")))), parseMarkdown("> one\n> > two"))
-        assertEquals("gone", plainText(parseInline("~~gone~~")))
+        assertEquals("the old way", plainText(parseInline("~~the old `way`~~")))
+        assertEquals(listOf(Span.Text("HEAD~~..main~~")), parseInline("HEAD~~..main~~"))
+        assertEquals(listOf(Span.Text("~~x")), parseInline("\\~\\~x"))
+        assertEquals(listOf(Span.Italic("R&D"), Span.Text(" "), Span.Link("a & b", "https://e.com/?a=1&b=2")), parseInline("*R&amp;D* [a &amp; b](https://e.com/?a=1&amp;b=2)"))
+        assertEquals(listOf(MdBlock.Quote(listOf(Span.Text(">50% of users")))), parseMarkdown("> >50% of users"))
     }
 }

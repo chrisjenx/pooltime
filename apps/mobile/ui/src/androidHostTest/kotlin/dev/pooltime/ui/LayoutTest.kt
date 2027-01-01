@@ -1,5 +1,9 @@
 package dev.pooltime.ui
 
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import dev.pooltime.ui.screens.transcript.CUT_PLAN
 import dev.pooltime.ui.screens.percent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -286,9 +290,14 @@ class LayoutTest {
     /** A plan comes cut at 8 KB; approving it without knowing that is no fair question. */
     @Test
     fun aCutPlanSaysSo() {
-        fun plan(cut: Boolean) = ToolCall("p1", "ExitPlanMode", JsonObject(mapOf("plan" to JsonPrimitive("Move the lamp"))), null, truncated = cut)
-        show { PlanCard(plan(true), busy = false, onLink = {}, onAnswer = { _, _ -> }) }
-        rule.onNodeWithText("The plan is longer than fits here. Its end shows in the terminal.").performScrollTo().assertIsDisplayed()
+        val long = (1..40).joinToString("\n\n") { "Step $it of the plan" }
+        var cut by mutableStateOf(true)
+        show { PlanCard(ToolCall("p1", "ExitPlanMode", JsonObject(mapOf("plan" to JsonPrimitive(long))), null, truncated = cut), busy = false, onLink = {}, onAnswer = { _, _ -> }) }
+        // Before anything is scrolled.
+        rule.onNodeWithText(CUT_PLAN).assertIsDisplayed()
+        rule.onNodeWithText("Approve").assertIsDisplayed()
+        cut = false
+        rule.onNodeWithText(CUT_PLAN).assertDoesNotExist()
     }
 
     @Test
