@@ -416,8 +416,11 @@ class Outbox(
     /** Whether plain message [m] stays here for [s]'s question until its owner says otherwise. */
     fun waitsForQuestion(m: OutMessage, s: FleetSession): Boolean = waitsForQuestion(m, s, canGuard(m), open[m.session], clock())
 
-    /** Whether the next try of [m] can go as no answer. */
-    private fun canGuard(m: OutMessage): Boolean = guards(m.session) && !m.repeatsBare
+    /**
+     * Whether the next try of [m] can go as no answer. Nor can what stands behind one that can't: it would go ahead of it.
+     */
+    fun canGuard(m: OutMessage): Boolean = guards(m.session) && !m.repeatsBare && _messages.value.takeWhile { it.id != m.id }
+        .none { it.session == m.session && it.state == OutState.Waiting && it.card == null && !it.checked && it.repeatsBare }
 
     /** Whether a message to [session] can say that it answers nothing: else it is dropped, and the message could answer. */
     fun guards(session: String): Boolean = once(session) == true
@@ -526,7 +529,7 @@ class Outbox(
             // The rest of a pressed run doesn't go ahead of this one.
             for (w in _messages.value) if (w.session == m.session) pressed.remove(w.id)
             when (failureOf(e)) {
-                Failure.NotSent -> later(m) { it.copy(state = OutState.Waiting, why = why, maybe = m.maybe, refused = false) }
+                Failure.NotSent -> later(m) { it.copy(state = OutState.Waiting, why = why, maybe = m.maybe, bare = m.bare, refused = false) }
                 Failure.Maybe -> if (once(m) != false) later(m) { it.copy(state = OutState.Waiting, why = why, refused = false) } else update(m.id) { it.copy(state = OutState.Unsure, why = why) }
                 Failure.Final -> update(m.id) { it.copy(state = OutState.Refused, why = why, maybe = m.maybe) }
                 Failure.NotAsShown -> update(m.id) { it.copy(state = OutState.Refused, why = NOT_AS_SHOWN, maybe = false) }

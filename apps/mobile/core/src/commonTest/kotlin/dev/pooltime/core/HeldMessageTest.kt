@@ -212,6 +212,44 @@ class HeldMessageTest {
     }
 
     @Test
+    fun anAnswerThatSurelyWentNowhereLeavesItGuardable() = runTest {
+        val box = outbox()
+        box.put("Hello")
+        runCurrent()
+        answer = { throw lost }
+        box.press("m1", answer = false)
+        runCurrent()
+        answer = { throw ApiError.Server(429, "slow down") }
+        box.press("m1", answer = true)
+        runCurrent()
+        answer = { ok }
+        state.value = fleet(free)
+        later()
+        assertEquals(Sent("Hello", ""), sent.last())
+    }
+
+    @Test
+    fun nothingOvertakesOneThatMayHaveArrived() = runTest {
+        state.value = fleet(free)
+        answer = { throw lost }
+        val box = outbox()
+        box.put("One")
+        runCurrent()
+        answer = { ok }
+        state.value = fleet(marked)
+        box.put("Two")
+        later()
+        assertEquals(listOf(Sent("One", null)), sent)
+        // Nor does "Send now" under the second.
+        box.press("m2", answer = false)
+        runCurrent()
+        assertEquals(1, sent.size)
+        state.value = fleet(free)
+        later()
+        assertEquals(listOf("One", "One", "Two"), sent.map { it.text })
+    }
+
+    @Test
     fun aRunStaysInOrderWhenATryFails() = runTest {
         val box = outbox()
         box.put("One")

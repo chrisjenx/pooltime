@@ -370,7 +370,7 @@ class SessionDetailViewModel(
         val waiting = keptItems(kept, session?.machine ?: follower.last?.machine.orEmpty()) { m ->
             val reaches = t.loaded && !t.cached && (t.before == null || reaches(m, items))
             val card = question?.let { questionsOf(it.input).firstOrNull()?.question }
-            deliveryOf(m, Surroundings(session, offlineAt, sessions.link, question != null, open, reaches, now, goneNow, first, outbox.held(m), outbox.guards(m.session), card))
+            deliveryOf(m, Surroundings(session, offlineAt, sessions.link, question != null, open, reaches, now, goneNow, first, outbox.held(m), outbox.canGuard(m), card))
         }
         run {
             val subs = b.subagents
