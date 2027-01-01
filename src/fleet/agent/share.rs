@@ -119,26 +119,16 @@ normally enough: look for a running one first (`adb devices`, `xcrun simctl list
 and use it, unless your test needs its own; never one per agent. Before you stop one, check that
 no other session uses it. Give every wait and poll loop a time limit.
 
-**Waiting on GitHub.** Every session shares two hourly limits: REST (`gh run list`, `gh run view`,
-`gh run watch`, `gh api`) and GraphQL (`gh pr checks`, `gh pr view`). So never poll in a tight loop
-or with `--watch`. To wait for a pull request's checks, run this in the background:
+**Waiting on GitHub.** Every session shares two hourly limits: GraphQL (`gh pr checks`, `gh pr view`,
+`gh pr list`) and REST (`gh run list`, `gh run view`, `gh api`). So never poll in a loop, nor with
+`--watch`. To wait for checks, run this in the background; it costs next to nothing:
 ```
-e=com.github.pull_request.check_suite.status.changed.v1
-n=0; for i in $(seq 30); do
-  gh event listen --resource <PR URL> --timeout 10m --event $e & l=$!; sleep 5
-  out=$(gh pr checks <PR URL> 2>&1); rc=$?
-  case \"$rc $out\" in 8*) n=0;; 0*|*$'\\tfail\\t'*) n=9;; *) n=$((n+1));; esac
-  [ $n -gt 3 ] && { kill $l 2>/dev/null; break; }
-  wait $l; case $? in 0|8) ;; *) sleep 120;; esac
-done
-gh event subscription list -L 100 --json id,resourceUrl,eventTypes \\
-  --jq '.[]|select(.resourceUrl==\"<PR URL>\" and .eventTypes==[\"'$e'\"]).id' |
-  xargs -rn1 gh event subscription delete >&2
-echo \"$out\"; exit $rc
+pooltime checks <PR URL>            # with no pull request (main, a deploy): OWNER/REPO@main
 ```
 Exit 0: none failed (look for cancelled ones); 8: still pending; 1: read the output: one failed,
-none started (a merge conflict?), or `gh` got no answer. `gh event listen --help` lists events for reviews, merges and pushes.
-A run with no pull request (main, a deploy): look every 5 minutes at most.
+none started (a merge conflict?), or GitHub gave no answer. For reviews, merges and pushes:
+`gh event listen` (its `--help` lists them). The account has 100 subscriptions for all sessions, and
+yours stays when the wait ends: delete it then (`gh event subscription list`, `delete <id>`).
 
 **Other machines.** `pooltime ssh <machine> -- <cmd>`, or `ssh`/`scp`/`rsync` to
 `<machine>.pooltime`, reach any fleet machine that is up and takes shells, the laptop too, through
@@ -191,6 +181,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "2afd0331e65eb56869cacd38357fd92c0e6c2362a95c096cd3994ab5eda3bb9d",
     // Before waiting for a pull request's checks took its event subscription away again.
     "affbe2640b9889d33a1f84499e9c8d2767056cb772ed7db6fb5e53f5ab6218da",
+    // Before `pooltime checks` waited for checks.
+    "0593628a6bfd2e6409e957f7306287b434c1a1f108196ab849a84c474400f215",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1186,7 +1178,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "0593628a6bfd2e6409e957f7306287b434c1a1f108196ab849a84c474400f215"
+            "bcc6757c6e469206aad7fcefb181e32d703008fdb0ec6764660bced003a67398"
         );
     }
 

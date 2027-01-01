@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::fleet::claude::gh_rest;
+
 /// One merged pull request of a branch.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct MergedPr {
@@ -57,8 +59,13 @@ pub const MAX_CALLS_PER_PASS: usize = 20;
 /// Answers by (repo, branch), with when they were asked.
 type Cache = HashMap<(PathBuf, String), (Instant, Option<Vec<MergedPr>>)>;
 
-/// `gh pr list --head <branch> --state merged --json number,headRefOid`, run in the repo,
-/// answers cached.
+/// The project on GitHub of a checkout with no remote but `origin`.
+fn only_remote(repo: &Path) -> Option<String> {
+    let remotes = crate::fleet::git::git_out(repo, &["remote"])?;
+    (remotes.trim() == "origin").then(|| crate::fleet::claude::prs::origin_repo(repo.to_str()?))?
+}
+
+/// The merged pull requests of a branch, asked with `gh`, answers cached.
 pub struct Gh {
     program: PathBuf,
     cache: Mutex<Cache>,
@@ -80,6 +87,35 @@ impl Gh {
     }
 
     fn run(&self, repo: &Path, branch: &str) -> Option<Vec<MergedPr>> {
+        match only_remote(repo) {
+            Some(project) => self.read(&project, branch),
+            None => self.list(repo, branch),
+        }
+    }
+
+    /// By a read that is free while nothing changed.
+    fn read(&self, project: &str, branch: &str) -> Option<Vec<MergedPr>> {
+        let (owner, _) = project.split_once('/')?;
+        let path = format!(
+            "repos/{project}/pulls?head={owner}:{}&state=closed&per_page=30",
+            crate::fleet::claude::prs::query_value(branch)
+        );
+        let keep = |v: &serde_json::Value| {
+            let all = v.as_array().into_iter().flatten().map(gh_rest::pull);
+            all.filter(|p| p["state"] == "merged").collect()
+        };
+        let merged = gh_rest::get(&self.program, &path, None, keep).ok()?;
+        let one = |p: &serde_json::Value| {
+            Some(MergedPr {
+                number: p["number"].as_u64()?,
+                head_oid: p["head"].as_str()?.to_owned(),
+            })
+        };
+        Some(merged.as_array()?.iter().filter_map(one).collect())
+    }
+
+    /// By `gh pr list`, which finds out whose project a fork's pull requests go to.
+    fn list(&self, repo: &Path, branch: &str) -> Option<Vec<MergedPr>> {
         let mut child = std::process::Command::new(&self.program)
             .current_dir(repo)
             .args([
@@ -223,6 +259,40 @@ pub(crate) mod tests {
         assert_eq!(gh.merged(bad.path(), "feat/x"), None);
         let gh = Gh::new(bad.path().join("no-such-gh"));
         assert_eq!(gh.merged(bad.path(), "feat/x"), None);
+    }
+
+    #[test]
+    fn a_checkout_with_only_an_origin_is_read_for_free() {
+        use crate::fleet::claude::gh_rest::tests::gh_with_tags;
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| crate::fleet::git::git_out(tmp.path(), args).unwrap();
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "git@github.com:Acme/App.git"]);
+        let row = |n: u64, at: &str| {
+            format!(r#"{{"number":{n},"state":"closed","merged_at":{at},"head":{{"sha":"c{n}"}}}}"#)
+        };
+        let list = format!(
+            "[{},{}]",
+            row(8, "null"),
+            row(7, r#""2026-12-01T00:00:00Z""#)
+        );
+        let gh = Gh::new(gh_with_tags(tmp.path(), &list));
+        let merged = MergedPr {
+            number: 7,
+            head_oid: "c7".into(),
+        };
+        assert_eq!(gh.run(tmp.path(), "feat/x"), Some(vec![merged.clone()]));
+        assert_eq!(gh.run(tmp.path(), "feat/x"), Some(vec![merged]));
+        let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
+        let calls: Vec<_> = calls.lines().collect();
+        assert_eq!(
+            calls[0],
+            "api -i repos/acme/app/pulls?head=acme:feat/x&state=closed&per_page=30"
+        );
+        assert!(calls[1].contains("If-None-Match"), "{}", calls[1]);
+        // A fork's pull requests are in the other project.
+        git(&["remote", "add", "upstream", "git@github.com:other/app.git"]);
+        assert_eq!(only_remote(tmp.path()), None);
     }
 
     #[test]

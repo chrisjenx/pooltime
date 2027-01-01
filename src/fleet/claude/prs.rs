@@ -116,51 +116,53 @@ fn gh_branch_prs(repo: &str, branch: &str, signin: Option<&Secret>) -> Option<Ve
     branch_prs_by(Path::new("gh"), repo, branch, signin)
 }
 
-/// `gh pr list --head BRANCH` on `repo`.
+/// The newest 5 pull requests of `repo` from its own `branch`, by a read that is free while they stay as
+/// they are ([`super::gh_rest`]): every session's branch is asked about every other minute.
 fn branch_prs_by(
     gh: &Path,
     repo: &str,
     branch: &str,
     signin: Option<&Secret>,
 ) -> Option<Vec<BranchPr>> {
-    let args = [
-        "pr",
-        "list",
-        "--repo",
-        repo,
-        "--head",
-        branch,
-        "--state",
-        "all",
-        "--limit",
-        "5",
-        "--json",
-        "number,url,title,state,isDraft",
-    ];
-    // A call that fails prints no list.
-    let rows = super::pr_status::ask_gh(gh, &args, signin, |out, err| {
-        serde_json::from_str::<Vec<Value>>(out)
-            .map_err(|_| super::pr_status::failure_reason(&format!("{out}\n{err}")))
+    let (owner, _) = repo.split_once('/')?;
+    let path = format!(
+        "repos/{repo}/pulls?head={owner}:{}&state=all&per_page=5",
+        query_value(branch)
+    );
+    let rows = super::gh_rest::get(gh, &path, signin, |v| {
+        let rows = v.as_array().into_iter().flatten();
+        rows.map(super::gh_rest::pull).collect()
     })
     .ok()?;
     Some(
-        rows.iter()
+        (rows.as_array()?.iter())
             .filter_map(|r| {
-                let draft = r["isDraft"].as_bool().unwrap_or(false);
-                let state = r["state"].as_str()?;
                 Some(BranchPr {
                     number: r["number"].as_u64()?,
                     url: r["url"].as_str()?.to_owned(),
                     title: r["title"].as_str().unwrap_or("").to_owned(),
-                    state: if draft && state == "OPEN" {
-                        "DRAFT".into()
-                    } else {
-                        state.to_owned()
-                    },
+                    state: r["state"].as_str()?.to_ascii_uppercase(),
                 })
             })
             .collect(),
     )
+}
+
+/// `text` as a value in an address.
+pub(crate) fn query_value(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Default)]
@@ -502,7 +504,7 @@ pub fn project_at(dir: &Path) -> Option<(String, Option<String>)> {
     Some((repo, sub))
 }
 
-fn origin_repo(cwd: &str) -> Option<String> {
+pub(crate) fn origin_repo(cwd: &str) -> Option<String> {
     parse_remote(&git_out(Path::new(cwd), &["remote", "get-url", "origin"])?)
 }
 
@@ -1284,7 +1286,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("good"), "made-up-1").unwrap();
         let list = format!(
-            r#"[{{"number":22,"url":"{B}","title":"Ship","state":"OPEN","isDraft":true}}]"#
+            "HTTP/2.0 200 OK\n\n[{{\"number\":22,\"html_url\":\"{B}\",\"title\":\"Ship\",\
+             \"state\":\"open\",\"draft\":true}}]"
         );
         let gh = gh_without_signin(dir.path(), &list);
         let find = |t: Option<&str>| branch_prs_by(&gh, "a/b", "fix", t.map(Secret::new).as_ref());
@@ -1295,7 +1298,12 @@ mod tests {
             signed_in_as(dir.path()),
             ["none", "none", "refused", "none", "given"]
         );
-        assert!(!calls(dir.path()).join(" ").contains("made-up"));
+        let asked = calls(dir.path());
+        assert!(!asked.join(" ").contains("made-up"));
+        assert_eq!(
+            asked[0],
+            "api -i repos/a/b/pulls?head=a:fix&state=all&per_page=5"
+        );
         // A failure is asked again at once when another sign-in is there, else after a while.
         let failed = BranchScan {
             checked: Instant::now(),
@@ -1305,6 +1313,37 @@ mod tests {
         };
         assert!(!failed.stale(None));
         assert!(failed.stale(Some(&Secret::new("made-up-1"))));
+    }
+
+    #[test]
+    fn a_branchs_prs_are_read_again_for_free() {
+        use crate::fleet::claude::gh_rest::tests::gh_with_tags;
+        use crate::fleet::claude::pr_status::tests::calls;
+        let dir = tempfile::tempdir().unwrap();
+        let row = |n: u64, state: &str, merged: &str| {
+            format!(
+                r#"{{"number":{n},"html_url":"https://github.com/a/b/pull/{n}","title":"T","state":"{state}","draft":false,"merged_at":{merged}}}"#
+            )
+        };
+        let list = format!(
+            "[{},{},{}]",
+            row(3, "open", "null"),
+            row(2, "closed", r#""2026-12-01T00:00:00Z""#),
+            row(1, "closed", "null")
+        );
+        let gh = gh_with_tags(dir.path(), &list);
+        let first = branch_prs_by(&gh, "a/b", "feat/x#1&y", None).unwrap();
+        let states: Vec<_> = first.iter().map(|p| p.state.as_str()).collect();
+        assert_eq!(states, ["OPEN", "MERGED", "CLOSED"]);
+        assert_eq!(first[0].url, "https://github.com/a/b/pull/3");
+        assert_eq!(
+            branch_prs_by(&gh, "a/b", "feat/x#1&y", None),
+            Some(first),
+            "the same from what it had"
+        );
+        let c = calls(dir.path());
+        assert!(c[0].contains("head=a:feat/x%231%26y&"), "{}", c[0]);
+        assert!(c[1].contains("If-None-Match"), "{}", c[1]);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 pub mod accounts;
 pub mod agent;
 pub mod assistant;
+pub mod checks;
 pub mod client;
 pub mod connect;
 pub mod dialog_hook;
@@ -186,6 +187,10 @@ pub enum Command {
     /// port opened, no Remote Login needed): `pooltime ssh <machine> [-- cmd]`, `setup` for
     /// plain `ssh <machine>`.
     Ssh(ssh::SshArgs),
+    /// Wait for the checks of a pull request, branch or commit on GitHub, without using up the hourly
+    /// limits of your account there. Exit code: 0 none failed, 1 one failed or none started, 8 still
+    /// running when the time was up.
+    Checks(checks::ChecksArgs),
 }
 
 /// `pooltime serve` flags. `--port`/`--host` override `config.toml` and `POOLTIME_PORT`/`POOLTIME_HOST`.
@@ -301,6 +306,10 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
     if let Command::Secrets(cmd) = command {
         return secrets::run(&paths, cmd);
     }
+    // Blocking `gh` calls, and sleep.
+    if let Command::Checks(args) = command {
+        return checks::run(args);
+    }
     if let Command::Serve(ServeFlags {
         reexec_probe: true, ..
     }) = command
@@ -391,7 +400,7 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             Command::Keys(cmd) => keys::run(&paths, cmd).await,
             Command::Pool(cmd) => remote::run_pool(&paths, cmd).await,
             Command::Ssh(args) => ssh::run(&paths, args).await,
-            Command::Statusline { .. } | Command::Secrets(_) => {
+            Command::Statusline { .. } | Command::Secrets(_) | Command::Checks(_) => {
                 unreachable!("handled before the runtime starts")
             }
         }

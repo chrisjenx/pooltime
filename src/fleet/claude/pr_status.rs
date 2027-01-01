@@ -4,7 +4,8 @@
 //! days without writing one), so on its own it leaves most linked PRs with only a number.
 //!
 //! Answers are remembered per url and asked again when they may have changed (an open PR soon,
-//! a merged one rarely). When `gh` fails, rounds pause for a while and the reason
+//! a merged one rarely). An open one is read on its own, which is free while it stays as it is
+//! ([`super::gh_rest`]). When `gh` fails, rounds pause for a while and the reason
 //! ([`PrStatus::failure`]) is shown in place of the unknown titles.
 //!
 //! `gh` runs with this machine's own sign-in; where that is missing or refused, with the one the
@@ -35,7 +36,8 @@ pub(super) const FAILED: &str = "PR lookup failed";
 
 const RECHECK_OPEN: Duration = Duration::from_secs(120);
 const RECHECK_CLOSED: Duration = Duration::from_secs(600);
-const RECHECK_MERGED: Duration = Duration::from_secs(3600);
+/// Only its title can still change.
+const RECHECK_MERGED: Duration = Duration::from_secs(24 * 3600);
 const RECHECK_MISSING: Duration = Duration::from_secs(1800);
 
 /// Shown for a PR GitHub says does not exist (or this account cannot see).
@@ -51,6 +53,10 @@ pub struct Known {
 }
 
 impl Known {
+    fn open(&self) -> bool {
+        matches!(self.state.as_str(), "open" | "draft")
+    }
+
     fn due(&self, now: Instant) -> bool {
         let every = match self.state.as_str() {
             "open" | "draft" => RECHECK_OPEN,
@@ -75,7 +81,7 @@ pub fn profile_signin(config_dir: &Path) -> Option<Secret> {
 /// Run `gh args` with this machine's own sign-in, and again with `signin` when it has none that
 /// works, or one that can't see the project. `read` makes the answer of what it printed (stdout, stderr), or says why it failed. The
 /// sign-in goes into the child's environment only.
-pub(super) fn ask_gh<T>(
+pub(crate) fn ask_gh<T>(
     gh: &Path,
     args: &[&str],
     signin: Option<&Secret>,
@@ -176,8 +182,11 @@ impl PrStatus {
             }
             due.push(url.clone());
         }
+        let (open, due): (Vec<String>, Vec<String>) = due
+            .into_iter()
+            .partition(|url| held.known.get(url).is_some_and(Known::open));
         let batches = batches(&due);
-        if batches.is_empty() {
+        if batches.is_empty() && open.is_empty() {
             return;
         }
         held.busy = true;
@@ -185,8 +194,21 @@ impl PrStatus {
         let (gh, shared) = (self.gh.clone(), self.shared.clone());
         std::thread::spawn(move || {
             let mut answers = Vec::new();
+            let mut read = Vec::new();
             let mut failure = None;
+            for url in open {
+                match again(&gh, &url, signin.as_ref()) {
+                    Ok(k) => read.push((url, k)),
+                    Err(reason) => {
+                        failure = Some(reason);
+                        break;
+                    }
+                }
+            }
             for (repo, numbers) in batches {
+                if failure.is_some() {
+                    break;
+                }
                 match query(&gh, &repo, &numbers, signin.as_ref()) {
                     Ok(found) => answers.push((repo, numbers, found)),
                     Err(reason) => {
@@ -204,6 +226,10 @@ impl PrStatus {
                     k.checked = Some(now);
                     held.known.insert(url, k);
                 }
+            }
+            for (url, mut k) in read {
+                k.checked = Some(now);
+                held.known.insert(url, k);
             }
             held.failure = failure.map(|reason| Failure {
                 retry_at: now + pause_after(&reason),
@@ -245,7 +271,7 @@ fn batches(due: &[String]) -> Vec<(String, Vec<u64>)> {
 
 /// `https://github.com/owner/repo/pull/12` → (`owner/repo`, 12), only for names that are safe
 /// to put in a query.
-fn parse_url(url: &str) -> Option<(String, u64)> {
+pub(crate) fn parse_url(url: &str) -> Option<(String, u64)> {
     let rest = url.strip_prefix("https://github.com/")?;
     let mut parts = rest.split('/');
     let (owner, repo) = (parts.next()?, parts.next()?);
@@ -273,7 +299,7 @@ fn graphql(repo: &str, numbers: &[u64]) -> String {
 
 /// One `gh api graphql` call: what GitHub said of each number it knows (one it does not is
 /// left out), or why the call failed.
-fn query(
+pub(crate) fn query(
     gh: &Path,
     repo: &str,
     numbers: &[u64],
@@ -281,6 +307,22 @@ fn query(
 ) -> Result<HashMap<u64, Known>, String> {
     let q = format!("query={}", graphql(repo, numbers));
     ask_gh(gh, &["api", "graphql", "-f", &q], signin, parse_answer)
+}
+
+/// The pull request at `url`, by a read that is free while it stays as it is.
+fn again(gh: &Path, url: &str, signin: Option<&Secret>) -> Result<Known, String> {
+    let (repo, n) = parse_url(url).ok_or(FAILED)?;
+    let path = format!("repos/{repo}/pulls/{n}");
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    match super::gh_rest::get(gh, &path, signin, super::gh_rest::pull) {
+        Ok(v) => Ok(Known {
+            title: text(&v["title"]),
+            state: text(&v["state"]),
+            checked: None,
+        }),
+        Err(why) if why == NOT_SEEN => Ok(Known::default()),
+        Err(why) => Err(why),
+    }
 }
 
 /// What `gh args` printed (stdout, stderr), signed in as `signin` when given, or why it did not
@@ -365,7 +407,7 @@ pub fn parse_answer(stdout: &str, stderr: &str) -> Result<HashMap<u64, Known>, S
 }
 
 /// A short reason for a failed call from what `gh` printed.
-pub(super) fn failure_reason(text: &str) -> String {
+pub(crate) fn failure_reason(text: &str) -> String {
     let t = text.to_ascii_lowercase();
     if t.contains("rate limit") {
         "rate limited"
@@ -449,6 +491,33 @@ pub(crate) mod tests {
         // Urls no longer wanted are forgotten.
         s.want(&[A.to_owned()], None);
         assert!(s.get(B).is_none());
+    }
+
+    #[test]
+    fn an_open_one_is_read_on_its_own_and_for_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = r#"{"number":55,"html_url":"u","title":"New name","state":"open","draft":false,"merged_at":null}"#;
+        let gh = super::super::gh_rest::tests::gh_with_tags(dir.path(), pr);
+        let s = PrStatus::with_gh(gh);
+        let ask_again = || {
+            s.lock().known.insert(
+                B.to_owned(),
+                Known {
+                    title: "Old name".into(),
+                    state: "draft".into(),
+                    checked: None,
+                },
+            );
+            s.want(&[B.to_owned()], None);
+            settle(&s);
+            let k = s.get(B).unwrap();
+            (k.title, k.state)
+        };
+        assert_eq!(ask_again(), ("New name".into(), "open".into()));
+        assert_eq!(ask_again(), ("New name".into(), "open".into()));
+        let c = calls(dir.path());
+        assert_eq!(c[0], "api -i repos/acme/app/pulls/55");
+        assert!(c[1].contains("If-None-Match"), "{}", c[1]);
     }
 
     #[test]
@@ -630,8 +699,7 @@ pub(crate) mod tests {
         };
         assert!(!known("open", 60).due(at));
         assert!(known("open", 130).due(at));
-        assert!(!known("merged", 1800).due(at));
-        assert!(known("merged", 3700).due(at));
+        assert!(!known("merged", 20 * 3600).due(at));
         assert!(!known("", 600).due(at));
         assert!(Known::default().due(at));
     }
