@@ -71,6 +71,8 @@ pub(crate) struct Session {
     pub away: bool,
     /// Its machine goes on reporting a hook for a question that is over.
     pub stale_hook: bool,
+    /// When it asked its last question.
+    asked_at: u64,
 }
 
 #[derive(Default)]
@@ -263,7 +265,8 @@ impl Session {
                 if !written {
                     let mut q = Self::questions(*n);
                     q["tool_use_id"] = json!(id);
-                    s.question = serde_json::from_value(q).ok();
+                    q["at"] = json!(self.asked_at);
+                    s.question = Some(serde_json::from_value(q).unwrap());
                 }
             }
             At::Plan { id: _ } => asks(&mut s, "permission prompt", "approve ExitPlanMode".into()),
@@ -317,6 +320,7 @@ impl World {
             scheduled: false,
             away: false,
             stale_hook: false,
+            asked_at: 0,
         };
         s.hears("Do the task", false);
         s.says("On it.");
@@ -349,6 +353,7 @@ impl World {
         }
         let call = self.call_id(if written { "toolu_" } else { "unwritten:" });
         self.with(id, |s| {
+            s.asked_at = now_ms();
             if written {
                 s.asks(&call, n);
             }

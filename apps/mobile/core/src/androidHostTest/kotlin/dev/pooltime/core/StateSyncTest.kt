@@ -145,21 +145,27 @@ class StateSyncTest {
     /** Words kept while a machine was away go to it once it is back, and not into a question that it asked meanwhile. */
     @Test
     fun words_kept_for_a_machine_that_was_away_answer_no_question() = withRig { port ->
-        Phone(port, 0).use { p ->
-            p.open("s1")
-            p.rig("finish", "s" to "s1")
-            delay(1_000)
-            p.rig("silent", "m" to "one", "on" to true)
-            p.rig("ask", "s" to "s1", "n" to 1, "hook" to true, "written" to false)
-            delay(4_000)
-            p.say("One more thing")
-            delay(1_000)
-            println("while it is away: ${p.deliveries()}")
-            p.rig("silent", "m" to "one", "on" to false)
-            delay(5_000)
-            val s1 = p.truth()["sessions"]!!.jsonObject["s1"]!!.jsonObject
-            assertEquals("question", s1["at"]!!.jsonPrimitive.content, "it stands at its question still; it was given ${s1["given"]}")
+        // Whether its poll or its report comes first is chance.
+        val given = coroutineScope {
+            (1L..10L).map { n ->
+                async(Dispatchers.IO) {
+                    Phone(port, n).use { p ->
+                        p.open("s1")
+                        p.rig("finish", "s" to "s1")
+                        delay(1_000)
+                        p.rig("silent", "m" to "one", "on" to true)
+                        p.rig("ask", "s" to "s1", "n" to 1, "hook" to true, "written" to false)
+                        delay(4_000)
+                        p.say("One more thing")
+                        delay(1_000 + n * 100)
+                        p.rig("silent", "m" to "one", "on" to false)
+                        delay(5_000)
+                        p.truth()["sessions"]!!.jsonObject["s1"]!!.jsonObject["at"]!!.jsonPrimitive.content
+                    }
+                }
+            }.awaitAll()
         }
+        assertEquals(List(10) { "question" }, given, "what it is at: its question stands")
     }
 
     /** A question that comes right after an answer from here shows, also when nothing else changes in the fleet. */
@@ -177,6 +183,26 @@ class StateSyncTest {
             println("quiet $quiet: ${p.log.last()}")
             assertEquals(emptyList(), p.wrong)
         }
+    }
+
+    /** Two messages in a row: the second waits for a dialog of several questions that came between them, which takes no text. */
+    @Test
+    fun a_second_message_waits_for_the_questions_that_came_after_the_first() = withRig { port ->
+        val at = listOf(true, false).associateWith { hook ->
+            Phone(port, 0).use { p ->
+                p.open("s1")
+                p.rig("finish", "s" to "s1")
+                delay(1_000)
+                p.say("Go on")
+                delay(800)
+                p.rig("ask", "s" to "s1", "n" to 2, "hook" to hook, "written" to false)
+                delay(1_200)
+                p.say("And one more thing")
+                delay(2_000)
+                p.truth()["sessions"]!!.jsonObject["s1"]!!.jsonObject["at"]!!.jsonPrimitive.content
+            }
+        }
+        assertEquals(mapOf(true to "question", false to "question"), at, "what it is at, with a hook beside the question and without")
     }
 
     /** The open conversation of a session that moved goes on, and nothing is doubled. */
@@ -367,6 +393,8 @@ class StateSyncTest {
             when {
                 q != null && !t.onlyInSession -> {
                     val all = questionsOf(q.input).map { DialogAnswer(it.question, emptyList(), word) }
+                    // Several without a hook go in as one text, which the made-up sessions don't take as Claude Code does.
+                    if (all.size > 1 && v.ui.value.session?.dialogHook != q.id) return@main
                     sending { v.answer(q, all.joinToString("\n") { if (all.size == 1) word else "${it.question}: $word" }, all) }
                 }
                 plan != null -> sending { v.answer(plan, PLAN_APPROVED) }
@@ -540,7 +568,8 @@ class StateSyncTest {
                     val open = at["call"]?.jsonPrimitive?.contentOrNull
                     if (m.state == OutState.Sending) out += "'${s.text}' is still being sent"
                     if (m.state == OutState.Waiting && open == null) out += "'${s.text}' is held back, and ${m.session} asks nothing (${m.why})"
-                    if (given.isNotEmpty() && m.state != OutState.Taken) out += "'${s.text}' was delivered, the phone has it as ${m.state} ${m.why}"
+                    // One that may be there already waits for the open question too, and its conversation tells.
+                    if (given.isNotEmpty() && m.state != OutState.Taken && !(m.state == OutState.Waiting && open != null)) out += "'${s.text}' was delivered, the phone has it as ${m.state} ${m.why}"
                 }
             }
             for ((text, d) in deliveries()) if (d == Delivery.NotSeen) out += "'$text' is shown as $d (${d.stuck})"
