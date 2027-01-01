@@ -3511,6 +3511,7 @@ much the assistant decides, what it found and which sessions it watches. In a sm
 | Key | Does |
 |---|---|
 | `↑`/`↓` | move; the wheel and `PgUp`/`PgDn` scroll |
+| `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between the page's parts, down to the answers |
 | `Enter` on an area | shows its levels, with what each means; a number or `↑`/`↓`, then `Enter`, sets one. It counts with your yes |
 | `Tab` | goes to the answers, and back |
 | `1`, then `Enter` | approves the page with the levels you changed. Then the assistant starts, and its own page opens |
@@ -3581,7 +3582,8 @@ assistant without a list opens as any session. The bottom line always says what 
 
 | Key | Does |
 |---|---|
-| `↑`/`↓`, `PgUp`/`PgDn`, `Opt+↑`/`↓` | move by one, by a page, to the next part |
+| `↑`/`↓`, `PgUp`/`PgDn` | move by one, by a page |
+| `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups, as in the session list: to the first row under the next heading, or the next line with `▸` at the left edge, such as *Sessions*. `↑` goes to the start of its own group first, and at either end it stays |
 | a number, then `Enter` | answers the open question. `Enter` alone never does, nor within 1.5 seconds after the question came up |
 | the last number | answers in your own words |
 | type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |
