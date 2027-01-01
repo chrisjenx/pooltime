@@ -30,6 +30,7 @@ mod fleet_agent;
 mod fleet_app;
 mod fleet_launcher;
 mod fleet_list_page;
+mod fleet_list_row;
 mod fleet_list_take_over;
 mod fleet_move;
 mod fleet_moves;

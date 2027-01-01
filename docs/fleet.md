@@ -2684,7 +2684,10 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    what was running and what it needs to start again. The move waits for that answer (a reply
    after the message, not before it) and for the session to be idle, up to 10 minutes (schedules
    waiting to fire don't count as busy; nor does Claude Code calling it blocked when its handover
-   reads as waiting on you, as long as it sits idle, not at a question or permission prompt). On a
+   reads as waiting on you, as long as it sits idle, not at a question or permission prompt). A
+   background shell, a subagent or an MCP task that still runs is waited for. Once the handover ended
+   the turn and Claude Code's own files say that nothing runs or is queued, the move goes on within
+   seconds; when they don't say so, it waits until the session has been quiet for 90 s. On a
    timeout the move fails and the session is left
    running, and told the move was cancelled. A session with nothing running and no schedule is not
    asked. An agent restarted while it waits doesn't ask again.
@@ -3263,7 +3266,7 @@ file, an ignored note, build output and a schedule), moves it through the server
 fleet move` does, and checks where it runs, what came along and what the source kept. The cases:
 a linked worktree, the main checkout, a detached HEAD, a branch with no upstream, a dirty main
 checkout on the target, a target main checkout ahead, a repo the target lacks, a round trip home,
-and a handover asking to wait for instructions. Run them before a release, and when moving or
+a handover asking to wait for instructions, and a shell and a subagent that still run after it. Run them before a release, and when moving or
 Claude Code changes:
 
 ```sh
@@ -3430,7 +3433,7 @@ that runs as your user on a machine with a view could use that view's token:
 
 | Route | Does |
 |---|---|
-| `GET /fleet/v1/lists` | the lists there are. One whose assistant is `on` or `paused` also has `sessions`, the ids of those that work for it, and `asks`: how many questions wait for you (`open`) and the `first` |
+| `GET /fleet/v1/lists` | the lists there are. One whose assistant is `on` or `paused` also has `sessions`, the ids of those that work for it, and `asks`, what its row says: how many questions wait for you (`open`), how many proposals of the assistant (`changes`), the `first`, and `since` when the oldest waits, where that is known. What an automated session of the list's project, or on an open request, waits for is one of them; what a session of your own asks isn't, as that has its own row |
 | `POST /fleet/v1/lists` `{profile, project, title}` | makes one |
 | `POST /fleet/v1/lists/take-over` `{files, areas, without, shown}` | what [taking over a try-out's list](#taking-over-a-try-outs-list) would do (`plan`) and its `digest`. Sent again with that as `shown`, it does just that; when the files or the list would give another plan by then it is refused (409) |
 | `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at and how it `stands` for you (`at`: `still`, `stage`, `in_work`, `closing`, `waits`, `not_started`, `found` or `done`; what happens with it in a `line`; `since` when), `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), whether its pooltime is new enough to (`sends_words`), and to run [checks](#checks) (`runs_checks`). `own_checks` are pooltime's four; what a stage's check last said stands in the request's `waiting` |
@@ -3542,8 +3545,12 @@ its list can't be deleted, set up again or given to another session, unless its 
 session that is already at work on a machine that can't be reached goes on there until it can. A session that can only read
 can't [move](#moving-a-session) or be rewound.
 
+**When it needs you**, its row in the group *Assistants* turns amber within about 5 seconds and says what for: `5 questions · May I close #188?`,
+`1 change to approve · …`, with how long the oldest question or proposal has waited. It does so while the assistant works or sleeps too, and with `stopped · ` or `failed · ` before it once its session is over. What an automated session of its project asks counts too; what a session of your own asks has its
+own row under *Needs input*. With a flag of its own it says both: `2 questions · needs you: plug the phone in`. The count at the top and the folded group include it, and the row goes back once nothing is open. A paused one stays grey and says `paused · 5 questions · …`.
+
 **When something is wrong later**, its row in the group *Assistants* says it, in place of what it works on: its machine is offline, it
-stopped or failed, a question waits for you, your plan is used up until a time, it is paused, or reading stopped and why (`Enter` tries again).
+stopped or failed, your plan is used up until a time, it is paused, or reading stopped and why (`Enter` tries again).
 
 ### The page of a list
 
@@ -3554,7 +3561,7 @@ assistant without a list opens as any session. The bottom line always says what 
 | Key | Does |
 |---|---|
 | `↑`/`↓`, `PgUp`/`PgDn` | move by one, by a page |
-| `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups, as in the session list: to the first row under the next heading, or the next line that unfolds or leads on. `↑` goes to the start of its own group first, and at either end it stays |
+| `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups, as in the session list: to the first row under the next heading, or the next line with `▸` at the left edge, such as *Sessions*. `↑` goes to the start of its own group first, and at either end it stays |
 | a number, then `Enter` | answers the open question. `Enter` alone never does, nor within 1.5 seconds after the question came up |
 | the last number | answers in your own words |
 | type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |

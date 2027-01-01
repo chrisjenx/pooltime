@@ -185,7 +185,7 @@ fn on_a_set_up_page_it_goes_by_its_parts_to_the_answers() {
 #[test]
 fn what_is_taller_than_the_window_comes_with_its_heading() {
     let mut l = day();
-    // All they asked for came in one message: a long row, first under "Since yesterday".
+    // All they asked for came in one message: a long row, first under "Since …".
     l["messages"]["M1"] = json!({"text": "all of it", "at": NOW - HOUR, "source": "pressed",
         "sorted_at": NOW - HOUR});
     let mut p = Page_::open(&l, (80, 24));
@@ -195,8 +195,38 @@ fn what_is_taller_than_the_window_comes_with_its_heading() {
     let first = p.screen();
     assert_eq!(p.page().at, Spot::Message(1));
     let top: Vec<&str> = first.lines().skip(2).take(3).collect();
-    assert!(top.concat().contains("Since yesterday"), "{first}");
+    assert!(top.concat().contains("Since "), "{first}");
     assert!(top.concat().contains("Delivery day"), "{first}");
     assert!(!first.contains("What you asked for"), "{first}");
     assert_eq!(p.screen(), first);
+}
+
+#[test]
+fn a_small_window_shows_the_same_when_it_is_drawn_again() {
+    for height in 9..26 {
+        let mut p = Page_::open(&setup::open_list(), (50, height));
+        for code in [KeyCode::Down, KeyCode::Up] {
+            for _ in 0..4 {
+                p.app
+                    .handle_key(KeyEvent::new(code, KeyModifiers::ALT), p.now);
+                let first = p.screen();
+                assert_eq!(p.screen(), first, "{height} rows");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_jump_away_from_a_prompt_and_back_allows_nothing() {
+    let mut f = asked::able();
+    asked::at_prompts(&mut f, "images", &["p1"]);
+    let mut p = asked::page_of(f, (104, 40));
+    p.read_prompt(asked::install("p1"));
+    let key = Key::Prompt("s-images".into(), "p1".into());
+    p.key(KeyCode::Down);
+    assert_eq!(p.page().at, Spot::Choice(key.clone(), 1));
+    assert!(!matches!(jump(&mut p, KeyCode::Down), Spot::Choice(..)));
+    jump(&mut p, KeyCode::Up);
+    assert!(!matches!(p.page().at, Spot::Choice(..)));
+    assert_eq!(p.key(KeyCode::Enter), Action::None);
 }

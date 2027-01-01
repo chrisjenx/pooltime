@@ -39,7 +39,7 @@ use crate::fleet::retry;
 pub(super) use asked::{came, title_of, Came};
 pub use asked::{tried_again, Asks, Reply};
 pub(super) use chat::Chat;
-pub use data::{heads, Head, NotRead, Read};
+pub use data::{heads, Head, NotRead, Read, Waits};
 pub(super) use draw::{layout, paint, Layout};
 pub(super) use pictures::{kind as picture_kind, open as open_pictures};
 pub use setup::Ask as SetupAsk;
@@ -784,10 +784,11 @@ impl App {
         }
         let watches = self.start_watches();
         let l = &mut self.lists;
-        let set_up = |h: &Head| h.running == Running::SettingUp;
+        // What waits for them is on its row, and comes only with this.
+        let told = |h: &Head| matches!(h.running, Running::SettingUp | Running::On);
         let every = match l.page {
             Some(_) => EVERY,
-            None if watches || l.heads.iter().any(set_up) => WATCHED,
+            None if watches || l.heads.iter().any(told) => WATCHED,
             None => SELDOM,
         };
         let want = match &l.page {

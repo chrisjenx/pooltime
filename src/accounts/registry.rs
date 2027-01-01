@@ -197,6 +197,13 @@ impl Registry {
         }
     }
 
+    /// Whether a folder with an `account.toml` already stands where `id`'s would, though
+    /// [`Registry::get`] finds no account: the file is unusable, or on a disk that ignores case
+    /// it is that of `work` when `Work` is asked for. Making `id` would write over that account.
+    pub fn taken(&self, id: &AccountId) -> bool {
+        self.get(id).is_none() && self.dir(id).join("account.toml").exists()
+    }
+
     /// Validates and atomically writes `account.toml` (0600), creating the
     /// account dir (0700) if needed.
     pub fn upsert(&self, m: AccountMeta) -> anyhow::Result<()> {

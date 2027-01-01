@@ -498,9 +498,12 @@ Since yesterday, 11:00
 ❯ a wish, an idea or a question for the assistant
 ────────────────────────────────────────────────────────────────────────────────
   enter to see the pictures · 1–4 to choose · tab: chat              esc closes"#;
+    // In the time zone of whoever runs this.
+    let left = data::when(NOW - 14 * HOUR, NOW, None);
+    let want = want.replace("yesterday, 11:00", &left);
     let mut p = Page_::open(&day(), (80, 24));
     let got = lines(&p.screen());
-    assert_eq!(got, lines(want), "\n{}", got.join("\n"));
+    assert_eq!(got, lines(&want), "\n{}", got.join("\n"));
 
     let want = r#"
 shop assistant                         8 to answer
