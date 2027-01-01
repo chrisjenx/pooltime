@@ -116,8 +116,8 @@ fun underWay(l: OwnerList): String {
 fun questions(n: Int): String = if (n == 1) "1 question" else "$n questions"
 
 /** The assistants as they are now, for all screens. */
-class Assistants(lists: Lists, answers: ListAnswers, fleet: StateFlow<SessionsState>, scope: CoroutineScope) {
-    val state: StateFlow<List<Assistant>> = combine(lists.state, answers.state, fleet) { l, a, f -> assistants(l.lists, a, f.snapshot) }
+class Assistants(lists: Lists, answers: ListAnswers, fleet: StateFlow<SessionsState>, turns: Turns, scope: CoroutineScope) {
+    val state: StateFlow<List<Assistant>> = combine(lists.state, answers.state, fleet, turns.state) { l, a, f, t -> assistants(held(l.lists, t.going), a, f.snapshot) }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     /** Those that are being set up. */

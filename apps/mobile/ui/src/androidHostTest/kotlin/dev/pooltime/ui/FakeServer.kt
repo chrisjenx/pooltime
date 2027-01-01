@@ -80,6 +80,16 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
     @Volatile
     var setsUp: (id: String, path: String, body: JsonObject) -> Unit = { _, _, _ -> }
 
+    /** The sessions the server says are a list's; without one, as an older server. */
+    val its = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+
+    /** What the answer to pausing or turning off waits for, and why its machine couldn't. */
+    @Volatile
+    var turnGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+
+    @Volatile
+    var turnWaits: String? = null
+
     /** List [id] is [l] from now on, at a newer `rev`. */
     fun becomes(id: String, l: JsonObject) {
         lists[id] = JsonObject(l + ("rev" to JsonPrimitive((lists[id]?.let(::rev) ?: 0) + 1)))
@@ -152,7 +162,7 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
                 respond(ByteChannel().also { it.event("history", FleetJson.encodeToString(TranscriptPage.serializer(), page)) }, HttpStatusCode.OK, stream)
             }
             path.endsWith("/sessions") -> respond(snapshot.json(), HttpStatusCode.OK, json)
-            path.endsWith("/fleet/v1/lists") -> respond(lists.entries.joinToString(",", "{\"lists\":[", "]}") { (id, l) -> "{\"id\":\"$id\",\"rev\":${rev(l)}${l["setup"]?.let { s -> ",\"setup\":{\"state\":${(s as JsonObject)["state"]}}" }.orEmpty()}}" }, HttpStatusCode.OK, json)
+            path.endsWith("/fleet/v1/lists") -> respond(lists.entries.joinToString(",", "{\"lists\":[", "]}") { (id, l) -> "{\"id\":\"$id\",\"rev\":${rev(l)}${l["setup"]?.let { s -> ",\"setup\":{\"state\":${(s as JsonObject)["state"]}}" }.orEmpty()}${its[id]?.takeIf { (l["about"] as? JsonObject)?.get("running")?.toString() != "\"off\"" }?.let { s -> s.joinToString(",", ",\"sessions\":[", "]") { "\"$it\"" } }.orEmpty()}}" }, HttpStatusCode.OK, json)
             "/fleet/v1/lists/" in path && req.method == HttpMethod.Get -> lists[path.substringAfterLast('/')]?.let { respond(it.toString(), HttpStatusCode.OK, json) } ?: respond("{}", HttpStatusCode.NotFound, json)
             path.endsWith("/assistants/check") -> respond(checked.also { checks += (req.body as io.ktor.http.content.TextContent).text }, HttpStatusCode.OK, json)
             path.endsWith("/fleet/v1/assistants") -> {
@@ -167,7 +177,8 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
                 val id = path.substringAfter("/lists/").substringBefore('/')
                 refusal?.let { respond("{\"error\":\"$it\"}", refusalStatus, json) } ?: run {
                     setsUp(id, path.substringAfter("/lists/$id"), FleetJson.parseToJsonElement(body) as JsonObject)
-                    respond("{\"rev\":${lists[id]?.let(::rev) ?: 99}}", HttpStatusCode.OK, json)
+                    turnGate?.await()
+                    respond("{\"rev\":${lists[id]?.let(::rev) ?: 99}${turnWaits?.let { ",\"waits\":\"$it\"" }.orEmpty()}}", HttpStatusCode.OK, json)
                 }
             }
             "/fleet/v1/lists/" in path -> {
