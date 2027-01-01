@@ -486,6 +486,7 @@ class Hooks(unittest.TestCase):
             self.change(lambda q: q.update(key="c3:t2:0"), "Q2")  # asked anew in another dialog
             self.assertEqual(self.s.unsent(), [])
             self.change(lambda q: q.update(key="c3:t1:0"), "Q2")
+            self.assertEqual(self.s.not_taken("c3", "t1"), [])
             self.s.reopen("Q2") if how == "reopen" else self.s.hold("Q2", "A")
             self.assertEqual([q["id"] for q in self.s.held()], left)
             self.assertFalse(any(q.get("given") for q in self.s.read("questions.json", [])))  # so the old code finds nothing either

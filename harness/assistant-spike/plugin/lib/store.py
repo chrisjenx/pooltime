@@ -903,9 +903,10 @@ class Store:
         question comes back to the owner like any whose answer never arrived."""
         with self.lock():
             asked, back = self.read("questions.json", []), []
+            over = {x["id"] for q in asked for x in self.older(asked, q)}  # a newer one has that answer, or another
             for q in asked:
                 key = (q.get("key") or "").split(":")
-                if not q["open"] and q.get("given") and q.get("refused", 0) < 3 and len(key) > 1 and (key[0], dialog_id(key[1])) == (sid, dialog):
+                if q["id"] not in over and not q["open"] and q.get("given") and q.get("refused", 0) < 3 and len(key) > 1 and (key[0], dialog_id(key[1])) == (sid, dialog):
                     q.update(open=True, held=q["answer"], answer=None, answered_at=None, given=None, refused=q.get("refused", 0) + 1)
                     back.append(q["id"])
             if back:
