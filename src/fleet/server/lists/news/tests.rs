@@ -526,8 +526,7 @@ async fn one_that_doesnt_start_is_tried_again_and_its_owner_told_once() {
     rig.say(NOW);
     let no = Takes::No("that session is asleep and did not start: its folder is gone");
     assert_eq!(rig.look(NOW, no.clone()).await.len(), 1);
-    // Tries are counted by this machine's clock.
-    let now = now_ms();
+    let now = NOW;
     assert!(rig.look(now + MINUTE, no.clone()).await.is_empty());
     assert_eq!(rig.look(now + 4 * MINUTE, no.clone()).await.len(), 1);
     assert_eq!(rig.flag(), None);
@@ -551,8 +550,7 @@ async fn one_that_doesnt_start_is_tried_again_and_its_owner_told_once() {
 
 #[tokio::test]
 async fn one_that_did_not_start_is_told_at_once_when_it_is_back_another_way() {
-    // As the store notes a try that failed.
-    let now = now_ms();
+    let now = NOW;
     let fails = Takes::No("that session is asleep and did not start: x");
     let gone = || vec![without_process("a1", SessionState::Failed)];
     for looks in [true, false] {
@@ -1662,7 +1660,10 @@ async fn unread(rig: &Rig, from: u64) -> u64 {
         now += 16 * MINUTE;
         assert!(rig.hears(now).await);
     }
-    now
+    // It has its time to read the last one too.
+    rig.look(now + 14 * MINUTE, Takes::Yes).await;
+    assert_eq!(rig.flag(), None);
+    now + 15 * MINUTE
 }
 
 /// The owner saw "it doesn't react" for hours on one that answered and worked all along.
@@ -1676,7 +1677,7 @@ async fn one_that_calls_its_tools_reacts_though_it_never_looks_at_the_whole_list
     assert!(rig.hears(now).await);
     for _ in 0..8 {
         now += HOUR + MINUTE;
-        lists.acted(&rig.id).unwrap();
+        lists.acted(&rig.id, now).unwrap();
         assert!(rig.hears(now).await, "it is told again all the same");
         rig.hears(now + 5 * SECOND).await;
         assert_eq!(rig.flag(), None);
@@ -1699,7 +1700,7 @@ async fn one_that_calls_its_tools_reacts_though_it_never_looks_at_the_whole_list
                 ..idle("a1")
             }]);
         }
-        lists.acted(&rig.id).unwrap();
+        lists.acted(&rig.id, now).unwrap();
         rig.look(now + 2 * MINUTE + 5 * SECOND, Takes::Yes).await;
         assert_eq!(rig.flag(), None, "at a dialog: {at_dialog}");
         // It falls silent again.
@@ -1731,20 +1732,28 @@ async fn a_flag_goes_with_its_own_reason() {
         assert_eq!(rig.flag(), None, "started, at a dialog: {asks}");
     }
 
-    // It didn't start, and now it is at work.
-    let now = now_ms();
-    let rig = Rig::new(Running::On);
-    rig.report(vec![without_process("a1", SessionState::Failed)]);
-    rig.say(now);
+    // It didn't start, and now it is up: for a minute, not just between two crashes.
+    let now = NOW;
     let fails = Takes::No("that session is asleep and did not start: x");
-    for m in [1, 5, 9] {
-        rig.look(now + m * MINUTE, fails.clone()).await;
+    for dialog in [false, true] {
+        let rig = Rig::new(Running::On);
+        rig.report(vec![without_process("a1", SessionState::Failed)]);
+        rig.say(now);
+        for m in [1, 5, 9] {
+            rig.look(now + m * MINUTE, fails.clone()).await;
+        }
+        assert_eq!(rig.flag().as_deref(), Some(DOESNT_START));
+        let mut up = session("a1", SessionState::Working, Some(SessionStatus::Busy));
+        up.dialog = dialog.then(|| "d1".into());
+        rig.report(vec![up]);
+        rig.look(now + 10 * MINUTE, Takes::Never).await;
+        rig.look(now + 10 * MINUTE + 55 * SECOND, Takes::Never)
+            .await;
+        assert_eq!(rig.flag().as_deref(), Some(DOESNT_START));
+        rig.look(now + 11 * MINUTE, Takes::Never).await;
+        rig.look(now + 11 * MINUTE + 5 * SECOND, Takes::Never).await;
+        assert_eq!(rig.flag(), None, "at a dialog: {dialog}");
     }
-    assert_eq!(rig.flag().as_deref(), Some(DOESNT_START));
-    let busy = session("a1", SessionState::Working, Some(SessionStatus::Busy));
-    rig.report(vec![busy]);
-    rig.look(now + 10 * MINUTE, fails).await;
-    assert_eq!(rig.flag(), None, "it is at work");
 
     // Its profile held messages, and its owner changed that. Nothing says so on an older machine: there
     // it goes with the news.
@@ -1818,5 +1827,137 @@ fn the_tables_of_an_earlier_server_are_taken_over() {
         let (desk, flag) = desk_of(&conn.transaction().unwrap(), "l1", NOW).unwrap();
         assert_eq!((desk.told_at, desk.unread, desk.silent), (7, 4, 0));
         assert_eq!(flag.as_deref(), Some(DOESNT_READ));
+    }
+}
+
+/// Each time a flag comes up, its owner's phone buzzes: what goes on is told of once.
+#[tokio::test]
+async fn what_stays_wrong_is_flagged_once() {
+    let fails = || Takes::No("refused: that profile is not served with peers on here");
+    let busy = || session("a1", SessionState::Working, Some(SessionStatus::Busy));
+    let gone = || without_process("a1", SessionState::Failed);
+    // What it is at, by the seconds since it began.
+    type At = Box<dyn Fn(u64) -> SessionInfo>;
+    let cases: [(&str, At, bool); 4] = [
+        (
+            "at work, and its machine refuses",
+            Box::new(move |_| busy()),
+            false,
+        ),
+        (
+            "crashes each time",
+            Box::new(move |s| if s % 300 < 15 { busy() } else { gone() }),
+            false,
+        ),
+        ("idle, and calls its tools", Box::new(|_| idle("a1")), true),
+        ("never starts", Box::new(move |_| gone()), false),
+    ];
+    for (what, at, calls) in cases {
+        let rig = Rig::new(Running::On);
+        let lists = rig.state.lists.clone().unwrap();
+        rig.say(NOW);
+        let (mut raised, mut tries, mut was) = (0, 0, None);
+        for s in (0..3600).step_by(15) {
+            let now = NOW + s * SECOND;
+            rig.report(vec![at(s)]);
+            if calls && s % 600 == 0 {
+                lists.acted(&rig.id, now).unwrap();
+            }
+            tries += rig.look(now, fails()).await.len();
+            let flag = rig.flag();
+            raised += usize::from(flag.is_some() && was.is_none());
+            was = flag;
+        }
+        assert_eq!((raised, was.as_deref()), (1, Some(DOESNT_START)), "{what}");
+        // Three, then seldom; one that does something is tried a little more often.
+        assert_eq!(tries, if calls { 5 } else { 3 }, "{what}");
+    }
+}
+
+/// Refused for its profile, though that takes messages as far as its machine last said: it is asked once
+/// more before its owner is told what is not so.
+#[tokio::test]
+async fn a_profile_that_takes_messages_is_not_said_to_hold_them() {
+    let holds = Takes::No("refused: that profile holds messages for its owner to accept");
+    let rig = Rig::new(Running::On);
+    rig.profile_takes(Some(true));
+    rig.say(NOW);
+    assert_eq!(rig.look(NOW, holds.clone()).await.len(), 1);
+    assert_eq!(rig.flag(), None);
+    rig.profile_takes(Some(false));
+    assert_eq!(rig.look(NOW + 4 * MINUTE, holds).await.len(), 1);
+    assert_eq!(rig.flag().as_deref(), Some(HOLDS));
+}
+
+/// What the one before it did is not its doing.
+#[tokio::test]
+async fn another_assistant_begins_anew() {
+    let to = |rig: &Rig| {
+        rig.report(vec![idle("a1"), idle("a2")]);
+        rig.change(|_, l| l.about.assistant = Some("a2".into()));
+    };
+    let of_a2 = |rig: &Rig| {
+        let s = rig.state.registry().listed("a2", Instant::now()).unwrap();
+        s.info.needs_you.map(|f| f.what)
+    };
+    for flagged in [true, false] {
+        let rig = Rig::new(Running::On);
+        let mut now = unread(&rig, NOW).await;
+        if flagged {
+            rig.look(now, Takes::Yes).await;
+            assert_eq!(rig.flag().as_deref(), Some(DOESNT_READ));
+        }
+        to(&rig);
+        // It has as long as any other, and is flagged if it ignores its news too.
+        for n in 0..4 {
+            assert_eq!(of_a2(&rig), None, "{n}");
+            now += HOUR + MINUTE;
+            assert!(rig.hears(now).await, "{n}");
+        }
+        rig.look(now + 15 * MINUTE, Takes::Yes).await;
+        assert_eq!(of_a2(&rig).as_deref(), Some(DOESNT_READ), "{flagged}");
+        assert_eq!(rig.flag(), None, "the one before");
+    }
+}
+
+/// A session that isn't there for a moment, or a list that this build can't read, takes no flag away.
+#[tokio::test]
+async fn a_flag_stays_where_nobody_knows_whose_it_is() {
+    let flag_of = |rig: &Rig, id: &str| {
+        let s = rig.state.registry().listed(id, Instant::now())?;
+        s.info.needs_you.map(|f| f.what)
+    };
+    for (unreadable, id) in [(false, "a1-now"), (true, "a1")] {
+        let rig = Rig::new(Running::On);
+        let its = || SessionInfo {
+            session_id: id.into(),
+            other_ids: vec!["a1".into()],
+            ..idle("a1")
+        };
+        rig.report(vec![its()]);
+        let now = unread(&rig, NOW).await;
+        rig.look(now, Takes::Yes).await;
+        assert_eq!(flag_of(&rig, id).as_deref(), Some(DOESNT_READ));
+        let lists = rig.state.lists.clone().unwrap();
+        let about: String = {
+            let conn = lists.conn();
+            let sql = "SELECT about FROM lists";
+            conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        let put = |about: &str| {
+            let conn = lists.conn();
+            conn.execute("UPDATE lists SET about = ?1", [about])
+                .unwrap();
+        };
+        match unreadable {
+            true => put("{"),
+            false => rig.report(vec![]),
+        }
+        rig.look(now + 5 * SECOND, Takes::Yes).await;
+        put(&about);
+        rig.report(vec![its()]);
+        rig.look(now + 10 * SECOND, Takes::Yes).await;
+        let still = flag_of(&rig, id);
+        assert_eq!(still.as_deref(), Some(DOESNT_READ), "{unreadable}");
     }
 }

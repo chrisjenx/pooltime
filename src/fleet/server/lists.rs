@@ -220,6 +220,17 @@ impl ListStore {
         Ok(kept.filter_map(read).collect())
     }
 
+    /// Whether [`ListStore::all`] leaves one out that it can't read.
+    fn hides_any(&self) -> Result<bool, ListError> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT about FROM lists")?;
+        let all = q.query_map([], |r| r.get::<_, String>(0))?;
+        let all = all.collect::<Result<Vec<_>, _>>()?;
+        Ok(all
+            .iter()
+            .any(|a| serde_json::from_str::<About>(a).is_err()))
+    }
+
     pub fn read(&self, id: &str) -> Result<(Head, Whole), ListError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -277,6 +288,9 @@ impl ListStore {
                 json(&list.last)?
             ],
         )?;
+        if was.about.assistant != list.about.assistant {
+            news::begins_anew(tx, id)?;
+        }
         let note = |kind: &str, n: u64| {
             tx.execute(
                 "INSERT INTO list_history (list, kind, n, at, who, what)

@@ -764,7 +764,7 @@ pub(super) async fn acted(state: &FleetState, list: &str) {
         return;
     };
     let id = list.to_owned();
-    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || lists.acted(&id)).await {
+    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || lists.acted(&id, now_ms())).await {
         tracing::warn!(error = ?crate::fleet::server::lists::kind_of(&e), "that an assistant is at work was not noted");
     }
 }

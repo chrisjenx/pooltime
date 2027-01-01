@@ -307,7 +307,8 @@ async fn a_wait_goes_with_the_turn_that_did_not_start_it_again() {
         let held = look(status, kind, 60 * SECOND);
         assert_eq!(held, 1, "{status:?} {kind:?}");
     }
-    assert_eq!(look(S::Idle, Idle, 61 * SECOND), 0);
+    assert_eq!(look(S::Idle, Idle, 14 * SECOND), 1);
+    assert_eq!(look(S::Idle, Idle, 15 * SECOND), 0);
     // Started again after all, it is the same wait.
     let again = [("b2", poll, ended + 90 * SECOND)];
     assert_eq!(r.look(&again, ended + 90 * SECOND), [wait("b1", T0)]);
