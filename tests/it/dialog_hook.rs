@@ -125,7 +125,9 @@ impl Home {
         path.to_string_lossy().into()
     }
 
-    fn agent(&self) -> Agent {
+    /// Its agent, once hooks can reach it: one that finds nobody there on its first try ends, as in a
+    /// session with no agent.
+    async fn agent(&self) -> Agent {
         let base = ClaudeCli::new(vec!["/nonexistent/claude".into()]);
         let profiles = Arc::new(ProfileSet::new(&self.cfg, &base, &self.root).unwrap());
         // A fleet server that lists every prompt this agent has.
@@ -140,6 +142,7 @@ impl Home {
         };
         let fleet = self.root.join("fleet");
         let task = tokio::spawn(listen(profiles.clone(), fleet, on, Arc::default()));
+        until("the agent", || profiles.dialogs().listening()).await;
         Agent { profiles, task }
     }
 
@@ -248,15 +251,15 @@ async fn a_question_open_while_the_agent_restarts_is_answered_after_it() {
     home.row(json!({"type": "assistant", "message": {"content": [
         {"type": "tool_use", "id": "t1", "name": "AskUserQuestion",
          "input": {"questions": questions}}]}}));
-    let first = home.agent();
+    let first = home.agent().await;
     let hook = home.hook(&questions);
     first.has("t1").await;
     first.stop().await;
     // And once more, with none there for a while.
-    let second = home.agent();
+    let second = home.agent().await;
     second.has("t1").await;
     second.stop().await;
-    let last = home.agent();
+    let last = home.agent().await;
     last.has("t1").await;
 
     let answers: Vec<DialogAnswer> = [("Which color?", "Blue"), ("Which size?", "M")]
@@ -584,11 +587,11 @@ async fn a_plan_open_while_the_agent_restarts_is_answered_after_it() {
             all[0].plan.as_ref().map(|p| (p.id.clone(), p.text.clone()))
         };
         let want = Some(("p1".to_owned(), "1. Do it.".to_owned()));
-        let first = home.agent();
+        let first = home.agent().await;
         let hook = Hook(run_hook(&home.root, &input.to_string()));
         until("the hook", || shows(&first) == want).await;
         first.stop().await;
-        let second = home.agent();
+        let second = home.agent().await;
         until("the hook again", || shows(&second) == want).await;
         let session = async {
             let out: Value = serde_json::from_str(&printed(hook).await).unwrap();
@@ -631,13 +634,13 @@ async fn a_permission_prompt_open_while_the_agent_restarts_is_answered_after_it(
             std::fs::copy(&home.transcript, its.join("agent-a1.jsonl")).unwrap();
         }
         let list = |a: &Agent| a.profiles.prompts().list(SID);
-        let first = home.agent();
+        let first = home.agent().await;
         let command = procs::prompt_hook();
         let hook = Hook(run(&command, &home.root, &input.to_string()));
         until("the hook", || !list(&first).is_empty()).await;
         let before = list(&first).remove(0);
         first.stop().await;
-        let second = home.agent();
+        let second = home.agent().await;
         until("the hook again", || !list(&second).is_empty()).await;
         assert_eq!(list(&second), std::slice::from_ref(&before));
 
@@ -670,7 +673,7 @@ async fn a_hook_ends_when_its_question_was_answered_without_an_agent() {
     home.row(json!({"type": "assistant", "message": {"content": [
         {"type": "tool_use", "id": "t1", "name": "AskUserQuestion",
          "input": {"questions": questions}}]}}));
-    let agent = home.agent();
+    let agent = home.agent().await;
     let hook = home.hook(&questions);
     agent.has("t1").await;
     agent.stop().await;
@@ -705,7 +708,7 @@ async fn a_hook_ends_when_claude_code_is_killed() {
         {"type": "tool_use", "id": "t1", "name": "AskUserQuestion",
          "input": {"questions": questions}}]}}));
     std::fs::write(home.root.join("input.json"), home.input(&questions)).unwrap();
-    let agent = home.agent();
+    let agent = home.agent().await;
     // Its output is a pipe of its own process, which no other test's child has a copy of.
     let mut claude = Command::new(std::env::current_exe().unwrap());
     let its = "dialog_hook::claude_code_beside_a_question";

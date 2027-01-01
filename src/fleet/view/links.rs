@@ -156,7 +156,9 @@ pub const MAX_ORIGINS: usize = 128;
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 /// Where listeners' ports are picked, at random so a port rarely comes back for another session.
-const PORTS: std::ops::RangeInclusive<u16> = 20000..=60000;
+/// Above those that tests keep for themselves (`tests/support/ports.rs`, `TunnelSessionTest.kt`): a view beside them, or in
+/// one of them, would take theirs now and then.
+const PORTS: std::ops::RangeInclusive<u16> = 32000..=60000;
 /// The soft open-files limit the view raises itself to ([`raise_open_files`]).
 const OPEN_FILES: u64 = 8192;
 /// Ports tried before giving up when they are all taken.
@@ -1638,6 +1640,7 @@ mod tests {
         let rt = tokio::runtime::Handle::current();
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let free_port = crate::test_ports::reserve();
+        assert!(!PORTS.contains(&free_port), "no test's own port");
         let mut picks = vec![free_port, taken.local_addr().unwrap().port()];
         // A port held on every address. Only on Linux: on macOS a listener on a non-loopback
         // address can raise the firewall's "accept incoming connections?" dialog.
@@ -1655,7 +1658,7 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
         for _ in 0..20 {
             let p = rand::rng().random_range(PORTS);
-            assert!((20000..=60000).contains(&p));
+            assert!((32000..=60000).contains(&p));
         }
     }
 
