@@ -1070,6 +1070,20 @@ impl Client {
         }
     }
 
+    /// `POST /assistants/check`: what starting an assistant would do, and what is missing for it.
+    pub async fn assistant_check(&self, body: Value) -> anyhow::Result<Value> {
+        let post = reqwest::Method::POST;
+        self.write(post, "/assistants/check", Some(body)).await
+    }
+
+    /// Give up the assistant of list `id`, which isn't approved yet. Whether its list is gone with it.
+    pub async fn setup_stop(&self, id: &str) -> anyhow::Result<bool> {
+        let path = format!("/lists/{}", crate::cli::client::seg(id));
+        let body = json!({ "running": "off", "unapproved": true });
+        let got = self.write::<Value>(reqwest::Method::POST, &path, Some(body));
+        Ok(got.await?["dropped"] == true)
+    }
+
     /// Drop request `n` of list `id`.
     pub async fn list_drop(&self, id: &str, n: u64) -> anyhow::Result<u64> {
         let body = json!({ "why": "dropped on the list's page" });

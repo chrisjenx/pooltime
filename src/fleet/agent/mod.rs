@@ -37,6 +37,7 @@ pub mod resources;
 pub mod resume;
 pub mod runner;
 pub mod secrets_login;
+mod setup;
 pub mod share;
 pub mod shell_waits;
 pub mod stuck;

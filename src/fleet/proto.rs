@@ -152,6 +152,10 @@ pub mod capability {
     /// lets it work ([`super::Command::ReadOnly`]), reports [`super::SessionInfo::read_only`], and says what
     /// GitHub has of a project ([`super::Command::Scan`]): what setting up an assistant takes.
     pub const ASSISTANTS: &str = "assistants";
+    /// Says before an assistant is started what it would find and what is missing
+    /// ([`super::Command::SetupCheck`]), and does what the owner was told then
+    /// ([`super::Command::Dispatch`]'s `prepare`).
+    pub const ASSISTANT_CHECK: &str = "assistant_check";
     /// Takes Allow or Deny for a permission prompt ([`super::Command::AnswerPrompt`]) where Claude
     /// Code's hook waits beside it ([`super::SessionInfo::prompt_hooks`]), and says what it asks
     /// ([`super::Command::Prompts`]); listed while the agent listens for the hooks. (1.77's
@@ -2032,6 +2036,9 @@ pub mod server_capability {
     pub const SSH: &str = "ssh";
     /// Keeps assistants' lists (`/fleet/v1/lists`).
     pub const LISTS: &str = "lists";
+    /// Says before an assistant is started what is missing (`POST /fleet/v1/assistants/check`), and how
+    /// far the set-up of each list is (`GET /fleet/v1/lists`).
+    pub const ASSISTANT_CHECK: &str = "assistant_check";
     /// Checks a move before its session is told anything (the `checking` step), and runs only
     /// that check for a move asked for with `"check": true` (an older server would move it).
     pub const MOVE_CHECK: &str = "move_check";
@@ -3264,6 +3271,10 @@ pub enum Command {
         /// to agents listing [`capability::ASSISTANTS`]: another would start one that can do all.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         read_only: bool,
+        /// What the owner was told that a start of an assistant does first. Only with `read_only`, and only
+        /// sent to agents listing [`capability::ASSISTANT_CHECK`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prepare: Option<Prepare>,
     },
     /// Stop the session and see to it that it can only read from its next start on (`on`), or let it
     /// work again and start it, with `say` as its next message.
@@ -3272,6 +3283,14 @@ pub enum Command {
         on: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         say: Option<String>,
+    },
+    /// Say what starting an assistant in `repo` (as the machine calls it; empty: it has none) would find
+    /// here ([`SetupFound`]). Changes nothing.
+    SetupCheck {
+        repo: String,
+        /// `owner/repo` on GitHub.
+        project: String,
+        profile: String,
     },
     /// Say what GitHub has of `project` that tells how work gets done there ([`Scan`]), with the
     /// machine's own sign-in or that of `profile`.
@@ -3740,6 +3759,11 @@ impl Command {
     /// `RetiredJob` and `Unsupported`.
     pub fn capability(&self) -> Option<&'static str> {
         match self {
+            // Agents that list it can hold a session to reading too.
+            Command::Dispatch {
+                prepare: Some(_), ..
+            }
+            | Command::SetupCheck { .. } => Some(capability::ASSISTANT_CHECK),
             // Before all others: an agent without it would start a session that can do everything.
             Command::Dispatch {
                 read_only: true, ..
@@ -3847,6 +3871,48 @@ impl CommandPoll {
     }
 }
 
+/// What the owner was told that the start of an assistant does on its machine, and said yes to.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prepare {
+    /// Claude Code trusts this folder from then on, as [`SetupFound::untrusted`] named it. Nothing starts
+    /// when the repository is another folder by now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
+    /// pooltime's plugin is added to the profile.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plugin: bool,
+}
+
+/// What a machine has of what an assistant needs there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SetupFound {
+    /// Claude Code there can call the fleet server: not where its certificate is pinned.
+    pub reaches: bool,
+    /// The repository's folder, when Claude Code doesn't trust it yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub untrusted: Option<String>,
+    /// pooltime's plugin is in the profile.
+    pub plugin: bool,
+    pub github: Github,
+}
+
+/// Whether a machine can ask GitHub about a project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Github {
+    Seen,
+    /// `gh` isn't there, or not signed in.
+    SignedOut,
+    /// It is signed in, as somebody who can't see the project, or there is none of that name.
+    NotSeen,
+    /// It gave no answer.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 /// What GitHub has of a project, for the assistant that is set up for it. What others wrote there (titles,
 /// the start of an issue) is in it, for that session alone.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -3914,6 +3980,9 @@ pub struct CommandResult {
     /// [`Command::Scan`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scan: Option<Scan>,
+    /// [`Command::SetupCheck`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup: Option<SetupFound>,
     /// [`Command::Peek`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peek: Option<pooltime_plugin::Peek>,
@@ -4781,6 +4850,7 @@ mod tests {
                 folder: false,
                 effort: None,
                 read_only: false,
+                prepare: None,
             },
             Command::Stop {
                 session_id: "s".into(),
@@ -4889,6 +4959,7 @@ mod tests {
             folder: false,
             effort: None,
             read_only: false,
+            prepare: None,
         };
         assert_eq!(dispatch.capability(), Some("images"));
     }
@@ -5048,6 +5119,7 @@ mod tests {
             folder: false,
             effort: None,
             read_only: false,
+            prepare: None,
         };
         assert_eq!(with_model.capability(), Some("model"));
     }
@@ -5140,6 +5212,7 @@ mod tests {
             folder: false,
             effort: None,
             read_only: false,
+            prepare: None,
         };
         let v = serde_json::to_value(&cmd).unwrap();
         assert_eq!(v["client_ref"], "v1-1");
@@ -5215,6 +5288,7 @@ mod tests {
             folder: false,
             effort: None,
             read_only: false,
+            prepare: None,
         };
         assert_eq!(cmd(Some("acme/app")).capability(), Some(capability::CLONE));
         assert_eq!(cmd(None).capability(), Some(capability::PROFILES));
@@ -5240,6 +5314,7 @@ mod tests {
             folder: false,
             effort: None,
             read_only: false,
+            prepare: None,
         };
         assert_eq!(capability::PROFILES, "profiles");
         assert_eq!(

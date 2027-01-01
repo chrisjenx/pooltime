@@ -14,6 +14,8 @@
 //! 4. **Doctor**, then the dashboard URL (`pooltime open`). (Spec step 4, the status line and MCP
 //!    registration, is not part of setup yet.)
 //!
+//! When all went well its last line says what comes next: `pooltime assistant`.
+//!
 //! Interactive means stdin is a terminal and `--yes` is not given; `--yes` also binds a first
 //! sign-in to the account without asking. Every step reuses the command that does the same job
 //! (`import bro`, `accounts login`, `service install`, `connect`, `doctor`, `open`). Exit 1 when a
@@ -132,8 +134,14 @@ pub async fn run(paths: &Paths, args: SetupArgs) -> anyhow::Result<i32> {
         println!("Dashboard: {}", client::START_HINT);
     }
     let failed = steps.iter().any(|c| c.level == Level::Fail) || doctor::exit_code(&checks) != 0;
+    if !failed {
+        println!("\n{NEXT}");
+    }
     Ok(i32::from(failed))
 }
+
+const NEXT: &str = "Next: in a repository, run pooltime assistant.\n\
+                    You say what you want, it runs the sessions.";
 
 /// Accounts pooltime has: the running pool's, else the files'. Read-only.
 async fn account_count(paths: &Paths) -> usize {

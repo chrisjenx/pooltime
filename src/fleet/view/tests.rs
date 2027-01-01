@@ -3148,10 +3148,12 @@ fn the_ctrl_o_choice_is_kept_between_runs() {
     for place in [Some("@local".to_owned()), Some("mini-1".into()), None] {
         let state = super::ViewState {
             place: place.clone(),
+            set_up_hidden: place.is_some(),
         };
         state.save(d.path());
         let back = super::ViewState::load(d.path());
         assert_eq!(back.place, place);
+        assert_eq!(back.set_up_hidden, place.is_some());
     }
 }
 

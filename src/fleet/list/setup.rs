@@ -29,6 +29,9 @@ pub struct Setup {
     pub made: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<Page>,
+    /// What it has looked at so far.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub looked: Option<Looked>,
     /// When the owner last said that something on the page is wrong; over with the next page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wrong_at: Option<u64>,
@@ -48,6 +51,19 @@ pub struct Setup {
     pub started: Vec<String>,
     #[serde(flatten)]
     pub more: Map<String, Value>,
+}
+
+/// What there was when it looked, for its owner to see while it reads.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Looked {
+    pub at: u64,
+    /// GitHub answered: then so many issues and pull requests are open.
+    pub github: bool,
+    pub issues: u64,
+    pub pulls: u64,
+    /// The sessions of the project, without its own.
+    pub sessions: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

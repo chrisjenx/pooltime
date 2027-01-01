@@ -30,6 +30,7 @@ pub mod relink;
 #[cfg(test)]
 mod relink_terms;
 mod replies;
+mod start;
 #[cfg(test)]
 mod testterm;
 pub mod top_row;
@@ -152,6 +153,8 @@ enum Msg {
         ask: page::SetupAsk,
         got: anyhow::Result<u64>,
     },
+    /// What came of something on the way to an assistant.
+    Start(start::Came),
     /// The answer to the start `client_ref`: the new session, none when it did not start.
     Started {
         client_ref: String,
@@ -243,13 +246,14 @@ impl Drop for Screen {
 
 /// Run the interactive view until the user quits. `paths` is this machine's pooltime home,
 /// whose daemon the header's pool line falls back to; `before` is what the view this one took the
-/// place of left ([`upgrade::take`]).
+/// place of left ([`upgrade::take`]). With `assistant` it opens on the way to one for this folder.
 pub async fn run(
     cfg: ViewConfig,
     fleet_dir: &Path,
     paths: &Paths,
     profile: Profile,
     mut before: Option<upgrade::Handover>,
+    assistant: bool,
 ) -> anyhow::Result<()> {
     if let Some(b) = before.as_mut().and_then(|h| h.presence.take()) {
         presence::go_on(b);
@@ -335,9 +339,13 @@ pub async fn run(
     });
     let state = ViewState::load(fleet_dir);
     app.place = state.place;
-    app.here = std::env::current_dir()
-        .ok()
-        .and_then(|d| crate::fleet::claude::prs::project_at(&d));
+    app.start.hidden = state.set_up_hidden;
+    // One that took another's place goes on where that was.
+    app.start.open_first = assistant && before.is_none();
+    if let Ok(dir) = std::env::current_dir() {
+        app.here = crate::fleet::claude::prs::project_at(&dir);
+        app.start.here = start::here(&dir);
+    }
     ending::watch()?;
     crash::watch(&paths.logs);
     let restart = Restart {
@@ -380,7 +388,11 @@ pub async fn run(
         crash::failed(&paths.logs, &e);
         return Err(e);
     }
-    ViewState { place: end.place }.save(fleet_dir);
+    ViewState {
+        place: end.place,
+        set_up_hidden: end.set_up_hidden,
+    }
+    .save(fleet_dir);
     Ok(())
 }
 
@@ -390,6 +402,9 @@ struct ViewState {
     /// ctrl+o's choice ([`App::place`]).
     #[serde(default)]
     place: Option<String>,
+    /// The row that sets up an assistant isn't wanted on the list.
+    #[serde(default)]
+    set_up_hidden: bool,
 }
 
 impl ViewState {
@@ -537,6 +552,7 @@ fn ui_loop(
     drain(&mut app, &mut places, &rx, now);
     let end = End {
         place: app.place.clone(),
+        set_up_hidden: app.start.hidden,
         unsent: [
             app.flags_unsent(),
             app.replies_unsent(),
@@ -577,6 +593,7 @@ impl Restart {
         }
         let mut state = ViewState::load(&self.fleet_dir);
         state.place = app.place.clone();
+        state.set_up_hidden = app.start.hidden;
         state.save(&self.fleet_dir);
         relay::drop_spares();
         // The terminal stays raw, and goes on to mark pastes and Shift+Enter: what is typed until the
@@ -708,6 +725,18 @@ fn ui_turns(
                     got,
                 });
             });
+        }
+
+        while let Some(what) = app.start_wanted(now) {
+            let (c, tx) = (client.clone(), tx.clone());
+            let presses = !matches!(what, start::Do::Check { .. } | start::Do::Look { .. });
+            let task = rt.spawn(async move {
+                let _ = tx.send(Msg::Start(start::ask(&c, what).await));
+            });
+            // What they pressed is waited for when the view is quit.
+            if presses {
+                answers.push(task);
+            }
         }
 
         if let Some(want) = app.lists_wanted(now) {
@@ -1084,10 +1113,11 @@ fn refuse_offline(action: &Action, app: &App) -> Option<String> {
     row.and_then(|s| model::offline_refusal(s, &app.snap, app.local_machine()))
 }
 
-/// How the view ended: where new sessions go, and a line for each dismissal and reply of the owner's
+/// How the view ended: what it remembers, and a line for each dismissal and reply of the owner's
 /// that the server did not confirm.
 struct End {
     place: Option<String>,
+    set_up_hidden: bool,
     unsent: Vec<String>,
 }
 
@@ -1505,6 +1535,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Inbox, now: Insta
             Msg::ListSaid { list, send_id, got } => app.said_sent(&list, &send_id, got, now),
             Msg::ListTold(why) => app.page_told(why, now),
             Msg::SetupTold { list, ask, got } => app.setup_told(&list, &ask, got, now),
+            Msg::Start(came) => app.start_came(came, now),
             Msg::Started {
                 client_ref,
                 text,

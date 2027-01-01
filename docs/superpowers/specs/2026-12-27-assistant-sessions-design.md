@@ -895,6 +895,17 @@ row only says that the machine is offline.
 **Built** (31 December, pictures 4, 4b and 5): [as it is in the terminal](assets/2026-12-30-assistant-setup/built). The words of the levels are
 those of the assistant's own page, and what was found says beside its title what would be put on the list.
 
+**Built** (31 December, pictures 1, 2, 3, 8 and 11): the same folder has them. Different from the pictures, each small:
+
+- The machine is said to be "online", as pooltime doesn't know whether it is always on. The phone isn't mentioned while it reads: nothing is
+  pushed yet when the page is ready.
+- While it reads, three rows instead of four, each with what was really there when it looked. `ctrl+x` asks before it stops.
+- Turning the session list on from `pooltime assistant` isn't there: it says what is needed and where that is described. Nor can an assistant run on the
+  Mac you work at.
+- Where GitHub isn't signed in, that is said before the start, with a way to start all the same.
+- **Proposed:** the folder is trusted only by the yes to a screen that names it, only on that machine and in that profile, and not as the owner's own
+  trust, which would go to all machines. The plugin is added in the background after the start.
+
 ### How much it decides
 
 Ids are for the server; the words are what people see. A level that isn't described is not offered.

@@ -3530,6 +3530,7 @@ mod tests {
             folder: false,
             effort: None,
             read_only: false,
+            prepare: None,
         }
     }
 
@@ -3688,6 +3689,7 @@ mod tests {
             folder: false,
             effort: None,
             read_only: false,
+            prepare: None,
         }
     }
 

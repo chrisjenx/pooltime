@@ -185,9 +185,13 @@ pub(super) async fn all(
 ) -> Result<Json<Value>, ApiError> {
     owner(&state, &headers)?;
     let all = with(&state, |l| l.all()).await?;
-    let one = |(head, about)| {
+    let now = now_ms();
+    let one = |(head, about): (Head, About)| {
         let mut v = json!(head);
         v["about"] = about_shown(&about);
+        if let Some(setup) = setup::in_short(&state, &head, &about, now) {
+            v["setup"] = setup;
+        }
         v
     };
     let lists: Vec<Value> = all.into_iter().map(one).collect();
@@ -399,6 +403,9 @@ pub(super) struct Set {
     title: Option<String>,
     #[serde(default)]
     running: Option<Running>,
+    /// With `off`: only as long as its owner has not approved it.
+    #[serde(default)]
+    unapproved: bool,
     /// The session that is its assistant from now on.
     #[serde(default)]
     assistant: Option<String>,
@@ -472,6 +479,10 @@ async fn set_now(
                 list.about.assistant = Some(s.info.session_id);
             }
             list.about.title = new_title.unwrap_or_else(|| list.about.title.clone());
+            if req.unapproved && list.about.running != Running::SettingUp {
+                let why = "it is no longer being set up: it was approved or turned off meanwhile";
+                return Err(ListError::Bad(why.into()));
+            }
             match req.running {
                 Some(to) => list.turn(to).map_err(ListError::Bad),
                 None => Ok(()),

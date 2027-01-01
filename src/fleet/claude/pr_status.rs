@@ -27,7 +27,8 @@ pub const PER_QUERY: usize = 50;
 const QUERIES_PER_ROUND: usize = 4;
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
 /// Why a call failed that another sign-in may answer.
-const NOT_SIGNED_IN: &str = "gh not signed in";
+pub(super) const NOT_SIGNED_IN: &str = "gh not signed in";
+pub(super) const NO_GH: &str = "gh not installed";
 /// The sign-in works, but not for this project.
 pub(super) const NOT_SEEN: &str = "the project can't be seen on GitHub";
 pub(super) const FAILED: &str = "PR lookup failed";
@@ -217,7 +218,7 @@ impl PrStatus {
 fn pause_after(reason: &str) -> Duration {
     match reason {
         "rate limited" => Duration::from_secs(600),
-        NOT_SIGNED_IN | "gh not installed" => Duration::from_secs(300),
+        NOT_SIGNED_IN | NO_GH => Duration::from_secs(300),
         _ => Duration::from_secs(60),
     }
 }
@@ -295,7 +296,7 @@ fn run_gh(gh: &Path, args: &[&str], signin: Option<&Secret>) -> Result<(String, 
     }
     let mut child = match crate::util::spawn_retrying(&mut cmd) {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("gh not installed".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NO_GH.into()),
         Err(_) => return Err("PR lookup failed".into()),
     };
     // Read both pipes while waiting, so a long answer never blocks the child.

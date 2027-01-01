@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 mod asked;
 mod levels;
 mod scripts;
-mod setup;
-mod shots;
+pub(in crate::fleet::view) mod setup;
+pub(in crate::fleet::view) mod shots;
 
 use super::*;
 use crate::fleet::proto::{MachineInfo, SessionInfo, SessionState, SessionStatus, Snapshot};
