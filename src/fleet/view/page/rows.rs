@@ -30,7 +30,7 @@ pub const SMALL: usize = 20;
 pub const LOW: usize = 30;
 /// Under this many columns there is no room for more than a title.
 pub const NARROW: usize = 60;
-/// At the end of an answer's row, before its age and the way to change it.
+/// At the end of an answer's row, before its age or the way to change it.
 const WAITS: &str = "waits for the assistant";
 const CHANGE: &str = " · enter to change it";
 
@@ -376,7 +376,7 @@ impl<'a> Builder<'a> {
             &r.who
         };
         let goes = format!("goes to {to} · ↑ enter to change it");
-        let most = goes.width().max(WAITS.len() + 5 + CHANGE.len());
+        let most = goes.width().max(WAITS.width() + CHANGE.width());
         let answer = (answer, Style::new());
         self.ended(&spot, ("✓", green()), &r.title, answer, right, most);
     }
@@ -388,11 +388,11 @@ impl<'a> Builder<'a> {
         }
         let since = q.answer.as_ref().map_or(self.at, |a| a.at);
         let mut text = self.rests().unwrap_or_else(|| WAITS.into());
-        if self.at.saturating_sub(since) >= 60_000 {
-            text += &format!(", {}", age(self.at, Some(since)));
-        }
         if here {
+            // In place of the age: that row needs no more room than while the answer was held.
             text += CHANGE;
+        } else if self.at.saturating_sub(since) >= 60_000 {
+            text += &format!(", {}", age(self.at, Some(since)));
         }
         vec![Span::styled(text, grey())]
     }

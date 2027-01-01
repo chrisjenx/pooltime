@@ -50,7 +50,7 @@ fn an_answer_says_that_it_waits_and_leaves_once_it_is_read() {
     p.has("waits for the assistant, 12m\n");
     p.quick(KeyCode::Esc);
     p.quick(KeyCode::Up);
-    p.has("waits for the assistant, 12m · enter to change it");
+    p.has("waits for the assistant · enter to change it");
     assert!(p.says().starts_with("enter to change your answer"));
 
     let read = with(8, json!({"answer": yes(NOW), "taken_at": NOW}));
