@@ -58,7 +58,7 @@ fn parts(out: &str) -> Option<(u16, Option<&str>, &str)> {
 }
 
 /// `path` of the API (`repos/acme/app/pulls/7`), as `keep` cut it down to what is needed: that is
-/// what is remembered. Or why it can't be told. Blocking; `signin` as for [`ask_gh`].
+/// what is remembered, so every read of a path needs the same `keep`. Or why it can't be told. Blocking; `signin` as for [`ask_gh`].
 pub(crate) fn get(
     gh: &Path,
     path: &str,
@@ -195,7 +195,7 @@ pub(crate) fn head(
         // The sign-in may see pull requests, but not the code.
         Err(why) if why == REFUSED || why == NOT_SEEN => {
             let path = format!("repos/{project}/pulls/{n}");
-            get(gh, &path, signin, |v| v["head"]["sha"].clone())
+            get(gh, &path, signin, pull).map(|p| p["head"].clone())
         }
         said => said,
     }?;
@@ -316,12 +316,23 @@ pub(crate) mod tests {
             );
             assert_eq!(calls(dir.path()), ["api -i repos/acme/app/issues/7"]);
         }
-        let dir = tempfile::tempdir().unwrap();
-        let pulls_only = r#"case "$*" in */pulls/*) ;; *) printf 'HTTP/2.0 403 Forbidden\n\n{}'; exit 1;; esac
-            printf 'HTTP/2.0 200 OK\n\n{"number":7,"state":"open","title":"T","head":{"sha":"c0"}}'"#;
-        let gh = fake_gh(dir.path(), pulls_only);
-        assert_eq!(state(&gh, "acme/app", 7, None).unwrap()["state"], "open");
-        assert_eq!(head(&gh, "acme/app", 7, None).unwrap(), "c0");
+        // Refused as an issue and as a ref. What is remembered of the third way serves both.
+        let pulls_only = r#"case "$*" in */pulls/7) ;; */pulls/7*t1*) printf 'HTTP/2.0 304 Not Modified\n\n'; exit 1;;
+            *) printf 'HTTP/2.0 403 Forbidden\n\n{}'; exit 1;; esac
+            printf 'HTTP/2.0 200 OK\nEtag: "t1"\n\n{"number":7,"state":"open","title":"T","head":{"sha":"c0"}}'"#;
+        for state_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = fake_gh(dir.path(), pulls_only);
+            for i in 0..4 {
+                if (i % 2 == 0) == state_first {
+                    assert_eq!(state(&gh, "acme/app", 7, None).unwrap()["state"], "open");
+                } else {
+                    assert_eq!(head(&gh, "acme/app", 7, None).unwrap(), "c0");
+                }
+            }
+            let last = calls(dir.path()).pop().unwrap();
+            assert!(last.contains("If-None-Match"), "{last}");
+        }
     }
 
     #[test]
