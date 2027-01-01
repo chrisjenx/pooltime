@@ -501,8 +501,11 @@ impl Client {
             .bearer_auth(cred)
             .timeout(Duration::from_secs(10))
             .send()
-            .await
-            .with_context(|| format!("calling pooltime at {}", self.label()))?;
+            .await;
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => return Err(self.unanswered(e).await),
+        };
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED
             || resp.status() == reqwest::StatusCode::FORBIDDEN
         {
@@ -590,8 +593,11 @@ impl Client {
             .bearer_auth(self.credential()?)
             .header(VERSION_HEADER, PROTOCOL_VERSION.to_string())
             .send()
-            .await
-            .with_context(|| format!("calling pooltime at {}", self.base()))?;
+            .await;
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => return Err(self.unanswered(e).await),
+        };
         let status = resp.status();
         let bytes = resp
             .bytes()
@@ -632,10 +638,10 @@ impl Client {
                 .header(http::header::CONTENT_TYPE, "application/json")
                 .body(b.to_string());
         }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("calling pooltime at {}", self.base()))?;
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => return Err(self.unanswered(e).await),
+        };
         let status = resp.status();
         let bytes = resp
             .bytes()
@@ -656,6 +662,23 @@ impl Client {
 }
 
 impl Client {
+    /// What a request that got no answer says. A remote pool whose name doesn't resolve here
+    /// names the setting and the cause. Its key is never sent to another address instead, not
+    /// even the fleet agent's direct one to the same machine: that path's certificate check is
+    /// the fleet server's, which takes no remote admin key, and the pool's own port (plain HTTP)
+    /// has nothing to check.
+    async fn unanswered(&self, e: crate::fleet::route::Error) -> anyhow::Error {
+        let unknown = match self.remote_url() {
+            Some(url) if e.is_connect() => unresolved(url).await,
+            _ => None,
+        };
+        let err = anyhow::Error::new(e).context(format!("calling pooltime at {}", self.base()));
+        match unknown {
+            Some(said) => err.context(said),
+            None => err,
+        }
+    }
+
     /// A 401 on a call that sent this machine's credential: say how to fix it (never the raw
     /// "management key required").
     fn refused(&self, status: reqwest::StatusCode) -> anyhow::Result<()> {
@@ -664,6 +687,34 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// What to say when the host of the remote pool's `url` is a name that doesn't resolve now.
+async fn unresolved(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    let host = u.host_str()?.trim_matches(['[', ']']);
+    let port = u.port_or_known_default()?;
+    let found = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host, port)),
+    );
+    // No answer in time says nothing about the name.
+    found.await.ok()?.err()?;
+    // A certificate names a host, so an https pool can't be set by an address instead. An address
+    // that another machine gets later would be sent the key.
+    let instead = match u.scheme() {
+        "http" => format!(
+            ", or run `pooltime pool use-remote http://<address>:{port} --ssh <address>` with its \
+             tailnet address or one that stays the same"
+        ),
+        _ => String::new(),
+    };
+    Some(format!(
+        "the name {host} can't be resolved on this computer. It is the pool's address in the \
+         remote pool setting (`url` in {}), and the DNS in use now doesn't know it (a VPN's may \
+         answer first). Have that DNS know the name{instead}",
+        crate::remote_admin::CLIENT_FILE,
+    ))
 }
 
 /// What a refusal says: the pool's `{"error": {"message": …}}` or the fleet server's
@@ -766,6 +817,17 @@ mod tests {
             "junk",
         ] {
             assert!(!on_this_machine(url, own), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_unknown_name_is_blamed_and_only_http_is_offered_an_address() {
+        let said = unresolved("http://pool-name.invalid:3460").await.unwrap();
+        assert!(said.contains("use-remote http://<address>:3460"), "{said}");
+        let said = unresolved("https://pool-name.invalid").await.unwrap();
+        assert!(!said.contains("use-remote"), "{said}");
+        for url in ["http://127.0.0.1:1", "http://[::1]:1"] {
+            assert_eq!(unresolved(url).await, None, "{url}");
         }
     }
 

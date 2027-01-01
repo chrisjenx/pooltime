@@ -301,10 +301,15 @@ fun UpdateBar(p: UpdateProblem, onDismiss: () -> Unit, modifier: Modifier = Modi
 
 /** A bar over a list, in [color], with one button: beside the text, or under it where a large font leaves few words to a line. */
 @Composable
-fun ActionBar(color: Color, modifier: Modifier = Modifier, action: String, onAction: () -> Unit, text: @Composable () -> Unit) {
+fun ActionBar(color: Color, modifier: Modifier = Modifier, action: String, onAction: () -> Unit, text: @Composable () -> Unit) =
+    ActionBar(color, modifier, actions = { TextButton(onClick = onAction) { Text(action, maxLines = 1) } }, text = text)
+
+/** The same with [actions] of its own, and its words in [content]. */
+@Composable
+fun ActionBar(color: Color, modifier: Modifier = Modifier, content: Color = color, actions: @Composable () -> Unit, text: @Composable () -> Unit) {
     val said = @Composable { m: Modifier -> Column(m) { text() } }
-    val dismiss = @Composable { m: Modifier -> TextButton(onClick = onAction, m) { Text(action, maxLines = 1) } }
-    Surface(color = color.copy(alpha = 0.12f), contentColor = color, modifier = modifier.fillMaxWidth()) {
+    val dismiss = @Composable { m: Modifier -> Row(m, verticalAlignment = Alignment.CenterVertically) { actions() } }
+    Surface(color = color.copy(alpha = 0.12f), contentColor = content, modifier = modifier.fillMaxWidth()) {
         BoxWithConstraints(Modifier.padding(start = Spacing.edge, end = Spacing.xs).padding(vertical = Spacing.xs)) {
             if (maxWidth / LocalDensity.current.fontScale < 260.dp) {
                 Column {

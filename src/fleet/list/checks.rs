@@ -473,12 +473,23 @@ impl Whole {
         r.waiting.insert(stage.into(), waits);
     }
 
-    /// The owner takes a script back: it runs no more. A stage that names it waits until the stages
-    /// change or they approve one of that name.
-    pub fn end_check(&mut self, name: &str) -> Result<(), String> {
-        let gone = self.about.checks.remove(name);
-        gone.map(|_| ())
-            .ok_or_else(|| format!("no script {name:?} is approved"))
+    /// The owner takes a script back: it runs no more, and for its step a session's word is enough again.
+    pub fn end_check(&mut self, name: &str, now: u64) -> Result<(), String> {
+        if !self.about.checks.contains_key(name) {
+            return Err(format!("no script {name:?} is approved"));
+        }
+        let mut stages = self.about.stages.clone();
+        // With it those from before each script was for one stage, which hold no longer: nothing keeps
+        // it running.
+        for s in &mut stages {
+            let old = |c: &str| self.is_a_check(&s.name, c).is_err();
+            if s.check.as_deref().is_some_and(|c| c == name || old(c)) {
+                s.check = None;
+            }
+        }
+        self.set_stages(stages)?;
+        self.settle_stale(now);
+        Ok(())
     }
 }
 
@@ -641,23 +652,24 @@ mod tests {
 
     const SCRIPT: &str = "#!/bin/sh\necho passed";
 
-    /// A list whose stages are building, merged, `your word` and live, which goes by the script `site`
+    /// A list whose stages are building, merged, `your word` and live, which goes by a script
     /// that the owner said yes to.
     fn list() -> Whole {
         let mut l = Whole::default();
         l.about.running = super::super::Running::On;
-        let p =
-            json!({"why": "x", "check": {"name": "site", "does": "Is it live?", "script": SCRIPT}});
-        l.propose(serde_json::from_value(p).unwrap(), 1).unwrap();
-        assert!(l.approved("site").is_err(), "only proposed");
-        l.answer_change(1, Said::Yes, None, "desk", 2).unwrap();
         let stages = json!([
             {"name": "building", "group": "moving"},
             {"name": "merged", "group": "moving", "check": "pr-merged"},
             {"name": "your word", "group": "yours"},
-            {"name": "live", "group": "done", "check": "site"},
+            {"name": "live", "group": "done"},
         ]);
         l.about.stages = serde_json::from_value(stages).unwrap();
+        let p =
+            json!({"why": "x", "check": {"step": "live", "does": "Is it live?", "script": SCRIPT}});
+        l.propose(serde_json::from_value(p).unwrap(), 1).unwrap();
+        assert!(l.approved("live").is_err(), "only proposed");
+        l.answer_change(1, Said::Yes, None, "desk", 2).unwrap();
+        assert_eq!(l.about.stages[3].check.as_deref(), Some("live"));
         let r = json!({"title": "Paint", "words": "paint it", "asked_at": 1, "begun_at": 1,
             "links": [link("pull", 7)]});
         l.requests.insert(1, serde_json::from_value(r).unwrap());
@@ -692,7 +704,7 @@ mod tests {
             assert!(why.contains(bad), "{why}");
         }
         l.ran(&run, Says::NotYet("v1 is\nlive".into()), "acme/shop", NOW);
-        assert_eq!(l.requests[&1].waiting["live"].why, "site: v1 is live");
+        assert_eq!(l.requests[&1].waiting["live"].why, "live: v1 is live");
         assert_eq!(at(&l), Some("live"));
         l.ran(
             &run,
@@ -711,14 +723,14 @@ mod tests {
         let p = &l.requests[&1].passed["live"];
         assert_eq!(
             (p.by, p.proof.as_str()),
-            (By::Check, "site on #7: v2 is live")
+            (By::Check, "live on #7: v2 is live")
         );
         assert!(l.requests[&1].waiting.is_empty() && l.runs().is_empty());
         // One that nobody began has nothing to look at.
         let mut l = list();
         l.about.stages = serde_json::from_value(json!([
             {"name": "asked", "group": "waiting"},
-            {"name": "live", "group": "done", "check": "site"},
+            {"name": "live", "group": "done", "check": "live"},
         ]))
         .unwrap();
         assert_eq!(l.runs().len(), 1);
@@ -734,24 +746,27 @@ mod tests {
         let runs = |l: &Whole| l.runs().remove(0).2;
         let was = runs(&l).unwrap();
         let mut other = l.clone();
-        other.about.checks.get_mut("site").unwrap().script += "\n";
+        other.about.checks.get_mut("live").unwrap().script += "\n";
         assert!(runs(&other).unwrap_err().contains("not as it was approved"));
         // Changed together with its digest: it is still not what they said yes to.
-        let c = other.about.checks.get_mut("site").unwrap();
+        let c = other.about.checks.get_mut("live").unwrap();
         c.digest = crate::release::sha256_hex(c.script.as_bytes());
         assert!(runs(&other).unwrap_err().contains("not as it was approved"));
         // Another one of that name only waits for them. After their yes the old one's answer is none.
         let new = "#!/bin/sh\necho 'passed: yes'";
-        let p = json!({"why": "x", "check": {"name": "site", "does": "x", "script": new}});
+        let p = json!({"why": "x", "check": {"step": "live", "does": "x", "script": new}});
         l.propose(serde_json::from_value(p).unwrap(), 3).unwrap();
         assert_eq!(runs(&l), Ok(was.clone()));
         l.answer_change(2, Said::Yes, None, "desk", 4).unwrap();
         assert_eq!(runs(&l).unwrap().script, new);
         l.ran(&was, Says::Passed("x".into()), "acme/shop", NOW);
         assert_eq!(at(&l), Some("live"));
-        l.end_check("site").unwrap();
-        assert!(runs(&l).unwrap_err().contains("is approved"));
-        assert!(l.end_check("site").is_err());
+        l.end_check("live", 5).unwrap();
+        assert!(l.runs().is_empty() && l.about.checks.is_empty());
+        assert_eq!(l.about.stages[0].check, None, "a session's word is enough");
+        l.pass("R1", "live", "seen by a session", NOW).unwrap();
+        assert_eq!(at(&l), None);
+        assert!(l.end_check("live", 5).is_err());
     }
 
     /// An answer is for what was asked: not once the request changed, closed, or the stages did.
@@ -780,7 +795,7 @@ mod tests {
         l.about.stages.retain(|s| s.name == "live");
         let run = l.runs().remove(0).2.unwrap();
         l.ran(&run, Says::Passed("a\n\u{202e}b".into()), "acme/shop", NOW);
-        assert_eq!(l.requests[&1].passed["live"].proof, "site on #7: a b");
+        assert_eq!(l.requests[&1].passed["live"].proof, "live on #7: a b");
         let set = |v: Value| serde_json::from_value(v).unwrap();
         l.set("R1", set(json!({"line": "on its way"})), None, NOW)
             .unwrap();
@@ -802,12 +817,12 @@ mod tests {
         assert_eq!(other.runs().len(), 1);
         // Also once the owner took the script back.
         let mut ended = l.clone();
-        ended.end_check("site").unwrap();
+        ended.end_check("live", 5).unwrap();
         assert_eq!(at(&ended), None);
         let links = json!({"links": [link("pull", 8)]});
         ended.set("R1", set(links), None, NOW).unwrap();
         assert_eq!(at(&ended), Some("live"));
-        let p = json!({"why": "x", "check": {"name": "site", "does": "x", "script": "#!/bin/sh"}});
+        let p = json!({"why": "x", "check": {"step": "live", "does": "x", "script": "#!/bin/sh"}});
         l.propose(serde_json::from_value(p).unwrap(), 3).unwrap();
         assert_eq!(at(&l), None);
         l.answer_change(2, Said::Yes, None, "desk", 4).unwrap();

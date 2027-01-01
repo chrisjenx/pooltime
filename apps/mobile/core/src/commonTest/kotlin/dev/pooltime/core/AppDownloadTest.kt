@@ -37,11 +37,11 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-private val MINE = AppPackage("dev.pooltime.app", "pooltime", "1.86.0 (a11ce55)", 1_086_000, setOf("key"))
-private val NEXT = MINE.copy(version = "1.87.0 (b24ce4b)", code = 1_087_000)
+internal val MINE = AppPackage("dev.pooltime.app", "pooltime", "1.86.0 (a11ce55)", 1_086_000, setOf("key"))
+internal val NEXT = MINE.copy(version = "1.87.0 (b24ce4b)", code = 1_087_000)
 
 /** Downloads in memory; [says] is what the package manager reads in a file. */
-private class FakePackages(var says: AppPackage? = NEXT) : AppPackages {
+internal class FakePackages(var says: AppPackage? = NEXT) : AppPackages {
     val files = LinkedHashMap<String, ByteArray>()
     var full = false
     private var seq = 0
@@ -115,6 +115,14 @@ class AppDownloadTest {
         )
         for ((apk, verdict) in cases) assertEquals(verdict, judge(apk, MINE), "$apk")
         assertEquals(ApkVerdict.OtherKey(NEXT), judge(NEXT, MINE.copy(signers = emptySet())))
+        // A newer key that the installed one's handed over to, and never one that only says so of another.
+        val moved = NEXT.copy(signers = setOf("new"), past = setOf("key", "new"))
+        assertEquals(ApkVerdict.Update(moved), judge(moved, MINE))
+        assertIs<ApkVerdict.OtherKey>(judge(moved.copy(past = setOf("other", "new")), MINE))
+        assertIs<ApkVerdict.OtherKey>(judge(moved.copy(signers = emptySet()), MINE))
+        assertIs<ApkVerdict.OtherKey>(judge(moved, MINE.copy(signers = setOf("key", "second"))))
+        // Never back to the old key.
+        assertIs<ApkVerdict.OtherKey>(judge(NEXT, MINE.copy(signers = setOf("new"), past = setOf("key", "new"))))
         assertEquals(ApkVerdict.Same(MINE), judge(MINE, MINE, same = true))
         assertTrue(isApk("/a/App.APK"))
         assertFalse(isApk("/a/apk"))

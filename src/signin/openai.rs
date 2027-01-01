@@ -911,6 +911,12 @@ mod tests {
 
     #[tokio::test]
     async fn new_signin_supersedes_the_pending_one_and_frees_its_port() {
+        // B finds the port taken while a child that another test starts has a copy of A's listener.
+        if !crate::test_support::alone(
+            "signin::openai::tests::new_signin_supersedes_the_pending_one_and_frees_its_port",
+        ) {
+            return;
+        }
         let mut fx = fx(baseline(ACCT), ACCT).await;
         // This test's own port: one from the system's range could go to another test in the
         // moment it is free.

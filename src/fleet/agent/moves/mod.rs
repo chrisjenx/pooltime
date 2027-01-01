@@ -83,6 +83,10 @@ pub struct Moves {
     dir: PathBuf,
     updates: Arc<Shared>,
     held: Mutex<BTreeMap<String, Held>>,
+    /// Held from a record's change in memory to its write, so that the disk gets them in the same
+    /// order: a move's driver and the server's command for it both keep its record. Taken before
+    /// `held`.
+    writing: Mutex<()>,
 }
 
 impl Moves {
@@ -94,6 +98,7 @@ impl Moves {
             dir: state_dir.join(DIR),
             updates,
             held: Mutex::new(BTreeMap::new()),
+            writing: Mutex::new(()),
         };
         {
             let mut held = moves.lock();
@@ -115,11 +120,11 @@ impl Moves {
         if !record::valid_id(&m.id) {
             anyhow::bail!("not a move id");
         }
-        {
-            let mut held = self.lock();
-            self.apply(&mut held, m.clone());
-        }
-        let saved = record::save(&self.dir, m);
+        let saved = {
+            let _writing = self.writing.lock().unwrap_or_else(|p| p.into_inner());
+            self.apply(&mut self.lock(), m.clone());
+            record::save(&self.dir, m)
+        };
         self.prune(KEEP_FINISHED, SystemTime::now());
         saved
     }
@@ -1041,6 +1046,31 @@ mod tests {
         assert_eq!(moves.moving(sid), None);
         assert!(updates.busy(true).is_none());
         assert_eq!(moves.progress()[0].step, MoveStep::Done);
+    }
+
+    /// The driver that says the session runs and the server's word that the move is over come at the
+    /// same time: after a restart the agent must not find the older of them.
+    #[test]
+    fn the_disk_keeps_the_record_that_memory_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let moves = Moves::load(dir.path(), Arc::default());
+        for n in 0..100 {
+            let id = format!("m-order{n}");
+            let both = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                for step in [MoveStep::Running, MoveStep::Done] {
+                    let (moves, both, id) = (&moves, &both, &id);
+                    s.spawn(move || {
+                        both.wait();
+                        let rec = source(id, &format!("moves-test-order{n}"), step);
+                        moves.put(&rec).unwrap();
+                    });
+                }
+            });
+            let kept = moves.get(&id).unwrap().step;
+            assert_eq!(record::load(&moves.dir, &id).unwrap().step, kept, "{id}");
+            lock::clear_moving(&format!("moves-test-order{n}"));
+        }
     }
 
     #[test]

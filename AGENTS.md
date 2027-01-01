@@ -47,8 +47,8 @@ against bro (needs `bun`; not part of CI). Without that copy, say in the PR that
 cargo run -p harness -- --bro <bro-cli checkout> --scenarios all
 ```
 
-CI (`.github/workflows/ci.yml`) runs fmt, clippy, test and the docs check on Linux (arm64 and
-x86_64). macOS runs the docs check and the tests, for a pull request only some of them (next
+CI (`.github/workflows/ci.yml`) runs fmt and clippy on one Linux machine, and the tests and the docs check on Linux
+arm64 and x86_64, compiled once for each and run in two parts (`.github/workflows/tests.yml`). macOS runs the docs check and the tests, for a pull request only some of them (next
 section). `all checks` is the last job of a pull request and green only when every other job of that
 workflow did its part.
 
@@ -88,7 +88,7 @@ where it touches sign-ins, permissions or starting sessions. (A release pull req
 - **Start all reviews at once, beside CI, as soon as the finished work is pushed**: the code, security where needed,
   and the pictures ("UI changes", step 4), each by an agent of its own.
 - **Wait for all of them, then push all fixes together** and mark the pull request ready (at once if there is nothing
-  to fix). Each push starts CI anew, over 20 minutes for code.
+  to fix). Each push starts CI anew.
 - **Every push of fixes gets a second look, at only what changed since the last one**, beside the new CI run; for
   security too where the fixes touch that. Now push again only for what must not be merged as it is: a bug, a
   security or privacy problem, something untrue. The rest goes into an issue and holds nothing up.
@@ -223,8 +223,8 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
     unit tests), never from a `bind("127.0.0.1:0")` that is closed: another test gets that one.
   - Wait for what happens, not for a time: a child that waits for a file the test writes, a poll
     until the state is there. Never assert that something took less than so many seconds.
-  - A test that needs a pipe to be seen closing runs in a process of its own
-    (`crate::test_support::alone`): on macOS another test's child can hold a copy of its end.
+  - A test that needs a pipe to be seen closing, or a port it closed to be free at once, runs in a
+    process of its own (`crate::test_support::alone`): another test's child can hold a copy of it.
   - No short marker (`xyz`, `r1`) in "does not contain" checks on text with random names or ids.
   - Many cases that mostly wait run at once.
 - Never modify the developer's real Claude Code profiles (`~/.claude`, `~/.claude.json`,

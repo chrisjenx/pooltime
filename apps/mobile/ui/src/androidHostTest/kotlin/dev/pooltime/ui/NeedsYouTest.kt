@@ -156,8 +156,7 @@ class NeedsYouTest {
     /** The core module is one object for every test: its instances go with the app that made them. */
     @After
     fun tearDown() {
-        koin.close()
-        AppForeground.set(false)
+        rule.endApp(koin)
     }
 
     /** The 5 seconds in which a dismissal can be taken back never run out: a slow machine took longer to get to Undo. */
