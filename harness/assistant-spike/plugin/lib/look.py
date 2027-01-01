@@ -188,9 +188,9 @@ def page(store, q, new):
             shown_as.append({"path": os.path.join(folder, name), "caption": item.get("caption") or "", "said": item.get("said") or ""})
             shown = f"<video controls src={name}></video>" if name.endswith(".mp4") else f"<img src={name}>" if not name.endswith((".pdf", ".html")) else "Open the page" if name.endswith(".html") else "Open the document"
             figure.append(f"<a href={name}>{shown}</a>{caption}")
-            for gone in lacking[item["machine"], item["path"]]:
-                missing.append(f"{item['path']}: the owner can't see {gone} in it. Give the pictures themselves with --show.")
-                figure.append(f"<div class=dim>Not in the page: {e(gone)}</div>")
+            for part in lacking[item["machine"], item["path"]]:
+                missing.append(f"{item['path']}: the owner can't see {part} in it. Give the pictures themselves with --show.")
+                figure.append(f"<div class=dim>Not in the page: {e(part)}</div>")
         shown_by = [x for x in (item.get("session") if item.get("session") != q["who"] else "", day(item.get("at"))) if x]
         if shown_by:
             figure.append(f"<div class=dim>{e(', '.join(shown_by))}</div>")
@@ -262,7 +262,7 @@ def attach(store, qid, items=(), links=(), says="", context="", more=None):
             made, missing = page(store, q, new)
             with store.lock():  # the page and what is noted of it change together
                 asked, now_there = one(store, qid)
-                if mark(now_there) == mark(q):
+                if mark(now_there) == mark(q) and now_there.get("command") == q.get("command"):
                     now_there.update(page=made, tries=0)
                     shutil.rmtree(folder, ignore_errors=True)
                     if made:

@@ -262,8 +262,11 @@ def main():
     elif command == "show-with":
         from look import attach
         command = to_run(store, named)
+        if named.get("on") and not command:
+            raise Refused(f"--on goes with --command: a FILE, or {plain[0]} itself if it has one already.")
         more = {**({"kind": named["kind"].lower()} if named.get("kind") else {}), **({"command": command} if command else {})}
-        print("\n".join(attach(store, plain[0], file() if len(plain) > 1 else [], links=named.get("links", "").split(","), says=named.get("says"), context=named.get("context"), more=more)) or "The owner sees it with the question.")
+        made = attach(store, plain[0], file() if len(plain) > 1 else [], links=named.get("links", "").split(","), says=named.get("says"), context=named.get("context"), more=more)
+        print("\n".join([*([f"Stored: its {' and its '.join(more)}."] if more else []), *made]) or "The owner sees it with the question.")
     elif command == "said":
         from look import one
         from store import belonging, said_with

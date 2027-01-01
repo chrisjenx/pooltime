@@ -328,7 +328,7 @@ class Said(unittest.TestCase):
         q, page = self.q(), self.page()
         self.assertEqual((q.get("command"), q.get("kind"), q["gave"]["links"], q["gave"]["says"]), ({"text": "make sign", "on": "the mini"}, "setup", ["https://github.com/o/shop/issues/7"], "none"))
         self.assertEqual(([x["path"] for x in q["page"]["items"]], q["page"]["pictures"]), ([shelf], 1))
-        self.assertEqual(len(out.splitlines()), 1, out)
+        self.assertEqual((len(out.splitlines()), out.splitlines()[0]), (2, "Stored: its kind and its command."))
         for words in ("Left out", "a.png, b.png, lamp.png, outside.png", "stored"):
             self.assertIn(words, out)
         self.assertIn("make sign", page)
@@ -350,6 +350,28 @@ class Said(unittest.TestCase):
             self.assertNotIn("PRIVATE", self.page())
         with mock.patch.object(look, "run_on", return_value=None):  # away for now only: said, as before
             self.assertIn("doesn't answer", " ".join(look.attach(self.s, "Q1")))
+        refused = subprocess.run([os.path.join(HERE, "..", "plugin", "bin", "asks"), "show-with", "Q1", "--on", "the laptop"], env={**os.environ, "ASKS_DIR": self.tmp.name}, capture_output=True, text=True)
+        self.assertIn("--on goes with --command", refused.stderr)
+
+    def test_a_page_with_a_part_that_cant_be_shown_has_no_lost_pictures(self):
+        mock_up = self.file("mock.html", b"<p>New<img src=nowhere.png>")
+        self.look(owner("go"), says(f"The [mock]({mock_up})."), *works(), asks("Which look should the shop get?"))
+        self.assertIn("Not in the page: nowhere.png", self.page())
+        self.assertNotIn("any more", self.page())
+
+    def test_a_command_that_comes_while_a_page_is_made_is_on_it(self):
+        self.look(owner("go"), says(ANSWERS), asks())
+        real, command = look.page, {"text": "make sign", "on": "the mini"}
+
+        def slow(store, q, new):
+            made = real(store, q, new)
+            if not q.get("command"):
+                with mock.patch.object(look, "page", real):
+                    look.attach(store, "Q1", more={"command": command})
+            return made
+        with mock.patch.object(look, "page", slow):
+            look.attach(self.s, "Q1")
+        self.assertIn("make sign", self.page())
 
     def test_the_assistant_hears_that_pictures_were_left_out(self):
         self.look(owner("go"), says(f"The [oven]({self.file('oven.png')})."), asks("As in my message above: " + ASK_PRICES), )
