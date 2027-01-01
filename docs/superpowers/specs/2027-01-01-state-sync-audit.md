@@ -20,6 +20,9 @@ So no rebuild. The audit proposed five steps; the owner chose something smaller 
 
 - The app's own code (list, conversation, outbox, prompts, notifications) ran against a real fleet
   server over a connection that could be cut or hang. Machines and sessions were made up.
+- The made-up machines are quicker than real ones: they report every second (really on a change or every
+  10 s) and count as offline after 2 s (really 15 s). That can hide faults that need longer, and a rate
+  such as "7 of 54 tries" is one of the test, not of daily use.
 - The code of the server, the agent, the terminal view and its pages was read for state, but not every
   file (most of the code for moves wasn't). What comes from reading alone is marked so.
 - **Not tested:** the real agent with a real Claude Code, iOS, the app's screens, the browser pages.
@@ -65,7 +68,7 @@ no time. Nobody can say which of two is newer, nor how old one is.
 
 | # | What the user sees | Proven? | How likely | State |
 |---|---|---|---|---|
-| 1 | After an update of the pool the list stands still, then all machines are "offline", for up to 10 minutes | Proven | At any update while a model request runs; there were 40 releases in 11 days | #916, fixed by #921 |
+| 1 | After an update of the pool the list stands still, then all machines are "offline", for up to 10 minutes | Proven | At any update while a model request runs; there were 46 releases in 11 days | #916, fixed by #921 |
 | 2 | An open conversation freezes when its session moves; new questions don't show | Proven | At each move of an open session | #917, fix in #922 |
 | 3 | A message kept while a machine was away answers a question the user never saw | Proven, by chance (7 of 54 tries) | After 15 s or more without that machine, if it asked meanwhile | #923, fix in #930 |
 | 4 | A message is held for a question that is over | Proven for the app and server; the cause in the agent was found by the session that fixes it | Happened on 1 January | Being fixed |
@@ -76,7 +79,7 @@ no time. Nobody can say which of two is newer, nor how old one is.
 | 9 | After a server restart, machines stay offline for up to about 10 s | Reading | Each restart | Not filed: see step 2 |
 | 10 | An answered question comes back for 1 or 2 seconds | Reading | Often, and short | Not filed: see step 5 |
 | 11 | A machine shows as online while what it says is old | Reading | Rare: when listing its sessions fails | Not filed: see step 2 |
-| 12 | The view takes a dead connection for a live one | Reading | After sleep or a change of network | Not filed: see step 2 |
+| 12 | The view doesn't notice a server that is connected and says nothing | Reading | Rare: a connection that is really dead ends within about a minute | Not filed: see step 2 |
 | 13 | A start that timed out is offered again, which can give two sessions | Reading | Low | Not filed: see step 4 |
 | 14 | A script's "needs you" goes after about an hour while the script still waits | Reading | Low | Near #900 |
 
@@ -95,17 +98,19 @@ and prompts open, are answered here or elsewhere, sessions stop, move and get a 
 silent, results are lost, the server restarts, the phone's connection is cut, down or hangs, and the
 phone sleeps and returns. Then everything must be the same within 75 seconds.
 
-**Result: 52 of 60 sequences end right, 8 don't** (seeds 11, 14, 16, 28, 42, 46, 49 and 56), with moves
-of the open session left out, as finding 2 would hide the rest.
+**Result: 53 of 60 sequences end right, 7 don't** (seeds 11, 14, 16, 42, 46, 49 and 56), with moves of
+the open session left out, as finding 2 would hide the rest.
 
 - 11, 16, 49, 56: finding 5, each after a restart of the server and not only during a move.
-- 28, 42, 46: words went into a dialog of several questions. 42 and 46 came within 4 seconds of another
-  message: finding 6 has that effect too, and a scenario of its own proves it. 28 wasn't followed up.
+- 42, 46: words went into a dialog of several questions, within 4 seconds of another message. Finding 6
+  has that effect too, and a scenario of its own proves it.
 - 14: words that were held for one question were let go when it was over, and met the next one, which
   opened in the same moment. Only step 3 settles that: a message has to say that it is no answer.
 
 **With the fixes for 1, 2 and 3 together** (#921, #922 and #930), the scenarios for 2 and 3 pass. Of 34
-sequences, which include the 8 above, the same 8 fail and no other. The list after an update (1) is
+sequences, which include the 7 above, those 7 fail and seed 28. That run was made before a last
+correction to the made-up sessions (a plan takes no plain words); without the fixes, seed 28 failed
+before that correction and passed after it. Why wasn't looked into. The list after an update (1) is
 tested with a real pool and a plain client, not with the app.
 
 Earlier runs had more failures. Those came from mistakes in the made-up sessions, which were corrected.
@@ -157,7 +162,7 @@ checks of pull requests for now.
 |---|---|---|---|
 | Contract between app, server and agent | None written down; each fix adds a rule | Four short rules, one for each of steps 2 to 5 | The order and content of every event, for ever |
 | How a test holds all sides to it | Each side tests itself, as now | The random sequences: the app's real code and the real server, later the real agent | A replay test for each side, and for each pair of versions |
-| Cost | Small each time; about half of the fixes were for a fact fixed before | 8 to 10 pull requests | All of agent, server, app and view, and both ways at once while older apps are in use |
+| Cost | Small each time; about half of the fixes were for a fact fixed before | 11 or 12 pull requests | All of agent, server, app and view, and both ways at once while older apps are in use |
 | Risk | The same faults go on | Low: each step only adds fields, and can be taken back | High: a lost event is wrong for good, where a whole list repairs itself |
 | Would have saved | – | 20 of 47 | By estimate the same 20: the other 27 aren't about how the list travels |
 
@@ -214,9 +219,10 @@ least for its size, and needs 2.
 
 ### How the list knows that it is old
 
-Today it doesn't. The app gives a silent connection up after 45 seconds, the view never does, and
-both show an old machine's sessions as true. A server that is no longer in charge even goes on
-sending signs of life, so silence alone is not enough.
+Today it doesn't. The app gives a silent connection up after 45 seconds. The view only
+notices one that is dead, not one that is merely silent. Both show an old machine's sessions as true.
+Until #921, a server that was no longer in charge even went on sending signs of life, so silence alone
+is not enough.
 
 With step 2 there are two numbers, both from what already runs:
 

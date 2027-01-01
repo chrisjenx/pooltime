@@ -570,6 +570,10 @@ impl World {
                 return CommandResult::err(MOVED_ON);
             }
             (Some(""), Some(_)) => return CommandResult::err(MOVED_ON),
+            // A plan takes no words that don't name it.
+            (None, Some(_)) if matches!(s.at, At::Plan { .. }) => {
+                return CommandResult::err(AT_PROMPT);
+            }
             (_, Some((id, n))) => {
                 given.dialog = Some(id);
                 let said = match n {
