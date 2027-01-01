@@ -64,11 +64,9 @@ ls -d ~/.claude*
 A sign-in waits up to 5 minutes for the human, which outlives most tool-call timeouts. Preferred:
 ask the user to run the command in their own terminal (in Claude Code, typing it with the `!`
 prefix runs it in the session, e.g. `! pooltime accounts login personal`), wait for them to say it
-finished, then verify:
-
-```sh
-pooltime accounts list
-```
+finished. `pooltime accounts login` works before the service is installed; `list`, `add`, `relogin`,
+`set`, `recheck` and `remove` need the pool running, so check with `pooltime accounts list` after
+step 5.
 
 If you must run a sign-in command yourself (including `pooltime setup --account ...`), use a tool
 timeout of at least 330 seconds or run it in the background, and relay the printed sign-in URL to
@@ -91,7 +89,7 @@ line from an interactive terminal, so the user must run it in their own terminal
 pooltime accounts login personal --mode paste
 ```
 
-ChatGPT / Codex account:
+ChatGPT / Codex account (after step 5: `accounts add` needs the pool running):
 
 ```sh
 pooltime accounts add codex-1 --provider openai --login
