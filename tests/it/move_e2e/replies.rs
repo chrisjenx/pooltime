@@ -86,7 +86,7 @@ fn wait_for(file: &Path) {
 }
 
 /// Everything the user's messages of a request hold as text (no tool results).
-fn user_text(body: &Value) -> String {
+pub(super) fn user_text(body: &Value) -> String {
     let messages = body["messages"].as_array().into_iter().flatten();
     let texts = messages
         .filter(|m| m["role"] == "user")
@@ -101,7 +101,7 @@ fn user_text(body: &Value) -> String {
     texts.collect::<Vec<_>>().join("\n")
 }
 
-fn has_tool(body: &Value, name: &str) -> bool {
+pub(super) fn has_tool(body: &Value, name: &str) -> bool {
     let tools = body["tools"].as_array();
     tools.is_some_and(|t| t.iter().any(|t| t["name"] == name))
 }

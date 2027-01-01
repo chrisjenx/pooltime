@@ -49,7 +49,7 @@ pub const MOVE_WAIT: Duration = Duration::from_secs(240);
 pub const SESSION_WAIT: Duration = Duration::from_secs(90);
 
 /// What the wind-down message starts with (`moves::source::WIND_DOWN`).
-const WIND_DOWN_START: &str = "This session is about to move to another machine.";
+pub const WIND_DOWN_START: &str = "This session is about to move to another machine.";
 
 /// The handover a session gives unless a test sets another.
 pub const HANDOVER: &str = "Handover: nothing was running; nothing to start again.";
