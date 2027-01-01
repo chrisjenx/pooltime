@@ -37,6 +37,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.delay
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.Role
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -94,6 +100,8 @@ class KeptActions(
     val onQuestion: (() -> Unit)? = null,
     val onHold: () -> Unit = {},
     val onCopied: () -> Unit = {},
+    /** Send what waits for a question: as the answer to it, or as none. */
+    val onHeld: (String, Boolean) -> Unit = { _, _ -> },
 )
 
 /** Set by the session screen; null elsewhere (kept messages then offer nothing). */
@@ -164,7 +172,7 @@ private fun cutQuestion(text: String): String {
     return "“" + (if (asks.length <= QUESTION_MAX) asks else asks.take(QUESTION_MAX - 1).substringBeforeLast(' ') + "…") + "”"
 }
 
-private const val QUESTION_MAX = 90
+private const val QUESTION_MAX = 60
 
 private fun toneOf(d: Delivery): Tone = when (d) {
     is Delivery.Refused -> Tone.Failed
@@ -174,8 +182,20 @@ private fun toneOf(d: Delivery): Tone = when (d) {
     else -> Tone.Calm
 }
 
-/** One thing to do with the message: its words, and whether it destroys something. */
-private class Act(val label: String, val destroys: Boolean = false, val run: () -> Unit)
+/**
+ * One thing to do with the message: its words, and whether it destroys something. A [late] one takes no tap for its
+ * first second: it comes where another button was.
+ */
+private class Act(val label: String, val destroys: Boolean = false, val enabled: Boolean = true, val late: Boolean = false, val run: () -> Unit)
+
+/** The buttons under a message that waits for a question. */
+private fun heldActs(on: WaitsOn.Question, press: (Boolean) -> Unit): Act = when {
+    on.checking -> Act("Checking…", enabled = false) {}
+    on.refused || !on.guarded -> Act("Send as my answer", enabled = on.ready, late = true) { press(true) }
+    else -> Act("Send now", enabled = on.ready) { press(false) }
+}
+
+private const val LATE_MS = 1_000L
 
 /**
  * A message this device keeps until the conversation shows it: the owner's words in full, and under
@@ -204,7 +224,7 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
     val buttons = when {
         actions == null -> emptyList()
         // Whatever is known of the question here: its machine says whether it is open.
-        d is Delivery.Waiting && d.on is WaitsOn.Question -> if (k.count == 0) emptyList() else listOf(again(if ((d.on as WaitsOn.Question).refused) "Send as my answer" else "Send now"))
+        d is Delivery.Waiting && d.on is WaitsOn.Question -> if (k.count == 0) emptyList() else listOf(heldActs(d.on as WaitsOn.Question) { actions.onHeld(k.id, it) })
         !d.stuck -> emptyList()
         d == Delivery.Ended || (d is Delivery.Unsure && d.gone) || (d is Delivery.Refused && d.why == Why.Gone) -> listOf(delete, copy)
         d is Delivery.Refused && d.why == Why.QuestionOver -> listOf(delete, edit, again("Send as a message"))
@@ -274,40 +294,66 @@ fun KeptBubble(item: Item.UserText, k: KeptUi, onLink: LinkHandler) {
                 }
             }
         }
+        // How much of the height of a thing to tap the words left free: the buttons may move into it.
+        var free by remember { mutableStateOf(0.dp) }
         if (k.count > 0) {
+            val refused = (d as? Delivery.Waiting)?.on.let { it is WaitsOn.Question && it.refused }
+            val link = MaterialTheme.colorScheme.primary
+            val density = LocalDensity.current
             Row(
-                Modifier.widthIn(max = 340.dp)
-                    .then(if (question == null) Modifier else Modifier.clickable(onClickLabel = "Show the question", onClick = question).heightIn(min = 48.dp))
-                    .padding(top = Spacing.xs).testTag(KEPT_LINE)
-                    .semantics(mergeDescendants = true) {
-                        // The bubble says the same; here for what changes for the worse, and for the tap.
-                        if (d.stuck) liveRegion = LiveRegionMode.Polite else if (question == null) hideFromAccessibility()
-                    },
+                Modifier.widthIn(max = 340.dp).testTag(KEPT_LINE)
+                    .then(
+                        if (question == null) Modifier.semantics(mergeDescendants = true) {
+                            // The bubble says the same; here for what changes for the worse.
+                            if (d.stuck || refused) liveRegion = LiveRegionMode.Polite else hideFromAccessibility()
+                        } else Modifier.clickable(onClickLabel = "Show the question", onClick = question)
+                            .then(
+                                // A message that has not gone: a button by that name, as the bubble has said the sentence.
+                                if (d !is Delivery.Waiting) Modifier else Modifier.clearAndSetSemantics {
+                                    role = Role.Button
+                                    contentDescription = if (refused) "Not sent: a question is open. Show the question" else "Show the question"
+                                    if (refused) liveRegion = LiveRegionMode.Polite
+                                    onClick("Show the question") { question(); true }
+                                },
+                            )
+                            .heightIn(min = 48.dp),
+                    )
+                    .padding(top = Spacing.xs),
             ) {
                 // Beside the first line at any font scale.
                 // A line that wraps leaves room at its start: the mark moves up to its words.
                 var start by remember { mutableStateOf(0f) }
                 // As large as the words, up to a point.
-                val markSize = with(LocalDensity.current) { 14.sp.toDp() }.coerceAtMost(24.dp)
-                val lineHeight = with(LocalDensity.current) { MaterialTheme.typography.labelMedium.lineHeight.toDp() }
+                val markSize = with(density) { 14.sp.toDp() }.coerceAtMost(24.dp)
+                val lineHeight = with(density) { MaterialTheme.typography.labelMedium.lineHeight.toDp() }
                 Box(Modifier.offset { IntOffset(start.roundToInt(), 0) }.heightIn(min = lineHeight).width(markSize), contentAlignment = Alignment.Center) { Mark(d, color, markSize) }
                 Spacer(Modifier.width(6.dp))
                 Text(
                     buildAnnotatedString {
                         withStyle(SpanStyle(color = color, fontWeight = FontWeight.SemiBold)) { append(verdict) }
-                        rest?.let { append(" · $it") }
+                        rest?.let { words ->
+                            append(" · ")
+                            val at = length
+                            append(words)
+                            // The question it names is what a tap shows.
+                            val from = words.indexOf('“')
+                            if (question != null && d is Delivery.Waiting && from >= 0) addStyle(SpanStyle(color = link), at + from, at + words.lastIndexOf('”') + 1)
+                        }
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.End,
-                    onTextLayout = { start = it.getLineLeft(0) },
+                    onTextLayout = {
+                        start = it.getLineLeft(0)
+                        free = with(density) { (48.dp - Spacing.xs - it.size.height.toDp()).coerceIn(0.dp, 12.dp) }
+                    },
                     modifier = Modifier.weight(1f, fill = false),
                 )
             }
         }
         if (buttons.isNotEmpty()) {
-            // The line above keeps the height of a thing to tap, and that is room enough.
-            Box(if (question == null) Modifier else Modifier.offset(y = (-12).dp)) {
+            // The line above keeps the height of a thing to tap: what its words don't fill is room enough.
+            Box(if (question == null) Modifier else Modifier.offset(y = -free)) {
                 KeptButtons(buttons, item.text.ifBlank { if (item.images == 1) "1 image" else "${item.images} images" })
             }
         }
@@ -339,8 +385,14 @@ private fun Dot(color: Color, size: Dp) = Box(Modifier.size(size).clip(CircleSha
 @Composable
 private fun KeptButtons(acts: List<Act>, text: String) {
     val button = @Composable { a: Act ->
+        var armed by remember(a.label) { mutableStateOf(!a.late) }
+        if (a.late) LaunchedEffect(a.label) {
+            delay(LATE_MS)
+            armed = true
+        }
         TextButton(
-            onClick = a.run,
+            onClick = { if (armed) a.run() },
+            enabled = a.enabled,
             // The same buttons under several messages: a screen reader says whose they are.
             modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "${a.label}: ${if (text.length > 30) text.take(30) + "…" else text}" },
         ) { Text(a.label, maxLines = 1, color = if (a.destroys) MaterialTheme.colorScheme.error else Color.Unspecified) }

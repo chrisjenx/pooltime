@@ -40,10 +40,12 @@ sealed interface WaitsOn {
     data class Machine(val name: String) : WaitsOn
 
     /**
-     * The session asks a question by now, which this must not answer: [text] as far as it is known here. [refused]: its
-     * owner said to send it, and the session's machine found the question open.
+     * The session asks a question by now, which this must not answer: [text] as far as it is known here. [refused]: it was
+     * sent as no answer, and the session's machine found a question open. [guarded]: the server and the machine can be
+     * told that it answers nothing; else it leaves only as an answer while the question is there. [checking]: the machine
+     * is looking. [ready]: a button's press can go out now.
      */
-    data class Question(val text: String? = null, val refused: Boolean = false) : WaitsOn
+    data class Question(val text: String? = null, val refused: Boolean = false, val guarded: Boolean = true, val checking: Boolean = false, val ready: Boolean = true) : WaitsOn
 
     /** An answer, until the conversation shows that its question is still open. */
     data object Conversation : WaitsOn
@@ -105,13 +107,19 @@ class Surroundings(
     val first: String? = null,
     /** [Outbox.held]. */
     val held: Boolean = false,
+    /** [Outbox.guards]. */
+    val guards: Boolean = false,
+    /** What the open question card asks. */
+    val card: String? = null,
 )
 
 /** How long a session may take to show a message it took while it did nothing else. */
 const val SHOWS_WITHIN_MS = 30_000L
 
 fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
-    OutState.Sending -> Delivery.Sending
+    // What was refused, or waited for the question still there, keeps its line while the machine looks.
+    OutState.Sending -> at.session?.takeIf { at.guards && m.card == null && !m.answering && (m.refused || (m.waited && waitsForQuestion(m, it, at.guards, at.open, at.now))) }
+        ?.let { Delivery.Waiting(question(m, it, at).copy(checking = true)) } ?: Delivery.Sending
     OutState.Unsure -> Delivery.Unsure(m.why)
     OutState.Refused -> if (m.why == Outbox.GONE && m.maybe) Delivery.Unsure(gone = true) else Delivery.Refused(
         when (m.why) {
@@ -125,7 +133,7 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
         val new = m.tries == 0 && !m.maybe
         when {
             at.offline != null -> waits(WaitsOn.Machine(at.offline.machine))
-            m.card == null && at.session?.let { heldByQuestion(m, it, at.now) } == true -> waits(WaitsOn.Question())
+            m.card == null && at.session != null && (m.refused || waitsForQuestion(m, at.session, at.guards, at.open, at.now)) -> waits(question(m, at.session, at))
             new && at.link == Link.Connecting -> Delivery.Sending
             at.link is Link.Failed -> waits(WaitsOn.Access(at.link.error.message ?: "the server refuses this phone"))
             m.why == Outbox.LOCKED -> waits(WaitsOn.Access("this phone's access was revoked"))
@@ -156,6 +164,21 @@ fun deliveryOf(m: OutMessage, at: Surroundings): Delivery = when (m.state) {
         }
     }
 }
+
+private fun question(m: OutMessage, s: FleetSession, at: Surroundings) =
+    WaitsOn.Question(askedText(s) ?: at.card, refused = m.refused, guarded = at.guards, ready = at.link == Link.Live)
+
+/** What [s] asks, as far as the list of sessions says. */
+private fun askedText(s: FleetSession): String? = s.question?.questions?.firstOrNull()?.question?.takeIf { it.isNotBlank() }
+    ?: s.needs?.trim()?.takeIf { it.startsWith("answer:", ignoreCase = true) }?.substringAfter(':')?.trim()?.takeIf { it.isNotEmpty() }
+
+/**
+ * Whether plain message [m] stays here until its owner says otherwise. Where it can be sent as no answer
+ * ([guards]), only while there is a question to show: [session]'s, or the one its conversation has [open]. With none,
+ * it goes by itself, and the machine refuses it where a question is open after all.
+ */
+fun waitsForQuestion(m: OutMessage, session: FleetSession, guards: Boolean, open: String?, now: Long): Boolean =
+    heldByQuestion(m, session, now) && (!guards || open != null || askedText(session) != null)
 
 /**
  * Whether plain message [m] has to stay here for now: [session] asks something, and would take it as

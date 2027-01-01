@@ -8,10 +8,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot as ComposeSnapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -102,7 +107,7 @@ class KeptMessagesTest {
 
     @Composable
     private fun Bubbles(items: List<Item.UserText>) {
-        CompositionLocalProvider(LocalKeptActions provides KeptActions({ did += "again $it" }, { did += "edit $it" }, { did += "delete $it" }, onQuestion = { did += "question" })) {
+        CompositionLocalProvider(LocalKeptActions provides KeptActions({ did += "again $it" }, { did += "edit $it" }, { did += "delete $it" }, onQuestion = { did += "question" }, onHeld = { id, answer -> did += "held $id $answer" })) {
             Column(Modifier.background(MaterialTheme.colorScheme.background).fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                 for (i in items) KeptBubble(i, i.kept!!, LinkHandler { })
             }
@@ -133,15 +138,76 @@ class KeptMessagesTest {
         kept("Are you done?", Delivery.NotSeen),
     )
 
+    private val branch = "Which branch should this go on?"
+    private val endpoint = "The migration has to run before the deploy, and the old endpoint still has callers. Should it stay for one more release, or go now?"
+    private val held = arrayOf(
+        kept("Keep the old endpoint", Delivery.Waiting(WaitsOn.Question(branch))),
+        kept("And bump the version", Delivery.Waiting(WaitsOn.Question(branch, refused = true))),
+        kept("Skip the slow tests", Delivery.Waiting(WaitsOn.Question(endpoint))),
+    )
+
     @Test
     fun aMessageThatWaitsForAQuestionNamesItAndCanGo() {
-        val ask = "Which branch should this go on?"
-        bubbles(
-            kept("Keep the old endpoint", Delivery.Waiting(WaitsOn.Question(ask))),
-            kept("And bump the version", Delivery.Waiting(WaitsOn.Question(ask, refused = true))),
-            kept("Skip the slow tests", Delivery.Waiting(WaitsOn.Question("The migration has to run before the deploy, and the old endpoint still has callers. Should it stay for one more release, or go now?"))),
-        )
+        bubbles(*held)
         shot("question")
+        rule.onNodeWithContentDescription("Send now: Keep the old endpoint").performClick()
+        assertEquals(listOf("held Keep the old endpoint false"), did)
+    }
+
+    /** With the clock held: the change, and the frames that draw it. */
+    private fun shows(d: Delivery.Waiting, set: (Delivery.Waiting) -> Unit) {
+        rule.runOnUiThread {
+            set(d)
+            ComposeSnapshot.sendApplyNotifications()
+        }
+        repeat(3) {
+            rule.mainClock.advanceTimeByFrame()
+            rule.waitForIdle()
+        }
+    }
+
+    /** "Send as my answer" comes where "Send now" was: a second tap on that must not answer. */
+    @Test
+    fun theAnswerButtonTakesNoTapAtFirst() {
+        var d by mutableStateOf(Delivery.Waiting(WaitsOn.Question(branch)))
+        rule.activity.setContent { PooltimeTheme(ThemeMode.Light) { Bubbles(listOf(kept("Ship it", d, id = "m"))) } }
+        rule.onNodeWithContentDescription("Send now: Ship it").performClick()
+        rule.mainClock.autoAdvance = false
+        shows(Delivery.Waiting(WaitsOn.Question(branch, checking = true))) { d = it }
+        rule.onNodeWithContentDescription("Checking…: Ship it").assertIsNotEnabled()
+        shows(Delivery.Waiting(WaitsOn.Question(branch, refused = true))) { d = it }
+        rule.onNodeWithContentDescription("Send as my answer: Ship it").performClick()
+        rule.mainClock.advanceTimeBy(1_100)
+        assertEquals(listOf("held m false"), did)
+        rule.onNodeWithContentDescription("Send as my answer: Ship it").performClick()
+        assertEquals(listOf("held m false", "held m true"), did)
+    }
+
+    @Test
+    fun noQuestionIsNamedWhereNoneIsKnown() {
+        val unknown = KeptUi("m", Delivery.Waiting(WaitsOn.Question(refused = true)))
+        assertEquals("Not sent yet" to "Claude would take it as your answer to its open question", keptWords(unknown))
+        val long = KeptUi("m", Delivery.Waiting(WaitsOn.Question("Should the migration that moves every old row into the new table run before the deploy or after it?")))
+        assertEquals("sends after you answer “Should the migration that moves every old row into the new…”", keptWords(long).second)
+    }
+
+    @Test
+    fun whileItsMachineLooks() {
+        bubbles(kept("Keep the old endpoint", Delivery.Waiting(WaitsOn.Question(branch, checking = true))))
+        shot("question-checking")
+    }
+
+    @Test
+    fun aQuestionWaitInTheDark() {
+        bubbles(*held, theme = ThemeMode.Dark)
+        shot("question-dark")
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w360dp-h780dp-xxhdpi", fontScale = 2.0f)
+    fun aQuestionWaitAtFontScale2() {
+        bubbles(*held)
+        shot("question-font-2")
     }
 
     /** The session's machine keeps it, as the session didn't start: nothing says that it was sent. */
@@ -161,28 +227,29 @@ class KeptMessagesTest {
         for (t in listOf(
             "Sending…", "Not sent yet · no connection, sends when you're back online", "Not sent yet · sends when mini-2 is back online",
             "Not sent yet · couldn't reach mini-2, trying again", "Sent · Claude reads it at its next step", "Sent · Claude reads it after you answer its question",
-            "Sent · Claude reads it after you answer in a terminal: “approve Bash”", "Not sent yet · sends after you answer Claude's question",
+            "Sent · Claude reads it after you answer in a terminal: “approve Bash”",
         )) rule.onNodeWithText(t).assertIsDisplayed()
-        // Nothing to do, so no buttons.
+        // Nothing to do, so no buttons but the one under what waits for a question.
         rule.onAllNodesWithText("Delete").fetchSemanticsNodes().let { assertEquals(0, it.size) }
         shot("by-itself")
         // What can be done is a long press away.
         rule.onNodeWithText("Then open a PR").performTouchInput { longClick() }
-        rule.onNodeWithText("Send now").assertIsDisplayed()
+        assertEquals(2, rule.onAllNodesWithText("Send now").fetchSemanticsNodes().size)
         screen("menu")
         rule.onNodeWithText("Edit").performClick()
         // One that waits for the question's answer can't go before it; its line shows the question.
         rule.onNodeWithText("Keep the old endpoint").performTouchInput { longClick() }
         rule.onNodeWithText("Copy").assertIsDisplayed()
-        rule.onNodeWithText("Send now").assertDoesNotExist()
+        assertEquals(1, rule.onAllNodesWithText("Send now").fetchSemanticsNodes().size)
         rule.onNodeWithText("Edit").performClick()
         // One that may have arrived isn't edited: it could come twice.
         rule.onNodeWithText("Not confirmed yet · mini-2 did not answer in time, trying again").assertIsDisplayed()
         rule.onNodeWithText("Update the notes too").performTouchInput { longClick() }
-        rule.onNodeWithText("Send now").assertIsDisplayed()
+        assertEquals(2, rule.onAllNodesWithText("Send now").fetchSemanticsNodes().size)
         rule.onNodeWithText("Edit").assertDoesNotExist()
         rule.onNodeWithText("Copy").performClick()
-        rule.onNodeWithText("Not sent yet · sends after you answer Claude's question").performClick()
+        // A screen reader hears a button by what it does; the bubble says the sentence.
+        rule.onNodeWithContentDescription("Show the question").performClick()
         assertEquals(listOf("edit Then open a PR", "edit Keep the old endpoint", "question"), did)
     }
 

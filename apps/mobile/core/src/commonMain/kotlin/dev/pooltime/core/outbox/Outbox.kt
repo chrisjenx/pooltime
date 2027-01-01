@@ -78,6 +78,13 @@ class Outbox(
     /** When each may go again (ms); at once when it isn't here. */
     private val due = HashMap<String, Long>()
 
+    /** What its owner pressed for a message, until it is tried: [answer] it, or just send, for the question seen [on]. */
+    private class Press(val answer: Boolean, val on: List<String?>)
+    private val pressed = HashMap<String, Press>()
+
+    /** What each refused message was refused at: once that changes, it is tried at once. */
+    private val refusedAt = HashMap<String, List<String?>>()
+
     /** The question or plan each session's conversation shows open now, where its screen follows it. */
     private val open = HashMap<String, String>()
 
@@ -105,6 +112,7 @@ class Outbox(
                 unerased.removeAll { erase(it) }
                 if (back) due.clear()
                 s.snapshot?.let(::follow)
+                keptBack()
                 if (link == Link.Live && !s.cached) s.snapshot?.let {
                     deliver(it)
                     forget(it)
@@ -129,8 +137,9 @@ class Outbox(
         val m = message.copy(images = images.size)
         store(m, images)
         _messages.value += m
+        keptBack()
         kick(m.session)
-        return m
+        return find(m.id) ?: m
     }
 
     /** A new message's id. */
@@ -175,6 +184,8 @@ class Outbox(
         // Tried again later when the disk doesn't take it.
         if (!erase(id)) unerased += id
         due.remove(id)
+        pressed.remove(id)
+        refusedAt.remove(id)
         _messages.value = _messages.value.filterNot { it.id == id }
     }
 
@@ -261,6 +272,8 @@ class Outbox(
         senders.values.forEach { it.cancel() }
         senders.clear()
         due.clear()
+        pressed.clear()
+        refusedAt.clear()
         open.clear()
         db.transaction {
             q.deleteAllImages()
@@ -324,8 +337,15 @@ class Outbox(
         when (m.state) {
             OutState.Sending -> true
             OutState.Waiting -> offlineMark(fleet.value.snapshot, m.session) == null && fleet.value.link !is Link.Failed &&
-                (m.card != null || session(m.session)?.let { heldByQuestion(m, it, clock()) } != true)
+                (m.card != null || (!m.refused && session(m.session)?.let { waitsForQuestion(m, it) } != true))
             else -> false
+        }
+    }
+
+    /** What waits for a machine that is away was written without knowing what its session asks by now. */
+    private fun keptBack() {
+        for (m in _messages.value) {
+            if (m.state == OutState.Waiting && m.card == null && !m.checked && !m.waited && offlineMark(fleet.value.snapshot, m.session) != null) save(m.copy(waited = true))
         }
     }
 
@@ -359,8 +379,23 @@ class Outbox(
                     save(refused.copy(state = OutState.Refused, why = NOT_AS_SHOWN))
                     continue
                 }
+                var marked = false
+                for (w in waiting) {
+                    if (w.card == null && !w.checked && !w.waited && heldByQuestion(w, s, clock())) {
+                        save(w.copy(waited = true))
+                        marked = true
+                    }
+                    if (pressed[w.id]?.let { it.on != asking(s) } == true) pressed.remove(w.id)
+                    if (refusedAt[w.id]?.let { it != asking(s) } == true) {
+                        refusedAt.remove(w.id)
+                        due.remove(w.id)
+                    }
+                }
+                if (marked) continue
                 // An answer goes before what waits for its question.
-                val m = waiting.firstOrNull { if (it.checked) (it.maybe || takes(it) == true) && !held(it) else if (it.card != null) stillAsked(it, s) else !held(it) && !heldByQuestion(it, s, clock()) } ?: break
+                val ready = waiting.filter { goes(it, s) }
+                var m = ready.firstOrNull { it.id in pressed } ?: ready.firstOrNull() ?: break
+                if (m.refused && (due[m.id] ?: 0) > ticks()) m = ready.firstOrNull { it.card != null } ?: m
                 val wait = (due[m.id] ?: 0) - ticks()
                 if (wait > 0) {
                     withTimeoutOrNull(wait) { woken.receive() }
@@ -369,6 +404,39 @@ class Outbox(
                 attempt(m)
             }
         }
+    }
+
+    private fun goes(m: OutMessage, s: FleetSession): Boolean = when {
+        m.checked -> (m.maybe || takes(m) == true) && !held(m)
+        m.card != null -> stillAsked(m, s)
+        else -> !held(m) && (m.id in pressed || (m.refused && guards(m.session)) || !waitsForQuestion(m, s))
+    }
+
+    /** Whether plain message [m] stays here for [s]'s question until its owner says otherwise. */
+    fun waitsForQuestion(m: OutMessage, s: FleetSession): Boolean = waitsForQuestion(m, s, guards(m.session), open[m.session], clock())
+
+    /** Whether a message to [session] can say that it answers nothing: else it is dropped, and the message could answer. */
+    fun guards(session: String): Boolean = once(session) == true
+
+    /** What tells one open question of [s] from another. */
+    private fun asking(s: FleetSession): List<String?> = listOf(s.dialogHook, s.dialog, s.needs, s.question?.toolUseId)
+
+    /**
+     * The owner's press under a waiting message: send message [id] now, and those kept back above it, in order.
+     * [answer]: the first as the answer to the question there is; else none answers anything, and the machine refuses
+     * them while it is open. Good for one try, and for the question that was on screen.
+     */
+    fun press(id: String, answer: Boolean) {
+        val to = find(id)?.takeIf { it.state == OutState.Waiting && it.card == null } ?: return
+        if (!fresh() || offlineMark(fleet.value.snapshot, to.session) != null) return
+        val s = session(to.session) ?: return
+        val all = _messages.value.filter { it.session == to.session && it.state == OutState.Waiting && it.card == null && !it.checked }
+        val run = all.take(all.indexOfFirst { it.id == id } + 1).filter { it.waited || it.refused || heldByQuestion(it, s, clock()) }
+        run.forEachIndexed { i, m ->
+            due.remove(m.id)
+            if (!answer || i == 0) pressed[m.id] = Press(answer, asking(s))
+        }
+        kick(to.session)
     }
 
     private fun session(id: String): FleetSession? = fleet.value.snapshot?.sessions?.firstOrNull { it.sessionId == id }
@@ -423,6 +491,7 @@ class Outbox(
     private fun fresh(): Boolean = fleet.value.let { it.link == Link.Live && !it.cached }
 
     private suspend fun attempt(m: OutMessage) {
+        val answering = pressed.remove(m.id)?.answer == true
         if (m.maybe) when (once(m)) {
             true -> {}
             false -> {
@@ -433,26 +502,32 @@ class Outbox(
         }
         val now = clock()
         // Until it is answered it may have arrived, also when the app is killed meanwhile.
-        if (!save(m.copy(state = OutState.Sending, tries = m.tries + 1, firstTry = m.firstTry?.takeIf { m.maybe } ?: now, maybe = true))) {
+        val s = session(m.session)
+        val guard = !answering && m.card == null && !m.checked && guards(m.session) && (m.waited || m.refused || (s != null && heldByQuestion(m, s, now)))
+        if (!save(m.copy(state = OutState.Sending, tries = m.tries + 1, firstTry = m.firstTry?.takeIf { m.maybe } ?: now, maybe = true, answering = answering))) {
             // Sent now, a restart could send it again.
             return later(m.copy(tries = BACKOFF.size)) { m.copy(why = "this phone's storage is full") }
         }
         val ago = m.firstTry?.takeIf { m.maybe }?.let { maxOf(0, now - it) }
         try {
             // An older machine knows only questions by their id, and would refuse a plan's as over.
-            val out = send(if (m.plan && once(m.session) != true) m.copy(dialog = null) else m, imagesOf(m.id), ago)
+            val out = send(if (guard) m.copy(dialog = "") else if (m.plan && once(m.session) != true) m.copy(dialog = null) else m, imagesOf(m.id), ago)
             update(m.id) { it.copy(state = OutState.Taken, takenAt = clock(), why = null, note = out.result.error, ended = session(m.session)?.finishedAt, maybe = false) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             val why = reasonOf(e)
             when (failureOf(e)) {
-                Failure.NotSent -> later(m) { it.copy(state = OutState.Waiting, why = why, maybe = m.maybe) }
-                Failure.Maybe -> if (once(m) != false) later(m) { it.copy(state = OutState.Waiting, why = why) } else update(m.id) { it.copy(state = OutState.Unsure, why = why) }
+                Failure.NotSent -> later(m) { it.copy(state = OutState.Waiting, why = why, maybe = m.maybe, refused = false) }
+                Failure.Maybe -> if (once(m) != false) later(m) { it.copy(state = OutState.Waiting, why = why, refused = false) } else update(m.id) { it.copy(state = OutState.Unsure, why = why) }
                 Failure.Final -> update(m.id) { it.copy(state = OutState.Refused, why = why, maybe = m.maybe) }
                 Failure.NotAsShown -> update(m.id) { it.copy(state = OutState.Refused, why = NOT_AS_SHOWN, maybe = false) }
                 // Its machine looked for a message of its own first, so it isn't there; unless it gave up looking.
-                Failure.Over, Failure.Answered -> update(m.id) { it.copy(state = OutState.Refused, why = if (failureOf(e) == Failure.Answered && m.follows != null) ANSWERED else OVER, maybe = m.maybe && (m.follows == null || (ago ?: 0) >= GIVE_UP_MS)) }
+                // Only its guard: a question is open there, so it waits and tries again.
+                Failure.Over, Failure.Answered -> if (guard && !(m.maybe && (ago ?: 0) >= GIVE_UP_MS)) {
+                    session(m.session)?.let { refusedAt[m.id] = asking(it) }
+                    later(m) { it.copy(state = OutState.Waiting, why = null, maybe = m.maybe, waited = true, refused = true) }
+                } else if (guard) update(m.id) { it.copy(state = OutState.Unsure, why = why) } else update(m.id) { it.copy(state = OutState.Refused, why = if (failureOf(e) == Failure.Answered && m.follows != null) ANSWERED else OVER, maybe = m.maybe && (m.follows == null || (ago ?: 0) >= GIVE_UP_MS)) }
             }
         }
     }

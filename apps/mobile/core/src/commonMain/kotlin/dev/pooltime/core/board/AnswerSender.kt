@@ -10,7 +10,6 @@ import dev.pooltime.core.outbox.Surroundings
 import dev.pooltime.core.outbox.WaitsOn
 import dev.pooltime.core.outbox.Why
 import dev.pooltime.core.outbox.deliveryOf
-import dev.pooltime.core.outbox.heldByQuestion
 import dev.pooltime.core.outbox.takesAfter
 import dev.pooltime.core.outbox.takesShown
 import dev.pooltime.core.proto.FleetSession
@@ -149,7 +148,7 @@ class AnswerSender(private val outbox: Outbox, private val fleet: StateFlow<Sess
         val session = s.snapshot?.sessions?.firstOrNull { it.sessionId == m.session }
         val now = clock()
         val first = outbox.messages.value.firstOrNull {
-            it.session == m.session && (it.state == OutState.Sending || (it.state == OutState.Waiting && !outbox.held(it) && (it.card != null || session?.let { s -> heldByQuestion(it, s, now) } != true)))
+            it.session == m.session && (it.state == OutState.Sending || (it.state == OutState.Waiting && !outbox.held(it) && (it.card != null || session?.let { s -> it.refused || !outbox.waitsForQuestion(it, s) } != false)))
         }
         val at = Surroundings(session, offlineMark(s.snapshot, m.session), s.link, question = false, open = null, reaches = false, now = now, first = first?.id, held = outbox.held(m))
         return when (val d = deliveryOf(m, at)) {

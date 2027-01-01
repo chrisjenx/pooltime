@@ -88,7 +88,6 @@ import dev.pooltime.core.outbox.arrivals
 import dev.pooltime.core.outbox.PLAN_APPROVED
 import dev.pooltime.core.outbox.PLAN_REFUSED
 import dev.pooltime.core.outbox.asksOwner
-import dev.pooltime.core.outbox.heldByQuestion
 import dev.pooltime.core.outbox.mayBeThere
 import dev.pooltime.core.outbox.stuck
 import dev.pooltime.core.outbox.deliveryOf
@@ -366,11 +365,12 @@ class SessionDetailViewModel(
         val now = clock()
         val offlineAt = offlineMark(sessions.snapshot, follower.id)
         val first = kept.firstOrNull { m ->
-            m.state == OutState.Sending || (m.state == OutState.Waiting && !outbox.held(m) && (m.card != null || session?.let { heldByQuestion(m, it, now) } != true))
+            m.state == OutState.Sending || (m.state == OutState.Waiting && !outbox.held(m) && (m.card != null || session?.let { m.refused || !outbox.waitsForQuestion(m, it) } != false))
         }?.id
         val waiting = keptItems(kept, session?.machine ?: follower.last?.machine.orEmpty()) { m ->
             val reaches = t.loaded && !t.cached && (t.before == null || reaches(m, items))
-            deliveryOf(m, Surroundings(session, offlineAt, sessions.link, question != null, open, reaches, now, goneNow, first, outbox.held(m)))
+            val card = question?.let { questionsOf(it.input).firstOrNull()?.question }
+            deliveryOf(m, Surroundings(session, offlineAt, sessions.link, question != null, open, reaches, now, goneNow, first, outbox.held(m), outbox.guards(m.session), card))
         }
         run {
             val subs = b.subagents
@@ -764,6 +764,9 @@ class SessionDetailViewModel(
         fun asked(c: ToolCall) = questionsOf(c.input).map { it.question }
         return openQuestion(items)?.takeIf { asked(it) == asked(card) } ?: card
     }
+
+    /** Send kept message [id], which waits for a question, and those above it: as the answer to it, or as none. */
+    fun sendHeld(id: String, answer: Boolean) = outbox.press(id, answer)
 
     /** Send kept message [id] again, or now if it waits. */
     fun sendAgain(id: String) {

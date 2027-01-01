@@ -246,7 +246,7 @@ fun SessionDetailScreen(
     var unfold by remember { mutableStateOf(0) }
     val asks = transcript.question != null
     val keptActions = remember(vm, asks) {
-        KeptActions(vm::sendAgain, vm::editKept, vm::deleteKept, onQuestion = if (asks) ({ unfold++ }) else null, onHold = haptics::confirm) { copied.launch { snackbar.showSnackbar("Copied") } }
+        KeptActions(vm::sendAgain, vm::editKept, vm::deleteKept, onQuestion = if (asks) ({ unfold++ }) else null, onHold = haptics::confirm, onCopied = { copied.launch { snackbar.showSnackbar("Copied") } }, onHeld = vm::sendHeld)
     }
     val kept = remember(transcript.items) { transcript.items.mapNotNull { (it as? Item.UserText)?.kept } }
     val dismissed by vm.dismissed.collectAsStateWithLifecycle()
