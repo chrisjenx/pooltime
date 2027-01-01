@@ -29,7 +29,7 @@ fn edit_cleanup(
     machine: &str,
     changes: &[(String, Option<u64>)],
 ) -> anyhow::Result<String> {
-    use toml_edit::{DocumentMut, Item, Table, TableLike};
+    use toml_edit::{Item, Table, TableLike};
     /// The table `name` in `t`, made when it isn't there. One that holds only tables gets no
     /// heading of its own.
     fn table<'a>(
@@ -46,7 +46,7 @@ fn edit_cleanup(
             .and_then(Item::as_table_like_mut)
             .with_context(|| format!("{name} is not a table"))
     }
-    let mut doc: DocumentMut = text.parse()?;
+    let mut doc = crate::config::parse_to_edit(text)?;
     let fleet = table(doc.as_table_mut(), "fleet", false)?;
     let machines = table(fleet, "machines", false)?;
     let one = table(machines, machine, false)?;

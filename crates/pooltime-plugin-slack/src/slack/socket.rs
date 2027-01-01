@@ -209,6 +209,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn for WsConn<S> {
 /// Connect a websocket: `wss://` over rustls with the platform verifier, `ws://` over plain TCP
 /// (only used against local fakes).
 pub async fn connect_ws(url: &str) -> Result<Box<dyn Conn>, String> {
+    tokio::time::timeout(CONNECT_TIMEOUT, connect_untimed(url))
+        .await
+        .map_err(|_| "connect timed out".to_string())?
+}
+
+/// From the first packet to the end of the websocket handshake: a server that accepts the
+/// connection and then says nothing must not hold up the next attempt.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn connect_untimed(url: &str) -> Result<Box<dyn Conn>, String> {
     let u = reqwest::Url::parse(url).map_err(|e| format!("bad socket url: {e}"))?;
     let host = u.host_str().ok_or("socket url has no host")?.to_string();
     let port = u

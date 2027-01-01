@@ -163,8 +163,8 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
         let cc = cc.strip_suffix(" (Claude Code)").unwrap_or(cc);
         let cc = format!(" · Claude Code v{cc}");
         // Left out before it is cut.
-        let used = LOGO_WIDTH + "Claude Code fleet".len() + profile.chars().count();
-        if used + version.chars().count() + cc.chars().count() <= width as usize {
+        let used = LOGO_WIDTH + "Claude Code fleet".len() + profile.width();
+        if used + version.width() + cc.width() <= width as usize {
             version.push_str(&cc);
         }
     }
@@ -181,7 +181,7 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
         ]),
         Line::from({
             let new = format!("New sessions: {placement}");
-            let room = (width as usize).saturating_sub(LOGO_WIDTH + new.chars().count() + 3);
+            let room = (width as usize).saturating_sub(LOGO_WIDTH + new.width() + 3);
             let mut spans = vec![Span::styled("▝▜██████▀  ", logo), Span::styled(new, grey())];
             let pool = app
                 .pool
@@ -229,25 +229,14 @@ fn pr_span(prs: &[PrInfo], width: usize) -> Vec<Span<'static>> {
         [one] => tone_color(pr_tone(one)),
         _ => GREY,
     };
-    let fill = width.saturating_sub(text.chars().count());
+    let fill = width.saturating_sub(text.width());
     vec![
         Span::raw(" ".repeat(fill + 2)),
         Span::styled(text, Style::new().fg(color)),
     ]
 }
 
-/// The tail of `text` that fits `width`, led by `…` when cut (a name being renamed keeps its
-/// end, where the cursor is, in view).
-fn tail(text: &str, width: usize) -> String {
-    let n = text.chars().count();
-    if n <= width {
-        return text.to_owned();
-    }
-    let keep = width.saturating_sub(1);
-    format!("…{}", text.chars().skip(n - keep).collect::<String>())
-}
-
-/// What a row says of its session's flag, in `width` characters: under Needs input as the
+/// What a row says of its session's flag, in `width` columns: under Needs input as the
 /// questions there, elsewhere led by what it is, in amber.
 fn flag_text(app: &App, s: &FleetSession, width: usize) -> Option<(String, Style)> {
     use super::model::{fit_what, needs_input, plain, row_group, still_working, STILL_WORKING};
@@ -282,6 +271,7 @@ struct RowState<'a> {
     selected: bool,
     cursor: bool,
     armed: bool,
+    /// The part of the name being typed that shows.
     renaming: Option<&'a str>,
 }
 
@@ -305,8 +295,8 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     let told = news::of(&s.info);
     let unseen = told.as_ref().is_some_and(|(_, _, seen)| !seen);
     let name = match st.renaming {
-        Some(text) => tail(text, cols.name),
-        None => truncate(row_name(app, s), cols.name),
+        Some(text) => text.to_owned(),
+        None => truncate(&shown(row_name(app, s)), cols.name),
     };
     let name_style = if st.renaming.is_some() {
         Style::new().fg(LAVENDER)
@@ -343,16 +333,20 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         flag
     } else {
         let lead = match app.mode {
-            ViewMode::Folder => format!("{} · ", state_label(&s.info)),
-            _ => String::new(),
+            ViewMode::Folder => state_label(&s.info),
+            _ => "",
         };
         let board = super::model::board_note(&s.info);
         own = board.is_some() || super::model::asks(&s.info);
         if let Some(n) = board {
-            note = format!("{lead}{n}");
+            note = match lead {
+                "" => n,
+                lead => format!("{lead} · {n}"),
+            };
         }
         let summary = super::model::row_summary(s, app.mode);
-        (format!("{lead}{summary}"), grey())
+        let said = [lead, &summary].into_iter().filter(|t| !t.is_empty());
+        (said.collect::<Vec<_>>().join(" · "), grey())
     };
     let room = summary_w;
     let as_today = || {
@@ -402,12 +396,12 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         ),
         Span::styled(format!("{sign} "), sign_style),
         Span::styled(name.clone(), name_style),
-        Span::raw(" ".repeat(cols.name.saturating_sub(name.chars().count()) + 2)),
+        Span::raw(" ".repeat(cols.name.saturating_sub(name.width()) + 2)),
     ];
     spans.extend(said);
     if machine > 0 {
         spans.push(Span::styled(
-            format!("  {:>w$}", machine_cell(app, s), w = machine),
+            left_padded(&machine_cell(app, s), machine),
             Style::new().fg(DARK_GREY),
         ));
     }
@@ -424,6 +418,20 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         line: Line::from(spans),
         second,
         whole,
+    }
+}
+
+/// `text` on the right of a cell of `width` columns, two after the one before.
+fn left_padded(text: &str, width: usize) -> String {
+    let fill = width.saturating_sub(text.width());
+    format!("  {}{text}", " ".repeat(fill))
+}
+
+/// A name without the characters that a terminal doesn't draw, which would shift the cells after it.
+fn shown(name: &str) -> std::borrow::Cow<'_, str> {
+    match name.contains(char::is_control) {
+        true => super::model::plain(name).into(),
+        false => name.into(),
     }
 }
 
@@ -668,12 +676,12 @@ fn columns(app: &App, entries: &[Entry], width: usize) -> Cols {
         })
         .collect();
     let widest = |cell: &dyn Fn(&FleetSession) -> usize| sessions.iter().map(|s| cell(s)).max();
-    let name = widest(&|s| row_name(app, s).chars().count())
+    let name = widest(&|s| shown(row_name(app, s)).width())
         .unwrap_or(0)
         .min(NAME_MAX)
         .min(width / 2);
-    let machine = widest(&|s| machine_cell(app, s).chars().count()).unwrap_or(0);
-    let pr = widest(&|s| pr_cell(&s.info.prs).chars().count()).unwrap_or(0);
+    let machine = widest(&|s| machine_cell(app, s).width()).unwrap_or(0);
+    let pr = widest(&|s| pr_cell(&s.info.prs).width()).unwrap_or(0);
     let fixed = 4
         + name
         + 2
@@ -900,17 +908,15 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
                     .renaming
                     .as_ref()
                     .filter(|(rid, _)| rid == id)
-                    .map(|(_, name)| name);
-                if let Some(name) = renaming {
-                    let before: String = name.text.chars().take(name.cursor).collect();
-                    let col = 4 + tail(&before, cols.name).chars().count();
-                    view.rename_cursor = Some((view.lines.len(), col));
+                    .map(|(_, name)| name.in_line(cols.name));
+                if let Some((_, col)) = &renaming {
+                    view.rename_cursor = Some((view.lines.len(), 4 + col));
                 }
                 let st = RowState {
                     selected,
                     cursor: selected && focus,
                     armed: armed.contains(id),
-                    renaming: renaming.map(|n| n.text.as_str()),
+                    renaming: renaming.as_ref().map(|(text, _)| text.as_str()),
                 };
                 let Drawn {
                     mut line,
@@ -962,7 +968,10 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
         let text = if !app.connected {
             "  connecting to the fleet server…"
         } else if app.filter().is_empty() {
-            "  no sessions yet: describe a task below to start one"
+            match app.snap.machines.iter().any(|m| m.online) {
+                true => "  no sessions yet: describe a task below to start one",
+                false => NO_MACHINE,
+            }
         } else {
             "  nothing matches"
         };
@@ -970,6 +979,9 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
     }
     view
 }
+
+/// The empty list where no task could start either.
+const NO_MACHINE: &str = "  no sessions yet: a task can start once a machine is online";
 
 fn rule(width: u16) -> Line<'static> {
     Line::styled("─".repeat(width as usize), Style::new().fg(DARK_GREY))
@@ -1101,6 +1113,10 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         };
         return format!("enter to open · space to reply · {f}{rest} · ? for shortcuts");
     }
+    // Nothing those keys could be for.
+    if app.selected.is_none() {
+        return "? for shortcuts".into();
+    }
     if app.can_move() && width >= 90 {
         return "enter to open · space to reply · ctrl+x to remove · ctrl+g to move · ? for shortcuts"
             .into();
@@ -1162,8 +1178,8 @@ fn new_session_footer(app: &App, now: Instant) -> bool {
         && !app.input.is_empty()
 }
 
-/// Claude Code's shortcut table (rows of 4), our additions folded in where it has room; a fifth
-/// row for the move key when the fleet server moves sessions.
+/// Claude Code's shortcut table, our additions folded in where it has room, and what only some
+/// fleets have at its end.
 fn help_cells(app: &App) -> Vec<&'static str> {
     let pin = match app.selected_session() {
         Some(s) if s.info.pinned => "ctrl+t to unpin",
@@ -1185,21 +1201,20 @@ fn help_cells(app: &App) -> Vec<&'static str> {
         "ctrl+o to choose machine",
         "ctrl+] to leave a session",
         "ctrl+v to paste an image",
-        "p to switch profiles",
         "ctrl+p to answer in browser",
     ];
     let automated = match app.selected_session() {
-        Some(s) if s.info.automated.is_some() => "opt+a to make yours",
+        Some(s) if s.info.automated.is_some() || s.info.handed_over => "opt+a to make yours",
         _ => "opt+a to mark automated",
     };
     let extra = [
+        (app.profiles().len() > 1, "p to switch profiles"),
         (app.can_move(), "ctrl+g to move"),
         (app.can_respawn(), "ctrl+l to respawn"),
         (app.can_automate(), automated),
     ];
     cells.extend(extra.iter().filter(|(on, _)| *on).map(|(_, c)| *c));
     cells.push(DISMISS);
-    cells.resize(cells.len().next_multiple_of(4), "");
     cells
 }
 
@@ -1214,10 +1229,17 @@ fn foot_rows(app: &App, now: Instant, width: usize) -> u16 {
 
 fn help_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let cells = help_cells(app);
-    let mut widths = [0; 4];
-    for (n, cell) in cells.iter().enumerate() {
-        widths[n % 4] = widths[n % 4].max(cell.chars().count() + 4);
-    }
+    let columns = |n: usize| {
+        let mut widths = vec![0; n];
+        for (i, cell) in cells.iter().enumerate() {
+            widths[i % n] = widths[i % n].max(cell.width() + 4);
+        }
+        widths
+    };
+    // As many as show whole, the space after the last aside.
+    let fits = |w: &Vec<usize>| w.iter().sum::<usize>() <= width + 2;
+    let widths = [4, 3].map(columns).into_iter().find(fits);
+    let widths = widths.unwrap_or_else(|| columns(2));
     cells
         .chunks(widths.len())
         .map(|row| {
@@ -1247,9 +1269,15 @@ pub(super) fn wrap_code(text: &str, width: usize) -> Vec<Line<'static>> {
         .split(|(c, _)| c.is_whitespace())
         .filter(|w| !w.is_empty());
     for word in words.by_ref() {
-        for chunk in word.chunks(width) {
+        let chars: Vec<char> = word.iter().map(|(c, _)| *c).collect();
+        for (from, to) in super::input::wrap_row(&chars, width) {
+            let chunk = &word[from..to];
             let cur = lines.last_mut().expect("one line exists");
-            if !cur.is_empty() && cur.len() + 1 + chunk.len() > width {
+            let wide = |cells: &[(char, bool)]| {
+                let text: String = cells.iter().map(|(c, _)| *c).collect();
+                text.width()
+            };
+            if !cur.is_empty() && wide(cur) + 1 + wide(chunk) > width {
                 lines.push(chunk.to_vec());
             } else {
                 if let Some(&(_, prev_bold)) = cur.last() {
@@ -1296,7 +1324,7 @@ fn pr_line(pr: &PrInfo, width: usize) -> Line<'static> {
     let color = Style::new().fg(tone_color(pr_tone(pr)));
     let num = format!("#{}", pr.number);
     let state = pr.state.clone();
-    let room = width.saturating_sub(num.chars().count() + state.chars().count() + 2);
+    let room = width.saturating_sub(num.width() + state.width() + 2);
     let unknown = pr.title.is_empty() && pr.state.is_empty();
     let (title, title_style) = if unknown {
         let text = match pr.lookup_error.as_str() {
@@ -1307,7 +1335,7 @@ fn pr_line(pr: &PrInfo, width: usize) -> Line<'static> {
     } else {
         (truncate(&pr.title, room), Style::new())
     };
-    let fill = room.saturating_sub(title.chars().count());
+    let fill = room.saturating_sub(title.width());
     Line::from(vec![
         Span::styled(num, color),
         Span::raw(" "),
@@ -1478,10 +1506,8 @@ fn wrapped(
     let room = input_room(width);
     let chars: Vec<char> = input.text.chars().collect();
     let rows = input.rows(room);
-    // The cursor sits on the last row starting at or before it.
-    let cursor = input.cursor.min(chars.len());
-    let cur_line = rows.iter().rposition(|(a, _)| *a <= cursor).unwrap_or(0);
-    let cur_col = 2 + cursor - rows[cur_line].0;
+    let (cur_line, cur_col) = input.cursor_in(&rows);
+    let cur_col = 2 + cur_col;
     let lines = rows
         .iter()
         .enumerate()
@@ -1500,7 +1526,7 @@ fn wrapped(
     (lines, (cur_line, cur_col))
 }
 
-/// Characters a row of an input `width` wide holds after its `❯ ` and a cursor column.
+/// Columns a row of an input `width` wide holds after its `❯ ` and a cursor column.
 pub fn input_room(width: u16) -> usize {
     (width as usize).saturating_sub(3).max(1)
 }
@@ -1511,7 +1537,7 @@ pub fn peek_inner(width: u16) -> u16 {
 }
 
 /// Completions above the prompt, as Claude Code lists them: the picked one marked `❯`, the
-/// window following it, `↓ N more` when the list goes on.
+/// window following it, `↓ N more` while the list goes on, and at its end `↑ N more`.
 fn suggestion_lines(
     list: &[super::model::Suggestion],
     picked: usize,
@@ -1519,14 +1545,9 @@ fn suggestion_lines(
     width: usize,
 ) -> Vec<Line<'static>> {
     let window = window.max(1);
-    let more = list.len() - list.len().min(window);
     let start = picked.saturating_sub(window - 1);
     let shown = &list[start.min(list.len())..(start + window).min(list.len())];
-    let longest = shown
-        .iter()
-        .map(|s| s.text.chars().count())
-        .max()
-        .unwrap_or(0);
+    let longest = shown.iter().map(|s| s.text.width()).max().unwrap_or(0);
     let label_width = longest.clamp(SUGGESTION_LABEL, (width / 2).max(SUGGESTION_LABEL));
     let mut lines: Vec<Line<'static>> = list
         .iter()
@@ -1551,8 +1572,12 @@ fn suggestion_lines(
             ])
         })
         .collect();
-    if more > 0 {
-        lines.push(Line::styled(format!("    ↓ {more} more"), grey()));
+    // The line stays at the end of the list, so that nothing moves.
+    let below = list.len().saturating_sub(start + window);
+    if below > 0 {
+        lines.push(Line::styled(format!("    ↓ {below} more"), grey()));
+    } else if start > 0 {
+        lines.push(Line::styled(format!("    ↑ {start} more"), grey()));
     }
     lines
 }
@@ -1610,7 +1635,14 @@ fn hint_rows(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Vec<
         None => status_lines(app, now, width),
     };
     let mut lines = said.unwrap_or_else(|| vec![footer(app, now, width, head)]);
-    if app.peek || app.opening.is_some() || app.place_pick.is_some() || lines.len() != 1 {
+    // Nor is there a place while no machine is online.
+    let nowhere = app.connected && !app.snap.machines.iter().any(|m| m.online);
+    if app.peek
+        || app.opening.is_some()
+        || app.place_pick.is_some()
+        || lines.len() != 1
+        || (nowhere && app.input.is_empty())
+    {
         return lines;
     }
     let line = &mut lines[0];
@@ -1793,7 +1825,7 @@ impl Hit {
             let spot = rows.get(usize::from(y)).cloned().flatten();
             return spot.map_or(Pointer::Nothing, Pointer::Page);
         }
-        let on = |l: &&Link| y == l.y && x >= l.x && x < l.x + l.text.chars().count() as u16;
+        let on = |l: &&Link| y == l.y && x >= l.x && x < l.x + l.text.width() as u16;
         if let Some(l) = self.links.iter().find(on) {
             return Pointer::Link(l.url.clone());
         }
@@ -2059,7 +2091,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
             Paragraph::new(suggestion_lines(
                 &m.suggestions,
                 m.picked,
-                SUGGESTIONS_SHOWN,
+                fit_suggestions(m.suggestions.len(), a.suggestions.height).0,
                 width,
             )),
             a.suggestions,

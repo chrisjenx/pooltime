@@ -104,6 +104,19 @@ pub enum Probe {
     Unresponsive,
 }
 
+impl std::fmt::Display for Probe {
+    /// What was found there, for people.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Probe::Free => "nothing listens there",
+            Probe::Pooltime => "a pooltime answers there",
+            Probe::Bro => "bro's pool answers there",
+            Probe::Other => "another server answers there",
+            Probe::Unresponsive => "something listens there but gives no answer",
+        })
+    }
+}
+
 /// How long a health probe may take end to end.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 

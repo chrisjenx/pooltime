@@ -73,6 +73,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.lists.Level
 import dev.pooltime.core.lists.Lists
@@ -87,6 +88,7 @@ import dev.pooltime.core.lists.SettingUp
 import dev.pooltime.core.lists.Watched
 import dev.pooltime.core.lists.reason
 import dev.pooltime.core.push.PushRegistrar
+import dev.pooltime.core.notify.WaitingNotifications
 import dev.pooltime.core.push.PushStatus
 import dev.pooltime.ui.components.BarTitle
 import dev.pooltime.ui.components.Gap
@@ -116,6 +118,12 @@ fun SetUpPageScreen(up: SettingUp, onBack: () -> Unit, /** It is started again: 
     DisposableEffect(lists) {
         lists.watch(list = true)
         onDispose { lists.unwatch(list = true) }
+    }
+    // No alert for the page that is on the screen.
+    val waiting = koinInject<WaitingNotifications>()
+    LifecycleStartEffect(up.id) {
+        waiting.viewing = up.id
+        onStopOrDispose { if (waiting.viewing == up.id) waiting.viewing = null }
     }
     val list = up.list.id
     val saying = state.saying[list]

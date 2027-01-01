@@ -163,15 +163,18 @@ fun plainly(text: String): String = linesOf(PromptField(text = text)).joinToStri
 fun straight(text: String): String = if (codePoints(text).any(::runsLeft)) "\u202D$text\u202C" else text
 
 /** `run a command`, `change a file (Edit)`: what a session at [p] wants to do. */
-fun wants(p: PermissionPrompt): String = when (p.tool) {
+fun wants(p: PermissionPrompt): String = wantsTo(p.tool)
+
+/** The same of a prompt that only its [tool] is known of. */
+fun wantsTo(tool: String): String = when (tool) {
     "Bash" -> "run a command"
     "PowerShell" -> "run a command (PowerShell)"
     "EnterWorktree" -> "enter a worktree"
-    "Edit", "MultiEdit", "Write", "NotebookEdit" -> "change a file (${p.tool})"
+    "Edit", "MultiEdit", "Write", "NotebookEdit" -> "change a file ($tool)"
     "Read" -> "read a file"
     "WebFetch" -> "open a web page"
     "WebSearch" -> "search the web"
-    else -> "use ${plainly(p.tool)}"
+    else -> "use ${plainly(tool)}"
 }
 
 /** What is said of a field beside its name: only where its text alone could be taken for something else. */

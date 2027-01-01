@@ -48,11 +48,12 @@ val coreModule: Module = module {
     single { dev.pooltime.core.repo.ProfileFilterStore(get(), get<ConnectionRepository>().credentials) }
     single { dev.pooltime.core.repo.PaneWidthStore(get()) }
     single { dev.pooltime.core.repo.UpdateNoticeStore(get()) }
-    single { dev.pooltime.core.notify.WaitingNotifications(get<SessionsRepository>(), get<dev.pooltime.core.repo.SettingsRepository>(), get(), get()) }
+    single { dev.pooltime.core.notify.WaitingNotifications(get<SessionsRepository>(), get<dev.pooltime.core.repo.SettingsRepository>(), get(), get()) { get<dev.pooltime.core.push.PushRegistrar>().isRegistered() } }
     single { dev.pooltime.core.chat.ChatRepository(get(), get(), get(), get()) }
     // Drafts are written on the main thread: small rows, and one thread owns the pending map.
     // Remote push (M5b): a platform module or the Android app replaces NoPush.
     single<dev.pooltime.core.push.PushProvider> { defaultPushProvider() }
+    single { dev.pooltime.core.push.InUse(get<SessionsRepository>().state, get()) { get<ConnectionRepository>().api() } }
     single { dev.pooltime.core.push.PushRegistrar(get(), get(), get(), get(), get()) }
     single { dev.pooltime.core.drafts.DraftStore(get(), CoroutineScope(SupervisorJob() + Dispatchers.Main)) }
     // On the main thread as well, as its rows are.

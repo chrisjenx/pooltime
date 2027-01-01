@@ -13,6 +13,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use unicode_width::UnicodeWidthStr;
+
 use super::escapes::{
     early_query, pieces, reply_kind, whole_len, without_screen_switches, Queries, Replies,
 };
@@ -116,7 +118,9 @@ const SPARE_CWD_MAX: usize = 1024;
 /// A gap this much longer in wall-clock time than in monotonic time means the machine slept:
 /// shared connections are then presumed dead and closed, and spares replaced.
 const SLEPT: Duration = Duration::from_secs(30);
-const RESET_MODES: &[u8] = b"\x1b[<9u\x1b[>4;0m\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1l\x1b[?25h\x1b[0m";
+/// What a session may have turned on in the terminal, off: also its word of a switch to a light or dark
+/// look (2031), which the view would take for the start of a key and wait for the rest of.
+const RESET_MODES: &[u8] = b"\x1b[<9u\x1b[>4;0m\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?2031l\x1b[?1l\x1b[?25h\x1b[0m";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
@@ -792,13 +796,44 @@ impl<'a> Launch<'a> {
     }
 }
 
-/// Ctrl+] as typed: the raw byte, or its kitty keyboard protocol form (`CSI 93;5u`, with any
-/// event type) when the session turned that protocol on.
+/// Typed `data` with its keys as they are without Caps Lock and Num Lock, which the kitty keyboard
+/// protocol reports with every key (`CSI 93;69u` is Ctrl+] with Caps Lock on): for telling what a key is.
+fn unlocked(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    const LOCKS: u32 = 64 | 128;
+    if !data.windows(2).any(|w| w == b"\x1b[") {
+        return data.into();
+    }
+    let mut out = Vec::with_capacity(data.len());
+    for p in pieces(data) {
+        let key = p.strip_prefix(b"\x1b[").and_then(|p| {
+            let (last, params) = p.split_last()?;
+            let params = std::str::from_utf8(params).ok()?;
+            let (key, rest) = params.split_once(';')?;
+            let end = rest.find([':', ';']).unwrap_or(rest.len());
+            let mods = rest[..end].parse::<u32>().ok()?.checked_sub(1)?;
+            let plain = mods & !LOCKS;
+            let is_key = matches!(last, b'u' | b'~' | b'A'..=b'H' | b'P'..=b'S');
+            (is_key && plain != mods).then_some((key, plain, &rest[end..], *last))
+        });
+        match key {
+            // `CSI 1;1D` is `CSI D`.
+            Some(("1", 0, "", last)) => out.extend_from_slice(&[0x1b, b'[', last]),
+            Some((key, mods, rest, last)) => {
+                out.extend_from_slice(format!("\x1b[{key};{}{rest}", mods + 1).as_bytes());
+                out.push(last);
+            }
+            None => out.extend_from_slice(p),
+        }
+    }
+    out.into()
+}
+
+/// Ctrl+] as typed: the raw byte, its kitty keyboard protocol form (`CSI 93;5u`, with any
+/// event type) when the session turned that protocol on, or its modifyOtherKeys form.
 fn is_detach(data: &[u8]) -> bool {
-    data.contains(&DETACH_KEY)
-        || [&b"\x1b[93;5u"[..], b"\x1b[93;5:1u"]
-            .iter()
-            .any(|k| data.windows(k.len()).any(|w| w == *k))
+    let keys: [&[u8]; 3] = [b"\x1b[93;5u", b"\x1b[93;5:1u", b"\x1b[27;5;93~"];
+    let typed = unlocked(data);
+    data.contains(&DETACH_KEY) || keys.iter().any(|k| typed.windows(k.len()).any(|w| w == *k))
 }
 
 fn winsize(fd: RawFd) -> Option<libc::winsize> {
@@ -866,6 +901,33 @@ fn write_ready(fd: RawFd, data: &[u8]) -> io::Result<usize> {
         io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => Ok(0),
         _ => Err(e),
     }
+}
+
+/// Write all of `data` to the session, keeping what it writes meanwhile in `ahead`: one that is
+/// writing itself reads nothing until that is taken, and would wait for us as we for it.
+fn send(m: RawFd, mut data: &[u8], ahead: &mut Vec<u8>) -> io::Result<()> {
+    let mut buf = [0u8; 16 * 1024];
+    while !data.is_empty() {
+        let n = write_ready(m, data)?;
+        data = &data[n..];
+        if n > 0 {
+            continue;
+        }
+        let mut fds = [libc::pollfd {
+            fd: m,
+            events: libc::POLLIN | libc::POLLOUT,
+            revents: 0,
+        }];
+        wait_readable(&mut fds, 20);
+        if fds[0].revents & libc::POLLIN != 0 {
+            match read_fd(m, &mut buf) {
+                Ok(n) if n > 0 => ahead.extend_from_slice(&buf[..n]),
+                // It ended, as the loop finds too.
+                _ => return Ok(()),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
@@ -1543,7 +1605,7 @@ impl PasteNote {
 /// cursor and colours as they were.
 fn bottom_line(text: &str, rows: u16, cols: u16) -> Vec<u8> {
     let room = usize::from(cols).saturating_sub(2);
-    let text: String = text.chars().take(room).collect();
+    let text = super::news::cut(text, room);
     let (r, g, b) = match super::ui::AMBER {
         ratatui::style::Color::Rgb(r, g, b) => (r, g, b),
         _ => (255, 193, 7),
@@ -1565,6 +1627,7 @@ fn own_bottom_line(screen: &vt100::Screen) -> Vec<u8> {
 
 /// Esc or Ctrl+C pressed on its own, raw or in its kitty keyboard form.
 fn is_cancel(data: &[u8]) -> bool {
+    let data = &*unlocked(data);
     [
         &b"\x1b"[..],
         b"\x1b[27u",
@@ -1607,6 +1670,7 @@ fn drop_from_enter(held: &mut Vec<Vec<u8>>) {
 
 /// Ctrl+V pressed on its own: the raw byte, or its kitty keyboard or modifyOtherKeys form.
 fn is_ctrl_v(data: &[u8]) -> bool {
+    let data = &*unlocked(data);
     [
         &b"\x16"[..],
         b"\x1b[118;5u",
@@ -1688,6 +1752,8 @@ fn pump(
     // What was typed while an image was on its way, read by read: it goes on after the image, so
     // an Enter never sends the prompt without it.
     let mut held: Vec<Vec<u8>> = Vec::new();
+    // What the session wrote while something was sent to it ([`send`]).
+    let mut ahead: Vec<u8> = Vec::new();
     // The image those were typed after is not on the session's screen: it never came.
     let mut no_image = false;
     loop {
@@ -1746,6 +1812,9 @@ fn pump(
             let ms = due.saturating_duration_since(Instant::now()).as_millis();
             wait = wait.min(ms.max(1) as i32);
         }
+        if !ahead.is_empty() {
+            wait = 0;
+        }
         wait_readable(&mut fds, wait);
         let now = Instant::now();
         // An unfinished sequence typed in that waited long enough (a lone Esc) goes on, unless
@@ -1753,8 +1822,8 @@ fn pump(
         if let Some(keys) = replies.flush(now, &queries).filter(|_| !unlinked) {
             match soften(gate.judge(&keys, waiting || out.waiting(), now), reattach) {
                 Gated::Cancel => return Ok((End::Returned, false)),
-                Gated::Replies => write_all_fd(m, &only_replies(&keys))?,
-                Gated::Pass => write_all_fd(m, &keys)?,
+                Gated::Replies => send(m, &only_replies(&keys), &mut ahead)?,
+                Gated::Pass => send(m, &keys, &mut ahead)?,
             }
         }
         // While the link is down a held frame stays held: what the attach that went drew is
@@ -1814,7 +1883,7 @@ fn pump(
                     pasting = None;
                     no_image = false;
                     out.overlay(&own_bottom_line(screen.screen()))?;
-                    write_all_fd(m, &pasted_path(&path))?;
+                    send(m, &pasted_path(&path), &mut ahead)?;
                 }
                 Some(Err(why)) => {
                     drop_from_enter(&mut held);
@@ -1848,13 +1917,13 @@ fn pump(
                         Typed::Nothing => {}
                         Typed::Leave(_) => {
                             left.press(now);
-                            write_all_fd(m, &keys)?;
+                            send(m, &keys, &mut ahead)?;
                         }
                         Typed::Keys { data, left_key } => {
                             if left_key {
                                 left.press(now);
                             }
-                            write_all_fd(m, &data)?;
+                            send(m, &data, &mut ahead)?;
                         }
                     }
                 }
@@ -1878,7 +1947,9 @@ fn pump(
             }
         }
         out.top_due(now)?;
-        let hold_keys = pasting.as_ref().is_some_and(PasteNote::sending) && !unlinked;
+        // Not while an attach got back is still out of sight: those are dropped.
+        let sending = pasting.as_ref().is_some_and(PasteNote::sending);
+        let hold_keys = sending && !unlinked && !reattach;
         if fds[0].revents != 0 {
             let mut n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
             if let Some(top) = out.top.as_mut().filter(|_| n > 0) {
@@ -1976,12 +2047,21 @@ fn pump(
                         left.press(now);
                         replies.expect(now + LEFT_REPLIES);
                     }
-                    write_all_fd(m, &data)?;
+                    send(m, &data, &mut ahead)?;
                 }
             }
         }
-        if fds[1].revents != 0 {
-            let n = match read_fd(m, &mut buf) {
+        if fds[1].revents != 0 || !ahead.is_empty() {
+            let first = ahead.len().min(buf.len());
+            let got = match first {
+                0 => read_fd(m, &mut buf),
+                n => {
+                    buf[..n].copy_from_slice(&ahead[..n]);
+                    ahead.drain(..n);
+                    Ok(n)
+                }
+            };
+            let n = match got {
                 Ok(n) if n > 0 => n,
                 _ => {
                     let last = last_line(screen.screen());
@@ -2004,6 +2084,9 @@ fn pump(
                     Piece::Mark(Mark::Lost { machine }) => {
                         debug_log(&format!("attach link lost at {}ms", reveal.ms(now)));
                         *notice = Some(Notice::new(now, machine));
+                        // Nor do keys that waited for an image go to what the session asks by
+                        // then. The image itself still comes.
+                        held.clear();
                         continue;
                     }
                     Piece::Mark(Mark::Back) => {
@@ -2044,7 +2127,7 @@ fn pump(
                 }
                 if left.saw_agent_view(screen.screen(), Instant::now()) {
                     // Agent view is on screen, so the Esc lands there and leaves `claude attach`.
-                    write_all_fd(m, ESC)?;
+                    send(m, ESC, &mut ahead)?;
                     return Ok((End::Returned, true));
                 }
                 let holding_first = reveal.hold_until.is_some();
@@ -2133,7 +2216,8 @@ impl Notice {
         due
     }
 
-    fn text(&self, now: Instant) -> String {
+    /// In `room` columns: how to leave stays longest, then that keys are lost.
+    fn text(&self, now: Instant, room: usize) -> String {
         let since = now.duration_since(self.since);
         let spin = super::model::spinner((since.as_millis() / 80) as u64);
         let m = &self.machine;
@@ -2146,12 +2230,31 @@ impl Notice {
         } else {
             String::new()
         };
-        format!("{spin} reconnecting to {m}…{secs} · keys typed now are dropped · ctrl+] leaves")
+        let lead = format!("{spin} reconnecting to {m}…{secs}");
+        let all = format!("{lead} · keys typed now are dropped · ctrl+] leaves");
+        if all.width() <= room {
+            return all;
+        }
+        let keys = " · keys are dropped · ctrl+] leaves";
+        let short = format!("{spin} reconnecting…{keys}");
+        if let Some(t) = [format!("{lead}{keys}"), short]
+            .into_iter()
+            .find(|t| t.width() <= room)
+        {
+            return t;
+        }
+        let leave = " · ctrl+] leaves";
+        let lead = super::news::cut(&lead, room.saturating_sub(leave.width()));
+        format!("{lead}{leave}")
     }
 
     /// It drawn on a screen of `rows` x `cols`, leaving the cursor and colours as they were.
     fn bytes(&self, now: Instant, rows: u16, cols: u16) -> Vec<u8> {
-        bottom_line(&self.text(now), rows, cols)
+        bottom_line(
+            &self.text(now, usize::from(cols).saturating_sub(2)),
+            rows,
+            cols,
+        )
     }
 }
 
@@ -2320,12 +2423,14 @@ fn typed(data: Vec<u8>, screen: &vt100::Screen) -> Typed {
     if data.is_empty() {
         return Typed::Nothing;
     }
-    if LEFT_KEYS.contains(&&data[..]) && prompt_is_empty(screen) {
+    let keys = unlocked(&data);
+    if LEFT_KEYS.contains(&&keys[..]) && prompt_is_empty(screen) {
         return Typed::Leave(End::Returned);
     }
     let left_key = LEFT_KEYS
         .iter()
-        .any(|k| data.windows(k.len()).any(|w| w == *k));
+        .any(|k| keys.windows(k.len()).any(|w| w == *k));
+    drop(keys);
     Typed::Keys { data, left_key }
 }
 
@@ -4523,6 +4628,107 @@ mod tests {
         assert_eq!(all.matches("old screen").count(), 1, "{all:?}");
     }
 
+    /// An image on its way when the link goes is pasted once it is back; what was typed behind it is not
+    /// sent to what the session asks by then.
+    #[test]
+    fn a_lost_link_keeps_the_image_and_drops_the_keys_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (go, got) = (dir.path().join("go"), dir.path().join("got"));
+        let (back, show) = (dir.path().join("back"), dir.path().join("show"));
+        let image = String::from_utf8(pasted_path("/tmp/x/a.png").to_vec()).unwrap();
+        let r = rule(80);
+        let script = format!(
+            "stty raw -echo; echo READY; {go}; {lost}; {wait_back}; \
+             {is_back}; {wait_show}; \
+             printf 'NEW\\r\\n{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'; \
+             head -c {n} > {got}.part; mv {got}.part {got}; sleep 0.2",
+            n = image.len() + 3,
+            wait_show = wait_for(&show),
+            lost = mark_printf("lost;mini-1"),
+            is_back = mark_printf("back"),
+            go = wait_for(&go),
+            wait_back = wait_for(&back),
+            got = got.display(),
+        );
+        let run = spawn_marked(&script);
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        let (tx, done) = std::sync::mpsc::channel();
+        let done = std::sync::Mutex::new(Some(done));
+        let h = std::thread::spawn(move || {
+            let paste = || {
+                let done = done.lock().unwrap().take()?;
+                Some(Sending {
+                    machine: "mini-1".into(),
+                    done,
+                })
+            };
+            let io = PtyIo {
+                paste: Some(&paste),
+                ..plain_io(i, o)
+            };
+            relay(run, io, None, None, "")
+        });
+        let out = collect(output.r);
+        wait_until(|| text_of(&out).contains("READY"));
+        write_all_fd(input.w.as_raw_fd(), b"\x16").unwrap();
+        wait_until(|| text_of(&out).contains("sending your image"));
+        write_all_fd(input.w.as_raw_fd(), b"go\r").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(&go, "").unwrap();
+        wait_until(|| text_of(&out).contains("reconnecting to mini-1…"));
+        std::fs::write(&back, "").unwrap();
+        wait_until(|| text_of(&out).contains("reattaching on mini-1"));
+        write_all_fd(input.w.as_raw_fd(), b"yes\r").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(&show, "").unwrap();
+        wait_until(|| text_of(&out).contains("NEW"));
+        tx.send(Ok("/tmp/x/a.png".into())).ok();
+        write_all_fd(input.w.as_raw_fd(), b"abc").unwrap();
+        assert_eq!(wait_for_file(&got), format!("{image}abc"));
+        assert!(matches!(joined(h).unwrap(), End::Exited(_)));
+    }
+
+    /// A session that writes a lot before it reads on gets a long paste whole, and is shown whole:
+    /// neither waits for the other.
+    #[test]
+    fn a_long_paste_and_a_long_answer_pass_each_other() {
+        let n = 300_000;
+        let run = spawn_pty(
+            &sh(&format!(
+                "stty raw -echo; printf READY; dd bs=1 count=1 2>/dev/null >&2; \
+                 head -c {n} /dev/zero | tr '\\0' y; head -c {n} | tr -d '\\n' | wc -c; sleep 30"
+            )),
+            None,
+            None,
+        )
+        .unwrap();
+        let (m, mut child) = (run.master, run.child);
+        let fd = m.as_raw_fd();
+        read_until(fd, "READY");
+        let (tx, sent) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut ahead = Vec::new();
+            let r = send(m.as_raw_fd(), &vec![b'x'; n + 1], &mut ahead);
+            let _ = tx.send((r.is_ok(), ahead, m));
+        });
+        let got = sent.recv_timeout(Duration::from_secs(60));
+        if got.is_err() {
+            child.kill().unwrap();
+        }
+        let (ok, mut ahead, m) = got.expect("they wait for each other");
+        assert!(ok);
+        let mut buf = [0u8; 4096];
+        while !String::from_utf8_lossy(&ahead).contains(&n.to_string()) {
+            let got = read_fd(m.as_raw_fd(), &mut buf).unwrap();
+            assert!(got > 0);
+            ahead.extend_from_slice(&buf[..got]);
+        }
+        assert_eq!(ahead.iter().filter(|b| **b == b'y').count(), n);
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     /// The link goes again while the attach got back is still held: that half-drawn frame is
     /// never shown (not even after the usual hold), the notice stays, and keys still go
     /// nowhere until an attach is shown.
@@ -4814,13 +5020,24 @@ mod tests {
         let t0 = Instant::now();
         let mut n = Notice::new(t0, "mini-1".into());
         let later = t0 + Duration::from_secs(12);
-        let text = n.text(later);
+        let text = n.text(later, 120);
         assert!(
             text.ends_with(
                 "reconnecting to mini-1… 12s · keys typed now are dropped · ctrl+] leaves"
             ),
             "{text}"
         );
+        // How to leave is the last thing to go.
+        for room in [24, 40, 50, 60, 70] {
+            let text = n.text(later, room);
+            assert!(text.width() <= room, "{room}: {text}");
+            assert!(text.ends_with(" · ctrl+] leaves"), "{room}: {text}");
+            assert_eq!(
+                text.contains("keys are dropped"),
+                room > 48,
+                "{room}: {text}"
+            );
+        }
         let b = String::from_utf8(n.bytes(later, 30, 20)).unwrap();
         assert!(b.starts_with("\x1b7\x1b[30;1H"), "{b:?}");
         assert!(b.ends_with("\x1b[0m\x1b8"), "{b:?}");
@@ -4832,7 +5049,7 @@ mod tests {
         assert_eq!(shown.chars().count(), 18, "{shown:?}");
         assert!(n.due(later) && !n.due(later + Duration::from_millis(50)));
         n.reattaching();
-        assert!(n.text(later).ends_with("reattaching on mini-1…"));
+        assert!(n.text(later, 80).ends_with("reattaching on mini-1…"));
         assert!(n.due(later));
     }
 
@@ -5591,5 +5808,41 @@ mod tests {
         assert!(is_detach(b"x\x1b[93;5:1u"));
         assert!(!is_detach(b"\x1b[93u"));
         assert!(!is_detach(b"plain"));
+        assert!(
+            is_detach(b"\x1b[27;5;93~"),
+            "modifyOtherKeys, as tmux sends it"
+        );
+        assert!(is_detach(b"\x1b[93;69u"), "with Caps Lock on");
+        assert!(is_detach(b"ab\x1b[93;133:1u"), "with Num Lock on");
+        assert!(!is_detach(b"\x1b[93;65u"), "a plain ] with Caps Lock on");
+    }
+
+    #[test]
+    fn keys_are_known_with_caps_lock_or_num_lock_on() {
+        let empty = screen_of(&session(&[""], 0));
+        assert!(prompt_is_empty(empty.screen()));
+        for left in ["\x1b[D", "\x1b[1;65D", "\x1b[1;129D", "\x1b[1;193D"] {
+            let got = typed(left.as_bytes().to_vec(), empty.screen());
+            assert_eq!(got, Typed::Leave(End::Returned), "{left:?}");
+        }
+        // With Alt it is another key, and goes on as it came.
+        for other in ["\x1b[1;3D", "\x1b[1;67D", "\x1b[200~\x1b[1;65x\x1b[201~"] {
+            let data = other.as_bytes().to_vec();
+            let want = Typed::Keys {
+                data: data.clone(),
+                left_key: false,
+            };
+            assert_eq!(typed(data, empty.screen()), want, "{other:?}");
+        }
+        assert!(is_ctrl_v(b"\x1b[118;69u") && is_cancel(b"\x1b[27;129u"));
+    }
+
+    #[test]
+    fn leaving_a_session_turns_off_what_the_view_can_not_read() {
+        // Claude Code asks to be told of a switch to a light or dark look.
+        let off = String::from_utf8_lossy(RESET_MODES);
+        for mode in [1000, 1002, 1003, 1004, 1006, 2004, 2031] {
+            assert!(off.contains(&format!("\x1b[?{mode}l")), "{mode}");
+        }
     }
 }

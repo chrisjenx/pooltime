@@ -166,7 +166,10 @@ pub fn alerts(status: &Value) -> Vec<String> {
                 format!("login expired {} (unconfirmed)", str_of(a, "until"))
             }
             "expiring" => format!("login expires {}", str_of(a, "until")),
-            "erroring" => format!("is erroring ({} failures)", num(&a["count"])),
+            "erroring" => {
+                let s = if a["count"] == 1 { "" } else { "s" };
+                format!("is erroring ({} failure{s})", num(&a["count"]))
+            }
             other => format!("is {other}"),
         };
         let reason = a["reason"]

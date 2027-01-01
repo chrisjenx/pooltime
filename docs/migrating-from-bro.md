@@ -56,6 +56,9 @@ imported account, bro's copy is dead. So stop bro before pooltime serves the acc
    pooltime doctor
    ```
 
+   If `connect` says "pooltime is not running", the service is still starting: run it again after a
+   few seconds.
+
    Name profiles explicitly; `connect --all` would also take over any other `~/.claude*` profile.
 
 Or let the wizard do steps 3–4 (it imports only while pooltime has no accounts yet):

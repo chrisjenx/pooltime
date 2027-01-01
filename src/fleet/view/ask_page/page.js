@@ -14,8 +14,15 @@ let drawn = ''; // which state is on screen
 let whyDrawn;
 let since = performance.now();
 let typed = 0;
-let edits = 0;
 let gone = false;
+let heard; // how it stood when the view said so last
+let sending = false; // Send was pressed, and the view hasn't said what came of it
+let out = false; // and the answer was handed to the view
+let changing = false; // the owner changes an answer that is there
+let before; // what was in the fields when they began to
+let pressed; // what Send was pressed for
+let mine; // the answer from here that arrived last: what was given, and how the list has it once that is read
+let base; // what stands in the fields without being unsent: what was sent, or the answer to change
 
 const el = (name, props = {}, ...inside) => {
   const { on, ...rest } = props;
@@ -186,8 +193,8 @@ function one(q, i) {
 }
 // The view has those that were on their way once: they no longer count there.
 const drop = all => all.forEach(p => {
-  p.out = true;
   if (p.id) call('drop', { id: p.id }).catch(() => {});
+  p.id = undefined;
 });
 // Pictures count wherever they are pasted or dropped, and a file never opens in the page's place.
 const target = e => given.find(g => g.own?.contains(e.target)) ?? given[0];
@@ -205,36 +212,83 @@ addEventListener('paste', e => {
 });
 
 const full = g => g.picked.size || g.words.trim() || g.pictures.length;
+const copy = all => all.map(g => ({ picked: new Set(g.picked), words: g.words, pictures: [...g.pictures] }));
+const same = (a, b) => a?.length === b?.length && a.every((g, i) =>
+  [...g.picked].sort().join() === [...b[i].picked].sort().join() && g.words.trim() === b[i].words.trim()
+  && g.pictures.length === b[i].pictures.length && g.pictures.every((p, n) => p === b[i].pictures[n]));
+const unsent = () => given.some(full) && !(base && same(given, base));
 let button, said;
 function changed() {
   typed = Date.now();
-  edits++;
-  button.disabled = !given.every(full);
+  button.disabled = !given.every(full) || (changing && !unsent());
   said.textContent = '';
   for (const g of given) g.hint();
 }
 
-function answers() {
+function answers(all) {
   return ask.questions.map((q, i) => el('div', {},
     ask.questions.length > 1 ? el('p', { className: 'dim' }, q.text) : null,
-    el('p', {}, [...[...given[i].picked].map(n => q.options[n - 1].label), given[i].words.trim()].filter(Boolean).join('\n')),
-    given[i].pictures.length ? el('div', { className: 'added' }, given[i].pictures.map(p => el('span', {}, el('img', { src: p.url, alt: '' })))) : null));
+    el('p', {}, [...[...all[i].picked].map(n => q.options[n - 1]?.label), all[i].words.trim()].filter(Boolean).join('\n')),
+    all[i].pictures.length ? el('div', { className: 'added' }, all[i].pictures.map(p => el('span', {}, el('img', { src: p.url, alt: '' })))) : null));
+}
+// What an answer says of its pictures is for the session that gets them.
+const IMAGE = /\s*\[Image #\d+(?:: [^\]]*)?\]/g;
+const plain = text => text.replace(IMAGE, '');
+const images = text => (text.match(IMAGE) ?? []).length;
+const many = n => (n > 1 ? `${n} pictures` : 'a picture');
+// The answer that is there is the one from here.
+const own = () => mine && (mine.text === undefined || mine.text === ask.answer?.text);
+// Whether `has` is what `all` says: another one could have taken its place before it was read.
+function fits([g], has) {
+  if (!g.words.trim() && !g.pictures.length) return g.picked.has(has.picked);
+  const says = [[...g.picked].map(n => ask.questions[0].options[n - 1]?.label).join(', '), g.words.trim()].filter(Boolean).join(' — ');
+  return !has.picked && plain(has.text).trim() === says && images(has.text) === g.pictures.length;
+}
+function answer() {
+  if (own()) return answers(mine.given);
+  const { text } = ask.answer, n = images(text);
+  return [el('p', {}, plain(text)), n ? el('p', { className: 'dim' }, `with ${many(n)}`) : null];
+}
+function changes() {
+  const { text } = ask.answer, n = images(text), says = plain(text).trim();
+  const short = says.length > 120 ? `${[...says].slice(0, 120).join('')}…` : says;
+  const what = [short && `“${short}”`, n && `with ${many(n)}`].filter(Boolean).join(' ');
+  return `You answered ${what}. Send replaces that${n && !own() ? `: add the ${n > 1 ? 'pictures' : 'picture'} again to keep ${n > 1 ? 'them' : 'it'}` : ''}.`;
 }
 const card = (kind, title, ...inside) => el('section', { className: `card ${kind}`, role: 'status' }, typeof title === 'string' ? el('h2', {}, title) : title, ...inside);
-const takeBack = () => el('button', { type: 'button', on: { click: back } }, 'Take back');
-const head = (title, ...more) => el('div', { className: 'head' }, el('h2', {}, title), ...more);
-const kept = () => {
-  const words = given.map(g => g.words.trim()).filter(Boolean).join('\n\n');
-  if (!given.some(full)) return [];
-  const copy = el('button', { type: 'button', on: { click: () => navigator.clipboard.writeText(words).then(() => (copy.textContent = 'Copied')) } }, 'Copy text');
-  return [el('p', { className: 'dim' }, 'Not sent:'), ...answers(), words ? el('div', { className: 'go' }, copy) : null];
-};
+// Those that only the view can carry out go when it is gone.
+const does = (what, click) => el('button', { type: 'button', className: 'asks', on: { click } }, what);
+const head = (title, more) => el('div', { className: 'head' }, el('h2', {}, title), more);
+function toCopy(all) {
+  const words = all.map(g => g.words.trim()).filter(Boolean).join('\n\n');
+  const button = el('button', { type: 'button', on: { click: () => navigator.clipboard.writeText(words).then(() => (button.textContent = 'Copied')) } }, 'Copy text');
+  return words ? el('div', { className: 'go' }, button) : null;
+}
+const kept = (why = 'Not sent:') => (unsent() ? [el('p', { className: 'dim' }, why), ...answers(given), toCopy(given)] : []);
 
+// The answer that is there, to be changed.
+function begin() {
+  const { picked, text } = ask.answer;
+  given = own() ? copy(mine.given) : [{ picked: new Set(picked ? [picked] : []), words: picked ? '' : plain(text), pictures: [] }];
+  base = copy(given);
+}
+function change() {
+  [changing, before] = [true, [copy(given), base]];
+  if (!unsent()) begin();
+  draw({ state: 'open' });
+}
+function keep() {
+  const had = given.flatMap(g => g.pictures);
+  changing = false;
+  [given, base] = before;
+  drop(had.filter(p => !given.some(g => g.pictures.includes(p))));
+  draw({ state: 'open' });
+}
 function draw(now) {
-  const state = gone ? 'gone' : now.state;
-  if (state === drawn && state !== 'held' && now.why === whyDrawn) return;
-  whyDrawn = now.why;
-  if (state === 'held' && drawn === 'held') return void (main.querySelector('.left').textContent = `${now.left}`);
+  const has = !!ask?.answer && !changing && now.state === 'open';
+  const state = gone ? 'gone' : has ? 'answered' : now.state, why = [now.why, now.said, now.read, has].join();
+  if (state === drawn && why === whyDrawn) return;
+  whyDrawn = why;
   if (state !== drawn) since = performance.now();
   drawn = state;
   // One that was over before it was shown is known by nothing but that.
@@ -244,21 +298,27 @@ function draw(now) {
       button = el('button', { type: 'button', className: 'send', on: { click: send } }, 'Send');
       said = el('span', { className: 'dim', role: 'status' });
       const keys = el('span', { className: 'dim keys' }, /Mac/.test(navigator.platform) ? '⌘ Enter' : 'Ctrl Enter');
-      return [...ask.questions.map(one), el('div', { className: 'go' }, button, keys, said)];
+      return [changing && el('p', { className: 'changes' }, changes()), ...ask.questions.map(one),
+        el('div', { className: 'go' }, button, keys, changing && el('button', { type: 'button', className: 'quiet', on: { click: keep } }, 'Keep my old answer'), said)].filter(Boolean);
     },
     terminal: () => [...asked(), card('over', 'Answer it in pooltime view', el('p', {}, now.why ?? ''), ...kept())],
-    held: () => [...asked(), card('way', head(el('span', {}, 'Sending in ', el('span', { className: 'left' }, `${now.left}`), ' s'), takeBack()), ...answers())],
-    sending: () => [...asked(), card('way', 'Sending …', ...answers())],
-    waiting: () => [...asked(), card('way', head('Not there yet, trying again', now.back ? takeBack() : ''), el('p', {}, now.why ?? ''), ...answers())],
-    sent: () => [...asked(), card('sent', `✓ ${ask.who} has your answer`, ...answers(), el('p', { className: 'dim' }, 'You can close this page.'))],
-    over: () => [...asked(), card(given.some(full) ? 'over' : '', 'This question is over', el('p', {}, now.why ?? ''), ...kept())],
-    gone: () => [...asked(), card('over', 'This page can no longer send', el('p', {}, 'Open the question again from pooltime view.'), ...kept())],
+    sending: () => [...asked(), card('way', 'Sending …', ...answers(pressed ?? given))],
+    waiting: () => [...asked(), card('way', now.back ? head('Not there yet, trying again', does('Take back', back)) : 'Checking whether it arrived', el('p', {}, now.why ?? ''), ...answers(pressed ?? given))],
+    sent: () => [...asked(), card('sent', `✓ ${ask.who} has your answer`, ...answers(mine.given))],
+    answered: () => [...asked(), card('sent', head(`✓ ${ask.who} has ${now.read ? 'read ' : ''}your answer`,
+      has && does('Change it', change)), ...answer(), has || now.read ? null : el('p', { className: 'dim' }, 'This one can’t be changed.'),
+      ...kept(changing ? 'Too late to change: the assistant has read it. Your change was not sent:' : undefined))],
+    there: () => [...asked(), card('sent', '✓ You answered it in pooltime view', now.said ? el('p', {}, now.said) : null, ...kept())],
+    over: () => [...asked(), card(unsent() ? 'over' : '', 'This question is over', el('p', {}, now.why ?? ''), ...kept())],
+    gone: () => [...asked(), out
+      ? card('over', 'Your answer may not have arrived', el('p', {}, 'This page is cut off from pooltime view. Look at the question there.'), ...answers(pressed ?? given), toCopy(pressed ?? given))
+      : card('over', 'This page can no longer send', el('p', {}, 'Open the question again from pooltime view.'), ...kept())],
   }[state]();
   const framed = ask && (ask.wrote || ask.run || ask.pictures.length);
   const asks = ask && (!framed || ask.by) && el('p', { className: 'dim' }, `${ask.who} asks`, framed ? where(ask) : null);
   main.replaceChildren(...[framed && wrote(), asks].filter(Boolean), ...below);
   if (state === 'open') changed(), (typed = 0);
-  document.title = ({ sent: '✓ ', over: '– ', gone: '– ' }[state] ?? '') + (ask?.questions[0].text ?? 'A question');
+  document.title = ({ sent: '✓ ', answered: '✓ ', there: '✓ ', over: '– ', gone: '– ' }[state] ?? '') + (ask?.questions[0].text ?? 'A question');
 }
 
 // ---- sending: only on a real press, and not on one that was meant for something else ----
@@ -271,25 +331,27 @@ document.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey 
 async function send(e) {
   if (!e.isTrusted || drawn !== 'open' || button.disabled) return;
   if (soon()) return void (said.textContent = 'Not sent yet. Press Send again.');
-  button.disabled = true;
   // The question can change while its pictures are on their way: the press was for this one.
-  const { version } = ask, pressed = given.map(g => ({ ...g, pictures: [...g.pictures] })), was = edits;
+  const { version } = ask;
+  sending = true;
+  pressed = copy(given);
+  draw({ state: 'sending' });
   try {
     const all = [];
     for (const g of pressed) {
-      for (const p of g.pictures) {
-        p.id ??= (await (await call('picture', p.file, p.file.type)).json()).id;
-        if (p.out) drop([p]); // taken out while it was on its way
-      }
+      for (const p of g.pictures) p.id ??= (await (await call('picture', p.file, p.file.type)).json()).id;
       all.push({ picked: [...g.picked], words: g.words, pictures: g.pictures.map(p => p.id) });
     }
-    if (ask.version !== version || drawn !== 'open') return;
-    if (edits !== was) return void (said.textContent = 'Not sent: you changed it meanwhile. Press Send again.');
+    if (!sending) return;
+    out = true;
     take(await (await call('answer', { version, answers: all })).json());
   } catch (err) {
+    // Ended by another page, the key says nothing of what became of it.
+    if (err.status && err.status !== 403) out = false;
     if (err.status === undefined || err.status === 403) return lost();
-    if (ask.version !== version || drawn !== 'open') return;
-    button.disabled = false;
+    if (!sending) return;
+    sending = false;
+    draw({ state: 'open' });
     said.textContent = err.message;
   }
 }
@@ -302,44 +364,68 @@ async function back(e) {
 function lost() {
   // Another program could have the port by now: it is told nothing more.
   gone = true;
-  if (ask) draw({});
+  // What was said of an answer that arrived is still so.
+  if (['sent', 'answered', 'there'].includes(drawn)) for (const b of main.querySelectorAll('.asks')) b.remove();
+  else if (ask) draw({});
   else main.replaceChildren(card('', 'This page can no longer send', el('p', {}, 'Open the question again from pooltime view.')));
 }
-function take(now) {
-  if (now.ask && now.ask.version !== ask?.version) {
+function take({ ask: asks, note, ...now }) {
+  const other = asks && asks.version !== ask?.version;
+  // The view hasn't heard of the press yet.
+  if (sending && now.state === 'open' && !note && !other) return;
+  heard = now;
+  sending = false;
+  out = ['sending', 'waiting'].includes(now.state);
+  if (now.state === 'sent') {
+    [mine, changing] = [{ given: pressed ?? copy(given) }, false];
+    given = copy(mine.given);
+    base = mine.given;
+    for (const p of given.flatMap(g => g.pictures)) p.id = undefined; // the view has given them on
+  }
+  const first = !ask, was = ask;
+  if (asks) ask = asks;
+  if (now.state !== 'sent' && mine?.text === undefined && ask?.answer && mine) mine.text = fits(mine.given, ask.answer) ? ask.answer.text : null;
+  if (other) {
     // What was written stays, and what was picked where it still says the same.
-    const same = (q, i) => ask?.questions[i]?.text === q.text;
-    const picks = (q, i) => JSON.stringify(ask.questions[i].options) === JSON.stringify(q.options);
-    const before = given.flatMap(g => g.pictures);
-    given = now.ask.questions.map((q, i) => (same(q, i) ? { ...given[i], picked: picks(q, i) ? given[i].picked : new Set() } : { picked: new Set(), words: '', pictures: [] }));
-    drop(before.filter(p => !given.some(g => g.pictures.includes(p))));
+    const still = (q, i) => was?.questions[i]?.text === q.text;
+    const picks = (q, i) => JSON.stringify(was.questions[i].options) === JSON.stringify(q.options);
+    const had = given.flatMap(g => g.pictures), kept = base && same(given, base);
+    given = asks.questions.map((q, i) => (still(q, i) ? { ...given[i], picked: picks(q, i) ? given[i].picked : new Set() } : { picked: new Set(), words: '', pictures: [] }));
+    if (kept) base = copy(given);
+    drop(had.filter(p => !given.some(g => g.pictures.includes(p))));
     const at = document.activeElement, field = [...main.querySelectorAll('textarea')].indexOf(at);
     const where = field >= 0 && [at.selectionStart, at.selectionEnd];
-    const first = !ask, was = typed;
-    ask = now.ask;
+    const wrote = typed, rest = a => JSON.stringify({ ...a, version: 0, answer: 0 });
+    const only = was?.answer && asks.answer && rest(was) === rest(asks);
+    if (!ask.answer) changing = false;
+    // It is another answer that they change now.
+    else if (changing && !unsent()) begin();
     drawn = '';
     draw(now);
-    typed = was;
+    typed = wrote;
     if (where) {
       const now = main.querySelectorAll('textarea')[field];
       now?.focus({ preventScroll: true });
       now?.setSelectionRange(...where);
     }
-    if (!first && drawn === 'open') said.textContent = 'The question changed: look at it again.';
+    if (!first && drawn === 'open') said.textContent = only ? 'You gave another answer meanwhile: look at it again.' : 'The question changed: look at it again.';
   } else draw(now);
-  if (now.note && drawn === 'open') said.textContent = now.note;
+  if (note && drawn === 'open') said.textContent = note;
 }
+// The view answers as soon as there is something else to say than what it said last, or after a while.
 async function look() {
   if (gone) return;
+  let wait = 0;
   try {
-    take(await (await call('now', { typed: typed > Date.now() - 600_000, version: ask?.version })).json());
+    take(await (await call('now', { typed: typed > Date.now() - 600_000, version: ask?.version, is: heard })).json());
   } catch (e) {
     if (e.status !== 503) return lost();
+    wait = 2000;
     if (!ask) main.replaceChildren(card('', 'It can’t be shown yet', el('p', {}, e.message)));
   }
-  if (!gone && !['sent', 'over'].includes(drawn)) setTimeout(look, drawn === 'held' || drawn === 'sending' ? 500 : 2000);
+  if (!gone && !heard?.last) setTimeout(look, wait);
 }
 // Only as the view opened it: another page could lay something over it, or lead the owner to it at the moment of a press.
 if (self === top && !opener) look();
 else lost();
-addEventListener('beforeunload', e => { if (drawn === 'open' && given.some(full)) e.preventDefault(); });
+addEventListener('beforeunload', e => { if ((drawn === 'open' && unsent()) || (sending && !out)) e.preventDefault(); });

@@ -94,7 +94,8 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (dev.pooltime.core.vm.Start
             Picker(
                 label = "Repo",
                 value = if (ui.folder) NO_PROJECT_LABEL else ui.repos.firstOrNull { it.target == ui.repo }?.label
-                    ?: if (ui.repos.size == 1) ui.repos[0].label else "Choose…",
+                    // Picked before a machine that has no copy of it: it still goes there, and is cloned first.
+                    ?: ui.repo ?: if (ui.repos.size == 1) ui.repos[0].label else "Choose…",
                 options = ui.repos.map { PickerOption(it.label + "  ·  " + it.machines.joinToString(", "), it.target) } +
                     // Only where an online machine (of the one chosen) can start a session without one.
                     if (ui.noProject) {

@@ -49,7 +49,7 @@ pub(super) const TABLES: &str = "
         flag TEXT
     );";
 
-const LOOK_EVERY: Duration = Duration::from_secs(5);
+pub(super) const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// How long what was told is kept: longer than it takes to be told again.
 const KEEP: u64 = 30 * DAY;
 /// Before what a [`Kind::Strays`] is about. Those are told once, so they are kept longer.
@@ -59,6 +59,9 @@ const KEEP_STRAYS: u64 = 365 * DAY;
 pub(super) const OVER: &str = "over";
 /// How long news waits for an assistant that was stopped before its owner hears of it.
 const STOPPED: u64 = 10 * 60 * 1000;
+
+/// How long an assistant's machine may be away before its sessions alert their owner themselves.
+pub(super) const AWAY_FOR_GOOD: u64 = 10 * 60 * 1000;
 
 /// How long a session may go on after its request was closed: it cleans up.
 const AFTER: u64 = 15 * 60 * 1000;
@@ -83,6 +86,11 @@ const DOESNT_READ: &str = "Look at your assistant: it doesn't react to its news"
 const HOLDS: &str =
     "Let your assistant's profile take messages from other sessions: news can't reach it";
 const ELSEWHERE: &str = "Move your assistant to another machine: news can't reach it on this one";
+
+/// Whether `what` is a flag that pooltime itself set on an assistant's session.
+pub(in crate::fleet::server) fn is_ours(what: &str) -> bool {
+    [START_IT, DOESNT_START, DOESNT_READ, HOLDS, ELSEWHERE].contains(&what)
+}
 
 /// How long it has to be up again before what failed while it was down is forgotten: one that crashes
 /// again and again never is.
@@ -453,7 +461,7 @@ pub(super) fn named(i: &SessionInfo, now: u64) -> bool {
 }
 
 /// Whether somebody stopped `i`, and it has no process.
-fn stopped(i: &SessionInfo) -> bool {
+pub(super) fn stopped(i: &SessionInfo) -> bool {
     i.state == SessionState::Stopped && i.status.is_none()
 }
 

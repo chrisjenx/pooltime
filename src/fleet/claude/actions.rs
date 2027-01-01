@@ -27,6 +27,17 @@ pub(super) const RESTART_WAIT: std::time::Duration = if cfg!(test) {
 /// that is still being delivered (and sends it twice when it tries again).
 pub const REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(50);
 
+/// How often a reply tries a session that is being started.
+const STARTING_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How long after the start ended, while a message still waits for the session. Not for as long as that
+/// one does: it waits in turn for whoever has the session's lock, which the reply does.
+const SETTLE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(300)
+} else {
+    std::time::Duration::from_secs(3)
+};
+
 /// How long a message to a sleeping session waits for a rewind or reply that has the session.
 const WAKE_LOCK_WAIT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(300)
@@ -62,7 +73,7 @@ impl Woken {
             job_id: job_id.to_owned(),
             restart: None,
             key: key.to_owned(),
-            _marked: super::lock::restarting(key),
+            _marked: super::lock::held(key),
         }
     }
 }
@@ -323,8 +334,10 @@ impl ClaudeCli {
 
     /// `claude respawn <job>`, for up to [`RESTART_TIMEOUT`]. A session started without
     /// [`APPROVE_PROJECT_MCP`] (by hand, or by an older pooltime) gets it first: a server its
-    /// repo's `.mcp.json` gained since would hold the restarted session on Claude Code's dialog.
+    /// repo's `.mcp.json` gained since would hold the restarted session on Claude Code's dialog. One
+    /// whose worktree is gone goes on in its project's folder ([`Self::leave_gone_folder`]).
     pub(super) async fn respawn(&self, job_id: &str) -> Result<()> {
+        self.leave_gone_folder(job_id).await?;
         let (dir, job) = (self.resolved_config_dir(), job_id.to_owned());
         let patched = tokio::task::spawn_blocking(move || {
             super::jobfiles::approve_project_mcp(&dir, &job).map(drop)
@@ -338,6 +351,22 @@ impl ClaudeCli {
         self.run_for(&["respawn", job_id], None, RESTART_TIMEOUT)
             .await
             .map(drop)
+    }
+
+    /// [`super::jobfiles::leave_gone_folder`], off the async workers: what every start of a job that
+    /// was there before needs first.
+    pub(crate) async fn leave_gone_folder(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<std::path::PathBuf>> {
+        let (dir, job) = (self.resolved_config_dir(), job_id.to_owned());
+        let left =
+            tokio::task::spawn_blocking(move || super::jobfiles::leave_gone_folder(&dir, &job));
+        let left = left.await??;
+        if left.is_some() {
+            tracing::info!(job = %job_id, "its worktree is gone; it goes on in its project's folder");
+        }
+        Ok(left)
     }
 
     pub async fn stop(&self, job_id: &str) -> Result<()> {
@@ -599,6 +628,16 @@ impl ClaudeCli {
             session_id: session_id.to_owned(),
             job_id: job_id.clone(),
         });
+        // Looked at before each try: a start that ends during one may have brought it up.
+        let mut started = tokio::time::Instant::now();
+        let mut on_its_way = || {
+            if super::lock::is_starting(&key) {
+                started = tokio::time::Instant::now();
+                return true;
+            }
+            super::lock::is_restarting(&key) && started.elapsed() < SETTLE
+        };
+        let mut starting = on_its_way();
         let mut delivery = self
             .deliver(
                 &dir,
@@ -640,6 +679,28 @@ impl ClaudeCli {
                     .await;
             }
         }
+        // Something starts it now (a message, a model change, the reply before this one). Claude Code
+        // clears what is queued for a session as it starts it, so what is queued meanwhile is lost: this
+        // waits until the session takes it.
+        while starting
+            && matches!(delivery, Delivery::NotRunning | Delivery::Unreachable(_))
+            && !dialog.is_some_and(|to| to.or_nowhere)
+        {
+            // What a start of its own needs, should that one fail.
+            if left() <= RESTART_WAIT {
+                bail!(super::lock::RESTARTING_NOW);
+            }
+            tokio::time::sleep(STARTING_POLL).await;
+            starting = on_its_way();
+            let words = Words {
+                text,
+                only: only.as_ref(),
+                guard: guard.as_ref(),
+            };
+            delivery = self
+                .deliver(&dir, &job_id, words, deadline, &mut timing.trace)
+                .await;
+        }
         timing.service = Some(step.elapsed());
         match delivery {
             Delivery::Sent => {
@@ -667,6 +728,8 @@ impl ClaudeCli {
                         bail!(crate::fleet::proto::AT_PROMPT);
                     }
                 }
+                // Before it is kept for the session: one that no start can help is not sent.
+                self.leave_gone_folder(&job_id).await?;
                 timing.path = "restart";
                 super::model::note_reply(&key);
                 let (d, j, t) = (dir.clone(), job_id.clone(), text.to_owned());
@@ -723,10 +786,11 @@ impl ClaudeCli {
             res
         });
         match tokio::time::timeout(wait, restart).await {
-            Ok(done) => done.map_err(Into::into).flatten().map_err(|e| {
+            // Why is in the log: its user reads this.
+            Ok(done) => done.map_err(Into::into).flatten().map_err(|_| {
                 anyhow::anyhow!(
-                    "{REPLY_QUEUED} but the session did not restart ({e:#}); it is sent when the \
-                     session next starts"
+                    "{REPLY_QUEUED}: the session could not be started. Open it in pooltime view to \
+                     see why; it gets the reply when it starts"
                 )
             }),
             // Still restarting; it delivers the reply when it is up.
@@ -990,7 +1054,11 @@ case "$1" in
   agents) if [ -f "$FAKE_DIR/hidden" ]; then n=$(cat "$FAKE_DIR/hidden"); if [ "$n" -gt 0 ]; then echo $((n-1)) > "$FAKE_DIR/hidden"; echo '[]'; exit 0; fi; fi; cat "$FAKE_DIR/agents.json" ;;
   --bg) printf 'backgrounded · e32fa35d · placed-by-server\n  claude agents ...\n' ;;
   stop|rm) [ -f "$FAKE_DIR/refuse" ] && { echo "kept: 1 unpushed commit"; exit 1; }; [ "$2" = "boom" ] && { echo "no such job" >&2; exit 3; }; true ;;
-  respawn) [ -n "$SLOW_RESPAWN" ] && sleep "$SLOW_RESPAWN"; echo "$2" >> "$FAKE_DIR/respawned" ;;
+  respawn) while [ -f "$FAKE_DIR/hold" ]; do sleep 0.05; done
+    [ -f "$FAKE_DIR/broken" ] && { echo "Error: no space left" >&2; exit 1; }
+    [ -f "$FAKE_DIR/looks" ] && cwd=$(sed -n 's/.*"cwd": *"\([^"]*\)".*/\1/p' "$FAKE_DIR/cfg/jobs/$2/state.json" 2>/dev/null)
+    [ -n "$cwd" ] && [ ! -d "$cwd" ] && { echo "Workspace not trusted. $cwd could not be resolved on disk." >&2; exit 1; }
+    [ -n "$SLOW_RESPAWN" ] && sleep "$SLOW_RESPAWN"; echo "$2" >> "$FAKE_DIR/respawned" ;;
 esac
 "#,
             )
@@ -1431,6 +1499,193 @@ esac
         }
     }
 
+    /// The job's file of a session asleep in `cwd`, under an id of its own (restarts are marked for the
+    /// whole process): the id, and the file.
+    fn asleep_in(fake: &Fake, n: u32, cwd: &Path) -> (String, PathBuf) {
+        let sid = format!("e32fa35d-{n}-2222-3333-444444444444");
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        let transcript = fake.dir.path().join("t.jsonl");
+        std::fs::write(&transcript, dialogs(&["t1"], 0)).unwrap();
+        let state = serde_json::json!({"sessionId": sid, "state": "done", "cwd": cwd, "originCwd": cwd,
+            "linkScanPath": transcript});
+        std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+        // As Claude Code does: it starts one only in a folder that is there.
+        std::fs::write(fake.dir.path().join("looks"), "").unwrap();
+        (sid, job.join("state.json"))
+    }
+
+    fn json(file: &Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+    }
+
+    /// Waits until `respawned` has a line per start, `n` of them.
+    async fn started(fake: &Fake, n: usize) {
+        let file = fake.dir.path().join("respawned");
+        let all = || std::fs::read_to_string(&file).unwrap_or_default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while all().lines().count() < n && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(all().lines().count(), n, "{:?}", fake.calls());
+    }
+
+    /// Claude Code doesn't start a session whose folder is gone. One whose worktree was removed goes on
+    /// in its project's folder, whatever wakes it.
+    #[tokio::test]
+    async fn whatever_wakes_a_session_whose_worktree_is_gone_starts_it_in_its_project() {
+        #[derive(Debug)]
+        enum By {
+            Reply,
+            Answer,
+            Message,
+            Notice,
+            TwoReplies,
+            ReplyAndMessage,
+            ReplyAfterAnOldOne,
+            Respawn,
+        }
+        let all = [
+            By::Reply,
+            By::Answer,
+            By::Message,
+            By::Notice,
+            By::TwoReplies,
+            By::ReplyAndMessage,
+            By::ReplyAfterAnOldOne,
+            By::Respawn,
+        ];
+        for (n, by) in (7801..).zip(all) {
+            let fake = Fake::new();
+            let cli = fake.cli();
+            let app = fake.dir.path().join("app");
+            std::fs::create_dir_all(&app).unwrap();
+            let (sid, file) = asleep_in(&fake, n, &app.join(".claude/worktrees/gone"));
+            let woken = |w: Result<Option<Woken>>| w.unwrap().unwrap();
+            let mut starts = 1;
+            let queued = match by {
+                By::Reply => {
+                    cli.reply_session(&sid, "go on").await.unwrap();
+                    vec!["go on"]
+                }
+                By::Answer => {
+                    let got = cli.reply_to_dialog(&sid, "Yes.", Some("t1")).await;
+                    got.unwrap();
+                    vec!["Yes."]
+                }
+                By::Message => {
+                    let mut w = woken(cli.wake_session(&sid).await);
+                    w.restart.take().unwrap().await.unwrap().unwrap();
+                    vec![]
+                }
+                By::Notice => {
+                    let mut w = woken(cli.wake_unless_stopped(&sid).await);
+                    w.restart.take().unwrap().await.unwrap().unwrap();
+                    vec![]
+                }
+                By::TwoReplies => {
+                    let (a, b) =
+                        tokio::join!(cli.reply_session(&sid, "a"), cli.reply_session(&sid, "b"));
+                    a.unwrap();
+                    b.unwrap();
+                    // The fake has no service to take the second one.
+                    starts = 2;
+                    vec!["a", "b"]
+                }
+                By::ReplyAndMessage => {
+                    let hold = fake.dir.path().join("hold");
+                    std::fs::write(&hold, "").unwrap();
+                    cli.reply_session(&sid, "go on").await.unwrap();
+                    let w = woken(cli.wake_session(&sid).await);
+                    assert!(w.restart.is_none(), "the reply starts it");
+                    std::fs::remove_file(&hold).unwrap();
+                    vec!["go on"]
+                }
+                By::ReplyAfterAnOldOne => {
+                    super::super::jobfiles::queue_prompt(
+                        &fake.dir.path().join("cfg"),
+                        "e32fa35d",
+                        "from before",
+                    )
+                    .unwrap();
+                    cli.reply_session(&sid, "go on").await.unwrap();
+                    vec!["from before", "go on"]
+                }
+                // A model change, a rewind, a move that was called off.
+                By::Respawn => {
+                    cli.respawn("e32fa35d").await.unwrap();
+                    vec![]
+                }
+            };
+            started(&fake, starts).await;
+            let now = json(&file);
+            assert_eq!(now["cwd"], serde_json::json!(app), "{by:?}");
+            assert_eq!(now["originCwd"], serde_json::json!(app), "{by:?}");
+            let mut got: Vec<_> = now["queuedPrompt"].as_str().unwrap_or("").lines().collect();
+            if matches!(by, By::TwoReplies) {
+                // Whichever came first.
+                got.sort_unstable();
+            }
+            assert_eq!(got, queued, "{by:?}");
+            assert_eq!(now["sessionId"], serde_json::json!(sid), "{by:?}");
+        }
+    }
+
+    /// With its project gone too, nothing can start it: that is said, in words, and nothing is kept
+    /// that would count as sent.
+    #[tokio::test]
+    async fn a_session_with_no_folder_left_says_so_and_keeps_no_reply() {
+        let fake = Fake::new();
+        let cli = fake.cli();
+        let lost = fake.dir.path().join("lost/.claude/worktrees/gone");
+        let (sid, file) = asleep_in(&fake, 7811, &lost);
+        let before = json(&file);
+        let want = format!(
+            "its folder is gone. Make it again on the session's machine, then try again: mkdir -p '{}'",
+            lost.display()
+        );
+        let said = cli.reply_session(&sid, "go on").await.unwrap_err();
+        assert_eq!(said.to_string(), want);
+        let said = cli.reply_to_dialog(&sid, "Yes.", Some("t1")).await;
+        assert_eq!(said.unwrap_err().to_string(), want);
+        let mut woken = cli.wake_session(&sid).await.unwrap().unwrap();
+        let said = woken.restart.take().unwrap().await.unwrap().unwrap_err();
+        assert_eq!(said.to_string(), want);
+        assert_eq!(json(&file), before, "nothing of it is kept");
+        assert!(!fake.calls().iter().any(|c| c.contains("|respawn ")));
+        // Made again, as it says: it goes.
+        std::fs::create_dir_all(&lost).unwrap();
+        // The message that could not wake it is kept still, and waits for who has the session's lock:
+        // the reply doesn't wait for that one in turn.
+        let t0 = std::time::Instant::now();
+        cli.reply_session(&sid, "go on").await.unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10));
+        drop(woken);
+        started(&fake, 1).await;
+        assert_eq!(json(&file)["cwd"], before["cwd"]);
+    }
+
+    /// Why Claude Code doesn't start one is for the log: the user reads what became of the reply.
+    #[tokio::test]
+    async fn a_reply_that_waits_for_a_session_says_so_in_words() {
+        let fake = Fake::new();
+        let (sid, file) = asleep_in(&fake, 7812, fake.dir.path());
+        std::fs::write(fake.dir.path().join("broken"), "").unwrap();
+        // However long the fake takes to fail on a busy machine.
+        let cli = fake.cli();
+        let said = loop {
+            if let Err(e) = cli.reply_session(&sid, "go on").await {
+                break e.to_string();
+            }
+        };
+        assert_eq!(
+            said,
+            "the reply is queued: the session could not be started. Open it in pooltime view to see \
+             why; it gets the reply when it starts"
+        );
+        assert_eq!(json(&file)["queuedPrompt"], "go on", "once");
+    }
+
     /// A session file with a dialog open per id, the last without a result.
     fn dialogs(ids: &[&str], done: usize) -> String {
         let row = |v: serde_json::Value| format!("{v}\n");
@@ -1611,28 +1866,91 @@ esac
         assert!(!fake.calls().iter().any(|c| c.contains("|respawn ")));
     }
 
+    /// Claude Code clears what is queued for a session as it starts it: a reply queued just then would be
+    /// lost, and counted as sent.
     #[tokio::test]
-    async fn a_second_reply_during_a_slow_restart_is_not_refused() {
+    async fn a_reply_to_a_session_that_is_being_started_waits_for_it_and_is_not_queued() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let fake = Fake::new();
-        let sid = "e32fa35d-1111-2222-3333-444444444444";
-        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
-        std::fs::create_dir_all(&job).unwrap();
-        std::fs::write(job.join("state.json"), r#"{"name":"n","state":"done"}"#).unwrap();
-        let mut slow = fake.cli();
-        slow.env.insert("SLOW_RESPAWN".into(), "3".into());
-        let key = slow.canonical_id(sid).await;
-        slow.reply_session(sid, "first").await.unwrap();
+        let root = fake.dir.path().to_owned();
+        let (sid, file) = asleep_in(&fake, 7821, &root);
+        std::fs::write(root.join("hold"), "").unwrap();
+        let mut cli = fake.cli();
+        cli.control_socket = Some(root.join("s"));
+        let listener = tokio::net::UnixListener::bind(root.join("s")).unwrap();
+        let (tried, mut tries) = tokio::sync::mpsc::unbounded_channel();
+        let up = root.join("respawned");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                let mut read = tokio::io::BufReader::new(read);
+                read.read_line(&mut line).await.unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let there = up.exists();
+                let answer = match req["op"].as_str() {
+                    Some("has") => serde_json::json!({"ok": true, "op": "has", "present": there}),
+                    Some("reply") if there => serde_json::json!({"ok": true}),
+                    _ => serde_json::json!({"ok": false, "code": "ENOJOB", "error": "no such job"}),
+                };
+                write
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+                if req["op"] == "reply" {
+                    let _ = tried.send((req["text"].clone(), there));
+                }
+            }
+        });
+        // Another session's message starts it, and isn't written to it before the reply comes.
+        let woken = cli.wake_session(&sid).await.unwrap().unwrap();
+        assert!(woken.restart.is_some());
+        let (c, s) = (cli.clone(), sid.clone());
+        let reply = tokio::spawn(async move { c.reply_session(&s, "go on").await });
+        assert_eq!(tries.recv().await.unwrap(), ("go on".into(), false));
+        std::fs::remove_file(root.join("hold")).unwrap();
+        reply.await.unwrap().unwrap();
+        let mut taken = 0;
+        while let Ok((_, there)) = tries.try_recv() {
+            taken += usize::from(there);
+        }
+        assert_eq!(taken, 1, "once");
+        assert_eq!(json(&file)["queuedPrompt"], serde_json::Value::Null);
+        let calls = fake.calls();
+        let starts = calls.iter().filter(|c| c.contains("|respawn ")).count();
+        assert_eq!(starts, 1, "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_second_reply_during_a_slow_restart_waits_for_its_end() {
+        let fake = Fake::new();
+        // Its own id: restarts are marked for the whole process.
+        let (sid, file) = asleep_in(&fake, 7822, fake.dir.path());
+        let hold = fake.dir.path().join("hold");
+        std::fs::write(&hold, "").unwrap();
+        let cli = fake.cli();
+        let key = cli.canonical_id(&sid).await;
+        cli.reply_session(&sid, "first").await.unwrap();
         // Its restart goes on in the background, marked; the session's lock is free.
         assert!(super::super::lock::is_restarting(&key));
-        let t0 = std::time::Instant::now();
-        slow.reply_session(sid, "second").await.unwrap();
-        assert!(
-            t0.elapsed() < std::time::Duration::from_millis(1500),
-            "not held up by the first restart: {:?}",
-            t0.elapsed()
-        );
-        let queued = std::fs::read_to_string(job.join("state.json")).unwrap();
-        assert!(queued.contains(r"first\nsecond"), "{queued}");
+        let queued = || std::fs::read_to_string(&file).unwrap();
+        // Out of time before it has started: not sent, which whoever sent it hears, and not queued.
+        let short = RESTART_WAIT + std::time::Duration::from_secs(1);
+        let got = cli.reply_session_within(&sid, "early", None, false, short);
+        let e = got.await.unwrap_err().to_string();
+        // The second one on a busy machine. The server knows both as passing.
+        let passing = ["try again when", "no time left to send"];
+        assert!(passing.iter().any(|w| e.contains(w)), "{e}");
+        assert!(!queued().contains("early"), "{}", queued());
+
+        let c = cli.clone();
+        let second = tokio::spawn(async move { c.reply_session(&sid, "second").await });
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(!second.is_finished() && !queued().contains("second"));
+        std::fs::remove_file(&hold).unwrap();
+        second.await.unwrap().unwrap();
+        // The session isn't up after all (no service here): it is queued for a start of its own.
+        assert!(queued().contains(r"first\nsecond"), "{}", queued());
         // The marker goes when the restarts end.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while super::super::lock::is_restarting(&key) && std::time::Instant::now() < deadline {

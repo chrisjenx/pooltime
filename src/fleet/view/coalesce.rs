@@ -110,8 +110,12 @@ impl Coalescer {
 
     /// Every change not sent yet, now (the view is closing).
     pub fn flush(&mut self) -> Vec<Send> {
+        // At the end there is no answer to wait for: a newer stamp goes after the one on its way, and
+        // pin moves, else sent one at a time, go together.
+        for o in self.orders.values_mut() {
+            o.in_flight &= o.base == Some(o.want);
+        }
         let mut out = self.take_all();
-        // Pin moves go one at a time; at the end there is no answer to wait for.
         out.extend(
             std::mem::take(&mut self.pins)
                 .into_iter()
@@ -328,5 +332,17 @@ mod tests {
         c.move_pin(sess("3", 0), 1, t0);
         assert_eq!(c.flush().len(), 3);
         assert!(c.flush().is_empty());
+    }
+
+    #[test]
+    fn a_move_made_while_another_is_on_its_way_goes_out_at_the_end() {
+        let (mut c, now) = (Coalescer::default(), Instant::now());
+        let a = sess("a", 1);
+        c.reorder(vec![(a.clone(), 5)], now);
+        assert_eq!(c.due(now + QUIET), [Send::Order(a.clone(), 5)]);
+        // Nothing new: what is on its way is not sent twice.
+        assert_eq!(c.flush(), []);
+        c.reorder(vec![(a.clone(), 9)], now + QUIET);
+        assert_eq!(c.flush(), [Send::Order(a, 9)]);
     }
 }

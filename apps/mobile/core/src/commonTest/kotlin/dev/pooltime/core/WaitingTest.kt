@@ -465,7 +465,7 @@ class SessionLinkTest {
 
 class WaitingNotificationsTest {
     private fun s(id: String, state: SessionState) = FleetSession(machine = "mini-1", sessionId = id, name = "fix $id", state = state)
-    private fun live(vararg s: FleetSession) = dev.pooltime.core.repo.SessionsState(snapshot = Snapshot(sessions = s.toList()))
+    private fun live(vararg s: FleetSession) = dev.pooltime.core.repo.SessionsState(snapshot = Snapshot(sessions = s.toList(), serverCapabilities = listOf(dev.pooltime.core.proto.ServerCapability.APP_PRESENCE)))
 
     private class Recorder : dev.pooltime.core.notify.Notifier {
         val posted = mutableListOf<String>()
@@ -486,11 +486,11 @@ class WaitingNotificationsTest {
         }
     }
 
-    private fun kotlinx.coroutines.test.TestScope.setup(foreground: Boolean, on: Boolean = true): Triple<kotlinx.coroutines.flow.MutableStateFlow<dev.pooltime.core.repo.SessionsState>, kotlinx.coroutines.flow.MutableStateFlow<Boolean>, Pair<Recorder, dev.pooltime.core.notify.WaitingNotifications>> {
+    private fun kotlinx.coroutines.test.TestScope.setup(foreground: Boolean, on: Boolean = true, registered: Boolean = true): Triple<kotlinx.coroutines.flow.MutableStateFlow<dev.pooltime.core.repo.SessionsState>, kotlinx.coroutines.flow.MutableStateFlow<Boolean>, Pair<Recorder, dev.pooltime.core.notify.WaitingNotifications>> {
         val states = kotlinx.coroutines.flow.MutableStateFlow(dev.pooltime.core.repo.SessionsState())
         val fg = kotlinx.coroutines.flow.MutableStateFlow(foreground)
         val rec = Recorder()
-        val w = dev.pooltime.core.notify.WaitingNotifications(states, { on }, rec, backgroundScope, fg)
+        val w = dev.pooltime.core.notify.WaitingNotifications(states, { on }, rec, backgroundScope, fg) { registered }
         w.start()
         return Triple(states, fg, rec to w)
     }
@@ -522,6 +522,79 @@ class WaitingNotificationsTest {
         testScheduler.runCurrent()
         assertEquals(emptyList(), rec.posted)
         assertEquals(listOf("a"), cues)
+    }
+
+    @Test
+    fun what_one_waits_for_is_said_in_plain_words() {
+        fun says(needs: String?, s: (FleetSession) -> FleetSession = { it }) = dev.pooltime.core.notify.waitsFor(s(s("a", SessionState.Blocked).copy(needs = needs)))
+        assertEquals("Wants to run a command", says("approve Bash: git push origin main"))
+        assertEquals("Wants to use mcp__shop__buy", says("approve mcp__shop__buy"))
+        assertEquals("Asks for your permission", says(null) { it.copy(waitingFor = "permission") })
+        assertEquals("Has a plan for you to approve", says("approve ExitPlanMode"))
+        assertEquals("Which colour? (Red · Blue)", says("answer: Which colour? (Red · Blue)"))
+        assertEquals("Plug in the test phone", says(null) { it.copy(state = SessionState.Working, needsYou = dev.pooltime.core.proto.NeedsYou(what = "Plug in the test phone")) })
+        // What it stands at goes before its flag, and that before what it only wrote.
+        val flagged = { f: FleetSession -> f.copy(needsYou = dev.pooltime.core.proto.NeedsYou(what = "Plug in the test phone")) }
+        assertEquals("Wants to run a command (and 1 more)", says("approve Bash: ls") { flagged(it).copy(promptHooks = listOf("p1", "p2")) })
+        assertEquals("Which colour?", says("answer: Which colour?", flagged))
+        assertEquals("Plug in the test phone", says("Shall I go on?", flagged))
+        assertEquals("2 questions", says(null) { it.copy(state = SessionState.Working, board = dev.pooltime.core.board.BoardInfo("shop", 2, "v2", "/home/user/board.json", live = true)) })
+        assertEquals("Waits for your answer", says(null))
+    }
+
+    /** What one waits for that an assistant looks after, the server's push for the assistant tells of: no notification, no banner, and that one stays. */
+    @Test
+    fun what_an_assistant_looks_after_alerts_nobody_here() = kotlinx.coroutines.test.runTest {
+        fun of(s: FleetSession, waits: Boolean) = s.copy(alertsWith = dev.pooltime.core.proto.AlertsWith("shop", "lead", waits))
+        for (foreground in listOf(false, true)) {
+            val (states, _, rw) = setup(foreground)
+            val (rec, w) = rw
+            val cues = mutableListOf<String>()
+            backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) { w.inApp.collect { cues += it.sessionId } }
+            fun next(vararg s: FleetSession) {
+                states.value = live(*s)
+                testScheduler.runCurrent()
+            }
+            val rests = of(s("lead", SessionState.Done), false)
+            next(rests, of(s("a", SessionState.Working), false), s("b", SessionState.Working))
+            next(rests, of(s("a", SessionState.Blocked), true), s("b", SessionState.Blocked))
+            assertEquals(listOf("b"), rec.posted + cues)
+            // "b" told of its question itself; then the assistant takes it on.
+            next(rests, of(s("a", SessionState.Blocked), true), of(s("b", SessionState.Blocked), true))
+            assertEquals(emptyList(), rec.cleared)
+            next(rests, of(s("a", SessionState.Working), false), of(s("b", SessionState.Working), false))
+            assertEquals(listOf("b"), rec.posted + cues)
+        }
+    }
+
+    /** Where no push comes, the app tells of it as of any other session. */
+    @Test
+    fun without_a_push_the_app_alerts_of_it_itself() = kotlinx.coroutines.test.runTest {
+        fun a(state: SessionState) = s("a", state).copy(alertsWith = dev.pooltime.core.proto.AlertsWith("shop", "lead", state == SessionState.Blocked))
+        for ((registered, able) in listOf(false to true, true to false, true to true)) {
+            val (states, _, rw) = setup(foreground = false, registered = registered)
+            for (state in listOf(SessionState.Working, SessionState.Blocked)) {
+                states.value = live(a(state)).let { if (able) it else it.copy(snapshot = it.snapshot!!.copy(serverCapabilities = emptyList())) }
+                testScheduler.runCurrent()
+            }
+            assertEquals(if (registered && able) emptyList() else listOf("a"), rw.first.posted, "$registered $able")
+        }
+    }
+
+    /** The sweep on return leaves the assistant's notification while anything it tells of is open. */
+    @Test
+    fun the_assistants_notification_stays_while_it_has_a_question() = kotlinx.coroutines.test.runTest {
+        fun lead(waits: Boolean) = s("lead", SessionState.Done).copy(alertsWith = dev.pooltime.core.proto.AlertsWith("shop", "lead", waits))
+        val (states, fg, rw) = setup(foreground = false)
+        for ((waits, kept) in listOf(true to setOf("lead"), false to emptySet())) {
+            fg.value = false
+            testScheduler.runCurrent()
+            fg.value = true
+            testScheduler.runCurrent()
+            states.value = live(lead(waits))
+            testScheduler.runCurrent()
+            assertEquals(kept, rw.first.kept.last())
+        }
     }
 
     @Test
@@ -557,6 +630,65 @@ class WaitingNotificationsTest {
         states.value = live(s("c", SessionState.Blocked)).copy(cached = true)
         testScheduler.runCurrent()
         assertEquals(2, rec.kept.size)
+    }
+
+    /** Back after a while: the list from before sweeps nothing while it connects, and what the new one brings has no banner. */
+    @Test
+    fun only_the_new_list_sweeps_and_it_cues_nothing() = kotlinx.coroutines.test.runTest {
+        val (states, fg, rw) = setup(foreground = true)
+        val (rec, w) = rw
+        val cues = mutableListOf<String>()
+        backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) { w.inApp.collect { cues += it.sessionId } }
+        fun next(state: dev.pooltime.core.repo.SessionsState) {
+            states.value = state
+            testScheduler.runCurrent()
+        }
+        val before = live(s("a", SessionState.Working), s("b", SessionState.Working)).copy(updatedAt = 1)
+        next(before)
+        rec.kept.clear()
+        for (front in listOf(false, true)) {
+            fg.value = front
+            testScheduler.runCurrent()
+        }
+        next(before.copy(link = dev.pooltime.core.repo.Link.Connecting))
+        assertEquals(emptyList(), rec.kept)
+        next(live(s("a", SessionState.Blocked), s("b", SessionState.Working)).copy(updatedAt = 2))
+        assertEquals(listOf(setOf("a")), rec.kept)
+        assertEquals(emptyList(), cues)
+        next(live(s("a", SessionState.Blocked), s("b", SessionState.Blocked)).copy(updatedAt = 3))
+        assertEquals(listOf("b"), cues)
+    }
+
+    /** The first list can overtake the word that the app is on screen: what the next one brings has its banner. */
+    @OptIn(kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi::class)
+    @Test
+    fun a_list_before_the_word_of_the_foreground_takes_no_cue_along() = kotlinx.coroutines.test.runTest {
+        val fg = kotlinx.coroutines.flow.MutableStateFlow(true)
+        val late = object : kotlinx.coroutines.flow.StateFlow<Boolean> by fg {
+            override suspend fun collect(collector: kotlinx.coroutines.flow.FlowCollector<Boolean>): Nothing {
+                kotlinx.coroutines.delay(100)
+                fg.collect(collector)
+            }
+        }
+        val states = kotlinx.coroutines.flow.MutableStateFlow(live(s("a", SessionState.Working)).copy(updatedAt = 1))
+        val rec = Recorder()
+        val w = dev.pooltime.core.notify.WaitingNotifications(states, { true }, rec, backgroundScope, late) { true }
+        val cues = mutableListOf<String>()
+        backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) { w.inApp.collect { cues += it.sessionId } }
+        w.start()
+        testScheduler.runCurrent()
+        assertEquals(1, rec.kept.size)
+        testScheduler.advanceTimeBy(200)
+        states.value = live(s("a", SessionState.Blocked)).copy(updatedAt = 2)
+        testScheduler.runCurrent()
+        assertEquals(listOf("a"), cues)
+        assertEquals(1, rec.kept.size)
+    }
+
+    @Test
+    fun a_long_question_is_cut_between_letters() {
+        val needs = "x".repeat(98) + "\uD83D\uDE00 and more"
+        assertEquals("x".repeat(98) + "…", dev.pooltime.core.notify.alertOf(s("a", SessionState.Blocked).copy(needs = needs)).body)
     }
 
     @Test

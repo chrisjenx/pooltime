@@ -84,6 +84,12 @@ fun keptAll(echoed: kotlinx.serialization.json.JsonObject?, caps: PushCaps?): Bo
     return flag("draws") == caps.draws && flag("clears") == caps.clears
 }
 
+/**
+ * Whether a push of this kind is drawn here: none while the app is on the screen ([visible]) or with notifications
+ * off, which the server may not know yet. A `clear` always counts.
+ */
+fun draws(event: String?, visible: Boolean, on: Boolean): Boolean = event == "clear" || on && !visible
+
 /** No push on this build (and in tests by default). */
 object NoPush : PushProvider {
     override val platform = "none"
@@ -211,6 +217,11 @@ class PushRegistrar(
         }
     }
 
+    /** The connection is there again: what couldn't be told the server goes now. */
+    suspend fun retry() {
+        if (_status.value is PushStatus.Failed) sync()
+    }
+
     /** Leaving the fleet: tell the server to forget this device's token while the token still works. */
     suspend fun unregisterNow() = lock.withLock {
         val api = connection.api()
@@ -219,6 +230,9 @@ class PushRegistrar(
         prefs.set(SENT, null)
         _status.value = PushStatus.Off
     }
+
+    /** Whether the server has this device to push to. */
+    fun isRegistered(): Boolean = registered() != null
 
     private data class Watched(val server: String?, val on: Boolean, val notify: NotificationPrefs, val token: String?)
 

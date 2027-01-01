@@ -65,7 +65,8 @@ fun withLine(s: FleetSession, room: Int = Int.MAX_VALUE): String? = s.with?.let 
 /** The same for a screen reader, which has no word for the arrow. */
 fun withSpoken(s: FleetSession): String? = withLine(s)?.replaceFirst("→ ", "asked by ")
 
-private fun cut(text: String, room: Int): String {
+/** [text] in [room] characters, with an ellipsis where it is cut and never half an emoji. */
+internal fun cut(text: String, room: Int): String {
     if (text.length <= room) return text
     val n = room - 1
     return text.take(if (n > 0 && text[n - 1].isHighSurrogate()) n - 1 else n).trimEnd() + "…"
@@ -209,7 +210,7 @@ fun counts(snap: Snapshot, assistants: List<Assistant> = emptyList()): Counts {
             auto++
             continue
         }
-        when (at[s.sessionId]?.let { if (it.waits) Group.NeedsInput else workGroup(s) } ?: stateGroup(s)) {
+        when (at[s.sessionId]?.let { if (it.counts || it.stuck) Group.NeedsInput else workGroup(s) } ?: stateGroup(s)) {
             Group.NeedsInput -> b++
             Group.Working, Group.Pinned -> w++
             Group.Idle -> i++
@@ -220,7 +221,7 @@ fun counts(snap: Snapshot, assistants: List<Assistant> = emptyList()): Counts {
         }
     }
     val here = snap.sessions.mapTo(HashSet()) { it.sessionId }
-    b += assistants.count { it.asks.isNotEmpty() && it.id !in here }
+    b += assistants.count { it.counts && it.id !in here }
     return Counts(b, w, c, i, sc, auto, news = (snap.sessions + snap.offlineSessions).count { it.automated == null && it.news?.seen == false })
 }
 

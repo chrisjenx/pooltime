@@ -29,6 +29,10 @@ Only the `POOLTIME_` prefix is read; generic `PORT`/`HOST` are ignored.
 | `POOLTIME_EXPORT_PASSPHRASE` | passphrase for `accounts export` and `import`, when no `--passphrase-file` is given ([Accounts](accounts.md)) |
 | `POOLTIME_FIXTURE_STATE` | dev only: serve dashboard reads from a JSON fixture ([Dashboard](dashboard.md)) |
 
+Documented elsewhere: the install script's `POOLTIME_INSTALL_DIR`, `POOLTIME_VERSION` and
+`POOLTIME_ALLOW_UNSIGNED` ([Install](install.md)), and `POOLTIME_SETUP_*` of a fleet machine's setup
+script ([Fleet rollout](fleet-rollout.md)).
+
 The background service sets only `POOLTIME_HOME`; put anything else it needs in `config.toml`.
 
 ## Top level
@@ -216,14 +220,15 @@ compressing for that provider until the next restart, so a change upstream never
 
 ## Other files
 
-- `models.toml`: the model table and family mappings (Claude family → Codex route). Edit from the
-  dashboard's **Mappings** view; `pooltime models list` shows the result.
+- `models.toml`: the model table and family mappings (Claude family → Codex route). The
+  dashboard's **Mappings** view shows and edits the mappings; `pooltime models list` lists the
+  models only.
 - `accounts/<name>/account.toml`: per-account provider, email/identity, priority, weight.
 
 ## Example
 
 ```toml
-port = 3470
+port = 3465
 
 [routing]
 codex_max_inflight = 2

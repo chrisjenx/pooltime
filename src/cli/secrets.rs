@@ -65,7 +65,8 @@ pub enum SecretsCmd {
     /// one given is there with a different value or under an item that is not usable as a key.
     Add(AddArgs),
     /// Add the guard rules that keep Claude sessions away from the Bitwarden login to Claude Code
-    /// profiles' settings.json (default: every profile the fleet agent serves). Exit 1 when one
+    /// profiles' settings.json (default: of those the fleet agent serves, the first one and any
+    /// that uses the pool). Exit 1 when one
     /// still lacks them; with --check, also when one allows `pooltime secrets run` without auto
     /// mode's check.
     Guard {

@@ -141,8 +141,9 @@ fun ColumnScope.ModelSheetContent(c: ModelControl.Shown, onSwitch: (model: Strin
         is ModelControl.Failed -> c.model to c.effort
         is ModelControl.Idle -> null to null
     }
-    var model by remember(c) { mutableStateOf(wantModel ?: baseModel) }
-    var effort by remember(c) { mutableStateOf(wantEffort ?: baseEffort) }
+    // What is picked stays while the session goes on (a turn that ends, another answer): only another start takes its place.
+    var model by remember(baseModel, wantModel) { mutableStateOf(wantModel ?: baseModel) }
+    var effort by remember(baseEffort, wantEffort) { mutableStateOf(wantEffort ?: baseEffort) }
     val sendModel = model?.takeIf { it != baseModel }
     val sendEffort = effort?.takeIf { it != baseEffort && now.effortFixedBy == null }
     val sending = c is ModelControl.Pending && c.sending

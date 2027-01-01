@@ -240,6 +240,12 @@ fn tail(text: &str, n: usize) -> Vec<&str> {
 
 async fn logs(paths: &Paths, name: &str, follow: bool, n: usize) -> anyhow::Result<i32> {
     let path = crate::plugins::log_path(paths, name);
+    if !path.exists() && builtin::find(builtins(), name).is_none() {
+        // A plugin that was taken out of the config keeps its log.
+        if !Config::load(paths)?.plugins.entries.contains_key(name) {
+            bail!("no plugin {name} (see `pooltime plugin list`)");
+        }
+    }
     let text = match std::fs::read(&path) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(_) if follow => String::new(),
@@ -248,9 +254,8 @@ async fn logs(paths: &Paths, name: &str, follow: bool, n: usize) -> anyhow::Resu
             return Ok(0);
         }
     };
-    let mut out = std::io::stdout();
     for l in tail(&text, n) {
-        writeln!(out, "{l}")?;
+        println!("{l}");
     }
     if !follow {
         return Ok(0);
@@ -271,8 +276,8 @@ async fn logs(paths: &Paths, name: &str, follow: bool, n: usize) -> anyhow::Resu
             let mut buf = Vec::new();
             f.read_to_end(&mut buf)?;
             pos += buf.len() as u64;
-            out.write_all(&buf)?;
-            out.flush()?;
+            print!("{}", String::from_utf8_lossy(&buf));
+            std::io::stdout().flush()?;
         }
     }
 }

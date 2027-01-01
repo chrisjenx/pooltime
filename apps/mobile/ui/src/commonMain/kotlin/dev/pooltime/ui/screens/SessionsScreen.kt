@@ -76,6 +76,7 @@ import dev.pooltime.core.util.debugLog
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -183,7 +184,10 @@ fun SessionsScreen(
     val kept by vm.kept.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val haptics = rememberHaptics()
-    var searching by remember { mutableStateOf(false) }
+    // The words outlive this screen (a session opened from the list, the phone turned), and so does their field.
+    var searching by rememberSaveable { mutableStateOf(ui.query.isNotEmpty()) }
+    // Opened by a tap it takes the keyboard; come back to, it waits for one.
+    var tapped by remember { mutableStateOf(false) }
     var profileSheet by remember { mutableStateOf(false) }
     var machinesSheet by remember { mutableStateOf(false) }
     // Ages tick without a new snapshot.
@@ -235,7 +239,11 @@ fun SessionsScreen(
                         }
                     },
                     actions = {
-                        IconButton(onClick = { searching = !searching }) { Icon(Icons.Default.Search, "Search") }
+                        IconButton(onClick = {
+                            searching = !searching
+                            tapped = searching
+                            if (!searching) vm.setQuery("")
+                        }) { Icon(Icons.Default.Search, "Search") }
                         IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
                     },
                     // What needs a look wraps under the count instead of being cut off.
@@ -287,7 +295,7 @@ fun SessionsScreen(
                     onValueChange = vm::setQuery,
                     placeholder = { Text("Search  ·  s:needs  n:name") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.edge, vertical = Spacing.xs).focusOnShow(),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.edge, vertical = Spacing.xs).then(if (tapped) Modifier.focusOnShow() else Modifier),
                 )
             }
             // The counts wrap onto a second line rather than squeezing; the grouping toggle lives
@@ -685,14 +693,14 @@ private fun AssistantRow(a: Assistant, offline: OfflineMark?, now: Long, selecte
                 .then(if (s != null) Modifier.sessionColorBar(sessionColor(s)) else Modifier)
                 .combinedClickable(onClick = onOpen).padding(start = SessionColorBarWidth + 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
         ) {
-            if (a.asks.isNotEmpty()) Box(glyph.size(12.dp).background(needs, androidx.compose.foundation.shape.CircleShape))
+            if (a.open > 0) Box(glyph.size(12.dp).background(needs, androidx.compose.foundation.shape.CircleShape))
             else if (s == null || offline != null) OfflineGlyph(glyph) else StateGlyph(s, glyph)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(a.list.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 val own = s?.takeIf { a.stuck }?.let { it.needsYou?.what ?: summary(it) }?.ifBlank { null }
                 Text(
-                    if (a.asks.isNotEmpty()) questions(a.asks.size) else own ?: if (offline != null) "${offlineNote(offline, now)} · ${underWay(a.list)}" else underWay(a.list),
+                    if (a.open > 0) questions(a.open) else own ?: if (offline != null) "${offlineNote(offline, now)} · ${underWay(a.list)}" else underWay(a.list),
                     style = MaterialTheme.typography.bodyMedium, color = if (a.waits) needs else c.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
                 // What it last told its owner, until they have seen it.
