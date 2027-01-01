@@ -6,7 +6,7 @@ use super::stands::plain;
 use super::Whole;
 use crate::fleet::proto::{FleetSession, SessionInfo};
 use crate::fleet::server::covers;
-use crate::fleet::server::push::watch::needs_input;
+use crate::fleet::server::push::watch::{needs_input, on_board};
 use crate::fleet::view::allow::{at_a_plan, at_a_prompt, only_there};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,15 +15,25 @@ pub enum Kind {
     Question,
     /// The assistant proposes to work in another way.
     Change,
+    /// It does something for good by itself, unless they say no.
+    Announced,
+    /// A request is at a step of theirs, and more comes after it.
+    Step,
+    /// Everything but their own step of a request has passed: a press closes it. Nothing stands still
+    /// for that.
+    Close,
 }
 
 /// One thing that waits for the owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Open {
     /// The same for as long as it is the same thing: `Q7`, `C2`, `prompt:<session>:<id>`,
-    /// `dialog:<session>:<id>`, or `session:<session>` where nothing tells one wait from the next.
+    /// `dialog:<session>:<id>`, or `session:<session>` where nothing tells one wait from the next. `D4`
+    /// for what is announced, `R5` for a request at a step of theirs.
     pub key: String,
     pub kind: Kind,
+    /// The request that it is about, for what is on the list itself.
+    pub request: Option<u64>,
     /// The session that waits, for what isn't on the list itself.
     pub session: Option<String>,
     /// That session has an amber row of its own in the session list, as it isn't folded away with the
@@ -82,33 +92,92 @@ impl Whole {
         let own = |key, kind, text: &str, at| Open {
             key,
             kind,
+            request: None,
             session: None,
             stands_itself: false,
             text: plain(text),
             at: Some(at),
         };
         let asked = self.questions.iter().filter(|(_, q)| q.open());
-        let asked = asked.map(|(n, q)| own(format!("Q{n}"), Kind::Question, &q.text, q.at));
+        let asked = asked.map(|(n, q)| Open {
+            request: q.request,
+            ..own(format!("Q{n}"), Kind::Question, &q.text, q.at)
+        });
         let changes = self.changes.iter().filter(|(_, c)| c.open());
         let changes = changes.map(|(n, c)| own(format!("C{n}"), Kind::Change, &c.in_short(), c.at));
         let mut all: Vec<Open> = asked.chain(changes).collect();
         for s in sessions.iter().filter(|s| s.offline_since.is_none()) {
             let assistant = self.is_assistant(&s.info);
-            // The assistant's own flag is its session's, not the list's: it has its own words and push.
-            let flag = s.info.needs_you.is_some() && !assistant;
-            if (assistant || self.has_session(profile, project, &s.info))
-                && (needs_input(s) || flag)
-            {
-                all.extend(self.waits_of(s, assistant));
+            if !assistant && !self.has_session(profile, project, &s.info) {
+                continue;
+            }
+            if let Some(asks) = self.waits_at(s) {
+                all.extend(self.waits_of(s, asks, assistant));
             }
         }
         all.sort_by_key(|o| o.at.unwrap_or(u64::MAX));
         all
     }
 
-    /// What `s` waits for: each permission prompt, its dialog, or only that it waits.
-    fn waits_of(&self, s: &FleetSession, assistant: bool) -> Vec<Open> {
-        let (asks, s) = (needs_input(s), &s.info);
+    /// Whether `s`, a session of this list, waits for the owner, and then whether with a question of its own:
+    /// the same as what alerts their phone. What the assistant says beside its questions is about them.
+    pub fn waits_at(&self, s: &FleetSession) -> Option<bool> {
+        let assistant = self.is_assistant(&s.info);
+        let listed = self.questions.values().any(|q| q.open());
+        let beside = assistant && listed;
+        let for_assistant = covers::for_assistant(&s.info) && (!assistant || listed);
+        let asks = needs_input(s) && !for_assistant;
+        // The assistant's own flag is its session's, not the list's: it has its own words and push.
+        let flag = s.info.needs_you.as_ref().is_some_and(|f| !f.ended) && !assistant;
+        (asks || flag || (on_board(s) && !beside)).then_some(asks)
+    }
+
+    /// [`Whole::open`], and what else they can press: a no to what is announced, and each request that is at
+    /// their own step.
+    pub fn all_open(
+        &self,
+        profile: &str,
+        project: &str,
+        sessions: &[FleetSession],
+        now: u64,
+    ) -> Vec<Open> {
+        let more = |key, kind, request, text: &str, at| Open {
+            key,
+            kind,
+            request,
+            session: None,
+            stands_itself: false,
+            text: plain(text),
+            at,
+        };
+        let soon = self.decisions.iter().filter(|(_, d)| d.waits(now));
+        let soon = soon.map(|(n, d)| {
+            let key = format!("D{n}");
+            more(key, Kind::Announced, d.request, &d.what, Some(d.at))
+        });
+        let mut all = self.open(profile, project, sessions);
+        all.extend(soon);
+        // One that something else is open about stands with that.
+        let asked = self.asks_by_request(&all);
+        let free = |n: &&u64| !self.open_family(**n).iter().any(|m| asked.contains_key(m));
+        let steps = self.requests.keys().filter(free).filter_map(|n| {
+            let p = self.press(*n)?;
+            let kind = match p.closes {
+                true => Kind::Close,
+                false => Kind::Step,
+            };
+            Some(more(format!("R{n}"), kind, Some(*n), &p.title, p.live().0))
+        });
+        let steps: Vec<Open> = steps.collect();
+        all.extend(steps);
+        all.sort_by_key(|o| o.at.unwrap_or(u64::MAX));
+        all
+    }
+
+    /// What `s` waits for: each permission prompt, its dialog, or only that it waits, as with a flag or
+    /// questions on its board.
+    fn waits_of(&self, s: &FleetSession, asks: bool, assistant: bool) -> Vec<Open> {
+        let s = &s.info;
         let id = &s.session_id;
         let prompts = s.prompt_hooks.iter().filter(|_| asks);
         let mut keys: Vec<String> = prompts.map(|p| format!("prompt:{id}:{p}")).collect();
@@ -121,6 +190,7 @@ impl Whole {
             text: self.wants(s, asks, &key),
             key,
             kind: Kind::Question,
+            request: None,
             session: Some(id.clone()),
             stands_itself: !assistant && (s.automated.is_none() || s.pinned),
             at: s.needs_you.as_ref().filter(|_| !asks).map(|f| f.since),
@@ -140,7 +210,10 @@ impl Whole {
         let asked = s.asked.as_ref().map(|a| plain(&a.text));
         let flag = s.needs_you.as_ref().map(|f| plain(&f.what));
         let needs = s.needs.as_deref().filter(|_| asks).map(plain);
-        let said = asked.or(flag).or(needs).filter(|t| !t.is_empty());
+        let board = s.board.as_ref().filter(|b| b.live && b.waiting > 0);
+        let board = board.and_then(|b| b.asks.as_deref()).map(plain);
+        let said = asked.or(flag).or(needs).or(board);
+        let said = said.filter(|t| !t.is_empty());
         said.unwrap_or_else(|| format!("{name} waits for you"))
     }
 }

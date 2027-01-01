@@ -127,6 +127,9 @@ async fn handle(
             let sets_up = assistant
                 .as_ref()
                 .is_some_and(|a| a.set_up && a.running == Running::SettingUp);
+            if let Some(a) = &assistant {
+                list_tools::acted(&state, &a.list).await;
+            }
             match name {
                 _ if refused.is_some() => refused.unwrap_or_default(),
                 Some(name @ ("list_show" | "list_look" | "list_setup"))

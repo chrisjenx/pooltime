@@ -124,8 +124,8 @@ fn a_change_stands_apart_and_never_opens_by_itself() {
     let mut l = shop(&["Q7"]);
     l["changes"]["C1"] = change();
     let mut p = open(&l, less(&["Q7"]).1, (104, 40));
-    p.has("1 to answer · 1 change");
-    p.has("⇄ What it decides: Releases   ●○○ ask me → ●●○ ask about some");
+    p.has("2 to answer");
+    p.has(" ? May it decide more by itself? Releases: “ask about some” instead of “ask me”");
     // The last question is answered: nothing opens.
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
@@ -140,7 +140,7 @@ fn a_change_stands_apart_and_never_opens_by_itself() {
 }
 
 #[test]
-fn a_yes_takes_a_press_and_goes_after_ten_seconds() {
+fn a_yes_takes_a_press_and_goes_at_once() {
     let (mut p, _) = proposed((104, 40));
     p.key(KeyCode::Enter);
     p.has("╭─ What it decides: Releases ─");
@@ -156,13 +156,10 @@ fn a_yes_takes_a_press_and_goes_after_ten_seconds() {
     assert!(p.app.lists.held.is_empty());
     p.has("not sent: enter again");
     p.key(KeyCode::Enter);
-    p.has("starts in 10s, on your yes");
+    p.has("your yes is on its way");
     p.hasnt("Changed");
     // A stray `enter` on it takes nothing back.
     p.quick(KeyCode::Enter);
-    p.now += Duration::from_secs(9);
-    assert!(sent(&mut p).is_empty());
-    p.now += Duration::from_secs(1);
     let s = sent(&mut p).remove(0);
     assert_eq!(s.said().unwrap(), crate::fleet::list::levels::Said::Yes);
     assert_eq!(s.shown["what"]["to"], "some");
@@ -178,7 +175,7 @@ fn a_yes_is_taken_back_before_and_after() {
     assert_eq!(p.page().at, Spot::Back(1));
     p.key(KeyCode::Enter);
     assert!(p.app.lists.held.is_empty());
-    p.has("1 change");
+    p.has("3 to answer");
 
     l["changes"]["C1"]["verdict"] = json!({"said": "yes", "at": NOW, "digest": "", "view": "me"});
     l["about"]["moves"] = json!([
@@ -211,7 +208,6 @@ fn a_yes_that_may_have_arrived_is_not_taken_back_unseen() {
     p.key(KeyCode::Enter);
     p.key(KeyCode::Char('1'));
     p.key(KeyCode::Enter);
-    p.now += HOLD_FOR_GOOD;
     let mut s = sent(&mut p).remove(0);
     s.tried = Some(p.now);
     let now = p.now;
@@ -229,8 +225,8 @@ fn no_and_own_words_go_as_they_are() {
         p.key(KeyCode::Enter);
         p.key(KeyCode::Char(n));
         p.key(KeyCode::Enter);
-        p.has("enter to change it");
-        p.now += HOLD;
+        p.has("on its way");
+        assert!(p.says().starts_with("enter changes your answer"));
         assert_eq!(sent(&mut p).remove(0).said().unwrap(), said);
     }
     let (mut p, _) = proposed((104, 40));
@@ -238,7 +234,6 @@ fn no_and_own_words_go_as_they_are() {
     p.key(KeyCode::Char('4'));
     p.write("only on workdays");
     p.key(KeyCode::Enter);
-    p.now += HOLD;
     let s = sent(&mut p).remove(0);
     assert_eq!(
         (s.said().unwrap(), s.words.as_deref()),
@@ -260,7 +255,7 @@ fn no_and_own_words_go_as_they_are() {
 fn a_yes_in_a_small_window_takes_all_of_it_seen() {
     let (_, mut l) = proposed((56, 16));
     l["changes"]["C1"]["why"] =
-        json!("you said yes to it each time and changed nothing. ".repeat(6));
+        json!("you said yes to it each time and changed nothing. ".repeat(12));
     let small = || {
         let mut p = open(&l, less(&["Q2", "Q7"]).1, (56, 16));
         p.quick(KeyCode::Esc);
@@ -306,16 +301,16 @@ fn what_it_cannot_show_is_left_out() {
     // A server that knows no levels.
     let (l, f) = less(&["Q7"]);
     let mut p = open(&l, f, (104, 60));
-    p.has("What it decides   nothing by itself yet");
+    p.ctrl('x');
+    p.has("Nothing yet: it asks you.");
 }
 
-/// The page behind "What it decides", with Merging open.
+/// The assistant's own page, with Merging open and the cursor on its level.
 fn merging() -> (Page_, Value) {
     let mut l = shop(&[]);
     decided(&mut l);
     let mut p = open(&l, less(&[]).1, (104, 40));
-    at(&mut p, Spot::Decides);
-    p.key(KeyCode::Enter);
+    p.ctrl('x');
     p.key(KeyCode::Enter);
     (p, l)
 }
@@ -324,12 +319,12 @@ fn merging() -> (Page_, Value) {
 fn a_level_is_set_as_it_was_shown() {
     let (mut p, _) = merging();
     p.has("▾ Merging          ●●○ ask about some  merges fixes, once all checks are green");
-    p.has("▸ Not to be suggested again  1   Cleaning up: don't ask");
-    p.quick(KeyCode::Down);
-    p.key(KeyCode::Enter);
-    // The cursor is on what it is at: `enter` changes nothing.
+    p.has("▸ You said never to suggest  1   raising Cleaning up to “don't ask”");
+    // The cursor is on what it is at: `enter` changes nothing, and that is said.
     assert_eq!(p.page().at, Spot::Level(Area::Merge, Level::Some));
     assert_eq!(p.key(KeyCode::Enter), Action::None);
+    p.has("Nothing changed: Merging stays at “ask about some”.");
+    assert_eq!(p.page().at, Spot::Area(Area::Merge));
     p.key(KeyCode::Enter);
     p.quick(KeyCode::Char('3'));
     assert_eq!(p.quick(KeyCode::Enter), Action::None);
@@ -347,8 +342,6 @@ fn a_level_is_set_as_it_was_shown() {
 fn money_takes_a_limit() {
     let (mut p, _) = merging();
     at(&mut p, Spot::Area(Area::Money));
-    p.key(KeyCode::Enter);
-    p.quick(KeyCode::Down);
     p.key(KeyCode::Enter);
     p.key(KeyCode::Down);
     assert_eq!(p.key(KeyCode::Enter), Action::None);
@@ -376,14 +369,17 @@ fn a_rule_is_written_and_removed() {
     l["rules"]["L3"] = json!({"area": "merge", "text": "2 reviews for the checkout", "since": NOW});
     l["rev"] = json!(6);
     p.come(&l);
-    p.has("Rule: 2 reviews for the checkout");
     p.has("Tell the assistant how to decide here");
+    p.has("Your rules       3   ");
+    at(&mut p, Spot::Fold(Fold::Rules));
+    p.key(KeyCode::Enter);
+    p.has("Merging: 2 reviews for the checkout   your words, today");
     at(&mut p, Spot::Rule(1));
     p.key(KeyCode::Enter);
     p.quick(KeyCode::Down);
     let (what, body) = set(p.key(KeyCode::Enter));
     assert_eq!((what.as_str(), body), ("rules/L1/end", Value::Null));
-    assert_eq!(p.page().at, Spot::Area(Area::Merge));
+    assert_eq!(p.page().at, Spot::Fold(Fold::Rules));
 }
 
 #[test]
@@ -391,8 +387,9 @@ fn undoing_says_first_what_it_takes() {
     let mut l = shop(&[]);
     decided(&mut l);
     let mut p = open(&l, less(&[]).1, (104, 40));
-    p.has("decided without you  2");
-    p.has("⇄ Releases   ●○○ ask me → ●●○ ask about some   your yes,");
+    p.has("▸ it decided without you  2   ");
+    // What they set themselves stands on its own page.
+    p.hasnt("” again");
     at(&mut p, Spot::Fold(Fold::Decided));
     p.key(KeyCode::Enter);
     at(&mut p, Spot::Decision(2));
@@ -440,7 +437,7 @@ fn what_cannot_be_undone_is_said_openly_with_a_no() {
     let mut p = open(&l, less(&["Q7"]).1, (104, 40));
     p.has("! Delete the 340 test orders");
     p.has("in 23h unless you say no");
-    p.has("1 to answer · 1 can't be undone");
+    p.has("2 to answer");
     at(&mut p, Spot::Decision(9));
     p.key(KeyCode::Enter);
     p.key(KeyCode::Char('1'));
@@ -452,15 +449,24 @@ fn what_cannot_be_undone_is_said_openly_with_a_no() {
 fn esc_and_left_go_back_a_step_at_a_time() {
     for back in [KeyCode::Esc, KeyCode::Left] {
         let (mut p, _) = merging();
-        p.quick(KeyCode::Down);
-        p.key(KeyCode::Enter);
-        p.key(back);
-        assert_eq!(p.page().at, Spot::Levels(Area::Merge));
         p.key(back);
         assert_eq!(p.page().at, Spot::Area(Area::Merge));
+        p.has("Nothing changed: Merging stays at “ask about some”.");
+        // What it decided is closed before its area is.
+        p.key(KeyCode::Enter);
+        at(&mut p, Spot::Decision(2));
+        p.key(KeyCode::Enter);
+        p.has("Why: its checks are green");
         p.key(back);
-        assert_eq!(p.page().at, Spot::Decides);
-        p.has("▸ What it decides   7 areas, 2 rules");
+        p.hasnt("Why: ");
+        assert_eq!(p.page().at, Spot::Decision(2));
+        p.key(back);
+        assert_eq!(p.page().at, Spot::Area(Area::Merge));
+        p.hasnt("Nothing changed");
+        // And then its own page, back to the list.
+        assert!(p.page().behind.is_some());
+        p.key(back);
+        assert!(p.app.on_page() && p.page().behind.is_none());
         p.key(back);
         assert!(!p.app.on_page());
     }
@@ -474,7 +480,7 @@ fn a_wish_in_the_field_outlives_the_way_back_from_a_rule() {
         let (mut p, _) = merging();
         p.write("a wish");
         at(&mut p, Spot::HowTo(Area::Merge));
-        assert_eq!(p.page().esc_says().0, "esc closes the area");
+        assert_eq!(p.page().esc_says().0, "← or esc closes it");
         p.quick(back);
         assert_eq!(p.page().at, Spot::Area(Area::Merge), "{back:?}");
         p.quick(back);
@@ -487,8 +493,6 @@ fn a_wish_in_the_field_outlives_the_way_back_from_a_rule() {
 fn an_enter_after_words_sets_nothing() {
     let levels = || {
         let (mut p, _) = merging();
-        p.quick(KeyCode::Down);
-        p.key(KeyCode::Enter);
         p.key(KeyCode::Down);
         assert_eq!(p.page().at, Spot::Level(Area::Merge, Level::All));
         p
@@ -522,14 +526,13 @@ fn an_enter_after_words_sets_nothing() {
 #[test]
 fn choices_close_when_the_level_changes_under_them() {
     let (mut p, mut l) = merging();
-    p.quick(KeyCode::Down);
-    p.key(KeyCode::Enter);
     assert_eq!(p.page().at, Spot::Level(Area::Merge, Level::Some));
     l["about"]["moves"].as_array_mut().unwrap().push(json!(
         {"area": "merge", "from": "some", "to": "ask", "at": NOW, "by": "assistant", "why": "x"}));
     l["rev"] = json!(6);
     p.come(&l);
-    assert_eq!(p.page().at, Spot::Levels(Area::Merge));
+    assert_eq!(p.page().at, Spot::Area(Area::Merge));
+    p.hasnt("Nothing changed");
     // It only opens them anew.
     assert_eq!(p.key(KeyCode::Enter), Action::None);
 }
@@ -537,8 +540,6 @@ fn choices_close_when_the_level_changes_under_them() {
 #[test]
 fn a_click_on_a_level_only_goes_there() {
     let (mut p, _) = merging();
-    p.quick(KeyCode::Down);
-    p.key(KeyCode::Enter);
     p.now += Duration::from_secs(2);
     let left = MouseEventKind::Down(MouseButton::Left);
     let spot = Spot::Level(Area::Merge, Level::All);
@@ -559,8 +560,6 @@ fn a_limit_is_only_what_is_typed_or_pasted() {
     l["rev"] = json!(6);
     p.come(&l);
     at(&mut p, Spot::Area(Area::Money));
-    p.key(KeyCode::Enter);
-    p.quick(KeyCode::Down);
     p.key(KeyCode::Enter);
     p.has("now 50 €: type another limit");
     p.write("1");
@@ -624,8 +623,6 @@ fn no_yes_goes_to_what_was_cut() {
 #[test]
 fn a_number_taken_back_chooses_nothing() {
     let (mut p, _) = merging();
-    p.quick(KeyCode::Down);
-    p.key(KeyCode::Enter);
     p.key(KeyCode::Char('3'));
     assert_eq!(p.page().at, Spot::Level(Area::Merge, Level::All));
     p.key(KeyCode::Backspace);

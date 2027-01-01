@@ -460,12 +460,10 @@ async fn e2e_a_shutdown_and_a_second_power_cut() {
     rig.laptop.start();
     all_through(&rig, &[&turn, &ask, &work, &done]).await;
     for sid in [&turn, &ask, &work] {
-        assert_eq!(
-            after(&rig.laptop, sid).unwrap().step,
-            Step::Resumed,
-            "{:?}",
-            after(&rig.laptop, sid)
-        );
+        let r = after(&rig.laptop, sid).unwrap();
+        if r.step != Step::Resumed {
+            rig.fail(&format!("it does not go on: {r:?}")).await;
+        }
     }
     assert_eq!(after(&rig.laptop, &done).unwrap().step, Step::Left);
     rig.wait("the question to be asked again", SESSION_WAIT, async |r| {
@@ -476,6 +474,41 @@ async fn e2e_a_shutdown_and_a_second_power_cut() {
     // One at most for each time the machine went down.
     assert!((1..=2).contains(&told(&rig.laptop, &turn)));
     assert_eq!((told(&rig.laptop, &ask), told(&rig.laptop, &work)), (1, 1));
+}
+
+/// Claude Code starts a session whose process ended anew, but without the message it was started with
+/// (#860): one whose turn was over gets that again, once. One that was cut off in a turn goes on by
+/// Claude Code's own word, and is told nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_one_whose_process_crashes_as_it_is_resumed_goes_on_once() {
+    let Some(_turn) = gate().await else { return };
+    let mut rig = rig("0 0 1 1 *").await;
+    let (turn, work) = tokio::join!(begin(&rig, "TURN", "busy"), begin(&rig, "WORK", "busy"));
+    written_down(&rig, &[(&turn, "turn"), (&work, "work")]).await;
+    rig.laptop.stop();
+    rig.laptop.power_cut(false);
+    // What is left of them names the processes that are gone.
+    std::fs::remove_dir_all(rig.laptop.config.join("sessions")).unwrap();
+    rebooted(&rig.laptop, 1);
+    rig.laptop.start();
+    tokio::task::block_in_place(|| {
+        std::thread::scope(|s| {
+            s.spawn(|| rig.laptop.crash_next(&turn));
+            s.spawn(|| rig.laptop.crash_next(&work));
+        })
+    });
+    heard(&rig, "WORK").await;
+    let goes_on = "this session was automatically restarted after its process exited";
+    rig.wait("both to have what they go on by", SESSION_WAIT, async |r| {
+        let by_itself = read(&r.laptop.transcript(&turn)?).contains(goes_on);
+        (told(&r.laptop, &work) > 0 && by_itself).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!((told(&rig.laptop, &turn), told(&rig.laptop, &work)), (0, 1));
+    for sid in [&turn, &work] {
+        assert_eq!(after(&rig.laptop, sid).unwrap().step, Step::Resumed);
+    }
 }
 
 /// What the service of `m` does to a session that is done and was idle for an hour: its process ends as

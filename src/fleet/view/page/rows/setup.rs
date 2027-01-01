@@ -34,7 +34,7 @@ impl Row {
         Row {
             line,
             spot: None,
-            part: super::Part::Questions,
+            part: super::Part::Needs,
             group: 0,
             cursor: None,
             seen: None,
@@ -457,7 +457,7 @@ impl Builder<'_> {
     }
 
     pub(in super::super) fn setup_answers(mut self) -> Vec<Row> {
-        self.part = super::Part::Rest;
+        self.part = super::Part::Answers;
         let spot = Spot::Approve;
         let text = Span::styled("1. Approve and start", self.style(&spot, Style::new()));
         self.push(vec![self.lead(&spot, 0, 2), text], Some(spot));

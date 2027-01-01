@@ -1601,6 +1601,53 @@ pub(super) mod tests {
         assert_eq!(r.error.as_deref(), Some(ANSWER_UNSURE));
     }
 
+    /// The copy of what goes to the model, which can come before the row of the answer, says that the
+    /// dialog is over, and not with what. It never makes an answer one that arrived.
+    #[tokio::test]
+    async fn the_copy_sent_to_the_model_confirms_no_answer() {
+        let rig = Rig::new(true).await;
+        let copy = |ids: &[&str]| {
+            let of = |id: &&str| json!({"type": "tool_result", "tool_use_id": id, "content": "x"});
+            let all: Vec<Value> = ids.iter().map(of).collect();
+            rig.row(
+                json!({"type": "api-request-blob", "message": {"role": "user", "content": all}}),
+            );
+        };
+        let given = |picked: &str| Given {
+            answers: [("Which color?".to_owned(), json!(picked))]
+                .into_iter()
+                .collect(),
+            ..Given::default()
+        };
+        let hook = |id: &'static str, picked: &str, within| {
+            let (at, given) = (rig.transcript.clone(), given(picked));
+            async move { confirmed(&at, id, &given, within).await.error }
+        };
+        let text = |id: &'static str, picked: &'static str, within| {
+            let at = rig.transcript.clone();
+            async move {
+                let ours = |d: &DialogDone| d.took(picked);
+                (outcome(&at, id, within, ours, ANSWER_UNSURE).await).error
+            }
+        };
+        let unsure = Some(ANSWER_UNSURE.to_owned());
+        // An earlier one was answered with the same words: that says nothing of this one.
+        rig.opens("t1");
+        rig.answered("t1", json!({"Which color?": "Red"}));
+        rig.opens("t2");
+        copy(&["t1", "t2"]);
+        assert_eq!(hook("t2", "Red", LOOK * 5).await, unsure);
+        assert_eq!(text("t2", "Red", LOOK * 5).await, unsure);
+        // It was answered by hand with something else.
+        rig.answered("t2", json!({"Which color?": "Blue"}));
+        let first = Some(ANSWERED_FIRST.to_owned());
+        assert_eq!(hook("t2", "Red", CONFIRM).await, first);
+        assert_eq!(text("t2", "Red", CONFIRM).await, unsure);
+        // What it was answered with is found behind the copy.
+        assert_eq!(hook("t2", "Blue", CONFIRM).await, None);
+        assert_eq!(text("t2", "Blue", CONFIRM).await, None);
+    }
+
     #[tokio::test]
     async fn without_a_waiting_hook_it_says_so() {
         let rig = Rig::new(true).await;

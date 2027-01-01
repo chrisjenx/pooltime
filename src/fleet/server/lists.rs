@@ -6,6 +6,7 @@ pub(super) mod asking;
 mod checks;
 mod closings;
 mod heard;
+pub mod lives;
 pub(super) mod news;
 mod pulls;
 mod reads;
@@ -13,6 +14,7 @@ mod takeover;
 
 pub(super) use checks::runs_on;
 pub use heard::{Deed, Pressed, Speaker, Told};
+pub(super) use lives::{asks, listed, standing, Known};
 pub(super) use news::{assistants, at_work, is_ours};
 pub use takeover::{TakenOver, Wish};
 
@@ -59,6 +61,8 @@ pub enum ListError {
     Said,
     /// The question isn't what the owner was shown.
     NotShown,
+    /// The assistant has read already what the owner would change.
+    Read(String),
     /// Not as the rules of a list have it; said to whoever asked, as it is.
     Bad(String),
     Failed(anyhow::Error),
@@ -130,6 +134,7 @@ impl ListStore {
         conn.execute_batch(closings::TABLES)?;
         conn.execute_batch(heard::TABLES)?;
         conn.execute_batch(news::TABLES)?;
+        news::add_columns(&conn)?;
         conn.execute_batch(pulls::TABLES)?;
         conn.execute_batch(takeover::TABLES)?;
         Ok(ListStore {
@@ -219,6 +224,17 @@ impl ListStore {
         Ok(kept.filter_map(read).collect())
     }
 
+    /// Whether [`ListStore::all`] leaves one out that it can't read.
+    fn hides_any(&self) -> Result<bool, ListError> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT about FROM lists")?;
+        let all = q.query_map([], |r| r.get::<_, String>(0))?;
+        let all = all.collect::<Result<Vec<_>, _>>()?;
+        Ok(all
+            .iter()
+            .any(|a| serde_json::from_str::<About>(a).is_err()))
+    }
+
     pub fn read(&self, id: &str) -> Result<(Head, Whole), ListError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -276,6 +292,9 @@ impl ListStore {
                 json(&list.last)?
             ],
         )?;
+        if was.about.assistant != list.about.assistant {
+            news::begins_anew(tx, id)?;
+        }
         let note = |kind: &str, n: u64| {
             tx.execute(
                 "INSERT INTO list_history (list, kind, n, at, who, what)

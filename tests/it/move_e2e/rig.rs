@@ -437,6 +437,32 @@ impl Machine {
         }
     }
 
+    /// The process of the session `sid`, once it has one.
+    fn process_of(&self, sid: &str) -> Option<i32> {
+        let all = std::fs::read_dir(self.config.join("sessions")).ok()?;
+        all.flatten().find_map(|e| {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+            // Never 0 or less, which would be more than one process to a `kill`.
+            let pid = i32::try_from(v["pid"].as_i64()?).ok().filter(|p| *p > 1)?;
+            (v["sessionId"] == sid).then_some(pid)
+        })
+    }
+
+    /// End the next process of the session `sid` as soon as it is there: a crash, mostly before it has read
+    /// what it was started with. A whole move may come before that process.
+    pub fn crash_next(&self, sid: &str) {
+        let until = Instant::now() + MOVE_WAIT;
+        loop {
+            if let Some(pid) = self.process_of(sid) {
+                // SAFETY: a plain kill(2) of the process that this profile's own file names.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                return;
+            }
+            assert!(Instant::now() < until, "{}: no process", self.name);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// The processes that run with this profile as their `CLAUDE_CONFIG_DIR`, and all under them.
     fn processes(&self) -> Vec<i32> {
         let mark = format!("CLAUDE_CONFIG_DIR={}", self.config.display());
@@ -552,32 +578,54 @@ impl Machine {
             Ok(rows) => serde_json::to_string_pretty(&rows).unwrap_or_default(),
             Err(e) => format!("(not listed: {e})"),
         };
-        let jobs: Vec<String> = std::fs::read_dir(self.config.join("jobs"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let v: Value = serde_json::from_str(
-                    &std::fs::read_to_string(e.path().join("state.json")).ok()?,
-                )
-                .ok()?;
-                let flags = v["respawnFlags"].as_array().into_iter().flatten();
-                // Their names alone: a value can be long.
-                let flags: Vec<&str> = flags
-                    .filter_map(|f| f.as_str()?.split('=').next())
-                    .collect();
-                let (job, state) = (e.file_name(), &v["state"]);
-                Some(format!("{}: {state} {flags:?}", job.to_string_lossy()))
-            })
-            .collect();
         format!(
-            "--- {name}: claude agents\n{agents}\n--- {name}: what its sessions start with\n{jobs}\n--- {name}: move records\n{records}\n--- {name}: \
+            "--- {name}: claude agents\n{agents}\n--- {name}: its sessions\n{jobs}\n--- {name}: \
+             move records\n{records}\n--- {name}: Claude Code's service\n{service}\n--- {name}: \
              agent log (last 200 lines)\n{log}\n",
             name = self.name,
-            jobs = jobs.join("\n"),
+            jobs = self.jobs().join("\n"),
             records = records.join("\n"),
+            service = tail(&self.config.join("daemon.log"), 60),
             log = tail(&self.log, 200),
         )
+    }
+
+    /// What Claude Code's file says of each job, and how its conversation ends.
+    fn jobs(&self) -> Vec<String> {
+        let jobs = std::fs::read_dir(self.config.join("jobs"));
+        let jobs = jobs.into_iter().flatten().flatten();
+        let of = |e: std::fs::DirEntry| {
+            let file = std::fs::read_to_string(e.path().join("state.json")).ok()?;
+            let v: Value = serde_json::from_str(&file).ok()?;
+            let keys = ["state", "tempo", "needs", "inFlight", "fan", "queuedPrompt"];
+            let says: Vec<String> = (keys.iter())
+                .filter(|k| !v[**k].is_null())
+                .map(|k| format!("{k}: {}", v[*k]))
+                .collect();
+            let flags = v["respawnFlags"].as_array().into_iter().flatten();
+            // Their names alone: a value can be long.
+            let flags: Vec<&str> = flags
+                .filter_map(|f| f.as_str()?.split('=').next())
+                .collect();
+            let said = v["resumeSessionId"].as_str().or(v["sessionId"].as_str());
+            let said = said.and_then(|s| self.transcript(s));
+            let said = said.and_then(|t| std::fs::read_to_string(t).ok());
+            let said: Vec<String> = rows(said.as_deref().unwrap_or_default())
+                .filter(|r| r["timestamp"].is_string())
+                .map(|r| {
+                    let text = match &r["type"] {
+                        t if t == "attachment" => r["attachment"].to_string(),
+                        _ => format!("{}{}{}", r["operation"], r["content"], r["message"]),
+                    };
+                    let cut: String = text.chars().take(300).collect();
+                    format!("  {} {} {cut}", r["timestamp"], r["type"])
+                })
+                .collect();
+            let end = said[said.len().saturating_sub(14)..].join("\n");
+            let name = e.file_name().to_string_lossy().into_owned();
+            Some(format!("{name}: {} {flags:?}\n{end}", says.join(", ")))
+        };
+        jobs.filter_map(of).collect()
     }
 }
 

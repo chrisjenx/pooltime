@@ -378,6 +378,8 @@ struct OpenDialog {
 struct Asked {
     what: (covers::Wait, Option<String>),
     at: Option<u64>,
+    /// When this server first saw it.
+    seen: u64,
 }
 
 /// A session's row in the report of an online machine.
@@ -808,6 +810,12 @@ impl Registry {
         }
     }
 
+    /// The sessions with a flag of their agent's (or pooltime's own), and what each says.
+    pub fn flags(&self) -> impl Iterator<Item = (&str, &str)> {
+        let all = self.needs_you.iter();
+        all.map(|(id, f)| (id.as_str(), f.what.as_str()))
+    }
+
     /// The flag `session_id`'s agent raised.
     pub fn needs_you(&self, session_id: &str) -> Option<&NeedsYou> {
         self.needs_you.get(session_id)
@@ -961,6 +969,12 @@ impl Registry {
         if let Some(f) = agents {
             f.blocked |= alone;
         }
+    }
+
+    /// Since when this server sees session `id` wait for the answer that it waits for (Unix ms), and
+    /// whether it saw that begin.
+    pub fn asks_since(&self, id: &str) -> Option<(u64, bool)> {
+        self.asking.get(id).map(|a| (a.seen, a.at.is_some()))
     }
 
     /// The flag `s` shows with these shell waits: its agent's, or else its shells'. One of its
@@ -1260,8 +1274,10 @@ impl Registry {
                 Some(w) => {
                     let what = (w.clone(), needs.clone());
                     if self.asking.get(&session).is_none_or(|a| a.what != what) {
-                        let at = since.map(|_| crate::util::now_ms());
-                        self.asking.insert(session.clone(), Asked { what, at });
+                        let seen = crate::util::now_ms();
+                        let at = since.map(|_| seen);
+                        let asked = Asked { what, at, seen };
+                        self.asking.insert(session.clone(), asked);
                     }
                 }
             }

@@ -1725,6 +1725,10 @@ pub struct ProfileInfo {
     /// The profile's `model` setting, when it has one (`opus`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    /// Whether its sessions take messages from any other one, rather than hold some for the owner to
+    /// accept. `None`: an agent that doesn't say, or a missing profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takes_messages: Option<bool>,
 }
 
 /// Why the server put a new session on a machine: the rule that decided and the numbers it
@@ -2073,6 +2077,9 @@ pub mod server_capability {
     pub const SSH: &str = "ssh";
     /// Keeps assistants' lists (`/fleet/v1/lists`).
     pub const LISTS: &str = "lists";
+    /// Says the state of each request of a list and how many there are of each, and takes the owner's press
+    /// on one that is finished (`POST /fleet/v1/lists/{id}/requests/{R5}/close`).
+    pub const LIST_STATES: &str = "list_states";
     /// Says before an assistant is started what is missing (`POST /fleet/v1/assistants/check`), and how
     /// far the set-up of each list is (`GET /fleet/v1/lists`).
     pub const ASSISTANT_CHECK: &str = "assistant_check";
@@ -5393,6 +5400,7 @@ mod tests {
                     ..Default::default()
                 }],
                 default_model: None,
+                takes_messages: None,
             }],
             ..r
         };

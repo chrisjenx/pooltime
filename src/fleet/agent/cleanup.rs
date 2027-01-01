@@ -28,6 +28,7 @@ pub mod processes;
 pub mod projects;
 pub mod prs;
 pub mod registry;
+pub mod subscriptions;
 pub mod temp;
 pub mod times;
 

@@ -807,10 +807,9 @@ fn it_is_paused_resumed_and_turned_off_from_one_box() {
             if from_page {
                 w.key(KeyCode::Enter);
                 w.lists(&works("on"));
-                w.has("▸ Pause or turn off");
-                (0..3).for_each(|_| {
-                    w.key(KeyCode::PageDown);
-                });
+                w.ctrl('x');
+                w.has("▸ Pause it or turn it off…");
+                w.key(KeyCode::Up);
                 w.key(KeyCode::Enter);
             } else {
                 w.ctrl('x');
@@ -905,7 +904,7 @@ fn the_third_choice_leads_to_what_was_approved() {
         assert_eq!(w.wants(), None);
         assert!(w.app.on_page() && !w.app.on_start());
         w.lists(&works("on"));
-        w.has("When two of these apply, the stricter one counts.");
+        w.has("What it may decide by itself ──");
     }
 }
 
@@ -1046,6 +1045,16 @@ fn what_goes_wrong_later_stands_in_its_row() {
     w.lists(&asks);
     w.has("✻ shop 2 changes to approve · Merging: “don't ask”");
     w.has("2 awaiting input");
+    // The same number as on its page: a step of theirs is a question.
+    asks["asks"] = json!({"open": 1, "steps": 1, "announced": 1, "close": 3,
+        "first": "May I close #188?"});
+    w.lists(&asks);
+    w.has("✻ shop 2 questions · 1 that can't be undone · 3 to close · May I close #188?");
+    // What only wants their yes is said, but nothing waits for it.
+    asks["asks"] = json!({"open": 0, "close": 3, "first": "Postcode check"});
+    w.lists(&asks);
+    w.has(" shop 3 to close");
+    w.has("1 awaiting input");
     // All answered: as before, with the view open all through.
     w.lists(&works("on"));
     w.hasnt("to approve");

@@ -191,8 +191,8 @@ impl Area {
             (Area::Merge, Some) => "merges fixes, once all checks are green",
             (Area::Merge, All) => "merges everything, once checked and reviewed",
             (Area::Release, Ask) => "before every release",
-            (Area::Release, Some) => "fixes, once all checks are green",
-            (Area::Release, All) => "every release, once all checks are green",
+            (Area::Release, Some) => "releases fixes, once all checks are green",
+            (Area::Release, All) => "makes every release, once all checks are green",
             (Area::Look, Ask) => "shows you pictures first, also for a fix",
             (Area::Look, Some) => "asks unless it matches approved pictures",
             (Area::Look, All) => "shows you the pictures afterwards",
@@ -206,6 +206,35 @@ impl Area {
             (Area::Money, All) => "up to the limit you set",
             (Area::Irreversible, Ask) => "before it deletes data or the like",
             (Area::Irreversible, All) => "says it a day before, and waits for a no",
+            (Area::Money | Area::Irreversible, Some) => return None,
+        })
+    }
+
+    /// The same as what changes for the owner once they set it, after "from now on".
+    pub fn from_now(self, level: Level) -> Option<&'static str> {
+        use Level::*;
+        Option::Some(match (self, level) {
+            (Area::Merge, Ask) => "it asks you before every merge",
+            (Area::Merge, Some) => "it merges fixes without asking you",
+            (Area::Merge, All) => "it merges everything without asking you",
+            (Area::Release, Ask) => "it asks you before every release",
+            (Area::Release, Some) => "it releases fixes without asking you",
+            (Area::Release, All) => "it makes every release without asking you",
+            (Area::Look, Ask) => "it shows you pictures first, also for a fix",
+            (Area::Look, Some) => "it asks only about what differs from approved pictures",
+            (Area::Look, All) => "it goes ahead and shows you the pictures afterwards",
+            (Area::Start, Ask) => "what it finds waits for you",
+            (Area::Start, Some) => "it starts fixes it finds without asking you",
+            (Area::Start, All) => "it starts whatever it finds without asking you",
+            (Area::Cleanup, Ask) => "it asks you before it removes any session",
+            (Area::Cleanup, Some) => "it removes its own finished sessions without asking you",
+            (Area::Cleanup, All) => "it removes finished sessions, also yours, without asking you",
+            (Area::Money, Ask) => "it asks you before it spends anything beyond your Claude plan",
+            (Area::Money, All) => "it spends up to your limit without asking you",
+            (Area::Irreversible, Ask) => "it asks you before each thing that can't be undone",
+            (Area::Irreversible, All) => {
+                "it does such things a day after it said so, unless you say no"
+            }
             (Area::Money | Area::Irreversible, Some) => return None,
         })
     }
@@ -1847,6 +1876,11 @@ impl Whole {
                     "their last answer about {stage} was no yes (Q{q}): ask them again"
                 ));
             }
+            if self.missing_at(n, stage).is_some() {
+                return refuse(format!(
+                    "they said what is missing of R{n}: {stage} is theirs to pass now"
+                ));
+            }
         }
         Ok(())
     }
@@ -1987,7 +2021,17 @@ impl Whole {
     /// What keeps request `n` from leaving what it is a part of: a no there, or its own, would hold
     /// for less.
     pub(super) fn tied(&self, n: u64) -> Option<String> {
-        self.requests.get(&n)?.parent?;
+        let parent = self.requests.get(&n)?.parent?;
+        // What they said is missing holds until they pass that step.
+        let missing = [n, parent].into_iter().find_map(|m| {
+            let r = self.requests.get(&m)?;
+            let x = r.missing.as_ref()?;
+            let passed = |s: &String| r.passed.get(s).is_some_and(|p| p.by == super::By::Owner);
+            (!x.stages.iter().all(passed)).then(|| format!("M{}", x.message))
+        });
+        if missing.is_some() {
+            return missing;
+        }
         let noes = self.noes(Some(n)).into_iter();
         let mut its = noes.filter(|no| no.bears == Bears::Surely && !(no.any && no.open));
         its.find(|no| !self.lifted(no, Some(n), no.areas, no.stage))

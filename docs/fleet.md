@@ -17,6 +17,7 @@ until you run one of them.
 | `pooltime view` | wherever you work | a terminal screen that copies Claude Code's `claude agents` view, with every machine's sessions in it |
 | `pooltime fleet` | wherever you joined as an admin view | manages the fleet: `onboard` sets up a machine over SSH, `update` updates every machine, `move` and `respawn` act on sessions |
 | `pooltime ssh` | any fleet machine | a shell, a command, `scp` or `rsync` on another fleet machine, through the fleet server |
+| `pooltime checks` | any machine with `gh` signed in | waits for a pull request's checks, next to free for [GitHub's hourly limits](#githubs-hourly-limits) |
 | `pooltime assistant` | a repository's folder | sets up an assistant for that repository, or opens its page |
 
 One machine can be server, agent and view at once.
@@ -850,8 +851,11 @@ every 20 seconds (`running.json` in its folder), so nothing depends on a clean s
 and finds the processes gone, it reads each session's job file and the end of its conversation, decides,
 and keeps that in `resumes.json`: a second power cut in the middle goes on from there. A session that was
 started counts as going on once its conversation shows it: until it has read its message it looks idle, and
-if the power goes or its process ends in that moment, it is resumed again for what it was at before. What was decided stays
-decided when only the agent starts again.
+if the power goes or its process ends in that moment, it is resumed again for what it was at before. The
+same holds when Claude Code itself starts another process for it, which doesn't get the message: it is sent
+again, into that process only, so never to a session that was stopped meanwhile. One that was cut off in a turn
+goes on by itself, and gets it only if it hasn't after a minute. What was decided stays decided when only the
+agent starts again.
 
 **Only the processes ended**, and the machine stayed up (a logout, a crash of Claude Code's service): a
 session that was cut off at work while the agent was away too goes on the same way, and is told so. One
@@ -1001,8 +1005,9 @@ deploy, a server, a tunnel, a timer or another session is a no.
   or Downloads.
 - **Logs** say only that a check ran and what came of it. The answers are kept in `~/.pooltime/fleet/shell-waits.json`,
   without the commands.
-- **When the shell ends**, a flag of its that showed stays up to 2 minutes, and pushes nothing. The same command
-  started again in that time is the same wait: no second check, no second push, and no flag if you dismissed it.
+- **When the shell ends**, a flag of its that showed goes with the turn that follows, or 15 seconds later where none does.
+  While the session works, or a subagent, another shell or a wake-up of its could start the command again, it stays up to 2 minutes, and
+  pushes nothing. The same command started again within 2 minutes is the same wait: no second check, no second push, and no flag if you dismissed it.
 
 **API:** each session in the snapshot has `needs_you`: `{what, blocked, source, shell_id, since}`, with `source`
 `agent` or `shell` and `since` in Unix milliseconds. `POST /fleet/v1/sessions/{id}/needs-you` with
@@ -2702,7 +2707,9 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    reads as waiting on you, as long as it sits idle, not at a question or permission prompt). A
    background shell, a subagent or an MCP task that still runs is waited for. Once the handover ended
    the turn and Claude Code's own files say that nothing runs or is queued, the move goes on within
-   seconds; when they don't say so, it waits until the session has been quiet for 90 s. On a
+   seconds; when they don't say so, it waits until the session has been quiet for 90 s. Where Claude Code
+   lists the session as idle and its files name nothing that runs, but not that the turn is over (the model
+   never told it what to call the session), 30 s of that are enough. On a
    timeout the move fails and the session is left
    running, and told the move was cancelled. A session with nothing running and no schedule is not
    asked. An agent restarted while it waits doesn't ask again.
@@ -2805,6 +2812,10 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    re-creating only what is missing), any it cancelled while winding down (to re-create), a
    self-paced loop's wake-up that did not move (to schedule again with `ScheduleWakeup`), stashes
    left on the source, and its handover. Its pin, colour and place in its group are set again.
+   The agent sees that the session read that message. If its process ended before that, Claude Code starts
+   another 10 s later without the message: then the agent sends it once more, into that process only. Never
+   where the session may have it, and never to one that was stopped. If that one is lost too, the row warns
+   `the session did not get its first message: tell it to go on`.
    The server's row follows the session to the target. A failed start is tried again (every 2
    minutes) on the target, never on the source. Once the server has seen it run there, it tells
    the target (the `move_close` capability) to close its record of the move (`running` to
@@ -3448,16 +3459,18 @@ that runs as your user on a machine with a view could use that view's token:
 
 | Route | Does |
 |---|---|
-| `GET /fleet/v1/lists` | the lists there are. One whose assistant is `on` or `paused` also has `sessions`, the ids of those that work for it, and `asks`, what its row says: how many questions wait for you (`open`), how many proposals of the assistant (`changes`), the `first`, and `since` when the oldest waits, where that is known. What an automated session of the list's project, or on an open request, waits for is one of them; what a session of your own asks isn't, as that has its own row |
+| `GET /fleet/v1/lists` | the lists there are. One whose assistant is `on` or `paused` also has `sessions`, the ids of those that work for it, and `asks`, what its row says: how many questions wait for you (`open`), how many proposals of the assistant (`changes`), the `first`, and `since` when the oldest waits, where that is known; also what it `announced`, the `steps` of yours in the middle of a request, and what is finished and yours to `close`. Its `mark` is another one once any of its requests [stands differently](#the-state-of-a-request), also when only a session changed. What an automated session of the list's project, or on an open request, waits for is one of them; what a session of your own asks isn't, as that has its own row |
 | `POST /fleet/v1/lists` `{profile, project, title}` | makes one |
 | `POST /fleet/v1/lists/take-over` `{files, areas, without, shown}` | what [taking over a try-out's list](#taking-over-a-try-outs-list) would do (`plan`) and its `digest`. Sent again with that as `shown`, it does just that; when the files or the list would give another plan by then it is refused (409) |
-| `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at and how it `stands` for you (`at`: `still`, `stage`, `in_work`, `closing`, `waits`, `not_started`, `found` or `done`; what happens with it in a `line`; `since` when), `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), whether its pooltime is new enough to (`sends_words`), and to run [checks](#checks) (`runs_checks`). `own_checks` are pooltime's four; what a stage's check last said stands in the request's `waiting` |
+| `GET /fleet/v1/lists/{id}` | all of it, each request with the stage it stands at and how it `stands` for you (its [`state`](#the-state-of-a-request), how many there are of each in `counts`, and the list's `mark`; for older views `at`: `still`, `stage`, `in_work`, `closing`, `waits`, `not_started`, `found` or `done`; what happens with it in a `line`; `since` when), `rev`, which grows with each change, `now`, the server's clock, and `machines`: those with sessions of its project, when each last reported one (`heard_at`), whether its pooltime is new enough to (`sends_words`), and to run [checks](#checks) (`runs_checks`). `own_checks` are pooltime's four; what a stage's check last said stands in the request's `waiting` |
 | `POST /fleet/v1/lists/{id}` `{title, running, assistant}` | its title, whether its assistant works (`setting_up`, `on`, `paused`, `off`), and the session that is it |
 | `POST /fleet/v1/assistants` `{profile, project, title, machine, keep, again, taken_over}` | starts [setting one up](#setting-up-an-assistant) and answers the list's `id`, the `session` and its `machine`. With `taken_over`, the `areas` of a list that was [taken over](#taking-over-a-try-outs-list) as they were shown, it works at once; 409 when they changed |
 | `POST /fleet/v1/lists/{id}/setup/approve` `{shown, levels}` | your yes to the page it proposes: `shown` is `setup.page` as the list has it, and anything else is refused (409). `levels` are those you changed on it: `{area, level, does}`, with what that level lets it do as you were shown it |
 | `POST /fleet/v1/lists/{id}/setup/wrong` `{text, send_id}` | what is wrong with the page: it proposes another |
-| `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about}` | something you say to it, `about` a request (`R12`) or not; the same `send_id` with the same text again is the same message, so make it random |
-| `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it |
+| `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about, missing}` | something you say to it, `about` a request (`R12`) or not, and with `missing` what is missing of one that is finished but for you: a no to it as it is. `read_at` on a message says when the assistant was given it; the same `send_id` with the same text again is the same message, so make it random |
+| `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it (`taken_at`); after that it is refused with the code `read` |
+| `POST /fleet/v1/lists/{id}/requests/{R12}/close` `{shown}` | it is fine: your own step passes, and where nothing else is left it is closed, with its parts. `shown` is the request's `stands.press` as the list has it; anything else is refused (409) |
+| `POST /fleet/v1/lists/{id}/requests/{R12}/reopen` `{}` | takes that back (`R12` is the first of the press's `items`), with what you pressed on it before that the assistant doesn't know yet, until the assistant was told, which is a minute later at the earliest; then it is refused (400) with the code `read` |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/drop` `{why}` | you don't want it any more |
 | `POST /fleet/v1/lists/{id}/changes/{C2}/answer` `{shown, said, words}` | your answer to a change of how it works: `yes`, `no`, `never` (nor propose it again) or `words`. `shown` is the change as the list has it: `what`, `why`, `examples`, `counted`, `said`, `said_in` and, for a script, `reading`, those it has. Anything else is refused (409), but another `reading` only for a yes. A yes to a script is refused while it is [being read](#checks), for 5 minutes at most. A SHA-256 of the change as it is then is kept with your answer |
 | `POST /fleet/v1/lists/{id}/levels` `{area, level, from, does, limit}` | how much it decides in an [area](#how-much-an-assistant-decides). To raise one, `from` (the level it is at) and `does` (what the new one lets it do) have to be what the list's `areas` says |
@@ -3469,7 +3482,7 @@ that runs as your user on a machine with a view could use that view's token:
 | `POST /fleet/v1/lists/{id}/left` `{at, seen}` | you left the page: when, by the server's clock, and which of your messages (`["M3"]`) were in view with what became of them |
 | `DELETE /fleet/v1/lists/{id}` | deletes it with all that is on it |
 
-A server that keeps them lists the capability `lists`. A standalone one started with a `config.toml` it can't
+A server that keeps them lists the capability `lists`, and `list_states` where it says the state of each request and takes `close`. A standalone one started with a `config.toml` it can't
 read keeps them off until that is mended and it is restarted.
 
 ### Setting up an assistant
@@ -3541,7 +3554,7 @@ this pooltime doesn't know can't be approved from it: update it first.
 
 Under how work gets done stands what of it pooltime checks on GitHub; for all other steps a session's word is enough, but for yours. `(you)` behind a step: only you pass it.
 
-**Pause or turn it off** with `Ctrl+X` on its row, or with the last line of its page: one box with *Pause* (or *Resume*), *Turn off*
+**Pause or turn it off** with `Ctrl+X` on its row, or on top of [its own page](#the-assistants-own-page): one box with *Pause* (or *Resume*), *Turn off*
 and *Set-up* (its page, to change how work gets done and what it decides), each with what it does. Opening it changes nothing, and `Esc` or `←` closes it. `↑`/`↓` move and `Enter` does it, not within
 1.5 seconds after the box came up, or after it was paused or resumed elsewhere; a click only moves, and numbers and `Ctrl+X` do nothing there. With a fleet server older than this,
 `Ctrl+X` stops and removes its session as it does for any other.
@@ -3561,38 +3574,82 @@ session that is already at work on a machine that can't be reached goes on there
 can't [move](#moving-a-session) or be rewound.
 
 **When it needs you**, its row in the group *Assistants* turns amber within about 5 seconds and says what for: `5 questions · May I close #188?`,
-`1 change to approve · …`, with how long the oldest question or proposal has waited. It does so while the assistant works or sleeps too, and with `stopped · ` or `failed · ` before it once its session is over. What an automated session of its project asks counts too; what a session of your own asks has its
+`1 change to approve · …`, `1 that can't be undone` for what it will do for good unless you say no, with how long the oldest of them has waited. A step that only you pass counts as a question. What is finished and only wants your
+yes stands there too (`3 to close`), but nothing waits for that, so it doesn't turn the row amber. It does so while the assistant works or sleeps too, and with `stopped · ` or `failed · ` before it once its session is over. What an automated session of its project asks counts too; what a session of your own asks has its
 own row under *Needs input*. With a flag of its own it says both: `2 questions · needs you: plug the phone in`. The count at the top and the folded group include it, and the row goes back once nothing is open. A paused one stays grey and says `paused · 5 questions · …`.
 
 **When something is wrong later**, its row in the group *Assistants* says it, in place of what it works on: its machine is offline, it
 stopped or failed, your plan is used up until a time, it is paused, or reading stopped and why (`Enter` tries again).
 
+### The state of a request
+
+The fleet server works out one `state` for each request, from the list and from what its sessions do, so that every view says the same.
+The first that fits counts:
+
+| `state` | Means | With it |
+|---|---|---|
+| `closed` | it is over | `live`: since when it is there, and where you find it |
+| `answer` | something about it waits for you: a question, a dialog or permission prompt of its session, a decision announced | `asks`: which (`Q7`, `dialog:…`). What a session asks stands at one request only. A question it only wrote in its text is the assistant's to answer, as for [the alert](push.md#one-alert-for-an-assistant): `waiting`, and `stuck` after 20 minutes |
+| `close` | every step but your own has passed: your press closes it | `live`, and `press`, which a view sends back with your press: each request it is to (`items`), with its title and where to find it. A part that waits for the press on its whole has this state too, or `pass`, without `press` |
+| `pass` | your own step has come, more comes after it, and the assistant said where to look: your press passes only that step, one at a time where several parts are at one. Once the assistant's question about it is there, which also reaches your phone, the state is `answer` instead, and what you do first counts | as `close` |
+| `finished` | every step has passed and none is yours: the assistant closes it | `live` |
+| `queued` | nobody has begun it | |
+| `working` | its session, or something that session started, is at work, or was less than 20 minutes ago | `who`: the session, when it was last active (`active_at`, left out: now), what it `says` |
+| `waiting` | something outside has to happen first: its next step with what that waits for, the checks of its session's pull request, a schedule, a machine that is offline | `for` in words, left out where nobody said it, and when somebody looks again at the latest (`look`) |
+| `stuck` | nobody and nothing moves it | `stuck`: `why` (`ended`, `failed`, `gone`, `idle`, `offline`, `nobody`, `overdue`, `ask`), since when (`at`), and when the assistant was told (`told_at`) |
+
+- **With parts** it takes the state of those that are open: `stuck` before `working` before `waiting` before `queued`. Parts have a state too, marked `part`, and are
+  not counted. `parts` says how many are done.
+- **`stuck` begins** about when the assistant is told too: after 20 minutes without a sign of life, or 5 after it was told that its session ended. What the assistant has to do
+  itself gets an hour first, and is `waiting` for it until then: to take up what you said, a request that nobody is on, or a next step whose time has come (at night until the morning).
+- `ask` is a step of yours in the middle of the work where nobody asked you, or said where to look.
+- **You are asked once.** After your press, or your word on what is missing, the assistant can't ask about that request until it knows of it, and there is no second question about a step
+  while one is open or your answer to it unread. What you say is missing also settles an open question about that step.
+
 ### The page of a list
 
-`Enter` on an assistant in `pooltime view` opens its list over the whole window: what waits for your answer, what happened since you
-were last there, what you asked for by stage, and the field at the bottom. `Tab` opens the chat, `←` there on an empty line brings you back. An
+`Enter` on an assistant in `pooltime view` opens its list over the whole window, in four parts, and the field at the bottom. `Tab` opens the chat, `←` there on an empty line brings you back. An
 assistant without a list opens as any session. The bottom line always says what `Enter` does. The phone app has [a shorter page](mobile.md#your-assistants), and the questions of all assistants in one run.
+
+| Part | What stands there |
+|---|---|
+| **Needs you** | only what you can press: questions, permission prompts, what the assistant proposes, what it will do for good unless you say no, a step that only you pass, and what is *Finished: fine to close?* |
+| **Since you were here** | what it decided without you, what it says to what you asked, and what is finished |
+| **Work** | every other open request once: `!` *stuck* with the reason and when the assistant was told, `●` *being worked on* with its session, when that was last active and what it says, `◷` *waiting* with for what and when somebody looks next, `▸` *queued*, which `Enter` unfolds |
+| **The assistant** | one line, which leads to [its own page](#the-assistants-own-page) |
+
+The top row counts what stands below, in the same words. A request about which something waits for you has no row of its own under *Work*: it stands with its question.
+`Enter` on a request opens it in place: what you asked for, how far it is, its parts, who is on it, what you wrote about it, and what you can do. What is closed is not on the page; `Ctrl+F` finds it.
+The server [works out how each request stands](#the-state-of-a-request). With one older than this, `pooltime view` does it, and can't say when the assistant was told that something is stuck.
 
 | Key | Does |
 |---|---|
 | `↑`/`↓`, `PgUp`/`PgDn` | move by one, by a page |
-| `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups, as in the session list: to the first row under the next heading, or the next line with `▸` at the left edge, such as *Sessions*. `↑` goes to the start of its own group first, and at either end it stays |
+| `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups, as in the session list: to the first row under the next heading, or the next line that unfolds or leads on, such as *It is on*. `↑` goes to the start of its own group first, and at either end it stays |
 | a number, then `Enter` | answers the open question. `Enter` alone never does, nor within 1.5 seconds after the question came up |
+| `Enter` once more | only for what can't be undone: the first asks, under the answer too, the second sends. Any other key takes the first back, and an `Enter` held down is no second one |
 | the last number | answers in your own words |
+| `1` on what is finished | *fine, close it*: it is closed at once, with its parts. On *fine to go on?* only your step passes, and it goes on. `Enter` on the row takes it back. Words that begin so close nothing: type on within a second, and `1. fix the cart` is text. An `Enter` within 1.5 seconds after the `1` takes nothing back |
+| `2` there | something is missing: write what, and `Enter` tells the assistant |
 | type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |
-| `Tab` with text in the field and a question open | makes the text your answer to it; `Esc` puts it back |
 | `→` on an empty field | opens the session of that row |
 | `Ctrl+F` | finds, also in what is done |
+| `Ctrl+X` | opens [the assistant's own page](#the-assistants-own-page): what it may decide, how work gets done, its sessions, pause or turn off |
 | `Ctrl+P` | opens the open question [in your browser](#answering-in-the-browser), to answer it there |
-| `Esc` | closes what is open, then clears typed text (twice), then goes back to the sessions |
+| `Esc` | clears typed text (twice), then closes what is open, then goes back to the sessions |
 | `←` with nothing typed where the cursor is | one step back, as `Esc`: closes what is open, then goes back to the sessions. In text it moves the cursor |
 
-An answer goes out after 5 seconds, 10 for what can't be undone; until then, and until the assistant has read it, `Enter` on it opens it again. Its row says that it waits for the assistant and since when,
-and leaves by itself 5 seconds after that has read it. An answer in your own words then stands under *Just now* until it is sorted. A question that ended without
+An answer goes out at once. The next question opens, and the cursor stays on your answer: until the assistant has read it, `Enter` there opens it again to change it. An answer that can't be undone stays as it is.
+Its row says *not read yet* and since when, then that it was read, and leaves by itself 5 seconds later. Was it read before your change got there, the page says so and puts your words into the field. A wish or question that you typed stands in a line over the field until the assistant has sorted it: then it is under *Work*, or is answered under *Since you were here*. A question that ended without
 you keeps its row, with the reason, until you leave the page. A click within 1.5 seconds after a row left does nothing. Leaving the page
-doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. An answer still held then goes at once. While the fleet server can't be reached it is tried again
+doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. While the fleet server can't be reached it is tried again
 every few seconds as long as the view runs. Pictures of a question that waits open [with it in your browser](#answering-in-the-browser), where you can answer it too; those of one that is done open as one page from a private temporary folder. Nothing a session
 wrote runs in either, and neither loads anything from the web.
+
+**What is finished** stands under *Finished: fine to close?*, with since when it is there and where you find it. A row you closed with `1` says *closing…* until the fleet server has it, then *closed just now*, and isn't counted any more. It leaves after 8 seconds, or, while the
+cursor is on it, after a minute: until then, and until you leave the page, `Enter` takes it back, unless the assistant knows already. While the server doesn't answer, the row says so and it is tried again, also after you left the page, as long as the view runs. After `2` the request goes back under *Work* with your words; while you write them its row stays, also when the assistant asks about it meanwhile. For 1.5 seconds after a row left or changed by itself, a number does nothing: it was for what stood there. An opened request has both as lines.
+A step of yours with more after it is a question, *fine to go on?*, and says where to look and what comes then. Where the assistant first has to read what you said last, there is no `1` yet. Closing needs a fleet server that
+[works out the states](#the-state-of-a-request).
 
 **What other sessions wait for** stands among the questions: each dialog and each permission prompt of a session on the list's
 project. You answer it there, and the answer goes straight to that session, not to the assistant.
@@ -3614,12 +3671,12 @@ project. You answer it there, and the answer goes straight to that session, not 
 **The chat** has a row of pooltime's on top: the project, how many questions wait for you, and the way back, which a click on the row
 is too, if the session takes the mouse. The session gets a window that is one row lower.
 
-**When the assistant proposes to decide more by itself**, or a new rule, that stands apart under the questions with `⇄`, and is counted by itself (`1 change`). It never opens
+**When the assistant proposes to decide more by itself**, or a new rule, that is a question like the others: *May it decide more by itself?* It never opens
 by itself. Opened, it is in a frame: what it does today, what from now on, and why, with answers of yours and what would have happened instead (that last is the assistant's word, as is all after *It says*). A number and `Enter` answer it;
-in a small window a yes counts only once all of it was in view. A yes goes out after 10 seconds. The frame then says what holds and since when, and *Take it back*
+in a small window a yes counts only once all of it was in view. A yes goes out at once. The frame then says what holds and since when, and *Take it back*
 undoes it, until you leave the page.
 
-**When it proposes a script** that tells whether a stage is done, or other stages, that stands there too (`How work gets done: …`). The frame of a script says that it would run by itself, why, what it does,
+**When it proposes a script** that tells whether a stage is done, or other stages, that is a question there too. The frame of a script says that it would run by itself, why, what it does,
 on which machines, and what the [automatic check](#checks) found, or that nothing checked it. Then the script itself: in the frame where it has room, else behind *Read the script*, over the whole window.
 
 - **A yes is to the text you had in view.** Until all of the script was, `1` is grey and says so, and so it is while the check reads it. Lines that seem to delete are red, and the yes counts them.
@@ -3627,13 +3684,22 @@ on which machines, and what the [automatic check](#checks) found, or that nothin
 - **When it changes while you have it open**, nothing moves: `1` turns grey, and *See what is new* leads to the new one. When it changed before your yes got there, the frame says *Not approved*.
 - "*Why*" and "*What it does*" are the words of whoever wrote it, which *Who wrote it* says. Only *Checked* is pooltime's.
 
-**How work gets done here**, at the end of the page, has each stage and what passes it. `Enter` on one with a script leads to reading it and to taking your yes back. The app doesn't show any of this yet.
+**What it decided without you** since you were last there is one line under *Since you were here*. Where it asks you more again, because you undid something or chose otherwise, that stands there too; what you set yourself is on its own page. `Enter` on a decision offers to undo
+it, and says first what that takes, or to be asked again. What can't be undone stands under *Needs you* for the 24 hours before it is done, with a way to say no.
 
-**What it decided without you** since you were last there is one line under "Since …", and so is each level that changed, with who changed it. `Enter` on a decision offers to undo
-it, and says first what that takes, or to be asked again. What can't be undone stands openly under the questions for the 24 hours before it is done, with a way to say no.
+#### The assistant's own page
 
-**What it decides**, at the end of the page, is the one place for all of it: each area with its level and how much was decided there in 30 days. `Enter` on an area leads to the three levels
-with what each means, your rules (type one, or remove one) and the decisions. For spending money, *don't ask* takes a limit for 30 days, such as `50 €`. What you set there counts at once.
+`Ctrl+X` on a list's page, or `Enter` on its last line, opens what is about the assistant and not about the work. `Ctrl+X` once more opens the box that pauses it or turns it
+off, as does the line on top. `Esc` or `←` leads back to the list, where you were. The app doesn't show any of this yet.
+
+- **What it may decide by itself** is the one place for all of it: each area with its level, who set that and when, and how much was decided there in 30 days. `Enter` on an area opens it in
+  place: the three levels with what each means, a line to tell the assistant how to decide there, and what it decided, which `Enter` opens to take it back. `↑`/`↓` or a number move to a
+  level, and `Enter` sets it. Until then nothing changes: the bottom line says at its end, where there is room, which level stays if you leave. What you set counts at once, and the page says so; until it is there, that area takes no other. For spending money, *don't ask*
+  takes a limit for 30 days, such as `50 €`. *Your rules* has what you told it and what you said yes to, each to remove.
+- **How work gets done here** has each stage and what shows that it is done. `Enter` on one with a script leads to reading it and to taking your yes back. To have other stages, tell
+  the assistant.
+- **Its sessions** is one line, which `Enter` unfolds until you leave the list: what each works on, whether it is at work, asks you, is idle or done, and when it was last active. An idle one whose request isn't done is red. Sessions of the
+  project that are not the assistant's are under *Others*. `Enter` or `→` on one opens it.
 
 ### Answering in the browser
 
@@ -3768,7 +3834,7 @@ server](#starting-and-ending-sessions-fleet_start-fleet_machines-fleet_stop-flee
 what is done. Which session calls is what the machine's `pooltime agent mcp header` says, by the process that runs it, not
 what the model says; it is no wall against a program on that machine, which has the machine's token. So the tools never do what
 is yours: a stage of yours passes by your answer to a question that names it, or, only where you agreed to that, by words of yours
-that are newer than the request, and the list shows which it was. Your last answer about a stage counts: a no takes an earlier yes back. It can't drop what you asked for, nor sort a message without saying
+that are newer than the request, or by your press on the list's page, and the list shows which it was. No tool does what that press does. Your last answer about a stage counts: a no takes an earlier yes back. It can't drop what you asked for, nor sort a message without saying
 what became of each part. A list goes along when its session [moves](#moving-a-session). A session that is made an assistant
 while it runs is shown the tools once it connects again (`pooltime fleet respawn`).
 
@@ -3804,7 +3870,7 @@ A session can stand at a question that nobody needs answered any more: the work 
 assistant then closes that dialog as no longer needed, with a reason (`list_close_dialog`). The session goes on in the same process, with
 all that runs in it, and reads that nobody answered, that the assistant closed the question and why, and that this is no answer of yours and
 no yes to anything. On the list's page you see what it asked, that the assistant closed it, and why, for up to 30 days: in the
-question's own row, or under "Since …" when you come back later.
+question's own row, or under *Since you were here* when you come back later.
 
 It is refused, and the dialog stays open, when
 
@@ -3833,6 +3899,7 @@ yours, and starts it for that when it sleeps or its process ended: with its conv
 | What | Told |
 |---|---|
 | you wrote to it, answered a question, or dropped a request | at once; into a running turn after 2 minutes |
+| you said on the page that something is fine | after a minute, so that you can take it back |
 | you typed in another session of the project, or began one with words that may be yours; what you wrote in the assistant's own chat isn't sorted yet | after 3 minutes, or with other news |
 | a session on an open request ended before it was done | after a minute |
 | it asks something in its text, or is gone | after 3 minutes |
@@ -3855,14 +3922,14 @@ to views and the app with each session (`job`), unless the list is off. The assi
 - stands among your own sessions, not tagged automated, though you never wrote in it. That is only said in its first day, of a session
   of the list's project that is newer than the list and whose machine sends what you write. One whose tag you took off is left alone.
 
-**Following up.** Each open request has a session on it, a question to you, or a next step: what comes then, and when it is looked at
+**Following up.** Each open request has a session on it, a question to you, your press to close it, or a next step: what it waits for in words (`for`), what comes then (`what`), and when it is looked at
 again or what it waits for: another request, a pull request or issue on GitHub, or the project's next release. The assistant is told of a request, and started for it, when
 
 - that time has come, or what it waited for is closed or out; so is it of a decision it announced, once the 24 hours for your no are over;
 - nobody is on it and it has no next step, an hour after a session was first on it, a stage passed or you answered about it. A machine that has been away for a day
   counts as nobody, and so does a session that ended a week ago and still says what it waits for, or whose process ended at a question;
-- all of its stages passed and it is still open, or it stands at a stage of yours and no question asks you: after an hour too, the latter after a
-  day while a session is on it;
+- all of its stages passed and it is still open, or it stands at a stage of yours with more after it, and no question asks you, whether you can press it on the page or not: after an hour too,
+  but after a day while a session is on it and the assistant didn't say where to look;
 - its session has other requests too, and nothing was noted on it for a day.
 
 It is told again, as below, until the request has one of the three. Saying anew how it stands isn't enough, but for the last of these. What is due goes together, at
@@ -3896,12 +3963,16 @@ What holds for all news:
   pooltime's; what came up meanwhile it hears once it goes on. What its machine had fetched when you paused it may
   still arrive: then its tools refuse all but reading.
 - **One that was stopped stays stopped** (`claude stop`, `ctrl+x`), also while its list is `on`. If news waits for it for
-  10 minutes, its row says so, once.
+  10 minutes, its row says so, once, until it runs again.
+- **One that doesn't react** is no secret: after four notices in a row without a call of any of its `fleet_` or `list_` tools, and
+  15 minutes for the last, its row says so. The next call of one takes that back within seconds. A turn alone is no sign, as each notice starts one.
 - **No loop.** What it does itself is no news. The next notice waits until it has looked at its list, or 15 minutes. What stays
   as it is is told again after 4, 8 and 16 hours, then daily; a session that is done again and again ever more seldom.
   At most 6 notices an hour and 40 a day, and 30 an hour with something you said.
-- **If it can't be told**, that is tried three times, then hourly, and its row says once what is wrong. Once it is up again
-  or looks at its list, news goes to it at once. While its machine is away the news waits.
+- **If it can't be told**, that is tried three times, then hourly, and its row says once what is wrong, until that is over: it has been
+  up again for a minute, its profile takes messages, it is on a machine that does, or it reacted to a notice. Once it is up again or looks
+  at its list, news goes to it at once; where it only calls other tools, it is tried again after 15 minutes instead of an hour.
+  While its machine is away the news waits. Nothing of this stays on a session that is no assistant any more.
 - **Macs only**, as [messages between sessions](#sessions-talking-across-machines) are: an assistant on a Linux machine can't be told anything, and
   its row says so.
 
@@ -4285,7 +4356,7 @@ hand:
 
 | Tier | Test | Idle limit |
 |------|------|------------|
-| merged | HEAD is in the remote default branch, or a merged pull request's head commit is exactly HEAD (a squash merge leaves no ancestry; `gh pr list --head <branch> --state merged`, the SHA not the branch name, which may be reused) | `worktree_idle_hours` (24) |
+| merged | HEAD is in the remote default branch, or a merged pull request's head commit is exactly HEAD (a squash merge leaves no ancestry; asked of GitHub with `gh`, the SHA not the branch name, which may be reused) | `worktree_idle_hours` (24) |
 | upstream gone | its branch's upstream was deleted and nothing is unpushed | `worktree_idle_hours` |
 | on a remote | HEAD is on some remote branch, not merged (an open pull request) | `on_remote_days` (30) |
 | subagent | a folder named `agent-<17 hex>` (a Claude Code subagent's), never pushed | `subagent_days` (2) |
@@ -5314,6 +5385,24 @@ pooltime agent credentials adopt --auto off   # stop (what was published stays: 
   be read is skipped, never taken as signed out): `pooltime server secret rm GH_TOKEN` does, and
   the laptop doesn't publish that same value again. A new sign-in there (a different token) is
   published as usual.
+
+### GitHub's hourly limits
+
+All sessions on all machines use one GitHub account, and with it its limits: 5,000 points an hour for GraphQL (`gh pr checks`
+takes two, `gh pr view` and `gh pr list` one or two), 5,000 calls an hour for REST, and 100 event subscriptions at a time.
+pooltime spends little of them:
+
+- **The agents' own lookups** (each session's pull requests, every other minute, and merged branches for the
+  [cleanup](#safe-worktree-auto-clean)) read REST with "only if it changed"; GitHub doesn't count an answer of "not modified".
+- **Waiting for checks:** `pooltime checks <PR URL>` (or `OWNER/REPO@REF`, for a branch, tag or commit) looks every 30 seconds in
+  the same way, and asks `gh pr checks` once something failed or all are done. It prints that answer, and exits with 0 (none failed, or the pull request was merged), 1
+  (one failed, none started within 10 minutes, the pull request was closed, or GitHub gave no answer) or 8 (still running after `--timeout` minutes, 300 by
+  default). The fleet rule tells every session to wait with it.
+- **Event subscriptions:** `gh event listen` leaves its own behind for a day. While 50 or more are taken, the agents delete those
+  of pull requests that are merged or closed, also one that is still listened to, every half hour (not with `[cleanup] gh = false`, nor with the cleanup off).
+
+GitHub answers from two counters per limit, each with its own reset time, and may refuse when one is full. `gh api rate_limit` can
+show the other one: go by the `x-ratelimit-used` header of a real request (`gh api -i …`).
 
 ### MCP servers that sign in (OAuth)
 

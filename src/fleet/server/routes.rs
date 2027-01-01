@@ -252,6 +252,14 @@ pub fn router(state: Shared) -> Router {
             post(lists::drop_request),
         )
         .route(
+            "/fleet/v1/lists/{id}/requests/{request}/close",
+            post(lists::close_request),
+        )
+        .route(
+            "/fleet/v1/lists/{id}/requests/{request}/reopen",
+            post(lists::reopen_request),
+        )
+        .route(
             "/fleet/v1/lists/{id}/changes/{change}/answer",
             post(lists::answer_change),
         )
