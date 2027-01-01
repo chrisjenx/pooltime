@@ -69,7 +69,7 @@ class ComposerVsQuestionTest {
         vm.onComposer("Also check the tests", 20)
         // …then picks an option on the card and submits it.
         val picks = Picks().toggle(question, 0, "The next parameter")
-        vm.answer("toolu_1", answerText(listOf(question), picks))
+        vm.answer(cardOf("toolu_1"), answerText(listOf(question), picks))
         advanceUntilIdle()
 
         val reply = sent.single { it.first.endsWith("/sessions/s1/reply") }.second

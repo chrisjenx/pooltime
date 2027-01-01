@@ -142,8 +142,8 @@ fun AskOrReply(
     plan: ToolCall?,
     busy: Boolean,
     onLink: LinkHandler,
-    /** The card's id, and what was answered on it. */
-    onAnswer: (card: String, String, List<DialogAnswer>) -> Unit,
+    /** The card, and what was answered on it. */
+    onAnswer: (card: ToolCall, String, List<DialogAnswer>) -> Unit,
     startFolded: Boolean = false,
     onReplyInChat: () -> Unit = {},
     savedPicks: (callId: String) -> QuestionDraft? = { null },
@@ -161,8 +161,8 @@ fun AskOrReply(
     val card = question ?: plan
     // Which card is folded, not whether this one is: there is none yet when the app is back from being
     // killed, and another may be there then. The inputs of rememberSaveable are not looked at when it is
-    // restored, and under a key of its own the state was lost on a device.
-    val folded = rememberSaveable { mutableStateOf<String?>(null) }
+    // restored.
+    val folded = rememberFolded()
     val fold = remember(card?.id) {
         if (startFolded && card != null) folded.value = card.id
         Fold(folded, card?.id)
@@ -181,16 +181,26 @@ fun AskOrReply(
             promptOpen -> {}
             // A card's own saved state is no other's: what is picked comes back from [savedPicks].
             question != null -> key(question.id) {
-                QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply.takeUnless { takesNoText }, savedPicks = savedPicks, onPicks = onPicks, onlyInSession = onlyInSession) { text, answers -> onAnswer(question.id, text, answers) }
+                QuestionCard(question, busy, onLink, fold = fold, onReplyInChat = reply.takeUnless { takesNoText }, savedPicks = savedPicks, onPicks = onPicks, onlyInSession = onlyInSession) { text, answers -> onAnswer(question, text, answers) }
             }
             // Another plan starts at its top.
-            plan != null -> key(plan.id) { PlanCard(plan, busy, onLink, fold = fold, onReplyInChat = reply, savedWords = savedWords, onWords = onWords) { text, answers -> onAnswer(plan.id, text, answers) } }
+            plan != null -> key(plan.id) { PlanCard(plan, busy, onLink, fold = fold, onReplyInChat = reply, savedWords = savedWords, onWords = onWords) { text, answers -> onAnswer(plan, text, answers) } }
             else -> noCard()
         }
     }
     // After the field is composed again, so it can take the focus.
     if (replyAsked > 0 && !open && !promptOpen) LaunchedEffect(replyAsked) { onReplyInChat() }
 }
+
+/**
+ * The id of the folded card, under a key of its own. Under the usual one, made from the place in the
+ * screen, it was lost on a device: that seems to be another for what is there from the screen's first
+ * frame (a turned phone) than for what comes later (an app that was killed). Compose advises against own
+ * keys as two places may share one; a session's screen has one composer.
+ */
+@Suppress("DEPRECATION")
+@Composable
+private fun rememberFolded(): MutableState<String?> = rememberSaveable(key = "folded-card") { mutableStateOf(null) }
 
 /** Whether card [id] is the one in [folded]. */
 private class Fold(private val folded: MutableState<String?>, private val id: String?) : MutableState<Boolean> {

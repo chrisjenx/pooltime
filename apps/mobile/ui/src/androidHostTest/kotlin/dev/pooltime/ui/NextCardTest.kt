@@ -1,7 +1,9 @@
 package dev.pooltime.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,6 +58,13 @@ class NextCardTest {
 
     /** What is open when the screen is made, and then. */
     private var atFirst: ToolCall? = null
+
+    /** Whether the session is known when the screen is made, and then: without it there is no composer. */
+    private var knownAtFirst = true
+    private lateinit var known: MutableState<Boolean>
+
+    /** The composer stands at another place in the screen that is made next. */
+    private var moves = false
     private lateinit var open: MutableState<ToolCall?>
 
     /** As the session keeps them outside the card. */
@@ -65,20 +74,23 @@ class NextCardTest {
         atFirst = first
         restore.setContent {
             open = remember { mutableStateOf(atFirst) }
-            PooltimeTheme(ThemeMode.Light) {
-                Box(Modifier.width(411.dp)) {
-                    AskOrReply(
-                        open.value, null, busy = false, onLink = {}, onAnswer = { _, _, _ -> },
-                        savedPicks = { saved[it] }, onPicks = { saved[it.callId] = it },
-                    ) { showField, top ->
-                        Composer(
-                            value = TextFieldValue(""), onValue = {}, suggestions = emptyList(), onPick = {},
-                            onAttach = {}, busy = false, enabled = true, hint = "Message", onSend = {}, top = top, showField = showField,
-                        )
-                    }
-                }
+            known = remember { mutableStateOf(knownAtFirst) }
+            val moved = remember { moves }
+            if (known.value) PooltimeTheme(ThemeMode.Light) {
+                if (moved) Column { Bottom() } else Box(Modifier.width(411.dp)) { Bottom() }
             }
         }
+    }
+
+    @Composable
+    private fun Bottom() = AskOrReply(
+        open.value, null, busy = false, onLink = {}, onAnswer = { _, _, _ -> },
+        savedPicks = { saved[it] }, onPicks = { saved[it.callId] = it },
+    ) { showField, top ->
+        Composer(
+            value = TextFieldValue(""), onValue = {}, suggestions = emptyList(), onPick = {},
+            onAttach = {}, busy = false, enabled = true, hint = "Message", onSend = {}, top = top, showField = showField,
+        )
     }
 
     private fun comes(q: ToolCall?) = rule.runOnIdle { open.value = q }
@@ -89,9 +101,11 @@ class NextCardTest {
         restore.emulateSavedInstanceStateRestore()
     }
 
-    /** The app is killed in the background and opened again: the conversation, and [q] with it, loads a moment later. */
+    /** The app is killed in the background and opened again: the session loads a moment later, then its conversation, and [q] with it. */
     private fun killed(q: ToolCall?) {
+        knownAtFirst = false
         turned(null)
+        rule.runOnIdle { known.value = true }
         comes(q)
     }
 
@@ -192,6 +206,26 @@ class NextCardTest {
         rule.onNodeWithContentDescription("Hide the question").performClick()
         killed(ask("q1"))
         rule.onNodeWithTag(COMPOSER_FIELD).assertIsDisplayed()
+    }
+
+    /** As on a device, where the saved state of what comes late was not found. */
+    @Test
+    fun aFoldedQuestionStaysFoldedAtAnotherPlace() {
+        show(ask("q1"))
+        rule.onNodeWithContentDescription("Hide the question").performClick()
+        moves = true
+        killed(ask("q1"))
+        rule.onNodeWithTag(COMPOSER_FIELD).assertIsDisplayed()
+    }
+
+    /** And so do picks. */
+    @Test
+    fun picksStayAtAnotherPlace() {
+        show(ask("q1"))
+        pick("Yes")
+        moves = true
+        killed(ask("q1"))
+        rule.onNodeWithTag(QUESTION_SUBMIT).assertIsEnabled()
     }
 
     @Test

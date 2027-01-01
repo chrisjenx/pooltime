@@ -709,7 +709,7 @@ class SessionDetailViewModel(
      * question's questions. Kept until the conversation shows it, as a message is ([Outbox]). It is for
      * the card it was given on and no other: another may have come this very moment.
      */
-    fun answer(card: String, text: String, answers: List<DialogAnswer> = emptyList()) {
+    fun answer(card: ToolCall, text: String, answers: List<DialogAnswer> = emptyList()) {
         if (text.isBlank()) return
         // The picks (or the words about a plan) stay with the card, for when the answer is taken back.
         drafts.flush()
@@ -717,21 +717,20 @@ class SessionDetailViewModel(
     }
 
     /** Put [text] in the outbox, for question or plan [card], else for the one open now if one is; false when it can't be kept. */
-    private fun keep(text: String, images: List<PastedImage>, answers: List<DialogAnswer> = emptyList(), card: String? = null): Boolean {
+    private fun keep(text: String, images: List<PastedImage>, answers: List<DialogAnswer> = emptyList(), card: ToolCall? = null): Boolean {
         val t = transcript.value
         val items = shown()
         val s = ui.value.session
         // One that takes no message as its answer holds it back until it is over.
         val message = card == null && t.takesNoText
-        val of = card ?: if (message) null else (t.question ?: t.plan)?.id
-        val plan = of != null && items.any { it is Item.Tool && it.call.id == of && it.call.kind == ToolKind.ExitPlanMode }
+        val of = card ?: if (message) null else t.question ?: t.plan
         return keeping {
             // Nothing is taken from the composer or the card when it fails.
             outbox.add(
                 OutMessage(
                     outbox.id(), currentId, s?.jobId.orEmpty(), s?.name.orEmpty(), text, createdAt = clock(),
-                    card = of, plan = plan,
-                    dialog = of, answers = answers,
+                    card = of?.id, plan = of?.kind == ToolKind.ExitPlanMode,
+                    dialog = of?.id, answers = answers,
                     asked = !message && s?.let(::asksOwner) == true,
                     // This device's own copy may lack what came since: the time tells then.
                     known = saying(items, text), after = items.lastOrNull()?.key?.takeIf { t.loaded && !t.cached },

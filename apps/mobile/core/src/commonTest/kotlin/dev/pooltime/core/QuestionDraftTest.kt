@@ -138,7 +138,7 @@ class QuestionDraftTest {
         val vm = SessionDetailViewModel("s1", f.repo, f.conn, f.drafts, compute = StandardTestDispatcher(testScheduler))
         vm.saveQuestion("toolu_1", Picks().toggle(store, 0, "Files"), page = 0)
         advanceUntilIdle()
-        vm.answer("toolu_1", "Files")
+        vm.answer(cardOf("toolu_1"), "Files")
         advanceUntilIdle()
         // They go once the question is no longer open: until then the answer can be taken back.
         assertEquals(Picks().toggle(store, 0, "Files"), vm.questionDraft("toolu_1")?.picks)
