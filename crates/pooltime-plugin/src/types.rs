@@ -438,6 +438,10 @@ pub struct Shown {
     /// The line it stood in, without its links' addresses (cut).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub said: String,
+    /// A link or the session's own calls show that there was such a file: a name alone may be of one that is
+    /// still to be made. Never sent.
+    #[serde(skip)]
+    pub had: bool,
 }
 
 /// Something the owner said to a session.
@@ -901,6 +905,7 @@ mod tests {
                 wont: Some("gone".into()),
                 unchecked: true,
                 said: "see the cart".into(),
+                had: false,
             }],
             asks: Some(AskingMessage {
                 text: "ok?".into(),

@@ -1628,18 +1628,18 @@ async fn checked(
     p: &super::profiles::ProfileCli,
     session_id: &str,
     shown: Vec<pooltime_plugin::Shown>,
-) -> Vec<pooltime_plugin::Shown> {
+) -> (Vec<pooltime_plugin::Shown>, bool) {
     let scope = file_scope(cfg, profiles, p, Some(session_id)).await;
     opens(cfg, scope, shown, SHOWN_WAIT).await
 }
 
-/// [`checked`] within `wait`, for what `scope` may open.
+/// [`checked`] within `wait`, for what `scope` may open; and whether there was time to look.
 async fn opens(
     cfg: &AgentConfig,
     mut scope: FileScope,
     shown: Vec<pooltime_plugin::Shown>,
     wait: Duration,
-) -> Vec<pooltime_plugin::Shown> {
+) -> (Vec<pooltime_plugin::Shown>, bool) {
     // Nobody asked for this: no folder is gone into that may make this machine ask someone.
     let home = crate::config::home_dir();
     let free = |d: &String| !crate::fleet::claude::shown::guarded(Path::new(d), home.as_deref());
@@ -1666,8 +1666,10 @@ async fn opens(
         }
         found
     });
-    done.await
-        .unwrap_or_else(|| crate::fleet::claude::shown::not_looked_at(shown))
+    match done.await {
+        Some(found) => (found, true),
+        None => (crate::fleet::claude::shown::not_looked_at(shown), false),
+    }
 }
 
 /// One watcher per profile's `jobs/` folder, each waking `wake`; started for the profiles that
@@ -4856,24 +4858,25 @@ async fn handle(
             let mut peek = peek.await?;
             if !peek.shown.is_empty() {
                 let p = routed.unwrap_or(default);
-                peek.shown = checked(cfg, profiles, p, session_id, peek.shown).await;
+                (peek.shown, _) = checked(cfg, profiles, p, session_id, peek.shown).await;
             }
             let p = routed.unwrap_or(default);
             let asked = peek.question.iter().flat_map(|q| &q.questions);
             let each = peek.belongs.iter_mut().zip(asked);
             let each = each.map(|(b, q)| async move {
+                let mut looked = true;
                 if !b.shown.is_empty() {
                     let shown = std::mem::take(&mut b.shown);
-                    b.shown = checked(cfg, profiles, p, session_id, shown).await;
+                    (b.shown, looked) = checked(cfg, profiles, p, session_id, shown).await;
                 }
-                crate::fleet::claude::belongs::looked_at(b, q);
+                crate::fleet::claude::belongs::looked_at(b, q, looked);
             });
             let last = async {
                 let Some(l) = peek.last.as_mut().filter(|l| !l.shown.is_empty()) else {
                     return;
                 };
                 let shown = std::mem::take(&mut l.shown);
-                l.shown = checked(cfg, profiles, p, session_id, shown).await;
+                (l.shown, _) = checked(cfg, profiles, p, session_id, shown).await;
                 // Only what opens is offered.
                 l.shown.retain(|s| s.wont.is_none());
             };
@@ -6032,7 +6035,8 @@ esac
                 );
                 opens(&made, scope, shown, wait).await
             });
-            let got = rt.block_on(task).unwrap();
+            let (got, looked) = rt.block_on(task).unwrap();
+            assert_eq!(looked, wait > Duration::from_secs(1));
             let said = got.iter().map(|s| {
                 let name = s.target.rsplit('/').next().unwrap().to_owned();
                 (name, s.unchecked, s.wont.is_some())

@@ -463,10 +463,7 @@ fn where_no_picture_is_linked_those_it_made_or_looked_at_are_there() {
         opens("m9"),
     ]
     .concat();
-    assert_eq!(
-        shown_with(&linked, LOOK_ASKED),
-        made(&[("both.png", "message")])
-    );
+    assert_eq!(after_looking(&linked, LOOK_ASKED, &[]), ["both.png"]);
 }
 
 #[test]
@@ -515,6 +512,7 @@ fn its_owner_is_told_which_pictures_are_guessed_or_missing() {
         let one = |(target, from, opens): &(&str, &str, bool)| Shown {
             target: (*target).into(),
             from: (*from).into(),
+            had: true,
             wont: (!opens).then(|| "gone".into()),
             ..Shown::default()
         };
@@ -526,13 +524,14 @@ fn its_owner_is_told_which_pictures_are_guessed_or_missing() {
         looked_at(
             &mut b,
             &question("Which of new.png and old.png looks better?"),
+            true,
         );
         let left = b.shown.iter().map(|s| s.target.clone()).collect::<Vec<_>>();
         (b.said, left.join(" "))
     };
     let is = |said: &str, left: &str| (said.to_owned(), left.to_owned());
     let lost = format!("{ONLY_A_SUMMARY}\n\n{LOST}");
-    let noted = |note: &str| format!("{ONLY_A_SUMMARY} {note}\n\n{LOST}");
+    let noted = |note: &str| format!("{note}\n\n{ONLY_A_SUMMARY}\n\n{LOST}");
     // Linked, and there: nothing to say. One it names that is gone stays, any other goes.
     let all = [
         ("/w/new.png", "message", true),
@@ -552,4 +551,95 @@ fn its_owner_is_told_which_pictures_are_guessed_or_missing() {
     let page = [("/w/mock.html", "message", true)];
     assert_eq!(of(&lost, &page), is(&lost, "/w/mock.html"));
     assert_eq!(of("", &[]), is("", ""));
+}
+
+fn gone(names: &[&str], b: &mut Belongs) {
+    for s in &mut b.shown {
+        if names.iter().any(|n| s.target.ends_with(n)) {
+            s.wont = Some("gone".into());
+        }
+    }
+}
+
+/// All that `ask` shows after `rows`, once it is known that the files `lost` are not there.
+fn after_looking(rows: &[Value], ask: &str, lost: &[&str]) -> Vec<String> {
+    let mut b = of(rows, &[ask]).into_iter().next().unwrap_or_default();
+    gone(lost, &mut b);
+    looked_at(&mut b, &question(ask), true);
+    let name = |t: &str| t.rsplit('/').next().unwrap_or_default().to_owned();
+    b.shown.iter().map(|s| name(&s.target)).collect()
+}
+
+/// A linked picture goes before those the session drew; where none of the linked ones is left, those stand in.
+#[test]
+fn those_it_drew_stand_in_where_every_linked_picture_is_gone() {
+    let rows = [
+        vec![owner("draw the price list")],
+        runs("node draw.js --out=shots/a.png"),
+        vec![says("[Both](/w/shop/shots/both.png)")],
+        works().to_vec(),
+        opens("m9"),
+    ]
+    .concat();
+    assert_eq!(after_looking(&rows, LOOK_ASKED, &[]), ["both.png"]);
+    assert_eq!(after_looking(&rows, LOOK_ASKED, &["both.png"]), ["a.png"]);
+    // One that the question itself links stays beside them, as missing.
+    let linked = "Is [this](/w/shop/shots/both.png) the right look?";
+    assert_eq!(
+        after_looking(&rows, linked, &["both.png"]),
+        ["both.png", "a.png"]
+    );
+    assert_eq!(
+        after_looking(&rows, linked, &["both.png", "a.png"]),
+        ["both.png"]
+    );
+}
+
+/// A picture that is still to be made is none that is missing.
+#[test]
+fn a_named_picture_is_missing_only_where_there_was_one() {
+    let save = "Shall I save the new logo as docs/logo.png?";
+    let first = vec![owner("a logo"), says("I start on it.")];
+    let rows = [first.clone(), opens("m9")].concat();
+    assert_eq!(after_looking(&rows, save, &["logo.png"]), [""; 0]);
+    assert_eq!(after_looking(&rows, save, &[]), ["logo.png"]);
+    // It linked it, or it drew it: there was one.
+    let linked = "Is [this one](/w/shop/docs/logo.png) the logo?";
+    assert_eq!(after_looking(&rows, linked, &["logo.png"]), ["logo.png"]);
+    let rows = [first, runs("node draw.js --out=docs/logo.png"), opens("m9")].concat();
+    assert_eq!(
+        after_looking(&rows, "Is docs/logo.png the logo?", &["logo.png"]),
+        ["logo.png"]
+    );
+}
+
+/// The note on the pictures stands first, where no view folds it away.
+#[test]
+fn the_note_on_the_pictures_stands_first() {
+    let mut b = Belongs {
+        said: PRICES.into(),
+        at: None,
+        shown: vec![Shown {
+            target: "/w/a.png".into(),
+            from: "made".into(),
+            ..Shown::default()
+        }],
+    };
+    looked_at(&mut b, &question(ASK_PRICES), true);
+    assert_eq!(b.said, format!("{NOT_LINKED}\n\n{PRICES}"));
+    assert_eq!(without_note(&b.said), PRICES);
+    assert_eq!(without_note(PRICES), PRICES);
+}
+
+/// Nobody looked: that none was found is not said.
+#[test]
+fn where_nobody_looked_none_is_not_called_missing() {
+    let lost = format!("{ONLY_A_SUMMARY}\n\n{LOST}");
+    let mut b = Belongs {
+        said: lost.clone(),
+        at: None,
+        shown: Vec::new(),
+    };
+    looked_at(&mut b, &question(LOOK_ASKED), false);
+    assert_eq!(b.said, lost);
 }

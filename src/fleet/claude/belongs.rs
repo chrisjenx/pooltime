@@ -67,6 +67,8 @@ static LOOK: LazyLock<Regex> = LazyLock::new(|| {
 /// What names a place and says nothing: the address of a link, one written out, a path.
 static ADDRESS: LazyLock<Regex> =
     LazyLock::new(|| re(r"\]\([^)\n]{0,500}\)|https?://\S+|(?:^|\s)[~/]\S*/\S+"));
+/// The address of a link.
+static MARKDOWN: LazyLock<Regex> = LazyLock::new(|| re(r"\]\(<?([^)\n>]{1,500})>?\)"));
 static PICTURE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\.(?:png|jpe?g|gif|webp|svg)\b"));
 static WORD: LazyLock<Regex> = LazyLock::new(|| re(r#"[^\W\d_][\w'-]{2,}|\d[\d',."-]*\d"#));
 static PARAGRAPHS: LazyLock<Regex> = LazyLock::new(|| re(r"\n\s*\n"));
@@ -264,12 +266,25 @@ fn shown(said: &[Message], drew: &[Shown], q: &Question, message: Option<&Messag
         theirs.retain(|s| is_picture(&s.target));
         if lost || theirs.is_empty() {
             theirs.extend(drawn(drew));
+        } else {
+            let mut all = drawn(drew);
+            all.append(&mut theirs);
+            theirs = all;
         }
         out.extend(theirs.split_off(theirs.len().saturating_sub(MAX_SHOWN)));
+    } else if wanted {
+        out.extend(drawn(drew));
     }
     let mut seen = HashSet::new();
     out.retain(|s| seen.insert(s.target.clone()));
     out.truncate(MAX_SHOWN);
+    let links = [text.as_str(), asked.as_str()].join("\n");
+    for s in &mut out {
+        let mut all = MARKDOWN.captures_iter(&links);
+        let name = file(s);
+        s.had = all.any(|c| c[1].rsplit('/').next() == Some(&name))
+            || drew.iter().any(|d| file(d) == name);
+    }
     out
 }
 
@@ -292,36 +307,47 @@ fn drawn(drew: &[Shown]) -> Vec<Shown> {
 }
 
 /// Once it was looked which of its files open ([`Shown::wont`]): what doesn't is left out of `b`, but for a
-/// picture that `q` or its message names, as its owner has to know that it is missing. And where the pictures
-/// are not the ones that were linked, or none is left, `b` says so.
-pub fn looked_at(b: &mut Belongs, q: &Question) {
+/// picture that `q` or its message names and that there was ([`Shown::had`]), as its owner has to know that it
+/// is missing. What it drew stands in only where none that is named opens. And where the pictures are not the
+/// ones that were linked, or none is left, `b` says so; that none is, only where `looked`.
+pub fn looked_at(b: &mut Belongs, q: &Question, looked: bool) {
     let asked = asked(q);
     let text = [asked.as_str(), &b.said].join("\n");
-    let named = |s: &Shown| {
+    let summary = b.said.contains(ONLY_A_SUMMARY);
+    let names_it = |s: &Shown| {
         let file = s.target.rsplit('/').next().unwrap_or_default();
         is_picture(file) && matches!(s.from.as_str(), "message" | "dialog") && names(&text, file)
     };
-    b.shown.retain(|s| s.wont.is_none() || named(s));
-    let summary = b.said.contains(ONLY_A_SUMMARY);
+    let stand_in = |s: &Shown| matches!(s.from.as_str(), "made" | "sent" | "seen");
+    // Of a message that is whole, also one that only an earlier message links is what it meant.
+    let linked = b.shown.iter().any(|s| {
+        let its = names_it(s)
+            || !summary && is_picture(&s.target) && matches!(s.from.as_str(), "message" | "dialog");
+        its && s.wont.is_none()
+    });
+    b.shown.retain(|s| match s.wont {
+        None => !(linked && stand_in(s)),
+        Some(_) => names_it(s) && s.had,
+    });
     let pictures = b.shown.iter().filter(|s| is_picture(&s.target));
+    let none_looked_for =
+        looked && b.shown.is_empty() && summary && LOOK.is_match(&text.replace(ONLY_A_SUMMARY, ""));
     let note = match pictures.map(|s| s.from.as_str()).collect::<Vec<_>>() {
-        none if none.is_empty()
-            && b.shown.is_empty()
-            && summary
-            && LOOK.is_match(&text.replace(ONLY_A_SUMMARY, "")) =>
-        {
-            NO_PICTURE
-        }
+        none if none.is_empty() && none_looked_for => NO_PICTURE,
         all if all.iter().any(|f| matches!(*f, "made" | "sent" | "seen")) => NOT_LINKED,
         _ => return,
     };
-    b.said = match (summary, b.said.is_empty()) {
-        (true, _) => b
-            .said
-            .replacen(ONLY_A_SUMMARY, &format!("{ONLY_A_SUMMARY} {note}"), 1),
-        (false, true) => note.to_owned(),
-        (false, false) => format!("{}\n\n{note}", b.said),
+    b.said = match b.said.is_empty() {
+        true => note.to_owned(),
+        false => format!("{note}\n\n{}", b.said),
     };
+}
+
+/// `said` without the note on its pictures.
+pub fn without_note(said: &str) -> &str {
+    let mut all = [NOT_LINKED, NO_PICTURE].into_iter();
+    let found = all.find_map(|n| said.strip_prefix(n));
+    found.map_or(said, str::trim_start)
 }
 
 /// What belongs to each question of the `dialog`, of all in the transcript at `path` that the session
