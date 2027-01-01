@@ -140,25 +140,36 @@ fn moving_message(to: &str) -> String {
 }
 
 /// Restarts in flight (delivering a reply, for a model change, onto a new Claude Code), by session
-/// lock key (how many).
-static RESTARTING: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+/// lock key.
+static RESTARTING: LazyLock<Mutex<HashMap<String, Marks>>> = LazyLock::new(Default::default);
 
-fn restarts() -> std::sync::MutexGuard<'static, HashMap<String, usize>> {
+#[derive(Default)]
+struct Marks {
+    all: usize,
+    /// Those of them that only keep the session for a message ([`held`]).
+    held: usize,
+}
+
+fn restarts() -> std::sync::MutexGuard<'static, HashMap<String, Marks>> {
     RESTARTING.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// A restart of a session in flight: marked until dropped (the restart ended, however it ended).
 /// A move's stop ([`wait_restarts`]), a respawn ([`super::refresh`]) and a reply to a session that
 /// doesn't run look at it; stops and rewinds don't.
-pub struct Restarting(String);
+pub struct Restarting {
+    key: String,
+    held: bool,
+}
 
 impl Drop for Restarting {
     fn drop(&mut self) {
         let mut m = restarts();
-        if let Some(n) = m.get_mut(&self.0) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                m.remove(&self.0);
+        if let Some(n) = m.get_mut(&self.key) {
+            n.all = n.all.saturating_sub(1);
+            n.held = n.held.saturating_sub(usize::from(self.held));
+            if n.all == 0 {
+                m.remove(&self.key);
             }
         }
     }
@@ -166,8 +177,29 @@ impl Drop for Restarting {
 
 /// Mark session `key` as being restarted, until the guard is dropped.
 pub fn restarting(key: &str) -> Restarting {
-    *restarts().entry(key.to_owned()).or_default() += 1;
-    Restarting(key.to_owned())
+    mark(key, false)
+}
+
+/// [`restarting`], for a message that waits to be written to it: it counts as restarting for whatever
+/// would stop it, and no start need be in flight ([`is_starting`]).
+pub(super) fn held(key: &str) -> Restarting {
+    mark(key, true)
+}
+
+fn mark(key: &str, held: bool) -> Restarting {
+    let mut m = restarts();
+    let n = m.entry(key.to_owned()).or_default();
+    n.all += 1;
+    n.held += usize::from(held);
+    Restarting {
+        key: key.to_owned(),
+        held,
+    }
+}
+
+/// Whether a start of session `key` is in flight, and it isn't only kept for a message.
+pub(super) fn is_starting(key: &str) -> bool {
+    restarts().get(key).is_some_and(|n| n.all > n.held)
 }
 
 /// Whether a restart of session `key` is in flight.
@@ -182,7 +214,7 @@ pub(super) fn busy_with_another(key: &str) -> bool {
         let m = LOCKS.lock().unwrap_or_else(|p| p.into_inner());
         m.get(key).is_some_and(|l| l.try_lock().is_err())
     };
-    held || restarts().get(key).is_some_and(|n| *n > 1)
+    held || restarts().get(key).is_some_and(|n| n.all > 1)
 }
 
 /// Wait (up to `max`) until no restart of session `key` is in flight.

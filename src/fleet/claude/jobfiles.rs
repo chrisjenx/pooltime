@@ -155,11 +155,17 @@ pub(crate) fn starts_in(cwd: &str) -> Option<&str> {
 /// Where worktrees are, in the folder they were made in.
 const TREES: &str = "/.claude/worktrees/";
 
-/// Whether a job recorded in `cwd` that goes on in `at` ([`starts_in`]) is out of its worktree, and not
-/// only of a folder in that.
+/// Whether a job that was in `cwd` and goes on in `at` ([`starts_in`]) may be among others there: always,
+/// but where `at` is its own worktree, of which only a folder is gone.
 pub(crate) fn left_worktree(cwd: &str, at: &str) -> bool {
-    cwd.strip_prefix(at)
-        .is_none_or(|rest| rest.starts_with(TREES))
+    let tree = at
+        .rsplit_once(TREES)
+        .is_some_and(|(_, name)| !name.is_empty() && !name.contains('/'));
+    // Not in one that was made in that.
+    let inside = Path::new(cwd)
+        .strip_prefix(at)
+        .is_ok_and(|rest| !format!("/{}", rest.display()).contains(TREES));
+    !(tree && inside)
 }
 
 /// Whether nothing is at `folder`. One that can't be looked at (no permission) is not known gone.
@@ -580,5 +586,34 @@ mod tests {
         assert_eq!(leave_gone_folder(none.path(), "abc").unwrap(), None);
         let odd = config_with_state("[]");
         assert_eq!(leave_gone_folder(odd.path(), "abc").unwrap(), None);
+    }
+
+    /// One that is out of its worktree is told, as it would go on in a folder that others use.
+    #[test]
+    fn a_session_is_in_its_worktree_still_only_inside_of_that() {
+        for (cwd, at, left) in [
+            (
+                "/r/app/.claude/worktrees/a/web",
+                "/r/app/.claude/worktrees/a",
+                false,
+            ),
+            ("/r/app/.claude/worktrees/a", "/r/app", true),
+            // Worktrees kept in other places.
+            ("/r/app-fix", "/r/app", true),
+            ("/r/app/.worktrees/fix", "/r/app", true),
+            (
+                "/r/app/.claude/worktrees/ab",
+                "/r/app/.claude/worktrees/a",
+                true,
+            ),
+            // One made in another.
+            (
+                "/r/app/.claude/worktrees/a/web/.claude/worktrees/b",
+                "/r/app/.claude/worktrees/a",
+                true,
+            ),
+        ] {
+            assert_eq!(left_worktree(cwd, at), left, "{cwd} in {at}");
+        }
     }
 }

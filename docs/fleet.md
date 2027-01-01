@@ -1980,7 +1980,8 @@ Where both the server (`server_capabilities`) and the session's machine (`capabi
 | `200`, with `ok: false` in the result | not delivered, for the reason in `error`, which may pass or not |
 
 A reply to a session that is just being started (another session's message woke it, say) waits until the
-session takes it, and isn't queued meanwhile: Claude Code clears the queue as it starts.
+session takes it (`try_again` when that takes too long), and isn't queued meanwhile: Claude Code clears the
+queue as it starts.
 
 With a `send_id`, a reply that the machine has queued for a session it could not start is `ok`, with
 that as a note in the result's `error`: it goes when the session next starts. A session whose folder is gone
