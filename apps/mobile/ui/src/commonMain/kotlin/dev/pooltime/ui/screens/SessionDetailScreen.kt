@@ -1,5 +1,6 @@
 package dev.pooltime.ui.screens
 
+import dev.pooltime.ui.components.roomy
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarResult
 import dev.pooltime.core.board.FileAt
@@ -560,7 +561,8 @@ fun SessionDetailScreen(
                     scope.launch { snackbar.showSnackbar("Copied the safety ref") }
                 }, onUsePrompt = vm.rewind::useRewoundPrompt, onDismiss = vm.rewind::dismissDone)
             }
-        if (hasBoard && !typing) {
+        // While they write an answer too: the chat is another place.
+        if (hasBoard && (!typing || (questions && roomy()))) {
             BoardTabs(board, forYou.tab, { if (it == BoardTab.Chat) forYou.showChat() else forYou.showQuestions() })
             if (questions) BoardAgeLine(board, boardVm::reload)
         }

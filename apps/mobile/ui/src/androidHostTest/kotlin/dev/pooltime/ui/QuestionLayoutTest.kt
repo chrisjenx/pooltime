@@ -36,6 +36,7 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.TranscriptEntry
 import dev.pooltime.core.repo.ThemeMode
+import dev.pooltime.ui.screens.board.ANSWERS
 import dev.pooltime.ui.screens.board.CHOICES
 import dev.pooltime.ui.screens.board.HOLD_BAR
 import dev.pooltime.ui.screens.board.OWN_WORDS
@@ -176,23 +177,24 @@ class QuestionLayoutTest {
         clock += 1.seconds
     }
 
-    /** All of [text] is on screen: over the owner's own words, and not cut. */
+    /** All of [text] is on screen: over what stands at the bottom, and not cut. */
     private fun whole(text: String): Boolean {
         val n = box(text)
-        return n.boundsInRoot.height >= n.size.height - 1 && n.boundsInRoot.bottom <= rule.onNodeWithTag(OWN_WORDS).fetchSemanticsNode().boundsInRoot.top
+        return n.boundsInRoot.height >= n.size.height - 1 && n.boundsInRoot.bottom <= rule.onNodeWithTag(ANSWERS).fetchSemanticsNode().positionInRoot.y
     }
 
     private val labels = listOf("Change them on 4 January, by itself", "Change them now", "Keep the old prices until February", "One price for all zones")
     private val last = "Simpler for customers, but the far zones lose money. I would have to work out the price first."
 
-    /** Every choice can be read to its end by scrolling, with the owner's own words in reach all the time. */
+    /** Every choice can be read to its end by scrolling, and the owner's own words are the last of them. */
     private fun allCanBeRead(labels: List<String>) {
         for (l in labels) {
             row(l).performScrollTo()
             rule.waitForIdle()
             assertTrue(l, whole(l))
-            rule.onNodeWithTag(OWN_WORDS).assertIsDisplayed()
         }
+        rule.onNodeWithTag(OWN_WORDS).performScrollTo().assertIsDisplayed()
+        assertTrue(whole("In my own words…"))
     }
 
     @Test
@@ -254,7 +256,7 @@ class QuestionLayoutTest {
     @Test @Config(qualifiers = "w851dp-h882dp-xhdpi") fun picturesOpened() { show(pictured); shot("pictures-wide") }
 
     @Test @Config(qualifiers = "w740dp-h360dp-land-xxhdpi") fun stepsLandscape() { show(steps); shot("steps-land"); allCanBeRead(labels); shot("steps-land-end") }
-    @Test @Config(qualifiers = "w740dp-h360dp-land-xxhdpi", fontScale = 2f) fun stepsLandscapeLarge() { show(steps); shot("steps-land-fs2"); row(labels[1]).performScrollTo(); rule.onNodeWithTag(OWN_WORDS).assertIsDisplayed() }
+    @Test @Config(qualifiers = "w740dp-h360dp-land-xxhdpi", fontScale = 2f) fun stepsLandscapeLarge() { show(steps); shot("steps-land-fs2"); row(labels[1]).performScrollTo(); rule.onNodeWithTag(OWN_WORDS).performScrollTo().assertIsDisplayed() }
 
     @Test @Config(fontScale = 1f) fun stepsLight() { show(steps, ThemeMode.Light); shot("steps-light") }
 

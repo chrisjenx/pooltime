@@ -1,5 +1,6 @@
 package dev.pooltime.ui.screens.board
 
+import dev.pooltime.ui.components.roomy
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -269,7 +270,7 @@ fun QuestionScreen(ui: BoardUi, vm: BoardViewModel, forYou: ForYou, links: LinkH
             !ui.loaded -> NoListYet(ui, vm::reload)
             dialog || forYou.calm || item == null -> QuestionList(ui, now, null, forYou::select, forYou::showChat, barShown = true, header = { ListLead(ui, dialog) })
             else -> {
-                val head = @Composable { if (!typing) QuestionHead(ui, item, now, onList = { forYou.listOpen = true }, onStep = forYou::step, onOpenSession = onOpenSession) }
+                val head = @Composable { if (!typing || roomy()) QuestionHead(ui, item, now, onList = { forYou.listOpen = true }, onStep = forYou::step, onOpenSession = onOpenSession) }
                 if (desk != null) return@Column GiveWay(desk.ui.first?.id, CALL_LEAST, bars = bars, head = head) { PromptBody(desk, now) }
                 val alone = alone(ui, item)
                 if (!alone) head()

@@ -176,6 +176,10 @@ fun windowShare(fraction: Float, max: Dp, min: Dp = 72.dp): Dp {
     return h.coerceIn(min, max.coerceAtLeast(min))
 }
 
+/** Over the keyboard there is room for more than what is typed: not on a phone on its side. */
+@Composable
+fun roomy(): Boolean = windowShare(1f, max = Dp.Infinity) >= 320.dp
+
 /** A composer can grow to this share of the window's height above the keyboard, then it scrolls (D52). */
 private const val COMPOSER_MAX_FRACTION = 0.4f
 

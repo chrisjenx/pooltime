@@ -134,7 +134,7 @@ internal fun labelOf(o: BoardOption, number: Int): String =
 /**
  * The choices of a question as slim rows, in the board's order and by its numbers; a tap answers. It
  * doesn't while the row still moves; one on a row, or for a question, that wasn't on screen to its end
- * shows the rest instead, and one while they type puts the keyboard away.
+ * shows the rest instead, and one while they type puts the keyboard away. The last one is the owner's own words.
  */
 @Composable
 internal fun Choices(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, reading: Reading, pane: Pane, modifier: Modifier = Modifier) {
@@ -159,6 +159,37 @@ internal fun Choices(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: An
                 }
             }
         } }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        key(questionKey(item)) { OwnChoice(ui, item, q, (q.options.withIndex().maxOfOrNull { (i, o) -> numberOf(o, i) } ?: 0) + 1, actions, focus) }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    }
+}
+
+/** The owner's own words as the last choice, by [number]: a tap on it types there, and what is typed has its Send. */
+@Composable
+private fun OwnChoice(ui: BoardUi, item: BoardItem, q: BoardQuestion, number: Int, actions: AnswerActions, focus: ComposerFocus) {
+    val c = MaterialTheme.colorScheme
+    val writes = focus.focused || actions.words(q).isNotBlank()
+    Row(
+        Modifier.fillMaxWidth().background(if (writes) c.surfaceContainerLowest else Color.Transparent).clickable(onClickLabel = "Write it", onClick = focus::request)
+            .padding(start = Spacing.edge, end = Spacing.s).padding(vertical = Spacing.xxs),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.m),
+    ) {
+        Number(number, filled = writes, modifier = Modifier.padding(top = 12.dp))
+        OwnWords(ui, item, q, actions, focus, takeFocus = false, modifier = Modifier.weight(1f))
+    }
+}
+
+/** What a choice goes by. [mark]: the colour it is ringed in, where it is what they answered. */
+@Composable
+private fun Number(number: Int, filled: Boolean, modifier: Modifier = Modifier, mark: Color? = null) {
+    val c = MaterialTheme.colorScheme
+    Box(
+        modifier.size(with(LocalDensity.current) { 24.sp.toDp() }).background(if (filled) c.primary else Color.Transparent, CircleShape)
+            .border(if (mark != null) 2.dp else 1.dp, mark ?: if (filled) c.primary else c.outline, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text("$number", Modifier.clearAndSetSemantics { contentDescription = "$number" }, color = if (filled) c.onPrimary else c.onSurfaceVariant, style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold))
     }
 }
 
@@ -182,13 +213,7 @@ private fun Choice(ui: BoardUi, item: BoardItem, q: BoardQuestion, o: BoardOptio
                 .heightIn(min = 48.dp.takeIf { tag == null } ?: 0.dp).padding(horizontal = Spacing.edge).padding(top = pad, bottom = if (tag == null) pad else 6.dp),
             horizontalArrangement = Arrangement.spacedBy(Spacing.m),
         ) {
-            Box(
-                Modifier.size(side).background(if (pick) c.primary else Color.Transparent, CircleShape)
-                    .border(if (mark != null) 2.dp else 1.dp, mark ?: if (pick) c.primary else c.outline, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("$number", Modifier.clearAndSetSemantics { contentDescription = "$number" }, color = if (pick) c.onPrimary else c.onSurfaceVariant, style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold))
-            }
+            Number(number, filled = pick, mark = mark)
             Column(Modifier.weight(1f).onGloballyPositioned { seen.placed(pane, it) }) {
                 Text(remember(o, number, counted) { if (counted) labelOf(o, number) else o.label }, style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 22.sp, letterSpacing = 0.2.sp), fontWeight = FontWeight.Medium)
                 if (o.description.isNotBlank()) Text(o.description, style = small, color = c.onSurfaceVariant)
