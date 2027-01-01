@@ -522,6 +522,19 @@ and may change in a release.
     next. One sent during a turn is an `enqueue` too, and leaves the queue by a `dequeue`, or by a `remove` where the turn takes it
     along. The job's `inFlight.queued` stayed 0 all the time. Once a turn is over `status` is `idle`, or `shell` while a
     command it left in the background runs.
+21. (2026-12-31, 2.1.358, with the end-to-end tests' scripted model, for #757.) What says that a turn is over and nothing
+    of the session runs. After an answer the session stays `state: working`. No one source is enough:
+
+    | Meanwhile | `claude agents` | `state.json` | Transcript |
+    |---|---|---|---|
+    | a background shell runs | `busy` (`shell` in `sessions/`) | `tempo` `idle`, `local_bash` in `inFlight` | looks over |
+    | a subagent runs | `busy` | `tempo` `active`, `local_agent` in `inFlight` | looks over |
+    | one of them ended and wakes the session | `busy` (`idle` for a few ms in `sessions/`) | `queued` 1, then `tempo` `active` | `enqueue` |
+    | a Stop hook runs | `busy` | `idle`, nothing in flight | looks over |
+    | a message waits for the end of the turn | `busy` until the turn ends | `queued` stays 0 | `enqueue` without its `dequeue` |
+
+    What a turn started is in `inFlight` before the turn ends. A shell that was taken over after the process had ended
+    was in it too here, unlike in 3. of the next part.
 
 ## When Claude Code ends a waiting session's process: 2.1.358 (2026-12-29)
 
