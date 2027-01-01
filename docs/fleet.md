@@ -2517,9 +2517,10 @@ job's folder
 - The answer says what the session last ran on, when the change applies and how many tokens its
   conversation has.
 - A new effort keeps the prompt cache. Another model loses it and reads the whole conversation anew,
-  so in a long session it only pays with much work left, or after the session slept over an hour (the
-  cache is gone then anyway). A small rest is cheapest handed, its work pushed, to a new small session with a
-  short hand-over, and sessions are told so.
+  so in a long session a middle one (`sonnet`) pays only with much work left, or after the session slept over
+  an hour (the cache is gone then anyway). `haiku` pays after a few requests: right for plain waiting, merging
+  and cleaning up. Any other small rest is best handed, its work pushed, to a new small session with a short
+  hand-over, and sessions are told so ([the numbers](#when-another-model-pays)).
 
 It is refused, with the reason:
 
@@ -2539,6 +2540,26 @@ hand it through the hook, tuned or not
 `model_info.tuned` says what was set (`model`, `effort`), what the session ran on before (`from`), who
 set it (`by`: a session's name, or its machine), when (`at`), and since when it is off because it went
 unanswered (`failed`). The agent and the server log each change.
+`model_info.picked` says when you last picked a model or an effort yourself, in the session or in a view, while that
+stands (older agents leave it out).
+
+### When another model pays
+
+Another model reads the whole conversation anew, as each model has a prompt cache of its own. Another effort keeps the
+cache. Claude Code keeps its cache for an hour. So for a session's last steps, by API prices:
+
+- With the cache still there, a smaller model pays only after a number of requests: for 279k tokens some 26 from Opus to
+  Sonnet, some 4 to Haiku. The median session made 16 more once its pull request was up. `fleet_tune`'s answer
+  says the number.
+- After an hour's sleep any model reads all of it anew, so a smaller one costs nothing extra.
+- A small new session for the rest is mostly cheaper than a long one that goes on.
+
+`list_show` tells an [assistant](#assistants-lists) behind each session what it runs on: `Fix login (opus-5-6, medium,
+279k tokens)`, and `your user's pick: leave it` where you picked that. That is how you have one left alone. For at most three
+sessions, those where it saves most, it also says what would pay: a smaller model after an hour's sleep, or a new
+session or lower effort while the checks of its pull request run or are green. Only for a session on Opus or Fable with
+100k tokens or more that is of the list's project, tagged automated, was not tuned yet and asks nothing, and that you
+neither untagged, typed in, nor picked for, on a machine whose agent lists the `picks` capability. These are hints, worked out when the assistant looks: no notice is sent for them, and pooltime changes no model by itself.
 
 ## Rewinding a session
 
