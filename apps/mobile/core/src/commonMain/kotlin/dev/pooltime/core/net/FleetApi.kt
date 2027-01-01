@@ -1,6 +1,7 @@
 package dev.pooltime.core.net
 
 import io.ktor.http.fromHttpToGmtDate
+import dev.pooltime.core.outbox.After
 import dev.pooltime.core.outbox.DialogAnswer
 import dev.pooltime.core.outbox.ShownQuestion
 import dev.pooltime.core.proto.CommandOutcome
@@ -8,6 +9,7 @@ import dev.pooltime.core.proto.ErrorBody
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.JoinCode
 import dev.pooltime.core.proto.JoinResponse
+import dev.pooltime.core.proto.LastMessage
 import dev.pooltime.core.proto.MoveRecord
 import dev.pooltime.core.proto.MoveRequest
 import dev.pooltime.core.proto.MoveStarted
@@ -321,6 +323,7 @@ class FleetApi(
      * [dev.pooltime.core.proto.Capability.REPLY_ONCE] deliver it once however often it is sent;
      * [triedMsAgo] says how long ago it was first tried. [dialog] and [answers]: the open question
      * it is for, and the answer to each of its questions ([text] is what older ones go by).
+     * [after]: the session's last message, which the one answer is for.
      */
     suspend fun reply(
         sessionId: String,
@@ -331,13 +334,17 @@ class FleetApi(
         dialog: String? = null,
         answers: List<DialogAnswer>? = null,
         shown: List<ShownQuestion>? = null,
+        after: After? = null,
     ): CommandOutcome {
         require(text.isNotBlank()) { "a reply cannot be empty" }
         return command(
             "/sessions/${seg(sessionId)}/reply",
-            FleetJson.encodeToString(ReplyRequest.serializer(), ReplyRequest(text, images, sendId, triedMsAgo, dialog, answers, shown)),
+            FleetJson.encodeToString(ReplyRequest.serializer(), ReplyRequest(text, images, sendId, triedMsAgo, dialog, answers, shown, after)),
         )
     }
+
+    /** The session's last message, whole, as its machine has it now; null when that isn't known. */
+    suspend fun lastMessage(sessionId: String): LastMessage? = command("/sessions/${seg(sessionId)}/peek", """{"tools":1}""", PEEK_TIMEOUT).result.peek?.last
 
     /**
      * The permission prompts of the session that can be answered from here, the oldest first. No error
@@ -728,6 +735,9 @@ class FleetApi(
         const val REWIND_TIMEOUT = 10 * 60_000L
         const val SNAPSHOT_TIMEOUT = 15_000L
 
+        /** Its owner waits for it before they answer. */
+        const val PEEK_TIMEOUT = 10_000L
+
         /** What a session asks is read on its machine: longer than an answer from the server itself. */
         const val PROMPT_TIMEOUT = 30_000L
         const val PROMPT_CONNECT_TIMEOUT = 5_000L
@@ -862,6 +872,7 @@ private data class ReplyRequest(
     val dialog: String? = null,
     val answers: List<DialogAnswer>? = null,
     val shown: List<ShownQuestion>? = null,
+    val after: After? = null,
 )
 
 sealed interface TranscriptEvent {

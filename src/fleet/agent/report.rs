@@ -97,6 +97,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::ORDER,
         capability::REPLY,
         capability::REPLY_ONCE,
+        capability::REPLY_AFTER,
         capability::FILES,
         capability::IMAGES,
         capability::PEEK,
@@ -115,6 +116,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::OWNER_WORDS,
         capability::PULLS,
         capability::LIST_CHECKS,
+        capability::SCRIPT_READS,
         capability::ASSISTANTS,
     ]
     .map(String::from)
@@ -464,6 +466,7 @@ mod tests {
             "order",
             "reply",
             "reply_once",
+            "reply_after",
             "files",
             "images",
             "peek",
@@ -482,6 +485,7 @@ mod tests {
             "owner_words",
             "pulls",
             "list_checks",
+            "script_reads",
             "assistants",
             "tunnel",
             "uploads",

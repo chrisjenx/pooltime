@@ -12,8 +12,10 @@ mod chat;
 mod data;
 mod draw;
 mod keys;
+mod levels;
 mod pictures;
 mod rows;
+mod setup;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +29,7 @@ use super::allow::Choice;
 use super::app::{within, Action, App};
 use super::input::Input;
 use super::model::RowId;
+use crate::fleet::list::levels::{Area, Level};
 use crate::fleet::proto::{server_capability, FleetSession};
 use crate::fleet::retry;
 
@@ -35,6 +38,7 @@ pub(super) use chat::Chat;
 pub use data::{heads, Head, NotRead, Read};
 pub(super) use draw::{layout, paint, Layout};
 pub(super) use pictures::open as open_pictures;
+pub use setup::Ask as SetupAsk;
 
 /// How often the lists are asked for while one is open, and while none is.
 const EVERY: Duration = Duration::from_millis(1500);
@@ -64,14 +68,29 @@ pub enum Do {
         list: String,
         request: u64,
     },
+    /// What the owner sets about how much the assistant decides: `what` of the list, and what is said
+    /// before the reason when it is refused.
+    Set {
+        list: String,
+        what: String,
+        body: serde_json::Value,
+        not: &'static str,
+    },
     Pictures(pictures::Show),
     Copy(u64, String),
+    /// What the owner says to the page of a set-up.
+    Setup {
+        list: String,
+        ask: SetupAsk,
+    },
 }
 
 /// A question on the page: one on the list, or what a session waits for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
     Asked(u64),
+    /// No question: a change of what the assistant decides, which it proposes. It has no [`Row`].
+    Change(u64),
     /// A session's question dialog, by the session's id and its own.
     Dialog(String, String),
     /// A session's permission prompt, by both ids too.
@@ -84,7 +103,7 @@ impl Key {
     /// The session that waits.
     pub fn session(&self) -> Option<&str> {
         match self {
-            Key::Asked(_) => None,
+            Key::Asked(_) | Key::Change(_) => None,
             Key::Dialog(s, _) | Key::Prompt(s, _) | Key::Session(s) => Some(s),
         }
     }
@@ -96,6 +115,12 @@ pub enum Fold {
     /// The questions beside the open one, in a small window.
     Others,
     WentOut,
+    /// What the assistant decided without them.
+    Decided,
+    /// More of what it decided in an area.
+    More(Area),
+    /// What isn't to be suggested again.
+    Never,
     Waits,
     NotStarted,
     Done,
@@ -129,6 +154,29 @@ pub enum Spot {
     DropYes(u64),
     DropNo(u64),
     Session(String),
+    /// More of a change that is longer than the window, from 1.
+    Read(Key, usize),
+    /// Take back the change that they said yes to.
+    Back(u64),
+    /// What the assistant decided, undoing it, and being asked again in an area.
+    Decision(u64),
+    Undo(u64),
+    UndoYes(u64),
+    UndoNo(u64),
+    Again(u64, Area),
+    /// The way to all that it decides.
+    Decides,
+    Area(Area),
+    /// Change the level of an area, and one to choose. The one for money takes a limit, typed there.
+    Levels(Area),
+    Level(Area, Level),
+    /// Tell the assistant how to decide in an area.
+    HowTo(Area),
+    Rule(u64),
+    EndRule(u64),
+    /// The answers to the page of a set-up: yes, and what is wrong with it.
+    Approve,
+    Wrong,
 }
 
 /// The one thing that is open.
@@ -136,6 +184,19 @@ pub enum Spot {
 enum Open {
     Question(Key),
     Request(u64),
+    Decision(u64),
+    Levels(Area),
+    Rule(u64),
+}
+
+/// The page behind "What it decides".
+#[derive(Debug)]
+struct Behind {
+    /// The area that is open there.
+    area: Option<Area>,
+    /// What was open on the page before, and how far that was scrolled.
+    open: Option<Open>,
+    top: usize,
 }
 
 /// An answer that the assistant doesn't have yet.
@@ -272,6 +333,11 @@ struct Words {
     /// The dialogs that were read, by their id, with what was picked in each.
     asks: HashMap<String, Asks>,
     tell: HashMap<u64, Input>,
+    /// Rules for an area, and the most that may be spent.
+    rules: HashMap<Area, Input>,
+    limit: Input,
+    /// What they changed and wrote on the page of a set-up.
+    setup: setup::Draft,
     said: Vec<Said>,
     /// Words that didn't arrive, under the id they had: they may be there after all.
     retry: Vec<(String, Option<u64>, String)>,
@@ -312,6 +378,14 @@ struct Page {
     moved: Option<Instant>,
     /// The questions on the page in their order: one that is over stays until the page is left.
     rows: Vec<Row>,
+    /// The changes that waited while it was open: one that is over stays too.
+    changes: Vec<u64>,
+    /// "What it decides" is shown in its place.
+    behind: Option<Behind>,
+    /// The level that the open levels were shown from.
+    level_was: Level,
+    /// The decision that they are asked about whether to undo it.
+    undoing: Option<u64>,
     /// How reading the dialogs goes that aren't read yet.
     reading: HashMap<String, asked::Reading>,
     /// What each prompt that was read wants, by its id.
@@ -326,6 +400,8 @@ struct Page {
     /// The requests on it, with their stage, when the cursor came among them: none changes its place
     /// meanwhile.
     pinned: RefCell<Option<Vec<(u64, data::Place)>>>,
+    /// How it goes with the page of a set-up, while that is what is shown.
+    setup: setup::State,
     view: View,
 }
 
@@ -354,6 +430,11 @@ struct View {
     index: Cell<usize>,
     /// The sorted messages that were in view.
     seen: RefCell<BTreeSet<u64>>,
+    /// Which rows of the open change were in view, of how many at which width, and whether all were.
+    read: RefCell<((u16, usize), BTreeSet<usize>)>,
+    read_all: Cell<bool>,
+    /// A row of it had no room for all that it says.
+    cut: Cell<bool>,
 }
 
 impl Page {
@@ -379,6 +460,10 @@ impl Page {
             came_up: None,
             moved: None,
             rows: Vec::new(),
+            changes: Vec::new(),
+            behind: None,
+            level_was: Level::Ask,
+            undoing: None,
             reading: HashMap::new(),
             titles: HashMap::new(),
             told: HashMap::new(),
@@ -387,6 +472,7 @@ impl Page {
             esc: None,
             dropping: None,
             pinned: RefCell::default(),
+            setup: setup::State::default(),
             view: View::default(),
         }
     }
@@ -570,7 +656,7 @@ impl App {
                     (_, Some(h)) if p.unread == Some(h.rev) => false,
                     (None, None) => p.trouble.is_none(),
                     (None, Some(_)) => true,
-                    (Some(r), h) => h.is_some_and(|h| h.rev > r.rev),
+                    (Some(r), h) => h.is_some_and(|h| h.rev > r.rev) || p.setup_asks(now),
                 };
                 new.then(|| Want::List(p.list.clone()))
             }
@@ -644,11 +730,13 @@ impl App {
                     .values()
                     .filter_map(|m| m.key.as_deref());
                 p.words.arrived(keys);
+                p.words.set_as_written(&read);
                 let has = |h: &Held| matches!(h.state, HeldState::Sent(rev) if rev <= read.rev);
                 self.lists.held.retain(|h| h.list != id || !has(h));
-                p.read = Some(read);
+                let was = p.read.replace(read);
+                let begins = self.setup_came(was.as_ref(), now);
                 self.page_sync();
-                if first {
+                if begins {
                     self.page_begin(now);
                 }
             }
@@ -689,6 +777,7 @@ impl App {
             }
         }
         self.dialogs_sync();
+        self.changes_sync();
         let p = self.lists.page.as_mut().expect("it is open");
         for q in now {
             match p.rows.iter_mut().find(|r| r.key == q.key) {
@@ -775,13 +864,16 @@ impl App {
             if p.quiet {
                 p.unfolded.insert(Fold::NotStarted);
             }
-            // The cursor stands on the first request, else on the first row there is.
+            // The cursor stands on what may change, which opens only by a press, else on the first
+            // request, else on the first row there is.
             let (width, height) = p.view.size.get();
             let area = ratatui::layout::Rect::new(0, 0, width, height.max(1000));
             let at = layout(self, area, now, crate::util::now_ms()).and_then(|l| {
                 let is = |s: &&Spot| matches!(s, Spot::Request(_));
                 let all: Vec<Spot> = l.spots.into_iter().flatten().collect();
-                all.iter().find(is).or(all.first()).cloned()
+                let change = |s: &&Spot| matches!(s, Spot::Question(Key::Change(_)));
+                let first = all.iter().find(change).or(all.iter().find(is));
+                first.or(all.first()).cloned()
             });
             let p = self.lists.page.as_mut().expect("it is open");
             p.view.size.set((width, height));
@@ -817,8 +909,10 @@ impl App {
         p.open = Some(Open::Question(key));
         p.came_up = Some(now);
         p.digit = None;
-        p.dropping = None;
+        (p.dropping, p.undoing) = (None, None);
         p.view.loose.set(false);
+        p.view.read.replace(Default::default());
+        p.view.read_all.set(false);
         self.ask_sync();
         self.dialogs_sync();
         let p = self.lists.page.as_mut().expect("it is open");
@@ -868,6 +962,7 @@ impl App {
             Key::Asked(n) => {
                 self.question(*n).is_some_and(|q| q.open()) && self.held(key).is_none()
             }
+            Key::Change(n) => self.change(*n).is_some_and(|c| c.open()) && self.held(key).is_none(),
             _ => self.session_waits(key),
         }
     }
@@ -879,17 +974,30 @@ impl App {
             return;
         };
         let (shown, for_good) = (q.asks(), q.for_good);
-        let p = self.lists.page.as_mut().expect("it is open");
+        let p = self.lists.page.as_ref().expect("it is open");
         if p.open_question() != Some(&Key::Asked(n)) {
             return;
         }
-        self.lists
-            .held
-            .retain(|h| h.key != Key::Asked(n) || h.list != p.list);
-        let draft = p.words.own.remove(&Key::Asked(n)).filter(|i| !i.is_empty());
+        self.hold(Key::Asked(n), shown, picked, words, for_good, now);
+        self.close_answered(&Key::Asked(n), !for_good, now);
+    }
+
+    /// Hold an answer to `key`, which was `shown`, before it goes: longer with `for_good`.
+    fn hold(
+        &mut self,
+        key: Key,
+        shown: serde_json::Value,
+        picked: Option<usize>,
+        words: Option<String>,
+        for_good: bool,
+        now: Instant,
+    ) {
+        let p = self.lists.page.as_mut().expect("it is open");
+        self.lists.held.retain(|h| h.key != key || h.list != p.list);
+        let draft = p.words.own.remove(&key).filter(|i| !i.is_empty());
         self.lists.held.push(Held {
             list: p.list.clone(),
-            key: Key::Asked(n),
+            key,
             picked,
             words,
             draft: draft.map(|i| i.text),
@@ -902,7 +1010,6 @@ impl App {
             state: HeldState::Holding,
             go: None,
         });
-        self.close_answered(&Key::Asked(n), !for_good, now);
     }
 
     /// Question `key` has its answer: it folds, and with `next` the one after it opens.
@@ -988,6 +1095,8 @@ impl App {
                 None => {
                     let h = &mut self.lists.held[i];
                     (h.state, h.due, h.go) = (HeldState::Waiting, now + AGAIN, None);
+                    // A change that may hold already can't be taken back unseen.
+                    h.tried = s.tried;
                     return;
                 }
             },
@@ -1154,14 +1263,20 @@ impl Words {
 
     /// Nothing is written there, nor on its way.
     fn none(&self, open: impl Fn(&str) -> bool) -> bool {
-        let mut all = self.own.values().chain(self.tell.values());
+        let rules = self.rules.values().chain([&self.limit]);
+        let mut all = self.own.values().chain(self.tell.values()).chain(rules);
         // What was only picked in a dialog that is over is of no use any more.
         let kept = |(id, a): (&String, &Asks)| match open(id) {
             true => a.begun_any(),
             false => !a.written(false).is_empty(),
         };
         let picked = self.asks.iter().any(kept);
-        self.field.is_empty() && self.said.is_empty() && !picked && all.all(Input::is_empty)
+        let setup = self.setup.is_empty();
+        self.field.is_empty()
+            && self.said.is_empty()
+            && setup
+            && !picked
+            && all.all(Input::is_empty)
     }
 
     /// The list has `messages`: what was thought lost and is among them did arrive.

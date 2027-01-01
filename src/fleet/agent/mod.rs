@@ -29,6 +29,7 @@ pub mod peers;
 pub mod plans;
 pub mod profiles;
 pub mod prompts;
+pub mod reads;
 pub mod rename;
 pub mod replies;
 pub mod report;

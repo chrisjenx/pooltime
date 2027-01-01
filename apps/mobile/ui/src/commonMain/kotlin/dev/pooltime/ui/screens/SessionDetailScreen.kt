@@ -485,7 +485,7 @@ fun SessionDetailScreen(
             }
         }
     }
-    val answerActions = rememberAnswerActions(boardVm, forYou, haptics, putInChat)
+    val answerActions = rememberAnswerActions(boardVm, forYou, haptics, onOpenSession, putInChat)
     // What a session that this one looks after stands still at, when that is what For you shows.
     val boardDesk = board.current?.prompt?.let { p -> PromptDesk(promptStore, p.session, p.prompts, s?.let(::startDir).orEmpty(), haptics, onOpenSession = { onOpenSession(p.session.sessionId) }, putInChat = null) }
     val openPath: (String) -> Unit = { links.open(FILE_LINK + it) }

@@ -72,9 +72,19 @@ impl View {
 
     /// Run by `cmd`, which is given `view` as its last argument.
     pub(crate) fn start_by(
+        cmd: std::process::Command,
+        home: tempfile::TempDir,
+        server: &str,
+    ) -> View {
+        View::start_sized(cmd, home, server, (120, 40))
+    }
+
+    /// The same, in a terminal of so many columns and rows.
+    pub(crate) fn start_sized(
         mut cmd: std::process::Command,
         home: tempfile::TempDir,
         server: &str,
+        (cols, rows): (u16, u16),
     ) -> View {
         // Unless it has joined one.
         if !home.path().join("fleet/view.toml").exists() {
@@ -93,7 +103,7 @@ impl View {
             .unwrap();
         }
         let (master, slave): (OwnedFd, OwnedFd) =
-            pty::open_pty(Some(pty::winsize(120, 40))).unwrap();
+            pty::open_pty(Some(pty::winsize(cols, rows))).unwrap();
         cmd.env("POOLTIME_HOME", home.path())
             .env("HOME", home.path())
             .env("TERM", "xterm-256color")
@@ -108,7 +118,7 @@ impl View {
         View {
             child,
             terminal: Some(master.into()),
-            screen: vt100::Parser::new(40.try_into().unwrap(), 120.try_into().unwrap(), 0),
+            screen: vt100::Parser::new(rows.try_into().unwrap(), cols.try_into().unwrap(), 0),
             home,
         }
     }
