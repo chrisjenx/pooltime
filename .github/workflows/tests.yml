@@ -94,7 +94,7 @@ jobs:
           retention-days: 1
       # They have no part in the archive. macOS runs them on main.
       - name: doc tests
-        if: ${{ !inputs.macos }}
+        if: ${{ !inputs.macos && inputs.only == '' }}
         run: cargo test --doc
 
   run:
