@@ -552,10 +552,29 @@ impl Machine {
             Ok(rows) => serde_json::to_string_pretty(&rows).unwrap_or_default(),
             Err(e) => format!("(not listed: {e})"),
         };
+        let jobs: Vec<String> = std::fs::read_dir(self.config.join("jobs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let v: Value = serde_json::from_str(
+                    &std::fs::read_to_string(e.path().join("state.json")).ok()?,
+                )
+                .ok()?;
+                let flags = v["respawnFlags"].as_array().into_iter().flatten();
+                // Their names alone: a value can be long.
+                let flags: Vec<&str> = flags
+                    .filter_map(|f| f.as_str()?.split('=').next())
+                    .collect();
+                let (job, state) = (e.file_name(), &v["state"]);
+                Some(format!("{}: {state} {flags:?}", job.to_string_lossy()))
+            })
+            .collect();
         format!(
-            "--- {name}: claude agents\n{agents}\n--- {name}: move records\n{records}\n--- {name}: \
+            "--- {name}: claude agents\n{agents}\n--- {name}: what its sessions start with\n{jobs}\n--- {name}: move records\n{records}\n--- {name}: \
              agent log (last 200 lines)\n{log}\n",
             name = self.name,
+            jobs = jobs.join("\n"),
             records = records.join("\n"),
             log = tail(&self.log, 200),
         )
@@ -835,8 +854,17 @@ impl Rig {
                 format!("{:?}: {cut}", r.header("authorization"))
             })
             .collect();
+        let known = self.view.snapshot().await.map(|s| s.sessions);
+        let known: Vec<String> = (known.iter().flatten())
+            .map(|s| {
+                let (i, on) = (&s.info, &s.machine);
+                let (id, state) = (&i.session_id, &i.state);
+                format!("{id} on {on}: {state:?}, read-only {}", i.read_only)
+            })
+            .collect();
+        let known = known.join("\n");
         panic!(
-            "{why}\n--- the model's last requests (newest first)\n{}\n--- the server's moves\n{moves}\n{}{}",
+            "{why}\n--- the sessions as the server knows them\n{known}\n--- the model's last requests (newest first)\n{}\n--- the server's moves\n{moves}\n{}{}",
             asked.join("\n"),
             self.laptop.dump().await,
             self.mini.dump().await
