@@ -125,8 +125,8 @@ impl Home {
         path.to_string_lossy().into()
     }
 
-    /// Its agent, once hooks can reach it: one that finds nobody there on its first try ends, as in a
-    /// session with no agent.
+    /// Its agent, once hooks can reach it: a permission prompt's hook that finds nobody there on its
+    /// first try ends, as in a session with no agent.
     async fn agent(&self) -> Agent {
         let base = ClaudeCli::new(vec!["/nonexistent/claude".into()]);
         let profiles = Arc::new(ProfileSet::new(&self.cfg, &base, &self.root).unwrap());
