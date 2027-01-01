@@ -688,13 +688,32 @@ and outlined, and the line under it says where it is; what it says first is whet
 | Not sent yet · … | no connection, the session's machine is offline or can't be reached, or an earlier message goes first: it goes by itself |
 | Not sent yet · sends once this conversation shows its question is still open | an answer that waited, where the machine can't say itself which question or plan is open: open the session and it goes, or says that it is too late |
 | Not confirmed yet · … | it may have arrived; the app asks again by itself, which delivers it only once |
-| Not sent yet · sends after you answer Claude's question | a question opened before it went, which it would have answered: it goes after your answer |
+| Not sent yet · sends after you answer “…” | a question is open that it would have answered: it goes after your answer, or with **Send now** ([below](#a-message-that-waits-for-a-question)) |
+| Not sent yet · Claude would take it as your answer to “…” | it was sent as no answer and the session's machine found a question open: **Send as my answer** |
 | Not delivered yet · … | the session's machine keeps it, as the session could not be started: it gets the message when it starts. Open it in `pooltime view` to see why it doesn't |
 | Sent · … | the session has it, and reads it at its next step, or after you answered its question or an approval in a terminal |
 | Not delivered · … | it can't be delivered, and why: **Send again**, **Edit** or **Delete** (**Copy** where the session is gone) |
 | Can't tell if it arrived · … | the connection broke while it was sent, or the machine reported an error, and nothing can say whether it got there: **Send again** or **Delete** |
 | Sent, but it never showed up here · … | the session took it 30 seconds ago, does nothing else and doesn't show it: **Send again** or **Delete**. A slash command may leave nothing to show |
 | Sent · this session was removed before it showed up here | **Delete** or **Copy** |
+
+#### A message that waits for a question
+
+A message never answers a question by accident, and you can always get it out. Where the line names the
+question, a tap shows its card, where the conversation has one.
+
+- **Send now** asks the session's machine to take the message as no answer to anything. With no question
+  open there it goes. With one open nothing is sent: the button says **Checking…** meanwhile, then the
+  line says that Claude would take it as your answer, and the app tries again by itself, less and less
+  often, so it goes once the question is over.
+- **Send as my answer** sends it as the answer to the question. It takes no tap for its first second, as
+  it comes where **Send now** was. A try that fails is not repeated as an answer.
+- The button under several messages sends them in order; as your answer, only the first is one.
+- A message that waited, for a question or for a machine that was away, is sent as no answer from then on.
+  So is one to a session that is marked as waiting with no question the app can show: it goes at once.
+- With an older server or machine the app can't say that a message is no answer: it stays while the session
+  asks, and the only button is **Send as my answer**. One kept for an away machine goes when that is back
+  and shows no question.
 
 A long press offers what else can be done, such as **Send now** or **Edit** for one that waits;
 Edit puts it back in the composer, and a deletion can be undone (one the session has only goes from the app). Messages to one session go one at a
