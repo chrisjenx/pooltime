@@ -450,8 +450,10 @@ struct View {
     /// The wheel moved the page away from the cursor.
     loose: Cell<bool>,
     size: Cell<(u16, u16)>,
-    /// The spots in their order, each with its part of the page.
-    spots: RefCell<Vec<(Spot, rows::Part)>>,
+    /// The cursor jumped to another group: that comes to the middle, as in the session list.
+    jumped: Cell<bool>,
+    /// The spots in their order, and whether a group begins with it.
+    spots: RefCell<Vec<(Spot, bool)>>,
     /// Which of them the cursor was on last.
     index: Cell<usize>,
     /// The sorted messages that were in view.

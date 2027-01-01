@@ -7,6 +7,7 @@ use ratatui::Terminal;
 use serde_json::{json, Value};
 
 mod asked;
+mod jump;
 mod levels;
 mod scripts;
 pub(in crate::fleet::view) mod setup;

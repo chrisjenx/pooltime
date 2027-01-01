@@ -48,6 +48,8 @@ pub struct Row {
     pub line: Line<'static>,
     pub spot: Option<Spot>,
     pub part: Part,
+    /// Its group within that part, for `opt+↑`/`↓`.
+    pub group: usize,
     /// Where the terminal's cursor goes in it.
     pub cursor: Option<usize>,
     /// The message whose end it is, when that is sorted.
@@ -131,6 +133,7 @@ pub struct Builder<'a> {
     /// The time by the server's clock.
     at: u64,
     part: Part,
+    group: usize,
     out: Vec<Row>,
     /// The open prompt, once it is among them.
     prompt: Option<Drawn>,
@@ -156,6 +159,7 @@ impl<'a> Builder<'a> {
             now,
             at,
             part: Part::Questions,
+            group: 0,
             out: Vec::new(),
             prompt: None,
         }
@@ -192,14 +196,21 @@ impl<'a> Builder<'a> {
             line: line.into(),
             spot,
             part: self.part,
+            group: self.group,
             cursor: None,
             seen: None,
             heads: false,
         });
     }
 
+    /// A group begins with the next row: `opt+↑`/`↓` stop at the first place in it.
+    fn begins(&mut self) {
+        self.group += 1;
+    }
+
     /// What the rows under it are.
     fn heading(&mut self, line: Line<'static>) {
+        self.begins();
         self.push(line, None);
         self.out.last_mut().expect("just pushed").heads = true;
     }
@@ -1117,6 +1128,7 @@ impl<'a> Builder<'a> {
     }
 
     fn fold(&mut self, f: Fold, name: &str, count: Option<usize>, more: &str) {
+        self.begins();
         let spot = Spot::Fold(f);
         let open = self.unfolded(f);
         let mut line = self.sign(&spot, if open { "▾" } else { "▸" }, grey());
@@ -1633,6 +1645,7 @@ impl<'a> Builder<'a> {
             Running::Paused => "Resume or turn off",
             _ => "Pause or turn off",
         };
+        self.begins();
         let spot = Spot::Turn;
         let mut line = self.sign(&spot, "▸", grey());
         line.push(Span::styled(says, self.style(&spot, grey())));
