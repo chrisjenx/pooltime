@@ -1313,7 +1313,7 @@ acme/shop
 | `Ctrl+]` | leave a session at once, from anywhere, to the same place |
 | `Opt+1`…`Opt+9` | open the nth session |
 | `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups |
-| `Shift+↑`/`↓` | reorder: swap with the neighbour in the same group |
+| `Shift+↑`/`↓` | reorder: swap with the neighbour in the same group (not in the list by folder, which goes by age) |
 | `Space` | peek: summary, the question a waiting session asks, PRs, and a reply box |
 | type, then `Enter` | start a new session with that prompt |
 | type, then `Opt+Enter` | start it and open it |
@@ -1332,9 +1332,9 @@ acme/shop
 | `Alt+A` | mark the session automated, or yours again |
 | `Opt+D` | dismiss what a session [needs you for](#sessions-that-need-you-while-they-work); again within 5 s to take that back |
 | `Ctrl+L` | respawn the session on its machine's installed Claude Code ([Sessions on an older Claude Code](#sessions-on-an-older-claude-code)) |
-| `Ctrl+F` | find: words match name or summary; `s:<state>` and `n:<name>` narrow it |
+| `Ctrl+F` | find: words match name or summary; `s:<state>` and `n:<name>` narrow it. A state is a group's name (`s:needs`, `s:working`, `s:idle`, `s:scheduled`, `s:completed`, `s:offline`) or how it ended (`s:done`, `s:failed`, `s:stopped`), and its start will do |
 | `Esc` | close what is open; on typed text press it twice to clear (`Ctrl+Y` brings it back); with nothing open, quit |
-| `Ctrl+C` | clear typed text; on an empty prompt press it twice to quit |
+| `Ctrl+C` | clear typed text, in a quick reply, the find box and a name too; on an empty prompt press it twice to quit |
 | `Ctrl+Z`, `/exit`, `/quit` | quit |
 
 Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
@@ -1486,7 +1486,8 @@ Opening and leaving are meant to feel like `claude agents`:
   `[Image #n]`. The copy goes through the fleet server (`pooltime ssh`), so it works from any
   network the view does; if that fails, straight to the machine's own ssh target. The bottom line
   says while it is on its way, and why if it fails. Keys typed meanwhile reach the session after
-  the image; if it fails, up to the first `Enter`, so the prompt isn't sent without it. `Esc` or
+  the image; if it fails, up to the first `Enter`, so the prompt isn't sent without it. If the link
+  goes meanwhile, the image still comes once it is back, and those keys don't. `Esc` or
   `Ctrl+C` cancels it, and `Ctrl+]` still leaves at once. With no image on your clipboard the key goes to the
   session as it is.
 - The list comes back as soon as you press `←` or `Ctrl+]`. `claude attach` is then told to

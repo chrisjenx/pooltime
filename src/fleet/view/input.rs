@@ -2,6 +2,8 @@
 //! find box and renames. Long lines wrap on screen ([`Input::rows`]); ↑/↓ move between those
 //! rows ([`Input::up`], [`Input::down`]).
 
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Input {
     pub text: String,
@@ -192,7 +194,7 @@ impl Input {
         self.kill(0, len);
     }
 
-    /// The rows the text shows on, wrapped at `room` characters: each logical line (split at
+    /// The rows the text shows on, wrapped at `room` columns: each logical line (split at
     /// `\n`) breaks after a space where it can. Ranges in characters, the `\n` in none.
     pub fn rows(&self, room: usize) -> Vec<(usize, usize)> {
         let chars = self.chars();
@@ -237,15 +239,55 @@ impl Input {
             (true, r) if r + 1 >= rows.len() => return false,
             (true, r) => r + 1,
         };
-        let col = cursor - rows[r].0;
+        let chars = self.chars();
+        let col = columns(&chars[rows[r].0..cursor]);
         let (a, b) = rows[to];
         // A wrapped row's end is the next row's start: stop just before it.
         let last = match rows.get(to + 1) {
             Some((next, _)) if *next == b && b > a => b - 1,
             _ => b,
         };
-        self.cursor = (a + col).min(last);
+        // The last place at or before that column.
+        let at = (a..=last).take_while(|i| columns(&chars[a..*i]) <= col);
+        self.cursor = at.last().unwrap_or(a);
         true
+    }
+
+    /// The row of `rows` ([`Self::rows`]) the cursor is on, and the columns before it there.
+    pub fn cursor_in(&self, rows: &[(usize, usize)]) -> (usize, usize) {
+        let chars = self.chars();
+        let cursor = self.cursor.min(chars.len());
+        let row = Self::row_of(rows, cursor);
+        (row, columns(&chars[rows[row].0..cursor]))
+    }
+
+    /// The part of the text in one line of `width` columns that has the cursor in it, led and ended
+    /// by `…` where more was cut, and the cursor's column in it.
+    pub fn in_line(&self, width: usize) -> (String, usize) {
+        let chars = self.chars();
+        let cursor = self.cursor.min(chars.len());
+        let text = |a: usize, b: usize| chars[a..b].iter().collect::<String>();
+        if columns(&chars) <= width {
+            return (self.text.clone(), columns(&chars[..cursor]));
+        }
+        if cursor < chars.len() && columns(&chars[..=cursor]) < width {
+            let col = columns(&chars[..cursor]);
+            return (super::news::cut(&self.text, width), col);
+        }
+        // As much before the cursor as fits with a `…` on each side, or all to the end.
+        let fits = |a: &usize, b: usize, room: usize| columns(&chars[*a..b]) <= room;
+        let room = width.saturating_sub(1);
+        let tail = (0..=chars.len()).find(|a| fits(a, chars.len(), room));
+        let tail = tail.unwrap_or(chars.len());
+        if tail <= cursor {
+            let col = 1 + columns(&chars[tail..cursor]);
+            return (format!("…{}", text(tail, chars.len())), col);
+        }
+        let from = (0..=cursor).find(|a| fits(a, cursor, room.saturating_sub(3)));
+        let from = from.unwrap_or(cursor);
+        let col = 1 + columns(&chars[from..cursor]);
+        let rest = super::news::cut(&text(from, chars.len()), room);
+        (format!("…{rest}"), col)
     }
 
     /// Insert what was last deleted or cleared at the cursor.
@@ -256,12 +298,37 @@ impl Input {
     }
 }
 
-/// Row ranges of one line wrapped at `room` characters, breaking after a space where it can.
+/// The columns `chars` take on a row.
+fn columns(chars: &[char]) -> usize {
+    match chars.iter().all(char::is_ascii) {
+        true => chars.len(),
+        false => chars.iter().collect::<String>().width(),
+    }
+}
+
+/// The columns `c` can take at most: a variation selector can make the one before it wider.
+fn at_most(c: char) -> usize {
+    match c {
+        '\u{fe0f}' => 1,
+        c => c.width().unwrap_or(0),
+    }
+}
+
+/// Row ranges of one line wrapped at `room` columns, breaking after a space where it can.
 pub fn wrap_row(line: &[char], room: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut start = 0;
-    while line.len() - start > room {
-        let hard = start + room;
+    loop {
+        let mut used = 0;
+        let over = (start..line.len()).find(|&i| {
+            used += at_most(line[i]);
+            used > room
+        });
+        let Some(over) = over else {
+            break;
+        };
+        // One at least, however wide it is.
+        let hard = over.max(start + 1);
         let cut = line[start..hard]
             .iter()
             .rposition(|c| *c == ' ')
