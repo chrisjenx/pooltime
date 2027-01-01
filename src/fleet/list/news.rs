@@ -15,7 +15,7 @@ const DAY: u64 = 24 * HOUR;
 /// How long a session did nothing before that is news.
 pub const IDLE: u64 = 20 * MINUTE;
 /// The assistant has so long to call `list_show` after it was told something.
-const READS: u64 = 15 * MINUTE;
+pub const READS: u64 = 15 * MINUTE;
 /// After this many times unread in a row it is told once in [`SELDOM`].
 pub const UNREAD: u32 = 3;
 const SELDOM: u64 = HOUR;
@@ -114,6 +114,8 @@ pub struct Desk {
     pub shown_at: u64,
     /// How often in a row it was told something and didn't look.
     pub unread: u32,
+    /// How often in a row it was told something and did nothing with its tools since.
+    pub silent: u32,
     /// How often in a row it could not be told, and when that was last tried.
     pub failed: u32,
     pub tried_at: u64,

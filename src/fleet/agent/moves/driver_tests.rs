@@ -13,6 +13,7 @@ use super::source::{self, StartCmd};
 use super::target::{self, UnpackCmd};
 use super::*;
 use crate::fleet::proto::{PackRef, UploadState, UploadStatus};
+use crate::util::now_ms;
 
 /// Each world gets its own session (the moving marker is per process).
 static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -72,7 +73,9 @@ case "$1" in
     [ -f "$FAKE_DIR/fail-bg" ] && { echo "Error: the background service is busy" >&2; exit 1; }
     job="${FAKE_JOB:-$(echo "$3" | cut -c1-8)}"
     mkdir -p "$FAKE_CFG/jobs/$job"
-    if [ -n "$FAKE_CRON" ]; then
+    if [ -n "$FAKE_STATE" ]; then
+      printf '{"sessionId":"%s","resumeSessionId":"%s","cwd":"%s","state":"%s"}' "$3" "$3" "$PWD" "$FAKE_STATE" > "$FAKE_CFG/jobs/$job/state.json"
+    elif [ -n "$FAKE_CRON" ]; then
       printf '{"sessionId":"%s","resumeSessionId":"%s","cwd":"%s","inFlight":{"tasks":1,"kinds":["session_cron"]}}' "$3" "$3" "$PWD" > "$FAKE_CFG/jobs/$job/state.json"
     else
       printf '{"sessionId":"%s","resumeSessionId":"%s","cwd":"%s"}' "$3" "$3" "$PWD" > "$FAKE_CFG/jobs/$job/state.json"
@@ -354,6 +357,9 @@ fn timing(wind_down: Duration) -> Timing {
     Timing {
         wind_down,
         poll: Duration::from_millis(50),
+        unsaid: Duration::from_millis(300),
+        first: Duration::from_millis(300),
+        first_poll: Duration::from_millis(20),
         verify: Duration::from_millis(300),
         verify_poll: Duration::from_millis(50),
         cleanup_tries: 3,
@@ -866,6 +872,26 @@ async fn a_session_still_called_working_after_its_handover_is_not_waited_for() {
     lock::clear_moving(&w.sid);
 }
 
+/// Claude Code says in its file that a turn is over only once the model told it what to call the session,
+/// which may not come (#871). Its process is idle by then.
+#[tokio::test]
+async fn a_session_idle_since_its_handover_is_not_waited_for_without_end() {
+    let active = |queued: u32| {
+        let mut job = between_turns(0, &[]);
+        (job["tempo"], job["inFlight"]["queued"]) = (json!("active"), json!(queued));
+        job
+    };
+    for (state, queued) in [("working", 0), ("working", 1), ("blocked", 0)] {
+        let w = World::new(true, true, Duration::from_secs(20)).await;
+        answers_as(&w, state, "idle", active(queued), "end_turn");
+        w.start(false);
+        let rec = w.src.settle(&w.move_id()).await;
+        assert_eq!(rec.step, MoveStep::Uploaded, "{state}: {:?}", rec.error);
+        assert_eq!(rec.handover.as_deref(), Some("Handover: nothing"));
+        lock::clear_moving(&w.sid);
+    }
+}
+
 #[tokio::test]
 async fn a_session_that_still_works_after_its_handover_is_never_stopped() {
     // Every case is in `source::tests::a_turn_is_over_only_when_all_says_so`.
@@ -874,6 +900,7 @@ async fn a_session_that_still_works_after_its_handover_is_never_stopped() {
         // All but the status looks over while a Stop hook runs, which may send the session on.
         ("working", "busy", between_turns(0, &[])),
         ("blocked", "idle", between_turns(1, &["local_agent"])),
+        ("working", "idle", between_turns(1, &["mcp_task"])),
     ];
     let rest = || between_turns(0, &[]);
     let queued = json!({"type": "queue-operation", "operation": "enqueue", "content": "one more"});
@@ -885,7 +912,7 @@ async fn a_session_that_still_works_after_its_handover_is_never_stopped() {
     ]);
     for (state, status, job, stop_reason, then) in cases {
         let what = format!("{state}, {status}, {job}, {stop_reason}, {then:?}");
-        let w = World::new(true, true, Duration::from_millis(400)).await;
+        let w = World::new(true, true, Duration::from_millis(1_500)).await;
         answers_as(&w, state, status, job, stop_reason);
         if let Some(row) = then {
             let file = w.src.fake.join("answer");
@@ -1359,6 +1386,201 @@ async fn go_flags_schedule_not_restored() {
     let rec = ctx.moves.get(&id).unwrap();
     assert_eq!(rec.step, MoveStep::Running);
     assert_eq!(rec.detail, None);
+    lock::clear_moving(&w.sid);
+}
+
+type Taken = Arc<Mutex<Vec<String>>>;
+
+/// A move's target whose Claude Code says `state` of the session it resumed, and lists it with an idle
+/// process. That takes words unless the session was stopped, and has read them when `reads`. And what it
+/// took.
+async fn resumed_as(state: &str, reads: bool) -> (World, Arc<MoveCtx>, Taken) {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let wt = w.prepared().await.workdir.unwrap();
+    let row = json!([{"id": w.job, "sessionId": w.sid, "name": "feat work", "cwd": wt,
+        "kind": "background", "state": "working", "pid": 4243, "status": "idle"}]);
+    for f in ["agents.json", "agents-idle.json"] {
+        write(&w.tgt.fake.join(f), &row.to_string());
+    }
+    let talk = conversation::find(&w.tgt.cfg, &w.sid).unwrap();
+    let file = w.tgt.cfg.join("jobs").join(&w.job).join("state.json");
+    let sock = w.tgt.fake.join("s");
+    let taken = crate::fleet::claude::reply::fake_service(&sock, move |_, _| {
+        use std::io::Write;
+        let stopped = std::fs::read_to_string(&file).is_ok_and(|s| s.contains("stopped"));
+        if reads && !stopped {
+            let mut talk = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&talk)
+                .unwrap();
+            writeln!(talk, "{}", told(now_ms())).unwrap();
+        }
+        !stopped
+    });
+    let mut cli = w.tgt.ctx.profiles[0].cli.clone();
+    cli.env.insert("FAKE_STATE".into(), state.into());
+    cli.set_control_socket(sock);
+    let profiles = vec![MoveProfile {
+        id: "default".into(),
+        dir: w.tgt.cfg.clone(),
+        cli,
+    }];
+    let ctx = Arc::new(MoveCtx {
+        profiles,
+        ..clone_ctx(&w.tgt.ctx)
+    });
+    (w, ctx, taken)
+}
+
+/// The moved session's first message as its conversation has it, read at `at` (Unix ms).
+fn told(at: u64) -> serde_json::Value {
+    let at = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at) * 1_000_000).unwrap();
+    let at = at.format(&time::format_description::well_known::Rfc3339);
+    json!({"type": "user", "timestamp": at.unwrap(), "message": {"role": "user",
+        "content": "[pooltime] This session moved from laptop to mini-1. Your folder is now `x`."}})
+}
+
+async fn gone(ctx: &Arc<MoveCtx>, id: &str) -> AgentMove {
+    target::go(ctx, id).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while ctx.driving(id) {
+        assert!(std::time::Instant::now() < until, "the driver never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    ctx.moves.get(id).unwrap()
+}
+
+/// How often the session was started again (`claude --bg` aside).
+fn starts_again(w: &World) -> usize {
+    let calls = w.tgt.calls();
+    calls.iter().filter(|c| c.starts_with("respawn")).count()
+}
+
+/// Claude Code started the session anew before it had read its first message, and forgot that (#860).
+#[tokio::test]
+async fn a_first_message_that_was_lost_is_sent_once_more() {
+    let (w, ctx, taken) = resumed_as("running", true).await;
+    let id = w.move_id();
+    let rec = gone(&ctx, &id).await;
+    assert_eq!((rec.step, rec.detail), (MoveStep::Running, None));
+    let all = taken.lock().unwrap().clone();
+    assert_eq!(all.len(), 1);
+    assert!(all[0].starts_with("[pooltime] This session moved from laptop to mini-1."));
+    assert_eq!(starts_again(&w), 0);
+    assert!(!ctx.file(&id, "note").exists());
+    lock::clear_moving(&w.sid);
+
+    // Lost again: that is said, and it is not sent a third time, by an agent that starts again neither.
+    let (w, ctx, taken) = resumed_as("running", false).await;
+    let id = w.move_id();
+    let note = ctx.file(&id, "note");
+    let manifest = ctx.file(&id, "manifest.json");
+    let before = std::fs::read(&manifest).unwrap();
+    let rec = gone(&ctx, &id).await;
+    assert_eq!(rec.detail.as_deref(), Some(target::NOT_TOLD));
+    assert_eq!(taken.lock().unwrap().len(), 1);
+    std::fs::write(manifest, before).unwrap();
+    std::fs::write(note, "[pooltime] This session moved from laptop to mini-1.").unwrap();
+    let mut rec = rec;
+    rec.step = MoveStep::Resuming;
+    ctx.save(&mut rec).unwrap();
+    let rec = gone(&ctx, &id).await;
+    assert_eq!(rec.detail.as_deref(), Some(target::NOT_TOLD));
+    assert_eq!(taken.lock().unwrap().len(), 1);
+    lock::clear_moving(&w.sid);
+}
+
+/// Sent again only when it is sure that the session didn't get it, and that nobody stopped it.
+#[tokio::test]
+async fn a_first_message_that_may_have_arrived_is_not_sent_again() {
+    // It has read it and ended since; Claude Code's first process of it still has it; stopped by its user.
+    for (state, read) in [("running", true), ("working", false), ("stopped", false)] {
+        let (w, ctx, taken) = resumed_as(state, true).await;
+        if read {
+            use std::io::Write;
+            let talk = conversation::find(&w.tgt.cfg, &w.sid).unwrap();
+            let mut talk = std::fs::OpenOptions::new().append(true).open(talk).unwrap();
+            writeln!(talk, "{}", told(now_ms())).unwrap();
+        }
+        let rec = gone(&ctx, &w.move_id()).await;
+        assert_eq!((rec.step, rec.detail), (MoveStep::Running, None), "{state}");
+        assert!(taken.lock().unwrap().is_empty(), "{state}");
+        assert_eq!(starts_again(&w), 0, "{state}");
+        lock::clear_moving(&w.sid);
+    }
+    // One from an earlier move here is another message.
+    let (w, ctx, taken) = resumed_as("running", true).await;
+    let talk = conversation::find(&w.tgt.cfg, &w.sid).unwrap();
+    let text = std::fs::read_to_string(&talk).unwrap();
+    write(&talk, &format!("{text}{}\n", told(now_ms() - 3_600_000)));
+    gone(&ctx, &w.move_id()).await;
+    assert_eq!(taken.lock().unwrap().len(), 1);
+    lock::clear_moving(&w.sid);
+}
+
+/// Its user writes to it before its lost message could go again: nothing goes into that turn, and the row
+/// says that the session never got it.
+#[tokio::test]
+async fn a_lost_first_message_is_told_of_when_the_session_is_at_work_by_then() {
+    let (w, ctx, taken) = resumed_as("running", true).await;
+    let mut ctx = clone_ctx(&ctx);
+    ctx.timing.first = Duration::from_secs(3);
+    let (ctx, id) = (Arc::new(ctx), w.move_id());
+    let listed = w.tgt.fake.join("agents.json");
+    let busy = std::fs::read_to_string(&listed).unwrap();
+    write(&listed, &busy.replace(r#""idle""#, r#""busy""#));
+    let file = w.tgt.cfg.join("jobs").join(&w.job).join("state.json");
+    target::go(&ctx, &id).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    // Each look that finds it lost lists the sessions.
+    loop {
+        let calls = std::fs::read_to_string(w.tgt.fake.join("calls.log")).unwrap_or_default();
+        let after = calls.split_once("|--bg").map_or("", |(_, l)| l);
+        if after.matches("|agents").count() >= 3 {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "{calls}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let said = std::fs::read_to_string(&file).unwrap();
+    write(&file, &said.replace("running", "working"));
+    while ctx.driving(&id) {
+        assert!(std::time::Instant::now() < until, "the driver never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rec = ctx.moves.get(&id).unwrap();
+    assert_eq!(rec.detail.as_deref(), Some(target::NOT_TOLD));
+    assert!(taken.lock().unwrap().is_empty());
+    lock::clear_moving(&w.sid);
+}
+
+/// Its user stops it while its first message waits for its turn to be sent again: it stays stopped.
+#[tokio::test]
+async fn a_session_stopped_before_its_message_goes_again_is_not_started() {
+    let (w, ctx, taken) = resumed_as("running", true).await;
+    let id = w.move_id();
+    // As `stop_session` does: the lock, its own note of it, then `claude stop`.
+    let turn = lock::wait(&w.sid).await.unwrap();
+    target::go(&ctx, &id).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !ctx.moves.get(&id).unwrap().told_again {
+        assert!(std::time::Instant::now() < until, "never sent again");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    crate::fleet::claude::jobfiles::set_stopped(&w.tgt.cfg, &w.job);
+    let file = w.tgt.cfg.join("jobs").join(&w.job).join("state.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    v["state"] = json!("stopped");
+    write(&file, &v.to_string());
+    drop(turn);
+    while ctx.driving(&id) {
+        assert!(std::time::Instant::now() < until, "the driver never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rec = ctx.moves.get(&id).unwrap();
+    assert_eq!((rec.step, rec.detail), (MoveStep::Running, None));
+    assert_eq!(starts_again(&w), 0);
+    assert!(taken.lock().unwrap().is_empty());
     lock::clear_moving(&w.sid);
 }
 

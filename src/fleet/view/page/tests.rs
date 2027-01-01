@@ -7,6 +7,8 @@ use ratatui::Terminal;
 use serde_json::{json, Value};
 
 mod asked;
+mod behind;
+mod drawn;
 mod jump;
 mod leaves;
 mod levels;
@@ -112,7 +114,7 @@ fn question(text: &str, ago: u64, options: &[&str]) -> Value {
 }
 
 /// The day of the pictures: 8 questions (7 on the list, one of a session's) and 25 requests.
-fn day() -> Value {
+pub(super) fn day() -> Value {
     let soon = NOW + HOUR;
     let build = &["planned"][..];
     let review = &["planned", "building"][..];
@@ -492,15 +494,18 @@ shop assistant                                          8 to answer · 12 in wor
  ? Pay for the address service? About 12 € a month                           20m
  ? Show the old price beside the sale price?                          sale    5m
 
-
-
+Since yesterday, 11:00
+ ▸ went out  2   Postcode check, Faster search
 ─────────────────────────────────────────────────────────────── ↓ 25 requests ──
-❯ tell the assistant what you want, or ask it something
+❯ a wish, an idea or a question for the assistant
 ────────────────────────────────────────────────────────────────────────────────
   enter to see the pictures · 1–4 to choose · tab: chat              esc closes"#;
+    // In the time zone of whoever runs this.
+    let left = data::when(NOW - 14 * HOUR, NOW, None);
+    let want = want.replace("yesterday, 11:00", &left);
     let mut p = Page_::open(&day(), (80, 24));
     let got = lines(&p.screen());
-    assert_eq!(got, lines(want), "\n{}", got.join("\n"));
+    assert_eq!(got, lines(&want), "\n{}", got.join("\n"));
 
     let want = r#"
 shop assistant                         8 to answer
@@ -517,7 +522,7 @@ shop assistant                         8 to answer
  ▸ 7 more questions
 
 ───────────────────────────────── ↓ 25 requests ──
-❯ tell or ask the assistant
+❯ a wish, an idea or a question
   enter: pictures · 1–4 to choose      esc closes"#;
     let got = Page_::open(&day(), (50, 16)).screen();
     assert_eq!(lines(&got), lines(want), "\n{got}");
@@ -543,7 +548,7 @@ fn a_number_and_enter_answer_and_the_next_question_opens() {
     // Straight after it came up, `enter` was meant for the one before.
     p.quick(KeyCode::Char('1'));
     p.quick(KeyCode::Enter);
-    assert_eq!(p.says(), "not sent: enter again");
+    p.has("not sent: enter again");
     assert_eq!(p.app.lists.held.len(), 1);
 
     // Back to the first: nothing goes, and it is open again.

@@ -16,7 +16,7 @@ use super::pack::Manifest;
 use super::{clean_rel, conversation, crons, git, git_out, home, pack, restore, transfer};
 use super::{AgentMove, MoveCtx, MoveProfile};
 use crate::fleet::agent::{clone, trust};
-use crate::fleet::proto::{valid_github_project, MoveSide, MoveStep, PackRef};
+use crate::fleet::proto::{valid_github_project, MoveSide, MoveStep, PackRef, SessionStatus};
 
 /// How long no peers stand-in is made for a session resumed here (it is local by then).
 pub(super) const STANDIN_HOLD: std::time::Duration = std::time::Duration::from_secs(120);
@@ -25,6 +25,8 @@ pub(super) const STANDIN_WAIT: std::time::Duration = std::time::Duration::from_s
 
 /// What the note says when a session's schedules did not come back.
 pub const NOT_RESTORED: &str = "schedule not restored";
+/// What it says when the session never got its first message, with its handover.
+pub const NOT_TOLD: &str = "the session did not get its first message: tell it to go on";
 
 /// How often a clone's elapsed time is written into the move's detail.
 const CLONE_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1129,7 +1131,7 @@ fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
     }
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, "d"));
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, super::inbox::EXT));
-    for ext in ["pack", "part", "manifest.json", "unpack.json"] {
+    for ext in ["pack", "part", "manifest.json", "unpack.json", NOTE] {
         let _ = std::fs::remove_file(ctx.file(&rec.id, ext));
     }
 }
@@ -1291,6 +1293,11 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 .await
                 .unwrap_or_default();
             let note = resume_note(&ctx.machine, &manifest, rec, &new_cwd, upstream.as_deref());
+            // For the case that it has to be sent again, also by an agent that starts in between.
+            let kept = ctx.file(&rec.id, NOTE);
+            if let Err(e) = crate::fsutil::atomic_write(&kept, note.as_bytes(), 0o600) {
+                tracing::warn!(move_id = %rec.id, "keeping a moved session's first message: {e}");
+            }
             // Before its first request. Without it, the session runs on its own model.
             let tuned = manifest.extra.tune.as_ref();
             if let Err(e) = crate::fleet::claude::tune::restore(&prof.dir, &job, tuned) {
@@ -1339,7 +1346,13 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             tracing::warn!(move_id = %rec.id, "{e:#}");
         }
     }
-    rec.detail = verify_schedules(ctx, prof, &manifest, &job).await;
+    let untold = first_message(ctx, prof, rec, &manifest, &job).await;
+    if untold.is_none() {
+        // An agent that starts again from here on has nothing more to look for.
+        let _ = std::fs::remove_file(ctx.file(&rec.id, NOTE));
+    }
+    let unarmed = verify_schedules(ctx, prof, &manifest, &job).await;
+    rec.detail = untold.or(unarmed);
     rec.step = MoveStep::Running;
     ctx.save(rec)?;
     let (cfg, j, extra) = (prof.dir.clone(), job.clone(), manifest.extra.clone());
@@ -1347,7 +1360,122 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         tracing::warn!(move_id = %rec.id, "keeping a moved session's pin, colour or order: {e:#}");
     }
     let _ = std::fs::remove_file(ctx.file(&rec.id, "manifest.json"));
+    let _ = std::fs::remove_file(ctx.file(&rec.id, NOTE));
     Ok(())
+}
+
+/// The session's first message here, kept until it has it.
+pub(super) const NOTE: &str = "note";
+
+/// See that the session got its first message, and send it once more if it surely didn't.
+///
+/// Claude Code gives that message to the process it starts. When that one ends before it has read it,
+/// Claude Code starts another 10 s later, without the message, and says so nowhere (docs/spikes.md): the
+/// session would sit idle without its handover. `Some`: what to warn of.
+async fn first_message(
+    ctx: &MoveCtx,
+    prof: &MoveProfile,
+    rec: &mut AgentMove,
+    manifest: &Manifest,
+    job: &str,
+) -> Option<String> {
+    let note = std::fs::read_to_string(ctx.file(&rec.id, NOTE)).ok()?;
+    let first = moved_from(&manifest.from_machine, &ctx.machine);
+    let (sid, since) = (manifest.session_id.as_str(), rec.created_at);
+    let look = async || {
+        let (dir, job, sid) = (prof.dir.clone(), job.to_owned(), sid.to_owned());
+        let (first, since) = (first.clone(), crate::util::unix_ms(since));
+        tokio::task::spawn_blocking(move || given(&dir, &job, &sid, &first, since))
+            .await
+            .unwrap_or(Given::Unknown)
+    };
+    let mut deadline = tokio::time::Instant::now() + ctx.timing.first;
+    // Once it is: words of its user start a turn without it, and nothing tells the two apart any more.
+    let mut lost = false;
+    while tokio::time::Instant::now() < deadline {
+        let given = look().await;
+        lost |= given == Given::Lost;
+        match given {
+            Given::Read | Given::Stopped => return None,
+            // Nothing is sent a third time.
+            Given::Lost if !rec.told_again => {
+                // Once the process it has now sits idle. What the one before had written is there by then.
+                let row = prof.cli.session_row(sid).await;
+                let idle = row.is_ok_and(|(r, runs)| runs && r.status == Some(SessionStatus::Idle));
+                if idle && look().await == Given::Lost {
+                    // Kept before it goes: an agent that ends right after never sends it again.
+                    rec.told_again = true;
+                    if let Err(e) = ctx.save(rec) {
+                        tracing::warn!(move_id = %rec.id, "{e:#}");
+                        break;
+                    }
+                    tracing::warn!(move_id = %rec.id, "the moved session's process ended before it had read its first message: sending it again");
+                    if let Err(e) = prof.cli.reply_if_running(sid, &note).await {
+                        tracing::warn!(move_id = %rec.id, "sending a moved session its first message again: {e:#}");
+                    }
+                    deadline = tokio::time::Instant::now() + ctx.timing.first;
+                }
+            }
+            Given::Lost | Given::Unknown => {}
+        }
+        // Each look at a lost one lists the sessions.
+        let rest = if given == Given::Lost { 4 } else { 1 };
+        tokio::time::sleep(ctx.timing.first_poll * rest).await;
+    }
+    match look().await {
+        Given::Read | Given::Stopped => None,
+        Given::Unknown if !lost && !rec.told_again => {
+            // A long conversation that takes its time to come up, say.
+            tracing::warn!(move_id = %rec.id, "the moved session has not read its first message yet");
+            None
+        }
+        _ => Some(NOT_TOLD.into()),
+    }
+}
+
+/// What became of a moved session's first message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Given {
+    /// It is in its conversation.
+    Read,
+    /// It isn't, and the process that was given it is gone.
+    Lost,
+    /// Somebody stopped the session.
+    Stopped,
+    Unknown,
+}
+
+/// What the files of the session's job say of its message, which begins with `first` and was given to it
+/// after `since` (Unix ms).
+fn given(dir: &Path, job: &str, sid: &str, first: &str, since: u64) -> Given {
+    use crate::fleet::claude::{jobfiles, state};
+    // Before the conversation: what a process that ended had written is in it by then.
+    let now = state::read(dir, job).and_then(|j| j.state);
+    let transcript = conversation::Ids::of(dir, Some(job), sid).ok();
+    let transcript = transcript.and_then(|ids| ids.transcript(dir));
+    let Some(text) = transcript.and_then(|t| crate::fleet::claude::peek::read_tail(&t)) else {
+        return Given::Unknown;
+    };
+    let read = text.lines().filter(|l| l.contains(first)).any(|l| {
+        let row: serde_json::Value = serde_json::from_str(l).unwrap_or_default();
+        let at = row["timestamp"].as_str().and_then(state::parse_iso_ms);
+        let within = row["attachment"]["type"] == "queued_command";
+        (row["type"] == "user" || within) && at.is_some_and(|at| at >= since)
+    });
+    match now.as_deref() {
+        _ if read => Given::Read,
+        Some("stopped") => Given::Stopped,
+        // Noted before Claude Code is told to.
+        _ if jobfiles::stopped_at(dir, job).is_some_and(|at| at >= since) => Given::Stopped,
+        // A session started with `--bg` is `working` from the first; these are of a later start.
+        Some("crashed" | "resuming" | "starting" | "running") => Given::Lost,
+        _ => Given::Unknown,
+    }
+}
+
+/// How the first message of a session that moved begins.
+fn moved_from(from: &str, to: &str) -> String {
+    format!("[pooltime] This session moved from {from} to {to}.")
 }
 
 /// Give the job `job` here the pin, colour and place in its group the session had on the
@@ -1479,17 +1607,15 @@ fn resume_note(
 ) -> String {
     let mut s = if new_cwd == m.old_cwd {
         format!(
-            "[pooltime] This session moved from {} to {}. Your folder is `{}`, the same path as on {}.",
-            m.from_machine,
-            machine,
+            "{} Your folder is `{}`, the same path as on {}.",
+            moved_from(&m.from_machine, machine),
             new_cwd.display(),
             m.from_machine
         )
     } else {
         format!(
-            "[pooltime] This session moved from {} to {}. Your folder is now `{}` (was `{}`).",
-            m.from_machine,
-            machine,
+            "{} Your folder is now `{}` (was `{}`).",
+            moved_from(&m.from_machine, machine),
             new_cwd.display(),
             m.old_cwd.display()
         )
