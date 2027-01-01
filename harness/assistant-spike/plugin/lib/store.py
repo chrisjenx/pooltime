@@ -1,5 +1,5 @@
 """The list of what the owner asked for: plain files in one folder, one per project."""
-import concurrent.futures, contextlib, fcntl, hashlib, json, os, re, subprocess, tempfile, time
+import calendar, concurrent.futures, contextlib, fcntl, hashlib, json, os, re, subprocess, tempfile, time
 
 from belongs import chosen
 
@@ -394,18 +394,19 @@ class Store:
 
     def came_late(self, qid, read):
         """The owner's answer to a question of a session's dialog that ended here without one: a look may miss it. `read` has the answers in that session's
-        conversation, and only one to this very question of this very dialog counts. `answered_at` stays: it is for no request made after the question ended."""
+        conversation, and only one to this very question of this very dialog counts, from when it was given: it is for no request made after that."""
         q = next((q for q in self.read("questions.json", []) if q["id"] == qid.upper()), None)
         if not q or q["open"] or q.get("answer") or q.get("settled") != GONE or not q.get("key") or not in_dialog(q):
             return
         sid, dialog = q["key"].split(":")[:2]
-        answer = next((a["answer"] for a in read(sid) if a["key"] == dialog and a["question"] == q["text"] and a["answer"]), None)
-        if answer:
+        found = [a for a in read(sid) if a["key"] == dialog and a["question"] == q["text"] and a["answer"] and a["at"]]
+        if found:
+            given = calendar.timegm(time.strptime(found[-1]["at"][:19], "%Y-%m-%dT%H:%M:%S"))
             with self.lock():
                 asked = self.read("questions.json", [])
                 for x in asked:
                     if x["id"] == q["id"] and not x["open"] and not x.get("answer"):
-                        x["answer"] = answer
+                        x.update(answer=found[-1]["answer"], answered_at=min(given, x["answered_at"]))
                 self.write("questions.json", asked)
 
     def owner_answered(self, rid, stage, qid):

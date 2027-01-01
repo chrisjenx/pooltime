@@ -159,7 +159,10 @@ def answers_of(store, sid):
     """What the owner answered in the dialogs of a session, from the whole of its conversation."""
     from collect import run_on
     s, its = store.settings(), next((x for x in store.read("sessions.json", {"sessions": []})["sessions"] if x["id"] == sid), None)
-    return ((its and run_on(its["machine"], {"profile": s["profile"], "project": s["project"], "name": sid, "far": True}, 30)) or {}).get("answered", [])
+    got = its and run_on(its["machine"], {"profile": s["profile"], "project": s["project"], "name": sid, "far": True}, 30)
+    if not got:
+        raise Refused("That question ended here without an answer, and its session's conversation, which may have one, can't be read now.")
+    return got["answered"]
 
 
 def main():

@@ -390,7 +390,10 @@ class Collect(unittest.TestCase):
 
         def writes(*rows):
             with open(path, "a") as f:
-                f.write("".join(json.dumps({"timestamp": "2026-01-02T10:00:00Z", **r}) + "\n" for r in rows))
+                f.write("".join(json.dumps({"timestamp": stamp(0), **r}) + "\n" for r in rows))
+
+        def stamp(ago):
+            return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - ago))
 
         def looks():
             seen = self.s.read("collect.json", {"seen": {}})["seen"]
@@ -437,8 +440,21 @@ class Collect(unittest.TestCase):
         self.s.write("questions.json", [{**q, "answer": None, "for": rid} for q in asked])
         done = passes("Q1")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertEqual([(q["answer"], q["answered_at"] == a["answered_at"]) for q, a in zip(self.s.read("questions.json", []), asked)], [("Yes", True), (None, True), (None, True)])
+        self.assertEqual([(q["answer"], q["answered_at"] <= a["answered_at"]) for q, a in zip(self.s.read("questions.json", []), asked)], [("Yes", True), (None, True), (None, True)])
         self.assertEqual(self.s.find(self.s.list(), rid)["passed"]["look"]["by"], "owner")
+
+        # A look that comes late doesn't take an old answer for a new one, and it is for no request made after it was given.
+        writes(asks("t4", "Look right?"))
+        looks()
+        writes(result("t4", {"answers": {"Look right?": "Yes"}}, timestamp=stamp(7200)), *much)
+        self.assertEqual(looks()["Look right?"], (False, None))
+        no = passes("Q4")
+        self.assertIn("was not asked about", no.stdout + no.stderr)
+        q = self.s.read("questions.json", [])[3]
+        self.assertEqual((q["answer"], time.time() - q["answered_at"] > 7000), ("Yes", True))
+        self.s.write("sessions.json", {"sessions": []})
+        no = passes("Q3")
+        self.assertIn("can't be read now", no.stdout + no.stderr)
 
     def test_a_judged_question_ends_with_its_session(self):
         self.took(session(needs="Which  way?"))

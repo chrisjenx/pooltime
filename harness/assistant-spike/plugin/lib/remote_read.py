@@ -408,10 +408,13 @@ def answered_behind(path, far=FAR):
                     continue
                 content = (row.get("message") or {}).get("content")
                 if row.get("type") == "assistant" and isinstance(content, list):
-                    asked.update({b["id"]: b["input"].get("questions", []) for b in content if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion"})
+                    asked.update({b["id"]: b["input"].get("questions", []) for b in content if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion"})
                 elif row.get("type") == "user":
                     out += answers_in(row, asked)
     return out
+
+
+JUST = 120  # seconds: the list takes an answer as given when a look finds it, so a late look leaves an older one to `asks pass … --answer`, which goes by its own time
 
 
 WHOLE = 40_000  # characters kept of what it said before it asked; the messages before that are only counted
@@ -692,7 +695,9 @@ def read(ask):
             look = (ask.get("looks") or {}).get(sid)
             if ask.get("far") or look and look.get("offset") != os.path.getsize(path):  # it wrote since the last look
                 with contextlib.suppress(Exception):  # a row nobody thought of, far back: the rest of the machine is still read
-                    found["answered"] = answered_behind(path, sys.maxsize if ask.get("far") else FAR) + found["answered"]
+                    far = answered_behind(path, sys.maxsize if ask.get("far") else FAR)
+                    just = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - JUST))
+                    found["answered"] = [a for a in far if ask.get("far") or str(a["at"] or "") >= just] + found["answered"]
             if not ask.get("name"):
                 found["owner"], found["look"] = new_from_owner(path, ask["looks"].get(sid), ask["since"], found["tag_calls"] if ask.get("tags") else None)
         out.append(found)
