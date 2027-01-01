@@ -1578,8 +1578,10 @@
     const requests = c.window
       ? num(win.requests) + since + (win.errors ? " (" + num(win.errors) + " failed)" : "") + " · " + num(life.requests) + " all time"
       : null;
+    // Codex counts cached tokens in its input, Anthropic beside it: every number here is without them.
+    const input = a.provider === "openai" ? Math.max(0, (win.input_tokens || 0) - (win.cache_read || 0)) : win.input_tokens;
     const tokens = c.window && (win.input_tokens || win.output_tokens || win.cache_read || win.cache_write)
-      ? compact(win.input_tokens) + " in · " + compact(win.output_tokens) + " out · " + compact(win.cache_read) + " cache read · " + compact(win.cache_write) + " cache write" + since
+      ? compact(input) + " in · " + compact(win.output_tokens) + " out · " + compact(win.cache_read) + " cache read · " + compact(win.cache_write) + " cache write" + since
       : null;
     const used7 = unusable(a) ? null : sevenDayUsed(a);
     const w7 = accountWindow(a, "7d");
