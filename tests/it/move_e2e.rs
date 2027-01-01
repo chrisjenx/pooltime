@@ -13,8 +13,8 @@
 //!
 //! The matrix (the session-move v2 spec, PR 2), one test each: a linked worktree, the main
 //! checkout, a detached HEAD, a branch with no upstream, a dirty main checkout on the target, a
-//! target main checkout ahead, a repo the target lacks, a round trip home, and a handover asking
-//! to wait for instructions. Both agents are this build, so every one moves the whole work
+//! target main checkout ahead, a repo the target lacks, a round trip home, a handover asking
+//! to wait for instructions, and one given while a shell and a subagent still run. Both agents are this build, so every one moves the whole work
 //! tree (`move_tree`); `e2e_whole_tree` looks at what that carries, leaves and cleans up. The
 //! commits go with git (`move_git_ssh`). Neither agent takes shells, so they come in the pack's
 //! bundle (`e2e_commits_in_the_pack_when_no_git_way_works`, the remote unreachable too), or,
@@ -34,7 +34,11 @@ mod setup;
 mod take_over;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use serde_json::{json, Value};
+
+use crate::support::fake_anthropic::{Recorded, Reply};
 use rig::{git, read, write, Rig, Session, Setup};
 
 /// How many of these tests run at once, on any machine (each runs two Claude Code services).
@@ -441,6 +445,79 @@ async fn e2e_handover_waits_for_instructions() {
     let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
     assert_eq!(there, rig.mini.repo().join(".claude/worktrees/feat"));
     rig.has_wip(&there);
+    laptop_worktree_gone(&rig, &s, &wt);
+    rig.records_closed(&id).await;
+}
+
+/// The scripted model: told to wind down, the session starts a shell and a subagent in the background
+/// and gives its handover while both still run.
+fn hands_over_early(r: &Recorded, handover: &str) -> Reply {
+    let body = r.json();
+    let stream = body["stream"].as_bool().unwrap_or(false);
+    let (said, all) = (replies::user_text(&body), body["messages"].to_string());
+    if said.contains("SUBTASK-IT") {
+        return rig::answer("SUBTASK-ENDED", stream).delay_headers(Duration::from_secs(16));
+    }
+    if !said.contains(rig::WIND_DOWN_START) {
+        return rig::answer("ok", stream);
+    }
+    if replies::has_tool(&body, "Bash") && !all.contains("toolu_shell") {
+        let input = json!({"command": "sleep 12; echo ended > shell.txt", "description": "Wait",
+            "run_in_background": true});
+        return rig::tool_call("toolu_shell", "Bash", &input, stream);
+    }
+    if replies::has_tool(&body, "Agent") && !all.contains("toolu_agent") {
+        let input = json!({"description": "Wait", "prompt": "SUBTASK-IT",
+            "subagent_type": "general-purpose", "run_in_background": true});
+        return rig::tool_call("toolu_agent", "Agent", &input, stream);
+    }
+    rig::answer(handover, stream)
+}
+
+/// A session that gave its handover is stopped at once only when nothing of it runs (#757): a shell
+/// and a subagent in the background end first, and what came of them moves along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_what_runs_in_the_background_ends_before_the_move() {
+    let Some(_turn) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let handover = rig.handover();
+    rig.fake.route("/v1/messages", move |r: &Recorded, _| {
+        hands_over_early(r, &handover)
+    });
+    let file = rig.laptop.config.join("settings.json");
+    let mut v: Value = serde_json::from_str(&read(&file)).unwrap();
+    v["permissions"] = json!({"defaultMode": "default", "allow": ["Bash", "Agent"]});
+    write(&file, &v.to_string());
+    let wt = worktree(&rig, "feat");
+    git(&wt, &["push", "-qu", "origin", "feat"]);
+    let s = rig.start_session(&wt).await;
+    rig.add_wip(&s);
+
+    // What the move goes by to stop a session soon after its answer. Without it every move waits
+    // 90 s more, and nothing else here would tell.
+    rig.wait(
+        "the idle session to be at rest",
+        rig::SESSION_WAIT,
+        async |r| {
+            let job = pooltime::fleet::claude::state::read(&r.laptop.config, &s.sid[..8])?;
+            let said = read(&r.laptop.transcript(&s.sid)?);
+            let mut rows = said
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+            let last = rows.rfind(|r| r["type"] == "assistant")?;
+            // Nor does anything Claude Code writes after a turn look like more to come.
+            let over = pooltime::fleet::claude::last::end_of(&said, |_| true)?.over;
+            (job.at_rest() && last["message"]["stop_reason"] == "end_turn" && !over).then_some(())
+        },
+    )
+    .await;
+
+    let id = move_done(&rig, &s, "mini-1").await;
+    let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
+    rig.has_wip(&there);
+    assert_eq!(read(&there.join("shell.txt")), "ended\n");
+    let moved = read(&rig.mini.transcript(&s.sid).unwrap());
+    assert!(moved.contains("SUBTASK-ENDED"), "the subagent was cut off");
     laptop_worktree_gone(&rig, &s, &wt);
     rig.records_closed(&id).await;
 }

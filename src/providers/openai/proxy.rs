@@ -327,7 +327,7 @@ impl OpenAiProvider {
         let code = b.status.as_u16();
         let upstream_request_id = request_id(&b.headers);
         let text = String::from_utf8_lossy(&b.body);
-        let message = describe_codex_error(code, &text, call.acct.as_str());
+        let message = describe_codex_error(code, &text, named(call));
         let log = |outcome: &str| {
             tracing::warn!(
                 account = %call.acct,
@@ -464,8 +464,8 @@ fn is_auth_refusal(s: StatusCode) -> bool {
 
 /// One legible line for a Codex non-OK body (bro `describeCodexError`): the backend's `detail`,
 /// else `error.message`, else `message`, else the raw body (trimmed), capped at 300 chars,
-/// tagged with the account. For the client response only: never log or persist it.
-pub fn describe_codex_error(status: u16, body: &str, account: &str) -> String {
+/// tagged with the account when one is given. For the client response only: never log or persist it.
+pub fn describe_codex_error(status: u16, body: &str, account: Option<&str>) -> String {
     let json: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     let s = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(str::to_owned);
     let detail = s(json.get("detail"))
@@ -478,7 +478,16 @@ pub fn describe_codex_error(status: u16, body: &str, account: &str) -> String {
     } else {
         format!(": {detail}")
     };
-    format!("Codex backend rejected the request (HTTP {status}){cause} [account \"{account}\"]")
+    let account = account.map_or(String::new(), |a| format!(" [account \"{a}\"]"));
+    format!("Codex backend rejected the request (HTTP {status}){cause}{account}")
+}
+
+/// The account an error's text may name: none for a client key, whose holder is somebody else
+/// (`x-pool-account` is taken off its answers too).
+fn named<'a>(call: &Call<'a>) -> Option<&'a str> {
+    crate::server::auth::presented_client_key(&call.req.headers)
+        .is_none()
+        .then_some(call.acct.as_str())
 }
 
 /// Overload never cleared: `Terminal(Overloaded)` with the legible upstream message and a
@@ -509,7 +518,7 @@ fn surface_overload(
     } else {
         "api_error"
     };
-    let message = describe_codex_error(code, &String::from_utf8_lossy(&b.body), call.acct.as_str());
+    let message = describe_codex_error(code, &String::from_utf8_lossy(&b.body), named(call));
     let mut r = anthropic_error(code, kind, &message);
     set_retry_after(&mut r, reset, now);
     AttemptOutcome::Terminal(r, FailReason::Overloaded)
@@ -604,7 +613,7 @@ mod tests {
 
     #[test]
     fn describe_prefers_detail_then_error_message_then_message_then_raw() {
-        let d = |b: &str| describe_codex_error(400, b, "acct");
+        let d = |b: &str| describe_codex_error(400, b, Some("acct"));
         assert_eq!(
             d(r#"{"detail":"Unsupported parameter: max_output_tokens","error":{"message":"x"}}"#),
             "Codex backend rejected the request (HTTP 400): Unsupported parameter: \
