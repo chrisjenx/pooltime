@@ -11,6 +11,7 @@ use time::{OffsetDateTime, UtcOffset};
 use super::super::app::App;
 use super::super::model::{needs_owner, plain, row_age, summary};
 use super::{Key, Row};
+use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::list::closing::Closing;
 use crate::fleet::list::levels::{Area, Decision, Level};
 use crate::fleet::list::setup::Looked;
@@ -205,6 +206,19 @@ impl Read {
         self.closed.iter().rev().find(its)
     }
 
+    /// What of `r` the assistant closed.
+    pub(super) fn closed_in(&self, r: &Row) -> Option<&Closing> {
+        match &r.key {
+            Key::Session(s) => self.closing(s, r.at),
+            Key::Dialog(s, id) => self.closed.iter().rev().find(|c| {
+                // Closed under the id of its call, it may have been read before it had that.
+                let same = is_stand_in(id) && plain(&c.asked) == r.title;
+                c.session == *s && (c.dialog == *id || same)
+            }),
+            _ => None,
+        }
+    }
+
     /// A session's name without the project's before it (`Shop: cart`).
     pub fn short(&self, name: &str) -> String {
         let name = plain(name);
@@ -317,10 +331,11 @@ pub fn listed(app: &App, read: &Read) -> Vec<Key> {
     waiting.flat_map(|s| app.asked_of(s)).collect()
 }
 
-/// Everything that waits for the owner's answer, the oldest first.
+/// Everything that waits for the owner's answer, and the answers that wait for the assistant, the oldest
+/// first.
 pub fn questions(app: &App, read: &Read) -> Vec<Row> {
     let l = &read.whole;
-    let asked = l.questions.iter().filter(|(_, q)| q.open());
+    let asked = l.questions.iter().filter(|(_, q)| q.open() || q.unread());
     let mut all: Vec<Row> = asked
         .map(|(n, q)| Row {
             key: Key::Asked(*n),
@@ -391,11 +406,16 @@ pub fn decided(read: &Read, since: u64, area: Option<Area>) -> Vec<(u64, &Decisi
     all
 }
 
-/// The messages that the owner typed for the assistant, and hasn't seen what became of.
+/// The messages that the owner typed for the assistant, and hasn't seen what became of. An answer in
+/// their own words is one from when the assistant has read it until that has sorted it.
 pub fn told(read: &Read) -> impl Iterator<Item = u64> + '_ {
     let l = &read.whole;
     let its = l.messages.iter().filter(|(_, m)| {
-        m.source == Source::Pressed && m.session.is_none() && m.to.is_none() && m.seen_at.is_none()
+        let here = match m.to {
+            None => m.seen_at.is_none(),
+            Some(q) => m.sorted_at.is_none() && l.questions.get(&q).is_some_and(|q| q.taken()),
+        };
+        m.source == Source::Pressed && m.session.is_none() && here
     });
     its.map(|(n, _)| *n)
 }
