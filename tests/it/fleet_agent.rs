@@ -135,7 +135,7 @@ impl Drop for Server {
 pub(crate) struct View {
     client: reqwest::Client,
     pub(crate) base: String,
-    token: String,
+    pub(crate) token: String,
 }
 
 impl View {

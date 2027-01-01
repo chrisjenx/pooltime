@@ -170,6 +170,34 @@ fn highest(area: Area) -> Level {
     }
 }
 
+/// Whether a stage's name reads as one name, and as what it is: an arrow in it would make it look like
+/// several, a quote like the page's own words, and other signs may show nothing at all.
+pub fn is_a_name(name: &str) -> bool {
+    // Letters by Unicode that show nothing.
+    let empty = |c: char| matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}');
+    let fine = |c: char| c.is_alphanumeric() && !empty(c) || " ()-/.,&+#'’".contains(c);
+    // A word in two alphabets passes for one that it isn't.
+    let mixed = |w: &str| {
+        let other = |c: char| matches!(c, '\u{370}'..='\u{52f}' | '\u{1d00}'..='\u{1dbf}');
+        w.contains(other) && w.contains(|c: char| c.is_ascii_alphabetic())
+    };
+    name.chars().all(fine) && name.contains(char::is_alphanumeric) && !name.split(' ').any(mixed)
+}
+
+/// Whether a kind of request is only that: it stands in brackets behind a stage's name, where the page
+/// says who passes it.
+pub fn is_a_kind(kind: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == ' ' || c == '-';
+    is_a_name(kind) && kind.chars().all(word) && !names_the_owner(kind)
+}
+
+/// Whether `text` has a word for the owner in it.
+pub fn names_the_owner(text: &str) -> bool {
+    let text = text.to_lowercase();
+    let mut words = text.split(|c: char| !c.is_alphanumeric());
+    words.any(|w| w.starts_with("you") || w.starts_with("owner"))
+}
+
 impl Setup {
     /// The page that waits for the owner's yes.
     pub fn open_page(&self) -> Option<&Page> {
@@ -277,6 +305,14 @@ impl Whole {
                 link,
             })
         };
+        for s in &new.stages {
+            let odd = s.kinds.iter().find(|k| !is_a_kind(k));
+            if let Some(name) = odd.or(Some(&s.name).filter(|n| !is_a_name(n))) {
+                return refuse(format!(
+                    "a stage's name and its kinds are a word or two, in letters and digits: {name:?} isn't"
+                ));
+            }
+        }
         let page = Page {
             at: now,
             how: seen("`how`", &new.how, MAX_LINE)?,
@@ -330,7 +366,7 @@ impl Whole {
             .as_mut()
             .filter(|s| s.open_page().is_some())
         else {
-            return refuse("there is no page that waits for a yes");
+            return refuse("this page was approved or replaced meanwhile");
         };
         s.wrong_at = Some(now);
         let mut more = Map::new();
@@ -395,7 +431,7 @@ impl Whole {
     /// seen to it that they were shown just [`Whole::page`]. Only here does the assistant get to work.
     pub fn approve_page(&mut self, chosen: &[Chosen], view: &str, now: u64) -> Done {
         let (Some(shown), true) = (self.page(), self.is_set_up_now()) else {
-            return refuse("there is no page that waits for a yes");
+            return refuse("this page was approved or replaced meanwhile");
         };
         let setup = self.about.setup.as_ref().expect("it has a page");
         let page = setup.page.clone().expect("it has a page");

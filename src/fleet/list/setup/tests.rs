@@ -236,3 +236,27 @@ fn a_page_with_something_unknown_on_it_is_not_read() {
     v["setup"]["page"]["also"] = json!("spends money");
     assert!(serde_json::from_value::<About>(v).is_err());
 }
+
+#[test]
+fn a_stages_name_reads_as_one_name() {
+    for bad in [
+        "asked → you look",
+        "a->b",
+        "a ➜ b",
+        "\u{2800}",
+        "\u{3164}x",
+        "…",
+        "“b”",
+    ] {
+        let mut p = page();
+        p["stages"][0]["name"] = json!(bad);
+        let done = begun().propose_page(new(p), Vec::new(), NOW);
+        assert!(done.is_err(), "{bad:?}");
+    }
+    let mut p = page();
+    p["stages"][0]["kinds"] = json!(["fixes; you"]);
+    assert!(begun().propose_page(new(p), Vec::new(), NOW).is_err());
+    for good in ["merged (squash)", "2 checks pass", "in Prüfung", "確認"] {
+        assert!(is_a_name(good), "{good:?}");
+    }
+}

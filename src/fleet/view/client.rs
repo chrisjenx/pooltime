@@ -976,6 +976,21 @@ impl Client {
         self.list_change(&a.list, &what, body).await
     }
 
+    /// What the owner says to the page of a set-up: the list's `rev` with it.
+    pub async fn setup_say(&self, id: &str, ask: &super::page::SetupAsk) -> anyhow::Result<u64> {
+        use super::page::SetupAsk;
+        match ask {
+            SetupAsk::Yes(body) => self.list_change(id, "setup/approve", body.clone()).await,
+            SetupAsk::Wrong(body) => self.list_change(id, "setup/wrong", body.clone()).await,
+            // The list says how that goes, also where a clone takes longer than this waits.
+            SetupAsk::Again(body) => {
+                let post = reqwest::Method::POST;
+                let got = self.write::<Value>(post, "/assistants", Some(body.clone()));
+                got.await.map(|_| 0)
+            }
+        }
+    }
+
     /// Drop request `n` of list `id`.
     pub async fn list_drop(&self, id: &str, n: u64) -> anyhow::Result<u64> {
         let body = json!({ "why": "dropped on the list's page" });
