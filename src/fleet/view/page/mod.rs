@@ -547,6 +547,8 @@ struct Page {
     /// When the last `→` came that opened something, or that one held down; from when that is on the
     /// screen, and whether it is.
     arrow: Option<(Instant, bool)>,
+    /// The same for the last `←` that went a step back, or left a session for this page.
+    back: Option<(Instant, bool)>,
     /// The requests on it, with their state, when the cursor came among them: none changes its place
     /// meanwhile.
     pinned: RefCell<Option<Vec<(u64, State)>>>,
@@ -648,6 +650,7 @@ impl Page {
             other: None,
             entered: None,
             arrow: None,
+            back: None,
             pinned: RefCell::default(),
             setup: setup::State::default(),
             to_itself: false,
@@ -1433,15 +1436,17 @@ impl App {
         sure
     }
 
-    /// What the page shows is on the screen: a second `enter`, or `→`, counts only from then on.
+    /// What the page shows is on the screen: a second `enter`, `→` or `←` counts only from then on.
     pub(super) fn page_shown(&mut self, now: Instant) {
         if let Some(p) = &mut self.lists.page {
             let shown = std::mem::replace(&mut p.sure_shown, p.sure.is_some());
             if let Some((_, at)) = p.sure.as_mut().filter(|_| !shown) {
                 *at = now;
             }
-            if let Some(arrow @ (_, false)) = &mut p.arrow {
-                *arrow = (now, true);
+            for key in [&mut p.arrow, &mut p.back] {
+                if let Some(key @ (_, false)) = key {
+                    *key = (now, true);
+                }
             }
         }
     }

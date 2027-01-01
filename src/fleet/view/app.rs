@@ -1629,6 +1629,9 @@ impl App {
             }),
             End::Exited(_) | End::Ended(_) => None,
         };
+        if *end == End::Returned && self.linked.is_none() {
+            self.left_went_back(Instant::now());
+        }
     }
 
     /// Whether [`App::open_linked`] has a session to open: until then what is typed is dropped,

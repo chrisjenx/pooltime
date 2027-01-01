@@ -3626,7 +3626,7 @@ The server [works out how each request stands](#the-state-of-a-request). With on
 | `Ctrl+X` | opens [the assistant's own page](#the-assistants-own-page): what it may decide, how work gets done, its sessions, pause or turn off |
 | `Ctrl+P` | opens the open question [in your browser](#answering-in-the-browser), to answer it there |
 | `Esc` | clears typed text (twice), then closes what is open, then goes back to the sessions |
-| `←` with nothing typed where the cursor is | one step back, as `Esc`: closes what is open, then goes back to the sessions. In text it moves the cursor |
+| `←` with nothing typed where the cursor is | one step back, as `Esc`: closes what is open, then goes back to the sessions. Held down it goes back one step only, also out of the chat or a session: then the page stays as it was. In text it moves the cursor |
 
 An answer goes out at once. The next question opens, and the cursor stays on your answer: until the assistant has read it, `Enter` there opens it again to change it. An answer that can't be undone stays as it is.
 Its row says *not read yet* and since when, then that it was read, and leaves by itself 5 seconds later. Was it read before your change got there, the page says so and puts your words into the field. A wish or question that you typed stands in a line over the field until the assistant has sorted it: then it is under *Work*, or is answered under *Since you were here*. A question that ended without
