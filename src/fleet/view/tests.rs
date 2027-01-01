@@ -1011,6 +1011,23 @@ fn opt_p_leaves_an_open_reply_and_a_single_profile_alone() {
 }
 
 #[test]
+fn a_link_to_a_session_of_another_profile_names_the_key_that_shows_it() {
+    let now = Instant::now();
+    let mut a = profiled_app(only("claude-work"));
+    let (to, from) = (
+        a.snap.sessions[0].info.session_id.clone(),
+        a.snap.sessions[1].clone(),
+    );
+    a.follow(&from, &super::relay::End::Open(to), Vec::new());
+    assert_eq!(a.open_linked(now), Action::None);
+    let text = screen(&a, 120, 20);
+    assert!(
+        text.contains("a profile not shown here (opt+p changes it)"),
+        "{text}"
+    );
+}
+
+#[test]
 fn the_help_names_opt_p_where_there_is_more_than_one_profile() {
     let mut a = profiled_app(ProfileFilter::All);
     a.help = true;

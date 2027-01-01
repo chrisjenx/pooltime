@@ -746,7 +746,8 @@ the background and keeps the last value when a read fails. `pool_status = false`
 When agents serve several Claude Code profiles ([Profiles](#profiles)), the header names the one
 shown beside "Claude Code fleet" ("Work ▾", or "All profiles"). `Opt+P` switches: all profiles, then
 each profile the fleet knows, then all again. It works with a task typed too, which then starts in
-the profile shown.
+the profile shown, and not while a box is open (`Space`, a new name, a place to choose). `--profile ID` and
+`--all-profiles` say it at the start.
 
 - Sessions from agents that report no profile (older ones) show under every profile. In "All
   profiles", with more than one profile in the fleet, each row names its profile beside its
@@ -1343,8 +1344,10 @@ acme/shop
 | `Ctrl+C` | clear typed text, in a quick reply, the find box and a name too; on an empty prompt press it twice to quit |
 | `Ctrl+Z`, `/exit`, `/quit` | quit |
 
-The `Opt` keys need a terminal that sends Option as Meta (`Esc`). If `Opt+P` types `π`, turn that on: in Terminal, Settings → Profiles → Keyboard → "Use Option as Meta Key"; in
-iTerm2, Settings → Profiles → Keys → Left Option key: "Esc+".
+`Opt` with a letter or a digit needs a terminal that sends Option as Meta (`Esc`). If `Opt+P` types `π`,
+turn that on: in Terminal, Settings → Profiles → Keyboard → "Use Option as Meta Key"; in iTerm2, Settings →
+Profiles → Keys → Left Option key: "Esc+". Option then no longer types other characters there, such as the `@`
+of some keyboards; iTerm2 can leave the right Option key as it is.
 
 Readline editing works in the input (`Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Opt+B`,
 `Opt+F`). When the prompt or a quick reply spans more than one row on screen, whether from new lines

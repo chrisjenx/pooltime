@@ -1650,7 +1650,7 @@ impl App {
         };
         let why = match self.linkable(&id) {
             Some(s) if !self.profile.matches(&s.info) => {
-                "that session is in a profile not shown here (p changes it)"
+                "that session is in a profile not shown here (opt+p changes it)"
             }
             Some(s) => {
                 let s = s.clone();
@@ -2649,7 +2649,9 @@ impl App {
         // Also over the machines, whose header names the profile too. Not out of an open box: what it
         // is about could leave the list.
         if key.code == KeyCode::Char('p') && alt && !ctrl && !self.peek {
-            self.cycle_profile();
+            if self.profiles().len() > 1 {
+                self.cycle_profile();
+            }
             return Action::None;
         }
         if self.mode == ViewMode::Machines {
