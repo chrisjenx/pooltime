@@ -171,6 +171,23 @@ fn a_held_down_enter_is_one() {
     assert_eq!(p.page().open_question(), Some(&Key::Asked(2)));
 }
 
+/// What is typed between two of them makes the second one their own, however fast they are.
+#[test]
+fn words_typed_right_after_an_answer_go() {
+    let mut p = Page_::open(&day(), (104, 52));
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    for c in "the day too".chars() {
+        p.now += Duration::from_millis(5);
+        p.quick(KeyCode::Char(c));
+    }
+    p.now += Duration::from_millis(5);
+    let Action::Page(Do::Say { text, .. }) = p.quick(KeyCode::Enter) else {
+        panic!("it was not sent");
+    };
+    assert_eq!(text, "the day too");
+}
+
 /// Who presses again and again, but doesn't hold it down, gets there.
 #[test]
 fn a_second_enter_that_came_too_soon_asks_on() {

@@ -804,7 +804,7 @@ impl App {
         self.prompt_before();
         self.typed_beside(now);
         let p = self.page();
-        p.sure = None;
+        (p.sure, p.entered) = (None, None);
         let own = matches!(p.typing(), Typing::Own(_));
         let digits = p.digit_over(!own);
         digits.chars().for_each(|d| p.input().insert(d));
@@ -996,6 +996,10 @@ impl App {
         let width = self.page().view.size.get().0;
         let p = self.page();
         let began = p.began.take();
+        if key.code != KeyCode::Enter || is_newline(key) {
+            // After another key the next `enter` is none that is held down.
+            p.entered = None;
+        }
         // A second `enter` is one only right after the first.
         let unsure = p.sure.take();
         if key.code == KeyCode::Char('c') && ctrl {
