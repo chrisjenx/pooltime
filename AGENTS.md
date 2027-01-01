@@ -76,7 +76,8 @@ can find something:
   those parts comes up there, before the release.
 - On `main`, a macOS check that still waits gives way to a newer merge's, and shows as cancelled;
   the newer one tests both. Before merging the release pull request, see that the macOS check of the
-  newest commit on `main` that has one is green (a release or docs commit has none), and that the
+  newest commit on `main` where it ran is green (a release or docs commit shows it as skipped: look further back),
+  and that the
   last daily compat run passed. If that newest one shows as cancelled, re-run it: an older commit's
   re-run can take its place in the queue.
 
