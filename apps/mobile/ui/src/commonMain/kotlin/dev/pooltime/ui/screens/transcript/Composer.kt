@@ -549,6 +549,8 @@ fun ChoiceChips(choices: List<String>, enabled: Boolean, onPick: (String) -> Uni
 /** Test tag of the row of [ChoiceChips]. */
 const val CHOICE_CHIPS = "choice-chips"
 
+internal const val CUT_PLAN = "This plan is too long for the app, and its end is missing here. Open the session in a terminal to read it all."
+
 /** The [PlanDraft] of plan [id], from [saved] and to [onWords] with each change. */
 internal class PlanWords(first: PlanDraft, private val onWords: (PlanDraft) -> Unit) {
     var now by mutableStateOf(first)
@@ -600,6 +602,10 @@ fun PlanCard(
             // A long plan scrolls inside the card (it was cut off at the cap before).
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
                 MarkdownText(call.str("plan"), onLink, style = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface))
+            }
+            // Always in sight: who approves without reading to the end has to know it too.
+            if (call.truncated) {
+                Text(CUT_PLAN, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 16.dp).padding(top = Spacing.s))
             }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(Spacing.s, Alignment.End),

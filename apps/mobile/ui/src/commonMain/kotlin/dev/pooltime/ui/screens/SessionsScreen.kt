@@ -105,6 +105,7 @@ import dev.pooltime.core.sessions.startDir
 import dev.pooltime.core.sessions.stateLabel
 import dev.pooltime.core.sessions.asListed
 import dev.pooltime.core.sessions.newsLine
+import dev.pooltime.core.sessions.plainLine
 import dev.pooltime.core.sessions.summary
 import dev.pooltime.ui.components.LocalNewsReader
 import dev.pooltime.ui.components.NewsText
@@ -698,7 +699,7 @@ private fun AssistantRow(a: Assistant, offline: OfflineMark?, now: Long, selecte
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(a.list.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val own = s?.takeIf { a.stuck }?.let { it.needsYou?.what ?: summary(it) }?.ifBlank { null }
+                val own = s?.takeIf { a.stuck }?.let { it.needsYou?.what?.let(::plainLine) ?: summary(it) }?.ifBlank { null }
                 Text(
                     if (a.open > 0) questions(a.open) else own ?: if (offline != null) "${offlineNote(offline, now)} · ${underWay(a.list)}" else underWay(a.list),
                     style = MaterialTheme.typography.bodyMedium, color = if (a.waits) needs else c.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,

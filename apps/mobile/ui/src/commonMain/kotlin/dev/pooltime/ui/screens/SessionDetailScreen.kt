@@ -92,6 +92,7 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.prompt.PromptStep
 import dev.pooltime.core.prompt.Prompts
 import dev.pooltime.core.prompt.SessionPrompts
+import dev.pooltime.core.sessions.nameOrId
 import dev.pooltime.core.sessions.age
 import dev.pooltime.core.sessions.prsOf
 import dev.pooltime.core.sessions.rowAge
@@ -465,7 +466,7 @@ fun SessionDetailScreen(
                         kept.any { ((it.delivery as? Delivery.Held)?.by as? HeldBy.Approval)?.here == true } -> "Message · read once you allow or deny"
                         kept.any { (it.delivery as? Delivery.Held)?.by is HeldBy.Approval } -> "Message · read after the approval in a terminal"
                         kept.any { it.answer && !it.delivery.stuck } -> "Message, / for commands, @ for files"
-                        s.state == SessionState.Blocked -> "Answer ${s.name}…"
+                        s.state == SessionState.Blocked -> "Answer ${nameOrId(s)}…"
                         else -> "Message, / for commands, @ for files"
                     },
                     onSend = {
@@ -482,7 +483,7 @@ fun SessionDetailScreen(
                         }
                     },
                     focus = focus,
-                    title = "Reply to ${s.name}",
+                    title = "Reply to ${nameOrId(s)}",
                     modifier = mod,
                     top = top,
                     showField = showField,
@@ -603,7 +604,7 @@ fun SessionDetailScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (s != null) dev.pooltime.ui.components.SessionColorMark(s, Modifier.padding(end = Spacing.s), height = if (typing) 20.dp else 32.dp)
                             Column {
-                                Text(s?.name ?: kept.firstOrNull()?.session?.ifEmpty { null } ?: assistant?.ui?.shown?.list?.title ?: "Session", maxLines = if (tall) 2 else 1, overflow = TextOverflow.Ellipsis)
+                                Text(s?.let(::nameOrId) ?: kept.firstOrNull()?.session?.ifEmpty { null } ?: assistant?.ui?.shown?.list?.title ?: "Session", maxLines = if (tall) 2 else 1, overflow = TextOverflow.Ellipsis)
                                 // Compact while typing (D52): one line, a lower bar, no banner.
                                 if (s != null && !typing) {
                                     Text(
@@ -644,7 +645,7 @@ fun SessionDetailScreen(
                                         ?: "A rewind is running.".takeIf { rewind.running != null }
                                     DropdownMenuItem(
                                         text = {
-                                            Column {
+                                            Column(Modifier.padding(vertical = if (why != null) Spacing.s else 0.dp)) {
                                                 Text("Rewind…")
                                                 if (why != null) Text(why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             }
@@ -888,7 +889,7 @@ fun SessionDetailScreen(
     if (confirmRemove && s != null) {
         AlertDialog(
             onDismissRequest = { confirmRemove = false },
-            title = { Text("Remove ${s.name}?") },
+            title = { Text("Remove ${nameOrId(s)}?") },
             text = { Text("This stops the session if it runs and removes it from ${s.machine}'s list.") },
             confirmButton = {
                 TextButton(onClick = {
