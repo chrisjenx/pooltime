@@ -204,6 +204,19 @@ fn a_yes_takes_all_of_the_script_in_view() {
     assert_eq!(p.app.lists.held.len(), 1);
 }
 
+#[test]
+fn left_goes_back_from_a_script_to_its_change() {
+    let script = live("a b");
+    let mut l = steps(&["Q2"]);
+    let mut p = asked(&mut l, proposal("live", &script), (104, 30));
+    at(&mut p, Spot::Script(1));
+    p.key(KeyCode::Enter);
+    assert!(p.app.reads_script());
+    p.key(KeyCode::Left);
+    assert!(p.app.on_page() && !p.app.reads_script());
+    p.has("▸ Read the script");
+}
+
 /// Rows scrolled past in one window say nothing of what a narrower one shows.
 #[test]
 fn what_was_skipped_in_the_reader_was_not_in_view() {

@@ -449,19 +449,37 @@ fn what_cannot_be_undone_is_said_openly_with_a_no() {
 }
 
 #[test]
-fn esc_goes_back_a_step_at_a_time() {
-    let (mut p, _) = merging();
-    p.quick(KeyCode::Down);
-    p.key(KeyCode::Enter);
-    p.key(KeyCode::Esc);
-    assert_eq!(p.page().at, Spot::Levels(Area::Merge));
-    p.key(KeyCode::Esc);
-    assert_eq!(p.page().at, Spot::Area(Area::Merge));
-    p.key(KeyCode::Esc);
-    assert_eq!(p.page().at, Spot::Decides);
-    p.has("▸ What it decides   7 areas, 2 rules");
-    p.key(KeyCode::Esc);
-    assert!(!p.app.on_page());
+fn esc_and_left_go_back_a_step_at_a_time() {
+    for back in [KeyCode::Esc, KeyCode::Left] {
+        let (mut p, _) = merging();
+        p.quick(KeyCode::Down);
+        p.key(KeyCode::Enter);
+        p.key(back);
+        assert_eq!(p.page().at, Spot::Levels(Area::Merge));
+        p.key(back);
+        assert_eq!(p.page().at, Spot::Area(Area::Merge));
+        p.key(back);
+        assert_eq!(p.page().at, Spot::Decides);
+        p.has("▸ What it decides   7 areas, 2 rules");
+        p.key(back);
+        assert!(!p.app.on_page());
+    }
+}
+
+/// On the line for a rule, a wish that waits in the field is neither cleared nor in the way: the area closes, as
+/// the bottom line says.
+#[test]
+fn a_wish_in_the_field_outlives_the_way_back_from_a_rule() {
+    for back in [KeyCode::Esc, KeyCode::Left] {
+        let (mut p, _) = merging();
+        p.write("a wish");
+        at(&mut p, Spot::HowTo(Area::Merge));
+        assert_eq!(p.page().esc_says().0, "esc closes the area");
+        p.quick(back);
+        assert_eq!(p.page().at, Spot::Area(Area::Merge), "{back:?}");
+        p.quick(back);
+        assert_eq!(p.page().words.field.text, "a wish", "{back:?}");
+    }
 }
 
 /// Words for the assistant, sent or cleared, leave nothing behind them that a second `enter` does.

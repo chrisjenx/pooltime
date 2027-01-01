@@ -661,7 +661,8 @@ impl App {
             return Action::None;
         }
         (p.note, p.words.failed, p.setup.anew) = (None, None, None);
-        if key.code == KeyCode::Esc {
+        let left = key.code == KeyCode::Left && !typed && !ctrl && !alt;
+        if key.code == KeyCode::Esc || left {
             if typed {
                 p.go(Spot::Area(Area::Merge));
             } else if p.setup.open.is_some() {

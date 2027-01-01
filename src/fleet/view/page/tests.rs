@@ -855,7 +855,6 @@ fn the_chat_and_the_sessions_open_and_the_page_is_still_there() {
     assert_eq!(p.page().words.field.text, "half a wish");
     p.ctrl('u');
     assert_eq!(opened(p.quick(KeyCode::Right)), "s-cart");
-    assert_eq!(p.quick(KeyCode::Left), Action::None);
     // What a session waits for is answered there, and the page says so.
     p.app.lists.page.as_mut().unwrap().at = Spot::Question(Key::Session("s-images".into()));
     p.key(KeyCode::Enter);
@@ -945,6 +944,77 @@ fn finding_looks_in_what_is_done_too() {
     p.quick(KeyCode::Esc);
     p.quick(KeyCode::Esc);
     assert!(!p.app.on_page());
+}
+
+/// `←` leads back as `esc` does, one step at a time, wherever nothing is typed.
+#[test]
+fn left_goes_back_to_the_sessions_a_step_at_a_time() {
+    let mut p = Page_::open(&day(), (104, 60));
+    assert!(p.page().open_question().is_some());
+    p.quick(KeyCode::Left);
+    assert!(p.app.on_page() && p.page().open_question().is_none());
+    p.quick(KeyCode::Left);
+    assert!(!p.app.on_page());
+    let own = p.app.snap.sessions[0].info.session_id.clone();
+    assert_eq!(p.app.selected, Some(RowId::Session(own)));
+
+    // Before the list was read, and when it can't be.
+    let own = p.app.snap.sessions[0].clone();
+    assert!(p.app.open_page(&own));
+    assert!(p.page().read.is_none());
+    p.quick(KeyCode::Left);
+    assert!(!p.app.on_page());
+
+    // Finding.
+    let mut p = Page_::open(&day(), (104, 60));
+    p.quick(KeyCode::Esc);
+    p.ctrl('f');
+    p.quick(KeyCode::Left);
+    assert!(p.app.on_page() && p.page().find.is_none());
+}
+
+/// With text it moves the cursor there, also at its start, and leaves nothing.
+#[test]
+fn left_moves_the_cursor_in_what_is_typed() {
+    let question = Key::Asked(1);
+    for at in ["field", "own words", "find"] {
+        let mut p = Page_::open(&day(), (104, 60));
+        match at {
+            "own words" => p.write("4"),
+            _ => {
+                p.quick(KeyCode::Esc);
+            }
+        }
+        if at == "find" {
+            p.ctrl('f');
+        }
+        p.write("ab");
+        for _ in 0..3 {
+            p.quick(KeyCode::Left);
+        }
+        p.write("x");
+        let typed = p.page().typed().map(|i| i.text.as_str());
+        assert_eq!(typed, Some("xab"), "{at}");
+        // Once it is empty it leads back.
+        p.quick(KeyCode::End);
+        for _ in 0..3 {
+            p.quick(KeyCode::Backspace);
+        }
+        assert!(p.page().typed().is_none(), "{at}");
+        p.quick(KeyCode::Left);
+        match at {
+            "field" => assert!(!p.app.on_page()),
+            "find" => assert!(p.page().find.is_none() && p.app.on_page()),
+            _ => assert_eq!(p.page().at, Spot::Question(question.clone())),
+        }
+    }
+    // By words it only ever moves.
+    let mut p = Page_::open(&day(), (104, 60));
+    p.quick(KeyCode::Esc);
+    for m in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
+        p.app.handle_key(KeyEvent::new(KeyCode::Left, m), p.now);
+        assert!(p.app.on_page());
+    }
 }
 
 #[test]

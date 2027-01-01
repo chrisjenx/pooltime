@@ -675,7 +675,7 @@ At the bottom, always: the field, and a line that says what `enter` does now. Or
 | typing | goes into the field, but on *In my own words*, on *Deny* and on *Tell the assistant something about this*, where it goes there |
 | `tab` | the chat. With text in the field and a question open: moves the text to that question's *In my own words*; `enter` then sends it, `esc` puts it back |
 | `→` | with an empty field: opens the session of the row they are on |
-| `←` | in the chat or a session, on an empty line: back to the same spot of the page. On the page it does nothing |
+| `←` | in the chat or a session, on an empty line: back to the same spot of the page. On the page, with nothing typed where the cursor is: one step back, as `esc`, in the end to the session list |
 | `esc` | closes what is open; else clears typed text at the second press (`ctrl+y` brings it back); else back to the session list |
 | `ctrl+f` | finds, also in what is done and answered |
 

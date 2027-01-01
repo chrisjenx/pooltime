@@ -352,6 +352,12 @@ async fn the_owner_answers_and_wishes_on_the_page_and_the_assistant_gets_it() {
     view.keys(b"\r");
     view.shows("being sorted").await;
 
+    // `←` leads from the page to the sessions, and `enter` back to it.
+    view.keys(b"\x1b[D");
+    view.shows("describe a task").await;
+    view.keys(b"\r");
+    view.shows("being sorted").await;
+
     // Ending the view sends what may still be held.
     view.keys(&[0x1a]);
     let got = crate::support::until(

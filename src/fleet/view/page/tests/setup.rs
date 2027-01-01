@@ -395,6 +395,35 @@ fn what_they_began_is_there_when_they_come_back() {
 }
 
 #[test]
+fn left_leaves_the_page_but_not_what_is_typed() {
+    let mut p = open((80, 24));
+    p.key(KeyCode::Char('2'));
+    p.write("ab");
+    for _ in 0..3 {
+        p.quick(KeyCode::Left);
+    }
+    p.write("x");
+    p.has("2. xab");
+    p.quick(KeyCode::End);
+    for _ in 0..3 {
+        p.quick(KeyCode::Backspace);
+    }
+    p.quick(KeyCode::Left);
+    assert!(!p.app.on_page());
+
+    // An open level closes first; while it reads there is nothing to type.
+    let mut p = open((80, 24));
+    super::levels::at(&mut p, Spot::Area(Area::Merge));
+    p.key(KeyCode::Enter);
+    assert!(p.page().setup.open.is_some());
+    p.quick(KeyCode::Left);
+    assert!(p.app.on_page() && p.page().setup.open.is_none());
+    next(&mut p, json!({"state": "reading", "started_at": NOW}));
+    p.quick(KeyCode::Left);
+    assert!(!p.app.on_page());
+}
+
+#[test]
 fn one_that_failed_is_started_again() {
     let l = list(json!({"state": "failed", "why": "its session is gone"}));
     let mut p = Page_::open(&l, (80, 24));
