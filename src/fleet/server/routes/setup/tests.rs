@@ -501,6 +501,48 @@ async fn turned_off_before_the_yes_nothing_is_left() {
     assert_eq!(rig.read_only("own1"), Some(false), "the owner's is there");
 }
 
+/// A "stop it" to one that reads doesn't turn off one that works by now.
+#[tokio::test]
+async fn one_that_was_approved_meanwhile_is_not_stopped_as_unapproved() {
+    let rig = Rig::new().await;
+    let (id, _) = rig.proposed().await;
+    let page = rig.list(&id).await["setup"]["page"].clone();
+    assert_eq!(rig.yes(&id, &page).await.0, 200);
+    let at = format!("/lists/{id}");
+    let body = json!({"running": "off", "unapproved": true});
+    let (status, v) = rig.view("POST", &at, body.clone()).await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(rig.list(&id).await["about"]["running"], "on");
+
+    let rig = Rig::new().await;
+    let (id, _) = rig.proposed().await;
+    let (status, v) = rig.view("POST", &format!("/lists/{id}"), body).await;
+    assert_eq!((status, &v["dropped"]), (200, &json!(true)));
+}
+
+#[tokio::test]
+async fn a_folder_is_trusted_only_on_a_machine_that_is_named() {
+    let rig = Rig::new().await;
+    let mut body = json!({"profile": "claude", "project": "acme/shop",
+        "prepare": {"trust": "~/git/shop"}});
+    for machine in [Value::Null, json!("@remote")] {
+        body["machine"] = machine;
+        let (status, v) = rig.view("POST", "/assistants", body.clone()).await;
+        assert_eq!(status, 400, "{v}");
+    }
+    body["machine"] = json!("mini");
+    let (status, v) = rig.view("POST", "/assistants", body).await;
+    assert_eq!(status, 200, "{v}");
+    let trusts = |c: &Command| match c {
+        Command::Dispatch { prepare, .. } => prepare.as_ref().and_then(|p| p.trust.clone()),
+        _ => None,
+    };
+    assert_eq!(
+        rig.seen().iter().find_map(trusts).as_deref(),
+        Some("~/git/shop")
+    );
+}
+
 #[tokio::test]
 async fn what_is_wrong_goes_to_the_assistant_and_comes_back_as_a_page() {
     let rig = Rig::new().await;
@@ -863,6 +905,9 @@ async fn what_is_missing_is_said_before_the_start() {
     assert_eq!(v["says"], "online, has the repository");
     assert_eq!((whats(&v), &v["prepare"]), (vec![], &Value::Null));
     assert_eq!(v["before"], Value::Null);
+    // Where the one they chose can't, another is offered, and named.
+    let (_, v) = check(json!({"machine": "gone"})).await;
+    assert_eq!(v["machine"], "mini");
     let (_, v) = check(json!({"project": "acme/blog"})).await;
     assert_eq!(v["says"], "online, gets the repository from GitHub first");
 

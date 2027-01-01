@@ -576,7 +576,7 @@ impl Builder<'_> {
         let amber = Style::new().fg(AMBER);
         let said = said_of(self.read).map(plain);
         let stays =
-            "You can leave: it goes on, and its row on top of your session list says when the \
+            "You can leave: it goes on, and its row on top of your session list says when that \
                      page is ready.";
         let since = self.read.reads_since.filter(|_| said.is_none());
         let long = since.is_some_and(|s| self.at.saturating_sub(s) > LONG);
@@ -587,10 +587,10 @@ impl Builder<'_> {
                         "It corrects the page from what you wrote. That takes a few minutes."
                     }
                     None if long => {
-                        "It reads the repository, and changes nothing. This takes longer than usual: at 15 \
-                         minutes it ends by itself, and you can start it again."
+                        "It only reads, and takes longer than usual: at 15 minutes it ends by itself, and you can \
+                         start it again."
                     }
-                    None => "It reads the repository, and changes nothing. That takes a few minutes.",
+                    None => "It only reads, for a few minutes. Then you get one page to approve.",
                 };
                 self.text(text, 0, Style::new(), None);
                 if let Some(s) = said {

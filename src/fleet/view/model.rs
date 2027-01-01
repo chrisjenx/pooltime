@@ -502,11 +502,15 @@ pub struct Counts {
 }
 
 pub fn counts(snap: &Snapshot) -> Counts {
-    counts_for(snap, &ProfileFilter::All)
+    counts_for(snap, &ProfileFilter::All, |_| false)
 }
 
-/// [`counts`] of the sessions `profile` shows.
-pub fn counts_for(snap: &Snapshot, profile: &ProfileFilter) -> Counts {
+/// [`counts`] of the sessions `profile` shows. Those that `waits` wait for their owner, whatever they do.
+pub fn counts_for(
+    snap: &Snapshot,
+    profile: &ProfileFilter,
+    waits: impl Fn(&FleetSession) -> bool,
+) -> Counts {
     let mut c = Counts::default();
     let mine = snap.sessions.iter().filter(|s| profile.matches(&s.info));
     c.news = mine.filter(|s| super::news::unseen(&s.info)).count();
@@ -520,6 +524,7 @@ pub fn counts_for(snap: &Snapshot, profile: &ProfileFilter) -> Counts {
             continue;
         }
         match state_group(&s.info) {
+            _ if waits(s) => c.blocked += 1,
             Group::NeedsInput => c.blocked += 1,
             Group::Working | Group::Pinned => c.working += 1,
             Group::Idle => c.idle += 1,

@@ -430,7 +430,7 @@ fn a_stage_says_what_its_name_may_not() {
 #[test]
 fn the_first_page_comes_while_they_look_on() {
     let mut p = Page_::open(&list(json!({"state": "reading"})), (80, 24));
-    p.has("It reads the repository, and changes nothing.");
+    p.has("It only reads, for a few minutes.");
     next(&mut p, json!({"state": "ready", "page": page()}));
     p.has("1. Approve and start");
     p.hasnt("read it again");

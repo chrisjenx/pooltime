@@ -66,6 +66,14 @@ impl Here {
         }
     }
 
+    /// `owner/repo` on GitHub.
+    pub(super) fn project(&self) -> Option<&str> {
+        match self {
+            Here::Repo(p) | Here::Unpushed { repo: p, .. } => Some(p),
+            _ => None,
+        }
+    }
+
     /// Who is signed in to GitHub here, once that is known.
     pub(super) fn login(&self) -> Option<String> {
         match self {
@@ -116,7 +124,14 @@ pub fn here(dir: &Path) -> Here {
     let url = of.map(|r| git_out(&root, &["remote", "get-url", "--", r]).unwrap_or_default());
     match url {
         Some(url) => match parse_remote(&url) {
-            Some(p) => Here::Repo(p),
+            Some(repo) => {
+                // What was never pushed nor fetched isn't there, as far as this folder knows.
+                let any = git_out(&root, &["for-each-ref", "--count=1", "refs/remotes"]);
+                match any.is_some_and(|r| r.trim().is_empty()) {
+                    true => Here::Unpushed { dir: root, repo },
+                    false => Here::Repo(repo),
+                }
+            }
             None => Here::Elsewhere {
                 dir: root,
                 name,
@@ -191,7 +206,7 @@ pub enum Came {
 
 /// What the server said, or that it said nothing.
 fn why(e: &anyhow::Error) -> String {
-    let said = retry::refused(e).map(|r| super::plain(r.message.trim_end_matches('.')));
+    let said = retry::refused(e).map(|r| super::shown(r.message.trim_end_matches('.')));
     said.unwrap_or_else(|| "the fleet server doesn't answer".into())
 }
 
@@ -262,8 +277,16 @@ fn gh(gh: &Path, dir: &Path, args: &[&str], timeout: Duration) -> Result<String,
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    // A session of its own: ssh can't ask anything on the terminal that the view draws on, and what it
+    // starts ends with it.
+    // SAFETY: setsid is async-signal-safe, and touches nothing of this process.
+    unsafe {
+        cmd.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
     let mut child = crate::util::spawn_retrying(&mut cmd)
         .map_err(|_| "gh, GitHub's command, isn't installed here".to_owned())?;
     let read = |from: Option<Box<dyn std::io::Read + Send>>| {
@@ -298,15 +321,6 @@ fn gh(gh: &Path, dir: &Path, args: &[&str], timeout: Duration) -> Result<String,
 /// What `dir` is by now, with who is signed in to GitHub where that matters.
 pub(super) fn look(dir: &Path, known: Option<String>, gh_bin: &Path) -> Here {
     let mut is = here(dir);
-    if let Here::Repo(repo) = &is {
-        let pushed = git_out(dir, &["for-each-ref", "--count=1", "refs/remotes"]);
-        if pushed.is_some_and(|r| r.trim().is_empty()) {
-            return Here::Unpushed {
-                dir: dir.to_owned(),
-                repo: repo.clone(),
-            };
-        }
-    }
     if let Here::Only { login, .. } = &mut is {
         if known.is_some() {
             *login = known;

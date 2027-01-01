@@ -102,7 +102,9 @@ pub(super) fn tone_color(tone: PrTone) -> Color {
 
 /// The session counts in `width` columns: those at the end that have no room are left out.
 fn counts_line(app: &App, width: usize) -> Vec<Span<'static>> {
-    let c = super::model::counts_for(&app.snap, &app.profile);
+    let c = super::model::counts_for(&app.snap, &app.profile, |s| {
+        app.list_of(s).is_some_and(|h| h.is_ready())
+    });
     let mut parts = vec![format!("{} awaiting input", c.blocked)];
     if c.news > 0 {
         parts.push(format!("{} news", c.news));

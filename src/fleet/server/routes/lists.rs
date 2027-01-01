@@ -457,7 +457,7 @@ async fn set_now(
             }
             list.about.title = new_title.unwrap_or_else(|| list.about.title.clone());
             if req.unapproved && list.about.running != Running::SettingUp {
-                let why = "it was approved meanwhile, and goes on";
+                let why = "it is no longer being set up: it was approved or turned off meanwhile";
                 return Err(ListError::Bad(why.into()));
             }
             match req.running {

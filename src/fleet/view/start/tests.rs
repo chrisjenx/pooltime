@@ -94,15 +94,15 @@ fn lacks(what: &str) -> Value {
         ),
         "address" => (
             true,
-            "pooltime's server has no public https address. An assistant is a Claude Code session, and \
-             Claude Code calls the server only at such an address.",
+            "An assistant can't reach pooltime's server yet: that needs a public https address, as Claude Code \
+             calls no other.",
             "How to give it one: https://github.com/chrisjenx/pooltime/blob/main/docs/remote-access.md",
         ),
         "github" => (
             false,
             "GitHub isn't signed in on mini-1. Without it the assistant can't see your issues and pull \
              requests, or whether something is merged.",
-            "On mini-1: gh auth login",
+            "From here: pooltime ssh mini-1, then gh auth login --insecure-storage",
         ),
         "trust" => (
             false,
@@ -317,7 +317,7 @@ fn from_the_list_to_its_page_without_typing() {
         w.lists(&list(reading()));
         println!("{}", w.screen());
         w.has("Assistant for shop mini-1 · reading for 2m");
-        w.has("It reads the repository, and changes nothing. That takes a few minutes.");
+        w.has("It only reads, for a few minutes. Then you get one page to approve.");
         w.has("◦ Issues and pull requests");
         let mut l = reading();
         l["looked"] = json!({"at": NOW, "github": true, "issues": 12, "pulls": 1, "sessions": 2});
@@ -334,6 +334,7 @@ fn from_the_list_to_its_page_without_typing() {
             json!({"state": "ready", "started_at": NOW, "page": {}}),
         ));
         w.has("shop ready: one page for you to approve");
+        w.has("2 awaiting input");
         assert_eq!(
             w.app.selected_session().unwrap().info.name,
             "Assistant for shop"
@@ -370,7 +371,7 @@ fn what_is_missing_stands_there_before_the_start() {
             ),
             (
                 "address",
-                "! pooltime's server has no public https address.",
+                "! An assistant can't reach pooltime's server yet: that needs a public https address",
             ),
         ] {
             let mut w = Way::about(lacks(what), size);
@@ -388,7 +389,7 @@ fn what_is_missing_stands_there_before_the_start() {
         let mut w = Way::about(lacks("github"), size);
         println!("{}", w.screen());
         w.has("! GitHub isn't signed in on mini-1.");
-        w.has("On mini-1: gh auth login");
+        w.has("From here: pooltime ssh mini-1, then gh auth login --insecure-storage");
         w.has("❯ 1. Look again 2. Start without GitHub 3. Another repository…");
         w.key(KeyCode::Char('2'));
         assert_eq!(w.wants(), None, "a number only goes there");
@@ -411,6 +412,8 @@ fn a_folder_is_trusted_only_by_a_yes_to_what_was_read() {
         println!("{}", w.screen());
         w.has("doesn't trust the folder ~/git/shop yet");
         w.has("sessions there may then run what is in the repository.");
+        // What it costs is there wherever it can be started.
+        w.has("It uses your Claude plan");
         w.has("❯ 1. Trust the folder and start reading");
         w.hasnt("2. Start");
         // A click is no yes.
@@ -610,7 +613,7 @@ fn the_row_is_hidden_for_good_and_says_how_to_go_on() {
     let mut w = Way::shop((80, 24));
     w.app.select(&RowId::SetUp);
     w.ctrl('x');
-    w.has("Hidden. To set up an assistant, run pooltime assistant in its folder.");
+    w.has("Hidden. To set up an assistant, run pooltime assistant in the repository.");
     w.hasnt("Assistants");
     assert!(w.app.start.hidden);
     assert!(w.app.selected.as_ref().unwrap().is_session());
@@ -792,6 +795,15 @@ fn the_cursor_stays_on_its_repository() {
     w.app.set_snapshot(fleet(all));
     w.has("example/aaa");
     w.has("❯ example/blog");
+    // Nor does it move while another screen is over it.
+    w.key(KeyCode::Enter);
+    let mut all = work();
+    all.push(session("new", "example/aaa", "working", 0));
+    all.push(session("newer", "example/zzz", "working", 0));
+    w.app.set_snapshot(fleet(all));
+    w.key(KeyCode::Esc);
+    w.has("example/zzz");
+    w.has("❯ example/blog");
 }
 
 #[test]
@@ -896,7 +908,6 @@ fn a_repository_that_is_only_here_is_told_from_one_elsewhere() {
         ],
     );
     let repo = "example/shop".to_owned();
-    assert_eq!(here(&dir), Here::Repo(repo.clone()));
     // One that was just made, and that the push didn't reach.
     let none = tmp.path().join("none");
     let unpushed = Here::Unpushed {
@@ -904,6 +915,7 @@ fn a_repository_that_is_only_here_is_told_from_one_elsewhere() {
         repo: repo.clone(),
     };
     assert_eq!(io::look(&dir, None, &none), unpushed);
+    assert_eq!(here(&dir), unpushed);
     git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     assert_eq!(io::look(&dir, None, &none), Here::Repo(repo));
 }
@@ -939,6 +951,14 @@ fn one_that_is_only_on_this_mac_gets_a_place_only_by_their_press() {
             repo,
         };
         assert_eq!(w.wants(), Some(want));
+        // It goes on without them, and isn't offered again.
+        w.key(KeyCode::Esc);
+        w.has("its repository is being made on GitHub");
+        w.app.select(&RowId::SetUp);
+        w.key(KeyCode::Enter);
+        w.has("Making it on GitHub");
+        w.key(KeyCode::Enter);
+        assert_eq!(w.wants(), None);
         w.came(Came::Published { dir, why: None });
         let Some(Do::Look { n, .. }) = w.wants() else {
             panic!("not looked at");

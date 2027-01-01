@@ -12,6 +12,7 @@ mod tests;
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
@@ -240,6 +241,8 @@ pub(super) struct Start {
     pub open_first: bool,
     screen: Option<Screen>,
     begun: Vec<Begun>,
+    /// The folders whose repository is being made on GitHub, and since when.
+    making: HashMap<PathBuf, Instant>,
     /// Why one didn't start, by its repository, until it is tried again.
     failed: HashMap<String, String>,
     out: Vec<Do>,
@@ -308,10 +311,14 @@ impl App {
     /// Nothing of it is open or on its way.
     pub(super) fn start_settled(&self) -> bool {
         let s = &self.start;
-        s.screen.is_none() && s.begun.is_empty() && s.out.is_empty() && !s.open_first
+        s.screen.is_none()
+            && s.begun.is_empty()
+            && s.making.is_empty()
+            && s.out.is_empty()
+            && !s.open_first
     }
 
-    fn can_check(&self) -> bool {
+    pub(super) fn can_check(&self) -> bool {
         let can = |c: &String| c == server_capability::ASSISTANT_CHECK;
         self.snap.server_capabilities.iter().any(can)
     }
@@ -337,7 +344,7 @@ impl App {
     fn wants_one(&self) -> Option<&Here> {
         match &self.start.here {
             Here::None => None,
-            Here::Repo(p) if self.has_one(p).is_some() => None,
+            here if here.project().is_some_and(|p| self.has_one(p).is_some()) => None,
             here => Some(here),
         }
     }
@@ -355,7 +362,9 @@ impl App {
 
     /// The screen of `here`, as far as that is: a start of it may be on its way, or have failed.
     fn about(&self, here: Here, now: Instant) -> Screen {
+        let making = here.dir().and_then(|d| self.start.making.get(&d).copied());
         let mut s = Screen::new(Show::About(here), now);
+        s.going = making;
         let Some(p) = s.project().map(str::to_owned) else {
             return s;
         };
@@ -364,6 +373,12 @@ impl App {
             (s.trouble, s.failed) = (Some(format!("It didn't start: {why}.")), true);
         }
         s
+    }
+
+    /// The folder's repository is being made on GitHub.
+    fn making_here(&self) -> bool {
+        let dir = self.start.here.dir();
+        dir.is_some_and(|d| self.start.making.contains_key(&d))
     }
 
     /// The last start for the folder's repository failed.
@@ -383,10 +398,8 @@ impl App {
             return;
         }
         self.start.open_first = false;
-        let its = match &self.start.here {
-            Here::Repo(p) => self.has_one(p).map(|h| h.id.clone()),
-            _ => None,
-        };
+        let its = self.start.here.project().and_then(|p| self.has_one(p));
+        let its = its.map(|h| h.id.clone());
         match its {
             Some(id) => self.open_list(id),
             None => self.open_start(now),
@@ -441,12 +454,13 @@ impl App {
         if let Some(s) = &mut self.start.screen {
             s.came_up = now;
         }
+        self.start_follow();
     }
 
     pub(super) fn hide_set_up(&mut self, now: Instant) {
         self.start.hidden = true;
         self.fix_selection();
-        let text = "Hidden. To set up an assistant, run pooltime assistant in its folder.";
+        let text = "Hidden. To set up an assistant, run pooltime assistant in the repository.";
         self.set_status(text, false, now);
     }
 
@@ -649,6 +663,10 @@ impl App {
             Choice::Look => {
                 s.look_again();
                 s.anew(now);
+                // Somebody else may be signed in to GitHub by now.
+                if let Show::About(Here::Only { login, .. }) = &mut s.show {
+                    (*login, s.known) = (None, false);
+                }
                 // So that they see that it does.
                 s.checked = None;
                 s.note = Some(("looking again…".into(), now));
@@ -685,6 +703,7 @@ impl App {
                 let (dir, repo) = (here.dir()?, here.would_be()?);
                 s.going = Some(now);
                 s.trouble = None;
+                self.start.making.insert(dir.clone(), now);
                 self.start.out.push(Do::Publish { dir, repo });
             }
             Choice::Stop => {
@@ -926,6 +945,7 @@ impl App {
                 }
             }
             Came::Published { dir, why } => {
+                self.start.making.remove(&dir);
                 let its = |s: &&mut Screen| match &s.show {
                     Show::About(h) => h.dir().as_ref() == Some(&dir),
                     _ => false,

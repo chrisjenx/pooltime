@@ -179,6 +179,8 @@ fn the_view(rig: &Rig) -> View {
     git(&shop, &["init", "-q"]);
     let origin = "https://github.com/acme/shop.git";
     git(&shop, &["remote", "add", "origin", origin]);
+    git(&shop, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    git(&shop, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
     cmd.env("NO_PROXY", "127.0.0.1,localhost")
         .current_dir(&shop);
@@ -201,8 +203,7 @@ async fn from_the_list(rig: &Rig) {
     // Nothing that is pressed right after it came up counts.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     v.keys(b"\x1b[B\r");
-    v.shows("It reads the repository, and changes nothing.")
-        .await;
+    v.shows("It only reads, for a few minutes.").await;
     v.shows("reading for").await;
     seen(&mut v, "reading");
     assert!(trusts(rig));

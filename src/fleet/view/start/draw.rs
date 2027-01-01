@@ -32,9 +32,9 @@ pub struct Layout {
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 enum Weight {
     Blank,
-    Plan,
-    Reads,
     What,
+    Reads,
+    Plan,
     /// A yes covers it.
     Must,
 }
@@ -42,6 +42,8 @@ enum Weight {
 #[derive(Default)]
 struct Text {
     now_ms: u64,
+    /// There is little room.
+    tight: bool,
     rows: Vec<(Line<'static>, Option<usize>, u8)>,
     width: usize,
 }
@@ -157,7 +159,7 @@ impl Text {
     /// Leave out what matters least until `height` rows are enough. Whether something that a yes covers
     /// has no room.
     fn fit(&mut self, height: usize, at: usize) -> bool {
-        for weight in [Weight::Plan, Weight::Reads, Weight::What] {
+        for weight in [Weight::What, Weight::Reads, Weight::Plan] {
             if self.rows.len() <= height {
                 return false;
             }
@@ -187,6 +189,9 @@ impl Text {
 const WHAT: &str = "You say what you want. It starts Claude Code sessions that do the work, sees each one \
                     through until it is merged and released, and asks you only what you must decide. It \
                     writes no code itself.";
+/// The same where there is little room: nobody starts one without having seen what it costs.
+const WHAT_SHORT: &str = "You say what you want, it runs the Claude Code sessions that do it.";
+const PLAN_SHORT: &str = " its sessions count as yours. Pause it or turn it off at any time.";
 const READS: (&str, &str) = (
     "First it only reads,",
     " for a few minutes: how work gets done here, the open issues and pull requests, and what your \
@@ -249,7 +254,13 @@ pub fn layout(app: &App, area: Rect, now: Instant, now_ms: u64) -> Option<Layout
             t.gap();
             numbered(&mut t, s, &choices);
         }
-        Show::About(here) => about(&mut t, app, s, here, &choices, now),
+        Show::About(here) => {
+            about(&mut t, app, s, here, &choices, now);
+            if t.rows.len() > room {
+                (t.tight, t.rows) = (true, Vec::new());
+                about(&mut t, app, s, here, &choices, now);
+            }
+        }
     }
     s.cut.set(t.fit(room, s.at));
 
@@ -321,7 +332,7 @@ fn repos(
         true => Span::styled("type to find another, or paste its GitHub link", grey()),
         false => Span::raw(cut(&s.find.text, t.width.saturating_sub(2))),
     };
-    let line = Line::from(vec![Span::styled("❯ ", lit()), typed]);
+    let line = Line::from(vec![Span::styled("❯ ", grey()), typed]);
     t.push(line, Weight::Must);
     Some(at)
 }
@@ -340,7 +351,8 @@ fn about(t: &mut Text, app: &App, s: &Screen, here: &Here, choices: &[Row], now:
         Weight::Must,
     );
     t.gap();
-    t.say("", WHAT, Style::new(), Weight::What);
+    let what = if t.tight { WHAT_SHORT } else { WHAT };
+    t.say("", what, Style::new(), Weight::What);
     t.gap();
     let c = s.checked.as_ref();
     let stop = c.and_then(|c| c.stop());
@@ -451,7 +463,8 @@ fn about(t: &mut Text, app: &App, s: &Screen, here: &Here, choices: &[Row], now:
         // Where it has to be read what they say yes to, the rest makes room.
         t.say(READS.0, READS.1, Style::new(), Weight::Reads);
         t.gap();
-        t.say(PLAN.0, PLAN.1, Style::new(), Weight::Plan);
+        let plan = if t.tight { PLAN_SHORT } else { PLAN.1 };
+        t.say(PLAN.0, plan, Style::new(), Weight::Plan);
         if let Some(m) = c.has("plugin") {
             t.say("", &m.says, Style::new(), Weight::Must);
         }
@@ -525,6 +538,7 @@ fn hint(
         return Line::styled(format!("{pad}{}", cut(&st.text, width)), style);
     }
     let text = match choices.is_empty() {
+        true if s.going.is_some() => "esc to go back: it goes on",
         true => "esc to go back",
         false => "↑/↓ to choose · enter to select · esc to go back",
     };
@@ -554,6 +568,10 @@ pub fn row(app: &App, width: usize, selected: bool, cursor: bool, now: Instant) 
         None => {
             let any = app.heads().iter().any(|h| h.running != super::Running::Off);
             match app.wants_one().and_then(Here::name) {
+                Some(name) if app.making_here() => (
+                    format!("+ Set up an assistant for {name}"),
+                    "its repository is being made on GitHub".into(),
+                ),
                 Some(name) if app.failed_here() => (
                     format!("+ Set up an assistant for {name}"),
                     "it didn't start: enter says why".into(),

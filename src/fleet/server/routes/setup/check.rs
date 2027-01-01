@@ -143,8 +143,8 @@ fn from(found: &SetupFound, m: &str, has: bool) -> Vec<Missing> {
     if !found.reaches {
         out.push(missing(
             "address",
-            "pooltime's server has no public https address. An assistant is a Claude Code session, and \
-             Claude Code calls the server only at such an address.",
+            "An assistant can't reach pooltime's server yet: that needs a public https address, as Claude Code \
+             calls no other.",
             "How to give it one: https://github.com/chrisjenx/pooltime/blob/main/docs/remote-access.md",
         ));
     }
@@ -158,7 +158,7 @@ fn from(found: &SetupFound, m: &str, has: bool) -> Vec<Missing> {
                     "GitHub isn't signed in on {m}. Without it the assistant can't see your issues and \
                      pull requests, or whether something is merged."
                 ),
-                &format!("On {m}: gh auth login"),
+                &format!("From here: pooltime ssh {m}, then gh auth login --insecure-storage"),
             )
         }),
         Github::NotSeen => Some(Missing {
@@ -169,7 +169,10 @@ fn from(found: &SetupFound, m: &str, has: bool) -> Vec<Missing> {
                     "The GitHub account on {m} can't see this repository. Without that the assistant \
                      can't see your issues and pull requests, or whether something is merged."
                 ),
-                &format!("On {m}: gh auth login, with an account that can"),
+                &format!(
+                    "From here, with an account that can: pooltime ssh {m}, then gh auth login \
+                     --insecure-storage"
+                ),
             )
         }),
     };

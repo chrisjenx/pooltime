@@ -6145,6 +6145,21 @@ esac
         }
 
         #[tokio::test]
+        async fn only_one_that_can_only_read_starts_with_something_prepared() {
+            let t = two();
+            let mut c = dispatch(None);
+            if let Command::Dispatch { prepare, .. } = &mut c {
+                *prepare = Some(crate::fleet::proto::Prepare {
+                    trust: Some("~/app".into()),
+                    plugin: true,
+                });
+            }
+            let why = handle(&t.cfg, &t.set, &c).await.err().unwrap();
+            assert!(why.to_string().contains("can only read"), "{why}");
+            assert!(t.f.calls().is_empty(), "nothing started, nothing added");
+        }
+
+        #[tokio::test]
         async fn a_command_naming_a_resumed_sessions_other_id_acts_on_it() {
             let t = two();
             // B's job was resumed onto a new transcript, which an older agent reported it under.
