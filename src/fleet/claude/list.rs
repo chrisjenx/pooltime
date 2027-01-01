@@ -409,6 +409,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         moving: None,
         moved_from: None,
         turn_origin: None,
+        user_wrote_at: None,
         folder_bytes: None,
         cleaned: None,
         model_info,

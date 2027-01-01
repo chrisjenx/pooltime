@@ -159,6 +159,8 @@ struct FileScan {
     runs_at: Option<u64>,
     /// Who sent the newest prompt: `human` (the owner) or `peer` (another session).
     turn_origin: Option<&'static str>,
+    /// [`SessionInfo::user_wrote_at`].
+    user_wrote_at: Option<u64>,
 }
 
 impl PrScanner {
@@ -328,6 +330,7 @@ impl PrScanner {
             info.compacted_at = scan.compacted_at;
             info.runs_at = scan.runs_at;
             info.turn_origin = scan.turn_origin.map(str::to_owned);
+            info.user_wrote_at = scan.user_wrote_at;
             if scan.urls.is_empty() {
                 continue;
             }
@@ -556,6 +559,8 @@ impl FileScan {
                         if let Some(origin) = prompt_origin(&line) {
                             self.turn_origin = Some(origin);
                         }
+                        let wrote = super::typed::wrote_at(&line);
+                        self.user_wrote_at = self.user_wrote_at.max(wrote);
                     }
                 }
             }
@@ -921,6 +926,32 @@ mod tests {
             origin(&PrScanner::with_lookup(|_, _, _| None)).as_deref(),
             Some("peer")
         );
+    }
+
+    #[test]
+    fn when_the_owner_last_wrote_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let said = |id: &str, kind: &str, at: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "user", "uuid": id, "timestamp": at, "origin": {"kind": kind},
+                    "promptSource": "typed", "message": {"role": "user", "content": "It is plugged in"}})
+            )
+        };
+        let scanner = PrScanner::with_lookup(|_, _, _| None);
+        let wrote = || {
+            let mut s = sessions(&path);
+            scanner.apply(dir.path(), &mut s);
+            s[0].0.user_wrote_at
+        };
+        assert_eq!(wrote(), None);
+        append(&path, &said("a", "human", "1970-01-01T00:00:05Z"));
+        assert_eq!(wrote(), Some(5000));
+        append(&path, &said("b", "peer", "1970-01-01T00:00:07Z"));
+        assert_eq!(wrote(), Some(5000), "another session's");
+        append(&path, &said("c", "human", "1970-01-01T00:00:09Z"));
+        assert_eq!(wrote(), Some(9000));
     }
 
     #[test]

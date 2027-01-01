@@ -8,6 +8,7 @@
 //! only what that has, or what is on its way there.
 
 mod asked;
+mod back;
 mod chat;
 mod data;
 mod draw;
@@ -544,6 +545,11 @@ struct Page {
     other: Option<Instant>,
     /// When the last `enter` came.
     entered: Option<Instant>,
+    /// When the last `→` came that opened something, or that one held down; from when that is on the
+    /// screen, and whether it is.
+    arrow: Option<(Instant, bool)>,
+    /// The last `←`, as long as the next one may be the same held down.
+    back: Option<back::Back>,
     /// The requests on it, with their state, when the cursor came among them: none changes its place
     /// meanwhile.
     pinned: RefCell<Option<Vec<(u64, State)>>>,
@@ -644,6 +650,8 @@ impl Page {
             began: None,
             other: None,
             entered: None,
+            arrow: None,
+            back: None,
             pinned: RefCell::default(),
             setup: setup::State::default(),
             to_itself: false,
@@ -1429,12 +1437,18 @@ impl App {
         sure
     }
 
-    /// What the page shows is on the screen: a second `enter` counts only from then on.
+    /// What the page shows is on the screen: a second `enter`, `→` or `←` counts only from then on.
     pub(super) fn page_shown(&mut self, now: Instant) {
         if let Some(p) = &mut self.lists.page {
             let shown = std::mem::replace(&mut p.sure_shown, p.sure.is_some());
             if let Some((_, at)) = p.sure.as_mut().filter(|_| !shown) {
                 *at = now;
+            }
+            if let Some(arrow @ (_, false)) = &mut p.arrow {
+                *arrow = (now, true);
+            }
+            if let Some(back) = &mut p.back {
+                back.on_screen(now);
             }
         }
     }
