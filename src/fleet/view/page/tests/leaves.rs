@@ -69,7 +69,7 @@ fn an_answer_says_that_it_waits_and_leaves_once_it_is_read() {
     // Nor does it come back.
     p.come(&read);
     p.hasnt(ASKS);
-    p.has("Delivery day in the cart             the line is built");
+    p.has("   Delivery day in the cart   ");
 }
 
 /// Left and opened again before the assistant read it: it isn't lost, and can still be changed.
@@ -197,8 +197,8 @@ fn with_only_an_unread_answer_nothing_waits() {
     let own = p.app.snap.sessions[0].clone();
     assert!(p.app.open_page(&own));
     p.come(&l);
-    assert!(p.page().quiet);
     p.has("Gift wrapping");
+    p.hasnt("to answer");
 }
 
 /// How a question ended without the owner is news to them.
@@ -236,15 +236,13 @@ fn own_words_stand_in_one_place_until_they_are_sorted() {
     let mut p = Page_::open(&day(), (104, 60));
     p.come(&list(6, false, false));
     once(&mut p);
-    p.hasnt("Just now");
+    p.hasnt("sent just now");
     p.come(&list(7, true, false));
     once(&mut p);
-    p.hasnt("Just now");
+    p.hasnt("sent just now");
     p.wait(LEAVES);
     once(&mut p);
-    p.has(&format!(
-        "Just now\n   {ASKS} “{words}”\n     ✻ being sorted"
-    ));
+    p.has(&format!(" sent just now: “{words}”   being sorted"));
     p.come(&list(8, true, true));
     p.hasnt(words);
 }

@@ -177,7 +177,7 @@ fn unlisted(state: &FleetState, id: &str, machine: Option<&String>) -> Life {
 }
 
 /// What `s` is at, which has asked its assistant something since `asks`.
-fn of(s: &FleetSession, asks: Option<u64>, now: u64) -> Session {
+pub fn of(s: &FleetSession, asks: Option<u64>, now: u64) -> Session {
     let i = &s.info;
     Session {
         name: says(&i.name),

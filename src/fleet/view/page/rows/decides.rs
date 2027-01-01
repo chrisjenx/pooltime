@@ -9,9 +9,9 @@ use super::super::super::model::{age, plain, wrap};
 use super::super::super::news::cut;
 use super::super::super::ui::{grey, AMBER, RED};
 use super::super::levels::{self, Went};
-use super::super::{data, script, Fold, Held, HeldState, Key, Open, Spot};
+use super::super::{data, script, Held, HeldState, Key, Open, Spot};
 use super::{bold, ends, fit, green, scripts, width, Builder, LOW, NARROW};
-use crate::fleet::list::levels::{Area, Change, Decision, Level, Moved, Mover, Said, What};
+use crate::fleet::list::levels::{Area, Change, Decision, Level, Said, What};
 
 /// The columns of a level's name with its sign, and of an area's.
 pub(super) const LEVEL: usize = 20;
@@ -56,17 +56,42 @@ fn title(c: &Change) -> String {
     format!("{of}: {}", name(c))
 }
 
+/// What it asks, in the owner's words: a change is a question until it is answered.
+fn asks(c: &Change) -> String {
+    match &c.what {
+        What::Level { area, from, to, .. } => {
+            let first = match to > from {
+                true => "May it decide more by itself?",
+                false => "Should it ask you more?",
+            };
+            let (from, to) = (from.name(), to.name());
+            format!("{first} {}: “{to}” instead of “{from}”", area.name())
+        }
+        What::Rule { area, text, .. } => {
+            format!("May it go by a new rule? {}: {}", area.name(), plain(text))
+        }
+        What::Stages { .. } => "May it change the steps by which work gets done?".into(),
+        What::Check { name, before, .. } => {
+            let one = if before.is_some() { "another" } else { "a" };
+            format!("May {one} script say when “{}” is done?", plain(name))
+        }
+    }
+}
+
 impl Builder<'_> {
+    /// Those that this version can't show.
+    pub(super) fn unknown_changes(&self) -> usize {
+        let all = self.read.whole.changes.values();
+        all.filter(|c| c.open() && !levels::here(c)).count()
+    }
+
     /// The changes that the assistant proposes, apart from the questions, and what it will do that
     /// can't be undone.
     pub(super) fn changes(&mut self) {
         let read = self.read;
         let its = self.page.changes.iter();
         let its = its.filter_map(|n| Some((*n, read.whole.changes.get(n)?)));
-        for (i, (n, c)) in its.enumerate() {
-            if i == 0 {
-                self.gap();
-            }
+        for (n, c) in its {
             let key = Key::Change(n);
             let held = self.app.held(&key);
             if self.page.open_question() == Some(&key) {
@@ -81,49 +106,28 @@ impl Builder<'_> {
                 self.no_change(&key, c, held);
             }
         }
-        let unknown = read.whole.changes.values();
-        let unknown = unknown.filter(|c| c.open() && !levels::here(c)).count();
+        let unknown = self.unknown_changes();
         if unknown > 0 {
             let what = match unknown {
                 1 => "1 change that waits for you can't be shown here".to_owned(),
                 n => format!("{n} changes that wait for you can't be shown here"),
             };
-            self.gap();
             let text = format!("! {what}: update pooltime, or have it proposed again.");
             self.text(&text, 1, Style::new().fg(AMBER), None);
         }
         let (at, coming) = (self.at, read.whole.decisions.iter());
-        for (i, (n, d)) in coming.filter(|(_, d)| d.waits(at)).enumerate() {
-            if i == 0 {
-                self.gap();
-            }
+        for (n, d) in coming.filter(|(_, d)| d.waits(at)) {
             self.announced(*n, d);
         }
     }
 
+    /// One that isn't open: a question like the others.
     fn closed_change(&mut self, key: &Key, c: &Change) {
         let spot = Spot::Question(key.clone());
-        let mut left = self.sign(&spot, "⇄", Style::new().fg(AMBER));
-        // Where there is little room, both levels say what it is about.
-        let title = match self.width < NARROW {
-            true => name(c),
-            false => title(c),
-        };
-        left.push(Span::styled(title, self.style(&spot, Style::new())));
-        left.push(Span::raw("   "));
-        match &c.what {
-            What::Level { from, to, .. } => {
-                left.extend(level(*from));
-                left.push(Span::styled(" → ", grey()));
-                left.extend(level(*to));
-            }
-            What::Rule { text, .. } => left.push(Span::styled(plain(text), grey())),
-            What::Stages { .. } | What::Check { .. } => {}
-        }
-        let who = c.by.as_ref().map(|w| self.read.short(&w.name));
-        let who = self.who(&who.unwrap_or_default(), Some(c.at));
-        let line = ends(left, who, self.width);
-        self.push(line, Some(spot));
+        let mut left = self.sign(&spot, "?", Style::new().fg(AMBER));
+        left.push(Span::styled(asks(c), self.style(&spot, Style::new())));
+        let who = self.who("the assistant", Some(c.at));
+        self.push(ends(left, who, self.width), Some(spot));
     }
 
     /// Rows in a frame with `title` in its upper edge. What `inside` makes starts at column 0; the
@@ -520,58 +524,6 @@ impl Builder<'_> {
         }
     }
 
-    // What came since they were here.
-
-    /// What was decided without them since `since`, the newest first.
-    pub(super) fn decided(&mut self, its: &[(u64, &Decision)]) {
-        if its.is_empty() {
-            return;
-        }
-        let names: Vec<_> = its.iter().map(|(_, d)| plain(&d.what)).collect();
-        let names = names.join(", ");
-        self.fold(
-            Fold::Decided,
-            "decided without you",
-            Some(its.len()),
-            &names,
-        );
-        if self.unfolded(Fold::Decided) {
-            for (n, d) in its {
-                self.decision(*n, d);
-            }
-        }
-    }
-
-    /// An area whose level isn't what it was.
-    pub(super) fn moved(&mut self, m: &Moved) {
-        let l = &self.read.whole;
-        let clock = data::clock(m.at, None);
-        let why = match m.by {
-            Mover::Owner => format!("you set it, {clock}"),
-            Mover::Yes => format!("your yes, {clock}"),
-            Mover::Undone => {
-                let d = m.decision.and_then(|n| l.decisions.get(&n));
-                let what = d.map_or("a decision".into(), |d| format!("“{}”", plain(&d.what)));
-                format!("you undid {what}, so it asks again")
-            }
-            Mover::Against => "you chose against its pick, so it asks again".into(),
-            Mover::Assistant => format!("the assistant asks you more: {}", plain(&m.why)),
-        };
-        let mut left = vec![Span::raw(" ⇄ "), Span::raw(m.area.name()), Span::raw("   ")];
-        left.extend(level(m.from));
-        left.push(Span::styled(" → ", grey()));
-        left.extend(level(m.to));
-        let right = self.who("", Some(m.at));
-        let fits = width(&left) + 3 + why.width() + width(&right) + 2 <= self.width;
-        if fits {
-            left.push(Span::styled(format!("   {why}"), grey()));
-        }
-        self.push(ends(left, right, self.width), None);
-        if !fits {
-            self.text(&why, 3, grey(), None);
-        }
-    }
-
     /// What it went by: the rule, else the levels.
     fn by(&self, d: &Decision) -> String {
         let l = &self.read.whole;
@@ -584,7 +536,7 @@ impl Builder<'_> {
     }
 
     /// Something it decided, with what it went by.
-    fn decision(&mut self, n: u64, d: &Decision) {
+    pub(super) fn decision(&mut self, n: u64, d: &Decision) {
         let spot = Spot::Decision(n);
         let indent = 3;
         let cost = d.cost.as_ref().map_or(String::new(), |c| format!(", {c}"));
@@ -597,7 +549,7 @@ impl Builder<'_> {
         let right = self.who("", d.gone_at);
         let col = match says.is_empty() {
             true => self.width.saturating_sub(width(&right) + 2),
-            false => self.column(),
+            false => 3 + self.columns().0.max(self.width / 3) + 1,
         };
         let short = cut(&what, col.saturating_sub(indent + 2));
         let cut_off = short != what;

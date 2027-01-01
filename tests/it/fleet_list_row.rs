@@ -154,9 +154,9 @@ async fn an_assistants_row_says_what_of_its_list_waits_for_the_owner() {
     row(&mut view, both, true, 1).await;
     // Its page counts the same.
     view.keys(b"\r");
-    view.shows("1 to answer · 1 change").await;
+    view.shows("2 to answer").await;
     // One at a time: on the sessions `esc` ends the view.
-    view.shows("esc closes the question").await;
+    view.shows("esc: fold it, then leave").await;
     view.keys(b"\x1b");
     view.shows("esc: back to your sessions").await;
     view.keys(b"\x1b");

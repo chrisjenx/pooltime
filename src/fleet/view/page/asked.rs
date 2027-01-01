@@ -439,7 +439,7 @@ impl App {
     /// Whether what `key` is of a session waits for the owner.
     pub(super) fn session_waits(&self, key: &Key) -> bool {
         let s = key.session().and_then(|id| data::session(self, id));
-        let Some(s) = s.filter(|s| data::asks(s)) else {
+        let Some(s) = s.filter(|s| data::asks(self.page_read(), s)) else {
             return false;
         };
         match key {
@@ -702,7 +702,6 @@ impl App {
             return;
         }
         let own = p.words.own.remove(key).unwrap_or_default();
-        p.lifted = None;
         let asks = p.words.asks.get_mut(id).expect("it was read");
         if !asks.give(given, own.text) {
             let begun = asks.begun();

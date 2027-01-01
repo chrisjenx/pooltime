@@ -33,6 +33,7 @@ use super::app::{within, Action, App};
 use super::input::Input;
 use super::model::RowId;
 use crate::fleet::list::levels::{Area, Level};
+use crate::fleet::list::state::State;
 use crate::fleet::list::{Question, Running};
 use crate::fleet::proto::{server_capability, FleetSession};
 use crate::fleet::retry;
@@ -124,7 +125,8 @@ impl Key {
 pub enum Fold {
     /// The questions beside the open one, in a small window.
     Others,
-    WentOut,
+    /// What is finished since they were here.
+    Finished,
     /// What the assistant decided without them.
     Decided,
     /// More of what it decided in an area.
@@ -135,9 +137,9 @@ pub enum Fold {
     Rules,
     /// Who wrote a script that wants a yes.
     Wrote,
-    Waits,
-    NotStarted,
-    Done,
+    /// The requests that nobody has begun.
+    Queued,
+    /// What a set-up found.
     Found,
     Sessions,
     /// Those of the project that aren't the assistant's.
@@ -205,6 +207,45 @@ pub enum Spot {
     Turn,
 }
 
+impl Spot {
+    /// The row that a line in something open belongs to.
+    fn row(&self) -> Option<Spot> {
+        use Spot::*;
+        Some(match self {
+            Back(n) => Question(Key::Change(*n)),
+            On(n, _) | Link(n, _) | Tell(n) | Drop(n) | DropYes(n) | DropNo(n) => Request(*n),
+            Undo(n) | UndoYes(n) | UndoNo(n) | Again(n, _) => Decision(*n),
+            ReadWay(s) | EndWay(s) => Way(s.clone()),
+            EndRule(n) => Rule(*n),
+            Level(a, _) | HowTo(a) => Area(*a),
+            _ => match draw::open_of(self)? {
+                Open::Question(k) => Question(k),
+                _ => return None,
+            },
+        })
+    }
+
+    /// Whether it is the row of something, on which `enter` only opens, folds or leads on.
+    fn is_row(&self) -> bool {
+        use Spot::*;
+        matches!(
+            self,
+            Question(_)
+                | Request(_)
+                | Fold(_)
+                | Decision(_)
+                | Message(_)
+                | Session(_)
+                | Assistant
+                | Area(_)
+                | Rule(_)
+                | Way(_)
+                | Steps
+                | Turn
+        )
+    }
+}
+
 /// The one thing that is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Open {
@@ -225,6 +266,7 @@ struct Behind {
     open: Option<Open>,
     at: Spot,
     top: usize,
+    trail: Vec<Spot>,
 }
 
 /// An answer that the assistant doesn't have yet.
@@ -393,8 +435,6 @@ struct Page {
     at: Spot,
     open: Option<Open>,
     unfolded: HashSet<Fold>,
-    /// Nothing waited for the owner when it was opened.
-    quiet: bool,
     /// Answers that are shown whole.
     whole: HashSet<u64>,
     /// Questions that are.
@@ -403,13 +443,13 @@ struct Page {
     find: Option<Input>,
     /// Where the cursor was before finding.
     found_from: Spot,
-    /// The question whose own words came out of the field, by Tab.
-    lifted: Option<Key>,
     /// A number that chose something, and where the cursor was: typing on makes it text.
     digit: Option<Digit>,
     came_up: Option<Instant>,
     /// When words came into the field by themselves.
     moved: Option<Instant>,
+    /// When the cursor went to another row by itself, as its own was gone ([`App::land`]).
+    landed: Option<Instant>,
     /// The questions on the page in their order: one that ended without the owner stays until the page
     /// is left, one that they answered leaves by itself ([`App::answers_leave`]).
     rows: Vec<Row>,
@@ -440,10 +480,18 @@ struct Page {
     copied: Option<(Key, String)>,
     note: Option<(String, Instant)>,
     esc: Option<Instant>,
+    /// They closed the request that the cursor is on: it goes to what stands for that ([`App::land`]).
+    follow: bool,
+    /// The rows around the cursor as finding began.
+    found_trail: Vec<Spot>,
+    /// They had this page open before.
+    was_here: bool,
+    /// When they last did something here.
+    keyed: Option<Instant>,
     dropping: Option<u64>,
-    /// The requests on it, with their stage, when the cursor came among them: none changes its place
+    /// The requests on it, with their state, when the cursor came among them: none changes its place
     /// meanwhile.
-    pinned: RefCell<Option<Vec<(u64, data::Place)>>>,
+    pinned: RefCell<Option<Vec<(u64, State)>>>,
     /// How it goes with the page of a set-up, while that is what is shown.
     setup: setup::State,
     /// The assistant's own page opens once the list is there.
@@ -476,6 +524,9 @@ struct View {
     spots: RefCell<Vec<(Spot, bool)>>,
     /// Which of them the cursor was on last.
     index: Cell<usize>,
+    /// The rows after that one then, and the ones before it, the nearest first: where the cursor goes when its
+    /// own row is gone.
+    trail: RefCell<Vec<Spot>>,
     /// The sorted messages that were in view.
     seen: RefCell<BTreeSet<u64>>,
     /// Which rows of the open change were in view, of how many at which width, and whether all were.
@@ -501,16 +552,15 @@ impl Page {
             at: Spot::Nowhere,
             open: None,
             unfolded: HashSet::new(),
-            quiet: false,
             whole: HashSet::new(),
             all: HashSet::new(),
             words: Words::default(),
             find: None,
             found_from: Spot::Nowhere,
-            lifted: None,
             digit: None,
             came_up: None,
             moved: None,
+            landed: None,
             rows: Vec::new(),
             leaving: HashMap::new(),
             elsewhere: None,
@@ -527,6 +577,10 @@ impl Page {
             copied: None,
             note: None,
             esc: None,
+            follow: false,
+            found_trail: Vec::new(),
+            was_here: false,
+            keyed: None,
             dropping: None,
             pinned: RefCell::default(),
             setup: setup::State::default(),
@@ -549,7 +603,7 @@ impl Page {
         };
         if draw::open_of(&self.at) == self.open {
             self.at = Spot::Question(key);
-            (self.digit, self.lifted) = (None, None);
+            self.digit = None;
         }
         self.open = None;
     }
@@ -612,9 +666,6 @@ impl Page {
         }
         if self.open_question() == Some(was) {
             self.open = Some(Open::Question(key.clone()));
-        }
-        if self.lifted.as_ref() == Some(was) {
-            self.lifted = Some(key.clone());
         }
         if self.all.remove(was) {
             self.all.insert(key.clone());
@@ -810,7 +861,12 @@ impl App {
                     (_, Some(h)) if p.unread == Some(h.rev) => false,
                     (None, None) => p.trouble.is_none(),
                     (None, Some(_)) => true,
-                    (Some(r), h) => h.is_some_and(|h| h.rev > r.rev) || p.setup_asks(now),
+                    (Some(r), h) => {
+                        // A head without one says nothing of how its requests stand.
+                        let stands = |h: &Head| h.mark.is_some() && h.mark != r.mark;
+                        let other = |h: &Head| h.rev > r.rev || (h.rev == r.rev && stands(h));
+                        h.is_some_and(other) || p.setup_asks(now)
+                    }
                 };
                 new.then(|| Want::List(p.list.clone()))
             }
@@ -876,10 +932,16 @@ impl App {
             // Two answers can pass each other.
             Ok(read) if p.read.as_ref().is_some_and(|r| r.rev > read.rev) => {}
             Ok(read) => {
+                // What came is as new as what the heads say, or newer: it isn't read for that again.
+                let heads = self.lists.heads.iter_mut();
+                for h in heads.filter(|h| h.id == id && h.rev <= read.rev) {
+                    h.mark.clone_from(&read.mark);
+                }
                 let first = p.read.is_none();
                 if first {
                     p.opened = read.now;
                     p.since = read.whole.about.left_at.unwrap_or(read.made_at);
+                    p.was_here = read.whole.about.left_at.is_some();
                 }
                 (p.trouble, p.unread) = (None, None);
                 let there = |s: &Said| s.kept.is_some_and(|rev| rev <= read.rev);
@@ -919,6 +981,19 @@ impl App {
                     p.open_itself();
                 }
                 p.is_set(now);
+                // What was asked about one that is over by now isn't asked any more.
+                let over = |n: u64| {
+                    let all = p.read.as_ref().map(|r| &r.whole.requests);
+                    all.and_then(|a| a.get(&n))
+                        .is_none_or(|r| r.closed_at.is_some())
+                };
+                if p.dropping.is_some_and(over) {
+                    p.dropping = None;
+                    // Only from there: they may be writing somewhere else by now.
+                    if let Spot::Drop(n) | Spot::DropYes(n) | Spot::DropNo(n) = p.at {
+                        (p.digit, p.at) = (None, Spot::Request(n));
+                    }
+                }
             }
         }
     }
@@ -1107,18 +1182,9 @@ impl App {
     /// The first thing that can be done stands open, or under the cursor.
     fn page_begin(&mut self, now: Instant) {
         if !self.open_next(None, now) {
-            // Nothing waits: there is room for what else is of interest, as long as the page is open.
-            let p = self.lists.page.as_mut().expect("it is open");
-            p.quiet = p.rows.iter().all(|r| match &r.key {
-                Key::Asked(n) => (p.read.as_ref())
-                    .is_some_and(|l| l.whole.questions.get(n).is_some_and(|q| q.unread())),
-                _ => false,
-            });
-            if p.quiet {
-                p.unfolded.insert(Fold::NotStarted);
-            }
             // The cursor stands on what may change, which opens only by a press, else on the first
             // request, else on the first row there is.
+            let p = self.lists.page.as_ref().expect("it is open");
             let (width, height) = p.view.size.get();
             let area = ratatui::layout::Rect::new(0, 0, width, height.max(1000));
             let at = layout(self, area, now, crate::util::now_ms()).and_then(|l| {
@@ -1286,7 +1352,6 @@ impl App {
     fn close_answered(&mut self, key: &Key, next: bool, now: Instant) {
         let p = self.lists.page.as_mut().expect("it is open");
         p.open = None;
-        p.lifted = None;
         p.at = Spot::Question(key.clone());
         if next {
             self.open_next(Some(key), now);
