@@ -102,7 +102,7 @@ fn lacks(what: &str) -> Value {
             false,
             "GitHub isn't signed in on mini-1. Without it the assistant can't see your issues and pull \
              requests, or whether something is merged.",
-            "From here: pooltime ssh mini-1, then gh auth login --insecure-storage",
+            "In a terminal: pooltime ssh mini-1, then gh auth login --insecure-storage",
         ),
         "trust" => (
             false,
@@ -389,7 +389,7 @@ fn what_is_missing_stands_there_before_the_start() {
         let mut w = Way::about(lacks("github"), size);
         println!("{}", w.screen());
         w.has("! GitHub isn't signed in on mini-1.");
-        w.has("From here: pooltime ssh mini-1, then gh auth login --insecure-storage");
+        w.has("In a terminal: pooltime ssh mini-1, then gh auth login --insecure-storage");
         w.has("❯ 1. Look again 2. Start reading without GitHub 3. Another repository…");
         w.key(KeyCode::Char('2'));
         assert_eq!(w.wants(), None, "a number only goes there");

@@ -158,7 +158,7 @@ fn from(found: &SetupFound, m: &str, has: bool) -> Vec<Missing> {
                     "GitHub isn't signed in on {m}. Without it the assistant can't see your issues and \
                      pull requests, or whether something is merged."
                 ),
-                &format!("From here: pooltime ssh {m}, then gh auth login --insecure-storage"),
+                &format!("In a terminal: pooltime ssh {m}, then gh auth login --insecure-storage"),
             )
         }),
         Github::NotSeen => Some(Missing {
@@ -170,7 +170,7 @@ fn from(found: &SetupFound, m: &str, has: bool) -> Vec<Missing> {
                      can't see your issues and pull requests, or whether something is merged."
                 ),
                 &format!(
-                    "From here, with an account that can: pooltime ssh {m}, then gh auth login \
+                    "In a terminal, with an account that can: pooltime ssh {m}, then gh auth login \
                      --insecure-storage"
                 ),
             )
