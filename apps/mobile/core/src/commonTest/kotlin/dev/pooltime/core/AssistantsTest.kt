@@ -9,6 +9,7 @@ import dev.pooltime.core.lists.parseList
 import dev.pooltime.core.lists.underWay
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
+import dev.pooltime.core.proto.AlertsWith
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.SessionState
@@ -60,6 +61,27 @@ class AssistantsTest {
         assertEquals("2 under way", underWay(list("a", stands = listOf("stage", "in_work", "done"))))
         assertEquals("3 under way, 1 stands still", underWay(list("a", stands = listOf("stage", "still", "in_work"))))
         assertEquals("paused · 2 under way, 2 stand still", underWay(list("a", "paused", stands = listOf("still", "still"))))
+    }
+
+    /** The row's number is the alert's: each question, and each thing that one of its sessions stands at. */
+    @Test
+    fun aRowCountsWhatTheAlertCounts() {
+        fun at(id: String, list: String = "a", waits: Boolean = true) = session(id).copy(alertsWith = AlertsWith(list, "$list-1", waits))
+        fun asking(id: String, needs: String) = at(id).copy(state = SessionState.Blocked, needs = needs)
+        val flagged = at("flag").copy(needsYou = NeedsYou(what = "plug the phone in", since = 1))
+        val prompts = asking("prompts", "approve Bash: ls").copy(promptHooks = listOf("p1", "p2"))
+        val dialog = asking("dialog", "answer: Which colour?").copy(dialog = "t1", dialogHook = "t1")
+        fun open(questions: Int, vararg s: FleetSession) = assistants(listOf(list("a", questions = questions)), OnLists(), Snapshot(sessions = s.toList())).single()
+        assertEquals(2, open(2, at("a-1")).open)
+        assertEquals(6, open(2, at("a-1"), flagged, prompts, dialog, at("works", waits = false), at("other", list = "b"), session("own").copy(state = SessionState.Blocked)).open)
+        // What waits only at its sessions counts, and the row waits.
+        open(0, at("a-1", waits = false), dialog).let { assertTrue(it.open == 1 && it.waits) }
+        // Its own dialog is one more; what it only wrote is about its questions, and alone is said in words.
+        assertEquals(3, open(2, asking("a-1", "answer: Which?").copy(dialog = "t2")).open)
+        assertEquals(2, open(2, asking("a-1", "Have a look?")).open)
+        open(0, asking("a-1", "Have a look?")).let { assertTrue(it.open == 0 && it.waits) }
+        // Paused it speaks for none of them, and from an older server nobody says so.
+        assertEquals(2, open(2, session("a-1"), prompts.copy(alertsWith = null)).open)
     }
 
     /** Each counts once, for its list or for itself, and one whose session isn't there for its list. */

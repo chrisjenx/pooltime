@@ -685,14 +685,14 @@ private fun AssistantRow(a: Assistant, offline: OfflineMark?, now: Long, selecte
                 .then(if (s != null) Modifier.sessionColorBar(sessionColor(s)) else Modifier)
                 .combinedClickable(onClick = onOpen).padding(start = SessionColorBarWidth + 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
         ) {
-            if (a.asks.isNotEmpty()) Box(glyph.size(12.dp).background(needs, androidx.compose.foundation.shape.CircleShape))
+            if (a.open > 0) Box(glyph.size(12.dp).background(needs, androidx.compose.foundation.shape.CircleShape))
             else if (s == null || offline != null) OfflineGlyph(glyph) else StateGlyph(s, glyph)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(a.list.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 val own = s?.takeIf { a.stuck }?.let { it.needsYou?.what ?: summary(it) }?.ifBlank { null }
                 Text(
-                    if (a.asks.isNotEmpty()) questions(a.asks.size) else own ?: if (offline != null) "${offlineNote(offline, now)} · ${underWay(a.list)}" else underWay(a.list),
+                    if (a.open > 0) questions(a.open) else own ?: if (offline != null) "${offlineNote(offline, now)} · ${underWay(a.list)}" else underWay(a.list),
                     style = MaterialTheme.typography.bodyMedium, color = if (a.waits) needs else c.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
                 // What it last told its owner, until they have seen it.

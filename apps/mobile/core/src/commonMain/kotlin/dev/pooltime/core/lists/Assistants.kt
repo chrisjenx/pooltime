@@ -1,8 +1,10 @@
 package dev.pooltime.core.lists
 
+import dev.pooltime.core.prompt.atPrompt
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.SessionsState
+import dev.pooltime.core.sessions.asks
 import dev.pooltime.core.sessions.needsOwner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
@@ -16,6 +18,8 @@ data class Assistant(
     val session: FleetSession?,
     /** What it asks its owner and has no answer to, the oldest first. */
     val asks: List<ListQuestion>,
+    /** The sessions it looks after that wait for something only their owner can settle, the longest first. */
+    val others: List<FleetSession> = emptyList(),
 ) {
     /** Its session, by the id the fleet has for it now. */
     val id: String get() = session?.sessionId ?: list.assistant.orEmpty()
@@ -23,9 +27,27 @@ data class Assistant(
     /** Its session waits for its owner by itself: a question dialog, an approval, a flag. */
     val stuck: Boolean get() = session?.let(::needsOwner) == true
 
-    val waits: Boolean get() = asks.isNotEmpty() || stuck
+    val waits: Boolean get() = asks.isNotEmpty() || others.isNotEmpty() || stuck
+
+    /**
+     * How many things its row counts, as many as the alert on the phone says ([FleetSession.alertsWith]); 0 where nothing but
+     * its own session waits: the row says what for. What that only wrote, and its flag, are about the questions beside them.
+     */
+    val open: Int get() {
+        if (asks.isEmpty() && others.isEmpty()) return 0
+        val own = session?.takeIf { it.alertsWith != null && stuck }
+        return asks.size + others.sumOf { maxOf(1, standsAt(it)) } + (own?.let { maxOf(if (asks.isEmpty()) 1 else 0, standsAt(it)) } ?: 0)
+    }
 
     fun goesBy(session: String): Boolean = id == session || list.assistant == session || this.session?.let { it.jobId == session || session in it.otherIds } == true
+}
+
+/** How many permission prompts and question dialogs [s] stands at. */
+private fun standsAt(s: FleetSession): Int {
+    if (!asks(s)) return 0
+    val dialog = setOfNotNull(s.dialog, s.dialogHook).size == 1 && !s.dialogs
+    val some = atPrompt(s) || s.dialogs || s.dialog != null || s.dialogHook != null || s.needs.orEmpty().trimStart().startsWith("answer:")
+    return maxOf(if (some) 1 else 0, s.promptHooks.size + if (dialog) 1 else 0)
 }
 
 /** Those that are set up and not turned off, in the order of their lists. */
@@ -36,6 +58,9 @@ fun assistants(lists: List<OwnerList>, given: OnLists, snap: Snapshot?): List<As
         l,
         all.firstOrNull { it.sessionId == id } ?: all.firstOrNull { it.jobId == id || id in it.otherIds },
         l.questions.filter { q -> given.of(l.id, q.question.id).let { it == null || it.step == GivenStep.Failed } },
+        snap?.sessions.orEmpty()
+            .filter { s -> s.alertsWith?.let { it.waits && it.list == l.id && it.session != s.sessionId } == true }
+            .sortedBy { it.alertsWith?.since ?: Long.MAX_VALUE },
     )
 }
 

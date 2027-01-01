@@ -220,7 +220,7 @@ fun counts(snap: Snapshot, assistants: List<Assistant> = emptyList()): Counts {
         }
     }
     val here = snap.sessions.mapTo(HashSet()) { it.sessionId }
-    b += assistants.count { it.asks.isNotEmpty() && it.id !in here }
+    b += assistants.count { it.open > 0 && it.id !in here }
     return Counts(b, w, c, i, sc, auto, news = (snap.sessions + snap.offlineSessions).count { it.automated == null && it.news?.seen == false })
 }
 

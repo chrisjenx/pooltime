@@ -356,6 +356,10 @@ class AssistantsTest {
             },
         )
         show()
+        // As many as the alert says; what leads through questions counts those alone.
+        rule.onNodeWithText("4 questions").assertIsDisplayed()
+        rule.onNodeWithText("Answer 3 questions").assertIsDisplayed()
+        shot("others-list-light")
         open("shop")
         shown("Wants to run a command")
         rule.onNodeWithText("Plug in the test phone").assertIsDisplayed()

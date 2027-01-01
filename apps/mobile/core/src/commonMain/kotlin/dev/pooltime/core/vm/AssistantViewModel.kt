@@ -216,9 +216,7 @@ class AssistantViewModel(
                 asker = current?.question?.from?.session?.let(::session),
             ),
             own = items.filter { it.waits && it.id.substringBeforeLast('/') == shown?.list?.id },
-            others = fleet.value.snapshot?.sessions.orEmpty()
-                .filter { s -> s.alertsWith?.let { it.waits && it.list == shown?.list?.id && it.session != s.sessionId } == true }
-                .sortedBy { it.alertsWith?.since ?: Long.MAX_VALUE },
+            others = shown?.others.orEmpty(),
             old = read.at.takeIf { !live || error },
             offline = fleet.value.link.let { it is Link.Reconnecting || it is Link.Failed },
             told = told.filter { it.list == shown?.list?.id },
