@@ -631,6 +631,36 @@ fn another_repository_or_machine_is_picked_from_what_there_is() {
 }
 
 #[test]
+fn left_goes_back_a_step_at_a_time_to_the_sessions() {
+    let mut w = Way::about(checked(), (80, 24));
+    w.key(KeyCode::Char('2'));
+    w.key(KeyCode::Enter);
+    w.has("An assistant for which repository?");
+    // In what is typed it moves the cursor.
+    w.write("log");
+    for _ in 0..4 {
+        w.key(KeyCode::Left);
+    }
+    w.write("b");
+    w.has("example/blog");
+    w.key(KeyCode::End);
+    for _ in 0..4 {
+        w.key(KeyCode::Backspace);
+    }
+    w.key(KeyCode::Left);
+    w.has("Set up an assistant for shop");
+    w.key(KeyCode::Left);
+    assert!(!w.app.on_start() && !w.app.on_page());
+
+    // Also while it is being started.
+    let mut w = Way::about(checked(), (80, 24));
+    w.key(KeyCode::Enter);
+    w.begins();
+    w.key(KeyCode::Left);
+    assert!(!w.app.on_start());
+}
+
+#[test]
 fn a_repository_that_has_one_opens_its_page() {
     let mut w = Way::shop((80, 24));
     w.lists(&list(json!({"state": "approved"})));

@@ -456,7 +456,7 @@ impl App {
             KeyCode::PageUp => -page,
             KeyCode::Home => isize::MIN,
             KeyCode::Enter if !r.ends.get() => page,
-            KeyCode::Enter | KeyCode::Esc => {
+            KeyCode::Enter | KeyCode::Esc | KeyCode::Left => {
                 p.scripts.reader = None;
                 // The frame says something else now: that takes a look of its own.
                 p.came_up = Some(now);

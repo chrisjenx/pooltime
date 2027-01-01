@@ -779,6 +779,7 @@ impl App {
                 s.at = 0;
             }
             KeyCode::Esc => self.close_start(now),
+            KeyCode::Left if plain && (!finds || s.find.is_empty()) => self.close_start(now),
             _ if s.going.is_some() => {}
             KeyCode::Up => s.at = s.at.saturating_sub(1),
             KeyCode::Down => s.at = (s.at + 1).min(n.saturating_sub(1)),

@@ -899,6 +899,7 @@ impl App {
             }
             KeyCode::Tab => return self.page_tab(now),
             KeyCode::Esc => return self.page_esc(twice, now),
+            KeyCode::Left if !typed && !ctrl && !alt => return self.page_esc(twice, now),
             KeyCode::Enter => return self.page_enter(now),
             KeyCode::Right if !typed => {
                 let to = self.lists.page.as_ref().and_then(|p| p.leads_to(self));
@@ -1009,7 +1010,7 @@ impl App {
             Some(Open::Decision(n)) => p.at = Spot::Decision(n),
             Some(Open::Levels(a)) => p.at = Spot::Levels(a),
             Some(Open::Rule(n)) => p.at = Spot::Rule(n),
-            None if !p.words.field.is_empty() => match twice {
+            None if p.writes() => match twice {
                 true => p.words.field.clear(),
                 false => p.esc = Some(now),
             },

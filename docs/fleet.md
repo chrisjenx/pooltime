@@ -3463,7 +3463,7 @@ far it is, and `Enter` on that opens the page once it is ready. Nothing has to b
 
 **In the phone app** it is the same, [with the app's own screens](mobile.md#setting-one-up), and a notification says when the page waits for you.
 
-`pooltime assistant` opens the view right there: on the page of the folder's assistant, or on the way to one (also with the row hidden).
+`pooltime assistant` opens the view right there: on the page of the folder's assistant, or on the way to one (also with the row hidden). `Esc`, or `←` with nothing typed, leads back from each of its screens, in the end to your sessions.
 
 | Missing | What the screen does |
 |---|---|
@@ -3514,6 +3514,7 @@ much the assistant decides, what it found and which sessions it watches. In a sm
 | `1`, then `Enter` | approves the page with the levels you changed. Then the assistant starts, and its own page opens |
 | `2`, your words, then `Enter` | says what is wrong; the assistant corrects the page and shows it again. The levels you changed stay |
 | `Esc` | closes the levels, or leaves what you are writing; else goes back to your sessions. The page stays, and so does what you changed and wrote |
+| `←` with nothing typed | goes one step back, as `Esc` |
 
 A yes counts only for the page you were shown: not within 1.5 seconds after it came up or changed, not before how work gets done and all levels were
 in view, and not when it was changed meanwhile. What it found and the sessions may stay folded: you see how many there are. A page with something on it that
@@ -3522,7 +3523,7 @@ this pooltime doesn't know can't be approved from it: update it first.
 Under how work gets done stands what of it pooltime checks on GitHub; for all other steps a session's word is enough, but for yours. `(you)` behind a step: only you pass it.
 
 **Pause or turn it off** with `Ctrl+X` on its row, or with the last line of its page: one box with *Pause* (or *Resume*), *Turn off*
-and *Set-up* (its page, to change how work gets done and what it decides), each with what it does. Opening it changes nothing, and `Esc` closes it. `↑`/`↓` move and `Enter` does it, not within
+and *Set-up* (its page, to change how work gets done and what it decides), each with what it does. Opening it changes nothing, and `Esc` or `←` closes it. `↑`/`↓` move and `Enter` does it, not within
 1.5 seconds after the box came up, or after it was paused or resumed elsewhere; a click only moves, and numbers and `Ctrl+X` do nothing there. With a fleet server older than this,
 `Ctrl+X` stops and removes its session as it does for any other.
 
@@ -3560,6 +3561,7 @@ assistant without a list opens as any session. The bottom line always says what 
 | `Ctrl+F` | finds, also in what is done |
 | `Ctrl+P` | opens the open question [in your browser](#answering-in-the-browser), to answer it there |
 | `Esc` | closes what is open, then clears typed text (twice), then goes back to the sessions |
+| `←` with nothing typed where the cursor is | one step back, as `Esc`: closes what is open, then goes back to the sessions. In text it moves the cursor |
 
 An answer goes out after 5 seconds, 10 for what can't be undone; until then `Enter` on it opens it again. Leaving the page
 doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. An answer still held then goes at once. While the fleet server can't be reached it is tried again
