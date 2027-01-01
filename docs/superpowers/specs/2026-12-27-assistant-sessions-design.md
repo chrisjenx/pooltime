@@ -975,6 +975,17 @@ Ids are for the server; the words are what people see. A level that isn't descri
   requests stay open. The list and the levels are kept; setting it up again offers them, or a fresh start.
 - Turned off while it reads: what it read is dropped.
 
+**Built** (31 December, pictures 9 and 10): [as it is in the terminal](assets/2026-12-30-assistant-setup/built). Different from the pictures, each small:
+
+- The row says how many sessions are at work, not how many build. What the assistant used of the plan this week isn't there: the fleet counts
+  that for no single assistant.
+- With its machine offline the row says that it waits for it. Whether another could take over is #576's.
+- That it was paused or turned off stands in green in the bottom line.
+- The box opens on its first choice; `enter` counts only after 1.5 seconds. *Set-up* leads to the assistant's page, to change what was approved.
+- **As proposed**, in the way that can be changed later: a paused assistant's session loses the tag only in what views and pushes get, and only while it
+  waits for its owner. The stored tag stays, so after *Resume* all is as before.
+- A turned-off assistant's own session stays in the list, as *turned off*: removing it would lose what was said.
+
 ### Choices made, and why
 
 - **A row in the list, not a new command to learn.** Who needs an assistant already looks at the list. The command is for those who
