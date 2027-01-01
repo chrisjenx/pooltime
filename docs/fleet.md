@@ -17,6 +17,7 @@ until you run one of them.
 | `pooltime view` | wherever you work | a terminal screen that copies Claude Code's `claude agents` view, with every machine's sessions in it |
 | `pooltime fleet` | wherever you joined as an admin view | manages the fleet: `onboard` sets up a machine over SSH, `update` updates every machine, `move` and `respawn` act on sessions |
 | `pooltime ssh` | any fleet machine | a shell, a command, `scp` or `rsync` on another fleet machine, through the fleet server |
+| `pooltime checks` | any machine with `gh` signed in | waits for a pull request's checks, next to free for [GitHub's hourly limits](#githubs-hourly-limits) |
 | `pooltime assistant` | a repository's folder | sets up an assistant for that repository, or opens its page |
 
 One machine can be server, agent and view at once.
@@ -850,8 +851,11 @@ every 20 seconds (`running.json` in its folder), so nothing depends on a clean s
 and finds the processes gone, it reads each session's job file and the end of its conversation, decides,
 and keeps that in `resumes.json`: a second power cut in the middle goes on from there. A session that was
 started counts as going on once its conversation shows it: until it has read its message it looks idle, and
-if the power goes or its process ends in that moment, it is resumed again for what it was at before. What was decided stays
-decided when only the agent starts again.
+if the power goes or its process ends in that moment, it is resumed again for what it was at before. The
+same holds when Claude Code itself starts another process for it, which doesn't get the message: it is sent
+again, into that process only, so never to a session that was stopped meanwhile. One that was cut off in a turn
+goes on by itself, and gets it only if it hasn't after a minute. What was decided stays decided when only the
+agent starts again.
 
 **Only the processes ended**, and the machine stayed up (a logout, a crash of Claude Code's service): a
 session that was cut off at work while the agent was away too goes on the same way, and is told so. One
@@ -1001,8 +1005,9 @@ deploy, a server, a tunnel, a timer or another session is a no.
   or Downloads.
 - **Logs** say only that a check ran and what came of it. The answers are kept in `~/.pooltime/fleet/shell-waits.json`,
   without the commands.
-- **When the shell ends**, a flag of its that showed stays up to 2 minutes, and pushes nothing. The same command
-  started again in that time is the same wait: no second check, no second push, and no flag if you dismissed it.
+- **When the shell ends**, a flag of its that showed goes with the turn that follows, or 15 seconds later where none does.
+  While the session works, or a subagent, another shell or a wake-up of its could start the command again, it stays up to 2 minutes, and
+  pushes nothing. The same command started again within 2 minutes is the same wait: no second check, no second push, and no flag if you dismissed it.
 
 **API:** each session in the snapshot has `needs_you`: `{what, blocked, source, shell_id, since}`, with `source`
 `agent` or `shell` and `since` in Unix milliseconds. `POST /fleet/v1/sessions/{id}/needs-you` with
@@ -2702,7 +2707,9 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    reads as waiting on you, as long as it sits idle, not at a question or permission prompt). A
    background shell, a subagent or an MCP task that still runs is waited for. Once the handover ended
    the turn and Claude Code's own files say that nothing runs or is queued, the move goes on within
-   seconds; when they don't say so, it waits until the session has been quiet for 90 s. On a
+   seconds; when they don't say so, it waits until the session has been quiet for 90 s. Where Claude Code
+   lists the session as idle and its files name nothing that runs, but not that the turn is over (the model
+   never told it what to call the session), 30 s of that are enough. On a
    timeout the move fails and the session is left
    running, and told the move was cancelled. A session with nothing running and no schedule is not
    asked. An agent restarted while it waits doesn't ask again.
@@ -2805,6 +2812,10 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    re-creating only what is missing), any it cancelled while winding down (to re-create), a
    self-paced loop's wake-up that did not move (to schedule again with `ScheduleWakeup`), stashes
    left on the source, and its handover. Its pin, colour and place in its group are set again.
+   The agent sees that the session read that message. If its process ended before that, Claude Code starts
+   another 10 s later without the message: then the agent sends it once more, into that process only. Never
+   where the session may have it, and never to one that was stopped. If that one is lost too, the row warns
+   `the session did not get its first message: tell it to go on`.
    The server's row follows the session to the target. A failed start is tried again (every 2
    minutes) on the target, never on the source. Once the server has seen it run there, it tells
    the target (the `move_close` capability) to close its record of the move (`running` to
@@ -3952,12 +3963,16 @@ What holds for all news:
   pooltime's; what came up meanwhile it hears once it goes on. What its machine had fetched when you paused it may
   still arrive: then its tools refuse all but reading.
 - **One that was stopped stays stopped** (`claude stop`, `ctrl+x`), also while its list is `on`. If news waits for it for
-  10 minutes, its row says so, once.
+  10 minutes, its row says so, once, until it runs again.
+- **One that doesn't react** is no secret: after four notices in a row without a call of any of its `fleet_` or `list_` tools, and
+  15 minutes for the last, its row says so. The next call of one takes that back within seconds. A turn alone is no sign, as each notice starts one.
 - **No loop.** What it does itself is no news. The next notice waits until it has looked at its list, or 15 minutes. What stays
   as it is is told again after 4, 8 and 16 hours, then daily; a session that is done again and again ever more seldom.
   At most 6 notices an hour and 40 a day, and 30 an hour with something you said.
-- **If it can't be told**, that is tried three times, then hourly, and its row says once what is wrong. Once it is up again
-  or looks at its list, news goes to it at once. While its machine is away the news waits.
+- **If it can't be told**, that is tried three times, then hourly, and its row says once what is wrong, until that is over: it has been
+  up again for a minute, its profile takes messages, it is on a machine that does, or it reacted to a notice. Once it is up again or looks
+  at its list, news goes to it at once; where it only calls other tools, it is tried again after 15 minutes instead of an hour.
+  While its machine is away the news waits. Nothing of this stays on a session that is no assistant any more.
 - **Macs only**, as [messages between sessions](#sessions-talking-across-machines) are: an assistant on a Linux machine can't be told anything, and
   its row says so.
 
@@ -4341,7 +4356,7 @@ hand:
 
 | Tier | Test | Idle limit |
 |------|------|------------|
-| merged | HEAD is in the remote default branch, or a merged pull request's head commit is exactly HEAD (a squash merge leaves no ancestry; `gh pr list --head <branch> --state merged`, the SHA not the branch name, which may be reused) | `worktree_idle_hours` (24) |
+| merged | HEAD is in the remote default branch, or a merged pull request's head commit is exactly HEAD (a squash merge leaves no ancestry; asked of GitHub with `gh`, the SHA not the branch name, which may be reused) | `worktree_idle_hours` (24) |
 | upstream gone | its branch's upstream was deleted and nothing is unpushed | `worktree_idle_hours` |
 | on a remote | HEAD is on some remote branch, not merged (an open pull request) | `on_remote_days` (30) |
 | subagent | a folder named `agent-<17 hex>` (a Claude Code subagent's), never pushed | `subagent_days` (2) |
@@ -5370,6 +5385,24 @@ pooltime agent credentials adopt --auto off   # stop (what was published stays: 
   be read is skipped, never taken as signed out): `pooltime server secret rm GH_TOKEN` does, and
   the laptop doesn't publish that same value again. A new sign-in there (a different token) is
   published as usual.
+
+### GitHub's hourly limits
+
+All sessions on all machines use one GitHub account, and with it its limits: 5,000 points an hour for GraphQL (`gh pr checks`
+takes two, `gh pr view` and `gh pr list` one or two), 5,000 calls an hour for REST, and 100 event subscriptions at a time.
+pooltime spends little of them:
+
+- **The agents' own lookups** (each session's pull requests, every other minute, and merged branches for the
+  [cleanup](#safe-worktree-auto-clean)) read REST with "only if it changed"; GitHub doesn't count an answer of "not modified".
+- **Waiting for checks:** `pooltime checks <PR URL>` (or `OWNER/REPO@REF`, for a branch, tag or commit) looks every 30 seconds in
+  the same way, and asks `gh pr checks` once something failed or all are done. It prints that answer, and exits with 0 (none failed, or the pull request was merged), 1
+  (one failed, none started within 10 minutes, the pull request was closed, or GitHub gave no answer) or 8 (still running after `--timeout` minutes, 300 by
+  default). The fleet rule tells every session to wait with it.
+- **Event subscriptions:** `gh event listen` leaves its own behind for a day. While 50 or more are taken, the agents delete those
+  of pull requests that are merged or closed, also one that is still listened to, every half hour (not with `[cleanup] gh = false`, nor with the cleanup off).
+
+GitHub answers from two counters per limit, each with its own reset time, and may refuse when one is full. `gh api rate_limit` can
+show the other one: go by the `x-ratelimit-used` header of a real request (`gh api -i …`).
 
 ### MCP servers that sign in (OAuth)
 

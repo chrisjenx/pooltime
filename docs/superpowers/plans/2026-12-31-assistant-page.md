@@ -3,10 +3,10 @@
 The design: [the redesign](../specs/2026-12-31-assistant-page-redesign-design.md), approved on its six pictures. The server's side is
 #807, described in `docs/fleet.md`, "The state of a request" on its branch.
 
-Three pull requests, each on top of the one before and each usable by itself. They merge together, in one go, once the last one is green, so
-that no release has a half-redrawn page. #802 merges first, then #807.
+Three pull requests, each on top of the one before and each usable by itself. They were merged together, in one go, once the last one was green, so
+that no release has a half-redrawn page. #802 was merged first, then #807.
 
-Each is merged by `gh pr merge --squash` with a subject and a body of its own: the state comment on #807 says why GitHub's default text must not be used.
+Each was merged as one commit, with a title and a text written for it.
 
 ## 1. The assistant's own page (built)
 
@@ -61,15 +61,11 @@ Reviewed at af6a0e5b, and the merge of part two with #807 as of 5a45d280 at 6d60
 assistant's question about that step comes; and no number or `Enter` that was for a row which left or changed acts on another (`Page.other`, `was_for_another`). The reviewer read those fixes at ef4489f1: it may be merged. After that only the number in the heading *Finished: fine to close?* changed (2aacb70a), as the
 reviewer asked; that was read too. What is left is small: #862 and #859.
 
-To do, in this order:
-
-1. The checks on GitHub and the gates of `AGENTS.md` have to pass on the newest commit of each of the three. See that the run named *CI* has finished for that commit: as long as it waits, the list of checks shows only the small ones, all green.
-2. Done: 1.93.0 is released, and the owner said yes to the three pictures below ("Yes, like this"). All four pull requests have `main` as of that release, #807 first and the others through it; nothing had to be solved by hand.
-3. Wait for "Pooltime Assistant" to say so. Then merge #807, #809, #835, then this. Each merge gets a title and text written for it, never the default text of GitHub.
+The owner said yes to the three pictures below ("Yes, like this"). All of it is merged, after 1.93.0: #807, #809, #835, then #850. A test that runs only on macOS still looked for a heading that #809 moved; it was mended there (#885 says why no draft showed it).
 
 ### What the owner saw before the merge, and said yes to
 
-Three pictures from the built page, sent to the assistant "Pooltime Assistant", which shows them: the owner's step in the middle of a request (`state` `pass`, `step_of_theirs` in `rows/needs.rs`; no approved picture has that row), at rest and after `1`; the words that differ; an opened request.
+Three pictures from the built page, which the owner saw: the owner's step in the middle of a request (`state` `pass`, `step_of_theirs` in `rows/needs.rs`; no approved picture has that row), at rest and after `1`; the words that differ; an opened request.
 
     ? Postcode check: fine to go on?   on the test shop since 09:00 · test.shop.example/cart · then: released          the assistant    2h
     ✓ Postcode check   you said fine just now · then: released
@@ -101,7 +97,7 @@ the same). A fresh agent did the same with only the two sets of pictures, and wh
 
 Both are built, and nothing in them is known to be wrong. Fresh agents read both up to the commits named here, and what they found is fixed.
 
-**#809, the assistant's own page**: read up to 9e122b61, which may be merged as it is. Its checks passed on GitHub; they have to pass again if main is taken in once more.
+**#809, the assistant's own page**: read up to 9e122b61, which may be merged as it is.
 
 **#835, the list in four parts**: read up to 445fb9ab, which may be merged as it is; it has #807 as of 5a45d280. Two things of the review at 456e6d10 are fixed in 445fb9ab: a long proposal is read on where they were when the window gets other pieces of it, and a key for a session's row that just went
 doesn't open the session in the next row (`Page.landed`). A request with two sessions can still open its other one. The rest is #862, for later.
