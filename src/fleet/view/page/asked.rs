@@ -53,6 +53,9 @@ pub struct Asks {
     pub cut: bool,
     /// What its session said that belongs to each question. `None`: not read yet.
     belongs: Option<Vec<Belongs>>,
+    /// It was read a while ago: its session may have written something else since, in the same few words that
+    /// the fleet's list has of it.
+    stale: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -155,6 +158,7 @@ impl Asks {
             step: 0,
             here,
             belongs: None,
+            stale: false,
         }
     }
 
@@ -182,6 +186,11 @@ impl Asks {
             cut,
             ..self
         }
+    }
+
+    /// It opens once more: what was read of it is read again.
+    pub fn was_opened(&mut self) {
+        self.stale = self.belongs.is_some();
     }
 
     pub fn with_belongs(self, belongs: Belongs) -> Asks {
@@ -480,6 +489,7 @@ impl Asks {
 pub fn came(e: &anyhow::Error) -> Came {
     match e.downcast_ref::<Lost>() {
         Some(Lost::NotNow) => return Came::Later { maybe: false },
+        Some(Lost::HalfDone) => return Came::Later { maybe: true },
         Some(Lost::Refused(why)) => return Came::Refused(why.clone()),
         Some(gone) => return Came::Over(gone.to_string()),
         None => {}
@@ -538,6 +548,12 @@ impl Lists {
         self.given.insert(key, until);
     }
 
+    /// The answer to what `key` is was not used: should its session still wait for that, it is asked again.
+    fn unused(&mut self, key: Key, now: Instant) {
+        let until = matches!(key, Key::Need(..)).then(|| now + TAKES_IT);
+        self.given.insert(key, until);
+    }
+
     fn is_given(&self, key: &Key) -> bool {
         let until = self.given.get(key);
         until.is_some_and(|until| until.is_none_or(|t| Instant::now() < t))
@@ -576,8 +592,13 @@ impl App {
         all.extend(Self::dialog_of(s).map(|d| Key::Dialog(id(), d.clone())));
         // It may say for a moment longer that it waits for what was just answered.
         if all.is_empty() && self.just_answered(s).is_none() {
+            let key = |need| Key::Need(id(), need);
             all.push(match Need::of(&s.info) {
-                Some(need) => Key::Need(id(), need),
+                // Its flag has the owner's words already: what it writes to them is the next thing.
+                Some(need @ Need::Flag(_)) if self.lists.is_given(&key(need.clone())) => {
+                    key(Need::in_text(&s.info).unwrap_or(need))
+                }
+                Some(need) => key(need),
                 None => Key::Session(id()),
             });
         }
@@ -662,6 +683,9 @@ impl App {
         let known = open.and_then(|k| {
             let s = data::session(self, k.session()?)?;
             match &k {
+                // A plan whose end isn't listed is read first: its yes isn't to come up under a number that
+                // was for something else.
+                Key::Need(_, need) if need::is_cut(s, need) && self.reads(s) => return None,
                 Key::Need(_, need) => return Some((k.clone(), need::listed(s, need)?)),
                 Key::Session(_) => return Some((k.clone(), self.only_there(s)?)),
                 _ => {}
@@ -784,7 +808,7 @@ impl App {
         let s = key.session().and_then(|id| data::session(self, id));
         match key {
             Key::Dialog(_, id) => self.dialog_listed(id),
-            Key::Need(_, need) => s.is_some_and(|s| Need::of(&s.info).as_ref() == Some(need)),
+            Key::Need(_, need) => s.is_some_and(|s| need.stands(&s.info)),
             Key::Session(_) => s.is_some(),
             Key::Asked(_) | Key::Change(_) | Key::Prompt(..) => false,
         }
@@ -924,6 +948,9 @@ impl App {
             // What it is for isn't known well enough.
             let p = self.lists.page.as_mut().expect("it is open");
             p.reading.remove(key);
+            if let Some(own) = asks.written(false).into_iter().next() {
+                p.words.own.insert(key.clone(), written(&own));
+            }
             return p.note("not sent: its session is read again", now);
         };
         self.lists.held.retain(|h| h.key != *key);
@@ -1000,13 +1027,23 @@ impl App {
         }
         let h = self.lists.held.remove(i);
         let text = h.reply.as_ref().map_or(String::new(), |r| r.text.clone());
-        // An answer that surely went nowhere leaves the question to whatever its session asks now.
-        let asks_on = matches!(came, Came::Over(_))
-            && s.tried.is_none()
-            && matches!(h.key, Key::Need(_, Need::Text(_)))
-            && self.still_listed(&h.key);
-        if asks_on {
-            return self.asks_something_else(h, &s.list, now);
+        // An answer that surely went nowhere leaves the question to whatever its session waits for now.
+        let why = match (&h.key, &came) {
+            (Key::Need(_, need), Came::Over(_)) if s.tried.is_none() => Some(match need {
+                Need::Text(_) => {
+                    "Your answer was not sent: its session wrote something else meanwhile. Read it again."
+                        .to_owned()
+                }
+                _ => "Your answer was not sent: its session was at something else just then. Send it again."
+                    .to_owned(),
+            }),
+            (Key::Need(..), Came::Refused(why)) => {
+                Some(format!("Your answer was not taken: {}.", why.trim_end_matches('.')))
+            }
+            _ => None,
+        };
+        if let Some(why) = why.filter(|_| self.still_listed(&h.key)) {
+            return self.asks_again(h, &s.list, why, now);
         }
         if !matches!(came, Came::Refused(_)) {
             self.lists.answered(&h.key, h.asks.as_ref(), now);
@@ -1018,7 +1055,20 @@ impl App {
                 (true, text)
             }
             Came::Over(why) => {
-                self.lists.give(h.key.clone(), h.reply.as_ref(), now);
+                self.lists.unused(h.key.clone(), now);
+                // Their own words are theirs. In the browser they are still on its page.
+                let own = h.asks.as_ref().filter(|_| h.web.is_none());
+                let own = own.map_or(Vec::new(), |a| a.written(false));
+                if !own.is_empty() {
+                    let words = self.words_of(&s.list);
+                    put_back(&mut words.field, &own.join("\n"));
+                    words.failed = Some(format!(
+                        "Your answer was not used: {why}. What you wrote is in the field."
+                    ));
+                    if let Some(p) = self.lists.page.as_mut().filter(|_| open) {
+                        p.moved = Some(now);
+                    }
+                }
                 if !open {
                     let text = format!("Your answer was not used: {why}.");
                     self.set_status(text, true, now);
@@ -1098,6 +1148,11 @@ impl App {
             .ok_or_else(|| Shut::Old(Some(s.machine.clone())))
     }
 
+    /// Whether what `s` wrote can be read right now.
+    fn reads(&self, s: &FleetSession) -> bool {
+        s.offline_since.is_none() && s.info.moving.is_none() && self.peeks(s).is_ok()
+    }
+
     /// Whether the session of `key` takes an answer from here right now.
     fn takes_now(&self, key: &Key) -> bool {
         match key {
@@ -1134,15 +1189,15 @@ impl App {
     pub(in crate::fleet::view) fn need_wanted(&mut self, now: Instant) -> Option<Key> {
         let key = self.lists.page.as_ref()?.open_question()?.clone();
         let its = match &key {
-            // A plan is whole as it is listed.
-            Key::Need(_, need) => !matches!(need, Need::Plan(_)),
+            Key::Need(_, Need::Text(_) | Need::Flag(_)) => true,
+            // Most plans are whole as they are listed.
+            Key::Need(id, need) => data::session(self, id).is_some_and(|s| need::is_cut(s, need)),
             Key::Dialog(..) => !self.dialog_here(&key),
             Key::Session(_) => true,
             _ => false,
         };
         let s = data::session(self, key.session()?).filter(|_| its)?;
-        let there = s.offline_since.is_none() && s.info.moving.is_none();
-        if !there || self.peeks(s).is_err() {
+        if !self.reads(s) {
             return None;
         }
         let p = self.lists.page.as_mut()?;
@@ -1151,7 +1206,10 @@ impl App {
             Some(Reading::Asked) => true,
             Some(Reading::Failed(_, at)) => within(Some(*at), now, AGAIN),
         };
-        if waits || p.asks(&key).is_some_and(|a| a.belongs.is_some()) {
+        if waits
+            || p.asks(&key)
+                .is_some_and(|a| a.belongs.is_some() && !a.stale)
+        {
             return None;
         }
         p.reading.insert(key.clone(), Reading::Asked);
@@ -1187,14 +1245,30 @@ impl App {
         };
         let mut asks = match asks {
             Ok(Some(asks)) => asks,
-            // It is gone.
-            Ok(None) => return,
+            // It isn't listed just now, or is gone.
+            Ok(None) => {
+                let why = "its session isn't there right now".to_owned();
+                p.reading.insert(key.clone(), Reading::Failed(why, now));
+                return;
+            }
             Err(why) => {
                 p.reading.insert(key.clone(), Reading::Failed(why, now));
                 return;
             }
         };
         p.reading.remove(key);
+        if let Some(had) = p.words.asks.get_mut(key).filter(|a| a.stale) {
+            // Read again, it is what it was: nothing moves, and what was begun stays.
+            if had.said == asks.said && had.questions == asks.questions && had.cut == asks.cut {
+                (had.belongs, had.stale) = (asks.belongs, false);
+                return;
+            }
+            // What they wrote there is theirs, whatever it asks now.
+            let own = had.written(false).into_iter().next();
+            if let Some(own) = own.filter(|_| !p.words.own.contains_key(key)) {
+                p.words.own.insert(key.clone(), written(&own));
+            }
+        }
         (asks.here, asks.shut) = (here, shut);
         if let Some(asks) = asks.said.as_ref().and_then(Said::asks) {
             p.titles.insert(key.clone(), need::label(asks));
@@ -1205,33 +1279,73 @@ impl App {
             p.came_up = Some(now);
             if first {
                 self.open_question(key.clone(), now);
+                // That was read just now.
+                let p = self.lists.page.as_mut().expect("it is open");
+                p.words
+                    .asks
+                    .entry(key.clone())
+                    .and_modify(|a| a.stale = false);
             }
         }
         self.page_sync();
     }
 
-    /// The answer `h` went nowhere, as its session wrote something else since, and waits with that: it is
-    /// read again, and what they wrote is still there.
-    fn asks_something_else(&mut self, h: Held, list: &str, now: Instant) {
+    /// The answer `h` went nowhere, as `text` says, and its session still waits: what it wrote is read again,
+    /// and what they wrote is still there.
+    fn asks_again(&mut self, h: Held, list: &str, mut text: String, now: Instant) {
         let (key, asks) = (h.key, h.asks);
         let words = self.words_of(list);
         let own = asks.and_then(|a| a.written(false).into_iter().next());
         if let Some(own) = own {
             put_back(words.own.entry(key.clone()).or_default(), &own);
+            text += " What you wrote is still there.";
         }
         words.asks.remove(&key);
-        let text =
-            "Your answer was not sent: its session wrote something else meanwhile. Read it again.";
-        words.failed = Some(text.into());
+        words.failed = Some(text.clone());
         let open = self.lists.page.as_mut().filter(|p| p.list == list);
         match open {
             Some(p) => {
                 p.reading.remove(&key);
                 p.titles.remove(&key);
             }
-            None => self.set_status(text.to_owned(), true, now),
+            None => self.set_status(text, true, now),
         }
         self.page_sync();
+    }
+
+    /// Questions in text that go by other words in the fleet's list by now: it has only a few of them, and
+    /// says them anew at times. What was begun goes on, and what its session wrote is read again before
+    /// anything is answered there.
+    pub(super) fn needs_renamed(&mut self) {
+        let Some(p) = &self.lists.page else {
+            return;
+        };
+        let rows = p.rows.iter().filter(|r| !p.told.contains_key(&r.key));
+        let all: HashSet<&Key> = rows.map(|r| &r.key).chain(p.words.own.keys()).collect();
+        let now = |k: &Key| {
+            let Key::Need(id, need @ Need::Text(_)) = k else {
+                return None;
+            };
+            let s = data::session(self, id)?;
+            let to = Need::in_text(&s.info).filter(|to| to != need)?;
+            let to = self
+                .asked_of(s)
+                .into_iter()
+                .find(|k| *k == Key::Need(id.clone(), to.clone()))?;
+            let free = |k: &Key| self.held(k).is_none() && !self.lists.is_given(k);
+            let new = !p.rows.iter().any(|r| r.key == to);
+            (new && free(k) && free(&to)).then(|| (k.clone(), to))
+        };
+        let all: Vec<(Key, Key)> = all.into_iter().filter_map(now).collect();
+        for (was, to) in all {
+            let p = self.lists.page.as_mut().expect("it is open");
+            p.goes_by(&was, &to);
+            p.reading.remove(&was);
+            p.titles.remove(&was);
+            if let Some(a) = p.words.asks.get_mut(&to) {
+                a.stale = true;
+            }
+        }
     }
 
     // Permission prompts.

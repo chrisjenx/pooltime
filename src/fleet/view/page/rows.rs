@@ -655,6 +655,9 @@ impl<'a> Builder<'a> {
                 let text = Shut::Offline(s.machine.clone()).says(false);
                 small(self, &text, Style::new().fg(AMBER));
             }
+            Key::Dialog(..) | Key::Need(..) if s.info.moving.is_some() => {
+                small(self, &Shut::Moving.says(false), Style::new().fg(AMBER));
+            }
             // What it asks can't be read either.
             Key::Dialog(..) | Key::Need(..)
                 if self.app.peeks(s).is_err() && !self.app.dialog_here(key) =>
@@ -821,7 +824,8 @@ impl<'a> Builder<'a> {
         detail.truncate(shown);
         let bare = detail.is_empty() && shut.is_some();
         self.detail(detail, &head);
-        self.all_of_it(key, "of it", more);
+        let cut = self.page.asks(key).is_some_and(|a| a.cut);
+        self.all_of_it(key, if cut { "that is here" } else { "of it" }, more);
         if blank && !bare {
             self.gap();
         }

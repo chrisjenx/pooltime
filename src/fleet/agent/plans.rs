@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
+use pooltime_plugin::WholePlan;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader, Take};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -40,6 +41,7 @@ struct Held {
     hook: u64,
     session: String,
     shown: OpenPlan,
+    whole: WholePlan,
     /// Gone once an answer was taken: the first one counts.
     give: Option<oneshot::Sender<Taken>>,
 }
@@ -83,6 +85,15 @@ impl Plans {
                 s.plan = Some(h.shown.clone());
             }
         }
+    }
+
+    /// The plan of `session` that a view can answer, for one that opened it.
+    pub fn whole(&self, session: &str) -> Option<WholePlan> {
+        let held = self.held();
+        let mut its = held
+            .values()
+            .filter(|h| h.session == session && h.give.is_some());
+        its.next().map(|h| h.whole.clone())
     }
 
     /// Whether a hook waits beside a plan of `session`.
@@ -187,6 +198,7 @@ pub(super) async fn beside(
         hook,
         session: session.clone(),
         shown: plan::shown(&id, &text),
+        whole: plan::whole(&id, &text),
         give: Some(give),
     };
     plans.held().insert(id.clone(), held);

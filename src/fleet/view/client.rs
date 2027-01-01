@@ -897,22 +897,26 @@ impl Client {
                 let now = self.peek(&r.session, Some(0)).await;
                 let (_, now) = now.map_err(|_| Lost::NotNow)?;
                 if Last::of(&now).as_ref() != Some(last) {
-                    return Err(match tried {
-                        Some(_) => Lost::MayBeThere,
-                        None => Lost::WentOn,
-                    }
-                    .into());
+                    return Err(Lost::gone(tried).into());
                 }
                 self.reply_as(r, text, tried).await
             }
             Way::Flag { text, since, done } => {
+                // To this flag and no other: held, it can be much later by now.
+                let snap = self.snapshot().await.map_err(|_| Lost::NotNow)?;
+                let its = snap.sessions.iter().find(|s| s.info.is(&r.session));
+                let flag = its.ok_or(Lost::NotNow)?.info.needs_you.as_ref();
+                if flag.filter(|f| !f.ended).map(|f| f.since) != Some(*since) {
+                    return Err(Lost::gone(tried).into());
+                }
                 self.reply_as(r, text, tried).await?;
                 if !done {
                     return Ok(());
                 }
                 // Only now that the session has it. A flag that is gone or newer stays as it is.
                 match self.dismiss_flag(&r.session, Some(*since)).await {
-                    Err(e) if super::page::not_taken(&e).is_none() => Err(e),
+                    // It has the message, whatever this one ended as.
+                    Err(e) if super::page::not_taken(&e).is_none() => Err(Lost::HalfDone.into()),
                     _ => Ok(()),
                 }
             }
@@ -1742,6 +1746,9 @@ pub(super) mod tests {
                 let well = json!({"machine": "m", "result": {"ok": true, "peek": says}});
                 let mut then = then.lock().unwrap();
                 let (status, body) = match what.as_str() {
+                    // The flag that is up there.
+                    "sessions" => (200, json!({"machines": [], "sessions": [{"machine": "m", "session_id": "s",
+                        "needs_you": {"what": "Look at it", "since": says["flag"].as_u64().unwrap_or(7)}}]})),
                     "peek" if says.is_null() => (502, json!({"error": "it can't be read"})),
                     "peek" => (200, well),
                     _ if then.is_empty() => (200, well),
@@ -1831,15 +1838,19 @@ pub(super) mod tests {
         c.answer_session(&reply_by(way(true), ""), None)
             .await
             .unwrap();
-        assert_eq!(whats(&seen), ["reply", "needs-you"]);
-        let gone = seen.lock().unwrap()[1].1.clone();
+        assert_eq!(whats(&seen), ["sessions", "reply", "needs-you"]);
+        let gone = seen.lock().unwrap()[2].1.clone();
         assert_eq!(gone, json!({"dismiss": true, "since": 7}));
 
         let (c, seen) = with_session(json!({}), Vec::new()).await;
         c.answer_session(&reply_by(way(false), ""), None)
             .await
             .unwrap();
-        assert_eq!(whats(&seen), ["reply"], "their own words leave it up");
+        assert_eq!(
+            whats(&seen),
+            ["sessions", "reply"],
+            "their own words leave it up"
+        );
 
         let refuses =
             json!({"machine": "m", "result": {"ok": false, "error": "it is at a prompt"}});
@@ -1860,7 +1871,7 @@ pub(super) mod tests {
             let (c, seen) = with_session(json!({}), vec![(status, body)]).await;
             let e = c.answer_session(&reply_by(way(true), ""), None).await;
             assert_eq!(came(&e.unwrap_err()), want);
-            assert_eq!(whats(&seen), ["reply"]);
+            assert_eq!(whats(&seen), ["sessions", "reply"]);
         }
         // The message is there, and the flag stays up for now: both again, under the same id.
         let well = json!({"machine": "m", "result": {"ok": true}});
@@ -1876,6 +1887,64 @@ pub(super) mod tests {
         c.answer_session(&reply_by(way(true), ""), None)
             .await
             .unwrap();
+    }
+
+    /// Held for a while, the flag it was for can be gone, or another one: then it goes nowhere.
+    #[tokio::test]
+    async fn an_answer_to_a_flag_never_goes_to_another_one() {
+        use super::super::page::{came, Came, Way};
+        for (tried, may) in [(None, false), (Some(Duration::from_secs(9)), true)] {
+            for done in [true, false] {
+                let way = Way::Flag {
+                    text: "Done".into(),
+                    since: 7,
+                    done,
+                };
+                let (c, seen) = with_session(json!({"flag": 8}), Vec::new()).await;
+                let e = c.answer_session(&reply_by(way, ""), tried).await;
+                let Came::Over(why) = came(&e.unwrap_err()) else {
+                    panic!("it is over");
+                };
+                assert_eq!(why.contains("may have had it"), may);
+                assert_eq!(whats(&seen), ["sessions"]);
+            }
+        }
+    }
+
+    /// The server goes away right after the message arrived: nobody may take it back and write another one.
+    #[tokio::test]
+    async fn a_done_that_arrived_is_never_said_not_to_be_there() {
+        use super::super::page::{came, Came, Way};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let serving = tokio::spawn(async move {
+            let well = json!({"machine": "m", "result": {"ok": true}, "machines": [], "sessions": [{"machine": "m",
+                "session_id": "s", "needs_you": {"what": "Look", "since": 7}}]})
+            .to_string();
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut all = vec![0; 8192];
+                let _ = s.read(&mut all).await.unwrap();
+                let head =
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n";
+                let says = format!("{head}content-length: {}\r\n\r\n{well}", well.len());
+                s.write_all(says.as_bytes()).await.unwrap();
+            }
+        });
+        let way = Way::Flag {
+            text: "Done".into(),
+            since: 7,
+            done: true,
+        };
+        let c = at(url, "t".into());
+        let e = c
+            .answer_session(&reply_by(way, ""), None)
+            .await
+            .unwrap_err();
+        let served = tokio::time::timeout(Duration::from_secs(5), serving).await;
+        served.expect("both calls came").unwrap();
+        assert_eq!(came(&e), Came::Later { maybe: true }, "{e:#}");
     }
 
     #[tokio::test]

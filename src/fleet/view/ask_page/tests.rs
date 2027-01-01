@@ -1407,30 +1407,35 @@ async fn an_answer_to_an_older_message_goes_nowhere() {
     assert_ne!(v["state"], "sent");
 }
 
-/// With words beside it the yes to a plan is none, and a plan that is cut takes none.
+/// A plan, of which the fleet's list has only the start where it is `cut`.
+fn in_plan(f: &Fake, cut: bool) -> Of {
+    for key in ["dialog", "dialog_hook"] {
+        f.session(0, key, Value::Null);
+    }
+    f.session(0, "status", json!("waiting"));
+    f.session(0, "waiting_for", json!("permission prompt"));
+    f.session(
+        0,
+        "plan",
+        json!({"id": "p1", "text": "1. Draw it", "cut": cut}),
+    );
+    need_of(f)
+}
+
+/// The yes goes alone: words beside it would make it a no, which the owner didn't pick.
 #[tokio::test]
 async fn a_plan_is_approved_only_by_its_yes() {
-    let plan = |f: &Fake, cut: bool| {
-        for key in ["dialog", "dialog_hook"] {
-            f.session(0, key, Value::Null);
-        }
-        f.session(0, "status", json!("waiting"));
-        f.session(0, "waiting_for", json!("permission prompt"));
-        f.session(
-            0,
-            "plan",
-            json!({"id": "p1", "text": "1. Draw it", "cut": cut}),
-        );
-        need_of(f)
-    };
     for (given, yes) in [
         (json!({"picked": [1]}), true),
-        (json!({"picked": [1], "words": "go"}), false),
         (json!({"words": "yes"}), false),
     ] {
         let f = Fake::new();
-        let t = Tab::of(&f, plan(&f, false)).await;
-        assert_eq!(t.now().await["ask"]["wrote"], "1. Draw it");
+        let t = Tab::of(&f, in_plan(&f, false)).await;
+        let ask = t.now().await["ask"].clone();
+        assert_eq!(
+            (&ask["wrote"], &ask["questions"][0]["alone"]),
+            (&json!("1. Draw it"), &json!(true))
+        );
         t.answer(given.clone()).await;
         let (_, sent) = f.sent().remove(0);
         assert_eq!(sent["dialog"], "p1");
@@ -1438,6 +1443,31 @@ async fn a_plan_is_approved_only_by_its_yes() {
         assert_eq!(crate::fleet::plan::approves(text), yes, "{given}: {text}");
     }
     let f = Fake::new();
-    let t = Tab::of(&f, plan(&f, true)).await;
+    let t = Tab::of(&f, in_plan(&f, false)).await;
+    let (_, v) = t
+        .answer(json!({"picked": [1], "words": "and test it on a phone"}))
+        .await;
+    assert!(f.sent().is_empty(), "{v}");
+    assert!(v.to_string().contains("goes alone"), "{v}");
+}
+
+#[tokio::test]
+async fn a_long_plan_is_read_whole_before_its_yes() {
+    // An older machine has no more of it than the list.
+    let f = Fake::new();
+    *f.wrote.lock().unwrap() = json!({"last": {"id": "m1", "text": "I planned it."}});
+    let t = Tab::of(&f, in_plan(&f, true)).await;
     assert_eq!(t.now().await["state"], "terminal");
+    // Nor does another plan's text count.
+    for (id, state) in [("p0", "terminal"), ("p1", "open")] {
+        let f = Fake::new();
+        *f.wrote.lock().unwrap() = json!({"plan": {"id": id, "text": "1. Draw it\n2. Build it"}});
+        let t = Tab::of(&f, in_plan(&f, true)).await;
+        let now = t.now().await;
+        assert_eq!(now["state"], state, "{now}");
+        assert_eq!(
+            now["ask"]["wrote"] == "1. Draw it\n2. Build it",
+            state == "open"
+        );
+    }
 }

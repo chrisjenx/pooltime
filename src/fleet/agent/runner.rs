@@ -4868,6 +4868,9 @@ async fn handle(
             });
             futures_util::future::join_all(each).await;
             profiles.dialogs().fill(&mut peek.question);
+            if *shown {
+                peek.plan = profiles.dialogs().plans.whole(session_id);
+            }
             peek.machine = cfg.machine.clone();
             Ok(CommandResult {
                 ok: true,
@@ -6654,7 +6657,12 @@ esac
                     shown,
                 };
                 let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
-                let got = r.peek.unwrap().shown;
+                let peek = r.peek.unwrap();
+                // With its last message goes what opens of that.
+                let last: Vec<_> = peek.last.iter().flat_map(|l| &l.shown).collect();
+                assert_eq!(last.len(), usize::from(shown), "{last:?}");
+                assert!(last.iter().all(|s| s.target.ends_with("/cart.png")));
+                let got = peek.shown;
                 if !shown {
                     assert_eq!(got, []);
                     continue;

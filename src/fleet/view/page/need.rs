@@ -48,6 +48,14 @@ impl Need {
         if let Some(f) = i.needs_you.as_ref().filter(|f| !f.ended) {
             return Some(Need::Flag(f.since));
         }
+        Need::in_text(i)
+    }
+
+    /// What `i` asks in its text, also beside its flag.
+    pub fn in_text(i: &SessionInfo) -> Option<Need> {
+        if allow::at_a_prompt(i) {
+            return None;
+        }
         let dialog = i.dialog.is_some() || i.dialog_hook.is_some() || i.dialogs || i.dialog_ended;
         // At a dialog that isn't known yet it waits too.
         let waiting = i.status == Some(SessionStatus::Waiting);
@@ -58,9 +66,18 @@ impl Need {
         let hash = sha2::Sha256::digest(words.unwrap_or_default().as_bytes());
         Some(Need::Text(hex::encode(&hash[..16])))
     }
+
+    /// Whether `i` still waits for it.
+    pub fn stands(&self, i: &SessionInfo) -> bool {
+        match self {
+            Need::Text(_) => Need::in_text(i).as_ref() == Some(self),
+            _ => Need::of(i).as_ref() == Some(self),
+        }
+    }
 }
 
-/// The last thing in a session, as it was read: its last message, and when its owner last wrote there.
+/// The last thing in a session, as it was read: its last message, and when its owner, or their assistant, last
+/// wrote there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Last {
     pub id: String,
@@ -73,7 +90,7 @@ impl Last {
         let last = peek.last.as_ref().filter(|l| !l.id.is_empty())?;
         peek.question.is_none().then(|| Last {
             id: last.id.clone(),
-            owner: peek.last_user_at.max(peek.answered_at),
+            owner: peek.last_user_at.max(peek.answered_at).max(peek.asked_at),
         })
     }
 }
@@ -107,7 +124,19 @@ pub enum Lost {
     MayBeThere,
     /// Nothing was sent, as the session couldn't be read now.
     NotNow,
+    /// Its session has it, and what goes with that isn't done.
+    HalfDone,
     Refused(String),
+}
+
+impl Lost {
+    /// What it waited for is gone, before this try of an answer that was `tried` so long ago.
+    pub fn gone(tried: Option<std::time::Duration>) -> Lost {
+        match tried {
+            Some(_) => Lost::MayBeThere,
+            None => Lost::WentOn,
+        }
+    }
 }
 
 impl std::fmt::Display for Lost {
@@ -116,6 +145,7 @@ impl std::fmt::Display for Lost {
             Lost::WentOn => "its session went on meanwhile",
             Lost::MayBeThere => "its session went on, and may have had it: look there",
             Lost::NotNow => "its session can't be read now",
+            Lost::HalfDone => "its session has it, and the flag is still up",
             Lost::Refused(why) => why,
         })
     }
@@ -128,6 +158,8 @@ impl std::error::Error for Lost {}
 pub enum Shut {
     /// Its machine is offline.
     Offline(String),
+    /// It is being moved to another machine.
+    Moving,
     /// pooltime on this machine is too old, or (`None`) the fleet server's.
     Old(Option<String>),
     /// It has more to it than can be shown, or its choices can't be told apart.
@@ -147,6 +179,10 @@ impl Shut {
                     "{} is offline. You can answer here once it is back.",
                     plain(m)
                 )
+            }
+            Shut::Moving => {
+                return "Its session is moving to another machine. You can answer here once it is there."
+                    .into()
             }
             Shut::Old(Some(m)) => {
                 format!("pooltime on {} is too old to take it from here", plain(m))
@@ -188,6 +224,9 @@ pub fn shut(snap: &Snapshot, s: &FleetSession) -> Option<Shut> {
     if s.offline_since.is_some() {
         return Some(Shut::Offline(s.machine.clone()));
     }
+    if s.info.moving.is_some() {
+        return Some(Shut::Moving);
+    }
     let once = (server_capability::REPLY_ONCE, capability::REPLY_ONCE);
     able(snap, s, once.0, Some(once.1)).err()
 }
@@ -225,6 +264,9 @@ pub fn prompt_shut(snap: &Snapshot, s: &FleetSession) -> Shut {
 pub fn dialog_shut(snap: &Snapshot, s: &FleetSession) -> Shut {
     if s.offline_since.is_some() {
         return Shut::Offline(s.machine.clone());
+    }
+    if s.info.moving.is_some() {
+        return Shut::Moving;
     }
     let both = (server_capability::REPLY_AS_SHOWN, capability::SHOWN_ANSWERS);
     able(snap, s, both.0, Some(both.1))
@@ -300,7 +342,11 @@ impl Said {
                 }
             }
             Need::Flag(since) => Way::Flag {
-                text: about_it(self.asks.as_deref(), "To what you need me for:", says),
+                text: about_it(
+                    self.asks.as_deref().map(quotable).as_deref(),
+                    "To what you need me for:",
+                    says,
+                ),
                 since: *since,
                 done: words.is_none(),
             },
@@ -321,6 +367,26 @@ fn about_it(what: Option<&str>, else_: &str, says: &str) -> String {
     match what.map(str::trim).filter(|l| said_once(l, l)) {
         Some(line) => message(line, says),
         None => format!("{else_}\n\n{says}"),
+    }
+}
+
+/// So much of what a flag says as an answer to it can quote, so that it is never read as one to another.
+fn quotable(what: &str) -> String {
+    const LONG: usize = 200;
+    let plain = |c: char| match c {
+        '"' | '@' | '<' | '>' | '`' => None,
+        c if c.is_control() || c.is_whitespace() => Some(' '),
+        c if c.is_alphanumeric() || c.is_ascii_punctuation() && c != '\'' => Some(c),
+        _ => None,
+    };
+    let all: String = what.chars().filter_map(plain).collect();
+    let words = all.split_whitespace().collect::<Vec<_>>().join(" ");
+    match words.chars().count() > LONG {
+        true => format!(
+            "{}…",
+            words.chars().take(LONG).collect::<String>().trim_end()
+        ),
+        false => words,
     }
 }
 
@@ -368,10 +434,26 @@ pub fn listed(s: &FleetSession, need: &Need) -> Option<Asks> {
     }
 }
 
+/// Whether all of a plan is to be read from its machine first: the fleet's list has only its start.
+pub fn is_cut(s: &FleetSession, need: &Need) -> bool {
+    matches!(need, Need::Plan(_)) && s.info.plan.as_ref().is_some_and(|p| p.cut)
+}
+
+/// The plan `need` as its machine showed it: one that is whole there can have its yes.
+fn plan(s: &FleetSession, need: &Need, peek: &Peek) -> Option<Asks> {
+    let mut s = s.clone();
+    let its = s.info.plan.as_mut()?;
+    if let Some(all) = peek.plan.as_ref().filter(|p| p.id == its.id && its.cut) {
+        (its.text, its.cut) = (all.text.clone(), all.cut);
+    }
+    Some(listed(&s, need)?.with_belongs(Belongs::default()))
+}
+
 /// What `need` of `s` is for its owner, with what its machine showed of it where it was asked.
 pub fn asks(snap: &Snapshot, s: &FleetSession, need: &Need, peek: Option<&Peek>) -> Option<Asks> {
     let mut asks = match (need, peek) {
         (Need::Text(_), peek) => read(snap, s, need, peek?),
+        (Need::Plan(_), Some(peek)) => plan(s, need, peek)?,
         (_, Some(peek)) => listed(s, need)?.with_belongs(beside(peek)),
         (_, None) => listed(s, need)?,
     };

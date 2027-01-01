@@ -8,7 +8,7 @@ use super::shots::{html, less};
 use super::*;
 use crate::fleet::after::After;
 use crate::fleet::plan;
-use crate::fleet::proto::{FlagSource, NeedsYou, OpenPlan};
+use crate::fleet::proto::{FlagSource, MoveStep, Moving, NeedsYou, OpenPlan};
 
 const SALE: &str = "s-sale";
 /// What a session wrote: so much of it that only its end stands there at first.
@@ -523,6 +523,10 @@ fn at_plan(cut: bool) -> Page_ {
     at_a_plan(&mut f, "images");
     of(&mut f, "images").info.plan.as_mut().unwrap().cut = cut;
     let mut p = page(f, (80, 30));
+    if cut {
+        // Its machine has no more of it than that, as an older one.
+        p.wrote(Peek::default());
+    }
     assert_eq!(p.app.need_wanted(p.now), None, "it is all there");
     p
 }
@@ -575,6 +579,7 @@ fn words_under_the_no_never_approve_a_plan() {
 fn a_plan_that_is_cut_gets_no_yes() {
     let mut p = at_plan(true);
     p.hasnt("Yes, do it like this");
+    p.has("Show all that is here, 12 more lines");
     p.has("Only its start is here, so you can say yes only in the session: → opens it.");
     p.has("   1 ✎ No, this should be different");
     p.key(KeyCode::Char('1'));
@@ -742,6 +747,191 @@ fn a_dialog_without_its_hook_is_shown() {
     });
     p.has("   A  One\n   B  Two\n");
     p.has("You can answer only in the session: nothing takes it from here right now.");
+}
+
+/// An answer that wasn't used: the flag is still up, and is there again, with what they wrote.
+#[test]
+fn a_flag_whose_answer_was_not_used_is_asked_again() {
+    for words in [None, Some("my phone is broken")] {
+        let (mut p, f, key) = at_flag();
+        match words {
+            None => p.key(KeyCode::Char('1')),
+            Some(w) => {
+                p.key(KeyCode::Char('2'));
+                p.write(w);
+                Action::None
+            }
+        };
+        p.key(KeyCode::Enter);
+        let s = p.sent();
+        p.app.answer_sent(&s, Err(refused(409, "moved_on")), p.now);
+        p.has("Your answer was not sent: its session was at something else just then.");
+        p.app.set_snapshot(f);
+        assert!(p.app.waits(&key));
+        p.app.open_question(key, p.now);
+        p.has("1 Done");
+        if let Some(w) = words {
+            p.has(&format!("2 ✎ {w}"));
+        }
+    }
+}
+
+/// A refusal is of that moment: an hour later the same flag can be answered.
+#[test]
+fn a_refused_answer_closes_nothing_for_good() {
+    let (mut p, f, key) = at_flag();
+    p.key(KeyCode::Char('2'));
+    p.write("later");
+    p.key(KeyCode::Enter);
+    let s = p.sent();
+    p.app.answer_sent(
+        &s,
+        Err(Lost::Refused("it is at a prompt".into()).into()),
+        p.now,
+    );
+    p.has("Your answer was not taken: it is at a prompt. What you wrote is still there.");
+    p.app.set_snapshot(f);
+    p.app.open_question(key, p.now);
+    p.has("1 Done");
+    p.has("2 ✎ later");
+}
+
+/// What they typed is theirs, also when what it was for is gone.
+#[test]
+fn own_words_to_what_is_gone_are_in_the_field() {
+    let (mut p, mut f, _) = at_flag();
+    p.key(KeyCode::Char('2'));
+    p.write("my phone is broken");
+    p.key(KeyCode::Enter);
+    let s = p.sent();
+    of(&mut f, "cart").info.needs_you = None;
+    p.app.set_snapshot(f);
+    p.app.answer_sent(&s, Err(Lost::WentOn.into()), p.now);
+    p.has("Your answer was not used: its session went on meanwhile.");
+    let failed = p.page().words.failed.clone().unwrap();
+    assert!(
+        failed.ends_with("What you wrote is in the field."),
+        "{failed}"
+    );
+    assert_eq!(p.page().words.field.text, "my phone is broken");
+}
+
+/// It writes back to what they said, with its flag still up.
+#[test]
+fn what_it_asks_after_their_words_is_there_beside_its_flag() {
+    let (mut p, mut f, key) = at_flag();
+    p.key(KeyCode::Char('2'));
+    p.write("my phone is broken");
+    p.key(KeyCode::Enter);
+    let s = p.sent();
+    p.app.answer_sent(&s, Ok(0), p.now);
+    p.app.lists.just.clear();
+    in_text(&mut f, "cart");
+    p.app.set_snapshot(f);
+    assert!(!p.app.waits(&key));
+    p.has("1 to answer");
+    p.has("? answer the question about the pictures");
+}
+
+/// The few words that the fleet's list has of a question change, and it is the same one: nothing is lost.
+#[test]
+fn a_question_that_is_listed_in_other_words_goes_on() {
+    let (mut p, mut f, _) = asked();
+    p.key(KeyCode::Char('4'));
+    p.write("the blue ");
+    of(&mut f, "sale").info.needs = Some("pick a banner".into());
+    p.app.set_snapshot(f.clone());
+    p.write("one");
+    p.has("4 ✎ the blue one");
+    p.hasnt("That question is over");
+    let key = p.wrote(banners());
+    assert!(matches!(&key, Key::Need(_, n) if *n == Need::of(&of(&mut f, "sale").info).unwrap()));
+    p.has("? Which of the three banners goes on the start page?");
+    p.key(KeyCode::Enter);
+    assert_eq!(p.sent().key, key);
+    // Another question under other words: it is read before anything is answered, and nothing goes by itself.
+    let (mut p, mut f, _) = asked();
+    p.key(KeyCode::Char('4'));
+    p.write("the blue one");
+    of(&mut f, "sale").info.needs = Some("pick a price".into());
+    p.app.set_snapshot(f);
+    p.wrote(said("m2", "And which price?\n\n- 10 €\n- 12 €", &[]));
+    p.has("? And which price?");
+    p.has("3 ✎ the blue one");
+    assert!(p.app.lists.held.is_empty());
+}
+
+/// Another question in the same few words: what was read once doesn't stay.
+#[test]
+fn what_it_wrote_is_read_again_when_it_opens_again() {
+    let (mut p, _, key) = asked();
+    assert_eq!(p.app.need_wanted(p.now), None);
+    p.quick(KeyCode::Esc);
+    p.app.open_question(key.clone(), p.now);
+    p.has("1 The red one");
+    p.wrote(said("m2", "And which price?\n\n- 10 €\n- 12 €", &[]));
+    p.has("? And which price?");
+    p.hasnt("The red one");
+    assert_eq!(p.app.need_wanted(p.now), None, "once is enough");
+}
+
+/// A session can be missing from the list for a moment.
+#[test]
+fn a_session_that_comes_back_is_read() {
+    let mut f = full();
+    in_text(&mut f, "sale");
+    let mut p = page(f.clone(), (80, 30));
+    let key = p.app.need_wanted(p.now).expect("it is read");
+    let mut none = f.clone();
+    none.sessions.retain(|s| s.info.session_id != SALE);
+    p.app.set_snapshot(none);
+    p.app.need_read(&key, Ok(banners()), p.now);
+    p.app.set_snapshot(f);
+    p.now += AGAIN;
+    p.app.open_question(key, p.now);
+    p.wrote(banners());
+    p.has("1 The red one");
+}
+
+#[test]
+fn a_session_that_moves_says_so() {
+    let mut f = full();
+    in_text(&mut f, "sale");
+    of(&mut f, "sale").info.moving = Some(Moving {
+        move_id: "m1".into(),
+        to: "mini-2".into(),
+        from: "mini-1".into(),
+        step: MoveStep::Packing,
+        detail: None,
+        error: None,
+        started_at: "2027-01-01T00:00:00Z".into(),
+    });
+    let mut p = page(f, (100, 30));
+    p.has("Its session is moving to another machine. You can answer here once it is there.");
+    p.hasnt("reading what it wrote");
+}
+
+/// The fleet's list has the start of a long plan: the rest is read, and only then is there a yes.
+#[test]
+fn a_long_plan_is_read_whole_before_its_yes() {
+    let mut f = full();
+    at_a_plan(&mut f, "images");
+    let plan = of(&mut f, "images").info.plan.as_mut().unwrap();
+    (plan.text, plan.cut) = ("1. Make each product picture in three sizes".into(), true);
+    let mut p = page(f, (80, 30));
+    p.has("reading what it wrote…");
+    p.hasnt("✎");
+    p.wrote(Peek {
+        plan: Some(pooltime_plugin::WholePlan {
+            id: "p1".into(),
+            text: PLAN.into(),
+            cut: false,
+        }),
+        ..Peek::default()
+    });
+    p.has("Show all of it, 12 more lines");
+    p.has("1 Yes, do it like this");
+    p.hasnt("Only its start is here");
 }
 
 /// `DRAWN=<folder> cargo test --lib page::tests::whole -- --ignored` writes the screens.

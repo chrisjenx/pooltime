@@ -14,15 +14,33 @@ const MOST: usize = 9;
 /// The longest choice, in characters.
 const LONG: usize = 300;
 
-/// A question that plainly wants one of several things. "Shall I do these?" with a list after it wants a yes,
-/// and "What do you think?" wants words: a wrong choice would send an answer that the owner didn't mean.
+/// A question that plainly wants one of several things, by how it begins. "Shall I do these?" with a list after
+/// it wants a yes, whatever words it has in it, and "What do you think?" wants words: a wrong choice would send
+/// an answer that the owner didn't mean.
 static CHOOSES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:which|pick|choose|prefer|either|options?)\b").expect("it is tested")
+    let first = r"^(?:(?:so|and|but|now|then|ok|okay)\b[,:]?\s+)?";
+    let what = r"(?:which\b|what (?:would|do) you (?:prefer|choose|pick)\b)";
+    // "For the start page, which banner should I take?"
+    let later = r"[,:]\s+which(?:\s+\w+){0,3}?\s+(?:do|should|would|shall)\s+(?:you|i|we)\b";
+    Regex::new(&format!("(?i){first}{what}|{later}")).expect("it is tested")
 });
-/// One that means the list before it: "Which release should it be in?" below what was done doesn't.
+/// One that begins like this wants a yes or a no.
+static YES_OR_NO: LazyLock<Regex> = LazyLock::new(|| {
+    let all = "shall|should|do|does|did|is|are|am|was|were|can|could|may|might|must|will|would|has|have|had|want|ok|okay";
+    Regex::new(&format!(
+        r"(?i)^(?:(?:so|and|but|now|then)\b[,:]?\s+)?(?:{all})\b"
+    ))
+    .expect("it is tested")
+});
+/// One that means the list before it, and nothing else: "Which release should it be in?" or "Which should I do
+/// next?" below what was done doesn't.
 static OF_THEM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bwhich (?:ones?|of|do|does|would|should|is)\b|\bof (?:these|those|them)\b")
-        .expect("it is tested")
+    let you = r"which (?:ones? )?(?:do|would) you (?:want|prefer|like)(?: (?:best|better|more|most))?\W*$";
+    let them = r"which (?:ones? )?of (?:these|those|them|the (?:two|three|four|five|six|\d))\b";
+    Regex::new(&format!(
+        r"(?i)^(?:(?:so|and|now|then)\b[,:]?\s+)?(?:{you}|{them})"
+    ))
+    .expect("it is tested")
 });
 
 /// A message, read for what it asks.
@@ -58,8 +76,12 @@ impl Wrote {
                 ..Wrote::default()
             };
         };
-        let (choices, its) = match CHOOSES.is_match(asked) {
-            true => listed(&lines, at, OF_THEM.is_match(asked)),
+        let says = bare(asked);
+        // What stands behind it in its line may be about the list, or say how to choose.
+        let ends = bare(lines[at]).ends_with(says);
+        let chooses = ends && CHOOSES.is_match(says) && !YES_OR_NO.is_match(says);
+        let (choices, its) = match chooses {
+            true => listed(&lines, at, OF_THEM.is_match(says)),
             false => (Vec::new(), at..at),
         };
         let alone = bare(lines[at]) == bare(asked);
@@ -111,15 +133,29 @@ fn listed(lines: &[&str], at: usize, before: bool) -> (Vec<String>, std::ops::Ra
                 i += 1;
                 continue;
             }
-            // Goes on with the item above it, right below that.
-            None if lines[i].starts_with([' ', '\t']) && to == i => {
+            // Goes on with the item above it, right below that, and not after an empty line: that is more
+            // than a short answer.
+            None if lines[i].starts_with([' ', '\t']) => {
+                if to != i {
+                    return none;
+                }
                 let last = all.last_mut().expect("the first line is an item");
                 *last = format!("{last} {}", lines[i].trim());
             }
+            // Right below it may still be the same item.
+            None if to == i => return none,
             None => break,
         }
         i += 1;
         to = i;
+    }
+    // Another list may have more of them.
+    let others = match first > at {
+        true => &lines[to..],
+        false => &lines[..first],
+    };
+    if others.iter().any(|l| item(l).is_some()) {
+        return none;
     }
     let short = |c: &String| c.chars().count() <= LONG && sayable(c);
     let apart = all.iter().collect::<std::collections::HashSet<_>>().len() == all.len();
@@ -175,6 +211,29 @@ mod tests {
         assert_eq!(w.rest, "Done.");
     }
 
+    #[test]
+    fn a_question_that_chooses_is_known_by_how_it_begins() {
+        for asks in [
+            "Which one do you want?",
+            "**Which layout should the cart have?**",
+            "So, which of them goes first?",
+            "For the start page, which banner should I take?",
+            "What would you prefer?",
+        ] {
+            let w = of(&format!("All are drawn.\n\n{asks}\n\n- red\n- blue"));
+            assert_eq!(w.choices, ["red", "blue"], "{asks}");
+        }
+        for asks in [
+            "Which do you want?",
+            "Which one would you prefer?",
+            "Which of these goes first?",
+            "Which of the two do you like best?",
+        ] {
+            let w = of(&format!("Both are drawn:\n\n- red\n- blue\n\n{asks}"));
+            assert_eq!(w.choices, ["red", "blue"], "{asks}");
+        }
+    }
+
     /// In doubt the list stays in the text, and the owner answers in their own words.
     #[test]
     fn what_is_no_list_of_answers_stays_as_it_is() {
@@ -193,12 +252,28 @@ mod tests {
             "Which one do you want?\n\n- the cart\n- the cart",
             // Lists in lists.
             "Which one do you want?\n\n- the cart\n  - with mail\n- the mail",
+            // A yes or no again, with a word in it that chooses elsewhere.
+            "Shall I remove these options?\n\n- dark mode\n- beta sign-in",
+            "Shall I merge the fixes, which are all green?\n\n- the cart\n- the mail",
+            "Should I pick these up next?\n\n- the cart\n- the mail",
+            "Do you prefer that I do these today?\n\n- the cart\n- the mail",
+            "Is it clear which one is which?\n\n- the cart\n- the mail",
+            // What is done already, or is said to be something else.
+            "I changed:\n\n- the cart\n- the mail\n\nWhich should I do next?",
+            "I changed:\n\n- the cart\n- the mail\n\nWhich one do you want next?",
+            "Which release should it go in? These are done:\n\n- the cart\n- the mail",
+            "Which one do you want? (pick two)\n\n- the cart\n- the mail",
+            // A list with more to it than its first lines.
+            "Which one do you want?\n\n1. Red\n2. Green\n\n   as last year\n3. Photo",
+            "Which one do you want?\n\n- Red\n- Green, which\nis calm\n- Photo",
+            "Which one do you want?\n\n- Red\n- Green\n\nOr one of the new ones:\n\n- Photo\n- Film",
+            "The old ones:\n\n- Red\n- Green\n\nThe new ones:\n\n- Photo\n- Film\n\nWhich do you want?",
             // What Claude Code would read more in.
             "Which one do you want?\n\n- see @README.md\n- the mail",
         ] {
             let w = of(text);
             assert_eq!(w.choices, [""; 0], "{text}");
-            assert!(w.rest.contains("- "), "{text}");
+            assert!(w.rest.contains("- ") || w.rest.contains("2. Green"), "{text}");
         }
         let many: String = (0..10).map(|n| format!("\n- way {n}")).collect();
         assert!(of(&format!("Which one do you want?\n{many}"))

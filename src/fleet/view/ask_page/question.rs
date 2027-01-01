@@ -102,6 +102,9 @@ pub struct One {
     pub pick: Option<usize>,
     pub why: String,
     pub options: Vec<Choice>,
+    /// A choice goes alone: words beside the yes to a plan would make it none.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub alone: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -479,11 +482,11 @@ async fn need_question(
     let Some(s) = session(snap, id) else {
         return over("Its session is gone.");
     };
-    if page::Need::of(&s.info).as_ref() != Some(need) {
+    if !need.stands(&s.info) {
         return over("It was answered in its session, or isn't needed any more.");
     }
     let peek = match need {
-        page::Need::Plan(_) => None,
+        page::Need::Plan(_) if !page::is_cut(s, need) => None,
         _ => Some(client.peek_shown(&s.info.session_id).await?),
     };
     let Some(asks) = page::need_asks(snap, s, need, peek.as_ref()) else {
@@ -514,6 +517,7 @@ async fn need_question(
                 text: String::new(),
             })
             .collect(),
+        alone: matches!(need, page::Need::Plan(_)),
         ..One::default()
     }];
     let cut = asks.cut.then(|| CUT.to_owned());
@@ -617,6 +621,7 @@ async fn dialog_question(
                 pick,
                 why: visible(its.and_then(|x| x.why.as_deref()).unwrap_or_default()),
                 options: q.options.iter().map(option).collect(),
+                alone: false,
             }
         })
         .collect();
@@ -1031,16 +1036,14 @@ impl Loaded {
             }
             To::Need { asks, guarded } => {
                 let (key, g) = (self.key()?.1, &given[0]);
-                let labels: Vec<String> = match asks.need()? {
-                    // Beside words the yes to a plan is none.
-                    page::Need::Plan(_) => Vec::new(),
-                    _ => asks
-                        .question()
-                        .options
-                        .into_iter()
-                        .map(|o| o.label)
-                        .collect(),
-                };
+                let labels: Vec<String> = (asks.question().options.into_iter())
+                    .map(|o| o.label)
+                    .collect();
+                // The yes to a plan goes alone, and is never made a no.
+                if matches!(asks.need()?, page::Need::Plan(_)) && !g.picked.is_empty() && !plain(g)
+                {
+                    return None;
+                }
                 let mut asks = (**asks).clone();
                 let questions = asks.questions().to_vec();
                 let own = || as_words(&labels, g, &tags[0]);
@@ -1102,7 +1105,13 @@ impl Loaded {
             }
             To::Dialog { .. } | To::Need { .. } => {
                 let reply = answer.and_then(|a| a.reply);
-                let reply = reply.ok_or_else(not_here)?;
+                let alone = self.ask.questions.iter().any(|q| q.alone);
+                let reply = reply.ok_or_else(|| match alone {
+                    true => Came::Refused(
+                        "the yes to a plan goes alone, without words or pictures".into(),
+                    ),
+                    false => not_here(),
+                })?;
                 let got = client.answer_session(&reply, tried).await;
                 got.map(|()| 0).map_err(|e| page::came(&e))
             }

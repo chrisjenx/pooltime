@@ -45,7 +45,7 @@ pub use asked::{tried_again, Asks, Reply};
 pub(super) use chat::Chat;
 pub use data::{heads, Head, NotRead, Read, Waits};
 pub(super) use draw::{layout, paint, Layout};
-pub(super) use need::{asks as need_asks, guards, label, Last, Lost, Need, Shut, Way};
+pub(super) use need::{asks as need_asks, guards, is_cut, label, Last, Lost, Need, Shut, Way};
 pub(super) use pictures::{kind as picture_kind, open as open_pictures};
 pub use press::Ask as PressAsk;
 pub use setup::Ask as SetupAsk;
@@ -1081,6 +1081,7 @@ impl App {
     /// The fleet or the list changed: questions that are new get a row, below the others.
     pub(super) fn page_sync(&mut self) {
         self.dialogs_renamed();
+        self.needs_renamed();
         let Some(p) = &self.lists.page else {
             return;
         };
@@ -1300,6 +1301,10 @@ impl App {
             p.scripts.was_opened(*n);
         }
         p.unfolded.remove(&Fold::Wrote);
+        // What its session wrote may be another thing by now.
+        if let (Key::Need(..), Some(a)) = (&key, p.words.asks.get_mut(&key)) {
+            a.was_opened();
+        }
         p.at = first;
         p.open = Some(Open::Question(key));
         p.came_up = Some(now);

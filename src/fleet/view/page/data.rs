@@ -376,7 +376,10 @@ fn wants(app: &App, read: &Read, s: &FleetSession, key: &Key) -> String {
         0 => plain(&a.text),
         n => format!("{} (and {n} more)", plain(&a.text)),
     });
-    let flag = s.info.needs_you.as_ref().map(|f| plain(&f.what));
+    // What it asks in its text beside its flag is another thing.
+    let text = matches!(key, Key::Need(_, super::need::Need::Text(_)));
+    let flag = s.info.needs_you.as_ref().filter(|_| !text);
+    let flag = flag.map(|f| plain(&f.what));
     let board = (s.info.board.as_ref()).filter(|b| b.live && b.waiting > 0);
     let board = board.filter(|_| read.whole.waits_at(s) == Some(false));
     let board = board.and_then(|b| b.asks.as_deref()).map(plain);
