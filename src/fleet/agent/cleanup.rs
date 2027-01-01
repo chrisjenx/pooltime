@@ -3884,7 +3884,7 @@ mod tests {
     #[test]
     fn a_worktree_with_work_of_its_own_always_stays() {
         type Do = fn(&Path);
-        let cases: [(&'static str, Do, &str); 12] = [
+        let cases: [(&'static str, Do, &str); 15] = [
             (
                 "edited",
                 |p| std::fs::write(p.join("base"), "x").unwrap(),
@@ -3901,6 +3901,25 @@ mod tests {
             (
                 "untracked",
                 |p| std::fs::write(p.join("n.txt"), "x").unwrap(),
+                "uncommitted changes",
+            ),
+            // git puts these names in quotes.
+            (
+                "untracked-space",
+                |p| std::fs::write(p.join("my notes.txt"), "x").unwrap(),
+                "uncommitted changes",
+            ),
+            (
+                "untracked-folder-space",
+                |p| {
+                    std::fs::create_dir(p.join("my work")).unwrap();
+                    std::fs::write(p.join("my work/n.txt"), "x").unwrap();
+                },
+                "uncommitted changes",
+            ),
+            (
+                "untracked-letters",
+                |p| std::fs::write(p.join("n\tö.txt"), "x").unwrap(),
                 "uncommitted changes",
             ),
             (
@@ -4021,6 +4040,25 @@ mod tests {
         assert_eq!(pass.decisions.len(), evs.len());
         assert!(pass.removed.is_empty(), "{:?}", pass.removed);
         assert!(f.wt.values().all(|p| p.is_dir()));
+    }
+
+    /// A space in an ignored file's name keeps no worktree. Commits that are on no remote stay in the
+    /// repository all the same: under a ref of their own, and on their branch.
+    #[test]
+    fn commits_on_no_remote_outlive_a_worktree_with_a_space_in_an_ignored_name() {
+        let f = unlisted(&["w"]);
+        std::fs::write(f.repo.join(".git/info/exclude"), "*.png\n").unwrap();
+        let wt = &f.wt["w"];
+        commit(wt, "only-here");
+        std::fs::write(wt.join("home screen.png"), "x").unwrap();
+        let sha = head(wt);
+        age(wt, 31 * DAY);
+        let pass = unlisted_pass(&f, &CleanupConfig::default(), &Has(&[]));
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert!(!wt.exists(), "{:?}", by_name(&f, &pass, "w").keep);
+        for r in ["refs/pooltime/kept/w", "refs/heads/w"] {
+            assert_eq!(git_says(&f.repo, &["rev-parse", r]).trim(), sha, "{r}");
+        }
     }
 
     /// What tools make again, and copies of the main checkout's setup files, go with a worktree.
