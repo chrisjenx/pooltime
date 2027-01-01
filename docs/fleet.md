@@ -7,7 +7,7 @@ one terminal, the way `claude agents` shows one machine's sessions.
 
 ## What it is
 
-Fleet mode adds four commands. Each is opt-in; nothing fleet-related runs, listens or writes files
+Fleet mode adds these commands. Each is opt-in; nothing fleet-related runs, listens or writes files
 until you run one of them.
 
 | Command | Runs on | Does |
@@ -16,6 +16,8 @@ until you run one of them.
 | `pooltime agent` | every machine that runs sessions | reports this machine's Claude Code sessions and load; runs the server's commands (start, stop, remove, pin, rename, reorder, reply, rewind, move) |
 | `pooltime view` | wherever you work | a terminal screen that copies Claude Code's `claude agents` view, with every machine's sessions in it |
 | `pooltime fleet` | wherever you joined as an admin view | manages the fleet: `onboard` sets up a machine over SSH, `update` updates every machine, `move` and `respawn` act on sessions |
+| `pooltime ssh` | any fleet machine | a shell, a command, `scp` or `rsync` on another fleet machine, through the fleet server |
+| `pooltime assistant` | a repository's folder | sets up an assistant for that repository, or opens its page |
 
 One machine can be server, agent and view at once.
 
@@ -73,8 +75,8 @@ it and the URL into that machine's Claude Code `settings.json` (no `agent setup`
 machine's agent then carries that profile's inference to the pool through the fleet server, over
 its TLS: see [Inference over the fleet server's TLS](#inference-over-the-fleet-servers-tls). The
 journal records which machine sent each request (`client`), and `pooltime server revoke NAME`
-takes the key away with the token. The fleet server's session list starts empty after a restart
-or upgrade and fills from the next agent reports.
+takes the key away with the token. After a restart or upgrade the fleet server lists each machine's
+last known sessions as offline until that machine's agent reports again.
 
 The pool itself can then stay on loopback (`host = "127.0.0.1"`, the default): only machines that
 don't relay need its own port on the network (machines outside the fleet, and agents older than
@@ -352,6 +354,10 @@ installs `bw` on a yes. See
 | `--share-hidden DIR` | a hidden folder directly in your home, e.g. `~/.mytool`, whose files a session's references open as if it weren't hidden (repeatable; replaces the list; `""` clears it). See [Files a session names](#files-from-remote-sessions). Credentials and settings folders are refused |
 | `--project-color PROJECT=COLOR` | the colour new sessions in a repo (its folder, or its remote like `github.com/acme/app`) or in any other folder get: red, blue, green, yellow, purple, orange, pink or cyan (repeatable; replaces the list; `""` clears it). See [Default colours by project](#default-colours-by-project) |
 | `--own-worktrees off\|all\|OWNER/REPO[,...]` | answer yes when a session enters a worktree of its own project: `off`, `all` (every project on the machine) or a list of GitHub projects (replaces the list). Counts from the next prompt on, with no restart. See [Entering a worktree without asking](#entering-a-worktree-without-asking) |
+| `--auto-update on\|off` | keep pooltime on the fleet server's version by itself (`on`, the default). See [Updates](#updates) |
+| `--auto-respawn on\|off` | restart idle sessions on a newly installed Claude Code by itself (`on`, the default); `off`: only with `pooltime fleet respawn` |
+| `--auto-resume on\|off` | sessions go on with their work after the machine restarted or lost its power (`on`, the default); `off` leaves them asleep |
+| `--peers on\|off` | list the other machines' sessions as local peers, so `SendMessage` reaches them (`on`, the default; macOS only) |
 | `--prompt-answers on\|off` | let a view allow or deny a permission prompt. Off counts from the next prompt on; on counts at once if the agent was started with it on, otherwise after a restart. See [Allow and Deny from a view](#allow-and-deny-from-a-view) |
 
 A session refuses to start in a folder whose Claude Code trust prompt nobody accepted.
@@ -506,8 +512,8 @@ anything the agent runs that keeps its secret there fails:
   `ANTHROPIC_AUTH_TOKEN` in `settings.json`, which Claude Code prefers over a Keychain login.
   A machine signed in with `/login` instead has its login in the Keychain and can't use it; set up
   the pool, or sign in over SSH (with the Keychain locked, Claude Code stores the login in
-  `.credentials.json` in its config dir). MCP servers that signed in with OAuth keep their tokens
-  in the Keychain too and fail the same way.
+  `.credentials.json` in its config dir). MCP servers that signed in with OAuth at the machine's own
+  screen keep their tokens in the Keychain too and fail the same way.
 - **gh** keeps its token in the Keychain by default. Store it in gh's config file instead (once,
   over SSH): `gh auth login --insecure-storage`, or `gh auth token | gh auth login --with-token
   --insecure-storage` to move an existing login. `gh auth status` shows where it is kept.
@@ -534,7 +540,7 @@ printed. Background sessions read the gateway only from this `env` block, not fr
 The base URL (never the token) is also remembered in `~/.pooltime/fleet/setup-endpoints.json`, so
 the agent reports a profile using it as pooled; restart a running agent to pick it up.
 
-Other `agent.toml` settings have no flag yet; edit the file:
+The other `agent.toml` settings. Use the flag from the table above where there is one, else edit the file:
 
 ```toml
 auto_update = true                # agent set --auto-update: keep pooltime on the fleet's version
@@ -758,8 +764,8 @@ all profiles, then each profile the fleet knows, then all again.
 
 `Ctrl+S` cycles through three screens:
 
-- **State**: Pinned, Needs input, Working, Completed, Idle, Scheduled (see
-  [What a session is doing](#what-a-session-is-doing)), then Automated.
+- **State**: Assistants, Pinned, Needs input, Working, Completed, Idle, Scheduled (see
+  [What a session is doing](#what-a-session-is-doing)), Automated, then Offline.
 - **Folder**: sessions grouped by project across machines, oldest first, as `claude agents` groups
   by folder.
 - **Machines**: each machine's cores in use, whether it is
@@ -3239,8 +3245,8 @@ source is told when it returns.
 
 **Limits.**
 
-- A code rewind to a prompt from before the move doesn't work: Claude Code's file snapshots stay on
-  the source. A conversation rewind does.
+- A code rewind to a prompt from before the move is refused when it needs an earlier copy of a file
+  that held a secret: such copies stay on the source. A conversation rewind works.
 - Processes aren't moved. Background shells, subagents, dev servers, tunnels and running builds stop
   on the source. The session is told what was running and starts again what it needs from its
   handover. MCP tasks are bound to the old client's session, so a task is restarted (a fresh watch
@@ -4835,6 +4841,8 @@ A report answer the agent can't read changes nothing: it keeps the last target.
 - `pooltime agent restart` on a machine (also over `pooltime ssh`) restarts its agent, and is
   the fix when macOS refuses to start it: launchd can hold a service to the exact binary it was
   loaded with, and then refuses the one an update put there (`EX_CONFIG`, "needs LWCR update").
+  Only root can restart a Mac's headless daemon: there it restarts nothing and prints the
+  `sudo launchctl` commands to run.
   Don't use `launchctl kickstart -k` after an update: it doesn't load the service again.
 - `pooltime agent doctor` on a machine: whether the agent's service runs, or launchd refuses it;
   whether the launcher runs it, and versions that didn't work here; a
@@ -6577,7 +6585,7 @@ connections:
 - **A standalone fleet server** cuts them all when it restarts: nothing takes over from it.
 - **An agent** ends the connections to its machine when it restarts, so its update
   [waits for those in use](#how-an-agent-updates). Restarting it by hand
-  (`pooltime agent service`) doesn't wait. The machine a connection comes from may restart its
+  (`pooltime agent restart`) doesn't wait. The machine a connection comes from may restart its
   agent freely.
 - **A session move** tries its `rsync` three times, then sends the files through the server.
 - The fleet server and each agent need this version: the first update to it still cuts connections, as the versions
@@ -6786,9 +6794,16 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
     `[fleet]`): `pooltime view status` shows its accounts, and `pooltime view login NAME` signs an
     account in from here (open the URL in any browser, paste the code it shows; a new name creates
     the account; `pooltime accounts login NAME` does the same on a machine whose pooled
-    profiles all use this pool through the relay). Only those calls reach the pool. Managing tokens is
-    done with `pooltime server` on the server host.
-  A view token can't report; a machine token can't start or list sessions.
+    profiles all use this pool through the relay). An admin can also
+    read the pool's usage, list, make and remove its client keys, and send messages through it (the
+    phone app's chat); no other call reaches the pool. In the fleet, an admin can also make join codes
+    for machines (`pooltime fleet onboard` does), rename machines, update the fleet, set project weights
+    and where sessions start, and manage brokered MCP sign-ins. Everything else about tokens is done
+    with `pooltime server` on the server host.
+  A view token can't report. A machine token can't use the view's routes, but the sessions on
+  that machine can list machines, and start, stop, move and remove sessions of their profile on any
+  machine, answer their questions and change their model, through the `pooltime-fleet` tools. It can
+  also open shells on other machines ([SSH](#ssh-to-any-fleet-machine)).
 - **Bind address.** The server binds 127.0.0.1 unless you pass `--bind`. Prefer a private network
   or overlay (Tailscale, WireGuard) over the open internet. [Remote access](remote-access.md)
   covers Tailscale and reverse proxies step by step.
@@ -6870,11 +6885,12 @@ command's program name, length and a short hash, never its arguments, input or o
 
 Text you type in a view does travel: a new session's prompt and a peek reply go view → server →
 agent, because that is how they reach the session. The server keeps them in memory only until the
-agent confirms or answers the command; its session list is in memory too and is rebuilt from agent reports.
+agent confirms or answers the command; the machines' last known sessions are also saved on the
+server, in `sessions.json` beside `fleet.db`, for up to 7 days.
 
 A **move's pack** is the exception to "never sent on its own": it holds the session's whole transcript,
-its git work in progress, and the ignored files it carries, which include `.env*` files. It goes from
-the source agent through the fleet server's disk to the target agent. The server stores it 0600 and
+its git work in progress, and the ignored files it carries (never `.env*` files, nor others that hold
+a secret it recognises). It goes from the source agent through the fleet server's disk to the target agent. The server stores it 0600 and
 never logs its name or content, and deletes it when the move commits or aborts, else 2 hours after the
 upload completes. Anyone with the server's disk has it until then. When the files go with rsync over
 fleet SSH instead, they cross the server only inside the SSH connection's encryption, and its disk
@@ -6942,8 +6958,7 @@ chmod +x ~/bin/claude-fleet
 pooltime agent set --claude /Users/me/bin/claude-fleet --claude-config-dir /Users/me/.claude-fleet
 ```
 
-Trust the repo once: `cd ~/git/app`, run Claude Code with that config dir and accept the workspace
-prompt. Background sessions refuse an untrusted folder.
+Trust the repo once: `pooltime agent trust app`. Background sessions refuse an untrusted folder.
 
 **4. Laptop: agent and view** (same `POOLTIME_HOME` as the server, so the view knows which machine
 is local):
@@ -6958,31 +6973,29 @@ cd ~/git/app && pooltime view
 
 **5. Check:** both machines' sessions listed with live states; open and return (`←`, `Ctrl+]`) on
 both; start a session with placement, then with `@mini-1`; peek and reply; stop and remove; restart
-the server (agents and view recover); stop the worker's agent (its sessions drop out after 15 s and
-come back when it restarts).
+the server (agents and view recover); stop the worker's agent (after 15 s its sessions move to
+**Offline**, and are live again when it restarts).
 
 ## Known limits
 
-- **Not yet done:**
-  - simulators and emulators: a remote build cannot yet install onto your device or launch on
-    the emulator or simulator where you sit (it needs tunnels or remote commands, likely through
-    an MCP);
-  - usage by project resolves a remote machine's working directories on the pool's host, so
-    their requests show no project.
+- **Usage by project** looks a remote machine's working directories up on the pool's host. One that
+  isn't there counts under its folder's name, so a session in a subfolder of a repo shows as a
+  project of its own.
 - **Brokered MCP needs the server.** While the fleet server is down, MCP servers brokered through
   it are down on the machines that use them, and so is relayed inference. Inside the pool's
   daemon the server hands off with the pool; a standalone one is down while it restarts.
 - **One active server.** There is no high availability. To move the server, stop it and start it
   elsewhere with the same `~/.pooltime/fleet/` (`fleet.db` and `tls/`), reachable at the same
   address, so tokens and the pinned certificate stay valid. Agents and views keep one server URL
-  and reconnect on their own; the session list rebuilds from the next reports.
+  and reconnect on their own; the session list shows the last known sessions (`sessions.json`, in the
+  same folder) until the next reports.
 - **Claude Code internals.** Row summaries, questions, PRs, pins, order, rename and replies use
   Claude Code's internal files and its background service. If a Claude Code release changes them,
   rows fall back to the documented fields (name, state, age) and those actions may fail.
 - **Workspace trust.** A new session can't start in a folder Claude Code doesn't trust on that
-  machine yet; open Claude Code there once and accept.
+  machine yet: run `pooltime agent trust NAME` there.
 - **Moving a session** doesn't carry running processes, MCP tasks, stashes, other local branches or build
-  output, and a code rewind to before the move is gone (see [Moving a session](#moving-a-session)).
+  output, and a code rewind that needs an earlier copy of a file that held a secret is refused (see [Moving a session](#moving-a-session)).
   The server's disk holds a pack, up to 200 MiB, while a move runs (only the manifest when the
   files go with rsync over fleet SSH, up to 10 GiB in all). Bulk moves ("everything on the
   laptop") aren't built: move sessions one at a time.
