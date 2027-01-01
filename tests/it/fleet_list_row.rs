@@ -155,21 +155,12 @@ async fn an_assistants_row_says_what_of_its_list_waits_for_the_owner() {
     // Its page counts the same.
     view.keys(b"\r");
     view.shows("1 to answer · 1 change").await;
-    // The first `esc` closes the question.
-    crate::support::until(
-        "the sessions",
-        Duration::from_secs(30),
-        Duration::from_secs(1),
-        async || {
-            view.read();
-            let there = view.screen.screen().contents().contains("describe a task");
-            if !there {
-                view.keys(b"\x1b");
-            }
-            there.then_some(())
-        },
-    )
-    .await;
+    // One at a time: on the sessions `esc` ends the view.
+    view.shows("esc closes the question").await;
+    view.keys(b"\x1b");
+    view.shows("esc back to your sessions").await;
+    view.keys(b"\x1b");
+    view.shows("describe a task").await;
 
     report.sessions.pop();
     f.report(&m, &report).await;
