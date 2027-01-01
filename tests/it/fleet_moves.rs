@@ -983,3 +983,21 @@ async fn a_dry_run_answers_the_findings() {
     assert!(row.info.moving.is_none());
     assert!(snap.server_capabilities.iter().any(|c| c == "move_check"));
 }
+
+#[tokio::test]
+async fn a_conversation_asked_for_between_two_machines_is_asked_for_again() {
+    let (f, laptop, _mini, view) = fleet(true).await;
+    let mut between = mover("laptop", true);
+    between.sessions.clear();
+    assert_eq!(f.report(&laptop, &between).await.status(), 200);
+    let path = format!("/fleet/v1/sessions/{SID}/transcript");
+    // 404, 405 and 409 tell the app that conversations can't be read here at all: it says to
+    // update pooltime and asks no more, for as long as the screen is open.
+    let (code, out) = get(&f, &view, &path).await;
+    assert_eq!(code, 503, "{out}");
+    // A machine that really is too old is still told apart.
+    let mut old = mover("laptop", true);
+    old.capabilities.retain(|c| c != "transcript");
+    assert_eq!(f.report(&laptop, &old).await.status(), 200);
+    assert_eq!(get(&f, &view, &path).await.0, 409);
+}
