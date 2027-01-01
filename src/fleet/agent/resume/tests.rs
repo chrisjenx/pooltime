@@ -1147,8 +1147,8 @@ async fn what_did_not_go_on_is_said_until_it_does_or_is_removed() {
 /// Its worktree went while it slept or the machine was down: it goes on in its project's folder.
 #[tokio::test]
 async fn one_whose_worktree_is_gone_goes_on_in_its_project() {
-    let jobs = ["aa000117", "aa000118", "aa000119"];
-    let [cut, scheduled, moved_in] = jobs;
+    let jobs = ["aa000117", "aa000118", "aa000119", "aa000120"];
+    let [cut, scheduled, moved_in, at_home] = jobs;
     let mut m = Machine::new(&jobs);
     m.look(&m.agent()).await;
     let app = m.f.root().join("app");
@@ -1164,11 +1164,19 @@ async fn one_whose_worktree_is_gone_goes_on_in_its_project() {
     );
     // It made itself the worktree: Claude Code records the folder it was started in.
     m.job(moved_in, json!({"state": "working", "cwd": app}));
+    // Only a folder in its worktree went: its work is still there, and it stays with it.
+    let tree = app.join(".claude/worktrees/feat");
+    std::fs::create_dir_all(&tree).unwrap();
+    m.job(
+        at_home,
+        json!({"state": "working", "cwd": tree.join("web")}),
+    );
     let file = m.dir().join(RUNNING);
     let mut v: Value = read(&file).unwrap();
     for job in jobs {
         v["sessions"][sid(job)]["cwd"] = json!(gone);
     }
+    v["sessions"][sid(at_home)]["cwd"] = json!(tree.join("web"));
     v["sessions"][sid(scheduled)]["what"] = json!("schedule");
     std::fs::write(&file, v.to_string()).unwrap();
     m.reboot();
@@ -1176,11 +1184,13 @@ async fn one_whose_worktree_is_gone_goes_on_in_its_project() {
     m.look(&r).await;
     m.until(&r, cut, Step::Resumed).await;
     m.until(&r, moved_in, Step::Resumed).await;
+    m.until(&r, at_home, Step::Resumed).await;
     m.until(&r, scheduled, Step::Started).await;
     for job in jobs {
         m.started(job, 1).await;
         let now: Value = read(&m.job_dir(job).join("state.json")).unwrap();
-        assert_eq!(now["cwd"], json!(app), "{job}");
+        let at = if job == at_home { &tree } else { &app };
+        assert_eq!(now["cwd"], json!(at), "{job}");
     }
     let told = format!(
         "Your folder is gone, so you are in `{}` now.",
@@ -1190,6 +1200,11 @@ async fn one_whose_worktree_is_gone_goes_on_in_its_project() {
         assert!(m.queued(job).contains(&told), "{}", m.queued(job));
     }
     assert_eq!(m.queued(scheduled), "");
+    let kept = m.queued(at_home);
+    assert!(
+        !kept.is_empty() && !kept.contains("worktree of your own"),
+        "{kept}"
+    );
 }
 
 #[tokio::test]

@@ -1973,11 +1973,14 @@ Where both the server (`server_capabilities`) and the session's machine (`capabi
 
 | Answer | What it means for a reply with a `send_id` |
 |---|---|
-| `409`, `code: "try_again"` (`404` while its machine is offline) | not delivered, for a reason that passes: a permission prompt, a move, a rewind, a machine that is away |
+| `409`, `code: "try_again"` (`404` while its machine is offline) | not delivered, for a reason that passes: a permission prompt, a move, a rewind, a session whose start takes longer than the reply can wait, a machine that is away |
 | `409`, `code: "refused"` (`413` for a request over 64 MB) | not delivered, and the same again would be refused again: an image of a kind that isn't taken, broken or too large |
 | `409`, any other | not delivered, and it won't be |
 | `504` | nobody knows yet whether the session has it: send it again with the same id. Also in place of `try_again` for one with `tried_ms_ago` that its machine can't look for now |
 | `200`, with `ok: false` in the result | not delivered, for the reason in `error`, which may pass or not |
+
+A reply to a session that is just being started (another session's message woke it, say) waits until the
+session takes it, and isn't queued meanwhile: Claude Code clears the queue as it starts.
 
 With a `send_id`, a reply that the machine has queued for a session it could not start is `ok`, with
 that as a note in the result's `error`: it goes when the session next starts. A session whose folder is gone

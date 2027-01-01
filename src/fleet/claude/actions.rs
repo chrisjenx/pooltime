@@ -27,6 +27,9 @@ pub(super) const RESTART_WAIT: std::time::Duration = if cfg!(test) {
 /// that is still being delivered (and sends it twice when it tries again).
 pub const REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(50);
 
+/// How often a reply tries a session that is being started.
+const STARTING_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// How long a message to a sleeping session waits for a rewind or reply that has the session.
 const WAKE_LOCK_WAIT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(300)
@@ -617,6 +620,8 @@ impl ClaudeCli {
             session_id: session_id.to_owned(),
             job_id: job_id.clone(),
         });
+        // Looked at before each try: a start that ends during one may have brought it up.
+        let mut starting = super::lock::is_restarting(&key);
         let mut delivery = self
             .deliver(
                 &dir,
@@ -657,6 +662,28 @@ impl ClaudeCli {
                     )
                     .await;
             }
+        }
+        // Something starts it now (a message, a model change, the reply before this one). Claude Code
+        // clears what is queued for a session as it starts it, so what is queued meanwhile is lost: this
+        // waits until the session takes it.
+        while starting
+            && matches!(delivery, Delivery::NotRunning | Delivery::Unreachable(_))
+            && !dialog.is_some_and(|to| to.or_nowhere)
+        {
+            // What a start of its own needs, should that one fail.
+            if left() <= RESTART_WAIT {
+                bail!(super::lock::RESTARTING_NOW);
+            }
+            tokio::time::sleep(STARTING_POLL).await;
+            starting = super::lock::is_restarting(&key);
+            let words = Words {
+                text,
+                only: only.as_ref(),
+                guard: guard.as_ref(),
+            };
+            delivery = self
+                .deliver(&dir, &job_id, words, deadline, &mut timing.trace)
+                .await;
         }
         timing.service = Some(step.elapsed());
         match delivery {
@@ -1608,6 +1635,7 @@ esac
         let mut woken = cli.wake_session(&sid).await.unwrap().unwrap();
         let said = woken.restart.take().unwrap().await.unwrap().unwrap_err();
         assert_eq!(said.to_string(), want);
+        drop(woken);
         assert_eq!(json(&file), before, "nothing of it is kept");
         assert!(!fake.calls().iter().any(|c| c.contains("|respawn ")));
         // Made again, as it says: it goes.
@@ -1818,28 +1846,91 @@ esac
         assert!(!fake.calls().iter().any(|c| c.contains("|respawn ")));
     }
 
+    /// Claude Code clears what is queued for a session as it starts it: a reply queued just then would be
+    /// lost, and counted as sent.
     #[tokio::test]
-    async fn a_second_reply_during_a_slow_restart_is_not_refused() {
+    async fn a_reply_to_a_session_that_is_being_started_waits_for_it_and_is_not_queued() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let fake = Fake::new();
+        let root = fake.dir.path().to_owned();
+        let (sid, file) = asleep_in(&fake, 7821, &root);
+        std::fs::write(root.join("hold"), "").unwrap();
+        let mut cli = fake.cli();
+        cli.control_socket = Some(root.join("s"));
+        let listener = tokio::net::UnixListener::bind(root.join("s")).unwrap();
+        let (tried, mut tries) = tokio::sync::mpsc::unbounded_channel();
+        let up = root.join("respawned");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                let mut read = tokio::io::BufReader::new(read);
+                read.read_line(&mut line).await.unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let there = up.exists();
+                let answer = match req["op"].as_str() {
+                    Some("has") => serde_json::json!({"ok": true, "op": "has", "present": there}),
+                    Some("reply") if there => serde_json::json!({"ok": true}),
+                    _ => serde_json::json!({"ok": false, "code": "ENOJOB", "error": "no such job"}),
+                };
+                write
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+                if req["op"] == "reply" {
+                    let _ = tried.send((req["text"].clone(), there));
+                }
+            }
+        });
+        // Another session's message starts it, and isn't written to it before the reply comes.
+        let woken = cli.wake_session(&sid).await.unwrap().unwrap();
+        assert!(woken.restart.is_some());
+        let (c, s) = (cli.clone(), sid.clone());
+        let reply = tokio::spawn(async move { c.reply_session(&s, "go on").await });
+        assert_eq!(tries.recv().await.unwrap(), ("go on".into(), false));
+        std::fs::remove_file(root.join("hold")).unwrap();
+        reply.await.unwrap().unwrap();
+        let mut taken = 0;
+        while let Ok((_, there)) = tries.try_recv() {
+            taken += usize::from(there);
+        }
+        assert_eq!(taken, 1, "once");
+        assert_eq!(json(&file)["queuedPrompt"], serde_json::Value::Null);
+        let calls = fake.calls();
+        let starts = calls.iter().filter(|c| c.contains("|respawn ")).count();
+        assert_eq!(starts, 1, "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_second_reply_during_a_slow_restart_waits_for_its_end() {
         let fake = Fake::new();
         let sid = "e32fa35d-1111-2222-3333-444444444444";
         let job = fake.dir.path().join("cfg/jobs/e32fa35d");
         std::fs::create_dir_all(&job).unwrap();
         std::fs::write(job.join("state.json"), r#"{"name":"n","state":"done"}"#).unwrap();
-        let mut slow = fake.cli();
-        slow.env.insert("SLOW_RESPAWN".into(), "3".into());
-        let key = slow.canonical_id(sid).await;
-        slow.reply_session(sid, "first").await.unwrap();
+        let hold = fake.dir.path().join("hold");
+        std::fs::write(&hold, "").unwrap();
+        let cli = fake.cli();
+        let key = cli.canonical_id(sid).await;
+        cli.reply_session(sid, "first").await.unwrap();
         // Its restart goes on in the background, marked; the session's lock is free.
         assert!(super::super::lock::is_restarting(&key));
-        let t0 = std::time::Instant::now();
-        slow.reply_session(sid, "second").await.unwrap();
-        assert!(
-            t0.elapsed() < std::time::Duration::from_millis(1500),
-            "not held up by the first restart: {:?}",
-            t0.elapsed()
-        );
-        let queued = std::fs::read_to_string(job.join("state.json")).unwrap();
-        assert!(queued.contains(r"first\nsecond"), "{queued}");
+        let queued = || std::fs::read_to_string(job.join("state.json")).unwrap();
+        // Out of time before it has started: not sent, which whoever sent it hears, and not queued.
+        let short = RESTART_WAIT + std::time::Duration::from_secs(1);
+        let got = cli.reply_session_within(sid, "early", None, false, short);
+        let e = got.await.unwrap_err().to_string();
+        assert!(e.contains("try again when"), "{e}");
+        assert!(!queued().contains("early"), "{}", queued());
+
+        let c = cli.clone();
+        let second = tokio::spawn(async move { c.reply_session(sid, "second").await });
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(!second.is_finished() && !queued().contains("second"));
+        std::fs::remove_file(&hold).unwrap();
+        second.await.unwrap().unwrap();
+        // The session isn't up after all (no service here): it is queued for a start of its own.
+        assert!(queued().contains(r"first\nsecond"), "{}", queued());
         // The marker goes when the restarts end.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while super::super::lock::is_restarting(&key) && std::time::Instant::now() < deadline {

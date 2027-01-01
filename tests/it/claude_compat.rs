@@ -381,7 +381,11 @@ async fn real_claude_code_goes_on_in_the_project_once_a_worktree_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let (config, cli, _supervisor) = profile(dir.path(), &fake);
     let repo = repo_in(dir.path(), "repo");
-    trust(&config, &[&repo]);
+    let own = repo_in(dir.path(), "untrusted");
+    let tree = own.join(".claude/worktrees/alone");
+    std::fs::create_dir_all(&tree).unwrap();
+    // All of it now: a Claude Code that runs writes the file too, and could put an older one back.
+    trust(&config, &[&repo, &tree]);
     let (replied, woken, running) = tokio::join!(
         asleep_without_its_worktree(&cli, &repo, "replied", "say ok for a reply"),
         asleep_without_its_worktree(&cli, &repo, "woken", "say ok for a message"),
@@ -464,10 +468,6 @@ async fn real_claude_code_goes_on_in_the_project_once_a_worktree_is_gone() {
     assert_eq!(Path::new(&row.cwd), repo);
 
     // A worktree that was trusted by itself opens nothing in a project that nobody trusted.
-    let own = repo_in(dir.path(), "untrusted");
-    let tree = own.join(".claude/worktrees/alone");
-    std::fs::create_dir_all(&tree).unwrap();
-    trust(&config, &[&repo, &tree]);
     let alone = asleep_without_its_worktree(&cli, &own, "alone", "say ok alone").await;
     let said = cli.reply_session(&alone.session_id, "go on alone").await;
     let said = said.expect_err("Claude Code starts it in an untrusted folder");
@@ -877,4 +877,50 @@ fn slash_commands_match_cc_commands_json(config: &Path, repo: &Path) {
         "Claude Code {version}'s slash commands changed: new {new:?}, gone {gone:?}. Regenerate \
          src/fleet/view/cc_commands.json with POOLTIME_CC_COMMANDS_OUT."
     );
+}
+
+/// Another session's message wakes a session, and its user's reply comes in the same moment: Claude Code
+/// clears what is queued as it starts, so a reply queued then is lost.
+#[tokio::test]
+async fn real_claude_code_gets_a_reply_sent_while_a_message_wakes_it() {
+    if std::env::var_os("POOLTIME_CLAUDE_COMPAT").is_none() {
+        eprintln!("skipped: set POOLTIME_CLAUDE_COMPAT=1 to run");
+        return;
+    }
+    let fake = FakeAnthropic::start().await;
+    fake.route("/v1/messages", |r, _| {
+        answer(r.json()["stream"].as_bool().unwrap_or(false))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (config, cli, _supervisor) = profile(dir.path(), &fake);
+    let repo = repo_in(dir.path(), "repo");
+    trust(&config, &[&repo]);
+    let d = cli.dispatch(&repo, "both", "say ok").await.unwrap();
+    let id = &d.session_id;
+    let row = async || {
+        let all = cli.list().await.ok()?;
+        all.into_iter().find(|s| s.session_id == *id)
+    };
+    for (n, after) in [0, 10, 60].into_iter().enumerate() {
+        until("idle", async || {
+            row()
+                .await
+                .filter(|s| s.status == Some(SessionStatus::Idle))
+        })
+        .await;
+        cli.stop_session(id).await.unwrap();
+        until("stopped", async || row().await.filter(|s| s.pid.is_none())).await;
+        let woken = cli.wake_session(id).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(after)).await;
+        let text = format!("reply number {n} here");
+        cli.reply_session(id, &text).await.unwrap();
+        drop(woken);
+        let times = || -> usize {
+            let said = user_said(&config, id);
+            said.iter().map(|s| s.matches(&text).count()).sum()
+        };
+        until("the reply", async || (times() > 0).then_some(())).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(times(), 1, "sent {after} ms after the message");
+    }
 }

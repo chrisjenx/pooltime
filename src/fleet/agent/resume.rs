@@ -176,7 +176,7 @@ pub struct Resume {
     /// The machine went down, not only its process.
     #[serde(default, skip_serializing_if = "no")]
     pub rebooted: bool,
-    /// The folder it was in is gone: `was.cwd` is the one it goes on in.
+    /// The worktree it was in is gone: `was.cwd` is the folder it goes on in.
     #[serde(default, skip_serializing_if = "no")]
     pub elsewhere: bool,
     pub step: Step,
@@ -987,9 +987,13 @@ impl Resumer {
             return left(r, Reason::Kept);
         }
         if !Path::new(&r.was.cwd).is_dir() {
-            // Its worktree was removed: it goes on in its project's folder.
+            // Its worktree was removed: it goes on in its project's folder. Where only a folder in the
+            // worktree was, it stays there with its work.
             match recorded.as_deref().and_then(jobfiles::starts_in) {
-                Some(at) => (r.was.cwd, r.elsewhere) = (at.to_owned(), true),
+                Some(at) => {
+                    r.elsewhere = jobfiles::left_worktree(&r.was.cwd, at);
+                    r.was.cwd = at.to_owned();
+                }
                 None => return left(r, Reason::FolderGone),
             }
         }

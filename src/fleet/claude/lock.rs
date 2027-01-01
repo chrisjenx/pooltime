@@ -19,6 +19,10 @@ use tokio::sync::OwnedMutexGuard;
 /// ends it).
 pub const WAIT: Duration = Duration::from_secs(30);
 
+/// Why a reply was not sent, which passes by itself (the server's `passes` knows it).
+pub(super) const RESTARTING_NOW: &str =
+    "the session is being rewound or restarted; try again when that has finished";
+
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
 
@@ -144,8 +148,8 @@ fn restarts() -> std::sync::MutexGuard<'static, HashMap<String, usize>> {
 }
 
 /// A restart of a session in flight: marked until dropped (the restart ended, however it ended).
-/// A move's stop ([`wait_restarts`]) and a respawn ([`super::refresh`]) look at it; replies,
-/// stops and rewinds don't.
+/// A move's stop ([`wait_restarts`]), a respawn ([`super::refresh`]) and a reply to a session that
+/// doesn't run look at it; stops and rewinds don't.
 pub struct Restarting(String);
 
 impl Drop for Restarting {
@@ -211,7 +215,7 @@ pub(super) async fn wait_for(session_id: &str, wait: Duration) -> Result<OwnedMu
         Err(_) => match moving_to(session_id) {
             Some(to) => bail!("{}", moving_message(&to)),
             None => {
-                bail!("the session is being rewound or restarted; try again when that has finished")
+                bail!(RESTARTING_NOW)
             }
         },
     }

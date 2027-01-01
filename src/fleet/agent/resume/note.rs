@@ -20,7 +20,7 @@ pub struct About<'a> {
     pub spoken: bool,
     /// Claude Code ended its process, and commands of its own ran on.
     pub ran_on: bool,
-    /// Its folder is gone, and it goes on in this one.
+    /// Its worktree is gone, and it goes on in this folder.
     pub elsewhere: Option<&'a str>,
     pub what: What,
     /// What the session needed from its user, in Claude Code's words.

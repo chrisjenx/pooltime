@@ -152,6 +152,16 @@ pub(crate) fn starts_in(cwd: &str) -> Option<&str> {
     }
 }
 
+/// Where worktrees are, in the folder they were made in.
+const TREES: &str = "/.claude/worktrees/";
+
+/// Whether a job recorded in `cwd` that goes on in `at` ([`starts_in`]) is out of its worktree, and not
+/// only of a folder in that.
+pub(crate) fn left_worktree(cwd: &str, at: &str) -> bool {
+    cwd.strip_prefix(at)
+        .is_none_or(|rest| rest.starts_with(TREES))
+}
+
 /// Whether nothing is at `folder`. One that can't be looked at (no permission) is not known gone.
 pub(crate) fn is_gone(folder: &Path) -> bool {
     folder.is_absolute()
@@ -161,7 +171,6 @@ pub(crate) fn is_gone(folder: &Path) -> bool {
 /// The nearest folder still there that `cwd` belongs to: its worktree, where only a folder in that is
 /// gone, or else what the worktree was made in, which can itself be another worktree.
 fn project_left(cwd: &str) -> Option<&str> {
-    const TREES: &str = "/.claude/worktrees/";
     let mut at = cwd;
     while let Some((project, inside)) = at.rsplit_once(TREES) {
         let name = inside.split('/').next().unwrap_or_default();
