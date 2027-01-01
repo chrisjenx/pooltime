@@ -74,7 +74,7 @@ fn depth(folder: &str) -> usize {
 
 /// How closely `s` is tied to `path`: the [`depth`] of its folder that holds it, the most for its own
 /// job folder; `None` when it has nothing to do with it.
-fn closeness(s: &FleetSession, path: &str) -> Option<usize> {
+pub(super) fn closeness(s: &FleetSession, path: &str) -> Option<usize> {
     let job = &s.info.job_id;
     if !job.is_empty() && path.contains(&format!("/jobs/{job}/")) {
         return Some(usize::MAX);

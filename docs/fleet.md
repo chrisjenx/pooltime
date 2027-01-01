@@ -3497,7 +3497,7 @@ that runs as your user on a machine with a view could use that view's token:
 | `POST /fleet/v1/lists/{id}/setup/approve` `{shown, levels}` | your yes to the page it proposes: `shown` is `setup.page` as the list has it, and anything else is refused (409). `levels` are those you changed on it: `{area, level, does}`, with what that level lets it do as you were shown it |
 | `POST /fleet/v1/lists/{id}/setup/wrong` `{text, send_id}` | what is wrong with the page: it proposes another |
 | `POST /fleet/v1/lists/{id}/messages` `{text, send_id, about, missing}` | something you say to it, `about` a request (`R12`) or not, and with `missing` what is missing of one that is finished but for you: a no to it as it is. `read_at` on a message says when the assistant was given it; the same `send_id` with the same text again is the same message, so make it random |
-| `GET /fleet/v1/lists/{id}/questions/{Q7}/pictures/{1}` | a picture of a question of the assistant's, by its place among them. The server copies them when `list_ask` asks the question, each as its session's machine may hand it out, so they stay when the file, the session or the machine is gone. A copy goes with its question. 8 MB each, 40 MB a question and 500 MB in all, for which questions that are over make room; `list_ask` names the pictures that can't be read or copied. One without a copy is read from its machine |
+| `GET /fleet/v1/lists/{id}/questions/{Q7}/pictures/{1}` | a picture of a question of the assistant's, by its place among them. The server copies them when `list_ask` asks the question, each as its session's machine may hand it out, so they stay when the file, the session or the machine is gone. A copy goes with its question. 8 MB each, 40 MB a question and 500 MB in all, for which questions that are over make room; `list_ask` names the pictures that can't be read or copied. One without a copy is read from its machine. Only your own views: a machine's token is refused |
 | `POST /fleet/v1/lists/{id}/questions/{Q7}/answer` `{shown, picked or words}` | your answer to a question of the assistant's. `shown` is what you had before you, as the list has it: `text`, `options`, `pick`, `why`, `detail`, `pictures`, `run`, `for_good`, `request`, `stage`, `yes`, `areas` and `rule`, those it has. Anything else, or less, is refused (409). You can change it until the assistant has it (`taken_at`); after that it is refused with the code `read` |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/close` `{shown}` | it is fine: your own step passes, and where nothing else is left it is closed, with its parts. `shown` is the request's `stands.press` as the list has it; anything else is refused (409) |
 | `POST /fleet/v1/lists/{id}/requests/{R12}/reopen` `{}` | takes that back (`R12` is the first of the press's `items`), with what you pressed on it before that the assistant doesn't know yet, until the assistant was told, which is a minute later at the earliest; then it is refused (400) with the code `read` |
@@ -3696,8 +3696,9 @@ project, each question it only wrote in its text, and each *Needs you*. You answ
   pictures and files the two name. A long message shows its start and opens with `Enter` on *Show all of it*. The session's machine picks it from
   all that was said since your last word: notes and reports on the work are left out, and where no message belongs to the question, none is there.
   Of a message written right before the dialog, Claude Code often keeps only a summary, without its links. Then that stands there, and says so.
-  Where no picture is linked and the question is about a look, those that the session drew or looked at since your last word are there (12 at
-  most, nothing it downloaded or made by the dozen), and it says that they are a guess. A picture that is named and gone stays listed, and opening it says that it is not here.
+  Where no linked picture is left and the question is about a look, those that the session drew or looked at since your last word are there (12 at
+  most, nothing it downloaded or made by the dozen), and it says first that they are a guess. A picture that the question or its message names
+  and that is gone stays listed, if it was linked or the session had drawn it, and opening it says that it is not here.
 - A permission prompt has the rules of [Allow and Deny from a view](#allow-and-deny-from-a-view): `↓` leads to *Allow once* only after all of the call was in view,
   no number answers it, and what you type on *Deny* goes with it. It goes at once: there is no way back.
 - An answer goes only to the very dialog or prompt you read, once, and into a dialog only if its machine finds the same words there. If the session was
@@ -4037,7 +4038,8 @@ fleet server, and in no log or notification.
 **For how long.** What is open stays. A closed request goes after 90 days (`[fleet.lists] keep_days`; 0: never), a
 message that no request came from 30 days after it was sorted. A decision, an answered proposal and a rule that ended go after `keep_days` too, but not before 30 days; what you never want proposed again stays, and so does a no as long as it holds. What is deleted is overwritten in the
 file; a backup or snapshot of the server's disk still has it. A question's pictures are copied when it is asked (8 MB
-each, 40 MB a question, and only pictures; none of a profile whose text must not be kept) and go with the question.
+each, 40 MB a question, and only pictures; none of a session, or lying in the folder of a session, of a profile whose text
+must not be kept) and go with the question.
 All copies take at most 500 MB, in the same `fleet.db`: for a new one, those of questions that have been over the
 longest go first.
 

@@ -28,6 +28,19 @@ async fn reads_files(f: &Fleet, token: &str) {
                 f.req("POST", &at, Some(token), Some(r)).await;
                 continue;
             }
+            // A picture of just what is copied at most, and one of a byte more.
+            let big = match () {
+                () if path.ends_with("/eight.png") => Some(8 << 20),
+                () if path.ends_with("/over.png") => Some((8 << 20) + 1),
+                () => None,
+            };
+            if let Some(size) = big {
+                let data = base64::engine::general_purpose::STANDARD.encode(vec![0; 8 << 20]);
+                let r = json!({"ok": true, "data": data, "size": size});
+                let at = format!("/fleet/v1/commands/{}/result", q.id);
+                f.req("POST", &at, Some(token), Some(r)).await;
+                continue;
+            }
             let r = match std::fs::read(path) {
                 Ok(bytes) => CommandResult {
                     ok: true,
@@ -199,6 +212,84 @@ async fn what_is_not_copied_is_said_and_nothing_else_is_shown_for_it() {
         let at = format!("{list}/questions/Q1/pictures/1");
         let r = f.req("GET", &at, Some(&v), None).await;
         assert_eq!(r.status().as_u16(), 404, "no copy was made");
+    };
+    tokio::select! {
+        () = all => {}
+        () = reads_files(&f, &m) => unreachable!(),
+    }
+}
+
+/// What is kept has a size, and only the owner's own views read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_are_limited_and_only_the_owners_views_read_them() {
+    let f = start_in(|dir| Settings {
+        fleet_db: Some(dir.join("fleet.db")),
+        stale_after: Duration::from_secs(3600),
+        ..Settings::default()
+    })
+    .await;
+    let m = f.join(Role::Machine, "mini").await;
+    let mut report = the_assistants_machine();
+    report.capabilities.push(capability::FILES.into());
+    // One of a profile of which no text may be kept, working in a folder of its own.
+    let tree = tempfile::tempdir().unwrap();
+    let file = |n: &str| tree.path().join(n).display().to_string();
+    let mut work = report.sessions[0].clone();
+    (work.session_id, work.name) = ("w1".into(), "work".into());
+    work.profile = Some("claude-work".into());
+    work.cwd = file("work");
+    work.project_dir = file("work");
+    // Another of that profile shares the folder of the session that is asked for, which takes nothing from it.
+    let mut shares = work.clone();
+    (shares.session_id, shares.name) = ("w2".into(), "work too".into());
+    let own = tree.path().display().to_string();
+    (shares.cwd, shares.project_dir) = (own.clone(), own.clone());
+    (report.sessions[0].cwd, report.sessions[0].project_dir) = (own.clone(), own);
+    report.sessions.extend([work, shares]);
+    f.report(&m, &report).await;
+    let v = f.join(Role::View, "owner").await;
+    let list = a_list(&f, &v).await;
+    std::fs::create_dir(file("work")).unwrap();
+    let theirs = file("work/shot.png");
+    std::fs::write(&theirs, "x").unwrap();
+    let small = file("small.png");
+    std::fs::write(&small, "x").unwrap();
+
+    let of = |path: &str| json!({"path": path, "session": "a1"});
+    let ask = async |text: &str, pictures: Vec<Value>| {
+        let ask = json!({"text": text, "kind": "Look", "areas": {},
+            "options": [{"label": "A"}, {"label": "B"}], "pictures": pictures});
+        tool(&f, &m, "list_ask", ask).await
+    };
+    let at = |q: u64, n: usize| format!("{list}/questions/Q{q}/pictures/{n}");
+    let all = async {
+        // Named through a session of another profile, it is still not kept.
+        let said = ask("Which?", vec![of(&theirs), of(&small)]).await;
+        assert!(
+            said.contains("Not copied") && said.contains(&theirs),
+            "{said}"
+        );
+        assert!(!said.contains(&small), "{said}");
+        for (token, refused) in [(Some(&m), 403), (None, 401)] {
+            let r = f
+                .req("GET", &at(1, 2), token.map(String::as_str), None)
+                .await;
+            assert_eq!(r.status().as_u16(), refused);
+        }
+        std::fs::remove_file(&theirs).unwrap();
+        let r = f.req("GET", &at(1, 1), Some(&v), None).await;
+        assert_eq!(r.status().as_u16(), 404, "no copy of it");
+
+        // One over 8 MB, and one more than 40 MB of 8 MB each holds.
+        let over = "/w/tree/over.png".to_owned();
+        let eight: Vec<String> = (1..=6).map(|n| format!("/w/tree/{n}/eight.png")).collect();
+        let all = std::iter::once(&over).chain(&eight).map(|p| of(p));
+        let said = ask("And these?", all.collect()).await;
+        let large = said.split("Too large to be copied").nth(1).expect(&said);
+        assert!(large.contains(&over) && large.contains(&eight[5]), "{said}");
+        assert!(!said.contains(&eight[4]), "{said}");
+        let r = f.req("GET", &at(2, 6), Some(&v), None).await;
+        assert_eq!(r.bytes().await.unwrap().len(), 8 << 20);
     };
     tokio::select! {
         () = all => {}

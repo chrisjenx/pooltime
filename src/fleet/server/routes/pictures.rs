@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 
+use super::elsewhere::closeness;
 use super::lists::{bad, owner, with};
 use super::{read_file, ApiError, Shared};
 use crate::fleet::list::work::number;
@@ -42,13 +43,36 @@ enum Got {
     Copy(Vec<u8>),
     /// No picture, by its name: it is not copied.
     NotPicture,
-    /// Of a session of whose profile nothing may be kept. It is not even read.
+    /// Of a session of whose profile nothing may be kept. What is known to be is not even read.
     NotKept,
     TooLarge,
     /// Its machine didn't answer, so nobody knows whether it is there.
     Unreached,
     /// Why nobody will see it.
     Missing(String),
+}
+
+/// Whether the file `path` for `s` is one of a session of whose profile nothing may be kept: it lies in a
+/// folder of one on the same machine more than in one of `s`'s own. Through any session of that machine it can
+/// be read.
+async fn of_others(state: &Shared, snap: &Snapshot, s: &FleetSession, path: &str) -> bool {
+    // What climbs out of a folder says nothing about where it ends.
+    let climbs = path.split('/').any(|part| part == "..");
+    let own = closeness(s, path);
+    let all = snap.sessions.iter().chain(&snap.offline_sessions);
+    let there = all.filter(|o| o.machine == s.machine);
+    let there = there.filter(|o| climbs || closeness(o, path) > own);
+    let profiles: Vec<String> = there.filter_map(|o| o.info.profile.clone()).collect();
+    !kept(state, profiles).await
+}
+
+/// Whether text of each of `profiles` may be kept.
+async fn kept(state: &Shared, profiles: Vec<String>) -> bool {
+    if profiles.is_empty() {
+        return true;
+    }
+    let all = with(state, move |l| Ok(!profiles.iter().any(|p| l.refuses(p)))).await;
+    matches!(all, Ok(true))
 }
 
 /// Read `p` where its session runs, by the same rules as for its owner.
@@ -58,14 +82,14 @@ async fn fetch(state: &Shared, p: &Picture) -> Got {
     let Some(s) = session(&snap, its) else {
         return Got::Missing(format!("there is no session {its}"));
     };
-    if let Some(profile) = s.info.profile.clone() {
-        let kept = with(state, move |l| Ok(!l.refuses(&profile))).await;
-        if !matches!(kept, Ok(true)) {
-            return Got::NotKept;
-        }
+    if !kept(state, s.info.profile.clone().into_iter().collect()).await {
+        return Got::NotKept;
     }
     if !is_picture(&p.path) {
         return Got::NotPicture;
+    }
+    if of_others(state, &snap, s, &p.path).await {
+        return Got::NotKept;
     }
     if snap.offline_sessions.iter().any(|o| o.info.is(its)) {
         return Got::Unreached;
@@ -73,13 +97,18 @@ async fn fetch(state: &Shared, p: &Picture) -> Got {
     let span = (Some(0), Some(LARGEST));
     let its = Some(s.info.session_id.clone());
     let got = read_file(state, &s.machine, &p.path, its, span, Instant::now()).await;
-    let (result, _) = match got {
+    let (result, from) = match got {
         Ok(got) => got,
         Err(e) if e.status() == StatusCode::NOT_FOUND => {
             return Got::Missing(e.message().to_owned())
         }
         Err(_) => return Got::Unreached,
     };
+    // Found on another machine, in the folder of another session.
+    let found = from.and_then(|(_, id)| session(&snap, &id)?.info.profile.clone());
+    if !kept(state, found.into_iter().collect()).await {
+        return Got::NotKept;
+    }
     if !meant(&result, &p.path) {
         return Got::Missing("there is no file there".into());
     }
@@ -173,7 +202,7 @@ pub(super) async fn copy(state: &Shared, list: &str, n: u64, pictures: Vec<Pictu
             ),
             (
                 private,
-                "Not copied, as nothing of their session's profile may be kept".into(),
+                "Not copied, as nothing of a profile may be kept whose session they are of or lie with".into(),
             ),
             (
                 unreached,
