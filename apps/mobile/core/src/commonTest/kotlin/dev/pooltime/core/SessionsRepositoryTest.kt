@@ -69,15 +69,15 @@ class SessionsRepositoryTest {
         val repo = SessionsRepository(conn, backgroundScope)
         repo.start()
         runCurrent()
-        // The first stream delivered a snapshot and ended: reconnecting after 1 s.
+        // The first stream delivered a snapshot and ended: asked again at once, and nothing said.
         assertEquals("a", repo.state.value.snapshot!!.sessions.single().sessionId)
-        assertIs<Link.Reconnecting>(repo.state.value.link)
-        advanceTimeBy(1_001)
+        assertIs<Link.Live>(repo.state.value.link)
+        advanceTimeBy(201)
         runCurrent()
         assertEquals(2, calls)
         assertIs<Link.Reconnecting>(repo.state.value.link)
-        // The backoff doubled to 2 s; then a 401 stops retrying, the last snapshot stays.
-        advanceTimeBy(1_500)
+        // That one failed: 1 s, then a 401 stops retrying, the last snapshot stays.
+        advanceTimeBy(500)
         runCurrent()
         assertEquals(2, calls)
         advanceTimeBy(600)
