@@ -386,6 +386,27 @@ fn a_press_that_became_another_is_not_done() {
     assert_eq!(p.quick(KeyCode::Char('1')), Action::None);
     p.has("not done: it changed just now, press again");
     press(p.key(KeyCode::Char('1')));
+
+    // However soon it is pressed again, once that time is over; but not by holding it down.
+    for (every, done) in [(800, true), (30, false)] {
+        let mut p = at_a_step(1);
+        p.come(&l);
+        let mut asks = 0;
+        for _ in 0..100 {
+            asks += usize::from(p.quick(KeyCode::Char('1')) != Action::None);
+            p.now += Duration::from_millis(every);
+        }
+        assert_eq!(asks, usize::from(done), "{every}");
+        assert!(p.page().words.field.is_empty());
+    }
+    // Nor are numbers lost that words begin with.
+    let mut p = at_a_step(1);
+    p.come(&l);
+    for c in "11 orders".chars() {
+        assert_eq!(p.quick(KeyCode::Char(c)), Action::None);
+        p.now += Duration::from_millis(100);
+    }
+    assert_eq!(p.page().words.field.text, "11 orders");
 }
 
 /// What the assistant has to read first has no press, and a server of before knows none.

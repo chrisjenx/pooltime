@@ -216,10 +216,14 @@ impl Page {
         }
         if b.digits.ends_with(c) {
             // Held down, or `11 orders`: what comes next says it.
-            b.digits.push(c);
-            b.at = now;
+            // Where the first one did nothing, this is the second try.
+            let again = !asks && !self.is_settled(b.n) && b.digits.len() < 3;
+            if !again {
+                b.digits.push(c);
+                b.at = now;
+            }
             self.began = Some(b);
-            return true;
+            return !again;
         }
         if b.digits.len() > 3 || asks && !after && !c.is_ascii_digit() {
             return false;
@@ -380,6 +384,7 @@ impl App {
     /// `1` or `2` on a request that only wants their yes. `None`: the key is not for that.
     pub(super) fn press_digit(&mut self, c: char, now: Instant) -> Option<Action> {
         let p = self.page();
+        let before = p.began.take();
         if p.find.is_some() || p.behind.is_some() || p.dropping.is_some() || p.digit.is_some() {
             return None;
         }
@@ -387,8 +392,12 @@ impl App {
         if !matches!(c, '1' | '2') {
             return None;
         }
+        let mut digits = before
+            .filter(|b| b.n == n)
+            .map_or(String::new(), |b| b.digits);
+        digits.push(c);
         let began = |pressed| Began {
-            digits: c.into(),
+            digits,
             n,
             at: now,
             pressed,
