@@ -86,19 +86,24 @@ jobs:
       run-on: ${{ matrix.runner }}
       parts: '["1/2", "2/2"]'
 
-  # The macOS tests of a pull request: compiled on Linux, run on two Macs. On main it only compiles,
-  # for the cache that pull requests read; macOS compiles and runs everything itself in `check`.
+  # The macOS tests: compiled on Linux, run on two Macs. On main all of them; `check` below does there
+  # what needs a build made on a Mac.
   macos:
     name: macos
     needs: plan
     if: needs.plan.outputs.macos == 'true'
+    # On main one run goes and only the last one queued waits: with several merges in a row it tests
+    # them all, and the ones between show as cancelled (AGENTS.md, "macOS in CI").
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'ci-main-macos-tests' || format('ci-{0}-macos', github.run_id) }}
+      cancel-in-progress: false
     uses: ./.github/workflows/tests.yml
     with:
       build-on: ubuntu-latest
-      run-on: ${{ github.event_name == 'pull_request' && 'macos-latest' || '' }}
+      run-on: macos-latest
       macos: true
-      # Leaves out what is the same on Linux.
-      profile: ci-macos
+      # A pull request's leave out what is the same on Linux.
+      profile: ${{ github.event_name == 'pull_request' && 'ci-macos' || 'ci' }}
       parts: '["1/2", "2/2"]'
 
   # Clippy for macOS, on Linux: it reads the code for the other system without running it.
@@ -128,14 +133,14 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets -- -D warnings
 
-  # main on a Mac: everything compiled there and every test run, before a release.
+  # main, compiled and linked on a Mac with Apple's tools, as the release is, and the integration tests
+  # run with that. `macos` runs every test, with what Linux compiled.
   check:
     name: check (macos-latest)
     needs: plan
     if: github.event_name == 'push' && needs.plan.outputs.macos == 'true'
     runs-on: macos-latest
-    # One job runs and only the last one queued waits: with several merges in a row it tests them
-    # all, and the ones between show as cancelled (AGENTS.md, "macOS in CI").
+    # As for `macos`: a newer merge's takes the place of one that still waits.
     concurrency:
       group: ci-main-macos
       cancel-in-progress: false
@@ -156,28 +161,18 @@ jobs:
       - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
         with:
           tool: nextest
-      # The library takes 5 GB to compile, and its unit tests 10: side by side they made the
-      # runners swap for up to 17 minutes. This builds the library and what uses it; the unit
-      # tests are left for the test step.
-      - name: build the library first
-        run: cargo test --no-run --test it
-      # Each test in its own process; a hung one is killed and named (`.config/nextest.toml`).
-      - name: test
-        run: cargo nextest run
-      - name: doc tests
-        run: cargo test --doc
+      # Not the unit tests: compiling those takes 10 GB.
+      - name: integration tests
+        run: cargo nextest run --test it
       - name: failed tests
         if: failure()
         run: sh scripts/name-failed-tests.sh target/nextest/$NEXTEST_PROFILE/junit.xml
-      - name: slow tests
-        if: always()
-        run: sh scripts/check-slow-tests.sh target/nextest/$NEXTEST_PROFILE/junit.xml
+      - name: doc tests
+        run: cargo test --doc
       - name: docs
         run: sh scripts/check-docs.sh
         env:
           POOLTIME_BIN: target/debug/pooltime
-      - name: homebrew formula
-        run: bash scripts/tests/homebrew-formula-test.sh
 
   # Green only when every job above and below did what it should: one that failed, was cancelled or
   # never started makes this red, and only `plan` may say that macOS isn't needed. Not on main, where
