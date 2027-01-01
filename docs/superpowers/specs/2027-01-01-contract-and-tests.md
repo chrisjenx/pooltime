@@ -41,7 +41,7 @@ them. So finish that, and test the real app and a real server together.
 ## What it would have caught
 
 - **The contract: none of the 162.** It is cheap insurance, not the cure.
-- **The app with a real server: 1 of the 162 as the test is now, up to 4 with pictures, assistants and screens
+- **The app with a real server: perhaps 1 of the 162 as the test is now, up to 4 with pictures, assistants and screens
   added.** But it shows 5 of the 8 faults the audit found, some by random sequences, some by a test
   written for that fault. At night it finds them after the merge, not before.
 - **The rest, neither:** an input nobody thought of (41), Claude Code behaving differently than assumed (36),
