@@ -419,7 +419,10 @@ fn left_leaves_the_page_but_not_what_is_typed() {
     p.quick(KeyCode::Left);
     assert!(p.app.on_page() && p.page().setup.open.is_none());
     next(&mut p, json!({"state": "reading", "started_at": NOW}));
+    // Held down it is the same press still.
     p.quick(KeyCode::Left);
+    assert!(p.app.on_page());
+    p.key(KeyCode::Left);
     assert!(!p.app.on_page());
 }
 

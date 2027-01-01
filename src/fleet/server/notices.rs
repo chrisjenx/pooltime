@@ -2,7 +2,8 @@
 //! project's assistant hears of the worktrees nobody works in any more
 //! ([`crate::fleet::proto::WorktreeInfo::abandoned`]), and a session that did nothing for 3 days
 //! is asked to save its work and remove itself. One whose process ended with a question dialog open is
-//! told to ask again: nobody can answer that one any more. What was told is kept, so that a restart
+//! told to ask again: nobody can answer that one any more. One whose user wrote to it since it asked them for
+//! something is told that this still shows ([`flags`]). What was told is kept, so that a restart
 //! of the server doesn't say it again.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,6 +22,8 @@ use crate::fleet::proto::{
     capability, ActivityKind, Command, FleetSession, SessionInfo, SessionState, SessionStatus,
     Snapshot, WorktreeInfo,
 };
+
+mod flags;
 
 const LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// A project's assistant hears of its worktrees at most this often.
@@ -191,9 +194,13 @@ fn free_assistant(state: &FleetState, repo: &str) -> Option<FleetSession> {
 }
 
 fn idle(s: &FleetSession, only_waits: bool) -> bool {
+    s.info.needs_you.is_none() && at_rest(s, only_waits)
+}
+
+/// Whether `s` runs, but no turn of it does, and it asks nobody anything.
+fn at_rest(s: &FleetSession, only_waits: bool) -> bool {
     let i = &s.info;
     i.moving.is_none()
-        && i.needs_you.is_none()
         && !covers::asks(i)
         && !matches!(i.state, SessionState::Failed | SessionState::Stopped)
         // Without a status it sleeps: older agents would wake it for this.
@@ -660,6 +667,9 @@ pub fn spawn(state: &Arc<FleetState>) {
                 return;
             }
         };
+        if let Some(state) = weak.upgrade() {
+            flags::spawn(&state, told.clone());
+        }
         let teller = Teller::new(told, WAIT);
         loop {
             tokio::time::sleep(LOOK_EVERY).await;
