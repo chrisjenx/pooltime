@@ -546,7 +546,7 @@ impl Builder<'_> {
     // Other stages.
 
     /// The whole way before and after, and each step that is other then.
-    pub(super) fn stages(&mut self, c: &Change, head: &Spot) {
+    pub(super) fn other_stages(&mut self, c: &Change, head: &Spot) {
         let What::Stages { before, stages } = &c.what else {
             return;
         };

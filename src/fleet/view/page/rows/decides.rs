@@ -196,7 +196,7 @@ impl Builder<'_> {
             let no_yes = match &c.what {
                 What::Check { .. } => b.script(c, &head, whole),
                 What::Stages { .. } => {
-                    b.stages(c, &head);
+                    b.other_stages(c, &head);
                     None
                 }
                 What::Level { .. } | What::Rule { .. } => {
