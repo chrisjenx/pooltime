@@ -129,6 +129,8 @@ class NeedsPageTest {
         assertEquals(listOf("red", "blue"), item.question!!.options.map { it.label })
         assertEquals("Both drawn.", item.need?.read?.wrote)
         assertEquals("cart cards", item.asker)
+        // Its pictures lie on its machine, not on the assistant's.
+        assertEquals("cards", vm.madeBy(item.question!!, "/home/user/shop/card.png")?.sessionId)
     }
 
     @Test

@@ -1,5 +1,6 @@
 package dev.pooltime.core.lists
 
+import dev.pooltime.core.needs.Need
 import dev.pooltime.core.needs.needOf
 import dev.pooltime.core.needs.opens
 import dev.pooltime.core.prompt.atPrompt
@@ -26,7 +27,7 @@ data class Assistant(
     val asks: List<ListQuestion>,
     /** The sessions it looks after that wait for something only their owner can settle, the longest first. */
     val others: List<FleetSession> = emptyList(),
-    /** How many of [others] are answered on its page. */
+    /** How many of [others] are answered on its page, permission prompts aside: those are read only there. */
     val opening: Int = 0,
 ) {
     /** Its session, by the id the fleet has for it now. */
@@ -73,7 +74,7 @@ fun assistants(lists: List<OwnerList>, given: OnLists, snap: Snapshot?): List<As
         all.firstOrNull { it.sessionId == id } ?: all.firstOrNull { it.jobId == id || id in it.otherIds },
         l.questions.filter { q -> given.of(l.id, q.question.id).let { it == null || it.step == GivenStep.Failed } },
         others,
-        others.count { s -> needOf(s)?.let { opens(snap!!, s, it) } == true },
+        others.count { s -> needOf(s)?.let { it != Need.Prompt && opens(snap!!, s, it) } == true },
     )
 }
 

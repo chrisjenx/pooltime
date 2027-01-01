@@ -113,6 +113,24 @@ private fun pictures(shown: List<ShownFile>) = shown
 
 private const val ONLY_THERE = "You can answer only in the session:"
 
+/** So much of what a session wrote shows before "Show all". */
+const val END = 300
+
+/** The end of [text] that shows at first, by whole paragraphs where one fits, and whether that cuts. */
+fun endOf(text: String): Pair<String, Boolean> {
+    val all = text.trim()
+    if (all.length <= END) return all to false
+    val parts = all.split("\n\n")
+    var kept = ""
+    for (part in parts.asReversed()) {
+        val more = if (kept.isEmpty()) part else "$part\n\n$kept"
+        if (more.length > END) break
+        kept = more
+    }
+    if (kept.isEmpty()) kept = parts.last().takeLast(END).substringAfter(' ')
+    return "… $kept" to true
+}
+
 /** [need] of [s] with what its machine showed of it. */
 fun readNeed(s: FleetSession, need: Need, peek: Peek): NeedRead {
     val last = peek.last?.takeIf { it.id.isNotEmpty() }

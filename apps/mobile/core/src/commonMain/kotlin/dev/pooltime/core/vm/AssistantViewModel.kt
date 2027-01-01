@@ -544,7 +544,7 @@ class AssistantViewModel(
     fun retryPicture(q: BoardQuestion, p: BoardPicture) = key(q, p).let { (k, from) -> pictures.retry(from) { it == k } }
 
     /** The session that made the picture at [path], on whose machine it lies. */
-    fun madeBy(q: BoardQuestion, path: String): FleetSession? = _ui.value.shown.let { a -> a?.list?.question(q.id)?.picturesOf?.get(path)?.let(::session) ?: a?.session }
+    fun madeBy(q: BoardQuestion, path: String): FleetSession? = _ui.value.board.items.firstOrNull { it.question?.id == q.id && it.need != null }?.need?.let { session(it.session) } ?: _ui.value.shown.let { a -> a?.list?.question(q.id)?.picturesOf?.get(path)?.let(::session) ?: a?.session }
 
     private fun key(q: BoardQuestion, p: BoardPicture): Pair<PictureKey, PictureSource> {
         val a = _ui.value.shown

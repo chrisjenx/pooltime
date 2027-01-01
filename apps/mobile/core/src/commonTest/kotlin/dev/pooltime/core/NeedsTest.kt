@@ -1,6 +1,8 @@
 package dev.pooltime.core
 
 import dev.pooltime.core.needs.DONE
+import dev.pooltime.core.needs.END
+import dev.pooltime.core.needs.endOf
 import dev.pooltime.core.needs.Need
 import dev.pooltime.core.needs.YES
 import dev.pooltime.core.needs.needOf
@@ -133,5 +135,15 @@ class NeedsTest {
     @Test
     fun anOfflineOrMovingMachineSaysSo() {
         assertTrue(readNeed(s.copy(offlineSince = 5), needOf(s)!!, asking("…")).shut!!.contains("mini is offline"))
+    }
+
+    /** What a session wrote shows by its end, where the question stands. */
+    @Test
+    fun longTextShowsItsEnd() {
+        assertEquals("Short." to false, endOf("Short."))
+        val old = "word ".repeat(100).trim()
+        assertEquals("… The last part.\n\nAnd this." to true, endOf("$old\n\nThe last part.\n\nAnd this."))
+        val (one, cut) = endOf(old)
+        assertTrue(cut && one.startsWith("… word") && one.length <= END + 2, one)
     }
 }
