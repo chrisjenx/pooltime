@@ -1320,6 +1320,7 @@ acme/shop
 | `p` on an empty prompt | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
 | `Ctrl+G` | move the session to another machine: `@remote`, `@local` or a machine; on a moving session, abort the move ([Moving a session](#moving-a-session)) |
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
+| `Ctrl+P` | answer the session's question on a page in your browser, with its pictures and yours ([Answering in the browser](#answering-in-the-browser)) |
 | `Ctrl+R` | rename |
 | `Ctrl+T` | pin or unpin |
 | `Alt+A` | mark the session automated, or yours again |
@@ -2156,8 +2157,8 @@ too.
 A session can keep a list of questions for its owner, its **board**, by writing `board.json` in its
 job folder's `tmp` (`$CLAUDE_JOB_DIR/tmp/board.json`). To change it, write a new file beside it and
 rename that over it, so nobody reads half of one. To take it back, delete it. `pooltime view` lists
-a session with open questions on its board under Needs input (`7 questions`), but does not show the
-questions yet.
+a session with open questions on its board under Needs input (`7 questions`); `Ctrl+P` opens the first
+of them [in your browser](#answering-in-the-browser), as does a click on a question's `page` in the session.
 
 ```json
 {
@@ -2189,7 +2190,8 @@ questions yet.
 - `state` is `open` (also when it is missing) or `kept`: answered, but not yet with the session that
   asked; `answer` then holds the words.
 - An answer is a plain reply to the session: an option's `send`, or `own_words` followed by what
-  you typed.
+  you typed. One given [in the browser](#answering-in-the-browser) is worded by the view instead, from what you were
+  shown: `Q29: Yes`, then the question it belongs to. That needs an `id` of at most 16 letters and digits.
 - Where `covers` names the dialog that a question of `from.session` stands for, a view can send your answer
   [straight to that session](#an-answer-to-just-what-you-were-shown), also while this one is busy or down. For that the texts of the
   question and its options have to be the dialog's own, word for word. Where that session asked in its text, a view can send it
@@ -3513,11 +3515,13 @@ assistant without a list opens as any session. The bottom line always says what 
 | `Tab` with text in the field and a question open | makes the text your answer to it; `Esc` puts it back |
 | `→` on an empty field | opens the session of that row |
 | `Ctrl+F` | finds, also in what is done |
+| `Ctrl+P` | opens the open question [in your browser](#answering-in-the-browser), to answer it there |
 | `Esc` | closes what is open, then clears typed text (twice), then goes back to the sessions |
 
 An answer goes out after 5 seconds, 10 for what can't be undone; until then `Enter` on it opens it again. Leaving the page
 doesn't lose it, nor what you wrote and haven't sent: that is there again until the view ends. An answer still held then goes at once. While the fleet server can't be reached it is tried again
-every few seconds as long as the view runs. Pictures of a question open in your browser as one page from a private temporary folder; nothing in it runs or loads from the web.
+every few seconds as long as the view runs. Pictures of a question that waits open [with it in your browser](#answering-in-the-browser), where you can answer it too; those of one that is done open as one page from a private temporary folder. Nothing a session
+wrote runs in either, and neither loads anything from the web.
 
 **What other sessions wait for** stands among the questions: each dialog and each permission prompt of a session on the list's
 project. You answer it there, and the answer goes straight to that session, not to the assistant.
@@ -3548,6 +3552,27 @@ it, and says first what that takes, or to be asked again. What can't be undone s
 
 **What it decides**, at the end of the page, is the one place for all of it: each area with its level and how much was decided there in 30 days. `Enter` on an area leads to the three levels
 with what each means, your rules (type one, or remove one) and the decisions. For spending money, *don't ask* takes a limit for 30 days, such as `50 €`. What you set there counts at once.
+
+### Answering in the browser
+
+`Ctrl+P` in `pooltime view` opens a question as a page in your browser: on a session with a question dialog or a board, and on the
+open question of [a list's page](#the-page-of-a-list). There you see its pictures, pick an option or write, paste a screenshot with `Cmd+V` (`Ctrl+V` on
+Linux) anywhere on the page or drop one, and press **Send** (`Cmd+Enter`). The session that asked gets your words, and your pictures in its folder.
+
+- The answer waits 5 seconds with **Take back**, then goes the way one from the terminal does: into the very dialog you saw or nowhere,
+  to the list, or as a message to the board's session. Where a board's `covers` names the dialog of a session in its profile, it goes straight into that dialog.
+- An option with words or pictures added goes as words that begin with the option: "Yes, but ..." is never a plain yes.
+- 8 pictures at most, each up to 10 MB and 40 MB together: PNG, JPEG, GIF or WebP.
+- A question that changed is shown again and needs a new press. One that was answered elsewhere says that it is over; what you wrote stays, to copy.
+- Not on the page: permission prompts, plans, dialogs with previews, and a list's question that can't be undone. The page or the view says so.
+- It needs `pooltime view` open on the computer with the browser: the page can't send once the view ended.
+
+**Only your own press sends.** The page is a file that only your user can read, under `~/.pooltime/fleet` with a name that sessions are denied to read. It holds a
+key for this one question, and is deleted once it is shown. The view listens on a port of `127.0.0.1` that serves nothing and takes nothing without that key.
+A second page with the same key ends it. After a reload, open the question again from the view. What a session wrote is only ever drawn as text, under the name of the session that wrote it. A program that runs as your
+user can do what you can, here as in the terminal.
+
+Tried in Chrome, and in the engine of Safari. The reasons behind it are in [the design](superpowers/specs/2026-12-31-answer-on-page-design.md).
 
 ### How much an assistant decides
 

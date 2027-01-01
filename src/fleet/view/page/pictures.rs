@@ -89,7 +89,7 @@ fn escaped(text: &str) -> String {
 }
 
 /// The kind of picture `path` is, by how it ends. An SVG shown as an image runs no script.
-pub(super) fn kind(path: &str) -> Option<&'static str> {
+pub fn kind(path: &str) -> Option<&'static str> {
     let end = path.rsplit('.').next()?.to_ascii_lowercase();
     Some(match end.as_str() {
         "png" => "image/png",

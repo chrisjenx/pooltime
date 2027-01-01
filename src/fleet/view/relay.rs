@@ -2774,6 +2774,7 @@ pub fn attach(
     own: &[String],
     paste: Option<PasteImage>,
     news: Option<super::news::Line>,
+    clicked: &(dyn Fn(&str) -> bool + Sync),
     top: Option<super::top_row::Line>,
     mut interstitial: Option<Interstitial>,
 ) -> io::Result<End> {
@@ -2795,6 +2796,12 @@ pub fn attach(
     let started = Instant::now();
     let room = |w: libc::winsize| w.ws_row >= super::top_row::LEAST;
     let top = top.filter(|_| winsize(0).is_none_or(room));
+    // What isn't taken by `clicked` opens as it is.
+    let open = |url: &str| {
+        if !clicked(url) {
+            open_here(url);
+        }
+    };
     let tty = PtyIo {
         input: 0,
         output: 1,
@@ -2802,7 +2809,7 @@ pub fn attach(
         winch: Some(&WINCH),
         ending: Some(super::ending::flag()),
         paste,
-        open: crate::cli::client::may_open_browser().then_some(&open_here as OpenLink),
+        open: crate::cli::client::may_open_browser().then_some(&open as OpenLink),
         own,
         news,
         top,
