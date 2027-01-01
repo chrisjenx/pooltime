@@ -13,7 +13,7 @@ use super::fleet_server::{start_in, Fleet};
 use super::view_ends::View;
 
 /// A copy of the shop's files with their times moved to now, since a list lets go of what is old.
-fn shop(to: &Path) -> PathBuf {
+pub(crate) fn shop(to: &Path) -> PathBuf {
     let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/try-out-shop");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let by = now.unwrap().as_secs() - 1_798_090_000;
@@ -40,7 +40,7 @@ fn shop(to: &Path) -> PathBuf {
 }
 
 /// All files under `dir` with what is in them.
-fn all_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+pub(crate) fn all_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir).unwrap() {
         let path = e.unwrap().path();
@@ -60,7 +60,7 @@ async fn lists(f: &Fleet, token: &str) -> Vec<Value> {
 }
 
 /// The command on a terminal, with `more` after the folder.
-fn on_a_terminal(f: &Fleet, home: tempfile::TempDir, dir: &Path, more: &str) -> View {
+pub(crate) fn on_a_terminal(base: &str, home: tempfile::TempDir, dir: &Path, more: &str) -> View {
     let mut cmd = Command::new("/bin/sh");
     // The rig adds `view`, which the shell takes as an argument of its own.
     cmd.args(["-c", r#"exec "$BIN" view take-over "$DIR" $MORE"#, "sh"])
@@ -69,7 +69,7 @@ fn on_a_terminal(f: &Fleet, home: tempfile::TempDir, dir: &Path, more: &str) -> 
         .env("MORE", more)
         .env("NO_PROXY", "127.0.0.1")
         .env_remove("CLAUDECODE");
-    View::start_by(cmd, home, &f.base)
+    View::start_by(cmd, home, base)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -109,14 +109,14 @@ async fn a_try_outs_list_comes_over_after_a_yes_and_goes_back() {
         assert!(lists(&f, &v).await.is_empty());
     }
 
-    let mut run = on_a_terminal(&f, desk, &dir, "");
+    let mut run = on_a_terminal(&f.base, desk, &dir, "");
     run.shows("Type yes:").await;
     run.keys(b"y\r");
     run.shows("Nothing was changed.").await;
     assert!(!run.ends().await);
     assert!(lists(&f, &v).await.is_empty());
 
-    let mut run = on_a_terminal(&f, home().await, &dir, "");
+    let mut run = on_a_terminal(&f.base, home().await, &dir, "");
     run.shows("Type yes:").await;
     run.keys(b"yes\r");
     run.shows("Done: list").await;
@@ -128,12 +128,12 @@ async fn a_try_outs_list_comes_over_after_a_yes_and_goes_back() {
         (&"acme/shop".into(), &"setting_up".into())
     );
 
-    let mut run = on_a_terminal(&f, home().await, &dir, "");
+    let mut run = on_a_terminal(&f.base, home().await, &dir, "");
     run.shows("All of it is there already").await;
     assert!(run.ends().await);
     assert_eq!(lists(&f, &v).await, all);
 
-    let mut run = on_a_terminal(&f, home().await, &dir, "--back");
+    let mut run = on_a_terminal(&f.base, home().await, &dir, "--back");
     run.shows("Type yes:").await;
     run.keys(b"yes\r");
     run.shows("Deleted.").await;

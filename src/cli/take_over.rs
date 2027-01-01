@@ -29,12 +29,23 @@ pub struct TakeOverArgs {
     /// The way back: delete the list that these files were taken over into, with all that is on it.
     #[arg(long, conflicts_with_all = ["areas", "without"])]
     pub back: bool,
+    /// Once all of it is there: start an assistant for the list and switch it on. Give it the same
+    /// `--area` and `--without` as before.
+    #[arg(long, conflicts_with_all = ["back", "off"])]
+    pub start: bool,
+    /// Switch the list's assistant off, for good; the list stays.
+    #[arg(long, conflicts_with_all = ["back", "areas", "without"])]
+    pub off: bool,
 }
 
 fn rule_area(s: &str) -> Result<(String, String), String> {
     let (rule, area) = s.split_once('=').ok_or("give it as L3=merge")?;
     Ok((rule.trim().to_uppercase(), area.trim().to_owned()))
 }
+
+const AT_WORK: &str =
+    "nothing was changed: its assistant still works on these files. End it first \
+    (`assistant stop FOLDER`), or what it notes from now on is missing here";
 
 /// The answer of the server.
 struct Answer {
@@ -99,8 +110,8 @@ async fn agreed(question: &str) -> anyhow::Result<bool> {
     Ok(yes)
 }
 
-/// Delete the list of the files' profile and project, if it has something from them.
-async fn back(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<i32> {
+/// The list that these files were taken over into: its id and all of it.
+async fn theirs(client: &Client, files: &Files) -> anyhow::Result<(String, Value)> {
     let none = "there is no list that these files were taken over into";
     let mut found = None;
     for h in client.lists().await? {
@@ -114,11 +125,139 @@ async fn back(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<i
         }
     }
     let (id, list) = found.context(none)?;
-    let taken = &list["taken_over"];
-    if taken["from"] != json!(files.from()) {
+    if list["taken_over"]["from"] != json!(files.from()) {
         anyhow::bail!(none);
     }
-    if taken["made"] != true {
+    Ok((id, list))
+}
+
+/// Whether the list has an assistant that isn't off.
+fn has_one(list: &Value) -> bool {
+    let about = &list["about"];
+    about["running"] != "off" && (about["running"] != "setting_up" || list["setup"].is_object())
+}
+
+/// The list as it is named to its owner.
+fn named(files: &Files) -> String {
+    format!(
+        "{} ({}, profile {})",
+        line(&format!("{:?}", files.title), 100),
+        line(&files.project, 200),
+        line(&files.profile, 100),
+    )
+}
+
+/// Start an assistant for the list and switch it on.
+async fn start(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<i32> {
+    let (id, list) = theirs(client, files).await?;
+    let failed = list["setup"]["state"] == "failed";
+    if has_one(&list) && !failed {
+        anyhow::bail!(
+            "nothing was changed: this list has an assistant already, or one is being set up"
+        );
+    }
+    let open = list["changes"].as_object().into_iter().flatten();
+    let open = open.filter(|(_, c)| c["open"] == true).count();
+    if open > 0 {
+        anyhow::bail!(
+            "nothing was changed: {open} proposals wait for your yes or no on the list's page. Answer them, \
+             then run the take-over again without --start: the scripts come only after your yes to the stages"
+        );
+    }
+    println!(
+        "Starts a new session on a remote machine as the assistant of {}, and switches it on. It gets all tools, \
+         reads the list and starts sessions for what is on it. What it may decide, as you set it:",
+        named(files)
+    );
+    for a in list["areas"].as_array().into_iter().flatten() {
+        let text = |k: &str| line(a[k].as_str().unwrap_or_default(), 200);
+        let offered = a["offered"].as_array().into_iter().flatten();
+        let does = offered.filter(|o| o["level"] == a["level"]);
+        let does = does.filter_map(|o| o["does"].as_str()).next();
+        println!("  - {}: {}", text("name"), line(does.unwrap_or("?"), 300));
+    }
+    let rules = list["rules"].as_object().into_iter().flatten();
+    let rules = rules.filter(|(_, r)| r["ended_at"].is_null()).count();
+    println!("Rules on the list's page that it goes by: {rules}.\n");
+    if dry_run {
+        println!("Nothing was changed (--dry-run).");
+        return Ok(0);
+    }
+    if !agreed("Start it and switch it on?").await? {
+        return Ok(1);
+    }
+    let body = json!({
+        "profile": list["profile"], "project": list["project"], "title": list["about"]["title"],
+        "again": failed, "taken_over": list["areas"],
+    });
+    let done = client.assistant_start(body).await.map_err(|e| {
+        let refused = e.downcast_ref::<Refused>().is_some();
+        let e = plain(e);
+        match refused {
+            true => e,
+            false => e.context("no answer came, so it may still start: --off switches it off"),
+        }
+    })?;
+    println!(
+        "Started on {}. To switch it off: this command with --off.",
+        line(done["machine"].as_str().unwrap_or_default(), 100)
+    );
+    match done["waits"].as_str() {
+        None => println!("The assistant of list {} is on.", line(&id, 40)),
+        Some(why) => println!(
+            "It can only read so far: {}. pooltime tries again by itself.",
+            line(why, 300)
+        ),
+    }
+    Ok(0)
+}
+
+/// Switch the assistant of `list` off, as the owner said, and say what is still to come.
+async fn turn_off(client: &Client, id: &str, list: &Value) -> anyhow::Result<()> {
+    let waits = client.assistant_off(id).await.map_err(plain)?;
+    if !list["setup"].is_object() {
+        println!(
+            "Its assistant is off. Its session was named by hand and keeps its own tools: end it yourself."
+        );
+    } else if let Some(why) = waits {
+        println!(
+            "Its assistant is off: the fleet server refuses it everything. Its machine has not confirmed that \
+             it can only read: {}.",
+            line(&why, 300)
+        );
+    } else {
+        println!("Its assistant is off.");
+    }
+    Ok(())
+}
+
+/// What a machine says can't move the cursor or hide anything.
+fn plain(e: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(line(&format!("{e:#}"), 600))
+}
+
+async fn off(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<i32> {
+    let (id, list) = theirs(client, files).await?;
+    if !has_one(&list) {
+        println!("It has no assistant that is on. Nothing to do.");
+        return Ok(0);
+    }
+    println!("Switches off the assistant of {}.", named(files));
+    if dry_run {
+        println!("Nothing was changed (--dry-run).");
+        return Ok(0);
+    }
+    if !agreed("Switch it off? The list and the sessions it started stay.").await? {
+        return Ok(1);
+    }
+    turn_off(client, &id, &list).await?;
+    Ok(0)
+}
+
+/// Delete the list of the files' profile and project, if it has something from them.
+async fn back(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<i32> {
+    let (id, list) = theirs(client, files).await?;
+    if list["taken_over"]["made"] != true {
         anyhow::bail!(
             "that list was there before these files were taken over into it, so this doesn't delete it. \
              It does nothing while its assistant is off"
@@ -129,13 +268,15 @@ async fn back(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<i
     let all: Vec<&Value> = all.flat_map(|o| o.values()).collect();
     let from = all.iter().filter(|v| v["before"].is_object()).count();
     println!(
-        "The list {} ({}, profile {}): {from} things from the files, {} that came since. Your answers to \
+        "The list {}: {from} things from the files, {} that came since. Your answers to \
          what was proposed, and its levels, go too.",
-        line(&format!("{:?}", files.title), 100),
-        line(&files.project, 200),
-        line(&files.profile, 100),
+        named(files),
         all.len() - from,
     );
+    let on = has_one(&list);
+    if on {
+        println!("Its assistant is switched off first.");
+    }
     if dry_run {
         println!("Nothing was changed (--dry-run).");
         return Ok(0);
@@ -143,7 +284,12 @@ async fn back(client: &Client, files: &Files, dry_run: bool) -> anyhow::Result<i
     if !agreed("Delete it, with all of that? It can't be undone; the files stay.").await? {
         return Ok(1);
     }
-    client.list_delete(&id).await?;
+    if on {
+        turn_off(client, &id, &list).await?;
+    }
+    // Refused as long as its machine may still let it work.
+    let gone = client.list_delete(&id).await.map_err(plain);
+    gone.context("the list was not deleted: run this again later")?;
     println!("Deleted. The files are as they were: their assistant can go on with them.");
     Ok(0)
 }
@@ -153,6 +299,9 @@ pub async fn run(client: &Client, args: TakeOverArgs) -> anyhow::Result<i32> {
     let read::Folder { files, at_work } = read::folder(&args.folder, now)?;
     if args.back {
         return back(client, &files, args.dry_run).await;
+    }
+    if args.off {
+        return off(client, &files, args.dry_run).await;
     }
     let areas: BTreeMap<String, String> = args.areas.into_iter().collect();
     let mut body = json!({ "files": files, "areas": areas, "without": args.without });
@@ -167,12 +316,24 @@ pub async fn run(client: &Client, args: TakeOverArgs) -> anyhow::Result<i32> {
         }
     })?;
     let a = read_answer(&first)?;
+    if args.start {
+        if a.changes {
+            anyhow::bail!(
+                "nothing was changed: not all of it is on the list yet. Run this without --start first, and \
+                 give --start the same --area and --without"
+            );
+        }
+        if at_work && !args.dry_run {
+            anyhow::bail!(AT_WORK);
+        }
+        return start(client, &files, args.dry_run).await;
+    }
     println!(
         "{}\n",
         shown(&files.title, &files.project, &files.profile, &a)
     );
     if !a.changes {
-        println!("All of it is there already. Nothing to do.");
+        println!("All of it is there already. Nothing to do. To start its assistant: --start.");
         return Ok(0);
     }
     if args.dry_run {
@@ -180,10 +341,7 @@ pub async fn run(client: &Client, args: TakeOverArgs) -> anyhow::Result<i32> {
         return Ok(0);
     }
     if at_work {
-        anyhow::bail!(
-            "nothing was changed: its assistant still works on these files. End it first \
-             (`assistant stop FOLDER`), or what it notes from now on is missing here"
-        );
+        anyhow::bail!(AT_WORK);
     }
     if !agreed("Take it over? Its files stay as they are.").await? {
         return Ok(1);
