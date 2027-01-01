@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use super::news::{on_lists, stopped, AWAY_FOR_GOOD, LOOK_EVERY};
-use super::Head;
+use super::{Head, ListStore};
 use crate::fleet::list::listed::Listed;
 use crate::fleet::list::{Running, Whole};
 use crate::fleet::proto::{AlertsWith, FleetSession, SessionInfo, With};
@@ -93,7 +93,7 @@ pub(in crate::fleet::server) async fn see(state: &FleetState) -> Arc<Vec<Asking>
         // Nothing new, or they can't be read now.
         _ => all,
     };
-    let changed = {
+    let (changed, over) = {
         let mut reg = state.registry();
         let snap = reg.snapshot(Instant::now());
         let (alerts, mut let_go) = sorted(
@@ -109,38 +109,89 @@ pub(in crate::fleet::server) async fn see(state: &FleetState) -> Arc<Vec<Asking>
             .filter(|s| covers::asks(&s.info))
             .map(|s| s.info.session_id.as_str())
             .collect();
-        let listed = listed(&all, snap.sessions.iter().chain(&snap.offline_sessions));
-        reg.set_listed(listed) | reg.set_alerts(alerts, let_go, |id| asking.contains(id))
+        let listed = listed(
+            &all,
+            snap.sessions.iter().chain(&snap.offline_sessions),
+            now_ms(),
+        );
+        let over = went_on(&all, &snap.sessions, |id| reg.asks_since(id));
+        let changed =
+            reg.set_listed(listed) | reg.set_alerts(alerts, let_go, |id| asking.contains(id));
+        (changed, over)
     };
     if changed {
         state.bump();
     }
+    if !over.is_empty() {
+        let note = |l: &ListStore| {
+            for (list, n) in over {
+                let deed = ("server", "saw a session go on");
+                l.change(&list, deed, now_ms(), |_, w| Ok(w.went_on(n)))?;
+            }
+            Ok(())
+        };
+        on_lists(state, note).await;
+    }
     all
 }
 
-/// What `sessions` need that stands on a list, and whose that is.
+/// What `sessions` need that stands on a list, and whose that is. Not on that of an assistant that is gone:
+/// nobody reads the answer there.
 fn listed<'a>(
     all: &[Asking],
     sessions: impl Iterator<Item = &'a FleetSession> + Clone,
-) -> HashMap<String, (Listed, With)> {
-    let mut out = HashMap::new();
+    now: u64,
+) -> HashMap<String, Vec<(Listed, With)>> {
+    let mut out: HashMap<_, Vec<_>> = HashMap::new();
     for a in all {
-        let me = sessions.clone().map(|s| &s.info).find(|i| a.is_its(i));
-        let Some(me) = me else { continue };
+        let me = sessions.clone().find(|s| a.is_its(&s.info));
+        let Some(me) = me.filter(|s| works(s, now)) else {
+            continue;
+        };
         let with = With {
-            name: me.name.clone(),
-            session: me.session_id.clone(),
+            name: me.info.name.clone(),
+            session: me.info.session_id.clone(),
             pending: false,
         };
+        let (profile, project) = (&a.head.profile, &a.head.project);
         for s in sessions.clone().map(|s| &s.info) {
-            let its = a.whole.listed(s);
-            if a.may_have(s) && !a.is_its(s) && its != Listed::default() {
-                out.entry(s.session_id.clone())
-                    .or_insert((its, with.clone()));
+            let its: Vec<_> = a.whole.listed(s).map(|l| (l, with.clone())).collect();
+            if !its.is_empty() && a.whole.asks_for(profile, project, s) {
+                out.entry(s.session_id.clone()).or_default().extend(its);
             }
         }
     }
     out
+}
+
+/// The questions, by list and number, that stand for a text with which their session no longer waits, as far as
+/// its machine says. `since`: [`crate::fleet::server::registry::Registry::asks_since`]. Kept on the list, as
+/// this server forgets when a wait began.
+fn went_on(
+    all: &[Asking],
+    sessions: &[FleetSession],
+    since: impl Fn(&str) -> Option<(u64, bool)>,
+) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    for a in all {
+        for s in sessions.iter().map(|s| &s.info) {
+            let line = match covers::wait(s) {
+                Some(covers::Wait::Text(line)) => Some(line),
+                _ => None,
+            };
+            let began = since(&s.session_id).and_then(|(at, saw)| saw.then_some(at));
+            let waits = |l: &Listed| line.as_ref().is_some_and(|t| l.is_text(t, began));
+            let gone = (a.whole.listed(s)).filter(|l| l.need.text.is_some() && !l.need.over);
+            out.extend(gone.filter(|l| !waits(l)).map(|l| (a.head.id.clone(), l.n)));
+        }
+    }
+    out
+}
+
+/// Whether an assistant's session reads what its owner says: nobody stopped it, and it isn't away for good.
+fn works(s: &FleetSession, now: u64) -> bool {
+    let gone = |at: u64| now.saturating_sub(at) >= AWAY_FOR_GOOD;
+    !stopped(&s.info) && !s.offline_since.is_some_and(gone)
 }
 
 /// Whose alert speaks for which of `sessions`, and which are to speak for themselves, as their assistant
@@ -157,10 +208,7 @@ fn sorted<'a>(
     let (mut alerts, mut let_go) = (HashMap::new(), HashSet::new());
     for a in all.iter().filter(|a| a.is_on()) {
         let me = sessions.clone().find(|s| a.is_its(&s.info));
-        let works = me.is_some_and(|s| {
-            let gone = |at: u64| now.saturating_sub(at) >= AWAY_FOR_GOOD;
-            !stopped(&s.info) && !s.offline_since.is_some_and(gone)
-        });
+        let works = me.is_some_and(|s| works(s, now));
         let with = AlertsWith {
             list: a.head.id.clone(),
             session: a.goes_by(sessions.clone()),

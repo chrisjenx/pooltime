@@ -223,6 +223,16 @@ impl ListStore {
         Ok(kept.filter_map(read).collect())
     }
 
+    /// Whether the owner answered the flag raised at `since` on one of the lists.
+    pub fn flag_answered(&self, since: u64) -> Result<bool, ListError> {
+        for (h, _) in self.all()? {
+            if self.read(&h.id)?.1.flag_answered(since) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn read(&self, id: &str) -> Result<(Head, Whole), ListError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;

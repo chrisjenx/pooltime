@@ -1,59 +1,105 @@
 //! What a session waits for that its assistant asks on the list: that stands there, once, and the session
 //! doesn't ask for the owner beside it. Worked out from the list, never kept.
 //!
-//! Only what the session wrote in its text, which Claude Code reads as a question, and a flag that its agent
-//! raised. A dialog and a permission prompt always show, and so does what is in doubt.
+//! Only what the assistant says a question stands for, as it was when it asked: what the session wrote in its
+//! text, which Claude Code reads as a question, or the flag that its agent raised. What comes up after that
+//! shows, a dialog and a permission prompt always do, and so does what is in doubt.
 
-use super::{Question, Whole};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::Whole;
 use crate::fleet::proto::{FlagSource, NeedsYou, SessionInfo};
 
-/// Which needs of a session stand on a list ([`Whole::listed`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The one need of a session that a question stands for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Need {
+    pub session: String,
+    /// What it waits with in its text ([`mark`]): its words are not the list's to keep.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The session was seen without that since: in the same words it is a new question.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub over: bool,
+    /// When the flag was raised (Unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flag: Option<u64>,
+}
+
+/// What tells `line` from another one.
+pub fn mark(line: &str) -> String {
+    let d = Sha256::digest(line.as_bytes());
+    d.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+impl Need {
+    /// Whether it is `line`, which the session waits with now.
+    pub fn is_text(&self, line: &str) -> bool {
+        !self.over && self.text.as_ref().is_some_and(|t| *t == mark(line))
+    }
+
+    /// Whether it is `f`, which the session's agent raised.
+    pub fn is_flag(&self, f: &NeedsYou) -> bool {
+        f.source == FlagSource::Agent && self.flag == Some(f.since)
+    }
+}
+
+/// A need that stands on a list, or stood there and was answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listed {
-    /// What it wrote is asked there now.
-    open: bool,
-    /// When the last of its questions that the owner answered was answered (Unix ms): what it wrote before
-    /// that has its answer.
-    answered: u64,
-    /// When the assistant last asked what the session itself needs: a flag from before that is the same need.
-    flag: u64,
+    /// The number of its question.
+    pub n: u64,
+    pub need: Need,
+    /// When it was asked there, by the server's clock (Unix ms).
+    pub at: u64,
 }
 
 impl Listed {
-    /// Whether what it wrote at `at` is asked there, or was answered since.
-    pub fn has_text(&self, at: Option<u64>) -> bool {
-        self.open || at.is_some_and(|at| at <= self.answered)
-    }
-
-    /// Whether `f` is asked there, or was answered.
-    pub fn has_flag(&self, f: &NeedsYou) -> bool {
-        f.source == FlagSource::Agent && f.since <= self.flag
+    /// Whether it is `line`, which the session waits with. `began`: when the server saw that begin, if it did.
+    pub fn is_text(&self, line: &str, began: Option<u64>) -> bool {
+        self.need.is_text(line) && began.is_none_or(|b| b <= self.at)
     }
 }
 
 impl Whole {
-    /// What of the needs of `s` stands on this list: in a question that names it, or for its text in one about
-    /// a request that it is or was on.
-    pub fn listed(&self, s: &SessionInfo) -> Listed {
-        let named = |q: &Question| q.session.as_deref().is_some_and(|id| s.is(id));
-        // With another one on it, nobody can tell whose question it is.
-        let on = |n: u64| {
-            let who = self.requests.get(&n).map(|r| &r.who[..]);
-            matches!(who, Some([w]) if s.is(&w.id))
-        };
-        let about = |q: &Question| q.request.is_some_and(on);
-        let mut out = Listed::default();
-        // One that was taken back says nothing of the need.
-        for q in self.questions.values().filter(|q| q.settled_at.is_none()) {
-            let named = named(q);
-            if named {
-                out.flag = out.flag.max(q.at);
-            }
-            if named || (q.session.is_none() && about(q)) {
-                out.open |= q.open();
-                out.answered = out.answered.max(q.answer.as_ref().map_or(0, |a| a.at));
-            }
+    /// Whether the assistant of this list, of `profile` and `project`, may say that it asks for `s`: a session
+    /// of its project, or one that it started or had on a request.
+    pub fn asks_for(&self, profile: &str, project: &str, s: &SessionInfo) -> bool {
+        let same = s.profile.as_deref() == Some(profile);
+        let own = self.about.assistant.as_deref().is_some_and(|a| s.is(a));
+        let had = || self.its_sessions().iter().any(|id| s.is(id));
+        self.has_session(profile, project, s) || (same && !own && had())
+    }
+
+    /// The needs of `s` that stand on this list. One that was taken back says nothing of the need.
+    pub fn listed<'a>(&'a self, s: &'a SessionInfo) -> impl Iterator<Item = Listed> + 'a {
+        let all = self
+            .questions
+            .iter()
+            .filter(|(_, q)| q.settled_at.is_none());
+        all.filter_map(move |(n, q)| {
+            let need = q.need.clone().filter(|n| s.is(&n.session))?;
+            Some(Listed {
+                n: *n,
+                need,
+                at: q.at,
+            })
+        })
+    }
+
+    /// Whether the owner answered a question that stands for the flag raised at `since`.
+    pub fn flag_answered(&self, since: u64) -> bool {
+        let its = |n: &Need| n.flag == Some(since);
+        let mut all = self.questions.values();
+        all.any(|q| q.answer.is_some() && q.need.as_ref().is_some_and(its))
+    }
+
+    /// The session of question `n` was seen without the text that it stands for.
+    pub fn went_on(&mut self, n: u64) {
+        let q = self.questions.get_mut(&n);
+        if let Some(need) = q.and_then(|q| q.need.as_mut()) {
+            need.over = true;
         }
-        out
     }
 }

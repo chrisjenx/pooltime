@@ -329,7 +329,7 @@ pub struct Registry {
     /// The sessions of assistants that were stopped ([`Registry::set_alerts`]).
     let_go: HashSet<String>,
     /// What sessions need that stands on an assistant's list, and whose that is ([`Registry::set_listed`]).
-    listed: HashMap<String, (Listed, With)>,
+    listed: HashMap<String, Vec<(Listed, With)>>,
     /// The flags agents raised for their sessions, by session id.
     needs_you: HashMap<String, NeedsYou>,
     /// What the sessions told their owner, by session id.
@@ -689,7 +689,7 @@ impl Registry {
     }
 
     /// What sessions need that their assistant asks on its list: it stands there. Whether that changed.
-    pub fn set_listed(&mut self, listed: HashMap<String, (Listed, With)>) -> bool {
+    pub fn set_listed(&mut self, listed: HashMap<String, Vec<(Listed, With)>>) -> bool {
         let changed = self.listed != listed;
         if changed {
             self.listed = listed;
@@ -983,10 +983,16 @@ impl Registry {
     /// Whose list has what `s` only wrote. Not for one whose assistant answers that anyway: how long it waits
     /// for that is counted ([`covers::for_assistant`]).
     fn text_listed(&self, s: &SessionInfo) -> Option<With> {
-        let (listed, with) = self.listed.get(&s.session_id)?;
-        let wrote = s.activity.as_ref().and_then(|a| a.since);
-        let its = covers::read_in_text(s) && !covers::for_assistant(s) && listed.has_text(wrote);
-        its.then(|| with.clone())
+        let all = self.listed.get(&s.session_id)?;
+        let Some(covers::Wait::Text(line)) = covers::wait(s) else {
+            return None;
+        };
+        if !covers::read_in_text(s) || covers::for_assistant(s) {
+            return None;
+        }
+        let began = self.asking.get(&s.session_id).and_then(|a| a.at);
+        let its = all.iter().find(|(l, _)| l.is_text(&line, began));
+        its.map(|(_, with)| with.clone())
     }
 
     /// Since when this server sees session `id` wait for the answer that it waits for (Unix ms), and
@@ -1005,8 +1011,9 @@ impl Registry {
     ) -> (Option<NeedsYou>, Option<With>) {
         let raised = self.agents_flag(&s.session_id);
         let on_list = |f: &NeedsYou| {
-            let (listed, with) = self.listed.get(&s.session_id)?;
-            listed.has_flag(f).then(|| with.clone())
+            let mut all = self.listed.get(&s.session_id)?.iter();
+            all.find(|(l, _)| l.need.is_flag(f))
+                .map(|(_, with)| with.clone())
         };
         let with =
             (raised.as_ref()).and_then(|f| covers::flag(s, f, boards).or_else(|| on_list(f)));

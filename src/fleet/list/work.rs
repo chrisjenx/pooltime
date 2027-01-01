@@ -170,7 +170,9 @@ pub struct Ask {
     pub kind: String,
     pub for_good: bool,
     pub request: Option<String>,
-    pub session: Option<String>,
+    /// As the server found it, never as it was said.
+    #[serde(skip)]
+    pub need: Option<super::listed::Need>,
     pub stage: Option<String>,
     pub yes: Option<usize>,
     /// The areas it falls under, each with the level that would let the assistant decide it.
@@ -929,7 +931,7 @@ impl Whole {
             .to_lowercase(),
             for_good: a.for_good,
             request,
-            session: a.session,
+            need: a.need,
             stage,
             yes,
             areas,

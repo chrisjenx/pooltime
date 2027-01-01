@@ -253,12 +253,18 @@ pub(super) fn one_line_of(text: &str, max: usize) -> Option<String> {
 
 impl FleetState {
     /// `session_id`'s agent needs its owner for `what`, and can't go on without if `blocked`. It
-    /// replaces the flag it raised before; the same `what` again keeps its start.
+    /// replaces the flag it raised before; the same `what` again keeps its start, unless the owner
+    /// answered that one on a list: then it needs something again.
     pub fn raise_flag(&self, session_id: &str, what: &str, blocked: bool) -> anyhow::Result<()> {
         let what = one_line(what).context("say what the session needs")?;
+        // In doubt it shows: a new one does.
+        let answered = |since: u64| {
+            let lists = self.lists.as_ref();
+            lists.is_some_and(|l| l.flag_answered(since).unwrap_or(true))
+        };
         self.update_flag(session_id, |old| {
             let since = old
-                .filter(|f| f.what == what)
+                .filter(|f| f.what == what && !answered(f.since))
                 .map_or_else(crate::util::now_ms, |f| f.since);
             Some(NeedsYou {
                 what,
