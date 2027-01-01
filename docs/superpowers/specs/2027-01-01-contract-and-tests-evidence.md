@@ -33,9 +33,9 @@ contract by example, and a change to it runs the app's checks. What it leaves op
 | Case | What happens |
 |---|---|
 | Unknown field, server to app | Ignored |
-| Unknown field, app to server | Mostly ignored. The routes for lists, prompts and closing a question refuse the whole request (`deny_unknown_fields`), so a newer app that adds a field there is refused by an older server |
-| Missing field | A default, on both sides; an error where a request needs it |
-| Unknown value of a kind | `Unknown` where the type has one (`serde(other)`, and hand-written readers in the app). Else the app takes the field's default |
+| Unknown field, app to server | Mostly ignored. The routes for lists, assistants and their set-up, prompts and closing a question refuse the whole request (`deny_unknown_fields`), so a newer app that adds a field there is refused by an older server |
+| Missing field | Mostly a default, on both sides. An error where a request needs it, and for the app in the answer to joining |
+| Unknown value of a kind | `Unknown` where the type has one (`serde(other)`, and hand-written readers in the app). Else the app takes the field's default. Four Rust kinds (`StartOn`, `NewsOutcome`, `SyncOutcome`, `PromptType`) have none: by serde's rules such a message fails, unless the field is read in its own way (not run) |
 | Unknown command to an older agent | It answers that it doesn't support it |
 | Abilities | Machines and server list capabilities, and the newer side asks before it uses one |
 
@@ -43,7 +43,7 @@ contract by example, and a change to it runs the app's checks. What it leaves op
 
 - Of the types with the same name, the app reads **no field that Rust doesn't have**.
 - A trial read the example list strictly with the app's own code. It names 6 fields the app drops, one
-  of them put there on purpose as "from a newer agent". The test took 23 s on a laptop, build included,
+  of them put there on purpose as "from a newer agent". The test took 23 s on a development machine, build included,
   and has to keep a short list of what is dropped knowingly.
 - **Across 108 releases (1.6.0 to 1.95.0) no example lost a field or changed a type.** In `proto.rs` no
   field changed its type (1.5.0 on); 219 fields and kinds went, nearly all with features that were removed.
@@ -76,7 +76,7 @@ Two more (#116, #529) had to do with older versions, but not with messages.
 | **Protobuf + gRPC** | Field numbers, clear rules, `buf breaking` | `kotlinx.rpc` calls gRPC for Kotlin Multiplatform a preview. Every message, route and the browser page would change, with both ways at once for as long as old apps live |
 | **Protobuf + Connect** | Speaks plain HTTP; there is a Rust server that fits axum | `connect-kotlin` is in beta, and its README names only Android and JVM |
 | **Protobuf as the schema over today's HTTP** | One source for the types. Square's Wire makes Kotlin for iPhone too | Protobuf's own JSON is not today's: large numbers become strings, names become camelCase by default, and its docs say it evolves less safely than the binary form |
-| **FlatBuffers** | Fast reading without parsing | Its Kotlin page says JVM only, "Kotlin Native … not supported", so no iPhone. Speed is not the problem here |
+| **FlatBuffers** | Fast reading without parsing | Its Kotlin page still says "Kotlin Native … not supported". A generator and runtime for Kotlin Multiplatform are in its repository; no stable release was found. Speed is not the problem here |
 | **Types made from Rust** (typeshare) | One source, no second set by hand | Stops at `serde(flatten)`, and needs tag and content on enums. The list, a session and every command use what it can't do |
 | **JSON Schema from Rust** (schemars), then OpenAPI to Kotlin | schemars follows serde, `flatten` included | The Kotlin generator's support for unknown enum values and tagged kinds is recent or optional. About 140 derives in `proto.rs` alone to extend, and the app's types replaced |
 
@@ -117,9 +117,10 @@ green runs on `main`, 39 of the app's checks, 7 published releases. Minutes, med
 | With macOS, had none waited | 9.4 | 10.9 |
 | `main` after a merge | 19.9 | 40.8 |
 
-**A release:** published after 37 min (31 to 50, seven releases). The Mac build takes 34 to 36 of them, the same
-build on Linux 17, the app 5, signing and publishing about 1. Nothing but the Mac build matters.
-Release 1.95.0 took 55 min: 16 waiting for a Mac, 38 building, 1 publishing. Linux was done after 19.
+**A release**, once it is started: published after 37 min (31 to 50, seven releases). The Mac build takes 24 to 37 of
+them (median 35), and two of the seven waited 6 and 12 min for a Mac first. The same build takes 17 on Linux, the app
+5, signing and publishing about 1. Nothing but the Mac build matters. Release 1.95.0, after those seven, took 55 min:
+16 waiting for a Mac, 38 building, 1 publishing. Before a release starts, the Mac checks on `main` have to be green.
 
 **The Macs:** five at a time for the account. In 19.4 hours they worked 3,336 minutes, and all five were
 busy for 6.3 hours. 1,614 minutes (48 %) were tests of pull requests, 390 the extra build on `main`, 270
@@ -140,16 +141,17 @@ and more with four, so read it as a range.
 "Ready only" looks better than it is: two thirds of the minutes go to drafts, but 62 of them became ready in
 that time and would then have run. "Both" gains nothing over the third rule.
 
-- Of 138 changes merged since 29 December, 117 ran on Macs and 60 touched a file with code for macOS
+- Of 138 changes merged since 29 December, 117 needed Macs by today's rule and 60 touched a file with code for macOS
   (53 of 769 files; found by words such as `target_os = "macos"` and `launchctl`). The replay picks
   that share at random.
-- **The risk.** In the same time 37 runs of pull requests failed, 5 of them only on a Mac: three in tests of the
+- **The risk.** In the 19 hours of the records 37 runs of pull requests failed, 5 of them only on a Mac: three in tests of the
   terminal view, one in a test of stopping the service, and one because a test was too slow. Whether those were real faults
-  or tests that depend on speed was not looked into. They would have come up on `main`.
+  or tests that depend on speed was not looked into. Where such a change touches no Mac code, it would have come up on `main` instead.
 - `main` runs every test on Macs, and a release already has to wait for that.
-- The same rule can hold for the iPhone checks (only for iPhone code). It isn't in the replay.
+- The same rule can hold for the iPhone checks (only for iPhone code). It isn't in the replay. Until then a change to the app still waits for the iPhone job:
+  its checks take 11 min at the median and 27 for the slowest tenth.
 
-### Where a release can lose time (measured on a laptop)
+### Where a release can lose time (measured on a development machine)
 
 `Cargo.toml` has the release built with `codegen-units = 1`: the compiler works on pooltime's own code
 with one core, however many there are. The same code, built twice from nothing, both limited to 3 jobs
@@ -161,7 +163,7 @@ as GitHub's Macs have 3 cores:
 | Of it pooltime's own code | 902 s | 238 s |
 | Size of the program | 49.5 MB | 61.7 MB |
 
-- **Estimate:** at the same rate the Mac build goes from 34–38 min to 11–13, and the Linux ones from 17 to 6.
+- **Estimate:** at the same rate the Mac build goes from 24–38 min to 8–12, and the Linux ones from 17 to 6.
   A release would then take about 15 min, plus what it waits for a Mac.
 - **Not known:** GitHub's Macs have 7 GB of memory, and 16 parts need more at once than one. If that is too much, 4 is
   the next try. Nor how much slower the program gets; it mostly waits for the network, so probably little.
@@ -183,17 +185,17 @@ as GitHub's Macs have 3 cores:
 | Server and agent together through restarts and moves | 20 | Mostly needs the real agent |
 | Not a fault a test finds (wishes, updates, flaky tests) | 18 | |
 | System, network, GitHub, Homebrew | 17 | |
-| **The real app and a real server together** | 4 | #148, #458, #773, #864 |
+| **The real app and a real server together** | 4 | #148, #458, #773, #864. As the test is now perhaps only #458: it sends no pictures, and runs neither assistants nor screens |
 | Old and new versions together | 2 | #116, #529 |
 | Shape of a message | 0 | |
 
-One cause each, by judgement; several pull requests held many small faults. "Perhaps 7" adds #586, #874 and
-#876, where the server was wrong by itself: a guess.
+One cause each, by judgement; several pull requests held many small faults. 
 
-Of the audit's eight faults its sequences and scenarios show five: 2, 3 (by chance), 4, 5 and 6. Faults 1 and 7
+Of the audit's eight faults, its tests with the real app and server show five: 5 and 6 in random sequences, 3 by
+chance, 2 and 4 by a test written for that fault. Faults 1 and 7
 have Rust tests of their own, 8 was only read.
 
-### The sequences (measured on a laptop)
+### The sequences (measured on a development machine)
 
 The audit's test from #935, with 12 seeds (1 to 10, 12, 13) of about 60 steps each, in a copy of that branch:
 
@@ -202,23 +204,23 @@ The audit's test from #935, with 12 seeds (1 to 10, 12, 13) of about 60 steps ea
 | 6 at once | 96 s |
 | 12 at once, five runs | 65 s each; **all 60 sequences green**, so no chance failure in these |
 | Work for the processor | little: it mostly waits |
-| Compiling the server's test program from nothing | 90 s on 18 cores. CI has it already from its Linux build |
+| Compiling the server's test program from nothing | 90 s on a fast machine. CI has it already from its Linux build |
 
-**In CI (estimate, from the steps above):** they can start when the Linux build is there (3.8), then need
-0.7 to set up, 1.3 to compile the app's core, and 1 to 1.6 to run: done after about 7 to 7.5 minutes,
-before the 8.8 that the rest takes. Only for changes to the app's core or the fleet. No Mac.
+**Where they run.** The owner decided on 1 January that the sequences stay out of the checks of pull requests for now
+(the audit, "Advice"). So the proposal has them at night only. Should that change: by estimate they would be done
+after about 7.5 minutes, before the 8.8 of the other checks (3.8 for the Linux build, 0.7 to set up, 1.3 to compile
+the app's core, 1 to 1.6 to run). That needs the app's build and the server's test program in one workflow; today they are in two.
 
 **What to mind:**
-- The seeds were chosen among those that pass today. The ones that fail wait for #922, #930 and the fixes of
-  #924 and #926, and join after that.
-- A sequence depends on timing, so a red one may not fail again. It must print its log, and may not be
-  tried again until it is green without an issue for it.
+- The 12 seeds were chosen because they pass today, so they show none of the faults that are open now. They hold what
+  works. Those that fail join when #922, #930 and the fixes of #924 and #926 are in. At night, new seeds too.
+- A sequence depends on timing, so a red one may not fail again. It must print its log and open an issue.
 - The sessions in it are made up. They don't show how Claude Code behaves.
 
 ### The smallest set
 
 1. The contract's four points above: one pull request, in checks that run anyway.
-2. The sequences: one pull request on top of #935.
+2. The sequences and the audit's tests of single faults, at night: one pull request on top of #935.
 3. Later, and only if wanted: one set of recorded Claude Code files that all its rules for "a question is
    open" are tried on. The audit names 7 repeated fixes around that. Runs in seconds.
 
