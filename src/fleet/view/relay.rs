@@ -4633,7 +4633,7 @@ mod tests {
             "stty raw -echo; echo READY; {go}; {lost}; {wait_back}; \
              {is_back}; {wait_show}; \
              printf 'NEW\\r\\n{r}\\r\\n\\342\\235\\257 \\r\\n{r}\\r\\n'; \
-             head -c {n} > {got}; sleep 0.2",
+             head -c {n} > {got}.part; mv {got}.part {got}; sleep 0.2",
             n = image.len() + 3,
             wait_show = wait_for(&show),
             lost = mark_printf("lost;mini-1"),
