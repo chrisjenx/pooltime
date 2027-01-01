@@ -472,6 +472,7 @@ mod tests {
             "files",
             "images",
             "peek",
+            "peek_wrote",
             "model",
             "transcript",
             "transcript_at",
