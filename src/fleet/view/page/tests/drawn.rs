@@ -301,8 +301,10 @@ pub(super) fn listed() -> (Value, Snapshot) {
     l["questions"]["Q3"]["at"] = json!(NOW - 20 * MINUTE);
     let mut c = super::levels::rule_change();
     c["at"] = json!(NOW - 5 * MINUTE);
+    c["what"]["text"] = json!("what looks as in a picture you approved is a fix");
     l["changes"] = json!({"C1": c});
     l["about"]["left_at"] = json!(NOW - 24 * HOUR);
+    l["made_at"] = json!(NOW - 60 * DAY);
     l["messages"] = json!({
         "M1": {"text": "all of it", "at": NOW - 50 * DAY, "source": "pressed",
             "sorted_at": NOW - 49 * DAY, "seen_at": NOW - 49 * DAY},
@@ -411,7 +413,8 @@ fn at_their_step(size: (u16, u16)) -> Page_ {
     let r = &mut l["requests"]["R20"];
     r["kind"] = json!("code");
     r["passed"] = request("", &["planned", "building", "on the test shop"], "", 0)["passed"].take();
-    r["stands"] = json!({"state": "pass", "live": {"since": NOW - 2 * HOUR},
+    let look = "test.shop.example/cart";
+    r["stands"] = json!({"state": "pass", "live": {"since": NOW - 2 * HOUR, "proof": look},
         "press": {"title": "Postcode check", "closes": false,
             "items": [{"request": "R20", "title": "Postcode check"}]}});
     let mut p = shown(&l, f, size);
@@ -765,7 +768,7 @@ fn a_step_of_theirs_with_more_after_it_is_a_question() {
     l["requests"] = json!({"R1": r});
     l["questions"] = json!({});
     let mut p = shown(&l, f, (140, 40));
-    p.has(" ? Postcode check: fine to go on?   then: released · on the test shop since ");
+    p.has(" ? Postcode check: fine to go on?   on the test shop since ");
     p.has("the assistant    2h");
     p.has("2 to answer");
     at(&mut p, Spot::Request(1));

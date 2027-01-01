@@ -7,7 +7,9 @@ mod needs;
 mod scripts;
 mod setup;
 mod since;
-mod work;
+pub(super) mod work;
+
+pub(super) use itself::{first_of_more, NoTurn};
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -920,6 +922,7 @@ impl<'a> Builder<'a> {
                     self.push(line, Some(spot.clone()));
                 }
             }
+            self.once_more(key, Some(n), &spot);
         }
         let n = q.options.len() + 1;
         let spot = Spot::Choice(key.clone(), n);
@@ -929,7 +932,18 @@ impl<'a> Builder<'a> {
             Span::styled(format!("{n} ✎ "), style),
         ];
         let typed = self.page.words.own.get(key);
-        self.typed(lead, typed, "In my own words", style, spot);
+        self.typed(lead, typed, "In my own words", style, spot.clone());
+        self.once_more(key, None, &spot);
+    }
+
+    /// Under the answer that can't be undone, once `enter` was pressed on it: that nothing went out yet.
+    fn once_more(&mut self, key: &Key, picked: Option<usize>, spot: &Spot) {
+        let asks = (self.page.sure.as_ref())
+            .is_some_and(|(it, _)| *key == Key::Asked(it.question) && it.picked == picked);
+        if asks {
+            let text = "Not sent yet, as it can't be undone: enter once more sends it.";
+            self.text(text, 5, Style::new().fg(AMBER), Some(spot.clone()));
+        }
     }
 
     /// A line to write on: what is typed there, or `hint`.

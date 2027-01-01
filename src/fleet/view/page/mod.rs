@@ -56,9 +56,12 @@ const SELDOM: Duration = Duration::from_secs(30);
 const WATCHED: Duration = Duration::from_secs(5);
 /// How long an answer to a question takes at the most before another may be asked for.
 const GIVE_UP: Duration = Duration::from_secs(40);
-/// An `enter` within this long of the last one is that, held down: a keyboard waits so long at the most
-/// before it repeats a key.
+/// An `enter` within this long of the last one is that, held down: most keyboards begin to repeat a key
+/// sooner.
 const HELD_DOWN: Duration = Duration::from_millis(700);
+/// Two of them closer than this are one that is held down, which repeats. So long an answer that can't be
+/// undone waits before it goes: a slow keyboard's first repeat looks like a second press until the next one.
+const REPEATS: Duration = Duration::from_millis(500);
 /// How long a question's row says that whoever asked has the answer, before it leaves.
 const LEAVES: Duration = Duration::from_secs(5);
 /// How long until one that couldn't be handed over is tried again.
@@ -291,6 +294,18 @@ struct Unsure {
     shown: serde_json::Value,
     picked: Option<usize>,
     words: Option<String>,
+    /// A click that only brings the window to the front is no second `enter`, nor the other way round.
+    clicked: bool,
+}
+
+/// What was last pressed to do something.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Stroke {
+    #[default]
+    Enter,
+    /// An `enter` that is held down.
+    Repeat,
+    Click,
 }
 
 /// An answer on its way.
@@ -392,6 +407,8 @@ struct Words {
     limit: Input,
     /// What they changed and wrote on the page of a set-up.
     setup: setup::Draft,
+    /// The requests of which what is written in `tell` is missing.
+    lacks: HashSet<u64>,
     said: Vec<Said>,
     /// Words that didn't arrive, under the id they had: they may be there after all.
     retry: Vec<(String, Option<u64>, String)>,
@@ -443,7 +460,7 @@ struct Page {
     /// The level that the open levels were shown from.
     level_was: Level,
     /// The level that they set, until the list says that it is so.
-    setting: Option<(Area, Level)>,
+    setting: Option<levels::Setting>,
     /// The decision that they are asked about whether to undo it.
     undoing: Option<u64>,
     /// How reading the dialogs goes that aren't read yet.
@@ -456,6 +473,8 @@ struct Page {
     copied: Option<(Key, String)>,
     note: Option<(String, Instant)>,
     esc: Option<Instant>,
+    /// When they last did something here.
+    keyed: Option<Instant>,
     dropping: Option<u64>,
     /// The requests that were said to be fine here ([`press`]).
     fine: BTreeMap<u64, press::Fine>,
@@ -463,6 +482,13 @@ struct Page {
     missing: Option<u64>,
     /// An answer that can't be undone, with the question as it was shown: `enter` once more sends it.
     sure: Option<(Unsure, Instant)>,
+    /// Whether that it asks for it was on the screen.
+    sure_shown: bool,
+    stroke: Stroke,
+    /// `1` or `2` was the last key, and for which request: it may begin what they want to say.
+    began: Option<(char, u64, Instant)>,
+    /// When what a press on the request under the cursor does became something else.
+    other: Option<Instant>,
     /// When the last `enter` came.
     entered: Option<Instant>,
     /// The requests on it, with their state, when the cursor came among them: none changes its place
@@ -549,10 +575,15 @@ impl Page {
             copied: None,
             note: None,
             esc: None,
+            keyed: None,
             dropping: None,
             fine: BTreeMap::new(),
             missing: None,
             sure: None,
+            sure_shown: false,
+            stroke: Stroke::default(),
+            began: None,
+            other: None,
             entered: None,
             pinned: RefCell::default(),
             setup: setup::State::default(),
@@ -628,6 +659,12 @@ impl Page {
         };
         of(&mut self.at);
         of(&mut self.found_from);
+        if let Some((open, at)) = self.behind_mut() {
+            of(at);
+            if *open == Some(Open::Question(was.clone())) {
+                *open = Some(Open::Question(key.clone()));
+            }
+        }
         if let Some(d) = &mut self.digit {
             of(&mut d.was);
         }
@@ -829,8 +866,9 @@ impl App {
                     (None, None) => p.trouble.is_none(),
                     (None, Some(_)) => true,
                     (Some(r), h) => {
-                        let other =
-                            |h: &Head| h.rev > r.rev || (h.mark != r.mark && h.rev == r.rev);
+                        // A head without one says nothing of how its requests stand.
+                        let stands = |h: &Head| h.mark.is_some() && h.mark != r.mark;
+                        let other = |h: &Head| h.rev > r.rev || (h.rev == r.rev && stands(h));
                         h.is_some_and(other) || p.setup_asks(now)
                     }
                 };
@@ -884,6 +922,16 @@ impl App {
     }
 
     pub(super) fn list_came(&mut self, id: &str, got: Result<Read, NotRead>, now: Instant) {
+        let before = self.offered();
+        self.list_read(id, got, now);
+        let after = self.offered();
+        if let (Some(p), true) = (&mut self.lists.page, after != before && after.is_some()) {
+            // A `1` from just now was for what stood there.
+            p.other = Some(now);
+        }
+    }
+
+    fn list_read(&mut self, id: &str, got: Result<Read, NotRead>, now: Instant) {
         self.lists.flying = false;
         let Some(p) = self.lists.page.as_mut().filter(|p| p.list == id) else {
             return;
@@ -910,11 +958,7 @@ impl App {
                 }
                 (p.trouble, p.unread) = (None, None);
                 let there = |s: &Said| s.kept.is_some_and(|rev| rev <= read.rev);
-                let its = p.words.said.iter().filter(|s| there(s) && s.missing);
-                let lacks: Vec<u64> = its.filter_map(|s| s.about).collect();
                 p.words.said.retain(|s| !there(s));
-                // It is not among the finished any more, though the cursor is on it.
-                lacks.into_iter().for_each(|n| p.unpin(n));
                 let keys = read
                     .whole
                     .messages
@@ -979,6 +1023,14 @@ impl App {
             if p.open_question() == Some(&was) {
                 p.open = Some(Open::Question(key.clone()));
                 p.came_up = Some(Instant::now());
+            }
+            if let Some((open, at)) = p.behind_mut() {
+                if *open == Some(Open::Question(was.clone())) {
+                    *open = Some(Open::Question(key.clone()));
+                }
+                if *at == Spot::Question(was.clone()) {
+                    *at = Spot::Question(key.clone());
+                }
             }
             if p.at == Spot::Question(was) {
                 p.at = Spot::Question(key);
@@ -1250,11 +1302,16 @@ impl App {
             return;
         };
         let shown = q.asks();
+        let settles = is_for_good(q, picked);
         let p = self.lists.page.as_ref().expect("it is open");
         if p.open_question() != Some(&Key::Asked(n)) {
             return;
         }
+        let clicked = p.stroke == Stroke::Click;
         self.hold(Key::Asked(n), shown, picked, words, now);
+        if let Some(h) = self.lists.held.last_mut().filter(|_| settles && !clicked) {
+            h.due = now + REPEATS;
+        }
         self.close_answered(&Key::Asked(n), true, now);
     }
 
@@ -1274,14 +1331,65 @@ impl App {
             shown: q.asks(),
             picked,
             words: words.map(str::to_owned),
+            clicked: self
+                .lists
+                .page
+                .as_ref()
+                .is_some_and(|p| p.stroke == Stroke::Click),
         };
         let p = self.page();
-        let sure = p
-            .sure
-            .as_ref()
-            .is_some_and(|(was, at)| *was == it && now.saturating_duration_since(*at) >= HELD_DOWN);
-        p.sure = (!sure).then_some((it, now));
+        let was = p.sure.take().filter(|(was, _)| *was == it);
+        let asked = match was {
+            // Held down it asks anew each time, and too soon after the first it asks on.
+            Some((_, at)) if p.stroke != Stroke::Repeat => at,
+            _ => now,
+        };
+        let sure = now.saturating_duration_since(asked) >= HELD_DOWN;
+        p.sure = (!sure).then_some((it, asked));
         sure
+    }
+
+    /// What the page shows is on the screen: a second `enter` counts only from then on.
+    pub(super) fn page_shown(&mut self, now: Instant) {
+        if let Some(p) = &mut self.lists.page {
+            let shown = std::mem::replace(&mut p.sure_shown, p.sure.is_some());
+            if let Some((_, at)) = p.sure.as_mut().filter(|_| !shown) {
+                *at = now;
+            }
+        }
+    }
+
+    /// The `enter` that sent an answer for good to `key` is held down: it was no second one. The question
+    /// asks again.
+    fn not_sent_after_all(&mut self, key: &Key, now: Instant) -> bool {
+        let Some(list) = self.lists.page.as_ref().map(|p| p.list.clone()) else {
+            return false;
+        };
+        let its = |h: &Held| h.key == *key && h.list == list;
+        let waits = |h: &Held| h.state == HeldState::New && h.due > now;
+        let Some(i) = (self.lists.held.iter()).position(|h| its(h) && waits(h)) else {
+            return false;
+        };
+        let h = self.lists.held.remove(i);
+        let Key::Asked(question) = h.key else {
+            return false;
+        };
+        let last = h.shown["options"].as_array().map_or(0, Vec::len) + 1;
+        let p = self.page();
+        p.open = Some(Open::Question(key.clone()));
+        p.at = Spot::Choice(key.clone(), h.picked.unwrap_or(last));
+        if let Some(text) = h.words.as_ref().or(h.draft.as_ref()) {
+            put_back(p.words.own.entry(key.clone()).or_default(), text);
+        }
+        let it = Unsure {
+            question,
+            shown: h.shown,
+            picked: h.picked,
+            words: h.words,
+            clicked: false,
+        };
+        p.sure = Some((it, now));
+        true
     }
 
     /// Keep an answer to `key`, which was `shown`, until it is there.
@@ -1461,6 +1569,9 @@ impl App {
         if all.any(|w| w.said.iter().any(|s| s.kept.is_none()) || w.unsent()) {
             out.push("What you told your assistant may not have arrived: look at its list again.");
         }
+        if self.lists.page.as_ref().is_some_and(Page::presses) {
+            out.push("A request you said is fine, or took that back of, may not have changed: look at it again.");
+        }
         out.into_iter().map(str::to_owned).collect()
     }
 
@@ -1479,7 +1590,6 @@ impl App {
         let Some(i) = words.said.iter().position(|s| s.send_id == send_id) else {
             return;
         };
-        let lacks = words.said[i].about.filter(|_| words.said[i].missing);
         let why = match got {
             Ok(rev) if open && !has => {
                 words.said[i].kept = Some(rev);
@@ -1487,9 +1597,6 @@ impl App {
             }
             Ok(_) => {
                 words.said.remove(i);
-                if let (Some(p), Some(n)) = (&mut self.lists.page, lacks.filter(|_| open)) {
-                    p.unpin(n);
-                }
                 return;
             }
             Err(e) => match retry::refused(&e) {
@@ -1504,6 +1611,7 @@ impl App {
             None => &mut words.field,
         };
         put_back(input, &s.text);
+        words.lacks.extend(s.about.filter(|_| s.missing));
         words.retry.push((s.text, s.about, s.send_id));
         let title = self.page_read().and_then(|r| {
             let r = r.whole.requests.get(&s.about?)?;

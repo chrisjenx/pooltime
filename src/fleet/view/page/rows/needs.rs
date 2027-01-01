@@ -9,7 +9,7 @@ use super::super::super::model::{plain, wrap};
 use super::super::super::news::cut;
 use super::super::super::ui::{grey, AMBER};
 use super::super::{data, press, Open, Spot};
-use super::{bold, ends, green, group_name, width, Builder, Part, LOW, NARROW};
+use super::{bold, ends, fit, green, group_name, width, Builder, Part, LOW, NARROW};
 use crate::fleet::list::state::State;
 
 fn amber() -> Style {
@@ -81,15 +81,20 @@ impl Builder<'_> {
         let spot = Spot::Request(n);
         let (l, s) = (&self.read.whole, self.stood(n));
         let r = &l.requests[&n];
-        if let Some(f) = self.page.fine.get(&n) {
-            let (done, rest) = f.says(self.now);
-            let says = vec![Span::styled(done, green()), Span::styled(rest, grey())];
-            let mut left = self.sign(&spot, "✓", green());
-            let room = self.width.saturating_sub(width(&left) + width(&says) + 3);
-            let title = cut(&plain(&r.title), room);
-            left.push(Span::styled(title, grey()));
-            left.push(Span::raw("   "));
-            return self.push([left, says].concat(), Some(spot));
+        if self.page.is_settled(n) {
+            let (says, _) = self.says_of(n, r, &s);
+            let mut left = match self.page.fine.contains_key(&n) {
+                true => self.sign(&spot, "✓", green()),
+                false => self.sign(&spot, " ", grey()),
+            };
+            left.push(Span::styled(plain(&r.title), grey()));
+            if width(&left) + 3 + width(&says) <= self.width {
+                left.push(Span::raw("   "));
+                return self.push([left, says].concat(), Some(spot));
+            }
+            self.push(Line::from(fit(left, self.width)), Some(spot.clone()));
+            let says = [vec![Span::raw("   ")], says].concat();
+            return self.push(Line::from(fit(says, self.width)), Some(spot));
         }
         let right = self.who("the assistant", s.live.as_ref().and_then(|l| l.since));
         let mut left = self.sign(&spot, "?", amber());
@@ -104,14 +109,19 @@ impl Builder<'_> {
             None => (None, press::next(self.read, n)),
         };
         let part = part.map(|p| format!("its part {p}"));
-        let then = part.into_iter().chain(then.map(|t| format!("then: {t}")));
+        // First where they look: that is what they need before they can say anything.
         let live = Some(self.is_live(n, r, &s)).filter(|t| !t.is_empty());
-        let more: Vec<String> = then.chain(live).collect();
-        let more = Span::styled(format!("   {}", more.join(" · ")), grey());
-        if self.width >= NARROW {
-            left.push(more);
+        let more = part.into_iter().chain(live);
+        let more: Vec<String> = more.chain(then.map(|t| format!("then: {t}"))).collect();
+        let more = more.join(" · ");
+        let fits = width(&left) + 3 + more.width() + 2 + width(&right) <= self.width;
+        if fits && !more.is_empty() {
+            left.push(Span::styled(format!("   {more}"), grey()));
         }
-        self.push(ends(left, right, self.width), Some(spot));
+        self.push(ends(left, right, self.width), Some(spot.clone()));
+        if !fits {
+            self.text(&more, 3, grey(), Some(spot));
+        }
         self.missing(n);
     }
 
@@ -160,7 +170,10 @@ impl Counted {
             (self.queued, "queued"),
         ];
         let its = all.iter().filter(|(n, _)| *n > 0);
-        its.map(|(n, what)| format!("{n} {what} · ").width()).sum()
+        let its: Vec<usize> = its.map(|(n, what)| format!("{n} {what}").width()).collect();
+        // Between what is theirs to do and the rest is more room.
+        let apart = self.answer + self.close > 0;
+        its.iter().sum::<usize>() + 3 * its.len().saturating_sub(1) + 2 * usize::from(apart)
     }
 }
 

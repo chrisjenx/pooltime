@@ -548,11 +548,11 @@ pub fn day(ms: u64, now: u64, offset: Option<UtcOffset>) -> String {
 }
 
 /// When something is to come: `in 50m`, `tomorrow, 08:00`, `Monday, 08:00`, `3 January`; `brief`, without
-/// the time of day.
+/// the time of day. Empty once that has passed.
 pub fn ahead(ms: u64, now: u64, brief: bool, offset: Option<UtcOffset>) -> String {
     const SOON: u64 = 8 * 3600 * 1000;
     if ms <= now {
-        return "now".into();
+        return String::new();
     }
     let (Some(t), Some(n)) = (local(ms, offset), local(now, offset)) else {
         return String::new();

@@ -81,7 +81,7 @@ fn one_closes_what_is_finished_at_once() {
         body,
         json!({"shown": l["requests"]["R20"]["stands"]["press"]})
     );
-    p.has("❯ Postcode check                     closed just now");
+    p.has("❯ Postcode check                     closing…");
     p.has("✓ Finished: fine to close?  2");
     p.has("2 to close");
     assert!(p.says().starts_with(
@@ -93,7 +93,10 @@ fn one_closes_what_is_finished_at_once() {
 
     p.came_of(&ask, Ok(6));
     p.come(&closed(6));
-    p.has("closed just now");
+    // It stays in its place.
+    let s = p.screen();
+    let row = |t: &str| s.lines().position(|l| l.contains(t)).unwrap();
+    assert!(row("closed just now") < row("Faster search"), "{s}");
     // The next one goes the same way.
     p.quick(KeyCode::Down);
     assert_eq!(p.page().at, Spot::Request(21));
@@ -105,12 +108,11 @@ fn one_closes_what_is_finished_at_once() {
     p.goes_by(Duration::from_secs(9));
     p.hasnt("Postcode check");
     p.has("❯ Faster search");
-    // A key that was meant for what stood there before.
-    p.quick(KeyCode::Down);
-    assert_eq!(p.quick(KeyCode::Char('1')), Action::None);
-    p.has("not done: the rows moved, press again");
+    // The cursor is on a request, wherever its row goes: what is pressed is for that.
     p.came_of(&next, Ok(7));
-    press(p.key(KeyCode::Char('1')));
+    p.quick(KeyCode::Down);
+    assert_eq!(p.page().at, Spot::Request(22));
+    press(p.quick(KeyCode::Char('1')));
     p.has("✓ Finished\n");
     p.hasnt("to close");
 }
@@ -119,9 +121,18 @@ fn one_closes_what_is_finished_at_once() {
 fn enter_takes_it_back() {
     let mut p = on_it((140, 60));
     let ask = press(p.key(KeyCode::Char('1')));
-    // Not before it is there, nor by the same press held down.
-    p.key(KeyCode::Enter);
-    p.has("it is on its way: enter again");
+    // Before it is there it is taken back as soon as it is.
+    assert!(p.says().starts_with("enter takes it back"));
+    assert_eq!(p.key(KeyCode::Enter), Action::None);
+    p.has("taking it back…");
+    assert_eq!(p.app.presses_due(p.now), []);
+    p.came_of(&ask, Ok(6));
+    let back = p.app.presses_due(p.now).remove(0);
+    assert_eq!(back.call().1, "requests/R20/reopen");
+    assert_eq!(p.app.presses_due(p.now), []);
+
+    let mut p = on_it((140, 60));
+    let ask = press(p.key(KeyCode::Char('1')));
     p.came_of(&ask, Ok(6));
     p.come(&closed(6));
     let back = press(p.key(KeyCode::Enter));
@@ -174,25 +185,15 @@ fn what_the_assistant_knows_already_is_not_taken_back() {
 
 #[test]
 fn one_that_is_not_closed_says_why_and_still_waits() {
-    for (got, why) in [
-        (
-            refused(409, "R20 isn't just what you were shown", None),
-            "It is not closed: R20 isn't just what you were shown.",
-        ),
-        (
-            anyhow::anyhow!("no route"),
-            "It is not closed: the fleet server doesn't answer.",
-        ),
-    ] {
-        let mut p = on_it((140, 60));
-        let ask = press(p.key(KeyCode::Char('1')));
-        p.came_of(&ask, Err(got));
-        p.has(why);
-        p.has(LIVE);
-        p.has("3 to close");
-        press(p.key(KeyCode::Char('1')));
-        p.hasnt("It is not closed");
-    }
+    let mut p = on_it((140, 60));
+    let ask = press(p.key(KeyCode::Char('1')));
+    let why = "R20 isn't just what you were shown";
+    p.came_of(&ask, Err(refused(409, why, None)));
+    p.has("It is not closed: R20 isn't just what you were shown.");
+    p.has(LIVE);
+    p.has("3 to close");
+    press(p.key(KeyCode::Char('1')));
+    p.hasnt("It is not closed");
     // The page was left: it is said over the session list.
     let mut p = on_it((140, 60));
     let ask = press(p.key(KeyCode::Char('1')));
@@ -200,6 +201,108 @@ fn one_that_is_not_closed_says_why_and_still_waits() {
     assert!(!p.app.on_page());
     p.came_of(&ask, Err(refused(409, "it changed", None)));
     p.has("It is not closed: it changed.");
+}
+
+/// Nobody knows whether it arrived: it is asked again, and never said to be so or not.
+#[test]
+fn without_an_answer_it_is_tried_again() {
+    let none = || anyhow::anyhow!("no route");
+    let mut p = on_it((140, 60));
+    let ask = press(p.key(KeyCode::Char('1')));
+    assert_eq!(p.app.answers_unsent().len(), 1);
+    p.came_of(&ask, Err(none()));
+    p.has("closing… The fleet server doesn't answer: it is tried again");
+    p.hasnt("not closed");
+    assert_eq!(p.app.presses_due(p.now), []);
+    p.goes_by(AGAIN);
+    assert_eq!(p.app.presses_due(p.now), std::slice::from_ref(&ask));
+    assert_eq!(p.app.presses_due(p.now), []);
+    // The list has it before the answer comes.
+    p.come(&closed(6));
+    p.has("closing…");
+    p.came_of(&ask, Ok(6));
+    p.has("closed just now");
+    assert!(p.app.answers_unsent().is_empty());
+
+    // The same on the way back, where the first try did it.
+    let back = press(p.key(KeyCode::Enter));
+    p.came_of(&back, Err(none()));
+    p.has("taking it back… The fleet server doesn't answer: it is tried again");
+    p.goes_by(AGAIN);
+    assert_eq!(p.app.presses_due(p.now), std::slice::from_ref(&back));
+    p.come(&still(7));
+    p.came_of(&back, Err(refused(400, "R20 isn't closed", None)));
+    p.goes_by(Duration::ZERO);
+    p.has(LIVE);
+    p.has("3 to close");
+    p.hasnt("Not taken back");
+
+    // Nobody is there to try again.
+    let mut p = on_it((140, 60));
+    let ask = press(p.key(KeyCode::Char('1')));
+    p.key(KeyCode::Esc);
+    p.came_of(&ask, Err(none()));
+    p.has("What you said of a request may not have arrived: look at it again.");
+}
+
+/// What they want to say may begin with a number: that is no press.
+#[test]
+fn words_that_begin_with_a_number_close_nothing() {
+    let typed = |text: &str| {
+        let mut p = on_it((140, 60));
+        let mut asks = Vec::new();
+        for c in text.chars() {
+            if let Action::Page(Do::Press(a)) = p.quick(KeyCode::Char(c)) {
+                asks.push(a);
+            }
+            p.now += Duration::from_millis(200);
+        }
+        (p, asks)
+    };
+    for text in ["1. fix the cart", "1 fix", "10 mails", "1st page is slow"] {
+        let (mut p, asks) = typed(text);
+        assert_eq!(p.page().words.field.text, text);
+        p.has("taking it back…");
+        p.came_of(&asks[0], Ok(6));
+        assert_eq!(p.app.presses_due(p.now)[0].call().1, "requests/R20/reopen");
+    }
+    for text in ["2 bugs in the cart", "2. the cart"] {
+        let (mut p, asks) = typed(text);
+        assert!(asks.is_empty());
+        assert_eq!(p.page().words.field.text, text);
+        p.hasnt("what is missing?");
+        let Action::Page(Do::Say { about, missing, .. }) = p.key(KeyCode::Enter) else {
+            panic!("it was not sent");
+        };
+        assert_eq!((about, missing), (None, false));
+    }
+    // What is missing, written at once.
+    let (mut p, _) = typed("2the mail");
+    p.has("✎ the mail");
+    // Later on it is another thing that they say.
+    let (mut p, asks) = typed("1");
+    p.came_of(&asks[0], Ok(6));
+    p.key(KeyCode::Char('a'));
+    p.has("closed just now");
+    assert_eq!(p.page().words.field.text, "a");
+}
+
+/// A list comes in just before the key: what it would do now isn't what they saw.
+#[test]
+fn a_press_that_became_another_is_not_done() {
+    let mut p = at_a_step(1);
+    let (mut l, _) = drawn();
+    let mut r = request("Postcode check", &["on the test shop"], "", DAY);
+    r["stands"] = json!({"state": "close", "live": {"since": NOW},
+        "press": {"title": "Postcode check", "closes": true,
+            "items": [{"request": "R1", "title": "Postcode check"}]}});
+    l["requests"] = json!({"R1": r});
+    (l["questions"], l["rev"]) = (json!({}), json!(6));
+    p.come(&l);
+    p.has("1 fine, close it");
+    assert_eq!(p.quick(KeyCode::Char('1')), Action::None);
+    p.has("not done: it changed just now, press again");
+    press(p.key(KeyCode::Char('1')));
 }
 
 /// What the assistant has to read first has no press, and a server of before knows none.
@@ -226,6 +329,10 @@ fn without_a_press_it_says_why() {
     assert!(p.says().starts_with("enter opens it"));
     assert_eq!(p.key(KeyCode::Char('1')), Action::None);
     p.has("closing needs a newer fleet server: say below that it is fine");
+    // Nor does it take what is missing as that.
+    assert_eq!(p.key(KeyCode::Char('2')), Action::None);
+    p.has("this needs a newer fleet server: say below what is missing");
+    assert_eq!(p.page().at, Spot::Request(20));
 }
 
 #[test]
@@ -234,7 +341,12 @@ fn two_asks_what_is_missing() {
     p.key(KeyCode::Char('2'));
     assert_eq!(p.page().at, Spot::Tell(20));
     p.has("   ❯ ✎ what is missing?");
-    assert!(p.says().starts_with("type what is missing, then enter"));
+    let says = p.says();
+    assert!(
+        says.starts_with("type what is missing, then enter: the assistant goes on with it"),
+        "{says}"
+    );
+    assert!(says.ends_with("← or esc closes it"), "{says}");
     // Nothing was written: the line goes with `esc`, and with the cursor.
     p.key(KeyCode::Esc);
     assert_eq!(p.page().at, Spot::Request(20));
@@ -323,7 +435,7 @@ fn an_opened_one_has_both_as_deeds() {
     p.key(KeyCode::Esc);
     at_spot(&mut p, Spot::Fine(20));
     let ask = press(p.key(KeyCode::Enter));
-    p.has("❯ Postcode check                     closed just now");
+    p.has("❯ Postcode check                     closing…");
     p.came_of(&ask, Ok(6));
     // Held down it takes nothing back.
     for _ in 0..3 {
@@ -379,28 +491,53 @@ fn at_a_step(of: u64) -> Page_ {
 #[test]
 fn one_passes_a_step_of_theirs() {
     let mut p = at_a_step(1);
-    p.has("? Postcode check: fine to go on?   then: released");
+    p.has("? Postcode check: fine to go on?   on the test shop since ");
     p.has("2 to answer");
     assert!(p
         .says()
         .starts_with("1 fine, go on to released · 2 something is missing"));
     let ask = press(p.key(KeyCode::Char('1')));
     assert_eq!(ask.call().1, "requests/R1/close");
-    p.has("✓ Postcode check   passed just now");
+    p.has("✓ Postcode check   on its way…");
     p.has("1 to answer");
     p.came_of(&ask, Err(refused(409, "it changed", None)));
     p.has("Your yes was not taken: it changed.");
 
     let ask = press(p.key(KeyCode::Char('1')));
     p.came_of(&ask, Ok(6));
+    p.has("✓ Postcode check   you said fine just now · then: released");
     assert_eq!(press(p.key(KeyCode::Enter)).call().1, "requests/R1/reopen");
+}
+
+/// What they wrote is said where it asked.
+#[test]
+fn what_is_missing_at_a_step_is_said_in_its_row() {
+    let mut p = at_a_step(1);
+    p.key(KeyCode::Char('2'));
+    p.write("the day is wrong");
+    p.key(KeyCode::Enter);
+    p.has("❯  Postcode check   you wrote: “the day is wrong”   on its way");
+    p.hasnt("fine to go on?");
+    p.has("1 to answer");
+}
+
+/// Also in the row over the chat, before the list has it; another step of theirs counts again.
+#[test]
+fn a_passed_step_is_not_counted_over_the_chat() {
+    let mut p = at_a_step(1);
+    let own = p.app.snap.sessions[0].clone();
+    let count = |p: &Page_| super::asked::row_text(&p.app.chat(&own).unwrap(), 120);
+    assert!(count(&p).contains("2 to answer"));
+    press(p.key(KeyCode::Char('1')));
+    p.has("1 to answer");
+    assert!(count(&p).contains("1 to answer"));
 }
 
 /// Of a part: the press is on the request, and the way back to the part.
 #[test]
 fn a_step_of_a_part_says_which() {
     let mut p = at_a_step(2);
-    p.has("? Postcode check: fine to go on?   its part Letters · then: released");
+    p.has("? Postcode check: fine to go on?   its part Letters · on the test shop since ");
     assert!(p
         .says()
         .starts_with("1 fine, go on to released, only its part Letters"));
@@ -431,7 +568,8 @@ fn finding_closes_and_takes_back_nothing() {
 #[test]
 fn it_can_be_told_in_a_narrow_window() {
     let mut p = on_it((50, 40));
-    press(p.key(KeyCode::Char('1')));
+    let ask = press(p.key(KeyCode::Char('1')));
+    p.came_of(&ask, Ok(6));
     p.has("❯ Postcode check\n     closed just now");
     let mut p = on_it((50, 40));
     p.key(KeyCode::Char('2'));
@@ -439,8 +577,9 @@ fn it_can_be_told_in_a_narrow_window() {
     let mut p = at_a_step(1);
     p.size = (50, 40);
     p.has("? Postcode check: fine to go on?");
-    press(p.key(KeyCode::Char('1')));
-    p.has("✓ Postcode check   passed just now");
+    let ask = press(p.key(KeyCode::Char('1')));
+    p.came_of(&ask, Ok(6));
+    p.has("❯✓ Postcode check\n   you said fine just now · then: released\n");
 }
 
 /// On the own page: where more comes after a step of theirs, the press there only goes on.
@@ -472,8 +611,8 @@ fn in_a_small_window_the_keys_are_said_too() {
     p.key(KeyCode::Enter);
     let says = p.says();
     assert!(
-        says.starts_with("can't be undone: enter again for “Delete the 340")
-            && says.ends_with("esc: not yet"),
+        says.starts_with("can't be undone: enter once more to send it")
+            && says.ends_with("esc: don't"),
         "{says}"
     );
 }

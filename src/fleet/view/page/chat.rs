@@ -12,8 +12,10 @@ use super::super::app::App;
 use super::super::client::Client;
 use super::super::newest::Newest;
 use super::super::ui::AMBER;
+use super::levels::here;
 use super::rows::ends;
 use super::{data, questions_of, Key, Page, Read};
+use crate::fleet::list::state::State;
 use crate::fleet::proto::{FleetSession, Snapshot};
 
 /// The row's own ground, as the approved picture has it.
@@ -30,6 +32,8 @@ pub struct Chat {
     /// What was answered before, and may not be there yet. One that is refused meanwhile counts again
     /// on the page.
     given: HashSet<Key>,
+    /// The requests that they said to be fine, or what is missing at, the same way.
+    settled: HashSet<u64>,
     waits: usize,
     /// The number of the fleet's list that it goes by.
     seen: Option<u64>,
@@ -56,8 +60,11 @@ impl App {
         app.lists.just = self.lists.just.clone();
         app.lists.given = self.lists.given.clone();
         // What is over for the owner though the fleet's list still has it.
-        let listed = data::listed(&app, read);
-        given.extend(listed.into_iter().filter(|k| !self.waits(k)));
+        let listed = data::listed(&app, read).into_iter();
+        let listed = listed.chain(page.changes.iter().map(|n| Key::Change(*n)));
+        given.extend(listed.filter(|k| !self.waits(k)));
+        let settled = read.whole.requests.keys().copied();
+        let settled = settled.filter(|n| page.is_settled(*n)).collect();
         let mut own = Page::new(page.list.clone());
         own.read = Some(read.clone());
         app.lists.page = Some(own);
@@ -65,6 +72,7 @@ impl App {
             app,
             list: page.list.clone(),
             given,
+            settled,
             waits: 0,
             seen: None,
             read: Arc::default(),
@@ -82,12 +90,18 @@ impl Chat {
     ) -> impl std::future::Future<Output = ()> + std::marker::Send + 'static {
         let (list, slot) = (self.list.clone(), self.read.clone());
         let page = self.app.lists.page.as_ref();
-        let mut rev = page.and_then(|p| p.read.as_ref()).map_or(0, |r| r.rev);
+        let read = page.and_then(|p| p.read.as_ref());
+        let mut rev = read.map_or(0, |r| r.rev);
+        let mut mark = read.and_then(|r| r.mark.clone());
         async move {
             loop {
                 tokio::time::sleep(EVERY).await;
                 let heads = client.lists().await.unwrap_or_default();
-                if !heads.iter().any(|h| h.id == list && h.rev > rev) {
+                let Some(h) = heads.into_iter().find(|h| h.id == list) else {
+                    continue;
+                };
+                let stands = h.mark.is_some() && h.mark != mark;
+                if h.rev <= rev && !stands {
                     continue;
                 }
                 let Ok(got) = client.list(&list).await else {
@@ -95,7 +109,8 @@ impl Chat {
                 };
                 match Read::of(&got, crate::util::now_ms()) {
                     Ok(read) => {
-                        rev = read.rev;
+                        // As new as what the head says, or newer: it isn't read for that again.
+                        (rev, mark) = (read.rev, h.mark.or(read.mark.clone()));
                         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
                     }
                     // One that can't be read is not asked for again and again.
@@ -131,7 +146,19 @@ impl Chat {
         };
         let all = questions_of(&self.app, read);
         let waits = |k: &&Key| self.app.waits(k) && !self.given.contains(k);
-        self.waits = all.iter().filter(waits).count();
+        // As the page counts ([`super::rows::Builder::all_counts`]).
+        let (l, now) = (&read.whole, crate::util::now_ms());
+        let open = l.changes.iter().filter(|(_, c)| c.open() && here(c));
+        let changes: Vec<Key> = open.map(|(n, _)| Key::Change(*n)).collect();
+        let coming = l.decisions.values().filter(|d| d.waits(now)).count();
+        let steps = data::states(&self.app, read, now).into_iter();
+        let steps = steps.filter(|(_, s)| !s.part && s.state == Some(State::Pass));
+        let steps: HashSet<u64> = steps.map(|(n, _)| n).collect();
+        // Once it got further, another step of theirs in it counts again.
+        self.settled.retain(|n| steps.contains(n));
+        let steps = steps.difference(&self.settled);
+        let keys = all.iter().chain(&changes);
+        self.waits = keys.filter(waits).count() + coming + steps.count();
     }
 
     /// The row in `cols`, with its colours.

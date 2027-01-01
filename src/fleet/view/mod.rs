@@ -649,6 +649,7 @@ fn ui_turns(
             let size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
             paint_links(&hit.links)?;
             app.reading.drawn(&hit.news, Instant::now());
+            app.page_shown(Instant::now());
             if first {
                 io::stdout().write_all(relay::SYNC_END)?;
                 io::stdout().flush()?;
@@ -941,14 +942,7 @@ fn ui_turns(
                     let _ = tx.send(Msg::ListSaid { list, send_id, got });
                 }));
             }
-            Action::Page(page::Do::Press(ask)) => {
-                let (c, tx) = (client.clone(), tx.clone());
-                answers.push(rt.spawn(async move {
-                    let (list, what, body) = ask.call();
-                    let got = c.list_change(list, &what, body).await;
-                    let _ = tx.send(Msg::ListPressed { ask, got });
-                }));
-            }
+            Action::Page(page::Do::Press(ask)) => answers.push(send_press(rt, client, tx, ask)),
             Action::Page(page::Do::Drop { list, request }) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 answers.push(rt.spawn(async move {
@@ -1031,6 +1025,9 @@ fn ui_turns(
         }
         app.answers_leave(now);
         app.fine_leaves(now);
+        for ask in app.presses_due(now) {
+            answers.push(send_press(rt, client, tx, ask));
+        }
         for s in app.answers_due(now, attach.is_some(), false) {
             answers.push(send_answer(rt, client, tx, s));
         }
@@ -1158,6 +1155,21 @@ fn send_dismissal(
             since,
             error,
         });
+    })
+}
+
+/// What they said of a finished request; what comes of it is a [`Msg::ListPressed`].
+fn send_press(
+    rt: &Tasks,
+    client: &Client,
+    tx: &Sender<Msg>,
+    ask: page::PressAsk,
+) -> tokio::task::JoinHandle<()> {
+    let (c, tx) = (client.clone(), tx.clone());
+    rt.spawn(async move {
+        let (list, what, body) = ask.call();
+        let got = c.list_change(list, &what, body).await;
+        let _ = tx.send(Msg::ListPressed { ask, got });
     })
 }
 

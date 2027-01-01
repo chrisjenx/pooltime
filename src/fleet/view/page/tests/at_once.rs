@@ -20,7 +20,9 @@ fn for_good(its: Value, size: (u16, u16)) -> Page_ {
     p
 }
 
+/// What goes, also what waits whether its `enter` was held down.
 fn sent(p: &mut Page_) -> Vec<Send> {
+    p.now += REPEATS;
     p.app.answers_due(p.now, false, false)
 }
 
@@ -33,7 +35,8 @@ fn what_can_not_be_undone_takes_a_second_enter() {
     p.key(KeyCode::Enter);
     assert!(sent(&mut p).is_empty());
     p.has(SURE_OF_IT);
-    p.has("esc: not yet");
+    p.has("esc: don't send it");
+    p.has("\n     Not sent yet, as it can't be undone: enter once more sends it.");
     p.key(KeyCode::Enter);
     let s = sent(&mut p).remove(0);
     assert_eq!((&s.key, s.picked), (&Key::Asked(4), Some(1)));
@@ -87,8 +90,14 @@ fn a_click_elsewhere_takes_it_back_too() {
     p.hasnt(SURE_OF_IT);
     click(&mut p, on.clone());
     assert!(sent(&mut p).is_empty());
-    click(&mut p, on);
+    click(&mut p, on.clone());
     assert_eq!(sent(&mut p).len(), 1);
+    // A click may be meant only for the window.
+    let mut p = for_good(json!({}), (104, 52));
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    click(&mut p, on);
+    assert!(sent(&mut p).is_empty());
 }
 
 /// However long it is held down.
@@ -106,6 +115,35 @@ fn a_held_down_enter_is_one() {
     p.key(KeyCode::Enter);
     assert_eq!(sent(&mut p).len(), 1);
 
+    // A keyboard that is slow to begin: its first repeat looks like a second press, until the next one.
+    for first in [710, 1020, 1800] {
+        let mut p = for_good(json!({}), (104, 52));
+        p.key(KeyCode::Char('1'));
+        p.key(KeyCode::Enter);
+        p.now += Duration::from_millis(first);
+        for every in [90, 33, 400] {
+            for _ in 0..30 {
+                p.quick(KeyCode::Enter);
+                assert!(p.app.answers_due(p.now, false, false).is_empty(), "{first}");
+                p.now += Duration::from_millis(every);
+            }
+        }
+        assert!(sent(&mut p).is_empty(), "{first}");
+        p.has(SURE_OF_IT);
+        p.key(KeyCode::Enter);
+        assert_eq!(sent(&mut p).len(), 1);
+    }
+    // Their own words are back where they were.
+    let mut p = for_good(json!({}), (104, 52));
+    p.key(KeyCode::Char('3'));
+    p.write("all of them");
+    p.key(KeyCode::Enter);
+    p.key(KeyCode::Enter);
+    p.now += Duration::from_millis(90);
+    p.quick(KeyCode::Enter);
+    p.has("3 ✎ all of them");
+    assert!(sent(&mut p).is_empty());
+
     // Nor does it open what it just answered again.
     let mut p = Page_::open(&day(), (104, 52));
     p.key(KeyCode::Char('1'));
@@ -117,6 +155,35 @@ fn a_held_down_enter_is_one() {
     }
     assert_eq!(p.app.lists.held.len(), 1);
     assert_eq!(p.page().open_question(), Some(&Key::Asked(2)));
+}
+
+/// Who presses again and again, but doesn't hold it down, gets there.
+#[test]
+fn a_second_enter_that_came_too_soon_asks_on() {
+    let mut p = for_good(json!({}), (104, 52));
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    p.now += Duration::from_millis(600);
+    p.quick(KeyCode::Enter);
+    assert!(p.app.lists.held.is_empty());
+    p.now += Duration::from_millis(600);
+    p.quick(KeyCode::Enter);
+    assert_eq!(sent(&mut p).len(), 1);
+}
+
+/// The screen came late: an `enter` from before they could see that it asks is no second one.
+#[test]
+fn it_counts_from_when_it_was_on_the_screen() {
+    let mut p = for_good(json!({}), (104, 52));
+    p.key(KeyCode::Char('1'));
+    p.key(KeyCode::Enter);
+    p.now += Duration::from_secs(3);
+    p.app.page_shown(p.now);
+    p.quick(KeyCode::Enter);
+    assert!(sent(&mut p).is_empty());
+    p.app.page_shown(p.now);
+    p.key(KeyCode::Enter);
+    assert_eq!(sent(&mut p).len(), 1);
 }
 
 /// What is known to let nothing happen goes with one `enter`; own words could be a yes.
@@ -131,7 +198,15 @@ fn only_a_yes_takes_two() {
     p.write("only those of may");
     p.key(KeyCode::Enter);
     p.has("enter once more to answer “only those of may”");
+    p.has("✎ only those of may\n     Not sent yet, as it can't be undone");
     assert!(sent(&mut p).is_empty());
+    // A new line isn't `enter`, and makes them others.
+    let line = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+    p.now += Duration::from_secs(2);
+    p.app.page_key(line, p.now);
+    p.key(KeyCode::Enter);
+    assert!(sent(&mut p).is_empty());
+    p.key(KeyCode::Backspace);
     // Other words are another answer.
     p.write(" please");
     p.key(KeyCode::Enter);
@@ -139,6 +214,53 @@ fn only_a_yes_takes_two() {
     p.key(KeyCode::Enter);
     let words = sent(&mut p).remove(0).words;
     assert_eq!(words.as_deref(), Some("only those of may please"));
+}
+
+/// Only this screen asks twice, the server can't: neither a paste nor what looks like one gets past that.
+#[test]
+fn nothing_pasted_is_the_second_enter() {
+    let text = "the 340 orders\n\nall of them\n\n";
+    // On the choice itself, and after the first `enter`.
+    for first in [false, true] {
+        let mut p = for_good(json!({}), (104, 52));
+        p.key(KeyCode::Char('1'));
+        if first {
+            p.key(KeyCode::Enter);
+            p.has(SURE_OF_IT);
+        }
+        p.app.page_paste(text, p.now);
+        p.screen();
+        p.hasnt(SURE_OF_IT);
+        assert!(sent(&mut p).is_empty());
+        // What it may have left in the field is no yes to the question.
+        p.key(KeyCode::Enter);
+        assert!(sent(&mut p).is_empty());
+    }
+    // Into their own words: each paste makes them another answer.
+    let mut p = for_good(json!({}), (104, 52));
+    p.key(KeyCode::Char('3'));
+    p.app.page_paste(text, p.now);
+    p.key(KeyCode::Enter);
+    p.has("Not sent yet, as it can't be undone");
+    assert!(sent(&mut p).is_empty());
+    p.app.page_paste(text, p.now);
+    p.key(KeyCode::Enter);
+    assert!(sent(&mut p).is_empty());
+    p.key(KeyCode::Enter);
+    assert_eq!(sent(&mut p).len(), 1);
+
+    // A terminal that doesn't mark a paste types it, line ends too, all at once.
+    for start in ["1", "3"] {
+        let mut p = for_good(json!({}), (104, 52));
+        for c in format!("{start}yes\n\nyes\n\n\n1\n\n").chars() {
+            p.quick(match c {
+                '\n' => KeyCode::Enter,
+                c => KeyCode::Char(c),
+            });
+            p.now += Duration::from_millis(5);
+        }
+        assert!(sent(&mut p).is_empty(), "{start}");
+    }
 }
 
 /// It asks something else since the first `enter`: that one was to what it was.

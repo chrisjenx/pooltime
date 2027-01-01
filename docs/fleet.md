@@ -3548,7 +3548,8 @@ session that is already at work on a machine that can't be reached goes on there
 can't [move](#moving-a-session) or be rewound.
 
 **When it needs you**, its row in the group *Assistants* turns amber within about 5 seconds and says what for: `5 questions · May I close #188?`,
-`1 change to approve · …`, with how long the oldest question or proposal has waited. It does so while the assistant works or sleeps too, and with `stopped · ` or `failed · ` before it once its session is over. What an automated session of its project asks counts too; what a session of your own asks has its
+`1 change to approve · …`, `1 that can't be undone` for what it will do for good unless you say no, with how long the oldest of them has waited. A step that only you pass counts as a question. What is finished and only wants your
+yes stands there too (`3 to close`), but nothing waits for that, so it doesn't turn the row amber. It does so while the assistant works or sleeps too, and with `stopped · ` or `failed · ` before it once its session is over. What an automated session of its project asks counts too; what a session of your own asks has its
 own row under *Needs input*. With a flag of its own it says both: `2 questions · needs you: plug the phone in`. The count at the top and the folded group include it, and the row goes back once nothing is open. A paused one stays grey and says `paused · 5 questions · …`.
 
 **When something is wrong later**, its row in the group *Assistants* says it, in place of what it works on: its machine is offline, it
@@ -3596,7 +3597,7 @@ The server [works out how each request stands](#the-state-of-a-request). With on
 | Key | Does |
 |---|---|
 | `↑`/`↓`, `PgUp`/`PgDn` | move by one, by a page |
-| `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups, as in the session list: to the first row under the next heading, or the next line that unfolds or leads on. `↑` goes to the start of its own group first, and at either end it stays |
+| `Opt+↑`/`↓` (or `Ctrl+↑`/`↓`) | jump between groups, as in the session list: to the first row under the next heading, or the next line that unfolds or leads on, such as *It is on*. `↑` goes to the start of its own group first, and at either end it stays |
 | a number, then `Enter` | answers the open question. `Enter` alone never does, nor within 1.5 seconds after the question came up |
 | `Enter` once more | only for what can't be undone: the first asks, the second sends. Any other key takes the first back |
 | the last number | answers in your own words |
@@ -3665,11 +3666,11 @@ off, as does the line on top. `Esc` or `←` leads back to the list, where you w
 
 - **What it may decide by itself** is the one place for all of it: each area with its level, who set that and when, and how much was decided there in 30 days. `Enter` on an area opens it in
   place: the three levels with what each means, a line to tell the assistant how to decide there, and what it decided, which `Enter` opens to take it back. `↑`/`↓` or a number move to a
-  level, and `Enter` sets it. Until then nothing changes: the line over the keys says which level stays if you leave. What you set counts at once, and the page says so. For spending money, *don't ask*
+  level, and `Enter` sets it. Until then nothing changes: the bottom line says at its end, where there is room, which level stays if you leave. What you set counts at once, and the page says so; until it is there, that area takes no other. For spending money, *don't ask*
   takes a limit for 30 days, such as `50 €`. *Your rules* has what you told it and what you said yes to, each to remove.
 - **How work gets done here** has each stage and what shows that it is done. `Enter` on one with a script leads to reading it and to taking your yes back. To have other stages, tell
   the assistant.
-- **Its sessions** is one line, which `Enter` unfolds: what each works on, whether it is at work, asks you, is idle or done, and when it was last active. An idle one whose request isn't done is red. Sessions of the
+- **Its sessions** is one line, which `Enter` unfolds until you leave the list: what each works on, whether it is at work, asks you, is idle or done, and when it was last active. An idle one whose request isn't done is red. Sessions of the
   project that are not the assistant's are under *Others*. `Enter` or `→` on one opens it.
 
 ### Answering in the browser
@@ -3841,7 +3842,7 @@ A session can stand at a question that nobody needs answered any more: the work 
 assistant then closes that dialog as no longer needed, with a reason (`list_close_dialog`). The session goes on in the same process, with
 all that runs in it, and reads that nobody answered, that the assistant closed the question and why, and that this is no answer of yours and
 no yes to anything. On the list's page you see what it asked, that the assistant closed it, and why, for up to 30 days: in the
-question's own row, or under "Since …" when you come back later.
+question's own row, or under *Since you were here* when you come back later.
 
 It is refused, and the dialog stays open, when
 

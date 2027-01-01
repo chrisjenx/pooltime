@@ -45,7 +45,9 @@ impl Builder<'_> {
         let its = self.groups.iter().filter(|(n, state)| {
             let r = &l.requests[n];
             let new = r.closed_at.is_some_and(|at| at > self.page.since);
-            let over = new && !r.dropped && r.fine.is_none();
+            // Not what they closed themselves: that they know.
+            let theirs = r.fine.as_ref().is_some_and(|f| f.closed(r));
+            let over = new && !r.dropped && !theirs;
             over || (*state == State::Finished && r.closed_at.is_none())
         });
         let mut its: Vec<u64> = its.map(|(n, _)| *n).collect();
@@ -80,7 +82,10 @@ impl Builder<'_> {
         }
         self.part_gap();
         let when = data::when(since, self.at, None);
+        let before = self.read.whole.about.left_at.is_some();
         let name = match (self.width, when.contains(", ")) {
+            // They were never here.
+            _ if !before => format!("Since {when}"),
             (WIDE.., true) => format!("Since you were here {when}"),
             (_, true) => format!("Since you were here ({})", when.replace(", ", " ")),
             (_, false) if when.contains(':') => format!("Since you were here at {when}"),

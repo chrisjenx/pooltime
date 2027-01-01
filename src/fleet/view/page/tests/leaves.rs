@@ -195,6 +195,7 @@ fn with_only_an_unread_answer_nothing_waits() {
     assert!(p.app.open_page(&own));
     p.come(&l);
     p.has("Gift wrapping");
+    p.hasnt("to answer");
 }
 
 /// How a question ended without the owner is news to them.

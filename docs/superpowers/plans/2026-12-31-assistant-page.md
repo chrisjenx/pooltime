@@ -26,7 +26,8 @@ server says of each request, or works it out with the server's own code. A finis
 - **A request opened**: you asked, how far, its parts, who, you wrote; then the deeds: open the session, see pictures, write, drop.
 - The bottom line says only what is so at the cursor. `Tab` is always the chat. Jumps go over the new parts. What is done is no part; `Ctrl+F` finds it.
 - The list is read again when a head's `rev` is higher or its `mark` differs.
-- A server without `list_states`: states are worked out from stages and sessions, and closing says that it needs a newer server.
+- A server without `list_states`: states are worked out from stages and sessions. That closing needs a newer one is said with part 3.
+- While the owner is at the keys among the requests, those of the work keep their places, for 20 seconds after the last key (`STEADY`). What begins to need them, or is over, moves at once.
 - The assistant's row in the session list also says what waits to be closed (`asks.close`, `steps`, `announced`); what only wants to be closed doesn't make it amber.
 
 ## 3. Answers at once, and closing (built)
@@ -94,6 +95,9 @@ Of the first part:
 - *Others*, one line under the sessions: sessions of the project that are not the assistant's.
 - The band of what it may decide says how often its pick was the owner's, as the page did before.
 - A few words are longer at 80 columns than in the picture.
+- *Its sessions*, once unfolded, stay so until the list is left; no row folds them again (the page before had one).
+- How many requests passed a step and how many wait there stands only in an opened step with a script, no longer beside each step.
+- One area or step is open at a time. Until a level that was set is on the list, that area takes no other.
 
 Of the second part:
 
