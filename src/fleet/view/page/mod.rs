@@ -14,6 +14,7 @@ mod draw;
 mod keys;
 mod levels;
 mod message;
+mod need;
 mod pictures;
 mod press;
 mod rows;
@@ -39,11 +40,12 @@ use crate::fleet::list::{Question, Running};
 use crate::fleet::proto::{server_capability, FleetSession};
 use crate::fleet::retry;
 
-pub(super) use asked::{came, title_of, Came};
+pub(super) use asked::{came, title_of, Came, Given};
 pub use asked::{tried_again, Asks, Reply};
 pub(super) use chat::Chat;
 pub use data::{heads, Head, NotRead, Read, Waits};
 pub(super) use draw::{layout, paint, Layout};
+pub(super) use need::{asks as need_asks, guards, label, Last, Lost, Need, Shut, Way};
 pub(super) use pictures::{kind as picture_kind, open as open_pictures};
 pub use press::Ask as PressAsk;
 pub use setup::Ask as SetupAsk;
@@ -115,6 +117,8 @@ pub enum Key {
     Dialog(String, String),
     /// A session's permission prompt, by both ids too.
     Prompt(String, String),
+    /// What a session waits for that no dialog asks, by the session's id.
+    Need(String, Need),
     /// Something of a session's that only the session itself can be told.
     Session(String),
 }
@@ -124,7 +128,7 @@ impl Key {
     pub fn session(&self) -> Option<&str> {
         match self {
             Key::Asked(_) | Key::Change(_) => None,
-            Key::Dialog(s, _) | Key::Prompt(s, _) | Key::Session(s) => Some(s),
+            Key::Dialog(s, _) | Key::Prompt(s, _) | Key::Need(s, _) | Key::Session(s) => Some(s),
         }
     }
 }
@@ -413,8 +417,8 @@ pub struct Lists {
     /// Until then nothing is asked for: the last answer was none.
     again: Option<Instant>,
     left: Option<Left>,
-    /// What is over for the owner, as long as the fleet's list still has it.
-    given: HashSet<Key>,
+    /// What is over for the owner, as long as the fleet's list still has it, or until then.
+    given: HashMap<Key, Option<Instant>>,
     /// The sessions that were answered here just now.
     just: HashMap<String, (Instant, Option<String>)>,
     /// The answers to prompts on their way, by the prompt's id.
@@ -752,6 +756,10 @@ impl Page {
                 session: session.clone(),
                 dialog: dialog.clone(),
                 of: None,
+            }),
+            Key::Need(session, need) => Some(Of::Need {
+                session: session.clone(),
+                need: need.clone(),
             }),
             Key::Prompt(..) | Key::Session(_) | Key::Change(_) => None,
         }
@@ -1228,10 +1236,10 @@ impl App {
             Key::Asked(n) => return read.whole.questions.get(n).is_some_and(|q| q.taken()),
             Key::Change(_) => return false,
             Key::Prompt(_, id) if self.lists.prompts.contains_key(id) => return false,
-            Key::Session(s) | Key::Dialog(s, _) | Key::Prompt(s, _) => s,
+            Key::Session(s) | Key::Dialog(s, _) | Key::Prompt(s, _) | Key::Need(s, _) => s,
         };
         if let Some((own, _)) = p.told.get(&r.key) {
-            return *own;
+            return *own && !self.unread_there(&r.key);
         }
         // It goes on, so somebody answered it there. Of one that ended or is away that isn't known.
         let there = data::session(self, session).is_some_and(|s| s.offline_since.is_none());
@@ -1269,7 +1277,8 @@ impl App {
         let at = after.and_then(|k| p.rows.iter().position(|r| r.key == *k));
         let from = at.map_or(0, |i| i + 1);
         let order = p.rows[from..].iter().chain(&p.rows[..from]);
-        let mut waits = order.filter(|r| self.waits(&r.key));
+        let away = |k: &Key| matches!(self.shut_now(k), Some(Shut::Offline(_)));
+        let mut waits = order.filter(|r| self.waits(&r.key) && !away(&r.key));
         let next = waits.next().map(|r| r.key.clone());
         let Some(key) = next else {
             return false;

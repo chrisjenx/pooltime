@@ -659,10 +659,25 @@ impl Client {
         session_id: &str,
         tools: Option<u32>,
     ) -> anyhow::Result<(String, pooltime_plugin::Peek)> {
+        self.peek_with(session_id, json!({ "tools": tools })).await
+    }
+
+    /// The same without its tool calls, and with the pictures that go with its last message, where its
+    /// machine and the server can say them.
+    pub async fn peek_shown(&self, session_id: &str) -> anyhow::Result<pooltime_plugin::Peek> {
+        let body = json!({ "tools": 0, "shown": true });
+        self.peek_with(session_id, body).await.map(|(_, p)| p)
+    }
+
+    async fn peek_with(
+        &self,
+        session_id: &str,
+        body: Value,
+    ) -> anyhow::Result<(String, pooltime_plugin::Peek)> {
         let o = self
             .command(
                 &format!("/sessions/{}/peek", crate::cli::client::seg(session_id)),
-                Some(json!({ "tools": tools })),
+                Some(body),
             )
             .await?;
         if !o.result.ok {
@@ -852,6 +867,72 @@ impl Client {
         }
         let path = format!("/sessions/{}/reply", crate::cli::client::seg(&r.session));
         self.command(&path, Some(body)).await.map(drop)
+    }
+
+    /// Hand `r` to its session, by its own way there, and nowhere else. `tried` as for
+    /// [`Client::answer_dialog`]; an error says what came of it ([`super::page::came`]).
+    pub async fn answer_session(
+        &self,
+        r: &super::page::Reply,
+        tried: Option<Duration>,
+    ) -> anyhow::Result<()> {
+        use super::page::{Last, Lost, Way};
+        match &r.way {
+            Way::Dialog => self.answer_dialog(r, tried).await,
+            Way::After(after) => {
+                let mut body = json!({
+                    "text": r.text,
+                    "send_id": r.send_id,
+                    "after": after,
+                    "answers": r.answers,
+                });
+                if let Some(t) = tried {
+                    body["tried_ms_ago"] = json!(t.as_millis() as u64);
+                }
+                let path = format!("/sessions/{}/reply", crate::cli::client::seg(&r.session));
+                self.command(&path, Some(body)).await.map(drop)
+            }
+            Way::Message { text, last } => {
+                // Nothing went out with this try.
+                let now = self.peek(&r.session, Some(0)).await;
+                let (_, now) = now.map_err(|_| Lost::NotNow)?;
+                if Last::of(&now).as_ref() != Some(last) {
+                    return Err(match tried {
+                        Some(_) => Lost::MayBeThere,
+                        None => Lost::WentOn,
+                    }
+                    .into());
+                }
+                self.reply_as(r, text, tried).await
+            }
+            Way::Flag { text, since, done } => {
+                self.reply_as(r, text, tried).await?;
+                if !done {
+                    return Ok(());
+                }
+                // Only now that the session has it. A flag that is gone or newer stays as it is.
+                match self.dismiss_flag(&r.session, Some(*since)).await {
+                    Err(e) if super::page::not_taken(&e).is_none() => Err(e),
+                    _ => Ok(()),
+                }
+            }
+            Way::Plan { text } => self.reply_as(r, text, tried).await,
+        }
+    }
+
+    /// `text` as the owner's message: to the plan that `r` names, and to no dialog or plan where it names none.
+    async fn reply_as(
+        &self,
+        r: &super::page::Reply,
+        text: &str,
+        tried: Option<Duration>,
+    ) -> anyhow::Result<()> {
+        let to = Some(r.dialog.as_str());
+        let got = self.reply_once((&r.session, to), text, &[], &r.send_id, tried);
+        match got.await? {
+            None => Ok(()),
+            Some(why) => Err(super::page::Lost::Refused(why).into()),
+        }
     }
 
     /// What the session's permission prompts ask that can be answered from here.
@@ -1056,16 +1137,20 @@ impl Client {
     }
 
     /// Send `text` to a session as the user's next message, once however often it is sent under
-    /// `send_id`; `tried`: how long ago it was first. Why it was not taken, if it wasn't.
+    /// `send_id`; `tried`: how long ago it was first. `to`: the session, and the one plan that it may answer,
+    /// empty for none. Why it was not taken, if it wasn't.
     pub async fn reply_once(
         &self,
-        session: &str,
+        (session, to): (&str, Option<&str>),
         text: &str,
         images: &[PastedImage],
         send_id: &str,
         tried: Option<Duration>,
     ) -> anyhow::Result<Option<String>> {
         let mut body = json!({ "text": text, "images": images, "send_id": send_id });
+        if let Some(to) = to {
+            body["dialog"] = json!(to);
+        }
         if let Some(t) = tried {
             body["tried_ms_ago"] = json!(t.as_millis() as u64);
         }
@@ -1637,5 +1722,184 @@ pub(super) mod tests {
         let refused = e.downcast_ref::<crate::fleet::retry::Refused>().unwrap();
         assert_eq!(refused.status, reqwest::StatusCode::CONFLICT);
         assert_eq!(refused.message, msg);
+    }
+
+    /// A server with a session that `says` this when it is peeked at, and answers each other call with the
+    /// next of `then`, else well. What it was sent, in order: the last part of each path, and the body.
+    async fn with_session(
+        says: Value,
+        then: Vec<(u16, Value)>,
+    ) -> (Client, Arc<std::sync::Mutex<Vec<(String, Value)>>>) {
+        use axum::http::{StatusCode, Uri};
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (log, then) = (seen.clone(), Arc::new(std::sync::Mutex::new(then)));
+        let app = axum::Router::new().fallback(move |u: Uri, b: axum::body::Bytes| {
+            let (log, then, says) = (log.clone(), then.clone(), says.clone());
+            async move {
+                let what = u.path().rsplit('/').next().unwrap_or_default().to_owned();
+                let body = serde_json::from_slice(&b).unwrap_or_default();
+                log.lock().unwrap().push((what.clone(), body));
+                let well = json!({"machine": "m", "result": {"ok": true, "peek": says}});
+                let mut then = then.lock().unwrap();
+                let (status, body) = match what.as_str() {
+                    "peek" if says.is_null() => (502, json!({"error": "it can't be read"})),
+                    "peek" => (200, well),
+                    _ if then.is_empty() => (200, well),
+                    _ => then.remove(0),
+                };
+                (StatusCode::from_u16(status).unwrap(), axum::Json(body))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (at(url, "t".into()), seen)
+    }
+
+    fn reply_by(way: super::super::page::Way, dialog: &str) -> super::super::page::Reply {
+        super::super::page::Reply {
+            session: "s".into(),
+            dialog: dialog.into(),
+            way,
+            send_id: "one".into(),
+            answers: Vec::new(),
+            shown: Vec::new(),
+            text: "Done".into(),
+        }
+    }
+
+    fn whats(seen: &std::sync::Mutex<Vec<(String, Value)>>) -> Vec<String> {
+        let all = seen.lock().unwrap();
+        all.iter().map(|(what, _)| what.clone()).collect()
+    }
+
+    /// Only while nothing came after what the owner saw. Where it may be there already, nobody says it isn't.
+    #[tokio::test]
+    async fn an_answer_as_a_message_goes_only_after_what_was_read() {
+        use super::super::page::{came, Came, Last, Way};
+        let way = || Way::Message {
+            text: "You asked: “Which?”\n\nred".into(),
+            last: Last {
+                id: "m1".into(),
+                owner: Some(5),
+            },
+        };
+        let long = Some(Duration::from_secs(9));
+        let says = |id: &str, owner: u64| json!({"last": {"id": id, "text": "Which?"}, "last_user_at": owner});
+        let (c, seen) = with_session(says("m1", 5), Vec::new()).await;
+        c.answer_session(&reply_by(way(), ""), long).await.unwrap();
+        assert_eq!(whats(&seen), ["peek", "reply"]);
+        let sent = seen.lock().unwrap()[1].1.clone();
+        assert_eq!(sent["text"], "You asked: “Which?”\n\nred");
+        // No dialog and no plan takes it, and once is once.
+        assert_eq!(
+            (&sent["dialog"], &sent["send_id"]),
+            (&json!(""), &json!("one"))
+        );
+        assert_eq!(sent["tried_ms_ago"], 9000);
+
+        let mut asks = says("m1", 5);
+        asks["question"] = json!({"tool_use_id": "d1", "questions": []});
+        for now in [says("m2", 5), says("m1", 6), asks, json!({})] {
+            for (tried, may) in [(None, false), (long, true)] {
+                let (c, seen) = with_session(now.clone(), Vec::new()).await;
+                let e = c.answer_session(&reply_by(way(), ""), tried).await;
+                let Came::Over(why) = came(&e.unwrap_err()) else {
+                    panic!("{now}");
+                };
+                assert_eq!(why.contains("may have had it"), may, "{now}");
+                assert_eq!(whats(&seen), ["peek"], "{now}");
+            }
+        }
+        // It can't be read: nothing went out, and it is tried again.
+        let (c, seen) = with_session(Value::Null, Vec::new()).await;
+        let e = c.answer_session(&reply_by(way(), ""), None).await;
+        assert_eq!(came(&e.unwrap_err()), Came::Later { maybe: false });
+        assert_eq!(whats(&seen), ["peek"]);
+    }
+
+    /// The flag goes only once the session has the message, and only the one that was shown.
+    #[tokio::test]
+    async fn done_reaches_the_session_before_its_flag_goes() {
+        use super::super::page::{came, Came, Way};
+        let way = |done| Way::Flag {
+            text: "Done".into(),
+            since: 7,
+            done,
+        };
+        let (c, seen) = with_session(json!({}), Vec::new()).await;
+        c.answer_session(&reply_by(way(true), ""), None)
+            .await
+            .unwrap();
+        assert_eq!(whats(&seen), ["reply", "needs-you"]);
+        let gone = seen.lock().unwrap()[1].1.clone();
+        assert_eq!(gone, json!({"dismiss": true, "since": 7}));
+
+        let (c, seen) = with_session(json!({}), Vec::new()).await;
+        c.answer_session(&reply_by(way(false), ""), None)
+            .await
+            .unwrap();
+        assert_eq!(whats(&seen), ["reply"], "their own words leave it up");
+
+        let refuses =
+            json!({"machine": "m", "result": {"ok": false, "error": "it is at a prompt"}});
+        let not = [
+            (200, refuses, Came::Refused("it is at a prompt".into())),
+            (
+                504,
+                json!({"error": "nobody knows"}),
+                Came::Later { maybe: true },
+            ),
+            (
+                409,
+                json!({"error": "not now", "code": "try_again"}),
+                Came::Later { maybe: false },
+            ),
+        ];
+        for (status, body, want) in not {
+            let (c, seen) = with_session(json!({}), vec![(status, body)]).await;
+            let e = c.answer_session(&reply_by(way(true), ""), None).await;
+            assert_eq!(came(&e.unwrap_err()), want);
+            assert_eq!(whats(&seen), ["reply"]);
+        }
+        // The message is there, and the flag stays up for now: both again, under the same id.
+        let well = json!({"machine": "m", "result": {"ok": true}});
+        let (c, _) = with_session(json!({}), vec![(200, well.clone()), (503, json!({}))]).await;
+        let e = c.answer_session(&reply_by(way(true), ""), None).await;
+        assert_eq!(came(&e.unwrap_err()), Came::Later { maybe: true });
+        // One that is gone, or a newer one, is no reason to try again.
+        let (c, _) = with_session(
+            json!({}),
+            vec![(200, well), (409, json!({"error": "newer"}))],
+        )
+        .await;
+        c.answer_session(&reply_by(way(true), ""), None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_plan_or_a_last_message_names_it() {
+        use super::super::page::Way;
+        use crate::fleet::after::After;
+        let (c, seen) = with_session(json!({}), Vec::new()).await;
+        let text = "No, keep planning: tests".to_owned();
+        c.answer_session(&reply_by(Way::Plan { text: text.clone() }, "p1"), None)
+            .await
+            .unwrap();
+        let after = After {
+            id: "m1".into(),
+            line: "Which?".into(),
+        };
+        c.answer_session(&reply_by(Way::After(after), ""), None)
+            .await
+            .unwrap();
+        let all = seen.lock().unwrap().clone();
+        assert_eq!(
+            (&all[0].1["dialog"], &all[0].1["text"]),
+            (&json!("p1"), &json!(text))
+        );
+        assert_eq!(all[1].1["after"], json!({"id": "m1", "line": "Which?"}));
+        assert!(all[1].1.get("dialog").is_none(), "{}", all[1].1);
     }
 }

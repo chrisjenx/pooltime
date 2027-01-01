@@ -21,6 +21,8 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\nmade up";
 struct Fake {
     snapshot: Arc<Mutex<Value>>,
     dialog: Arc<Mutex<Value>>,
+    /// What a look at a session says instead, where it has no dialog.
+    wrote: Arc<Mutex<Value>>,
     /// What its session said that belongs to it.
     belongs: Arc<Mutex<Value>>,
     board: Arc<Mutex<Value>>,
@@ -94,6 +96,10 @@ impl Fake {
             let q =
                 json!({"tool_use_id": "toolu_1", "questions": f.dialog.lock().unwrap().clone()});
             let belongs = f.belongs.lock().unwrap().clone();
+            let wrote = f.wrote.lock().unwrap().clone();
+            if !wrote.is_null() {
+                return Json(json!({"machine": "mini-1", "result": {"ok": true, "peek": wrote}}));
+            }
             Json(json!({"machine": "mini-1", "result": {"ok": true,
                 "peek": {"session_id": id, "question": q, "belongs": belongs}}}))
         };
@@ -1329,4 +1335,109 @@ async fn a_dialog_whose_machine_is_away_needs_a_server_that_compares() {
     assert_eq!(Tab::dialog(&f).await.now().await["state"], "open");
     f.snapshot.lock().unwrap()["server_capabilities"] = json!(["uploads"]);
     assert_eq!(Tab::dialog(&f).await.now().await["state"], "terminal");
+}
+
+/// The session of the cards waits with a question in its text.
+fn in_text(f: &Fake) -> Of {
+    for key in ["dialog", "dialog_hook"] {
+        f.session(0, key, Value::Null);
+    }
+    f.session(0, "needs", json!("which card to build"));
+    f.session(0, "status", json!("idle"));
+    *f.wrote.lock().unwrap() = json!({
+        "last": {
+            "id": "m1",
+            "text": "Both are drawn.\n\nWhich one do you want?\n\n- The **red** one\n- The green one",
+            "shown": [{"label": "red", "target": "/w/red.png", "from": "message"}],
+        },
+        "last_user_at": 5,
+    });
+    need_of(f)
+}
+
+fn need_of(f: &Fake) -> Of {
+    let snap: Snapshot = serde_json::from_value(f.snapshot.lock().unwrap().clone()).unwrap();
+    Of::Need {
+        session: "s-cards".into(),
+        need: page::Need::of(&snap.sessions[0].info).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn a_question_in_text_is_answered_there_too() {
+    let f = Fake::new();
+    let t = Tab::of(&f, in_text(&f)).await;
+    let ask = t.now().await["ask"].clone();
+    assert_eq!(ask["wrote"], "Both are drawn.");
+    assert_eq!(ask["pictures"][0]["caption"], "red");
+    let q = &ask["questions"][0];
+    assert_eq!(
+        (&q["text"], &q["options"][0]["label"]),
+        (&json!("Which one do you want?"), &json!("The red one"))
+    );
+    let (status, v) = t
+        .answer(json!({"picked": [1], "words": "but darker"}))
+        .await;
+    assert_eq!((status, &v["state"]), (200, &json!("sent")), "{v}");
+    let (_, sent) = f.sent().remove(0);
+    assert_eq!(
+        sent["text"],
+        "You asked: “Which one do you want?”\n\nThe red one — but darker"
+    );
+    assert_eq!(sent["dialog"], "");
+    let told = t.told.lock().unwrap();
+    assert!(told.iter().any(|t| matches!(t, Tell::Arrived { answer: Some(a), .. } if matches!(a.key, page::Key::Need(..)))));
+}
+
+/// The session wrote something else since: what was sent for the other goes nowhere.
+#[tokio::test]
+async fn an_answer_to_an_older_message_goes_nowhere() {
+    let f = Fake::new();
+    let t = Tab::of(&f, in_text(&f)).await;
+    let version = t.version().await;
+    t.settled();
+    f.wrote.lock().unwrap()["last"]["id"] = json!("m2");
+    let (_, v) = t
+        .call(
+            "answer",
+            json!({"version": version, "answers": [{"picked": [1]}]}),
+        )
+        .await;
+    assert!(f.sent().is_empty(), "{v}");
+    assert_ne!(v["state"], "sent");
+}
+
+/// With words beside it the yes to a plan is none, and a plan that is cut takes none.
+#[tokio::test]
+async fn a_plan_is_approved_only_by_its_yes() {
+    let plan = |f: &Fake, cut: bool| {
+        for key in ["dialog", "dialog_hook"] {
+            f.session(0, key, Value::Null);
+        }
+        f.session(0, "status", json!("waiting"));
+        f.session(0, "waiting_for", json!("permission prompt"));
+        f.session(
+            0,
+            "plan",
+            json!({"id": "p1", "text": "1. Draw it", "cut": cut}),
+        );
+        need_of(f)
+    };
+    for (given, yes) in [
+        (json!({"picked": [1]}), true),
+        (json!({"picked": [1], "words": "go"}), false),
+        (json!({"words": "yes"}), false),
+    ] {
+        let f = Fake::new();
+        let t = Tab::of(&f, plan(&f, false)).await;
+        assert_eq!(t.now().await["ask"]["wrote"], "1. Draw it");
+        t.answer(given.clone()).await;
+        let (_, sent) = f.sent().remove(0);
+        assert_eq!(sent["dialog"], "p1");
+        let text = sent["text"].as_str().unwrap();
+        assert_eq!(crate::fleet::plan::approves(text), yes, "{given}: {text}");
+    }
+    let f = Fake::new();
+    let t = Tab::of(&f, plan(&f, true)).await;
+    assert_eq!(t.now().await["state"], "terminal");
 }

@@ -28,7 +28,7 @@ use super::super::model::{age, plain, wrap};
 use super::super::news::cut;
 use super::super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
 use super::data::{self, Read};
-use super::{asked::Reading, message, Fold, Held, HeldState, Key, Page, Spot};
+use super::{asked::Reading, message, need, Fold, Held, HeldState, Key, Need, Page, Shut, Spot};
 use crate::fleet::list::closing::Closing;
 use crate::fleet::list::levels::Area;
 use crate::fleet::list::state::{State, Stood};
@@ -104,6 +104,8 @@ pub(super) fn bold() -> Style {
 
 /// So many lines of a question that is too long for the window stand there at first.
 const START: usize = 6;
+/// And so many of a plan that is longer than those.
+const PLAN: usize = 2;
 /// The most rows of a question's title: the rest of a longer one is read on below.
 const TITLE: usize = 4;
 /// How many rows of a choice's label, and of its text, are shown where not all have room.
@@ -397,6 +399,10 @@ impl<'a> Builder<'a> {
                 r.title.clone(),
                 self.style(&spot, Style::new()),
             ));
+            if let Some(Shut::Offline(m)) = self.app.shut_now(&r.key) {
+                let text = format!("  {} is offline", plain(&m));
+                left.push(Span::styled(text, grey()));
+            }
             let line = ends(left, self.asker(r), self.width);
             return self.push(line, Some(spot));
         }
@@ -511,10 +517,13 @@ impl<'a> Builder<'a> {
         }
         if let Some((own, how)) = self.page.told.get(&r.key).cloned() {
             let has = match &r.key {
-                Key::Dialog(..) => "has read it",
+                Key::Dialog(..) | Key::Need(_, Need::Text(_) | Need::Plan(_)) => "has read it",
                 _ => "has it",
             };
             let right = match own && !r.who.is_empty() {
+                true if self.app.unread_there(&r.key) => {
+                    vec![Span::styled("sent · not read yet", grey())]
+                }
                 true => vec![Span::styled(format!("{} {has}", r.who), grey())],
                 false => right,
             };
@@ -567,12 +576,13 @@ impl<'a> Builder<'a> {
     fn question(&mut self, r: &super::Row) {
         let head = Spot::Question(r.key.clone());
         let right = self.asker(r);
-        let asks = self.page.asks(&r.key).filter(|a| a.whole());
+        let asks = self.page.asks(&r.key);
         let q = match &r.key {
             Key::Asked(n) => self.read.whole.questions.get(n).cloned(),
             _ => asks.map(|a| a.question()),
         };
-        let (at, of) = asks.map_or((1, 1), |a| a.place());
+        // One that is only shown has all of its questions below each other.
+        let (at, of) = asks.filter(|a| a.whole()).map_or((1, 1), |a| a.place());
         // The answers to a dialog's other questions stand over the open one: they go together.
         for (i, title, answer) in asks.map_or(Vec::new(), |a| a.answered()) {
             let spot = Spot::Step(r.key.clone(), i);
@@ -580,7 +590,7 @@ impl<'a> Builder<'a> {
             self.ended(&spot, ("✓", green()), &title, answer, Vec::new(), 0);
         }
         let name = match (&q, asks) {
-            (Some(q), Some(_)) => &q.text,
+            (Some(q), Some(_)) if matches!(r.key, Key::Dialog(..)) => &q.text,
             _ => &r.title,
         };
         let for_good = q.as_ref().is_some_and(|q| q.for_good);
@@ -640,26 +650,49 @@ impl<'a> Builder<'a> {
                 if let Some(d) = self.app.ask_draw(id, size, self.now, self.at) {
                     self.prompt(key, d);
                 }
-                return;
             }
-            Key::Dialog(..) if self.app.dialog_here(key) => match self.page.reading.get(key) {
-                _ if self.page.asks(key).is_some() => {}
-                Some(Reading::Failed(why, _)) => {
-                    let text = format!("What it asks could not be read: {}.", plain(why));
-                    small(self, &text, Style::new().fg(AMBER));
-                    return small(self, "Trying again…", grey());
-                }
-                _ => return small(self, "reading what it asks…", grey()),
-            },
-            _ => {}
+            _ if s.offline_since.is_some() => {
+                let text = Shut::Offline(s.machine.clone()).says(false);
+                small(self, &text, Style::new().fg(AMBER));
+            }
+            // What it asks can't be read either.
+            Key::Dialog(..) | Key::Need(..)
+                if self.app.peeks(s).is_err() && !self.app.dialog_here(key) =>
+            {
+                let old = self.app.peeks(s).err();
+                let why = self.app.shut_now(key).filter(|w| *w != Shut::Alone).or(old);
+                self.why_not(key, &why.unwrap_or(Shut::Alone), head);
+            }
+            Key::Dialog(..) | Key::Need(..) => {
+                let what = match key {
+                    Key::Dialog(..) => "asks",
+                    _ => "wrote",
+                };
+                let Some(Reading::Failed(why, _)) = self.page.reading.get(key) else {
+                    return small(self, &format!("reading what it {what}…"), grey());
+                };
+                let text = format!("What it {what} could not be read: {}.", plain(why));
+                small(self, &text, Style::new().fg(AMBER));
+                small(self, "Trying again…", grey());
+            }
+            _ if self.app.on_board(key).is_some() => {
+                let spot = Spot::Pictures(key.clone());
+                let line = vec![
+                    self.lead(&spot, 1, 3),
+                    Span::styled(
+                        "▣ See all of it, and answer it",
+                        self.style(&spot, Style::new()),
+                    ),
+                    Span::styled("   in your browser", grey()),
+                ];
+                self.push(Line::from(fit(line, self.width)), Some(spot));
+            }
+            _ => small(
+                self,
+                "→ opens its session. ← brings you back.",
+                Style::new(),
+            ),
         }
-        let text = match super::super::model::needs_input(&s.info) {
-            true => {
-                "You can't pick this one here: → opens its session, pick there. ← brings you back."
-            }
-            false => "→ opens its session. ← brings you back.",
-        };
-        small(self, text, Style::new());
     }
 
     /// The open prompt, as `d` has it: its choices stand where a question's do.
@@ -693,12 +726,16 @@ impl<'a> Builder<'a> {
         let all = self.page.all.contains(key);
         let rest = rest.into_iter().map(|l| vec![Span::styled(l, bold())]);
         let mut detail: Vec<Vec<Span<'static>>> = rest.collect();
-        for l in q.detail.lines() {
+        let plan = matches!(key, Key::Need(_, Need::Plan(_)));
+        if plan {
+            detail.extend(message::rows(&q.detail, self.width.saturating_sub(4)));
+        }
+        for l in q.detail.lines().filter(|_| !plan) {
             match l.trim().is_empty() {
                 true => detail.push(Vec::new()),
                 // A session's question is shown as it stands: that is what is answered.
-                false if matches!(key, Key::Dialog(..)) => {
-                    let l = l.replace(char::is_control, " ");
+                false if key.session().is_some() => {
+                    let l = need::visible(l).replace(char::is_control, " ");
                     let rows = wrap(&l, self.width.saturating_sub(4));
                     detail.extend(rows.into_iter().map(|l| vec![Span::raw(l)]));
                 }
@@ -708,10 +745,11 @@ impl<'a> Builder<'a> {
 
         let belongs = self.page.asks(key).and_then(|a| a.belongs());
         if let Some(b) = belongs.filter(|b| !b.said.is_empty()) {
-            if !detail.is_empty() {
+            // A command and why it is wanted stand together.
+            if !detail.is_empty() && !matches!(key, Key::Session(_)) {
                 detail.push(Vec::new());
             }
-            let rows = message::rows(&b.said, self.width.saturating_sub(6));
+            let rows = message::rows(&need::visible(&b.said), self.width.saturating_sub(6));
             let rows = rows.into_iter();
             detail.extend(rows.map(|r| [vec![message::bar()], r].concat()));
         }
@@ -730,15 +768,28 @@ impl<'a> Builder<'a> {
         if q.run.is_some() && blank {
             self.gap();
         }
-        if self.page.asks(key).is_some_and(|a| !a.takes()) {
-            let text = "Its session takes no answer from here right now: → opens it.";
+        let shut = self.page.asks(key).and_then(|a| a.why_not().cloned());
+        if let (None, true) = (&shut, self.page.asks(key).is_some_and(|a| !a.takes())) {
+            let now = self.page.asks(key).and_then(|a| a.shut.clone());
+            let text = match now {
+                Some(why @ Shut::Offline(_)) => why.says(false),
+                _ => "Its session takes no answer from here right now: → opens it.".into(),
+            };
+            self.text(&text, 3, Style::new().fg(AMBER), Some(head.clone()));
+        }
+        if shut.is_none() && self.page.asks(key).is_some_and(|a| a.cut) {
+            let text =
+                "Only its start is here, so you can say yes only in the session: → opens it.";
             self.text(text, 3, Style::new().fg(AMBER), Some(head.clone()));
         }
         let first = self.out.len();
-        self.choices(key, q, all, usize::MAX);
+        match &shut {
+            Some(why) => self.only_shown(key, q, why, &head),
+            None => self.choices(key, q, all, usize::MAX),
+        }
         let mut folded = 0;
         let title = before.len() - start;
-        if !all && title + usize::from(blank) + self.out.len() > self.room {
+        if !all && shut.is_none() && title + usize::from(blank) + self.out.len() > self.room {
             let whole = self.out.split_off(first).len();
             self.choices(key, q, all, FOLDED);
             folded = whole + first - self.out.len();
@@ -747,9 +798,16 @@ impl<'a> Builder<'a> {
 
         let used = self.out.len() - start + usize::from(blank) + after.len();
         let left = self.room.saturating_sub(used).max(1);
-        let long = detail.len() > left;
+        // What a session wrote last says what it waits for: its end stays, and the rest is above that.
+        let wrote = matches!(key, Key::Need(..) | Key::Session(_)) && !plan;
+        let long = detail.len() > left || (plan || wrote) && detail.len() > START;
+        if let (true, true, false) = (wrote, long, all) {
+            let most = left.saturating_sub(1).clamp(1, START);
+            return self.end_of_it(key, detail, (most, folded), blank, after);
+        }
+        let most = if plan { PLAN } else { START };
         let shown = match long && !all {
-            true => left.saturating_sub(1).clamp(1, START),
+            true => left.saturating_sub(1).clamp(1, most),
             false => detail.len(),
         };
         // It doesn't stop at a blank row.
@@ -760,8 +818,19 @@ impl<'a> Builder<'a> {
             _ => shown,
         };
         let more = detail.len() - shown + folded;
+        detail.truncate(shown);
+        let bare = detail.is_empty() && shut.is_some();
+        self.detail(detail, &head);
+        self.all_of_it(key, "of it", more);
+        if blank && !bare {
+            self.gap();
+        }
+        self.out.extend(after);
+    }
+
+    fn detail(&mut self, rows: Vec<Vec<Span<'static>>>, head: &Spot) {
         let white = Style::new().fg(Color::White);
-        for l in detail.into_iter().take(shown) {
+        for l in rows {
             let l = l.into_iter().map(|mut s| {
                 s.style = white.patch(s.style);
                 s
@@ -769,22 +838,105 @@ impl<'a> Builder<'a> {
             let line: Vec<_> = [Span::raw("   ")].into_iter().chain(l).collect();
             self.push(line, Some(head.clone()));
         }
-        if more > 0 {
-            let spot = Spot::All(key.clone());
-            let label = match more {
-                1 => "Show all of it, 1 more line".to_owned(),
-                n => format!("Show all of it, {n} more lines"),
-            };
-            let line = vec![
-                self.lead(&spot, 1, 3),
-                Span::styled(format!("▸ {label}"), self.style(&spot, Style::new())),
-            ];
-            self.push(line, Some(spot));
-        }
+    }
+
+    /// The way to all `what`, where `more` lines of it aren't there.
+    fn all_of_it(&mut self, key: &Key, what: &str, more: usize) {
+        let label = match more {
+            0 => return,
+            1 => format!("Show all {what}, 1 more line"),
+            n => format!("Show all {what}, {n} more lines"),
+        };
+        let spot = Spot::All(key.clone());
+        let line = vec![
+            self.lead(&spot, 1, 3),
+            Span::styled(format!("▸ {label}"), self.style(&spot, Style::new())),
+        ];
+        self.push(line, Some(spot));
+    }
+
+    /// Of what a session wrote the last paragraph, at most `most` rows of it, under the way to the rest.
+    /// `folded`: so many rows of the choices aren't there either.
+    fn end_of_it(
+        &mut self,
+        key: &Key,
+        mut rows: Vec<Vec<Span<'static>>>,
+        (most, folded): (usize, usize),
+        blank: bool,
+        after: Vec<Row>,
+    ) {
+        let bare = |l: &Vec<Span>| l.iter().all(|s| matches!(s.content.trim(), "" | "│"));
+        let last = rows.iter().rposition(bare).map_or(0, |i| i + 1);
+        let from = last.max(rows.len().saturating_sub(most));
+        let end = rows.split_off(from);
+        self.all_of_it(key, "it wrote", rows.len() + folded);
+        self.detail(end, &Spot::Question(key.clone()));
         if blank {
             self.gap();
         }
         self.out.extend(after);
+    }
+
+    /// The choices of something that can't be answered here, without their numbers, and `why` that is.
+    fn only_shown(&mut self, key: &Key, q: &Question, why: &Shut, head: &Spot) {
+        let others = self.page.asks(key).map_or(Vec::new(), |a| a.others());
+        for (i, q) in [q.clone()].into_iter().chain(others).enumerate() {
+            if i > 0 {
+                self.text(&plain(&q.text), 3, bold(), Some(head.clone()));
+            }
+            for o in &q.options {
+                self.unnumbered(
+                    &plain(&need::visible(&o.label)),
+                    &plain(&need::visible(&o.text)),
+                    head,
+                );
+            }
+            if self.height >= LOW && !q.options.is_empty() {
+                self.gap();
+            }
+        }
+        self.why_not(key, why, head);
+    }
+
+    /// A choice that can't be made here: what is said about it beside a short label, else under it.
+    fn unnumbered(&mut self, label: &str, text: &str, head: &Spot) {
+        let white = Style::new().fg(Color::White);
+        let beside = label.width() <= 12 && !text.is_empty();
+        let indent = if beside { 3 + label.width() + 2 } else { 5 };
+        if !beside {
+            self.text(label, 3, white, Some(head.clone()));
+        }
+        for (i, l) in wrap(text, self.width.saturating_sub(indent + 1))
+            .into_iter()
+            .enumerate()
+        {
+            let lead = match beside && i == 0 {
+                true => format!("   {label}  "),
+                false => " ".repeat(indent),
+            };
+            self.push(
+                Line::styled(format!("{lead}{l}"), white),
+                Some(head.clone()),
+            );
+        }
+    }
+
+    /// That what `key` is can't be answered here, and `why`.
+    fn why_not(&mut self, key: &Key, why: &Shut, head: &Spot) {
+        let text = match (why, key) {
+            (Shut::Offline(_), _) => why.says(false),
+            (_, Key::Need(_, Need::Text(_) | Need::Flag(_))) => {
+                format!("{} → opens it.", why.says(false))
+            }
+            _ => {
+                let s = key.session().and_then(|id| data::session(self.app, id));
+                let yes = !matches!(key, Key::Dialog(..))
+                    && s.is_some_and(|s| super::super::allow::at_a_prompt(&s.info));
+                let then = "→ opens it, and this question is what you see there.";
+                format!("{} {then}", why.says(yes))
+            }
+        };
+        self.text(&text, 3, Style::new().fg(AMBER), Some(head.clone()));
     }
 
     /// What the yes to `q` lets the assistant do, beside what it asks.
@@ -805,7 +957,9 @@ impl<'a> Builder<'a> {
         let (theirs, files) =
             asks.map_or_else(Default::default, |a| (a.files(true), a.files(false)));
         let pictures = q.pictures.len() + theirs.len();
-        if pictures + files.len() > 0 {
+        // What only its session can answer has no page in the browser.
+        let opens = !matches!(key, Key::Session(_));
+        if opens && pictures + files.len() > 0 {
             let spot = Spot::Pictures(key.clone());
             let captions = q.pictures.iter().map(|p| &p.caption);
             let its = theirs.iter().chain(&files).map(|f| &f.label);
@@ -932,7 +1086,11 @@ impl<'a> Builder<'a> {
             Span::styled(format!("{n} ✎ "), style),
         ];
         let typed = self.page.words.own.get(key);
-        self.typed(lead, typed, "In my own words", style, spot.clone());
+        let hint = match key {
+            Key::Need(_, Need::Plan(_)) => "No, this should be different",
+            _ => "In my own words",
+        };
+        self.typed(lead, typed, hint, style, spot.clone());
         self.once_more(key, None, &spot);
     }
 

@@ -17,6 +17,7 @@ use super::super::allow;
 use super::super::app::{within, App};
 use super::super::input::Input;
 use super::super::model::{needs_input, plain};
+use super::need::{self, Lost, Need, Said, Shut, Way};
 use super::{data, pictures, put_back, Held, HeldState, Key, Lists, Send, Spot, AGAIN};
 use crate::fleet::claude::peek::HIDDEN;
 use crate::fleet::claude::unwritten::is_stand_in;
@@ -39,8 +40,17 @@ pub struct Asks {
     step: usize,
     /// It can take an answer from here now.
     pub here: bool,
-    /// Not all of it can be shown here, or told apart.
-    pub only_there: bool,
+    /// Why it can be answered only in its session, whatever its machine can do.
+    pub only_there: Option<Shut>,
+    /// Why nothing takes an answer from here as it is now.
+    pub shut: Option<Shut>,
+    /// Something was begun there before that: it stays as it is, and what is typed stays that answer.
+    kept: bool,
+    /// What was read of something that no dialog asks.
+    said: Option<Said>,
+    /// What it is about, all of it: a plan, a command. `cut`: that is only its start.
+    pub detail: String,
+    pub cut: bool,
     /// What its session said that belongs to each question. `None`: not read yet.
     belongs: Option<Vec<Belongs>>,
 }
@@ -66,7 +76,9 @@ pub struct Given {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reply {
     pub session: String,
+    /// The dialog or plan that it answers; empty for anything else.
     pub dialog: String,
+    pub way: Way,
     pub send_id: String,
     pub answers: Vec<DialogAnswer>,
     /// What the owner had before them.
@@ -82,7 +94,7 @@ pub enum Reading {
     Failed(String, Instant),
 }
 
-/// What came of handing a dialog's answer over.
+/// What came of handing an answer to a session over.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Came {
     Taken,
@@ -129,14 +141,53 @@ impl Asks {
         };
         // A preview is a picture of its own beside the options, which has no place here.
         let whole = |q: &Question| q.options.iter().all(|o| o.preview.is_none());
+        let fine = distinct(&questions) && questions.iter().all(|q| apart(q) && whole(q));
         Asks {
             session: session.to_owned(),
-            only_there: !distinct(&questions) || !questions.iter().all(|q| apart(q) && whole(q)),
+            only_there: (!fine).then_some(Shut::More),
+            shut: None,
+            kept: false,
+            said: None,
+            detail: String::new(),
+            cut: false,
             steps: vec![Step::default(); questions.len()],
             questions,
             step: 0,
             here,
             belongs: None,
+        }
+    }
+
+    /// Something that no dialog asks.
+    pub fn of_need(session: &str, q: Question, said: Said) -> Asks {
+        Asks {
+            said: Some(said),
+            only_there: None,
+            ..Asks::new(session, vec![q], true)
+        }
+    }
+
+    /// What only its session can be told.
+    pub fn there(session: &str, detail: String, why: Shut) -> Asks {
+        Asks {
+            only_there: Some(why),
+            detail,
+            ..Asks::new(session, vec![Question::default()], false)
+        }
+    }
+
+    pub fn with_detail(self, detail: String, cut: bool) -> Asks {
+        Asks {
+            detail,
+            cut,
+            ..self
+        }
+    }
+
+    pub fn with_belongs(self, belongs: Belongs) -> Asks {
+        Asks {
+            belongs: Some(vec![belongs]),
+            ..self
         }
     }
 
@@ -148,12 +199,18 @@ impl Asks {
 
     /// Whether it can be answered on the page.
     pub fn takes(&self) -> bool {
-        self.here && !self.only_there
+        self.here && self.only_there.is_none() && self.shut.is_none()
+    }
+
+    /// Why it can't be answered here.
+    pub fn why_not(&self) -> Option<&Shut> {
+        let now = self.shut.as_ref().filter(|_| !self.kept);
+        self.only_there.as_ref().or(now)
     }
 
     /// Whether it is drawn with its choices: also while its machine takes no answer for a moment.
     pub fn whole(&self) -> bool {
-        !self.only_there
+        self.why_not().is_none()
     }
 
     /// The place of the open question, of how many.
@@ -188,6 +245,19 @@ impl Asks {
         }
     }
 
+    /// What no dialog asks: which of a session's needs it is.
+    pub fn need(&self) -> Option<&Need> {
+        self.said.as_ref().map(Said::need)
+    }
+
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    pub fn questions(&self) -> &[Question] {
+        &self.questions
+    }
+
     /// What belongs to the open question.
     pub fn belongs(&self) -> Option<&Belongs> {
         self.belongs.as_ref()?.get(self.step)
@@ -209,15 +279,20 @@ impl Asks {
         }
         let options = q.options.iter();
         let mut all = options.flat_map(|o| [Some(o.label.as_str()), o.description.as_deref()]);
-        q.question.contains(HIDDEN) || all.any(|t| t.is_some_and(|t| t.contains(HIDDEN)))
+        let asks = q.question.contains(HIDDEN) || self.detail.contains(HIDDEN);
+        asks || all.any(|t| t.is_some_and(|t| t.contains(HIDDEN)))
     }
 
     /// The open question as the page draws one of the list's.
     pub fn question(&self) -> list::Question {
         let q = self.open();
-        let (text, detail) = title_of(&q.question);
+        let (text, more) = title_of(&q.question);
+        let detail = match self.detail.is_empty() {
+            true => more,
+            false => self.detail.clone(),
+        };
         let option = |o: &pooltime_plugin::QuestionOption| list::Choice {
-            label: o.label.clone(),
+            label: self.reads(&o.label),
             text: o.description.clone().unwrap_or_default(),
             more: Map::new(),
         };
@@ -247,17 +322,37 @@ impl Asks {
     }
 
     /// The label of option `n` of the open question.
-    pub fn label(&self, n: usize) -> Option<&str> {
+    pub fn label(&self, n: usize) -> Option<String> {
         let o = self.open().options.get(n.checked_sub(1)?)?;
-        Some(&o.label)
+        Some(self.reads(&o.label))
+    }
+
+    /// A choice as it is shown: one that stands in a message is Markdown.
+    fn reads(&self, label: &str) -> String {
+        match self.said {
+            Some(_) => need::label(label),
+            None => label.to_owned(),
+        }
+    }
+
+    /// The questions after the open one, for a dialog that is only shown.
+    pub fn others(&self) -> Vec<list::Question> {
+        let all = (self.step + 1..self.questions.len()).map(|step| {
+            let one = Asks {
+                step,
+                ..self.clone()
+            };
+            one.question()
+        });
+        all.collect()
     }
 
     fn said(&self, i: usize) -> Option<String> {
         let g = self.steps[i].given.as_ref()?;
         let options = &self.questions[i].options;
         let labels = g.picked.iter().filter_map(|n| options.get(n - 1));
-        let all = labels.map(|o| o.label.as_str()).chain(g.words.as_deref());
-        Some(all.map(plain).collect::<Vec<_>>().join(", "))
+        let all = labels.map(|o| self.reads(&o.label)).chain(g.words.clone());
+        Some(all.map(|t| plain(&t)).collect::<Vec<_>>().join(", "))
     }
 
     /// The other questions that have their answer: the place of each, what it asks and the answer.
@@ -268,7 +363,7 @@ impl Asks {
     }
 
     /// Keep the answer to the open question. Whether that was the last; else the next one is open.
-    fn give(&mut self, given: Given, draft: String) -> bool {
+    pub fn give(&mut self, given: Given, draft: String) -> bool {
         let s = &mut self.steps[self.step];
         s.ticks = given.picked.iter().copied().collect();
         (s.given, s.draft) = (Some(given), draft);
@@ -321,6 +416,32 @@ impl Asks {
         self.steps.iter().any(any)
     }
 
+    /// The answer to what its session waits for without a dialog; `guarded`: its machine can see to it that it
+    /// goes to what was shown ([`need::guards`]). `None`: too little is known of what it is for.
+    pub fn reply_to(&self, guarded: bool) -> Option<Reply> {
+        let (q, step) = (self.questions.first()?, self.steps.first()?);
+        let given = step.given.as_ref()?;
+        let picked = given
+            .picked
+            .first()
+            .and_then(|n| q.options.get(n.checked_sub(1)?));
+        let said = self.said.as_ref()?;
+        let (way, answer) = said.way(
+            guarded,
+            picked.map(|o| o.label.as_str()),
+            given.words.as_deref(),
+        )?;
+        Some(Reply {
+            session: self.session.clone(),
+            dialog: said.dialog().to_owned(),
+            way,
+            send_id: crate::util::random_hex(16),
+            answers: vec![answer],
+            shown: Vec::new(),
+            text: self.said(0)?,
+        })
+    }
+
     fn reply(&self, session: &str, dialog: &str) -> Reply {
         let label = |q: &Question, n: &usize| q.options[n - 1].label.clone();
         let one = |(q, s): (&Question, &Step)| {
@@ -346,6 +467,7 @@ impl Asks {
         Reply {
             session: session.to_owned(),
             dialog: dialog.to_owned(),
+            way: Way::Dialog,
             send_id: crate::util::random_hex(16),
             answers: self.questions.iter().zip(&self.steps).map(one).collect(),
             shown: self.questions.iter().map(shown).collect(),
@@ -354,8 +476,14 @@ impl Asks {
     }
 }
 
-/// What it means that an answer to a dialog ended as `e`.
+/// What it means that an answer to a session ended as `e`.
 pub fn came(e: &anyhow::Error) -> Came {
+    match e.downcast_ref::<Lost>() {
+        Some(Lost::NotNow) => return Came::Later { maybe: false },
+        Some(Lost::Refused(why)) => return Came::Refused(why.clone()),
+        Some(gone) => return Came::Over(gone.to_string()),
+        None => {}
+    }
     let Some(r) = retry::refused(e) else {
         let never = route::transport(e).any(|e| e.is_connect() || e.is_builder());
         return Came::Later { maybe: !never };
@@ -392,7 +520,29 @@ fn asks_first(s: &FleetSession, first: &str) -> bool {
     })
 }
 
+/// So long an answer to a question in text counts as on its way into its session. One that the session still
+/// waits with then is asked again, or for the second time in the same words.
+const TAKES_IT: Duration = Duration::from_secs(60);
+/// And so long a flag stays away that the owner wrote something to: its session takes it down, or still needs
+/// them.
+const SETTLES_IT: Duration = Duration::from_secs(600);
+
 impl Lists {
+    /// What `key` is has its answer `r`, or is over.
+    pub(super) fn give(&mut self, key: Key, r: Option<&Reply>, now: Instant) {
+        let until = match (&key, r.map(|r| &r.way)) {
+            (Key::Need(_, Need::Text(_)), _) => Some(now + TAKES_IT),
+            (_, Some(Way::Flag { done: false, .. })) => Some(now + SETTLES_IT),
+            _ => None,
+        };
+        self.given.insert(key, until);
+    }
+
+    fn is_given(&self, key: &Key) -> bool {
+        let until = self.given.get(key);
+        until.is_some_and(|until| until.is_none_or(|t| Instant::now() < t))
+    }
+
     /// What session waited for at `key` is answered; `asks`: the dialog it was.
     pub(super) fn answered(&mut self, key: &Key, asks: Option<&Asks>, now: Instant) {
         self.just
@@ -426,7 +576,10 @@ impl App {
         all.extend(Self::dialog_of(s).map(|d| Key::Dialog(id(), d.clone())));
         // It may say for a moment longer that it waits for what was just answered.
         if all.is_empty() && self.just_answered(s).is_none() {
-            all.push(Key::Session(id()));
+            all.push(match Need::of(&s.info) {
+                Some(need) => Key::Need(id(), need),
+                None => Key::Session(id()),
+            });
         }
         all
     }
@@ -440,17 +593,29 @@ impl App {
     /// Whether what `key` is of a session waits for the owner.
     pub(super) fn session_waits(&self, key: &Key) -> bool {
         let s = key.session().and_then(|id| data::session(self, id));
-        let Some(s) = s.filter(|s| data::asks(self.page_read(), s)) else {
+        let Some(s) = s.filter(|s| data::asks_something(self.page_read(), s)) else {
             return false;
         };
+        // What is on the page stays there while its machine is away: it can be answered once that is back.
+        let row = || {
+            let rows = self.lists.page.iter().flat_map(|p| &p.rows);
+            rows.clone().any(|r| r.key == *key)
+        };
+        if s.offline_since.is_some() && !row() {
+            return false;
+        }
         match key {
             Key::Asked(_) | Key::Change(_) => false,
             Key::Prompt(_, id) => self.ask_waits(s, id),
             Key::Dialog(_, id) => {
-                let given = self.lists.given.contains(key) || self.held(key).is_some();
+                let given = self.lists.is_given(key) || self.held(key).is_some();
                 let just = self.just_answered(s).and_then(|j| j.as_ref());
                 let same = just.is_some_and(|first| asks_first(s, first));
                 !given && !same && Self::dialog_of(s) == Some(id)
+            }
+            Key::Need(..) => {
+                let given = self.lists.is_given(key) || self.held(key).is_some();
+                !given && self.asked_of(s).contains(key)
             }
             Key::Session(_) => self.asked_of(s).contains(key),
         }
@@ -488,14 +653,19 @@ impl App {
                 let mut all = self.snap.sessions.iter();
                 all.any(|s| Self::dialog_of(s) == Some(id) || s.info.dialog.as_ref() == Some(id))
             }
-            _ => false,
+            k => self.still_listed(k),
         };
-        let given = self.lists.given.iter().filter(|k| listed(k));
-        let given: HashSet<Key> = given.cloned().collect();
+        let given = self.lists.given.iter().filter(|(k, _)| listed(k));
+        let given = given.map(|(k, until)| (k.clone(), *until)).collect();
         let open = self.lists.page.as_ref().and_then(|p| p.open_question());
-        let open = open.filter(|k| self.dialog_here(k)).cloned();
+        let open = open.cloned();
         let known = open.and_then(|k| {
             let s = data::session(self, k.session()?)?;
+            match &k {
+                Key::Need(_, need) => return Some((k.clone(), need::listed(s, need)?)),
+                Key::Session(_) => return Some((k.clone(), self.only_there(s)?)),
+                _ => {}
+            }
             let q = s.info.question.clone();
             let q = q.filter(|q| !q.questions.is_empty())?;
             match &k {
@@ -505,19 +675,35 @@ impl App {
                 _ => None,
             }
         });
+        let now = known
+            .as_ref()
+            .map(|(k, _)| (self.takes_now(k), self.shut_now(k)));
         let words = self.lists.page.as_ref().map(|p| &p.words);
         let asks = words.into_iter().flat_map(|w| w.asks.keys());
-        let here: Vec<(Key, bool)> = asks.map(|k| (k.clone(), self.dialog_here(k))).collect();
+        let here = |k: &Key| (k.clone(), self.takes_now(k), self.shut_now(k));
+        let here: Vec<_> = asks.map(here).collect();
         self.lists.given = given;
         let Some(p) = &mut self.lists.page else {
             return;
         };
-        for (key, here) in here {
+        for (key, here, shut) in here {
+            let wrote = p.words.own.get(&key).is_some_and(|i| !i.is_empty());
+            let on = matches!(&p.at, Spot::Choice(k, _) if *k == key);
             if let Some(a) = p.words.asks.get_mut(&key) {
-                a.here = here;
+                a.kept = shut.is_some() && (on || wrote || a.begun_any());
+                (a.here, a.shut) = (here, shut);
             }
         }
-        if let Some((key, asks)) = known.filter(|(k, _)| !p.words.asks.contains_key(k)) {
+        if let Some((Key::Session(_), asks)) = &known {
+            // It says at any time why it can't be answered now.
+            if let Some(a) = known.as_ref().and_then(|(k, _)| p.words.asks.get_mut(k)) {
+                (a.detail, a.only_there) = (asks.detail.clone(), asks.only_there.clone());
+            }
+        }
+        if let Some((key, mut asks)) = known.filter(|(k, _)| !p.words.asks.contains_key(k)) {
+            if let Some((here, shut)) = now {
+                (asks.here, asks.shut) = (here, shut);
+            }
             // Its choices came up only now.
             if p.open_question() == Some(&key) {
                 p.came_up = Some(Instant::now());
@@ -595,7 +781,13 @@ impl App {
 
     /// Whether a session is listed with what `key` is of it, answered or not.
     pub(super) fn still_listed(&self, key: &Key) -> bool {
-        matches!(key, Key::Dialog(_, id) if self.dialog_listed(id))
+        let s = key.session().and_then(|id| data::session(self, id));
+        match key {
+            Key::Dialog(_, id) => self.dialog_listed(id),
+            Key::Need(_, need) => s.is_some_and(|s| Need::of(&s.info).as_ref() == Some(need)),
+            Key::Session(_) => s.is_some(),
+            Key::Asked(_) | Key::Change(_) | Key::Prompt(..) => false,
+        }
     }
 
     /// Whether a session is listed with the dialog `id`.
@@ -704,7 +896,7 @@ impl App {
     /// Answer the open question of the dialog `key`: the next one opens, and after the last the reply
     /// goes.
     pub(super) fn answer_dialog(&mut self, key: &Key, given: Given, now: Instant) {
-        let (Key::Dialog(session, id), Some(p)) = (key, &mut self.lists.page) else {
+        let Some(p) = &mut self.lists.page else {
             return;
         };
         if p.open_question() != Some(key) || !p.asks(key).is_some_and(Asks::takes) {
@@ -721,6 +913,19 @@ impl App {
         }
         let asks = p.words.asks.remove(key).expect("it was read");
         let list = p.list.clone();
+        let reply = match key {
+            Key::Dialog(session, id) => Some(asks.reply(session, id)),
+            _ => key
+                .session()
+                .and_then(|id| data::session(self, id))
+                .and_then(|s| asks.reply_to(need::guards(&self.snap, s))),
+        };
+        let Some(reply) = reply else {
+            // What it is for isn't known well enough.
+            let p = self.lists.page.as_mut().expect("it is open");
+            p.reading.remove(key);
+            return p.note("not sent: its session is read again", now);
+        };
         self.lists.held.retain(|h| h.key != *key);
         self.lists.held.push(Held {
             list,
@@ -729,7 +934,7 @@ impl App {
             words: None,
             draft: None,
             shown: serde_json::Value::Null,
-            reply: Some(asks.reply(session, id)),
+            reply: Some(reply),
             asks: Some(asks),
             tried: None,
             due: now,
@@ -795,22 +1000,35 @@ impl App {
         }
         let h = self.lists.held.remove(i);
         let text = h.reply.as_ref().map_or(String::new(), |r| r.text.clone());
+        // An answer that surely went nowhere leaves the question to whatever its session asks now.
+        let asks_on = matches!(came, Came::Over(_))
+            && s.tried.is_none()
+            && matches!(h.key, Key::Need(_, Need::Text(_)))
+            && self.still_listed(&h.key);
+        if asks_on {
+            return self.asks_something_else(h, &s.list, now);
+        }
         if !matches!(came, Came::Refused(_)) {
             self.lists.answered(&h.key, h.asks.as_ref(), now);
         }
         let open = self.lists.page.as_ref().is_some_and(|p| p.list == s.list);
         let told = match came {
             Came::Taken => {
-                self.lists.given.insert(h.key.clone());
+                self.lists.give(h.key.clone(), h.reply.as_ref(), now);
                 (true, text)
             }
             Came::Over(why) => {
-                self.lists.given.insert(h.key.clone());
+                self.lists.give(h.key.clone(), h.reply.as_ref(), now);
                 if !open {
                     let text = format!("Your answer was not used: {why}.");
                     self.set_status(text, true, now);
                 }
-                (false, format!("{why}: yours was not used"))
+                // Of one that may be there nobody can say that.
+                let how = match s.tried {
+                    Some(_) if matches!(h.key, Key::Need(..)) => why,
+                    _ => format!("{why}: yours was not used"),
+                };
+                (false, how)
             }
             Came::Refused(why) => {
                 let key = h.key.clone();
@@ -825,9 +1043,9 @@ impl App {
                     let more = a.written(!kept.is_empty()).into_iter();
                     let more: Vec<String> = more.collect();
                     kept.extend(more);
-                    *a = Asks::new(&a.session.clone(), std::mem::take(&mut a.questions), true);
+                    a.steps = vec![Step::default(); a.questions.len()];
                     // The same again would be refused again.
-                    a.only_there = true;
+                    (a.step, a.only_there) = (0, Some(Shut::Alone));
                 }
                 let mut text =
                     format!("Your answer was not taken: {why}. Answer it in its session.");
@@ -846,6 +1064,172 @@ impl App {
         };
         if let Some(p) = self.lists.page.as_mut().filter(|_| open) {
             p.told.insert(h.key.clone(), told);
+        }
+        self.page_sync();
+    }
+
+    // What no dialog asks.
+
+    /// What `s` waits for that only its session can be told, and why that is.
+    fn only_there(&self, s: &FleetSession) -> Option<Asks> {
+        let (i, why) = (&s.info, need::prompt_shut(&self.snap, s));
+        let wants = need::wants(i).and_then(|(_, what)| what);
+        let asks = |detail: Option<String>| {
+            let detail = need::visible(&detail.unwrap_or_default());
+            Some(Asks::there(&i.session_id, detail, why))
+        };
+        match needs_input(i) {
+            true => asks(wants),
+            // Questions on its own board, or nothing that is known here.
+            false => None,
+        }
+    }
+
+    /// Whether `s` waits with something of its own, and not only with its board.
+    pub(super) fn asks_itself(&self, s: &FleetSession) -> bool {
+        needs_input(&s.info)
+    }
+
+    /// Whether the machine of `s` says what a session wrote.
+    pub(super) fn peeks(&self, s: &FleetSession) -> Result<(), Shut> {
+        let mut its = self.snap.machines.iter().filter(|m| m.name == s.machine);
+        let can = its.any(|m| m.capabilities.iter().any(|c| c == capability::PEEK));
+        can.then_some(())
+            .ok_or_else(|| Shut::Old(Some(s.machine.clone())))
+    }
+
+    /// Whether the session of `key` takes an answer from here right now.
+    fn takes_now(&self, key: &Key) -> bool {
+        match key {
+            Key::Need(id, _) => {
+                let s = data::session(self, id);
+                s.is_some_and(|s| s.offline_since.is_none() && s.info.moving.is_none())
+            }
+            _ => self.dialog_here(key),
+        }
+    }
+
+    /// Why what `key` is can't be answered from here, as the fleet is now.
+    pub(super) fn shut_now(&self, key: &Key) -> Option<Shut> {
+        match key {
+            Key::Need(id, _) => need::shut(&self.snap, data::session(self, id)?),
+            Key::Dialog(id, _) if !self.dialog_here(key) => {
+                let s = data::session(self, id)?;
+                Some(need::dialog_shut(&self.snap, s))
+            }
+            Key::Session(id) => {
+                let s = data::session(self, id).filter(|s| s.offline_since.is_some());
+                s.map(|s| Shut::Offline(s.machine.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// An answer is there, and its session doesn't show yet that it read it.
+    pub(super) fn unread_there(&self, key: &Key) -> bool {
+        matches!(key, Key::Need(_, Need::Text(_))) && self.still_listed(key)
+    }
+
+    /// What of a session to read now, to show what it wrote with what it waits for: the open one, once.
+    pub(in crate::fleet::view) fn need_wanted(&mut self, now: Instant) -> Option<Key> {
+        let key = self.lists.page.as_ref()?.open_question()?.clone();
+        let its = match &key {
+            // A plan is whole as it is listed.
+            Key::Need(_, need) => !matches!(need, Need::Plan(_)),
+            Key::Dialog(..) => !self.dialog_here(&key),
+            Key::Session(_) => true,
+            _ => false,
+        };
+        let s = data::session(self, key.session()?).filter(|_| its)?;
+        let there = s.offline_since.is_none() && s.info.moving.is_none();
+        if !there || self.peeks(s).is_err() {
+            return None;
+        }
+        let p = self.lists.page.as_mut()?;
+        let waits = match p.reading.get(&key) {
+            None => false,
+            Some(Reading::Asked) => true,
+            Some(Reading::Failed(_, at)) => within(Some(*at), now, AGAIN),
+        };
+        if waits || p.asks(&key).is_some_and(|a| a.belongs.is_some()) {
+            return None;
+        }
+        p.reading.insert(key.clone(), Reading::Asked);
+        Some(key)
+    }
+
+    /// What the session of `key` wrote, or why that couldn't be read.
+    pub(in crate::fleet::view) fn need_read(
+        &mut self,
+        key: &Key,
+        got: Result<Peek, String>,
+        now: Instant,
+    ) {
+        let (here, shut) = (self.takes_now(key), self.shut_now(key));
+        let (id, need) = match key {
+            Key::Need(id, need) => (id, Some(need)),
+            Key::Session(id) => (id, None),
+            Key::Dialog(session, id) => {
+                self.dialog_read(session, id, got, now);
+                return self.dialogs_sync();
+            }
+            _ => return,
+        };
+        let asks = got.map(|peek| {
+            let s = data::session(self, id)?;
+            match need {
+                Some(need) => need::asks(&self.snap, s, need, Some(&peek)),
+                None => Some(self.only_there(s)?.with_belongs(need::beside(&peek))),
+            }
+        });
+        let Some(p) = &mut self.lists.page else {
+            return;
+        };
+        let mut asks = match asks {
+            Ok(Some(asks)) => asks,
+            // It is gone.
+            Ok(None) => return,
+            Err(why) => {
+                p.reading.insert(key.clone(), Reading::Failed(why, now));
+                return;
+            }
+        };
+        p.reading.remove(key);
+        (asks.here, asks.shut) = (here, shut);
+        if let Some(asks) = asks.said.as_ref().and_then(Said::asks) {
+            p.titles.insert(key.clone(), need::label(asks));
+        }
+        let had = p.words.asks.insert(key.clone(), asks);
+        if p.open_question() == Some(key) {
+            let first = had.is_none() && p.at == Spot::Question(key.clone()) && p.find.is_none();
+            p.came_up = Some(now);
+            if first {
+                self.open_question(key.clone(), now);
+            }
+        }
+        self.page_sync();
+    }
+
+    /// The answer `h` went nowhere, as its session wrote something else since, and waits with that: it is
+    /// read again, and what they wrote is still there.
+    fn asks_something_else(&mut self, h: Held, list: &str, now: Instant) {
+        let (key, asks) = (h.key, h.asks);
+        let words = self.words_of(list);
+        let own = asks.and_then(|a| a.written(false).into_iter().next());
+        if let Some(own) = own {
+            put_back(words.own.entry(key.clone()).or_default(), &own);
+        }
+        words.asks.remove(&key);
+        let text =
+            "Your answer was not sent: its session wrote something else meanwhile. Read it again.";
+        words.failed = Some(text.into());
+        let open = self.lists.page.as_mut().filter(|p| p.list == list);
+        match open {
+            Some(p) => {
+                p.reading.remove(&key);
+                p.titles.remove(&key);
+            }
+            None => self.set_status(text.to_owned(), true, now),
         }
         self.page_sync();
     }

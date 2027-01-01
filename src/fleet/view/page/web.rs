@@ -51,7 +51,7 @@ impl App {
         let open = self.lists.page.as_ref().map(|p| p.list.clone());
         let Some(list) = a.list.or(open) else {
             // No page is open: one that opens now is not to ask for it.
-            if a.key.session().is_some() && self.lists.given.insert(a.key) {
+            if a.key.session().is_some() && self.lists.given.insert(a.key, None).is_none() {
                 self.lists.web.insert(a.id);
             }
             return;
@@ -152,7 +152,7 @@ impl App {
             .map(|h| (h.list.clone(), h.key.clone()))
         else {
             if a.key.session().is_some() {
-                self.lists.given.insert(a.key.clone());
+                self.lists.give(a.key.clone(), a.reply.as_ref(), now);
                 let asks = (a.reply.as_ref()).map(|r| Asks::new(&r.session, a.questions, true));
                 self.lists.answered(&a.key, asks.as_ref(), now);
             }
@@ -187,7 +187,7 @@ impl App {
             }
         });
         let told = l.page.iter().flat_map(|p| &p.told);
-        let given = told.filter(|(key, (own, _))| *own && l.given.contains(*key));
+        let given = told.filter(|(key, (own, _))| *own && l.given.contains_key(*key));
         let told = given.map(|(key, (_, said))| Here {
             list: None,
             key: key.clone(),

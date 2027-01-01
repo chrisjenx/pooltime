@@ -32,6 +32,8 @@ pub enum Of {
         dialog: String,
         of: Option<(String, String)>,
     },
+    /// What `session` waits for without a dialog.
+    Need { session: String, need: page::Need },
     /// A question on the board of `session`; the first that is open where no id is given.
     Board { session: String, id: Option<String> },
 }
@@ -138,6 +140,12 @@ pub enum To {
         dialog: String,
         questions: Vec<Question>,
     },
+    /// The session, by the way that fits what it waits for.
+    Need {
+        asks: Box<page::Asks>,
+        /// Its machine sees to it that an answer goes to what was shown.
+        guarded: bool,
+    },
     /// A message to the session whose board it is.
     Message {
         session: String,
@@ -177,6 +185,7 @@ pub struct Picture {
 
 const FOR_GOOD: &str = "This can't be undone.";
 const NO_HOOK: &str = "Its session takes no answer from here right now.";
+const CUT: &str = "Only its start is here: read all of it in its session, and answer there.";
 const ONLY_THERE: &str = "It has more to it than this page can show: answer it in its session.";
 
 /// `text` with a mark for each character that doesn't show or turns the text around.
@@ -298,13 +307,16 @@ fn belonging(
 
 /// Whether `of` is a dialog that its session doesn't have open any more, by `snap`.
 pub fn is_over(snap: &Snapshot, of: &To) -> bool {
-    let To::Dialog {
-        session, dialog, ..
-    } = of
-    else {
-        return false;
-    };
-    self::session(snap, session).is_none_or(|s| !asks(&s.info, dialog))
+    match of {
+        To::Dialog {
+            session, dialog, ..
+        } => self::session(snap, session).is_none_or(|s| !asks(&s.info, dialog)),
+        To::Need { asks, .. } => {
+            let s = self::session(snap, asks.session());
+            s.is_none_or(|s| page::Need::of(&s.info).as_ref() != asks.need())
+        }
+        _ => false,
+    }
 }
 
 /// Read what `of` asks now, with the fleet's sessions as they are `listed`, else as the server says. An
@@ -344,6 +356,7 @@ pub async fn read(
             };
             Ok(read)
         }
+        Of::Need { session, need } => need_question(client, links, snap, &session, &need).await,
         Of::Board { session: s, id } => {
             let (board, q) = board_question(client, snap, &s, id.as_deref()).await?;
             let Some(q) = q else {
@@ -451,6 +464,68 @@ async fn list_question(
         (true, true) => Read::Answered(it, q.taken()),
         (true, false) => Read::OnlyThere(it, FOR_GOOD.into()),
         (false, _) => Read::Open(it),
+    })
+}
+
+/// What `need` of the session `id` is, with what that wrote.
+async fn need_question(
+    client: &Client,
+    links: &Links,
+    snap: &Snapshot,
+    id: &str,
+    need: &page::Need,
+) -> anyhow::Result<Read> {
+    let over = |why: &str| Ok(Read::Over(why.to_owned()));
+    let Some(s) = session(snap, id) else {
+        return over("Its session is gone.");
+    };
+    if page::Need::of(&s.info).as_ref() != Some(need) {
+        return over("It was answered in its session, or isn't needed any more.");
+    }
+    let peek = match need {
+        page::Need::Plan(_) => None,
+        _ => Some(client.peek_shown(&s.info.session_id).await?),
+    };
+    let Some(asks) = page::need_asks(snap, s, need, peek.as_ref()) else {
+        return over("It isn't needed any more.");
+    };
+    let mut ask = of_session(s);
+    let q = asks.question();
+    let (said, shown) = belonging(
+        s,
+        asks.belongs().map(std::slice::from_ref).unwrap_or_default(),
+    );
+    let text = match need {
+        page::Need::Plan(_) => format!("{} has a plan for you to approve", s.info.name),
+        _ if q.text.is_empty() => "What do you answer?".to_owned(),
+        _ => page::label(&q.text),
+    };
+    // A plan is what there is to read first.
+    ask.wrote = if said.is_empty() {
+        q.detail.clone()
+    } else {
+        said
+    };
+    ask.questions = vec![One {
+        text: visible(&text),
+        options: (q.options.iter())
+            .map(|o| Choice {
+                label: visible(&o.label),
+                text: String::new(),
+            })
+            .collect(),
+        ..One::default()
+    }];
+    let cut = asks.cut.then(|| CUT.to_owned());
+    let why = asks.why_not().map(|w| w.says(false)).or(cut);
+    let to = To::Need {
+        guarded: page::guards(snap, s),
+        asks: Box::new(asks),
+    };
+    let it = Box::new(Loaded::new(ask, shown, to, links));
+    Ok(match why {
+        Some(why) => Read::OnlyThere(it, why),
+        None => Read::Open(it),
     })
 }
 
@@ -779,6 +854,10 @@ impl Loaded {
             To::Dialog {
                 session, dialog, ..
             } => Some((None, Key::Dialog(session.clone(), dialog.clone()))),
+            To::Need { asks, .. } => {
+                let need = asks.need()?.clone();
+                Some((None, Key::Need(asks.session().to_owned(), need)))
+            }
             To::Message { .. } => None,
         }
     }
@@ -810,6 +889,7 @@ impl Loaded {
         match &self.to {
             To::List { assistant, .. } => assistant.as_deref(),
             To::Dialog { session, .. } => Some(session),
+            To::Need { asks, .. } => Some(asks.session()),
             To::Message { .. } => None,
         }
     }
@@ -933,6 +1013,7 @@ impl Loaded {
                 let reply = page::Reply {
                     session: session.clone(),
                     dialog: dialog.clone(),
+                    way: page::Way::Dialog,
                     send_id: way.send_id.clone(),
                     answers,
                     shown: questions.iter().map(shown).collect(),
@@ -946,6 +1027,39 @@ impl Loaded {
                     words: None,
                     reply: Some(reply),
                     questions: questions.clone(),
+                })
+            }
+            To::Need { asks, guarded } => {
+                let (key, g) = (self.key()?.1, &given[0]);
+                let labels: Vec<String> = match asks.need()? {
+                    // Beside words the yes to a plan is none.
+                    page::Need::Plan(_) => Vec::new(),
+                    _ => asks
+                        .question()
+                        .options
+                        .into_iter()
+                        .map(|o| o.label)
+                        .collect(),
+                };
+                let mut asks = (**asks).clone();
+                let questions = asks.questions().to_vec();
+                let own = || as_words(&labels, g, &tags[0]);
+                let words = (!plain(g)).then(own);
+                let picked = match words {
+                    None => g.picked.clone(),
+                    Some(_) => Vec::new(),
+                };
+                asks.give(page::Given { picked, words }, String::new());
+                let mut reply = asks.reply_to(*guarded)?;
+                reply.send_id.clone_from(&way.send_id);
+                Some(FromWeb {
+                    id: way.send_id.clone(),
+                    list: None,
+                    key,
+                    picked: None,
+                    words: None,
+                    reply: Some(reply),
+                    questions,
                 })
             }
             To::Message { .. } => None,
@@ -986,10 +1100,10 @@ impl Loaded {
                     None => Came::Later { maybe: true },
                 })
             }
-            To::Dialog { .. } => {
+            To::Dialog { .. } | To::Need { .. } => {
                 let reply = answer.and_then(|a| a.reply);
                 let reply = reply.ok_or_else(not_here)?;
-                let got = client.answer_dialog(&reply, tried).await;
+                let got = client.answer_session(&reply, tried).await;
                 got.map(|()| 0).map_err(|e| page::came(&e))
             }
             To::Message {
@@ -1008,7 +1122,7 @@ impl Loaded {
                     data: base64::engine::general_purpose::STANDARD.encode(&p.bytes),
                 };
                 let images: Vec<_> = pictures.iter().enumerate().map(image).collect();
-                let got = client.reply_once(session, &text, &images, &way.send_id, tried);
+                let got = client.reply_once((session, None), &text, &images, &way.send_id, tried);
                 match got.await {
                     Ok(None) => Ok(0),
                     Ok(Some(why)) => Err(Came::Refused(why)),
