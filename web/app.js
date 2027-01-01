@@ -1143,7 +1143,7 @@
         h("h2", { text: "Model mappings" }),
         h("div", { class: "inline" },
           h("label", { class: "inline" },
-            h("input", { type: "checkbox", checked: !!m.enabled, disabled: ro, onchange: (ev) => setMappingEnabled(ev.target.checked) }),
+            h("input", { type: "checkbox", checked: ui.drafts["map:enabled"] ?? !!m.enabled, disabled: ro, onchange: (ev) => setMappingEnabled(ev.target.checked) }),
             "Route mapped Claude families to their targets"),
           h("span", { class: "pill " + (m.enabled ? "ready" : "badge"), text: m.enabled ? "On" : "Off" }),
           msgEl("map:enabled")),
@@ -1681,7 +1681,13 @@
     if (await mutate(key, "POST", "/api/v1/mappings", { mappings: [m] })) delete ui.drafts[key];
     render();
   }
-  function setMappingEnabled(on) { mutate("map:enabled", "POST", "/api/v1/mappings", { enabled: on }); }
+  async function setMappingEnabled(on) {
+    const key = "map:enabled";
+    ui.drafts[key] = on; // shown until the pool has answered
+    await mutate(key, "POST", "/api/v1/mappings", { enabled: on });
+    delete ui.drafts[key];
+    render();
+  }
   async function profileAction(kind, names) {
     const body = names === null ? { all: true } : { profiles: names.filter((n) => n.trim()) };
     if (body.profiles && !body.profiles.length) { setMsg("profiles", false, "enter a profile id or directory"); render(); return; }

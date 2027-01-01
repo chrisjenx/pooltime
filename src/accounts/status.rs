@@ -777,6 +777,13 @@ impl StateBook {
         });
     }
 
+    /// After loading: an account that is gone leaves its last transition in the timeline. One made
+    /// anew under its name starts with none, so that its first alert goes out.
+    pub fn forget_removed(&self, exists: impl Fn(&AccountId) -> bool) {
+        self.lock()
+            .retain(|id, e| e.last_status != AccountStatus::NeedsLogin || e.creds_ok || exists(id));
+    }
+
     /// Sideline until `until` (explicit 429 cooldown). `window` names the binding window if known.
     pub fn mark_rate_limited(
         &self,

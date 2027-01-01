@@ -612,15 +612,22 @@ async fn a_restart_does_not_repeat_that_an_account_needs_a_login() {
         assert_eq!(timeline_rows(&f.store).len(), 1, "restart {restart}");
     }
 
+    // Removed while it needed one: an account made anew under its name needs one of its own.
+    let book = StateBook::load_at(f.store.clone(), t(500)).unwrap();
+    book.forget_removed(|_| false);
+    book.reevaluate(&a, false, t(501));
+    book.flush().await.unwrap();
+    assert_eq!(timeline_rows(&f.store).len(), 2, "one of its own");
+
     // Signed in while the pool was down: that is a change.
     let book = StateBook::load_at(f.store.clone(), t(1000)).unwrap();
     assert_eq!(book.reevaluate(&a, true, t(1001)), AccountStatus::Ready);
     book.flush().await.unwrap();
-    assert_eq!(timeline_rows(&f.store).len(), 2);
+    assert_eq!(timeline_rows(&f.store).len(), 3);
     let book = StateBook::load_at(f.store.clone(), t(2000)).unwrap();
     book.reevaluate(&a, true, t(2001));
     book.flush().await.unwrap();
-    assert_eq!(timeline_rows(&f.store).len(), 2);
+    assert_eq!(timeline_rows(&f.store).len(), 3);
 }
 
 #[tokio::test]
