@@ -727,3 +727,23 @@ fn a_finished_one_is_never_to_be_asked_about() {
     let whole = l.ask(ask, 20).unwrap_err();
     assert!(whole.contains("their page asks them"), "{whole}");
 }
+
+/// What the whole did itself is not held up by a part that has nothing to look at yet.
+#[test]
+fn a_whole_with_work_of_its_own_is_asked_about_beside_a_part_on_its_way() {
+    let (mut l, ask) = at_their_look();
+    request(&mut l, 3, json!({"parent": 1}));
+    assert_eq!(l.step_to_ask(1, 10), Some("you look"));
+    l.clone().ask(ask.clone(), 10).unwrap();
+    // At the step too, the part is asked about first, and then the whole.
+    let r = l.requests.get_mut(&3).unwrap();
+    r.passed
+        .insert("building".into(), serde_json::from_value(built(8)).unwrap());
+    assert!(l.ask(ask.clone(), 10).unwrap_err().contains("ask about R3"));
+    l.requests.get_mut(&3).unwrap().closed_at = Some(11);
+    l.clone().ask(ask.clone(), 12).unwrap();
+    // One that only has parts is them.
+    request(&mut l, 1, json!({"begun_at": null}));
+    request(&mut l, 3, json!({"parent": 1}));
+    assert!(l.ask(ask, 13).unwrap_err().contains("ask about R3"));
+}

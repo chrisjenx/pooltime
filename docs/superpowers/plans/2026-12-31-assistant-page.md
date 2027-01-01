@@ -57,12 +57,13 @@ Tests: `tests/at_once.rs`, `tests/press.rs`, and `tests/it/fleet_list_press.rs` 
 
 ### Left
 
-Reviewed at af6a0e5b, all checks green there. After that only one small fix (a number pressed again soon after it was refused). To do, in this order:
+Reviewed at af6a0e5b, all checks green there. Since then: ace342fe (a number pressed again soon after it was refused), and the merge of #835 as of 456e6d10 with #807 as of 5a45d280 in it. What was settled there: `App::land` sets `Page.other` where it moves the cursor off a
+request, and `Spot::row` knows `Fine` and `Missing`. To do, in this order:
 
-1. Merge `worktree-assistant-page-list-parts` once more, when its last commit is there. `App::land(now)` runs after each frame there, and nobody calls it: drop the calls here, keep `Fine` and `Missing` out of `Spot::is_row`, and set `Page.other` where the cursor is moved off a row
-   that left, so that a `1` meant for that row does nothing (`fine_leaves` does it now).
-2. A fresh look at that merge and the small fix, the gates, green checks.
-3. Merge after the release of 1 January and the owner's answer to the pictures, when "Pooltime Assistant" says so: #807, #809, #835, then this. With a title and text of its own: some old commits of #807 have an address that must not get into `main`.
+1. A fresh look at the parts of #809 and #835 that nobody has read ("What is left for the first two parts"), and what it finds.
+2. A fresh look at ace342fe and the merge.
+3. The gates of AGENTS.md on the final state, green checks on all three pull requests.
+4. Merge after the release of 1 January and the owner's answer to the pictures, when "Pooltime Assistant" says so: #807, #809, #835, then this. With a title and text of its own: some old commits of #807 have an address that must not get into `main`.
 
 ### For the owner to see before the merge
 
