@@ -78,17 +78,20 @@ can find something:
 ### Review and merge
 
 Every pull request gets a fresh reviewer (a new agent given the diff, not your conclusions), and a security review too
-where it touches sign-ins, permissions or starting sessions.
+where it touches sign-ins, permissions or starting sessions. (A release pull request: "macOS in CI" and "Releasing".)
 
-- **Start all reviews at once, as soon as the branch is pushed, beside CI**: the code, security where needed, and the
-  pictures ("UI changes", step 4), each by an agent of its own.
-- **Wait for all of them, then fix everything in one push**, and mark the pull request ready with it. Each push starts
-  CI anew (over 20 minutes), so don't push one reviewer's fixes while another still reads.
-- **A second look reads only what changed since the first**, beside the new CI run. Push again only for what must not
-  be merged as it is; small findings go into an issue and hold nothing up.
+- **Start all reviews at once, beside CI, as soon as the finished work is pushed**: the code, security where needed,
+  and the pictures ("UI changes", step 4), each by an agent of its own.
+- **Wait for all of them, then push all fixes together** and mark the pull request ready (at once if there is nothing
+  to fix). Each push starts CI anew, over 20 minutes for code.
+- **Every push of fixes gets a second look, at only what changed since the last one**, beside the new CI run; for
+  security too where the fixes touch that. Now push again only for what must not be merged as it is: a bug, a
+  security or privacy problem, something untrue. The rest goes into an issue and holds nothing up.
 - **Merge as soon as checks and reviews are good** and the owner has looked where they must ("UI changes", step 5).
-  If only checks are left, let the background command that waits for them merge. Not GitHub's auto-merge: no check
-  is required on `main`, so it wouldn't wait. Take `main` in only for a conflict or a change yours depends on.
+  If only checks are left, a background command may wait and merge: only the reviewed commit
+  (`gh pr merge --squash --match-head-commit <sha>`), and only when every expected check passed, none missing or
+  cancelled. Not GitHub's auto-merge: no check is required on `main`, so it wouldn't wait.
+- Take `main` in only for a conflict or a change yours depends on.
 
 ### Leak check (this repository is public)
 
@@ -237,8 +240,8 @@ For anything the user sees: the terminal view, the phone app.
    screen), and show the owner pictures
    (in the session or the app; pictures with real data never go in this public repo). A new or clearly changed screen is not built before they approve it.
 3. **Render the built screens** from the real code, in the same states and sizes as the design.
-4. **A fresh reviewer, beside the one for the code, judges the pictures before reading any code**: what is said twice, what is cut or misaligned,
-   what looks tappable but isn't, what is missing to decide, what is untrue, what the old screen did that is gone, and
+4. **A fresh reviewer, beside the one for the code, judges the pictures before reading any code**: what is said
+   twice, what is cut or misaligned, what looks tappable but isn't, what is missing to decide, what is untrue, what the old screen did that is gone, and
    where it differs from the approved design. For anything that moves, a recording of the main action.
 5. **The owner looks before a product or feature change merges.** Fixes that change no design don't need it. Label the
    pull request with the outcome: `ux:no-feedback` when they had nothing to say, `ux:feedback` when they did, and
