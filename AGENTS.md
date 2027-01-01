@@ -65,21 +65,20 @@ can find something:
 - Changes that can't matter on macOS (docs, the phone app, a release's version bump) run the Rust
   checks on Linux only; `scripts/ci-needs-macos.sh` has the list, and everything not on it runs on
   macOS too.
-- For a pull request, **Linux compiles the macOS tests and Macs only run them**
-  (`.github/workflows/tests.yml`): compiling takes 10 GB and GitHub's Macs have 7. The Rust compiler is the same;
-  the C code of dependencies and the linking go through `scripts/cross-macos/cc`. Clippy for macOS runs on Linux too.
-  So after an update of a dependency with C code, or a call to a system function or framework that is new here, look at
-  the macOS check on `main`: that one compiles and links everything on a Mac, as the release does.
+- **Linux compiles the macOS tests and Macs only run them** (`macos` in `ci.yml`, `.github/workflows/tests.yml`):
+  compiling takes 10 GB and GitHub's Macs have 7. The Rust compiler is the same; the C code of dependencies and the
+  linking go through `scripts/cross-macos/cc`. Clippy for macOS runs on Linux too. On `main`, `check (macos-latest)`
+  compiles and links on a Mac as well, as the release does, and runs the integration and doc tests with that. So look at
+  it after an update of a dependency with C code, or a call to a system function or framework that is new here.
 - For a pull request, macOS leaves out the doc tests and the tests of parts that are the same on every system (the
   view's screens, push and the API translation, among others); Linux runs them. The
   list is `profile.ci-macos` in `.config/nextest.toml`. On `main`, macOS runs every test, so what only macOS shows in
   those parts comes up there, before the release.
-- On `main`, a macOS check that still waits gives way to a newer merge's, and shows as cancelled;
-  the newer one tests both. Before merging the release pull request, see that the macOS check of the
-  newest commit on `main` where it ran is green (a release or docs commit shows it as skipped: look further back),
-  and that the
-  last daily compat run passed. If that newest one shows as cancelled, re-run it: an older commit's
-  re-run can take its place in the queue.
+- On `main`, macOS jobs that still wait give way to a newer merge's, and show as cancelled;
+  the newer ones test both. Before merging the release pull request, see that `macos / run` (both parts) and
+  `check (macos-latest)` are green on the newest commit on `main` where they ran (a release or docs commit shows them as
+  skipped: look further back), and that the last daily compat run passed. If that newest one's show as cancelled, re-run
+  them: an older commit's re-run can take their place in the queue.
 
 ### Review and merge
 
