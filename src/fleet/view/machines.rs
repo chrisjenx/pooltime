@@ -423,12 +423,20 @@ fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line
             .map(|(p, (c, m))| format!("{p} {} {}", cores_text(*c), human_bytes(*m, true)))
             .collect();
         let mut lead = format!("{INDENT}by project  ");
-        for l in super::model::wrap(&text.join(" · "), width.saturating_sub(lead.width())) {
+        let room = width.saturating_sub(lead.width());
+        // A project's numbers stay beside it.
+        let mut lines: Vec<String> = Vec::new();
+        for t in text {
+            match lines.last_mut() {
+                Some(l) if l.width() + 3 + t.width() <= room => l.push_str(&format!(" · {t}")),
+                _ => lines.push(t),
+            }
+        }
+        for l in lines {
             let blank = " ".repeat(lead.width());
-            let lead = std::mem::replace(&mut lead, blank);
             out.push(Line::from(vec![
-                Span::styled(lead, dark()),
-                Span::styled(l, grey()),
+                Span::styled(std::mem::replace(&mut lead, blank), dark()),
+                Span::styled(truncate(&l, room), grey()),
             ]));
         }
     }

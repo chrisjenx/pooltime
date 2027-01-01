@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::fleet::proto::{
-    NotResumed, ProfileInfo, RestartResult, ShareStatus, UpdateProblem, WorktreeInfo,
+    Load, NotResumed, ProfileInfo, RestartResult, ShareStatus, UpdateProblem, Usage, UsageGroup,
+    WorktreeInfo,
 };
 use crate::fleet::view::model::ViewMode;
 
@@ -30,6 +31,29 @@ fn one_machine(change: impl FnOnce(&mut MachineInfo, &mut Snapshot)) -> App {
     a.set_snapshot(snap);
     a.mode = ViewMode::Machines;
     a
+}
+
+/// A load that `projects` make.
+fn busy_with(projects: &[&str]) -> Load {
+    let group = |p: &&str| UsageGroup {
+        kind: "cargo".into(),
+        project: Some((*p).into()),
+        cores: 3.0,
+        mem_bytes: 4 << 30,
+        ..Default::default()
+    };
+    Load {
+        cores: 8,
+        load1: Some(9.5),
+        mem_free: Some(0.2),
+        usage: Some(Usage {
+            cores: 7.9,
+            secs: 60,
+            groups: projects.iter().map(group).collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 
 /// A screen's words without its line breaks.
@@ -75,7 +99,7 @@ fn an_empty_list_offers_only_what_can_be_done() {
     assert!(!text.contains("enter to open"), "{text}");
     assert!(!text.contains("ctrl+x"), "{text}");
     let text = screen(&empty(false), 100, 24);
-    assert!(text.contains("no machine is online"), "{text}");
+    assert!(text.contains("once a machine is online"), "{text}");
     assert!(!text.contains("below to start one"), "{text}");
 }
 
@@ -190,6 +214,7 @@ fn a_narrow_machines_screen_loses_no_words() {
     let a = one_machine(|m, snap| {
         m.resources.share = Some(share);
         m.resources.worktrees = vec![tree; 3];
+        m.load = busy_with(&["acme/shop", "acme/shop-web", "acme/a-long-name"]);
         snap.update_problem = Some(UpdateProblem {
             machine: "another-machine".into(),
             version: "1.93.0".into(),
@@ -198,11 +223,17 @@ fn a_narrow_machines_screen_loses_no_words() {
         });
     });
     for w in [50, 60, 80, 140] {
-        let text = words(&screen(&a, w, 60));
+        let shown = screen(&a, w, 60);
+        let whole = |l: &str| l.contains("acme/shop-web 3.0 cores 4.0 GB");
+        assert!(shown.lines().any(whole), "{w}\n{shown}");
+        let text = words(&shown);
         for said in [
             "waits for another-machine to update",
             "12 folders linked · 2 conflicts kept in the share",
             "3 safe to remove (3.0 GB) · 3 with unsaved work",
+            "acme/shop 3.0 cores 4.0 GB",
+            "acme/shop-web 3.0 cores 4.0 GB",
+            "acme/a-long-name 3.0 cores 4.0 GB",
         ] {
             assert!(text.contains(said), "{w}: {said}\n{text}");
         }

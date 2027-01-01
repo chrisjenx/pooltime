@@ -929,7 +929,7 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
 }
 
 /// The empty list where no task could start either.
-const NO_MACHINE: &str = "  no machine is online: a task can start once one is";
+const NO_MACHINE: &str = "  no sessions yet: a task can start once a machine is online";
 
 fn rule(width: u16) -> Line<'static> {
     Line::styled("─".repeat(width as usize), Style::new().fg(DARK_GREY))
