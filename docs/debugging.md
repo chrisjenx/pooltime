@@ -79,9 +79,9 @@ warning per host when its lookups start failing and one when it answers again; a
 reached or failed. That passes, so a request no other account can serve gets a retryable 502
 `Could not refresh the account's access token (…)`, not a 401: Claude Code takes a 401 as its own
 sign-in having ended and asks for a new one. `refresh:invalid_grant` means the account's sign-in was
-refused (it turns `needs_login`). The request gets a 401 for it only when nothing better came
-before: if another account was at its limit, the client gets that account's 429, and the refused
-refresh shows among the request's attempts.
+refused (it turns `needs_login`). If that is the last answer of a request in which another account
+answered with a 429 or a 5xx, the client gets that one, and the refused refresh shows among the
+request's attempts; otherwise it gets a 401.
 
 Response headers worth knowing:
 

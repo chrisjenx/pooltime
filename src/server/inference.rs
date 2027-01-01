@@ -490,9 +490,9 @@ fn worth_waiting_for(r: &Response) -> bool {
 
 /// The answer the client gets when no account served: the last one, except that an account whose
 /// refresh was refused gives way to `passing`, the latest answer before it that is worth waiting
-/// for. Claude Code takes the 401 as its own sign-in having ended and stops, while another
-/// account only waits for its limit. The refusal is still in the log, in the journal's attempts
-/// and in the account's state.
+/// for. Claude Code takes the 401 as its own sign-in having ended and stops, though an account
+/// tried before only waits for its limit. The refusal is still in the log, in the journal's
+/// attempts and in the account's state.
 fn best_answer(
     last: Option<(FailReason, Response)>,
     passing: Option<(FailReason, Response)>,
@@ -708,7 +708,6 @@ pub(super) async fn serve_provider(
         }
     }
 
-    let last = best_answer(last, passing);
     tracing::warn!(
         request_id = rid,
         provider = %pid,
@@ -716,7 +715,7 @@ pub(super) async fn serve_provider(
         last_reason = %last.as_ref().map_or_else(|| "no_account".into(), |(r, _)| r.detail()),
         "no account left to serve the request"
     );
-    match last {
+    match best_answer(last, passing) {
         Some((reason, response)) => Served {
             response,
             verdict: Verdict::Failed(reason),
