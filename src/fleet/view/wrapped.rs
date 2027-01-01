@@ -7,8 +7,8 @@
 //! - the first ends exactly at the right edge of the text it is in ([`Screen::margin`]: that
 //!   differs between an answer, a message, a tool's output, the prompt, a table's cell and a
 //!   question), and no row of the same block runs further;
-//! - the next row starts where that text wraps to: under the text after any bullet or marker,
-//!   or under the `(` of a tool call;
+//! - the next row starts where that text wraps to: under the text after any bullet or marker
+//!   (in a question, under the bullet), or under the `(` of a tool call;
 //! - the two together are longer than a row, or the word would have moved down whole.
 //!
 //! What such a word then links to is [`broken_ref`]'s to say; where two readings are left, it
@@ -340,6 +340,9 @@ impl Screen<'_> {
     /// off the top, with the chosen option or the keys in the same box. None when none of them
     /// shows and nothing else says what it is in.
     fn in_question(&self, r: usize) -> Option<bool> {
+        if !self.session {
+            return Some(false);
+        }
         let mut top = r;
         for q in (0..=r).rev() {
             let col = self.rows[q].start().map_or(0, |(col, _)| col);
@@ -497,6 +500,8 @@ impl Screen<'_> {
             .into_iter()
             .chain([word_a])
             .chain((a.first + 1..a.end).filter(|&i| ra.cell(i) == "(" && !ra.blank(i - 1)))
+            // A question's text is drawn as it was written: a list's item goes on at the edge.
+            .chain((self.in_question(r) == Some(true)).then_some(a.first))
             .any(|i| ra.cells[i].col == b.first_col);
         if under && full == Joint::Broken {
             Joint::Broken
@@ -692,6 +697,11 @@ impl Text {
                 };
                 for (at, f) in found {
                     let (from, to) = (i + at, i + at + f.len);
+                    // The name of a Markdown link drawn as it was written: its address follows.
+                    if b[to..].starts_with(b"](") {
+                        next = to;
+                        continue;
+                    }
                     if let (Some(text), Some(url)) =
                         (self.text.get(from..to), target.url(&f.path, f.line))
                     {

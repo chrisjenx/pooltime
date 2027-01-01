@@ -109,6 +109,9 @@ fn recorded(name: &str) -> Vec<String> {
         "question-tall" => {
             include_str!("../../../tests/fixtures/claude-code-screen/question-tall.txt")
         }
+        "question-markdown" => {
+            include_str!("../../../tests/fixtures/claude-code-screen/question-markdown.txt")
+        }
         "question-dash" => {
             include_str!("../../../tests/fixtures/claude-code-screen/question-dash.txt")
         }
@@ -301,6 +304,30 @@ fn a_question_taller_than_the_screen_has_links() {
     );
 }
 
+/// A question's text stands there as it was written, Markdown and all: a list's item goes on at
+/// the left edge, and the name a link has is not a file of its own (its address is the file).
+#[test]
+fn markdown_in_a_question_links_its_files() {
+    let broken = |name: &str, at: usize| {
+        let path = format!("{SHOTS}{name}");
+        match at {
+            0 => link(&[&path], &path),
+            _ => link(&[&path[..at], &path[at..]], &path),
+        }
+    };
+    let want = [
+        broken("fee-check-email.png", 73),
+        broken("item-of-list.png", 99),
+        broken("quote-of-it.png", 0),
+        broken("code.png", 0),
+        broken("d.png", 0),
+    ];
+    assert_eq!(
+        play("question-markdown").pop().map(ours),
+        Some(want.to_vec())
+    );
+}
+
 /// A click on any row of the path finds the whole file, so it opens that and never reaches the
 /// question.
 #[test]
@@ -316,7 +343,7 @@ fn a_click_on_a_path_in_a_question_opens_the_file() {
     assert_eq!(mail.rows.len(), 2);
     for (row, col, text) in &mail.rows {
         for at in [*col, col + text.len() as u16 - 1] {
-            let (row, press) = (*row as u16, format!("\x1b[<0;{};{}M", at + 1, row + 1));
+            let (row, press) = (*row, format!("\x1b[<0;{};{}M", at + 1, row + 1));
             assert_eq!(b.relink.url_at(row, at).as_ref(), Some(&mail.url));
             let click = format!("{press}{}", press.replace('M', "m"));
             let judged = super::clicks::Clicks::default().input(

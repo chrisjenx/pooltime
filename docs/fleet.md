@@ -1697,12 +1697,14 @@ line (Claude Code breaks no word that does). Where it can't tell (a whole file n
 at the edge over a line that starts with another, or text whose first line is scrolled away), it
 links neither rather than the wrong file. The same goes for the rest of a path whose first line is
 scrolled off the top: it keeps its link if you scrolled there from the whole path a few lines at a
-time, else it stays text. In a question taller than the screen a broken path has no link while you
-are scrolled to where neither its title, nor the chosen option, nor its keys show. One case can't be
-told apart and links wrongly: a folder's path that happens to fill its line exactly, with nothing
-after it, over a line that starts with a file name of its own (`/Users/you/docs/onboarding` over
-`README.md is new` then links to `…/onboardingREADME.md`). A web address broken over lines is linked
-only when Claude Code links it itself, which it does in terminals it knows to show links.
+time, else it stays text. A question shows its text as it was written: of
+`[mail.png](/Users/you/app/mail.png)` only the address is a link. In one taller than the screen a
+broken path has no link while you are scrolled to where neither its title, nor the chosen option,
+nor its keys show. One case can't be told apart and links wrongly: a folder's path that happens to
+fill its line exactly, with nothing after it, over a line that starts with a file name of its own
+(`/Users/you/docs/onboarding` over `README.md is new` then links to `…/onboardingREADME.md`). A web
+address broken over lines is linked only when Claude Code links it itself, which it does in
+terminals it knows to show links.
 
 To add a link the view draws those characters again in place, so it does that only where it is
 sure what your terminal shows. After a resize links are back once Claude Code has redrawn the
