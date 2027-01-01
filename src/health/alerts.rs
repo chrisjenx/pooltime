@@ -14,7 +14,9 @@
 //!   makes the key `<account>:<state>:unknown`; once recorded it suppresses every later entry
 //!   into that state with an unknown `since`, in this process and after restarts alike, until
 //!   retention prunes the row. That is intended: without a start time, re-entries cannot be told
-//!   apart, and at most once beats spam.
+//!   apart, and at most once beats spam. An account that is `erroring` with its token host down as
+//!   the latest failure ([`is_outage`]) is alerted once that has lasted [`OUTAGE_GRACE`]: it hits every
+//!   account at once, nobody can do anything about it, and it is mostly over sooner.
 //! - **Runway** (pool-wide): the runway forecast ([`crate::analytics::runway`]) is at risk, i.e.
 //!   at the current burn rate the pool runs out of 7-day quota at least `alerts.runway_warn_hours`
 //!   before capacity comes back (`0` disables it). Key `pool:runway:<cycle>`, where the cycle is
@@ -38,6 +40,7 @@ use time::{Duration, OffsetDateTime, UtcOffset};
 use tokio::task::JoinHandle;
 
 use super::notify::{Notification, Notifier};
+use super::states::is_outage;
 use crate::accounts::{AccountId, AccountStatus};
 use crate::analytics::local_offset;
 use crate::analytics::runway::{self, Runway};
@@ -47,6 +50,9 @@ use crate::store::Store;
 
 /// Quiet time after a state-book change before evaluating (changes come in bursts).
 pub const DEBOUNCE: StdDuration = StdDuration::from_secs(2);
+
+/// How long a token host may be down before the accounts it makes `erroring` are alerted.
+const OUTAGE_GRACE: Duration = Duration::minutes(10);
 
 const RELOGIN: &str = "open pooltime → Re-login";
 const OPEN: &str = "open pooltime";
@@ -105,6 +111,9 @@ pub struct Alerts {
     notify: bool,
     url: String,
     prev: HashMap<AccountId, &'static str>,
+    /// Since when each account is `erroring` because its token host is down, as far as seen: the
+    /// state's own start moves on while requests go on failing.
+    outages: HashMap<AccountId, OffsetDateTime>,
 }
 
 impl Alerts {
@@ -123,6 +132,7 @@ impl Alerts {
             notify,
             url,
             prev: HashMap::new(),
+            outages: HashMap::new(),
         }
     }
 
@@ -133,12 +143,30 @@ impl Alerts {
         accounts: &[AlertInput],
         now: OffsetDateTime,
     ) -> Vec<Notification> {
+        self.outages = accounts
+            .iter()
+            .filter_map(|a| {
+                let since = outage_since(a)?;
+                let known = self.outages.get(&a.id);
+                Some((a.id.clone(), known.map_or(since, |k| since.min(*k))))
+            })
+            .collect();
+        // An outage too young to be said raises nothing now, and is not seen yet: it is if it lasts.
+        let young = |a: &AlertInput| {
+            self.prev.get(&a.id) != Some(&a.status.label())
+                && (self.outages.get(&a.id)).is_some_and(|since| now - *since < OUTAGE_GRACE)
+        };
+        let mut prev = self.prev.clone();
+        for a in accounts.iter().filter(|a| young(a)) {
+            prev.insert(a.id.clone(), a.status.label());
+        }
         let mut seen: HashMap<AccountId, &'static str> = accounts
             .iter()
+            .filter(|a| !young(a))
             .map(|a| (a.id.clone(), a.status.label()))
             .collect();
         let mut due = Vec::new();
-        for ev in events(accounts, &self.warn_days, &self.prev, now) {
+        for ev in events(accounts, &self.warn_days, &prev, now) {
             match self.fire(&ev, now).await {
                 Ok(Some(n)) => due.push(n),
                 Ok(None) => {}
@@ -261,6 +289,12 @@ fn runway_event(r: &Runway, now: OffsetDateTime, offset: UtcOffset) -> Option<Ev
         message: runway::message(r, now, offset)?,
         action: OPEN,
     })
+}
+
+/// Since when `a` is `erroring`, when its latest failure was its token host being down.
+fn outage_since(a: &AlertInput) -> Option<OffsetDateTime> {
+    a.since
+        .filter(|_| matches!(&a.status, AccountStatus::Erroring { class, .. } if is_outage(class)))
 }
 
 /// The events `accounts` raise at `now`, given the states seen at the previous evaluation.
@@ -552,7 +586,7 @@ mod tests {
             count: 3,
         };
         let t1 = vec![
-            acct("flaky", err(), Some(NOW), None),
+            acct("flaky", err(), Some(NOW - Duration::minutes(10)), None),
             acct("held", AccountStatus::Billing, Some(NOW), None),
         ];
         assert_eq!(a.evaluate(&t1, NOW).await.len(), 2);
@@ -569,6 +603,81 @@ mod tests {
             vec!["flaky is erroring", "held has a billing problem"]
         );
         assert!(rec.sent().iter().all(|n| n.action == "open pooltime"));
+    }
+
+    #[tokio::test]
+    async fn a_short_outage_of_the_token_host_alerts_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("p.db")).unwrap());
+        let rec = Arc::new(RecordingNotifier::default());
+        let mut a = alerts(&store, &rec, true);
+        let pool = |class: &str, since| -> Vec<AlertInput> {
+            let class = class.to_string();
+            let err = AccountStatus::Erroring { class, count: 3 };
+            let of = |name| acct(name, err.clone(), since, None);
+            vec![of("one"), of("two")]
+        };
+        let at = |min| NOW + Duration::minutes(min);
+        let ready = [acct("one", AccountStatus::Ready, None, None)];
+        for class in ["refresh:server:503", "refresh:network:connect"] {
+            // Nobody can do anything about it, and it is over after some minutes.
+            for min in [1, 5, 9] {
+                let fired = a.evaluate(&pool(class, Some(NOW)), at(min)).await;
+                assert!(fired.is_empty(), "{class} after {min} min");
+            }
+            assert!(a.evaluate(&ready, at(9)).await.is_empty());
+        }
+        assert!(rows(&store).is_empty(), "nothing is kept of it");
+        // One that lasts is said, once; so is an unknown start.
+        let class = "refresh:server:503";
+        assert!(a.evaluate(&pool(class, Some(NOW)), at(5)).await.is_empty());
+        assert_eq!(a.evaluate(&pool(class, Some(NOW)), at(10)).await.len(), 2);
+        assert!(a.evaluate(&pool(class, Some(NOW)), at(11)).await.is_empty());
+        // Its start moves as old failures age out: still the same one.
+        for (since, now) in [(5, 14), (5, 16)] {
+            let fired = a.evaluate(&pool(class, Some(at(since))), at(now)).await;
+            assert!(fired.is_empty(), "again after {now} min");
+        }
+        a.evaluate(&ready, at(12)).await;
+        assert_eq!(a.evaluate(&pool(class, None), at(12)).await.len(), 2);
+        // Anything else is said at once.
+        a.evaluate(&ready, at(20)).await;
+        for class in ["status:401", "access_denied", "refresh:server:403"] {
+            a.evaluate(&ready, at(20)).await;
+            let since = Some(at(20) + Duration::seconds(class.len() as i64));
+            assert_eq!(
+                a.evaluate(&pool(class, since), at(20)).await.len(),
+                2,
+                "{class}"
+            );
+        }
+    }
+
+    /// A streak remembers only its last failures: on a busy pool its start moves with the clock.
+    #[tokio::test]
+    async fn a_long_outage_is_alerted_however_many_requests_fail() {
+        use crate::health::states::ErrorStreak;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("p.db")).unwrap());
+        let rec = Arc::new(RecordingNotifier::default());
+        let mut a = alerts(&store, &rec, true);
+        let mut streak = ErrorStreak::default();
+        let mut alerted = Vec::new();
+        for min in 0..40 {
+            let at = NOW + Duration::minutes(min);
+            for s in 0..20 {
+                streak.record("refresh:server:503".into(), at + Duration::seconds(s));
+            }
+            let now = at + Duration::seconds(30);
+            let e = streak.current(now).unwrap();
+            let (class, count) = (e.class, e.count);
+            let err = AccountStatus::Erroring { class, count };
+            let pool = [acct("busy", err, Some(e.since), None)];
+            if !a.evaluate(&pool, now).await.is_empty() {
+                alerted.push(min);
+            }
+        }
+        assert_eq!(alerted, [10]);
     }
 
     #[tokio::test]

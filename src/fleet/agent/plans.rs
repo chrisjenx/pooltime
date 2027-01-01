@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
+use pooltime_plugin::WholePlan;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader, Take};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -42,10 +43,18 @@ pub(super) struct Held {
     hook: u64,
     pub(super) session: String,
     shown: OpenPlan,
+    whole: WholePlan,
     /// Gone once an answer was taken: the first one counts.
     give: Option<oneshot::Sender<Taken>>,
     /// As beside a question dialog.
     pub(super) rest: Option<Rest>,
+}
+
+impl Held {
+    /// Whether a view can answer it: no answer is on its way, and the session still waits at it.
+    fn open(&self) -> bool {
+        self.give.is_some() && !self.rest.as_ref().is_some_and(Rest::rests)
+    }
 }
 
 /// An answer on its way to a hook, and where to say that the hook has it.
@@ -82,12 +91,32 @@ impl Plans {
 
     /// Say on each session which plan of it can be answered from a view.
     pub fn mark(&self, sessions: &mut [SessionInfo]) {
-        let rests = |h: &Held| h.rest.as_ref().is_some_and(Rest::rests);
-        for h in (self.held().values()).filter(|h| h.give.is_some() && !rests(h)) {
+        for h in self.held().values().filter(|h| h.open()) {
             if let Some(s) = row_of(sessions, &h.session).map(|i| &mut sessions[i]) {
                 s.plan = Some(h.shown.clone());
             }
         }
+    }
+
+    /// A hook waits beside the plan `id` of `session`.
+    #[cfg(test)]
+    pub fn hold(&self, session: &str, id: &str, text: &str) {
+        let held = Held {
+            hook: 0,
+            session: session.to_owned(),
+            shown: plan::shown(id, text),
+            whole: plan::whole(id, text),
+            give: Some(oneshot::channel().0),
+            rest: Some(Rest::default()),
+        };
+        self.held().insert(id.to_owned(), held);
+    }
+
+    /// The plan of `session` that a view can answer, for one that opened it.
+    pub fn whole(&self, session: &str) -> Option<WholePlan> {
+        let held = self.held();
+        let mut its = held.values().filter(|h| h.session == session && h.open());
+        its.next().map(|h| h.whole.clone())
     }
 
     /// Whether a hook waits beside a plan of `session`.
@@ -196,6 +225,7 @@ pub(super) async fn beside(
         hook,
         session: session.clone(),
         shown: plan::shown(&id, &text),
+        whole: plan::whole(&id, &text),
         give: Some(give),
     };
     plans.held().insert(id.clone(), held);
