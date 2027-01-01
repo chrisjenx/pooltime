@@ -57,8 +57,12 @@ Tests: `tests/at_once.rs`, `tests/press.rs`, and `tests/it/fleet_list_press.rs` 
 
 ### Left
 
-1. The fresh review of the code, green checks.
-2. `main` once more, after the release of 1 January.
+Reviewed at af6a0e5b, all checks green there. After that only one small fix (a number pressed again soon after it was refused). To do, in this order:
+
+1. Merge `worktree-assistant-page-list-parts` once more, when its last commit is there. `App::land(now)` runs after each frame there, and nobody calls it: drop the calls here, keep `Fine` and `Missing` out of `Spot::is_row`, and set `Page.other` where the cursor is moved off a row
+   that left, so that a `1` meant for that row does nothing (`fine_leaves` does it now).
+2. A fresh look at that merge and the small fix, the gates, green checks.
+3. Merge after the release of 1 January and the owner's answer to the pictures, when "Pooltime Assistant" says so: #807, #809, #835, then this. With a title and text of its own: some old commits of #807 have an address that must not get into `main`.
 
 ### For the owner to see before the merge
 
