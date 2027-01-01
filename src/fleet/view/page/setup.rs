@@ -855,6 +855,7 @@ pub(super) fn layout(
         saw: matches!(how, How::Ready(_))
             .then_some(saw)
             .filter(|s| !s.all.is_empty()),
+        reads: None,
         prompt: None,
         now,
     }

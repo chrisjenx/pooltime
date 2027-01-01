@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use crate::fleet_rig::{agent_named, Agent};
 use crate::fleet_server::{start_in, Fleet};
 use crate::support::eventually;
+use crate::support::procs::free_port;
 
 const FAKE_CLAUDE: &str = r#"case "$1" in
   --version) echo "2.1.99 (Claude Code)" ;;
@@ -182,4 +183,54 @@ async fn an_older_server_is_reached_as_before() {
     .await;
     assert!(!n.heard());
     assert_eq!(n.near.seen.load(Ordering::SeqCst), 0);
+}
+
+/// A computer whose remote pool is set by a name that doesn't resolve, while its agent reaches the
+/// fleet server directly: pool commands say which setting and why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_pool_by_an_unknown_name_says_so_while_the_direct_path_works() {
+    let n = net(true).await;
+    eventually("both machines heard the direct path", || async {
+        n.heard() && n.online().await
+    })
+    .await;
+    n.name.open.send_replace(false);
+    let home = tempfile::tempdir().unwrap();
+    let pt = home.path().join("pooltime");
+    std::fs::create_dir(&pt).unwrap();
+    std::os::unix::fs::symlink(n.laptop.fleet_dir(), pt.join("fleet")).unwrap();
+    std::fs::write(
+        pt.join("remote-pool.toml"),
+        format!(
+            "url = \"http://pool-name.invalid:3460\"\nkey = \"{}\"\n",
+            "a".repeat(64)
+        ),
+    )
+    .unwrap();
+    // Nothing listens there: no pool of this computer's own.
+    let port = free_port().to_string();
+    for args in [&["keys", "add", "ci"][..], &["keys", "list"], &["status"]] {
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        c.args(args)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("POOLTIME_HOME", &pt)
+            .env("POOLTIME_PORT", &port)
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(30), c.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{err}");
+        for said in [
+            "the name pool-name.invalid can't be resolved",
+            "`url` in remote-pool.toml",
+            "pooltime pool use-remote http://<address>:3460",
+        ] {
+            assert!(err.contains(said), "{args:?}: {err}");
+        }
+        assert!(!err.contains(&"a".repeat(64)), "never printed");
+    }
+    assert!(n.shell_answers().await);
 }

@@ -314,7 +314,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "list_propose",
-            "Propose to your user a change of how you work: a higher level for an area, a rule, the stages, or a script that checks one. Give one of the four. Nothing of it holds before their yes, which they give on the page of the list and nowhere else; list_show tells you. Propose a level or rule only where their answers clearly show that they want it (their last three about just that were a plain yes to your pick), or a rule they asked for in their own words. Never for spending money. At most two a day.",
+            "Propose to your user a change of how you work: a higher level for an area, a rule, the stages, or the script that tells whether one is done. Give one of the four. Nothing of it holds before their yes, which they give on the page of the list and nowhere else; list_show tells you. Propose a level or rule only where their answers clearly show that they want it (their last three about just that were a plain yes to your pick), or a rule they asked for in their own words. Never for spending money. At most two a day. Another script for the same stage takes the place of one that still waits. After a no for good you may propose a script for that stage, or those stages, only once they ask for it.",
             json!({
                 "level": {
                     "type": "object",
@@ -343,7 +343,7 @@ pub(super) fn tools() -> Vec<Value> {
                             "words": { "type": "boolean", "description": "For `yours`: what they write in a message can pass it" },
                             "area": { "type": "string", "enum": Area::ALL.map(Area::id), "description": "For `yours`: the area whose level can let you pass it. Without one only they do" },
                             "kinds": { "type": "array", "items": { "type": "string" }, "description": "The kinds of request it is for; all when left out" },
-                            "check": { "type": "string", "description": "For `moving` and `done`: what alone passes it, instead of your word. By what the request links: `pr-merged`, `pr-checks` (all green), `issue-closed`, `in-release` (merged and in the newest release). Or the name of a script they approved" },
+                            "check": { "type": "string", "description": "For `moving` and `done`: what alone passes it, instead of your word. By what the request links: `pr-merged`, `pr-checks` (all green), `issue-closed`, `in-release` (merged and in the newest release). Or the stage's own name, to keep the script they approved for it" },
                         },
                         "required": ["name", "group"],
                         "additionalProperties": false,
@@ -352,14 +352,15 @@ pub(super) fn tools() -> Vec<Value> {
                 "check": {
                     "type": "object",
                     "properties": {
-                        "name": { "type": "string" },
-                        "does": { "type": "string", "description": "What it tells, in a line" },
+                        "step": { "type": "string", "description": "The stage that is done when it says so, `moving` or `done`. It has to be there already" },
+                        "does": { "type": "string", "description": "What it does, in a line for somebody who can't read scripts: `Looks whether the news page has the links of the request.`" },
                         "script": { "type": "string", "description": "All of it, first line #!/bin/sh, #!/bin/bash or #!/usr/bin/env python3. Only just this is ever run: about every ten minutes, in the project's checkout on some machine, for a minute at most. Its arguments are the request's links (also on stdin: {\"request\": \"R3\", \"links\": []}). It prints one line: `passed: why`, `not yet: why` or `unknown: why`. It should only look, and start no file of the checkout: sessions change those" },
                     },
-                    "required": ["name", "does", "script"],
+                    "required": ["step", "does", "script"],
                     "additionalProperties": false,
                 },
-                "why": { "type": "string", "description": "Why, in a line that they read" },
+                "why": { "type": "string", "description": "Why, in a line that they read: for a script, what goes wrong today without it" },
+                "wrote": { "type": "string", "description": "The session that wrote it, by id or exact name, if you didn't" },
                 "examples": {
                     "type": "array",
                     "description": "One to three of their answers. One that wasn't a plain yes has to be among them, if there is any",
@@ -374,7 +375,7 @@ pub(super) fn tools() -> Vec<Value> {
                     },
                 },
                 "answers": { "type": "array", "items": { "type": "string" }, "description": "For a rule: every question whose answer shows it" },
-                "said_in": { "type": "string", "description": "For a rule they asked for: the message (M9)" },
+                "said_in": { "type": "string", "description": "For what they asked for: the message (M9)" },
                 "said": { "type": "string", "description": "Their words there, word for word" },
             }),
             &["why"],
@@ -730,9 +731,14 @@ fn work(
             }
         },
         "list_propose" => {
+            let wrote = take(&mut args, "wrote");
+            let wrote = wrote.map(|w| sessions(state, profile, json!([w])));
+            let wrote = wrote.transpose()?.and_then(|mut all| all.pop());
+            let wrote = wrote.filter(|w| !me.info.is(&w.id));
             let p: Propose = read(args)?;
             let propose = move |l: &mut Whole| {
                 let n = l.propose(p, now)?;
+                l.changes.get_mut(&n).expect("it was just made").by = wrote;
                 Ok(format!(
                     "C{n} is on their list. Until their yes nothing changes. Say nothing of it in the chat."
                 ))
@@ -1094,7 +1100,7 @@ fn change(what: &What) -> String {
             let names: Vec<_> = stages.iter().map(|s| s.name.as_str()).collect();
             format!("the stages {}", names.join(" → "))
         }
-        What::Check { name, .. } => format!("the check {name}"),
+        What::Check { name, .. } => format!("a script for {name}"),
     }
 }
 
@@ -1901,6 +1907,86 @@ mod tests {
             rig.view("POST", "/ID/rules/L1/end", json!(null)).await.0,
             200
         );
+    }
+
+    /// A yes to a script is to its exact words with what the check found in them, once that is known.
+    #[tokio::test]
+    async fn a_yes_to_a_script_is_to_what_was_in_view() {
+        let rig = Rig::new().await;
+        let yes = |c: &Value| {
+            let mut shown = c.clone();
+            let its = ["what", "why", "reading"];
+            let o = shown.as_object_mut().unwrap();
+            o.retain(|k, _| its.contains(&k.as_str()));
+            json!({"shown": shown, "said": "yes"})
+        };
+        let change = async |n: u64| {
+            let v = rig.view("GET", "/ID", json!(null)).await.1;
+            v["changes"][format!("C{n}")].clone()
+        };
+        let answer = async |n: u64, body: &Value| {
+            let path = format!("/ID/changes/C{n}/answer");
+            rig.view("POST", &path, body.clone()).await.0
+        };
+        let stages = json!({"why": "x", "stages": [{"name": "live", "group": "done"}]});
+        rig.tool("list_propose", stages).await.unwrap();
+        assert_eq!(answer(1, &yes(&change(1).await)).await, 200);
+
+        let script = |text: &str| {
+            json!({"why": "x", "wrote": "a1", "check": {"step": "live", "does": "Looks.",
+                "script": format!("#!/bin/sh\n{text}")}})
+        };
+        rig.tool("list_propose", script("echo passed"))
+            .await
+            .unwrap();
+        // The rules found nothing, and a model may still.
+        let first = change(2).await;
+        assert!(first["reading"].is_null() && first["by"].is_null());
+        assert_eq!(answer(2, &yes(&first)).await, 400);
+        // Changed while they looked: the yes to the first is none to the second.
+        rig.tool("list_propose", script("rm -rf ~/old"))
+            .await
+            .unwrap();
+        assert_ne!(answer(2, &yes(&first)).await, 200);
+        assert_eq!(answer(3, &yes(&first)).await, 409);
+        let second = change(3).await;
+        assert_eq!(second["follows"], 2);
+        assert_eq!(second["reading"]["result"], "doubt");
+        for part in ["reading", "why"] {
+            let mut other = yes(&second);
+            other["shown"].as_object_mut().unwrap().shift_remove(part);
+            assert_eq!(answer(3, &other).await, 409, "{part}");
+        }
+        let mut other = yes(&second);
+        other["shown"]["what"]["script"] = json!("#!/bin/sh\necho passed");
+        assert_eq!(answer(3, &other).await, 409);
+        let v = rig.view("GET", "/ID", json!(null)).await.1;
+        assert!(v["about"]["checks"]
+            .as_object()
+            .is_none_or(|c| c.is_empty()));
+
+        let full = |path: &str| format!("/fleet/v1/lists/{}/{path}", rig.id);
+        for token in [&rig.m1, &rig.m2] {
+            for (path, body) in [
+                ("changes/C3/answer", yes(&second)),
+                ("changes/C1/back", json!(null)),
+                ("checks/end", json!({"name": "live"})),
+            ] {
+                let got = rig.send("POST", &full(path), token, Some("a1"), body).await;
+                assert_eq!(got.0, 403, "{path}");
+            }
+        }
+        assert_eq!(answer(3, &yes(&second)).await, 200);
+        let v = rig.view("GET", "/ID", json!(null)).await.1;
+        assert_eq!(v["about"]["stages"][0]["check"], "live");
+        let end = json!({"name": "live"});
+        assert_eq!(rig.view("POST", "/ID/checks/end", end).await.0, 200);
+        let v = rig.view("GET", "/ID", json!(null)).await.1;
+        assert!(v["about"]["stages"][0]["check"].is_null());
+        let back = rig.view("POST", "/ID/changes/C1/back", json!(null)).await;
+        assert_eq!(back.0, 200, "{}", back.1);
+        let v = rig.view("GET", "/ID", json!(null)).await.1;
+        assert!(v["about"]["stages"].as_array().is_none_or(|s| s.is_empty()));
     }
 
     #[tokio::test]

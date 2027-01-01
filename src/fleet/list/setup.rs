@@ -451,6 +451,7 @@ impl Whole {
             levels.insert(c.area, c.level);
         }
         self.set_stages(page.stages)?;
+        self.settle_stale(now);
         for (area, to) in levels {
             if to == self.level(area) {
                 continue;

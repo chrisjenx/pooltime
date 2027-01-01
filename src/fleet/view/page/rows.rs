@@ -2,6 +2,7 @@
 //! asked for, and one line each for the rest.
 
 mod decides;
+mod scripts;
 mod setup;
 
 use std::time::Instant;
@@ -20,7 +21,7 @@ use super::data::{self, Became, Place, Read};
 use super::{asked::Reading, message, Fold, Held, HeldState, Key, Page, Spot};
 use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::list::closing::Closing;
-use crate::fleet::list::levels::{Moved, Mover};
+use crate::fleet::list::levels::{Moved, Mover, Said, What};
 use crate::fleet::list::{By, Question, Running, Source};
 
 /// Under this many rows the questions beside the open one are one line, and the field has one rule.
@@ -124,6 +125,8 @@ pub struct Builder<'a> {
     width: usize,
     room: usize,
     height: usize,
+    /// Without empty rows, where all has no room else.
+    tight: bool,
     now: Instant,
     /// The time by the server's clock.
     at: u64,
@@ -149,6 +152,7 @@ impl<'a> Builder<'a> {
             width,
             room,
             height,
+            tight: false,
             now,
             at,
             part: Part::Questions,
@@ -163,8 +167,11 @@ impl<'a> Builder<'a> {
             self.found_by(&find.text.trim().to_lowercase());
             return (self.out, None);
         }
-        if self.page.behind.is_some() {
-            self.all_it_decides();
+        if let Some(b) = &self.page.behind {
+            match b.ways {
+                true => self.how_work_gets_done(),
+                false => self.all_it_decides(),
+            }
             return (self.out, None);
         }
         self.questions();
@@ -199,7 +206,7 @@ impl<'a> Builder<'a> {
 
     /// An empty row, but never two, nor one at the top.
     fn gap(&mut self) {
-        if self.out.last().is_some_and(|r| r.line.width() > 0) {
+        if !self.tight && self.out.last().is_some_and(|r| r.line.width() > 0) {
             self.push(Line::default(), None);
         }
     }
@@ -908,7 +915,15 @@ impl<'a> Builder<'a> {
         let moves: Vec<_> = moves
             .filter(|m| m.at > since && !(m.at >= opened && theirs(m)))
             .collect();
-        let some = !decided.is_empty() || !moves.is_empty();
+        // Scripts and stages; a level says so itself.
+        let agreed = self.read.whole.changes.iter().filter_map(|(n, c)| {
+            let v = c.verdict.as_ref().filter(|v| v.said == Said::Yes)?;
+            let its = matches!(c.what, What::Stages { .. } | What::Check { .. });
+            let new = its && v.at > since && v.at < opened;
+            new.then(|| (c, v.at, self.read.whole.holds(*n)))
+        });
+        let agreed: Vec<_> = agreed.collect();
+        let some = !decided.is_empty() || !moves.is_empty() || !agreed.is_empty();
         if !old.is_empty() || !went.is_empty() || !closed.is_empty() || some {
             self.gap();
             let when = data::when(since, self.at, None);
@@ -934,6 +949,9 @@ impl<'a> Builder<'a> {
             self.decided(&decided);
             for m in moves {
                 self.moved(m);
+            }
+            for (c, at, holds) in agreed {
+                self.agreed(c, at, holds);
             }
         }
         if !new.is_empty() || !self.page.words.said.is_empty() {
@@ -1601,6 +1619,7 @@ impl<'a> Builder<'a> {
         } else {
             self.leads_there(&picks);
         }
+        self.leads_to_ways();
         let sessions = data::sessions(self.app, self.read);
         if sessions.is_empty() {
             return;
@@ -1740,8 +1759,11 @@ pub fn head(app: &App, page: &Page, width: usize, at: u64) -> Line<'static> {
             Span::styled(" assistant", grey()),
         ],
     };
-    if page.behind.is_some() {
-        let what = "decided without you in 30 days";
+    if let Some(b) = &page.behind {
+        let what = match b.ways {
+            true => "",
+            false => "decided without you in 30 days",
+        };
         return ends(name, vec![Span::styled(what, grey())], width);
     }
     let waits = page.rows.iter().filter(|r| app.waits(&r.key)).count();

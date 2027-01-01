@@ -26,6 +26,11 @@ const AGAIN: [u64; 2] = [10 * MINUTE, DAY / 4];
 const OVER: u8 = u8::MAX;
 /// The most scripts of a list that a model reads in a day.
 const A_DAY: usize = 20;
+/// How long the owner's yes waits for the first result.
+pub const WAITS: u64 = 5 * MINUTE;
+/// What came of a check that was made, and told nothing.
+const UNSURE: &str = "The check could not tell what it does.";
+const UNCLEAR: &str = "The check gave no clear answer.";
 /// The most lines that are named of one kind.
 const MAX_LINES: usize = 20;
 
@@ -188,6 +193,18 @@ pub struct Reading {
     pub more: Map<String, Value>,
 }
 
+impl Reading {
+    /// Whether it is about just `script`.
+    pub fn is_of(&self, script: &str) -> bool {
+        self.digest == digest(script)
+    }
+
+    /// Whether a check was made, though nothing came of it.
+    pub fn told_nothing(&self) -> bool {
+        self.result == Outcome::None && [UNSURE, UNCLEAR].contains(&self.says.as_str())
+    }
+}
+
 /// A script that a model is to read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToRead {
@@ -216,6 +233,11 @@ impl Change {
             return None;
         };
         (self.verdict.is_none() && self.read_tries != OVER).then_some(script)
+    }
+
+    /// Whether nothing is known of its script yet, and soon may be: a yes waits for that.
+    pub fn is_being_read(&self, now: u64) -> bool {
+        self.reading.is_none() && self.unread().is_some() && now < self.at.saturating_add(WAITS)
     }
 
     /// Whether the owner had just this before them when they `said` it. A result of the check that came
@@ -346,8 +368,8 @@ fn weigh(rules: Vec<Spot>, came: &Came, digest: &str, now: u64) -> Reading {
     let (result, says) = match (found.first(), came) {
         (Some(f), _) => (Outcome::Doubt, f.says.as_str()),
         (None, Came::Said(Some(a))) if a.result == Word::Clear => (Outcome::Clear, ""),
-        (None, Came::Said(Some(_))) => (Outcome::None, "The check could not tell what it does."),
-        (None, Came::Said(None)) => (Outcome::None, "The check gave no clear answer."),
+        (None, Came::Said(Some(_))) => (Outcome::None, UNSURE),
+        (None, Came::Said(None)) => (Outcome::None, UNCLEAR),
         (None, Came::Down) => (Outcome::None, "The check could not be reached."),
         (None, Came::Nobody) => (Outcome::None, "No machine is up that can have it checked."),
         (None, Came::Enough) => (
@@ -548,6 +570,14 @@ fn lines(script: &str) -> Vec<Line> {
         l.part = long.contains(&l.at[0]);
     }
     all
+}
+
+/// The lines of `script`, from 1, that seem to delete something.
+pub fn deletes(script: &str) -> BTreeSet<usize> {
+    let found = rules(script).into_iter();
+    let found = found.filter(|s| s.kind == Kind::Deletes);
+    let words = crate::fleet::prompt::deletes(script);
+    found.flat_map(|s| s.lines).chain(words).collect()
 }
 
 /// What the plain rules find in `script`.

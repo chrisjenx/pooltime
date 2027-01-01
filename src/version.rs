@@ -48,6 +48,12 @@ impl Version {
             pre,
         })
     }
+
+    /// The phone app's `versionCode`: 1.86.0 is 1086000 (`apps/mobile/androidApp/build.gradle.kts`).
+    pub fn android_code(&self) -> u64 {
+        let [major, minor, patch] = self.core;
+        major * 1_000_000 + minor * 1_000 + patch
+    }
 }
 
 impl Ord for Version {
