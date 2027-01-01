@@ -27,7 +27,7 @@ const MAX_TYPED: usize = 48;
 /// The longest command looked into for files.
 const MAX_COMMAND: usize = 20_000;
 /// Stands for the files of a folder, until [`check`].
-const INSIDE: &str = "*.html";
+pub(super) const INSIDE: &str = "*.html";
 /// The most shown of a folder, and the page that shows the rest, where there is one.
 const MAX_INSIDE: usize = 12;
 const FRONT: &[&str] = &["index.html", "screens.html", "show.html", "README.md"];
@@ -43,7 +43,7 @@ const MAX_SAID: usize = 240;
 /// back can take all of that.
 const TAIL_BYTES: u64 = 48 << 20;
 /// A longer row is no message.
-const MAX_ROW: usize = 2 << 20;
+pub(super) const MAX_ROW: usize = 2 << 20;
 
 /// What the session of the transcript at `path` showed, oldest first; `keep` as for
 /// [`super::peek::parse_live`].
@@ -214,7 +214,7 @@ fn is_command(e: &TranscriptEntry) -> bool {
 
 /// The links of a message, and the files it names by a path from the session's folder, each with
 /// the line it stands in.
-fn links(text: &str, cwd: &str) -> Vec<(Look, String)> {
+pub(super) fn links(text: &str, cwd: &str) -> Vec<(Look, String)> {
     let text = redact(text);
     let mut out: Vec<(Look, String)> = Vec::new();
     let mut code = false;

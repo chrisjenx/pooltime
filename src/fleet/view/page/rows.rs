@@ -17,7 +17,7 @@ use super::super::model::{age, plain, row_age, summary, work_group, wrap, Group 
 use super::super::news::cut;
 use super::super::ui::{grey, AMBER, DARK_GREY, GREEN, LAVENDER, RED};
 use super::data::{self, Became, Place, Read};
-use super::{asked::Reading, Fold, Held, HeldState, Key, Page, Spot};
+use super::{asked::Reading, message, Fold, Held, HeldState, Key, Page, Spot};
 use crate::fleet::claude::unwritten::is_stand_in;
 use crate::fleet::list::closing::Closing;
 use crate::fleet::list::levels::{Moved, Mover};
@@ -621,6 +621,16 @@ impl<'a> Builder<'a> {
             }
         }
 
+        let belongs = self.page.asks(key).and_then(|a| a.belongs());
+        if let Some(b) = belongs.filter(|b| !b.said.is_empty()) {
+            if !detail.is_empty() {
+                detail.push(Vec::new());
+            }
+            let rows = message::rows(&b.said, self.width.saturating_sub(6));
+            let rows = rows.into_iter();
+            detail.extend(rows.map(|r| [vec![message::bar()], r].concat()));
+        }
+
         // What comes after the detail, on lines of its own, to see how much of that there is room for.
         let before = std::mem::take(&mut self.out);
         if self.page.asks(key).is_some_and(|a| a.hides()) {
@@ -657,6 +667,13 @@ impl<'a> Builder<'a> {
             true => left.saturating_sub(1).clamp(1, START),
             false => detail.len(),
         };
+        // It doesn't stop at a blank row.
+        let blank_row = |l: &Vec<Span>| l.iter().all(|s| matches!(s.content.trim(), "" | "│"));
+        let ends = detail[..shown].iter().rposition(|l| !blank_row(l));
+        let shown = match ends {
+            Some(i) if long && !all => i + 1,
+            _ => shown,
+        };
         let more = detail.len() - shown + folded;
         for l in detail.into_iter().take(shown) {
             let line = [vec![Span::raw("   ")], l].concat();
@@ -691,18 +708,30 @@ impl<'a> Builder<'a> {
 
     /// The pictures, and what is to be copied.
     fn seen_first(&mut self, key: &Key, q: &Question) {
-        if !q.pictures.is_empty() {
+        let asks = self.page.asks(key);
+        let (theirs, files) =
+            asks.map_or_else(Default::default, |a| (a.files(true), a.files(false)));
+        let pictures = q.pictures.len() + theirs.len();
+        if pictures + files.len() > 0 {
             let spot = Spot::Pictures(key.clone());
-            let names: Vec<_> = (q.pictures.iter().map(|p| plain(&p.caption)))
+            let captions = q.pictures.iter().map(|p| &p.caption);
+            let its = theirs.iter().chain(&files).map(|f| &f.label);
+            let names: Vec<_> = (captions.chain(its).map(|c| plain(c)))
                 .filter(|c| !c.is_empty())
                 .collect();
             let names = match names.is_empty() {
                 true => String::new(),
                 false => format!(": {}", names.join(", ")),
             };
-            let label = match q.pictures.len() {
-                1 => format!("▣ See the picture{names}"),
-                n => format!("▣ See {n} pictures{names}"),
+            let label = match (pictures, files.len()) {
+                (1, 0) => format!("▣ See the picture{names}"),
+                (n, 0) => format!("▣ See {n} pictures{names}"),
+                (0, 1) => format!("▣ See the file{names}"),
+                (0, n) => format!("▣ See {n} files{names}"),
+                (n, m) => {
+                    let s = |n: usize| if n == 1 { "" } else { "s" };
+                    format!("▣ See {n} picture{} and {m} file{}{names}", s(n), s(m))
+                }
             };
             let mut line = vec![
                 self.lead(&spot, 1, 3),
