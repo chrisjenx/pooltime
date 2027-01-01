@@ -528,13 +528,14 @@ fn take(args: &mut Value, key: &str) -> Option<Value> {
 /// What one of the tools does with the list, and what it answers.
 type Work = Box<dyn FnOnce(&mut Whole) -> Result<String, String> + Send>;
 
-/// The session `name`, and what it waits for now: its `text` or its `flag`.
+/// The session `name`, and what it waits for now: its `text` or its `flag`. Why not says what it waits with
+/// instead, so only an assistant that may ask for it ([`Whole::asks_for`]) is told.
 fn need_of(
     state: &FleetState,
     profile: &str,
     name: &str,
     which: &str,
-) -> Result<(SessionInfo, Need), String> {
+) -> Result<(SessionInfo, Result<Need, String>), String> {
     let s = find_session(state, profile, name)
         .map_err(String::from)?
         .info;
@@ -556,10 +557,10 @@ fn need_of(
         _ => return Err("`stands_for` is text or flag".into()),
     }
     if need.text.is_some() || need.flag.is_some() {
-        return Ok((s, need));
+        return Ok((s, Ok(need)));
     }
     let flag = state.registry().needs_you(&s.session_id).cloned();
-    let quoted = |what: &str| serde_json::Value::from(start_of(what)).to_string();
+    let quoted = |what: &str| Value::from(redact(&start_of(what))).to_string();
     let waits = covers::wait(&s).map(|w| match w {
         Wait::Text(line) => format!("with the question {} (text)", quoted(&line)),
         Wait::Dialog(_) => "at a question dialog, which shows by itself".into(),
@@ -571,11 +572,12 @@ fn need_of(
         true => "It waits for nothing".to_owned(),
         false => format!("It waits {}", now.join(", and ")),
     };
-    Err(format!(
+    let why = format!(
         "{} doesn't wait with a {which} now. {now}. If your question isn't that, ask without `session` and \
          `stands_for`",
         s.name
-    ))
+    );
+    Ok((s, Err(why)))
 }
 
 /// The sessions named in `who`, by the ids they keep.
@@ -728,7 +730,7 @@ fn work(
                     if !l.asks_for(&of_profile, &look.project, &s) {
                         return Err(format!("{} is no session of yours: ask without it", s.name));
                     }
-                    ask.need = Some(need);
+                    ask.need = Some(need?);
                 }
                 let about = ask.request.as_deref().and_then(|r| number('R', r).ok());
                 let step = about
@@ -1884,6 +1886,10 @@ mod tests {
                 json!({"session": "far", "stands_for": "text"}),
                 "no session of yours",
             ),
+            (
+                json!({"session": "far", "stands_for": "flag"}),
+                "no session of yours",
+            ),
             (json!({"session": "nobody", "stands_for": "text"}), "nobody"),
             // Only the server says what it is.
             (json!({"need": {"session": "w2"}}), "unknown field"),
@@ -1893,6 +1899,11 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(said.contains(why), "{more}: {said}");
+            // What a session of another project waits with is not for this assistant.
+            assert!(
+                !more.to_string().contains("far") || !said.contains("pictures"),
+                "{said}"
+            );
         }
     }
 

@@ -226,7 +226,8 @@ impl ListStore {
     /// Whether the owner answered the flag raised at `since` on one of the lists.
     pub fn flag_answered(&self, since: u64) -> Result<bool, ListError> {
         for (h, _) in self.all()? {
-            if self.read(&h.id)?.1.flag_answered(since) {
+            // One that this build can't read hides no flag either.
+            if self.read(&h.id).is_ok_and(|(_, l)| l.flag_answered(since)) {
                 return Ok(true);
             }
         }

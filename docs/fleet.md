@@ -3598,6 +3598,7 @@ The first that fits counts:
   (*Needs you: …*). That one need then shows nowhere else, nor once you answered the question, also when the request is closed or the assistant paused. The session has to be one of the
   assistant's project, or one that it started or had on a request. The need shows again when the question is taken back, or the assistant is stopped or offline for 10 minutes. Whatever the
   session needs after that shows, the same flag raised again after your answer too, and dialogs and permission prompts always do.
+  One gap: where a session goes on and asks again in exactly the same words while the server can't see it (its machine is offline, the server restarts, or within a few seconds), that counts as the first question.
 
 ### The page of a list
 

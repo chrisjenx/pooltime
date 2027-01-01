@@ -124,11 +124,16 @@ pub(in crate::fleet::server) async fn see(state: &FleetState) -> Arc<Vec<Asking>
     }
     if !over.is_empty() {
         let note = |l: &ListStore| {
+            let mut all = Ok(());
             for (list, n) in over {
                 let deed = ("server", "saw a session go on");
-                l.change(&list, deed, now_ms(), |_, w| Ok(w.went_on(n)))?;
+                let noted = l.change(&list, deed, now_ms(), |_, w| {
+                    w.went_on(n);
+                    Ok(())
+                });
+                all = all.and(noted.map(|_| ()));
             }
-            Ok(())
+            all
         };
         on_lists(state, note).await;
     }
