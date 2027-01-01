@@ -63,13 +63,13 @@ class ComposerVsQuestionTest {
         val conn = ConnectionRepository(store) { s, _, t -> FleetApi(engine, s, t) }
         val repo = SessionsRepository(conn, backgroundScope)
         val drafts = DraftStore(testDriver(), backgroundScope)
-        val vm = SessionDetailViewModel("s1", repo, conn, drafts, compute = StandardTestDispatcher(testScheduler), outbox = liveOutbox(repo, backgroundScope))
+        val vm = SessionDetailViewModel("s1", repo, conn, drafts, compute = StandardTestDispatcher(testScheduler), outbox = liveOutbox(repo, backgroundScope, asks = "toolu_1"))
 
         // The user types in the composer while the card is open…
         vm.onComposer("Also check the tests", 20)
         // …then picks an option on the card and submits it.
         val picks = Picks().toggle(question, 0, "The next parameter")
-        vm.answer(answerText(listOf(question), picks))
+        vm.answer(cardOf("toolu_1"), answerText(listOf(question), picks))
         advanceUntilIdle()
 
         val reply = sent.single { it.first.endsWith("/sessions/s1/reply") }.second

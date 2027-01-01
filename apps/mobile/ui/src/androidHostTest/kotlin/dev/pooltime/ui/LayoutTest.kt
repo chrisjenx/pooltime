@@ -1,5 +1,10 @@
 package dev.pooltime.ui
 
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import dev.pooltime.ui.screens.transcript.CUT_PLAN
+import dev.pooltime.ui.screens.percent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -280,5 +285,23 @@ class LayoutTest {
             onSend = {},
             modifier = modifier,
         )
+    }
+
+    /** A plan comes cut at 8 KB; approving it without knowing that is no fair question. */
+    @Test
+    fun aCutPlanSaysSo() {
+        val long = (1..40).joinToString("\n\n") { "Step $it of the plan" }
+        var cut by mutableStateOf(true)
+        show { PlanCard(ToolCall("p1", "ExitPlanMode", JsonObject(mapOf("plan" to JsonPrimitive(long))), null, truncated = cut), busy = false, onLink = {}, onAnswer = { _, _ -> }) }
+        // Before anything is scrolled.
+        rule.onNodeWithText(CUT_PLAN).assertIsDisplayed()
+        rule.onNodeWithText("Approve").assertIsDisplayed()
+        cut = false
+        rule.onNodeWithText(CUT_PLAN).assertDoesNotExist()
+    }
+
+    @Test
+    fun percentAreNotOneTooFew() {
+        assertEquals(listOf(0, 28, 29, 57, 99, 100), listOf(0.0, 0.289, 0.29, 0.57, 0.999, 1.0).map(::percent))
     }
 }

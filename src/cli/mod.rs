@@ -169,8 +169,9 @@ pub enum Command {
     /// key, full admin).
     #[command(subcommand)]
     RemoteAdmin(remote::RemoteAdminCmd),
-    /// Keys that let something outside the fleet (a CI job, a script) use the pool: inference only,
-    /// each with a name, its own usage and an end when removed.
+    /// Keys that let Claude Code outside the fleet (in a CI job, say) use the pool: inference only,
+    /// each with a name, its own usage and an end when removed. Anthropic refuses requests of other
+    /// programs.
     #[command(subcommand)]
     Keys(keys::KeysCmd),
     /// Which pool management commands act on: this machine's, or one on another machine
