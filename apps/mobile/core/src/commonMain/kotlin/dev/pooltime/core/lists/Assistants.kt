@@ -1,5 +1,7 @@
 package dev.pooltime.core.lists
 
+import dev.pooltime.core.needs.needOf
+import dev.pooltime.core.needs.opens
 import dev.pooltime.core.prompt.atPrompt
 import dev.pooltime.core.prompt.toolOf
 import dev.pooltime.core.proto.FlagSource
@@ -24,6 +26,8 @@ data class Assistant(
     val asks: List<ListQuestion>,
     /** The sessions it looks after that wait for something only their owner can settle, the longest first. */
     val others: List<FleetSession> = emptyList(),
+    /** How many of [others] are answered on its page. */
+    val opening: Int = 0,
 ) {
     /** Its session, by the id the fleet has for it now. */
     val id: String get() = session?.sessionId ?: list.assistant.orEmpty()
@@ -61,13 +65,15 @@ private fun standsAt(s: FleetSession): Int {
 fun assistants(lists: List<OwnerList>, given: OnLists, snap: Snapshot?): List<Assistant> = lists.mapNotNull { l ->
     val id = l.assistant?.takeIf { it.isNotEmpty() && (l.running == Running.On || l.running == Running.Paused) } ?: return@mapNotNull null
     val all = snap?.let { it.sessions + it.offlineSessions }.orEmpty()
+    val others = snap?.sessions.orEmpty()
+        .filter { s -> s.alertsWith?.let { it.waits && it.list == l.id && it.session != s.sessionId } == true }
+        .sortedBy { it.alertsWith?.since ?: Long.MAX_VALUE }
     Assistant(
         l,
         all.firstOrNull { it.sessionId == id } ?: all.firstOrNull { it.jobId == id || id in it.otherIds },
         l.questions.filter { q -> given.of(l.id, q.question.id).let { it == null || it.step == GivenStep.Failed } },
-        snap?.sessions.orEmpty()
-            .filter { s -> s.alertsWith?.let { it.waits && it.list == l.id && it.session != s.sessionId } == true }
-            .sortedBy { it.alertsWith?.since ?: Long.MAX_VALUE },
+        others,
+        others.count { s -> needOf(s)?.let { opens(snap!!, s, it) } == true },
     )
 }
 

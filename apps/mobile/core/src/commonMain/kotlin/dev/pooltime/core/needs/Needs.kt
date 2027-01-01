@@ -160,3 +160,15 @@ fun readNeed(s: FleetSession, need: Need, peek: Peek): NeedRead {
     }
     return if (away == null) read else read.copy(shut = away)
 }
+
+/** [read] of the session [session] named [name], as a screen has it; null while it is being read. */
+data class NeedShown(val session: String, val name: String, val need: Need, val read: NeedRead?)
+
+/** What names the wait [need] of [s] on a screen: another wait has another name. */
+fun itemOf(s: FleetSession, need: Need): String = "@${s.sessionId}:" + when (need) {
+    Need.Text -> "text:${s.alertsWith?.since ?: 0}"
+    is Need.Flag -> "flag:${need.since}"
+    is Need.Plan -> "plan:${need.id}"
+    is Need.Dialog -> "dialog:${need.id}"
+    Need.Prompt -> "prompt"
+}

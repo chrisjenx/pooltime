@@ -60,6 +60,12 @@ data class NeedAnswer(
     /** What the screen calls it, and what it answers. */
     val label: String,
     val title: String,
+    /** Since when its session waited, as its row said: a question in text has nothing else that names the wait. */
+    val since: Long? = null,
+    /** What the screen it was given on calls the question. */
+    val item: String = "",
+    /** Their own words, where it isn't a choice. */
+    val words: String? = null,
     /** Where the session's machine itself holds it against the message it answers. */
     val after: After? = null,
     /** Else, for a question in text: the message that has to be the last one still. */
@@ -126,12 +132,12 @@ class NeedAnswers(
     private fun update(a: NeedAnswer, f: (NeedAnswer) -> NeedAnswer) = change { all -> all.map { if (it.sendId == a.sendId) f(it) else it } }
 
     /** Answer what was [read] of [s] with its choice [picked], or with their own [words]. False when it can't be taken. */
-    fun give(s: FleetSession, list: String, read: NeedRead, picked: String? = null, words: String? = null): Boolean {
+    fun give(s: FleetSession, list: String, read: NeedRead, picked: String? = null, words: String? = null, item: String = ""): Boolean {
         if (read.shut != null) return false
         val said = (words ?: picked)?.trim()?.ifEmpty { null } ?: return false
         if (words == null && picked !in read.options) return false
         val one = listOf(DialogAnswer(read.line.orEmpty(), listOfNotNull(picked.takeIf { words == null }), words?.trim()))
-        val a = NeedAnswer(list, s.sessionId, keyOf(s, read.need, read.last), read.need, Uuid.random().toString(), text = said, label = said, title = read.title)
+        val a = NeedAnswer(list, s.sessionId, keyOf(s, read.need, read.last), read.need, Uuid.random().toString(), text = said, label = said, title = read.title, since = s.alertsWith?.since, item = item, words = words?.trim())
         return hold(
             when (read.need) {
                 Need.Text -> {
@@ -154,10 +160,10 @@ class NeedAnswers(
     }
 
     /** The answers of a dialog's card to all its questions. It goes at once, as from the session's own screen. */
-    fun giveDialog(s: FleetSession, list: String, read: NeedRead, text: String, answers: List<DialogAnswer>): Boolean {
+    fun giveDialog(s: FleetSession, list: String, read: NeedRead, text: String, answers: List<DialogAnswer>, item: String = ""): Boolean {
         val need = read.need as? Need.Dialog ?: return false
         if (read.shut != null || text.isBlank()) return false
-        val held = hold(NeedAnswer(list, s.sessionId, keyOf(s, need, null), need, Uuid.random().toString(), text, text, read.title, answers = answers, shown = read.shown))
+        val held = hold(NeedAnswer(list, s.sessionId, keyOf(s, need, null), need, Uuid.random().toString(), text, text, read.title, s.alertsWith?.since, item, answers = answers, shown = read.shown))
         if (held) sendNow()
         return held
     }
@@ -192,13 +198,13 @@ class NeedAnswers(
     fun going(): Boolean = fleet.value.link == Link.Live && _state.value.any { it.step == GivenStep.Going }
 
     /** Forget what is over: refused ones of another wait, and those the session has had for a while or went on from. */
-    fun settle(waits: Set<String>) = change { all ->
+    fun settle(stands: (NeedAnswer) -> Boolean) = change { all ->
         all.filter {
             when (it.step) {
                 GivenStep.Holding, GivenStep.Going -> true
                 // One that it still waits with a while later stands there again.
-                GivenStep.There -> it.key in waits && clock() - it.there < ASKS_AGAIN_MS
-                GivenStep.Failed -> it.key in waits
+                GivenStep.There -> stands(it) && clock() - it.there < ASKS_AGAIN_MS
+                GivenStep.Failed -> stands(it)
             }
         }
     }
