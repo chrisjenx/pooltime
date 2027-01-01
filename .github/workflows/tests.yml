@@ -70,7 +70,7 @@ jobs:
         with:
           workspaces: ${{ env.ROOT }}
           # With the compiler for the C code, whose output is in the cache.
-          shared-key: tests-${{ inputs.macos && format('macos-{0}', hashFiles('scripts/cross-macos/*')) || 'linux' }}
+          shared-key: tests-${{ inputs.macos && format('macos-{0}', hashFiles('scripts/cross-macos/*')) || inputs.build-on }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
         with:
@@ -85,6 +85,10 @@ jobs:
           path: ${{ runner.temp }}/tests.tar.zst
           compression-level: 0
           retention-days: 1
+      # They have no part in the archive. macOS runs them on main.
+      - name: doc tests
+        if: ${{ !inputs.macos }}
+        run: cargo test --doc
 
   run:
     name: run ${{ matrix.part }}

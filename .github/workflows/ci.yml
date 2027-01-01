@@ -25,7 +25,6 @@ jobs:
     permissions:
       contents: read
     outputs:
-      os: ${{ steps.os.outputs.os }}
       macos: ${{ steps.os.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,12 +40,51 @@ jobs:
           macos=$(sh scripts/ci-needs-macos.sh "$BASE" HEAD)
           echo "macOS needed: $macos"
           echo "macos=$macos" >> "$GITHUB_OUTPUT"
-          # A pull request's macOS tests are compiled on Linux (`macos` below).
-          if [ "$macos" = true ] && [ "$GITHUB_EVENT_NAME" != pull_request ]; then
-            echo 'os=["macos-latest","ubuntu-latest","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
-          else
-            echo 'os=["ubuntu-latest","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
-          fi
+
+  # What needs no compiled program. One Linux system is enough: the lints read the same code on both.
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: rustfmt, clippy
+      # Saved from main only, whose caches every pull request can read: one of its own (1.7 GB for
+      # all jobs) pushed the repository over GitHub's 10 GB, and others' caches out with it.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: fmt
+        run: cargo fmt --check
+      - name: when macOS is needed
+        run: |
+          sh scripts/tests/ci-needs-macos-test.sh
+          python3 scripts/check-macos-skips.py
+      - name: shellcheck
+        run: shellcheck scripts/ci-needs-macos.sh scripts/tests/ci-needs-macos-test.sh scripts/check-docs.sh scripts/linux-systemd-e2e.sh scripts/check-slow-tests.sh scripts/name-failed-tests.sh scripts/test-runner.sh scripts/cross-macos/ar packaging/homebrew/make-bottle.sh packaging/homebrew/update-formula.sh scripts/tests/homebrew-formula-test.sh
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  # The tests on Linux, all of them: one build for each system, run in two parts.
+  linux:
+    name: linux (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64
+            runner: ubuntu-latest
+          - system: arm64
+            runner: ubuntu-24.04-arm
+    uses: ./.github/workflows/tests.yml
+    with:
+      build-on: ${{ matrix.runner }}
+      run-on: ${{ matrix.runner }}
+      parts: '["1/2", "2/2"]'
 
   # The macOS tests of a pull request: compiled on Linux, run on two Macs. On main it only compiles,
   # for the cache that pull requests read; macOS compiles and runs everything itself in `check`.
@@ -90,56 +128,38 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-targets -- -D warnings
 
+  # main on a Mac: everything compiled there and every test run, before a release.
   check:
-    name: check (${{ matrix.os }})
+    name: check (macos-latest)
     needs: plan
-    runs-on: ${{ matrix.os }}
-    # On main, one macOS job runs and only the last one queued waits: with several merges in a row
-    # it tests them all, and the ones between show as cancelled (AGENTS.md, "macOS in CI").
-    # Everything else is a group of its own.
+    if: github.event_name == 'push' && needs.plan.outputs.macos == 'true'
+    runs-on: macos-latest
+    # One job runs and only the last one queued waits: with several merges in a row it tests them
+    # all, and the ones between show as cancelled (AGENTS.md, "macOS in CI").
     concurrency:
-      group: ${{ github.ref == 'refs/heads/main' && matrix.os == 'macos-latest' && 'ci-main-macos' || format('ci-{0}-{1}', github.run_id, matrix.os) }}
+      group: ci-main-macos
       cancel-in-progress: false
     # A hung step fails the job instead of holding a runner for hours.
     timeout-minutes: 45
     env:
       NEXTEST_PROFILE: ci
-    strategy:
-      fail-fast: false
-      # No Intel Mac: pooltime has no Intel Mac build. macos-latest is Apple silicon and moves to
-      # new macOS versions on GitHub's schedule.
-      matrix:
-        os: ${{ fromJSON(needs.plan.outputs.os) }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      # Saved from main only, whose caches every pull request can read: one of its own (1.7 GB for
-      # all jobs) pushed the repository over GitHub's 10 GB, and others' caches out with it.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Compiling pooltime takes up to 10 GB (#444) and the macOS runners have 7: without line
       # tables it takes a minute less. A panic still says where it happened; only backtraces lose
-      # their lines. Set after the cache, whose key holds these variables.
-      - name: no debug info
-        if: runner.os == 'macOS'
-        run: echo CARGO_PROFILE_DEV_DEBUG=none >> "$GITHUB_ENV"
-      - name: fmt
-        if: runner.os == 'Linux'
-        run: cargo fmt --check
-      # `clippy-macos` lints for macOS. The example brings the features the cached dependencies were
-      # built with.
-      - name: clippy
-        if: runner.os == 'Linux'
-        run: cargo clippy --all-targets -- -D warnings
-      - uses: taiki-e/install-action@nextest
-      # The library takes 5 GB to compile, and its unit tests 10: side by side they made the 7 GB
-      # macOS runners swap for up to 17 minutes. This builds the library and what uses it; the unit
+      # their lines.
+      CARGO_PROFILE_DEV_DEBUG: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          tool: nextest
+      # The library takes 5 GB to compile, and its unit tests 10: side by side they made the
+      # runners swap for up to 17 minutes. This builds the library and what uses it; the unit
       # tests are left for the test step.
       - name: build the library first
-        if: runner.os == 'macOS'
         run: cargo test --no-run --test it
       # Each test in its own process; a hung one is killed and named (`.config/nextest.toml`).
       - name: test
@@ -158,21 +178,13 @@ jobs:
           POOLTIME_BIN: target/debug/pooltime
       - name: homebrew formula
         run: bash scripts/tests/homebrew-formula-test.sh
-      - name: when macOS is needed
-        if: runner.os == 'Linux'
-        run: |
-          sh scripts/tests/ci-needs-macos-test.sh
-          python3 scripts/check-macos-skips.py
-      - name: shellcheck
-        if: runner.os == 'Linux'
-        run: shellcheck scripts/ci-needs-macos.sh scripts/tests/ci-needs-macos-test.sh scripts/check-docs.sh scripts/linux-systemd-e2e.sh scripts/check-slow-tests.sh scripts/name-failed-tests.sh scripts/test-runner.sh scripts/cross-macos/ar packaging/homebrew/make-bottle.sh packaging/homebrew/update-formula.sh scripts/tests/homebrew-formula-test.sh
 
   # Green only when every job above and below did what it should: one that failed, was cancelled or
   # never started makes this red, and only `plan` may say that macOS isn't needed. Not on main, where
   # a macOS job may give way to a newer one.
   all:
     name: all checks
-    needs: [plan, macos, clippy-macos, check, audit, plugin-hooks, linux-systemd]
+    needs: [plan, lint, linux, macos, clippy-macos, audit, plugin-hooks, linux-systemd]
     if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
