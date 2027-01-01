@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""A C compiler and linker for macOS (arm64) that runs on Linux, so that CI can compile the macOS
+tests there (`.github/workflows/tests.yml`). Never used for a release: those are built on macOS.
+
+It is `zig cc`, which brings macOS's C headers and libSystem. Apple's frameworks are linked through
+stubs made here: a stub holds only the framework's name, so the program loads the real one on the
+Mac and looks its symbols up there. A symbol that doesn't exist stops the program as it starts.
+
+Called `c++`, it compiles C++."""
+
+import os
+import pathlib
+import sys
+import tempfile
+
+STUBS = pathlib.Path(tempfile.gettempdir()) / "pooltime-macos-stubs"
+# Libraries of macOS that zig doesn't bring.
+LIBRARIES = {"-lobjc": "libobjc.A", "-liconv": "libiconv.2"}
+
+
+def stub(path, install_name):
+    """Writes a library stub; several of these may run at once."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}")
+    tmp.write_text(
+        "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\n"
+        f"install-name: '{install_name}'\n...\n"
+    )
+    tmp.rename(path)
+
+
+def translate(args):
+    """The arguments as zig takes them: the system is named once, below."""
+    out = []
+    args = iter(args)
+    for a in args:
+        if a in ("-arch", "-target", "-isysroot"):
+            next(args)
+        elif a.startswith(("--target=", "-mmacosx-version-min", "-mmacos-version-min")):
+            pass
+        elif a == "-framework":
+            name = next(args)
+            stub(
+                STUBS / f"{name}.framework/{name}.tbd",
+                f"/System/Library/Frameworks/{name}.framework/Versions/A/{name}",
+            )
+            out += [a, name]
+        else:
+            if a in LIBRARIES:
+                stub(STUBS / f"lib{a[2:]}.tbd", f"/usr/lib/{LIBRARIES[a]}.dylib")
+            out.append(a)
+    return out
+
+
+def main():
+    args = translate(sys.argv[1:])
+    if not {"-c", "-E", "-S", "-M"} & set(args):
+        args += [f"-F{STUBS}", f"-L{STUBS}", "-Wl,-undefined,dynamic_lookup"]
+        STUBS.mkdir(parents=True, exist_ok=True)
+    tool = "c++" if sys.argv[0].endswith("c++") else "cc"
+    python = sys.executable
+    os.execv(python, [python, "-m", "ziglang", tool, "-target", "aarch64-macos.13.0", *args])
+
+
+if __name__ == "__main__":
+    main()

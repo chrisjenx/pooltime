@@ -26,6 +26,7 @@ jobs:
       contents: read
     outputs:
       os: ${{ steps.os.outputs.os }}
+      macos: ${{ steps.os.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,11 +40,54 @@ jobs:
         run: |
           macos=$(sh scripts/ci-needs-macos.sh "$BASE" HEAD)
           echo "macOS needed: $macos"
-          if [ "$macos" = false ]; then
-            echo 'os=["ubuntu-latest","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
-          else
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+          # A pull request's macOS tests are compiled on Linux (`macos` below).
+          if [ "$macos" = true ] && [ "$GITHUB_EVENT_NAME" != pull_request ]; then
             echo 'os=["macos-latest","ubuntu-latest","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'os=["ubuntu-latest","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
           fi
+
+  # The macOS tests of a pull request: compiled on Linux, run on two Macs. On main it only compiles,
+  # for the cache that pull requests read; macOS compiles and runs everything itself in `check`.
+  macos:
+    name: macos
+    needs: plan
+    if: needs.plan.outputs.macos == 'true'
+    uses: ./.github/workflows/tests.yml
+    with:
+      build-on: ubuntu-latest
+      run-on: ${{ github.event_name == 'pull_request' && 'macos-latest' || '' }}
+      macos: true
+      # Leaves out what is the same on Linux.
+      profile: ci-macos
+      parts: '["1/2", "2/2"]'
+
+  # Clippy for macOS, on Linux: it reads the code for the other system without running it.
+  clippy-macos:
+    name: clippy (macos)
+    needs: plan
+    if: needs.plan.outputs.macos == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_TARGET: aarch64-apple-darwin
+      CC_aarch64_apple_darwin: ${{ github.workspace }}/scripts/cross-macos/cc
+      CXX_aarch64_apple_darwin: ${{ github.workspace }}/scripts/cross-macos/c++
+      AR_aarch64_apple_darwin: ${{ github.workspace }}/scripts/cross-macos/ar
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: pip install --break-system-packages --only-binary :all: --require-hashes -r scripts/cross-macos/requirements.txt
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --all-targets -- -D warnings
 
   check:
     name: check (${{ matrix.os }})
@@ -58,8 +102,7 @@ jobs:
     # A hung step fails the job instead of holding a runner for hours.
     timeout-minutes: 45
     env:
-      # A pull request's macOS job leaves out what is the same on Linux (`.config/nextest.toml`).
-      NEXTEST_PROFILE: ${{ github.event_name == 'pull_request' && matrix.os == 'macos-latest' && 'ci-macos' || 'ci' }}
+      NEXTEST_PROFILE: ci
     strategy:
       fail-fast: false
       # No Intel Mac: pooltime has no Intel Mac build. macos-latest is Apple silicon and moves to
@@ -85,11 +128,11 @@ jobs:
       - name: fmt
         if: runner.os == 'Linux'
         run: cargo fmt --check
-      # With the tests it takes about twice the computing time. A pull request's macOS job leaves them
-      # out; Linux lints them, and main lints them on macOS too. The example stays in because it
-      # brings the features the cached dependencies were built with.
+      # `clippy-macos` lints for macOS. The example brings the features the cached dependencies were
+      # built with.
       - name: clippy
-        run: cargo clippy ${{ env.NEXTEST_PROFILE == 'ci-macos' && '--lib --bins --examples' || '--all-targets' }} -- -D warnings
+        if: runner.os == 'Linux'
+        run: cargo clippy --all-targets -- -D warnings
       - uses: taiki-e/install-action@nextest
       # The library takes 5 GB to compile, and its unit tests 10: side by side they made the 7 GB
       # macOS runners swap for up to 17 minutes. This builds the library and what uses it; the unit
@@ -121,7 +164,27 @@ jobs:
           python3 scripts/check-macos-skips.py
       - name: shellcheck
         if: runner.os == 'Linux'
-        run: shellcheck scripts/ci-needs-macos.sh scripts/tests/ci-needs-macos-test.sh scripts/check-docs.sh scripts/linux-systemd-e2e.sh scripts/check-slow-tests.sh scripts/name-failed-tests.sh scripts/test-runner.sh packaging/homebrew/make-bottle.sh packaging/homebrew/update-formula.sh scripts/tests/homebrew-formula-test.sh
+        run: shellcheck scripts/ci-needs-macos.sh scripts/tests/ci-needs-macos-test.sh scripts/check-docs.sh scripts/linux-systemd-e2e.sh scripts/check-slow-tests.sh scripts/name-failed-tests.sh scripts/test-runner.sh scripts/cross-macos/ar packaging/homebrew/make-bottle.sh packaging/homebrew/update-formula.sh scripts/tests/homebrew-formula-test.sh
+
+  # Green only when every job above and below did what it should: one that failed, was cancelled or
+  # never started makes this red, and only `plan` may say that macOS isn't needed. Not on main, where
+  # a macOS job may give way to a newer one.
+  all:
+    name: all checks
+    needs: [plan, macos, clippy-macos, check, audit, plugin-hooks, linux-systemd]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e '
+            (.plan.outputs.macos == "false") as $linux_only
+            | to_entries
+            | all(.value.result == "success"
+                or ($linux_only and .value.result == "skipped" and (.key == "macos" or .key == "clippy-macos")))'
 
   # Known security advisories for the crates in Cargo.lock (RustSec). Linux only: the lock file is
   # the same on every platform.
