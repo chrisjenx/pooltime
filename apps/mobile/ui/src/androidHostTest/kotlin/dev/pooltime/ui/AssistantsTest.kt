@@ -4,8 +4,11 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import androidx.activity.compose.setContent
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasStateDescription
@@ -21,6 +24,9 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.DeepLinks
 import dev.pooltime.core.proto.Activity
@@ -34,6 +40,7 @@ import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.TranscriptEntry
 import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.ui.components.COMPOSER_ACTIONS
+import dev.pooltime.ui.components.COMPOSER_FIELD
 import dev.pooltime.ui.screens.ANSWER_BUTTON
 import dev.pooltime.ui.screens.HELD_ANSWER
 import dev.pooltime.ui.screens.assistantRowTag
@@ -141,7 +148,8 @@ class AssistantsTest {
         serverCapabilities = listOf(ServerCapability.LISTS),
     )
     private val chat = listOf(TranscriptEntry(1, "a1", role = "assistant", blocks = listOf(Block("text", "I look after the shop."))))
-    private val server = FakeServer(snapshot, mapOf("shop-1" to chat, "blog-1" to chat)).apply {
+    private val chats = hashMapOf("shop-1" to chat, "blog-1" to chat)
+    private val server = FakeServer(snapshot, chats).apply {
         lists["shop"] = list("shop", mapOf("Q1" to cards, "Q2" to tickets), shopWants)
         lists["blog"] = list("blog", mapOf("Q1" to post), blogWants)
         files["$folder/1.png"] = picture(0xFFD7E3FF.toInt())
@@ -524,5 +532,88 @@ class AssistantsTest {
         shown("I look after the shop.")
         assertTrue(rule.onAllNodesWithTag(ASSISTANT_PAGE).fetchSemanticsNodes().isNotEmpty())
         shot("wide-chat-light")
+    }
+
+    private fun keyboard(height: Int) {
+        rule.activityRule.scenario.onActivity { a ->
+            val ime = WindowInsetsCompat.Builder().setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, height)).setVisible(WindowInsetsCompat.Type.ime(), height > 0).build()
+            ViewCompat.dispatchApplyWindowInsets(a.window.decorView, ime)
+        }
+        rule.waitForIdle()
+    }
+
+    /** They write to the assistant, in the page's own field and then in the chat beside it: no other one takes its place. */
+    @Test
+    @Config(qualifiers = "w884dp-h1104dp-xhdpi")
+    fun aQuestionThatGoesLeavesThemWhereTheyWrite() {
+        server.lists["shop"] = list("shop", mapOf("Q1" to cards), shopWants)
+        show()
+        rule.onNodeWithText("Answer 2 questions").performClick()
+        tagged(QUESTION_PANE)
+        rule.onNodeWithTag(TELL_FIELD).performClick().performTextInput("Gift cards")
+        server.closes("shop", "Q1")
+        gone(QUESTION_PANE)
+        shown("I look after the shop.")
+        rule.onNodeWithText("shop assistant").assertExists()
+        rule.onNodeWithTag(COMPOSER_FIELD).performClick().performTextInput("And")
+        rule.waitForIdle()
+        rule.onNodeWithTag(COMPOSER_FIELD).assertIsFocused()
+        rule.onNodeWithText("Publish the post about the move on Monday?").assertDoesNotExist()
+    }
+
+    /** With the keyboard up a tap on an answer only puts it away, whichever field had it. */
+    @Test
+    @Config(qualifiers = "w884dp-h1104dp-xhdpi")
+    fun anAnswerTakesTheKeyboardFromTheFieldBeside() {
+        show()
+        open("shop")
+        tagged(QUESTION_PANE)
+        rule.onNodeWithTag(TELL_FIELD).performClick()
+        keyboard(600)
+        rule.onNodeWithTag(TELL_FIELD).assertIsFocused()
+        tap("Yes, build it")
+        rule.waitForIdle()
+        rule.onNodeWithTag(TELL_FIELD).assertIsNotFocused()
+        keyboard(0)
+        tap("Yes, build it")
+        shown("Question 1 of 2")
+    }
+
+    @Test
+    @Config(qualifiers = "w884dp-h1104dp-xhdpi")
+    fun whatIsNoLongerAskedIsSaidOnce() {
+        show()
+        open("shop")
+        tagged(QUESTION_PANE)
+        server.closes("shop", "Q1")
+        shown("No longer asked: ")
+        rule.onAllNodesWithText("No longer asked: ", substring = true).assertCountEquals(1)
+        tap("No")
+        until("held") { rule.onAllNodesWithTag(HOLD_BAR).fetchSemanticsNodes().isNotEmpty() }
+        rule.onAllNodesWithTag(HOLD_BAR).assertCountEquals(1)
+    }
+
+    /** Half open and lying flat, with a dialog of the assistant's own session under the fold: the answer can still be taken back. */
+    @Test
+    fun onAFoldTheLastAnswerIsTakenBackBesideItsDialog() {
+        server.lists["shop"] = list("shop", mapOf("Q1" to tickets), shopWants)
+        server.lists["blog"] = list("blog", emptyMap(), blogWants)
+        val asks = """{"questions":[{"question":"Which branch?","header":"Branch","options":[{"label":"main"},{"label":"next"}],"multiSelect":false}]}"""
+        chats["shop-1"] = chat + TranscriptEntry(2, "a2", role = "assistant", blocks = listOf(Block("tool_use", id = "q1", name = "AskUserQuestion", input = Json.parseToJsonElement(asks))))
+        lyingFlat {
+            show()
+            open("shop")
+            shown("Which branch?")
+            rule.onNodeWithTag(ASSISTANT_PAGE).performScrollToNode(hasText("Fix these three tickets now?"))
+            rule.onNodeWithText("Fix these three tickets now?").performClick()
+            until("it is answered") {
+                Thread.sleep(550)
+                rule.onAllNodesWithText("Later").fetchSemanticsNodes().isEmpty().also { if (!it) rule.onNodeWithText("Later").performScrollTo().performClick() }
+            }
+            shown("Which branch?")
+            tagged(HOLD_BAR)
+            rule.onNodeWithText("Undo").performClick()
+            shown("Later")
+        }
     }
 }

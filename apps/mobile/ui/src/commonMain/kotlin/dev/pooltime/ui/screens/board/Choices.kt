@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -148,6 +149,7 @@ internal fun labelOf(o: BoardOption, number: Int): String =
 @Composable
 internal fun Choices(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: AnswerActions, focus: ComposerFocus, typing: Boolean, reading: Reading, pane: Pane, modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
+    val keyboard = LocalFocusManager.current
     val room = with(LocalDensity.current) { Spacing.m.toPx() }
     // One that comes later came under a finger that was meant for another.
     val stood = remember { BooleanArray(1) }
@@ -160,7 +162,8 @@ internal fun Choices(ui: BoardUi, item: BoardItem, q: BoardQuestion, actions: An
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Choice(ui, item, q, o, numberOf(o, i), counted, pane, seen) {
                 when {
-                    typing -> focus.release()
+                    // Whichever field has the keyboard.
+                    typing -> keyboard.clearFocus()
                     !seen.still -> {}
                     !reading.seen -> scope.launch { reading.end.show(reading.pane, room) }
                     !seen.whole -> scope.launch { seen.show(pane, room) }

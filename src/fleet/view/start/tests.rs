@@ -102,7 +102,7 @@ fn lacks(what: &str) -> Value {
             false,
             "GitHub isn't signed in on mini-1. Without it the assistant can't see your issues and pull \
              requests, or whether something is merged.",
-            "From here: pooltime ssh mini-1, then gh auth login --insecure-storage",
+            "In a terminal: pooltime ssh mini-1, then gh auth login --insecure-storage",
         ),
         "trust" => (
             false,
@@ -389,7 +389,7 @@ fn what_is_missing_stands_there_before_the_start() {
         let mut w = Way::about(lacks("github"), size);
         println!("{}", w.screen());
         w.has("! GitHub isn't signed in on mini-1.");
-        w.has("From here: pooltime ssh mini-1, then gh auth login --insecure-storage");
+        w.has("In a terminal: pooltime ssh mini-1, then gh auth login --insecure-storage");
         w.has("❯ 1. Look again 2. Start reading without GitHub 3. Another repository…");
         w.key(KeyCode::Char('2'));
         assert_eq!(w.wants(), None, "a number only goes there");
@@ -542,7 +542,7 @@ fn what_it_had_before_is_gone_on_with_only_when_they_say_so() {
     let mut w = Way::about(v.clone(), (80, 24));
     println!("{}", w.screen());
     w.has("shop had an assistant before, with 4 open things on its list.");
-    w.has("Starting with an empty list deletes that one.");
+    w.has("Starting with an empty list deletes that list.");
     w.has("❯ 1. Go on with that list 2. Start with an empty list");
     w.key(KeyCode::Enter);
     assert_eq!(w.begins()["keep"], json!(true));
@@ -567,7 +567,7 @@ fn a_start_says_what_it_costs_and_each_choice_what_it_does() {
     println!("{}", w.screen());
     w.has("2. Trust the folder and go on with that list without GitHub");
     w.has("3. Trust the folder and start with an empty list without GitHub");
-    w.has("Starting with an empty list deletes that one.");
+    w.has("Starting with an empty list deletes that list.");
     for found in [all, lacks("trust"), lacks("github"), checked()] {
         for height in 4..30 {
             let mut w = Way::about(found.clone(), (80, height));

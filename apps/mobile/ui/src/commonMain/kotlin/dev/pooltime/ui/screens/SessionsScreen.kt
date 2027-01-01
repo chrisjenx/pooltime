@@ -6,6 +6,10 @@ import dev.pooltime.core.lists.underWay
 import dev.pooltime.core.lists.questions
 import dev.pooltime.core.lists.ListAnswers
 import dev.pooltime.core.lists.Assistant
+import dev.pooltime.core.lists.SetUpState
+import dev.pooltime.ui.screens.setup.BegunRow
+import dev.pooltime.ui.screens.setup.OfferRow
+import dev.pooltime.ui.screens.setup.SettingUpRow
 import dev.pooltime.core.board.secondsLeft
 import dev.pooltime.core.board.quoted
 import dev.pooltime.core.machines.needLook
@@ -169,6 +173,8 @@ fun SessionsScreen(
     onOpen: (FleetSession) -> Unit,
     /** Answer what the assistants ask, one after the other. */
     onAnswer: () -> Unit = {},
+    /** Set an assistant up for a project, or for one to be chosen. */
+    onSetUp: (project: String, profile: String) -> Unit = { _, _ -> },
     onNew: () -> Unit,
     onSettings: () -> Unit,
     vm: SessionsViewModel = koinViewModel(),
@@ -306,13 +312,13 @@ fun SessionsScreen(
                             vm::reconnect,
                         )
                     !ui.loaded -> CenteredMessage("Connecting…", loading = true)
-                    ui.sections.isEmpty() && ui.assistants.isEmpty() && ui.query.isNotEmpty() -> CenteredMessage("No matches", "Nothing matches “${ui.query}”.")
-                    ui.sections.isEmpty() && ui.assistants.isEmpty() ->
+                    ui.sections.isEmpty() && !ui.hasAssistants && ui.query.isNotEmpty() -> CenteredMessage("No matches", "Nothing matches “${ui.query}”.")
+                    ui.sections.isEmpty() && !ui.hasAssistants ->
                         CenteredMessage(
                             "No sessions yet",
-                            "${ui.machinesOnline} of ${ui.machinesTotal} machines online. Start one with New session.",
+                            noneYet(ui),
                         )
-                    else -> SessionList(ui, kept, now, selectedId, onOpen, onAnswer, vm, bottomContentPadding(pad, Spacing.fabClearance))
+                    else -> SessionList(ui, kept, now, selectedId, onOpen, onAnswer, onSetUp, vm, bottomContentPadding(pad, Spacing.fabClearance))
                 }
             }
         }
@@ -522,7 +528,7 @@ private fun Counts(ui: SessionsUi, modifier: Modifier) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, selectedId: String?, onOpen: (FleetSession) -> Unit, onAnswer: () -> Unit, vm: SessionsViewModel, contentPadding: PaddingValues) {
+private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, selectedId: String?, onOpen: (FleetSession) -> Unit, onAnswer: () -> Unit, onSetUp: (String, String) -> Unit, vm: SessionsViewModel, contentPadding: PaddingValues) {
     // Push-to-screen latency: logged when the list composes a new snapshot.
     val shown = ui.updatedAt
     SideEffect { shown?.let { debugLog("composed snapshot of $it at ${nowMs()} (+${nowMs() - it} ms)") } }
@@ -534,8 +540,11 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
     val clear = remember(floats) { { listEnd - floats } }
     // News on a row listed here needs no banner over it.
     val reader = LocalNewsReader.current
-    val listed = remember(ui.sections, ui.assistants, ui.collapsed) {
-        ui.sections.filter { it.key !in ui.collapsed }.flatMapTo(HashSet()) { sec -> sec.sessions.map { it.sessionId } }.apply { if (ASSISTANTS_KEY !in ui.collapsed) ui.assistants.mapTo(this) { it.id } }
+    val listed = remember(ui.sections, ui.assistants, ui.settingUp, ui.collapsed) {
+        ui.sections.filter { it.key !in ui.collapsed }.flatMapTo(HashSet()) { sec -> sec.sessions.map { it.sessionId } }.apply { if (ASSISTANTS_KEY !in ui.collapsed) {
+            ui.assistants.mapTo(this) { it.id }
+            ui.settingUp.mapTo(this) { it.id }
+        } }
     }
     DisposableEffect(reader, listed) {
         reader?.listed = listed
@@ -543,8 +552,8 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
     }
     // The assistants are read after the sessions: their group comes in at the top, not out of sight over it.
     val had = remember { BooleanArray(1) }
-    if (ui.assistants.isNotEmpty() != had[0]) {
-        had[0] = ui.assistants.isNotEmpty()
+    if (ui.hasAssistants != had[0]) {
+        had[0] = ui.hasAssistants
         if (had[0] && !list.canScrollBackward) list.requestScrollToItem(0)
     }
     var touching by remember { mutableStateOf(false) }
@@ -565,14 +574,20 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
         },
         contentPadding = contentPadding,
     ) {
-        if (ui.assistants.isNotEmpty()) {
+        if (ui.hasAssistants) {
             val folded = ASSISTANTS_KEY in ui.collapsed
             item(key = ASSISTANTS_KEY) { AssistantsHeader(folded) { vm.toggle(ASSISTANTS_KEY) } }
             if (!folded) {
                 val waiting = if (ui.query.isEmpty()) ui.assistants.sumOf { it.asks.size } else 0
                 if (waiting > 0) item(key = "answer") { AnswerButton(waiting, onAnswer) }
                 items(ui.assistants, key = { "a:${it.list.id}" }) { a -> AssistantRow(a, ui.offline[a.id], now, a.id == selectedId, kept[a.id], clear) { onOpen(a.session ?: FleetSession(sessionId = a.id, name = a.list.title)) } }
+                items(ui.settingUp, key = { "u:${it.list.id}" }) { u -> SettingUpRow(u, u.id.isNotEmpty() && u.id == selectedId) { if (u.id.isEmpty() || u.setUp.state == SetUpState.Failed) onSetUp(u.list.project, u.list.profile) else onOpen(u.session ?: FleetSession(sessionId = u.id, name = u.list.title)) } }
+                items(ui.begun, key = { "b:${it.project}" }) { b -> BegunRow(b) { onSetUp(b.project, b.profile) } }
+                ui.offer?.let { o -> item(key = "offer") { OfferRow(o, { onSetUp(o.project.orEmpty(), "") }, vm::hideOffer) } }
             }
+        }
+        if (ui.sections.isEmpty() && ui.query.isEmpty()) item(key = "none") {
+            Text("No sessions yet. ${noneYet(ui)}", Modifier.padding(horizontal = Spacing.edge, vertical = Spacing.l), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         for (sec in ui.sections) {
             val folded = sec.key in ui.collapsed
@@ -623,6 +638,8 @@ private fun SessionList(ui: SessionsUi, kept: Map<String, KeptNote>, now: Long, 
         }
     }
 }
+
+private fun noneYet(ui: SessionsUi) = "${ui.machinesOnline} of ${ui.machinesTotal} machines online. Start one with New session."
 
 /** Test tags of the assistants' group: the button over them, and an assistant's row. */
 const val ANSWER_BUTTON = "assistants-answer"

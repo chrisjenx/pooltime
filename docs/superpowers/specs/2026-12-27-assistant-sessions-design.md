@@ -902,14 +902,25 @@ those of the assistant's own page, and what was found says beside its title what
 
 **Built** (31 December, pictures 1, 2, 3, 8 and 11): the same folder has them. Different from the pictures, each small:
 
-- The machine is said to be "online", as pooltime doesn't know whether it is always on. The phone isn't mentioned while it reads: nothing is
-  pushed yet when the page is ready.
+- The machine is said to be "online", as pooltime doesn't know whether it is always on.
 - While it reads, three rows instead of four, each with what was really there when it looked. `ctrl+x` asks before it stops.
 - Turning the session list on from `pooltime assistant` isn't there: it says what is needed and where that is described. Nor can an assistant run on the
   Mac you work at.
 - Where GitHub isn't signed in, that is said before the start, with a way to start all the same.
 - **Proposed:** the folder is trusted only by the yes to a screen that names it, only on that machine and in that profile, and not as the owner's own
   trust, which would go to all machines. The plugin is added in the background after the start.
+
+**Built** on the phone (31 December, pictures 12 to 14): [the start](assets/2026-12-30-assistant-setup/built/12-phone-start.png),
+[the page](assets/2026-12-30-assistant-setup/built/13-phone-page.png), [after the yes](assets/2026-12-30-assistant-setup/built/14-phone-after.png).
+Different from the pictures, each small:
+
+- The words are those of the terminal and the server. What is checked on GitHub stands on the page too, as in the terminal.
+- After the yes its page opens (#662), with what it asks first. Pausing and turning off are not in its menu yet.
+- The notification is the one of any session that needs its owner: "Assistant for shop", "Needs you: one page to approve. Nothing starts before you do."
+- **Proposed:** the yes needs how work gets done and all levels on the screen, for just that page, and 1.5 seconds more; the start needs all that it says
+  on the screen in the same way. When another page comes meanwhile,
+  it says so and has to be read again. A remark typed and not sent holds the yes back. A yes goes at once or not at all: nothing waits on the phone to be sent later.
+- **Proposed:** a page with something on it that the app doesn't know takes no yes from it, nor does a start that would do something it can't show.
 
 ### How much it decides
 

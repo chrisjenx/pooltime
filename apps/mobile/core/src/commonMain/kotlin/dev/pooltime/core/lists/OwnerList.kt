@@ -15,7 +15,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 
 /** Which assistants' lists there are, without what is on them (`GET /lists`). */
-data class ListHead(val id: String, val rev: Long)
+data class ListHead(val id: String, val rev: Long, /** How far its set-up is: that can change with time alone. */ val setUp: String = "")
 
 /** Whether an assistant works, as its owner set it (`list::Running`). */
 enum class Running { SettingUp, On, Paused, Off }
@@ -94,6 +94,10 @@ data class OwnerList(
     val questions: List<ListQuestion>,
     /** How many of its questions this app can't show. */
     val unread: Int = 0,
+    /** How it was set up, or is now. */
+    val setUp: SetUp? = null,
+    /** What its decisions fall under, with the levels there are. */
+    val areas: List<Area> = emptyList(),
 ) {
     /** What is under way: first what stands still, then by the project's stages; within one, as it was asked for. */
     val inWork: List<Wanted> by lazy {
@@ -119,7 +123,8 @@ private val ASKS = setOf("text", "options", "pick", "why", "detail", "pictures",
 
 fun parseHeads(text: String): List<ListHead> = (root(text)["lists"] as? JsonArray).orEmpty().mapNotNull { e ->
     val o = e as? JsonObject ?: return@mapNotNull null
-    ListHead(o.text("id") ?: return@mapNotNull null, o.long("rev") ?: 0)
+    val s = o["setup"] as? JsonObject
+    ListHead(o.text("id") ?: return@mapNotNull null, o.long("rev") ?: 0, s?.let { "${it.text("state")} ${it.text("why")}" }.orEmpty())
 }
 
 /**
@@ -132,6 +137,7 @@ fun parseList(text: String): OwnerList {
     val wanted = top.numbered("requests").mapNotNull { (id, r) -> wantedOf(id, r) }
     val of = wanted.associateBy { it.id }
     val open = top.numbered("questions").filter { (_, q) -> q.bool("open") == true }
+    val areas = areasOf(top)
     val questions = open.mapNotNull { (id, q) -> questionOf(id, q, of) }.sortedBy { it.question.at ?: Long.MAX_VALUE }
     return OwnerList(
         id = top.text("id") ?: throw ListUnreadable("the list is not readable"),
@@ -151,10 +157,12 @@ fun parseList(text: String): OwnerList {
         wanted = wanted,
         questions = questions,
         unread = open.size - questions.size,
+        setUp = setUpOf(top, areas),
+        areas = areas,
     )
 }
 
-private fun root(text: String): JsonObject =
+internal fun root(text: String): JsonObject =
     runCatching { FleetJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: throw ListUnreadable("the list is not readable")
 
 private fun wantedOf(id: String, r: JsonObject): Wanted? {
@@ -226,14 +234,22 @@ private fun fenced(text: String): String {
     return "$fence\n$text\n$fence"
 }
 
-/** On one line, without control characters. */
-private fun plain(text: String?): String = text.orEmpty().map { if (it.isISOControl()) ' ' else it }.joinToString("").split(' ').filter { it.isNotEmpty() }.joinToString(" ")
+/** Shows nothing itself, or only a blank that isn't a space: as the server's `proto::hides`, and the halves of its marks beyond 16 bits. */
+private fun hides(c: Char): Boolean = c.code.let {
+    it == 0xAD || it == 0x61C || it == 0x180E || it in 0x200B..0x200F || it in 0x2028..0x202E || it in 0x2060..0x206F || it == 0xFEFF ||
+        it == 0x115F || it == 0x1160 || it == 0x2800 || it == 0x3164 || it == 0xFFA0 || it == 0xDB40
+}
+
+/** On one line, without what can't be seen. */
+internal fun plain(text: String?): String = text.orEmpty().replace(TAG, " ").map { if (it.isISOControl() || it.isWhitespace() || hides(it)) ' ' else it }.joinToString("").split(' ').filter { it.isNotEmpty() }.joinToString(" ")
+
+private val TAG = Regex("\uDB40[\uDC00-\uDFFF]")
 
 /** `{"R1": {…}, "R12": {…}}` by their numbers. */
 private fun JsonObject.numbered(name: String): List<Pair<String, JsonObject>> = (this[name] as? JsonObject).orEmpty()
     .mapNotNull { (k, v) -> (v as? JsonObject)?.let { k to it } }.sortedBy { (k, _) -> k.drop(1).toLongOrNull() ?: Long.MAX_VALUE }
 
-private fun JsonObject.text(name: String): String? = (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-private fun JsonObject.long(name: String): Long? = (this[name] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull
-private fun JsonObject.bool(name: String): Boolean? = (this[name] as? JsonPrimitive)?.booleanOrNull
-private fun JsonObject.list(name: String): List<JsonElement> = (this[name] as? JsonArray).orEmpty()
+internal fun JsonObject.text(name: String): String? = (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+internal fun JsonObject.long(name: String): Long? = (this[name] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull
+internal fun JsonObject.bool(name: String): Boolean? = (this[name] as? JsonPrimitive)?.booleanOrNull
+internal fun JsonObject.list(name: String): List<JsonElement> = (this[name] as? JsonArray).orEmpty()

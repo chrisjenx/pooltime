@@ -22,10 +22,6 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.window.layout.FoldingFeature
-import androidx.window.layout.WindowInfoTracker
-import androidx.window.layout.WindowInfoTrackerDecorator
-import androidx.window.layout.WindowLayoutInfo
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import dev.pooltime.core.DeepLinks
 import dev.pooltime.core.board.BoardInfo
@@ -333,23 +329,8 @@ class QuestionLayoutTest {
 
     /** Half open and lying flat: the question over the fold, its choices and the owner's own words under it. */
     @Test
-    @Suppress("RestrictedApi")
     fun onAFoldThatLiesFlatTheChoicesStandUnderIt() {
-        val fold = object : FoldingFeature {
-            override val bounds = android.graphics.Rect(0, 1200, 1233, 1200)
-            override val isSeparating = true
-            override val occlusionType = FoldingFeature.OcclusionType.NONE
-            override val orientation = FoldingFeature.Orientation.HORIZONTAL
-            override val state = FoldingFeature.State.HALF_OPENED
-        }
-        WindowInfoTracker.overrideDecorator(object : WindowInfoTrackerDecorator {
-            override fun decorate(tracker: WindowInfoTracker) = object : WindowInfoTracker by tracker {
-                private val info = kotlinx.coroutines.flow.flowOf(WindowLayoutInfo(listOf(fold)))
-                override fun windowLayoutInfo(activity: android.app.Activity) = info
-                override fun windowLayoutInfo(context: android.content.Context) = info
-            }
-        })
-        try {
+        lyingFlat {
             show(steps)
             assertTrue(rule.onNodeWithTag(OWN_WORDS).performScrollTo().fetchSemanticsNode().boundsInRoot.top >= 1200f)
             row(labels[0]).performScrollTo()
@@ -363,8 +344,6 @@ class QuestionLayoutTest {
             still()
             row(labels[0]).performClick()
             until("the answer") { held() }
-        } finally {
-            WindowInfoTracker.reset()
         }
     }
 

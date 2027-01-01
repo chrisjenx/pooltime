@@ -500,10 +500,10 @@ fun barHeight(lines: Int = 2, compact: Boolean = false): Dp {
  */
 private fun Density.lineHeightDp(style: TextStyle): Dp = style.fontSize.toDp() * (style.lineHeight.value / style.fontSize.value)
 
-/** A top bar title with an optional one-line subtitle; both ellipsize rather than wrap. */
+/** A top bar title with an optional subtitle, of one line unless said; both ellipsize rather than wrap. */
 @Composable
-fun BarTitle(title: String, subtitle: String? = null, subtitleColor: Color = Color.Unspecified) =
-    BarTitle(title, AnnotatedString(subtitle.orEmpty()), subtitleColor)
+fun BarTitle(title: String, subtitle: String? = null, subtitleColor: Color = Color.Unspecified, subtitleLines: Int = 1) =
+    BarTitle(title, AnnotatedString(subtitle.orEmpty()), subtitleColor, subtitleLines = subtitleLines)
 
 /** The same with a styled subtitle of up to [subtitleLines] lines, and dots under the [underlined] part of it: it can be tapped. */
 @Composable

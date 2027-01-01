@@ -143,6 +143,7 @@ fun SettingsScreen(
                 )
             }
             Gap(16)
+            Toggle("Offer to set up an assistant", settings.offersAssistant, set = vm::setOffersAssistant)
             Toggle("Haptic feedback", settings.haptics, set = vm::setHaptics)
             Toggle("Notifications", settings.notifications, set = vm::setNotifications)
             val push by vm.push.collectAsStateWithLifecycle()

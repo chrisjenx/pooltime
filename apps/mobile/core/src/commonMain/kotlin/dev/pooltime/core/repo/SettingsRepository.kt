@@ -48,6 +48,8 @@ data class AppSettings(
     val notifications: Boolean = true,
     val notify: NotificationPrefs = NotificationPrefs(),
     val voice: VoiceInput = VoiceInput.Keyboard,
+    /** The session list offers to set an assistant up. */
+    val offersAssistant: Boolean = true,
     /** Machines whose HTML pages open with their scripts running ("Always for <machine>"). */
     val scriptMachines: Set<String> = emptySet(),
 )
@@ -62,6 +64,7 @@ class SettingsRepository(private val prefs: Preferences) {
             notify = prefs.get(NOTIFY)?.let { runCatching { FleetJson.decodeFromString(NotificationPrefs.serializer(), it) }.getOrNull() }
                 ?: NotificationPrefs(),
             voice = prefs.get("voice")?.let { v -> VoiceInput.entries.firstOrNull { it.name == v } } ?: VoiceInput.Keyboard,
+            offersAssistant = prefs.get("offers_assistant") != "off",
             scriptMachines = prefs.get(SCRIPT_MACHINES)?.split('\n')?.filter { it.isNotEmpty() }?.toSet().orEmpty(),
         ),
     )
@@ -80,6 +83,11 @@ class SettingsRepository(private val prefs: Preferences) {
     fun setNotifications(on: Boolean) {
         prefs.set("notifications", if (on) "on" else "off")
         _settings.value = _settings.value.copy(notifications = on)
+    }
+
+    fun setOffersAssistant(on: Boolean) {
+        prefs.set("offers_assistant", if (on) "on" else "off")
+        _settings.value = _settings.value.copy(offersAssistant = on)
     }
 
     fun setNotify(p: NotificationPrefs) {

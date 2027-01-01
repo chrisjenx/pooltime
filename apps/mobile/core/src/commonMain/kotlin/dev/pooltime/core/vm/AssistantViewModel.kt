@@ -119,7 +119,8 @@ class AssistantViewModel(
     fun left() = lists.unwatch(list = true)
 
     private fun all(): List<Assistant> {
-        val filter = effectiveFilter(profiles.current(), fleet.value.snapshot?.let(::profileCounts).orEmpty())
+        // Until the sessions are there nobody knows which profiles there are: then the picked one counts.
+        val filter = fleet.value.snapshot?.let { effectiveFilter(profiles.current(), profileCounts(it)) } ?: profiles.current()
         // From what is known this moment: [dev.pooltime.core.lists.Assistants] may come after the lists.
         return assistants(lists.state.value.lists, answers.state.value, fleet.value.snapshot).filter { it.list.id == page || it.goesBy(first) || filter.matches(it.list.profile) }
     }
@@ -173,7 +174,7 @@ class AssistantViewModel(
         val all = all()
         if (page == null) page = all.firstOrNull { it.goesBy(first) }?.list?.id
         val items = items(all)
-        if (answering && !began && read.loaded) {
+        if (answering && !began && read.loaded && fleet.value.snapshot != null) {
             began = true
             if (open == null) open = items.firstOrNull { it.waits }?.id
             if (open == null) ended.trySend(Unit)

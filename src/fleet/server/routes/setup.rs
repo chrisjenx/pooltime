@@ -102,6 +102,8 @@ const RESUMED: &str =
     and said meanwhile is there.";
 const WRONG: &str = "pooltime: your user says that something on the page is wrong. Call list_show, which has \
     their words, look again where you need to, and call list_setup with the whole page as it should be.";
+/// What an assistant needs its owner for while its page waits. The push says it after its name and "Needs you".
+const NEEDS_YES: &str = "one page to approve. Nothing starts before you do.";
 
 // ---------------------------------------------------------------------------------------------
 // What the session may call
@@ -315,8 +317,34 @@ pub(super) async fn call(
         })
     });
     match done.await {
-        Ok((said, _)) => text(said, false),
+        Ok((said, _)) => {
+            flag_page(state, &a.list).await;
+            text(said, false)
+        }
         Err(e) => tool_error(e.message()),
+    }
+}
+
+/// Its owner is needed as long as its page waits for them: the session shows that, and it is pushed. By
+/// what the list says now, and one at a time, so that the last to look is right.
+async fn flag_page(state: &Shared, id: &str) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let (list, of) = (id.to_owned(), state.clone());
+    let done = with(state, move |l| {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let about = l.read(&list)?.1.about;
+        let Some(session) = about.assistant else {
+            return Ok(());
+        };
+        let waits = about.setup.is_some_and(|s| s.open_page().is_some());
+        let set = match waits {
+            true => of.raise_flag(&session, NEEDS_YES, true),
+            false => of.settle_flag(&session),
+        };
+        set.map_err(ListError::Failed)
+    });
+    if let Err(e) = done.await {
+        tracing::warn!(list = %id, "whether a page waits is not shown on its session: {}", e.message());
     }
 }
 
@@ -925,6 +953,7 @@ async fn approve_now(
     })
     .await?;
     tracing::info!(view = %by, list = %id, "an assistant was approved");
+    flag_page(state, &id).await;
     Ok(Json(changed(state, &id, rev).await))
 }
 
@@ -973,6 +1002,7 @@ async fn wrong_now(
         )
     })
     .await?;
+    flag_page(state, &id).await;
     let told = async {
         let id = about.assistant.as_deref().ok_or("it has no session")?;
         let row = its_row(state, &head, id).map_err(Missing::words)?;

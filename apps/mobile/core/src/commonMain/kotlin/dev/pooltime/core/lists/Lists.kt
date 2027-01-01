@@ -68,6 +68,9 @@ class Lists(
     /** The sessions' states that each list was read with, and when. */
     private var readWith = emptyMap<String, Pair<Int, Long>>()
 
+    /** How far each set-up was when its list was read. */
+    private var setUps = emptyMap<String, String>()
+
     init {
         // At once when the connection is there (again).
         scope.launch { fleet.map { it.link == Link.Live && !it.cached && keeps(it.snapshot) }.distinctUntilChanged().collect { if (it && watched) reload() } }
@@ -148,14 +151,18 @@ class Lists(
             val old = HashSet<String>()
             val now = clock()
             val with = HashMap(readWith)
+            val far = HashMap(setUps)
             val came = HashMap(texts)
             val lists = parseHeads(from.lists()).mapNotNull { head ->
                 val known = was[head.id]
                 val (then, at) = with[head.id] ?: (null to 0L)
                 // Where a request stands also changes with the time.
-                if (known?.rev == head.rev && then == sessions && now - at < AGE_MS) return@mapNotNull known
+                if (known?.rev == head.rev && far[head.id] == head.setUp && then == sessions && now - at < AGE_MS) return@mapNotNull known
                 try {
-                    from.list(head.id).let { text -> parseList(text).also { came[head.id] = text } }.also { with[head.id] = sessions to now }
+                    from.list(head.id).let { text -> parseList(text).also { came[head.id] = text } }.also {
+                        with[head.id] = sessions to now
+                        far[head.id] = head.setUp
+                    }
                 } catch (e: ListUnreadable) {
                     error = e.message
                     old += head.id
@@ -174,6 +181,7 @@ class Lists(
                 }
             }
             readWith = with
+            setUps = far
             save(lists.mapNotNull { l -> came[l.id]?.let { l.id to it } }.toMap(), clock())
             _state.value = ListsState(lists, loaded = true, at = clock(), error = error, old = old)
         } catch (e: CancellationException) {
@@ -187,6 +195,7 @@ class Lists(
     fun clearAll() {
         reading?.cancel()
         readWith = emptyMap()
+        setUps = emptyMap()
         texts = emptyMap()
         savedAt = 0
         files?.delete(FILE)

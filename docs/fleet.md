@@ -3461,6 +3461,8 @@ the repository of the folder you started the view in; elsewhere, or once that ha
 an assistant is, the repository and the machine it would run on, and what is missing. `1. Start reading` starts it. Then its row says how
 far it is, and `Enter` on that opens the page once it is ready. Nothing has to be typed. `Ctrl+X` on the `+` row hides it, for all folders.
 
+**In the phone app** it is the same, [with the app's own screens](mobile.md#setting-one-up), and a notification says when the page waits for you.
+
 `pooltime assistant` opens the view right there: on the page of the folder's assistant, or on the way to one (also with the row hidden).
 
 | Missing | What the screen does |

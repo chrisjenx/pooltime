@@ -543,6 +543,33 @@ async fn a_folder_is_trusted_only_on_a_machine_that_is_named() {
     );
 }
 
+/// A page that waits is told like all else that only the owner can do: in the lists and by a push. It is
+/// over with their answer.
+#[tokio::test]
+async fn a_page_that_waits_needs_the_owner_until_they_answer() {
+    let rig = Rig::new().await;
+    let needs = |s: &str| rig.state.registry().needs_you(s).map(|f| f.what.clone());
+    let (id, s) = rig.started().await;
+    assert_eq!(needs(&s), None, "it reads");
+    rig.tool(&s, true, PAGE, page()).await.unwrap();
+    assert_eq!(needs(&s).as_deref(), Some(NEEDS_YES));
+    let body = json!({"text": "We release on Fridays", "send_id": "1"});
+    let at = format!("/lists/{id}/setup/wrong");
+    assert_eq!(rig.view("POST", &at, body).await.0, 200);
+    assert_eq!(needs(&s), None, "it corrects the page");
+    rig.tool(&s, true, SHOW, json!({})).await.unwrap();
+    rig.tool(&s, true, PAGE, page()).await.unwrap();
+    assert_eq!(needs(&s).as_deref(), Some(NEEDS_YES));
+    let shown = rig.list(&id).await["setup"]["page"].clone();
+    assert_eq!(rig.yes(&id, &shown).await.0, 200);
+    assert_eq!(needs(&s), None, "approved");
+
+    let rig = Rig::new().await;
+    let (id, s) = rig.proposed().await;
+    assert_eq!(rig.turn(&id, "off").await.0, 200);
+    assert_eq!(rig.state.registry().needs_you(&s), None, "stopped");
+}
+
 #[tokio::test]
 async fn what_is_wrong_goes_to_the_assistant_and_comes_back_as_a_page() {
     let rig = Rig::new().await;

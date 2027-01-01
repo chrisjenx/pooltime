@@ -271,7 +271,7 @@ fun SessionDetailScreen(
     // Its machine is offline (or back, reconnecting): shown, nothing sent, live again by itself.
     val offline = ui.offline
     val offlineText = offline?.let { offlineMessage(it, nowMs()) }
-    val focus = rememberComposerFocus()
+    val focus = assistant?.chatFocus ?: rememberComposerFocus()
     val scope = rememberCoroutineScope()
     // The questions it keeps for its owner, when it has a board: they come first, its chat is beside.
     val boardVm: BoardViewModel = koinViewModel(key = "board:$sessionId") { parametersOf(sessionId) }
@@ -601,7 +601,7 @@ fun SessionDetailScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (s != null) dev.pooltime.ui.components.SessionColorMark(s, Modifier.padding(end = Spacing.s), height = if (typing) 20.dp else 32.dp)
                             Column {
-                                Text(s?.name ?: kept.firstOrNull()?.session?.ifEmpty { null } ?: "Session", maxLines = if (tall) 2 else 1, overflow = TextOverflow.Ellipsis)
+                                Text(s?.name ?: kept.firstOrNull()?.session?.ifEmpty { null } ?: assistant?.ui?.shown?.list?.title ?: "Session", maxLines = if (tall) 2 else 1, overflow = TextOverflow.Ellipsis)
                                 // Compact while typing (D52): one line, a lower bar, no banner.
                                 if (s != null && !typing) {
                                     Text(
@@ -758,7 +758,10 @@ fun SessionDetailScreen(
             TabletopSplit(
                 normal = { screen(true, SessionPart.Page) },
                 top = { screen(false, SessionPart.Page) },
-                bottom = { if (asking && !assistant.asking) composerBox(Modifier.fillMaxSize()) else assistant.Bottom(Modifier.fillMaxSize(), typing, fill = true) },
+                bottom = { if (asking && !assistant.asking) Column(Modifier.fillMaxSize()) {
+                    assistant.Held()
+                    composerBox(Modifier.weight(1f))
+                } else assistant.Bottom(Modifier.fillMaxSize(), typing, fill = true) },
             )
         }
         !hasBoard -> TabletopSplit(normal = { screen(true, SessionPart.Whole) }, top = { screen(false, SessionPart.Whole) }, bottom = { composerBox(Modifier.fillMaxSize()) })

@@ -39,6 +39,37 @@ fun assistants(lists: List<OwnerList>, given: OnLists, snap: Snapshot?): List<As
     )
 }
 
+/** An assistant that isn't approved yet: its list, and its session where the fleet lists one. */
+data class SettingUp(val list: OwnerList, val session: FleetSession?, val setUp: SetUp) {
+    /** Its session, by the id the fleet has for it now; empty while that is being started. */
+    val id: String get() = session?.sessionId ?: list.assistant.orEmpty()
+
+    /** Its page waits for its owner. */
+    val ready: Boolean get() = setUp.state == SetUpState.Ready
+
+    fun goesBy(session: String): Boolean = session.isNotEmpty() && (id == session || list.assistant == session || this.session?.let { it.jobId == session || session in it.otherIds } == true)
+
+    /** What its row says, as in `pooltime view`. */
+    val line: String get() = when (setUp.state) {
+        SetUpState.Reading if setUp.why != null -> "Waits: ${setUp.why}"
+        SetUpState.Reading if id.isEmpty() -> "Starting"
+        SetUpState.Reading -> "Reading, then one page to approve"
+        SetUpState.Failed -> "No page: ${setUp.why ?: "it ended too early"}"
+        else -> "Ready: one page for you to approve"
+    }
+
+    /** Its owner has to look. */
+    val heeds: Boolean get() = setUp.state != SetUpState.Reading || setUp.why != null
+}
+
+/** Those that are being set up, in the order of their lists. */
+fun settingUp(lists: List<OwnerList>, snap: Snapshot?): List<SettingUp> = lists.mapNotNull { l ->
+    val s = l.setUp?.takeIf { l.running == Running.SettingUp && it.state != SetUpState.Approved } ?: return@mapNotNull null
+    val id = l.assistant.orEmpty()
+    val all = snap?.let { it.sessions + it.offlineSessions }.orEmpty()
+    SettingUp(l, all.firstOrNull { it.sessionId == id } ?: all.firstOrNull { id.isNotEmpty() && (it.jobId == id || id in it.otherIds) }, s)
+}
+
 /** What an assistant's row says under its name where nothing of it waits: `5 under way, 1 stands still`. */
 fun underWay(l: OwnerList): String {
     val still = l.inWork.count { it.place == Place.Still }
@@ -55,5 +86,9 @@ fun questions(n: Int): String = if (n == 1) "1 question" else "$n questions"
 /** The assistants as they are now, for all screens. */
 class Assistants(lists: Lists, answers: ListAnswers, fleet: StateFlow<SessionsState>, scope: CoroutineScope) {
     val state: StateFlow<List<Assistant>> = combine(lists.state, answers.state, fleet) { l, a, f -> assistants(l.lists, a, f.snapshot) }
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /** Those that are being set up. */
+    val settingUp: StateFlow<List<SettingUp>> = combine(lists.state, fleet) { l, f -> settingUp(l.lists, f.snapshot) }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
 }

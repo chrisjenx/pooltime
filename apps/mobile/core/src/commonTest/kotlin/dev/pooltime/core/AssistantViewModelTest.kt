@@ -177,6 +177,28 @@ class AssistantViewModelTest {
         assertEquals("blog", f.screen("blog-1").ui.value.shown?.list?.id)
     }
 
+    /** The app starts on the questions: until the sessions are there, nobody knows whether a profile is hidden. */
+    @Test
+    fun aHiddenProfilesQuestionIsNotOpenedFirst() = runTest {
+        val files = MemoryFileCache()
+        Fleet(this, files).run {
+            profile["shop"] = "b"
+            screen()
+        }
+        // The lists are known from before.
+        val f = Fleet(this, files)
+        f.profile["shop"] = "b"
+        f.filter.set(ProfileFilter.Only("a"))
+        val there = f.state.value
+        f.state.value = SessionsState(link = Link.Reconnecting(null))
+        val vm = f.screen()
+        assertNull(vm.at)
+        assertEquals(0, f.done)
+        f.state.value = there
+        runCurrent()
+        assertEquals("blog/Q1", vm.at)
+    }
+
     @Test
     fun whatWasSaidShowsUntilItIsThereAndAfter() = runTest {
         val f = Fleet(this)
