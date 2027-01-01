@@ -260,8 +260,7 @@ async fn stream(
                     Ok(text) => {
                         // Only the machine holding the session may post: another one's batch
                         // starts past what this view has, which it would then never ask for.
-                        let holder = state.registry().holder(&session_id, Instant::now());
-                        if holder.is_some_and(|m| m != machine) {
+                        if state.registry().held_away_from(&session_id, &machine, Instant::now()).is_some() {
                             return;
                         }
                         let mut event = "entries";
@@ -287,7 +286,7 @@ async fn stream(
                 // Not before the new machine lists it: a view that comes earlier finds nothing
                 // there, and one that finds the session nowhere gives up.
                 _ = look.tick() => {
-                    if state.registry().runs_elsewhere(&session_id, &machine, Instant::now()) {
+                    if state.registry().held_away_from(&session_id, &machine, Instant::now()) == Some(true) {
                         return;
                     }
                 }

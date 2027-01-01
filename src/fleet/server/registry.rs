@@ -1829,11 +1829,13 @@ impl Registry {
         self.session(session_id, now).map(|s| s.machine)
     }
 
-    /// Whether another machine than `machine` runs `session_id` and lists it itself: not one a
-    /// move has only just given it to.
-    pub fn runs_elsewhere(&self, session_id: &str, machine: &str, now: Instant) -> bool {
+    /// When another machine than `machine` holds `session_id` now: whether it lists the session
+    /// itself (`false`: a move has only just given it to it). Copies no row, unlike
+    /// [`Self::holder`]: it is asked for every batch a view is sent.
+    pub fn held_away_from(&self, session_id: &str, machine: &str, now: Instant) -> Option<bool> {
         (self.rows(now).iter())
-            .any(|r| !r.handed && r.info.session_id == session_id && r.machine != machine)
+            .find(|r| r.info.session_id == session_id && r.machine != machine)
+            .map(|r| !r.handed)
     }
 
     /// `session_id`'s row as views see it, with the machine holding it.
