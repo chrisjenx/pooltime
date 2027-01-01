@@ -108,6 +108,7 @@ async fn page(state: &Shared, machine: &str, command: Command) -> Result<Transcr
 /// `GET /fleet/v1/sessions/{id}/{transcript|transcript_page|files|rewind-points}`.
 pub async fn session_get(
     State(state): State<Shared>,
+    follows: Option<axum::Extension<super::super::Follows>>,
     headers: HeaderMap,
     Path((session_id, action)): Path<(String, String)>,
     Query(q): Query<TranscriptQuery>,
@@ -115,7 +116,10 @@ pub async fn session_get(
     authorize(&state, &headers, Role::View)?;
     let (machine, dir) = holder(&state, &session_id, q.machine.as_deref())?;
     match action.as_str() {
-        "transcript" => stream(state, session_id, machine, q).await,
+        "transcript" => {
+            let ending = super::super::Follows::ending(follows);
+            stream(state, session_id, machine, q, ending).await
+        }
         "transcript_page" => {
             let p = page(
                 &state,
@@ -183,6 +187,7 @@ async fn stream(
     session_id: String,
     machine: String,
     q: TranscriptQuery,
+    ending: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<Response, ApiError> {
     // Subscribe before reading history: whatever the agent posts meanwhile is not lost.
     let mut live = state.transcripts.subscribe(&session_id);
@@ -200,7 +205,8 @@ async fn stream(
     )
     .await?;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(16);
-    tokio::spawn(async move {
+    // Ended from outside, so that a catch-up waiting for the agent ends too.
+    let feed = async move {
         let send = |event: &'static str, data: String| {
             let tx = tx.clone();
             async move { tx.send(Ok(crate::sse::encode(event, &data))).await.is_ok() }
@@ -298,6 +304,12 @@ async fn stream(
                 }
                 _ = tx.closed() => return,
             }
+        }
+    };
+    tokio::spawn(async move {
+        tokio::select! {
+            () = feed => {}
+            () = ending => {}
         }
     });
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {

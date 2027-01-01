@@ -269,7 +269,7 @@ impl Read {
     /// What of `r` the assistant closed.
     pub(super) fn closed_in(&self, r: &Row) -> Option<&Closing> {
         match &r.key {
-            Key::Session(s) => self.closing(s, r.at),
+            Key::Session(s) | Key::Need(s, _) => self.closing(s, r.at),
             Key::Dialog(s, id) => self.closed.iter().rev().find(|c| {
                 // Closed under the id of its call, it may have been read before it had that.
                 let same = is_stand_in(id) && plain(&c.asked) == r.title;
@@ -340,34 +340,46 @@ pub fn sessions<'a>(app: &'a App, read: &Read) -> Vec<&'a FleetSession> {
 /// Whether a session waits for its owner, where they can do something about it: by the server's rule, and for
 /// a flag of the assistant's too, which its page shows.
 pub fn asks(read: Option<&Read>, s: &FleetSession) -> bool {
-    let waits = match read {
+    s.offline_since.is_none() && asks_something(read, s)
+}
+
+/// The same for one whose machine may be offline.
+pub fn asks_something(read: Option<&Read>, s: &FleetSession) -> bool {
+    match read {
         Some(r) => {
             r.whole.waits_at(s).is_some() || s.info.needs_you.as_ref().is_some_and(|f| !f.ended)
         }
         None => needs_owner(&s.info),
-    };
-    s.offline_since.is_none() && waits
+    }
 }
 
 /// What a session wants to know, in a line.
 fn wants(app: &App, read: &Read, s: &FleetSession, key: &Key) -> String {
-    if let Key::Prompt(_, id) = key {
-        let known = app.lists.page.as_ref().and_then(|p| p.titles.get(id));
-        let unread = || format!("{} wants your permission", read.short(&s.info.name));
-        return known.cloned().unwrap_or_else(unread);
+    let known = app.lists.page.as_ref().and_then(|p| p.titles.get(key));
+    if let Some(known) = known {
+        return known.clone();
+    }
+    if let Key::Prompt(..) = key {
+        return format!("{} wants your permission", read.short(&s.info.name));
     }
     let dialog = matches!(key, Key::Dialog(..));
     if !dialog && super::super::allow::at_a_prompt(&s.info) {
-        return match super::super::allow::at_a_plan(&s.info) {
-            true => format!("{} has a plan for you to approve", read.short(&s.info.name)),
-            false => format!("{} wants your permission", read.short(&s.info.name)),
+        let name = read.short(&s.info.name);
+        let plan = super::super::allow::at_a_plan(&s.info);
+        return match super::need::wants(&s.info).map(|(what, _)| what) {
+            Some(what) if !plan => format!("{name} {what}"),
+            None if !plan => format!("{name} wants your permission"),
+            _ => format!("{name} has a plan for you to approve"),
         };
     }
     let asked = s.info.asked.as_ref().map(|a| match a.more {
         0 => plain(&a.text),
         n => format!("{} (and {n} more)", plain(&a.text)),
     });
-    let flag = s.info.needs_you.as_ref().map(|f| plain(&f.what));
+    // What it asks in its text beside its flag is another thing.
+    let text = matches!(key, Key::Need(_, super::need::Need::Text(_)));
+    let flag = s.info.needs_you.as_ref().filter(|_| !text);
+    let flag = flag.map(|f| plain(&f.what));
     let board = (s.info.board.as_ref()).filter(|b| b.live && b.waiting > 0);
     let board = board.filter(|_| read.whole.waits_at(s) == Some(false));
     let board = board.and_then(|b| b.asks.as_deref()).map(plain);
@@ -502,7 +514,8 @@ pub fn called(key: &Key) -> String {
         Key::Change(n) => format!("C{n}"),
         Key::Prompt(s, id) => format!("prompt:{s}:{id}"),
         Key::Dialog(s, id) => format!("dialog:{s}:{id}"),
-        Key::Session(s) => format!("session:{s}"),
+        // The server doesn't tell one of these from the next.
+        Key::Session(s) | Key::Need(s, _) => format!("session:{s}"),
     }
 }
 
