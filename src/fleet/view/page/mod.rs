@@ -544,6 +544,8 @@ struct Page {
     other: Option<Instant>,
     /// When the last `enter` came.
     entered: Option<Instant>,
+    /// When the last `→` came that opened something, or that one held down.
+    arrow: Option<Instant>,
     /// The requests on it, with their state, when the cursor came among them: none changes its place
     /// meanwhile.
     pinned: RefCell<Option<Vec<(u64, State)>>>,
@@ -644,6 +646,7 @@ impl Page {
             began: None,
             other: None,
             entered: None,
+            arrow: None,
             pinned: RefCell::default(),
             setup: setup::State::default(),
             to_itself: false,

@@ -1,0 +1,141 @@
+//! `→` on the page of an assistant's list, in the built `pooltime view` against the in-process fleet
+//! server: what is folded opens, and only the next press goes into its session.
+
+use std::time::Duration;
+
+use pooltime::fleet::proto::{Asked, SessionInfo, SessionState, SessionStatus};
+use pooltime::fleet::server::auth::Role;
+use pooltime::fleet::server::Settings;
+use serde_json::json;
+
+use super::fleet_list_page::{a_list, the_assistants_machine, the_page, tool, until_it};
+use super::fleet_server::start_in;
+use super::view_ends::View;
+
+const DOWN: &[u8] = b"\x1b[B";
+const RIGHT: &[u8] = b"\x1b[C";
+const ESC: &[u8] = b"\x1b";
+
+/// Longer than a key that is held down takes to repeat.
+async fn a_while() {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+}
+
+/// The cursor goes down to the row with `what`.
+async fn down_to(view: &mut View, what: &str) {
+    for _ in 0..30 {
+        view.read();
+        let all = view.screen.screen().contents();
+        if all.lines().any(|l| l.contains('❯') && l.contains(what)) {
+            return;
+        }
+        view.keys(DOWN);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    panic!("never at {what}:\n{}", view.screen.screen().contents());
+}
+
+/// It goes into `session`, and as no machine here has that, back to the page.
+async fn goes_into(view: &mut View, session: &str) {
+    let said = format!("Opening {session}");
+    until_it(&said, view, |v| {
+        v.read();
+        v.screen.screen().contents().contains(&said)
+    })
+    .await;
+    view.shows("Needs you").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_arrow_opens_first_and_goes_in_second() {
+    let f = start_in(|dir| Settings {
+        fleet_db: Some(dir.join("fleet.db")),
+        stale_after: Duration::from_secs(3600),
+        ..Settings::default()
+    })
+    .await;
+    let m = f.join(Role::Machine, "mini").await;
+    let mut report = the_assistants_machine();
+    let one = |id: &str, name: &str| SessionInfo {
+        session_id: id.into(),
+        name: name.into(),
+        profile: Some("claude".into()),
+        project: "acme/shop".into(),
+        state: SessionState::Working,
+        status: Some(SessionStatus::Busy),
+        started_at: Some(1),
+        ..SessionInfo::default()
+    };
+    report.sessions.extend([
+        SessionInfo {
+            state: SessionState::Blocked,
+            status: Some(SessionStatus::Waiting),
+            waiting_for: Some("input needed".into()),
+            asked: Some(Asked {
+                text: "Which colour?".into(),
+                more: 0,
+            }),
+            ..one("s2", "Shop: banner")
+        },
+        one("s3", "Shop: coupons"),
+    ]);
+    f.report(&m, &report).await;
+    let v = f.join(Role::View, "owner").await;
+    a_list(&f, &v).await;
+    let add = json!({"title": "Coupons add up", "words": "coupons", "own": "seen in the shop"});
+    tool(&f, &m, "list_add", add).await;
+    let on = json!({"request": "R1", "who": ["s3"]});
+    tool(&f, &m, "list_set", on).await;
+    let ask = json!({"text": "Close on Sundays?", "areas": {}, "kind": "product",
+        "options": [{"label": "Yes"}, {"label": "No"}]});
+    tool(&f, &m, "list_ask", ask).await;
+
+    let mut view = the_page(&f, "2 to answer").await;
+    a_while().await;
+    view.keys(ESC);
+    view.shows("→ or enter opens it").await;
+
+    // What a session asks.
+    view.keys(b"\x1b[5~");
+    down_to(&mut view, "Which colour?").await;
+    view.keys(RIGHT);
+    view.shows("→ opens the session banner").await;
+    a_while().await;
+    view.keys(RIGHT);
+    goes_into(&mut view, "Shop: banner").await;
+    view.shows("→ opens its session, pick there").await;
+
+    // A request, with the key held down.
+    down_to(&mut view, "Coupons add up").await;
+    for _ in 0..20 {
+        view.keys(RIGHT);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    view.shows("→ Open its session, coupons").await;
+    a_while().await;
+    view.read();
+    let all = view.screen.screen().contents();
+    assert!(
+        all.contains("Coupons add up") && !all.contains("Opening"),
+        "{all}"
+    );
+    view.keys(RIGHT);
+    goes_into(&mut view, "Shop: coupons").await;
+
+    // A question that leads to no session, with an answer begun in it.
+    a_while().await;
+    view.keys(ESC);
+    a_while().await;
+    view.keys(b"\x1b[5~");
+    down_to(&mut view, "Close on Sundays?").await;
+    view.keys(RIGHT);
+    view.shows("3 ✎ In my own words").await;
+    a_while().await;
+    view.keys(RIGHT);
+    a_while().await;
+    view.keys(b"3only in winter");
+    view.shows("only in winter").await;
+    // In words it moves.
+    view.keys(b"\x1b[D\x1b[D\x1b[CX");
+    view.shows("only in winteXr").await;
+}

@@ -488,14 +488,21 @@ fn bottom(app: &App, page: &Page, width: usize, now: Instant) -> Vec<Line<'stati
     let (long, short) = (page.keys_say(app, false), page.keys_say(app, true));
     // In between, only what stands last is shortened: the first says what `enter` does.
     let mut some = long.clone();
-    some.retain(|w| !w.starts_with("→") || long[0] == *w);
+    some.retain(|w| !w.starts_with("→ opens") || long[0] == *w);
     if let (true, Some(last), Some(brief)) = (some.len() > 1, some.last_mut(), short.last()) {
         last.clone_from(brief);
+    }
+    // Then the one before it too, where `→ or enter` takes more room.
+    let mut less = some.clone();
+    let opens = less.iter().any(|w| w == "→ or enter opens it");
+    if opens && less.len() > 2 && less.len() == short.len() {
+        let i = less.len() - 2;
+        less[i].clone_from(&short[i]);
     }
     let fewer = (1..=short.len())
         .rev()
         .map(|n| (short[..n].to_vec(), esc.1.clone()));
-    let tiers = [(long, esc.0), (some, esc.1.clone())]
+    let tiers = [(long, esc.0), (some, esc.1.clone()), (less, esc.1.clone())]
         .into_iter()
         .chain(fewer);
     for (left, right) in tiers {

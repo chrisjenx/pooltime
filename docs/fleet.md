@@ -3621,7 +3621,7 @@ The server [works out how each request stands](#the-state-of-a-request). With on
 | `1` on what is finished | *fine, close it*: it is closed at once, with its parts. On *fine to go on?* only your step passes, and it goes on. `Enter` on the row takes it back. Words that begin so close nothing: type on within a second, and `1. fix the cart` is text. An `Enter` within 1.5 seconds after the `1` takes nothing back |
 | `2` there | something is missing: write what, and `Enter` tells the assistant |
 | type, then `Enter` | tells the assistant: a wish, an idea, a question. With *Tell the assistant something about this* it is about that request |
-| `→` on an empty field | opens the session of that row |
+| `→` on an empty field | on a closed question or request opens it, as `Enter` does; once that is open, the next `→` goes into its session, if it has one. Held down it only opens. On what you answered or closed there is nothing to open: it goes into the session at once, and takes nothing back |
 | `Ctrl+F` | finds, also in what is done |
 | `Ctrl+X` | opens [the assistant's own page](#the-assistants-own-page): what it may decide, how work gets done, its sessions, pause or turn off |
 | `Ctrl+P` | opens the open question [in your browser](#answering-in-the-browser), to answer it there |
@@ -3655,7 +3655,7 @@ project. You answer it there, and the answer goes straight to that session, not 
 - An answer goes only to the very dialog or prompt you read, once, and into a dialog only if its machine finds the same words there. If the session was
   answered elsewhere first, the row says so and yours is not used.
 - What the page can't show whole, such as an option with a preview, or what the session's machine takes no answer for, says that you
-  can't pick it there: `→` opens the session. What is hidden because it looks like a password or key says so (`•••`).
+  can't pick it there: once the question is open, `→` goes into the session. What is hidden because it looks like a password or key says so (`•••`).
 
 **The chat** has a row of pooltime's on top: the project, how many questions wait for you, and the way back, which a click on the row
 is too, if the session takes the mouse. The session gets a window that is one row lower.

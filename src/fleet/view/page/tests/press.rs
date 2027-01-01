@@ -70,7 +70,7 @@ fn one_closes_what_is_finished_at_once() {
     p.has("✓ Finished: fine to close?  3");
     p.has("3 to close");
     assert!(p.says().starts_with(
-        "1 fine, close it · 2 something is missing · enter opens it · opt+↑↓ next part"
+        "1 fine, close it · 2 something is missing · → or enter opens it · opt+↑↓ next part"
     ));
     let ask = press(p.key(KeyCode::Char('1')));
     // As the list had it, whole.
@@ -417,7 +417,7 @@ fn without_a_press_it_says_why() {
     stands.as_object_mut().unwrap().remove("press");
     let mut p = on_it((140, 60));
     p.come(&at_rev(6, stands));
-    assert!(p.says().starts_with("enter opens it"));
+    assert!(p.says().starts_with("→ or enter opens it"));
     assert_eq!(p.key(KeyCode::Char('1')), Action::None);
     p.has("not yet: the assistant reads first what you said last");
     p.key(KeyCode::Enter);
@@ -430,7 +430,7 @@ fn without_a_press_it_says_why() {
     let mut p = drawn::shown(&l, f, (140, 60));
     p.key(KeyCode::Esc);
     at_spot(&mut p, Spot::Request(20));
-    assert!(p.says().starts_with("enter opens it"));
+    assert!(p.says().starts_with("→ or enter opens it"));
     assert_eq!(p.key(KeyCode::Char('1')), Action::None);
     p.has("closing needs a newer fleet server: say below that it is fine");
     // Nor does it take what is missing as that.
