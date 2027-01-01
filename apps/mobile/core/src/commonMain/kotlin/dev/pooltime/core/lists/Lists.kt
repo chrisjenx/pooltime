@@ -153,7 +153,8 @@ class Lists(
             val with = HashMap(readWith)
             val far = HashMap(setUps)
             val came = HashMap(texts)
-            val lists = parseHeads(from.lists()).mapNotNull { head ->
+            val heads = parseHeads(from.lists())
+            val lists = heads.mapNotNull { head ->
                 val known = was[head.id]
                 val (then, at) = with[head.id] ?: (null to 0L)
                 // Where a request stands also changes with the time.
@@ -181,9 +182,10 @@ class Lists(
                 }
             }
             readWith = with
+            val its = heads.associate { it.id to it.sessions }
             setUps = far
             save(lists.mapNotNull { l -> came[l.id]?.let { l.id to it } }.toMap(), clock())
-            _state.value = ListsState(lists, loaded = true, at = clock(), error = error, old = old)
+            _state.value = ListsState(lists.map { it.copy(sessions = its[it.id]) }, loaded = true, at = clock(), error = error, old = old)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

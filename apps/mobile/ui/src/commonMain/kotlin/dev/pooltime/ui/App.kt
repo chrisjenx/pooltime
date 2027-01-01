@@ -1,5 +1,6 @@
 package dev.pooltime.ui
 
+import dev.pooltime.core.lists.Turns
 import dev.pooltime.ui.screens.AssistantScreen
 import dev.pooltime.core.sessions.counts
 import androidx.compose.foundation.background
@@ -379,10 +380,34 @@ private fun Main() {
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).readsNews(reader)) {
             AppNavDisplay(nav, onBack = ::back, split = split, provider = provider)
             // Without its host a banner's time stands still: it is back, all of it, once the prompt is gone.
-            if (!guard.open) SnackbarHost(cue, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp).testTag(WAITING_CUE).floats()) { Cue(it) }
+            Column(Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp)) {
+                TurnedHost()
+                if (!guard.open) SnackbarHost(cue, Modifier.testTag(WAITING_CUE).floats()) { Cue(it) }
+            }
         }
     }
 }
+
+/**
+ * What became of pausing an assistant or turning it off: over whatever screen there is then, as the
+ * answer takes up to a minute. What didn't go as pressed stays until its owner says so.
+ */
+@Composable
+private fun TurnedHost() {
+    val turns = koinInject<Turns>()
+    val state by turns.state.collectAsStateWithLifecycle()
+    val host = remember { SnackbarHostState() }
+    val said = state.said
+    LaunchedEffect(said) {
+        if (said == null) return@LaunchedEffect
+        host.showSnackbar(said.text, actionLabel = "OK".takeIf { said.trouble }, duration = if (said.trouble) SnackbarDuration.Indefinite else SnackbarDuration.Long)
+        turns.heard(said)
+    }
+    SnackbarHost(host, Modifier.testTag(TURNED).floats())
+}
+
+/** Test tag: what is said of an assistant that was paused, resumed or turned off. */
+const val TURNED = "turned"
 
 /**
  * Something was shared into the app: start a session or a chat with it, or, for files that are not

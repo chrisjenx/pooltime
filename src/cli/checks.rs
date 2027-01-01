@@ -147,10 +147,9 @@ fn look(gh: &Path, what: &What) -> Result<Look, String> {
     let (repo, commit) = match what {
         What::Ref { repo, name } => (repo, name.clone()),
         What::Pull { repo, number } => {
-            let path = format!("repos/{repo}/pulls/{number}");
-            let pr = gh_rest::get(gh, &path, None, gh_rest::pull)?;
+            let pr = gh_rest::state(gh, repo, *number, None)?;
             match pr["state"].as_str() {
-                Some("open" | "draft") => (repo, text(&pr["head"])),
+                Some("open" | "draft") => (repo, gh_rest::head(gh, repo, *number, None)?),
                 state => return Ok(Look::Over(state.unwrap_or("gone").into())),
             }
         }
@@ -308,7 +307,7 @@ mod tests {
 
     fn pull(state: &str) -> String {
         format!(
-            r#"{{"number":7,"html_url":"{PR}","title":"T","state":"{state}","draft":false,"merged_at":null,"head":{{"sha":"c0"}}}}"#
+            r#"{{"number":7,"html_url":"{PR}","title":"T","state":"{state}","draft":false,"pull_request":{{"merged_at":null}}}}"#
         )
     }
 
@@ -349,7 +348,8 @@ case "$*" in
   *check-runs*) n=$(cat n 2>/dev/null || echo 0); echo $((n+1)) > n
     [ $n -lt {most} ] || n={most}; ok runs$n;;
   *status*) printf 'HTTP/2.0 200 OK\r\n\r\n{{"statuses":[]}}';;
-  *) ok pull;;
+  */git/ref/pull/7/head) printf 'HTTP/2.0 200 OK\r\n\r\n{{"object":{{"sha":"c0"}}}}';;
+  *issues/7) ok pull;;
 esac"#,
             d.display(),
             most = looks.len().saturating_sub(1),
