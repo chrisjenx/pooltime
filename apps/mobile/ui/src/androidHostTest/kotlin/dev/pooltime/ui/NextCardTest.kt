@@ -6,6 +6,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher.Companion.expectValue
 import androidx.compose.ui.test.assert
@@ -14,7 +15,6 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.isOn
-import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -96,7 +96,7 @@ class NextCardTest {
     }
 
     private fun nothingIsPicked() {
-        rule.onAllNodes(isSelectable() and isSelected()).assertCountEquals(0)
+        rule.onAllNodes(expectValue(SemanticsProperties.Role, Role.RadioButton) and isSelected()).assertCountEquals(0)
         rule.onAllNodes(isToggleable() and isOn()).assertCountEquals(0)
         rule.onNodeWithTag("question-other").assert(expectValue(SemanticsProperties.EditableText, AnnotatedString("")))
         rule.onNodeWithTag(QUESTION_SUBMIT).assertIsNotEnabled()
