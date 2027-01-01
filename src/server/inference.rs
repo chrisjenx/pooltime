@@ -22,7 +22,7 @@ use std::time::Instant as StdInstant;
 
 use axum::extract::{Request, State};
 use axum::response::Response;
-use http::HeaderValue;
+use http::{HeaderValue, StatusCode};
 use serde_json::Value;
 use time::OffsetDateTime;
 
@@ -31,12 +31,11 @@ use super::fallback::{self, ProviderPool, Served, Verdict};
 use super::router::{read_json, BodyReadAborted};
 use super::AppState;
 use crate::accounts::{AccountId, AccountMeta, AccountStatus, RateLimitSnapshot, TokenUsage};
-use crate::errors::{FailReason, RefreshErrorKind, TransportKind};
+use crate::errors::{FailReason, TransportKind};
 use crate::logging::new_request_id;
 use crate::models::{effective_effort, family_of, Route};
 use crate::providers::anthropic::{
     anthropic_error, network_unavailable_response, refresh_failure_outcome, POOL_ACCOUNT_HEADER,
-    RETRYABLE_TRANSPORT_HEADER,
 };
 use crate::providers::openai::derive_effort_tier;
 use crate::providers::{AttemptCtx, AttemptOutcome, InboundRequest, ProviderId, TokenUsageFuture};
@@ -484,6 +483,26 @@ pub(super) enum Op {
     CountTokens,
 }
 
+/// An answer Claude Code waits for or tries again: a limit, or a failure of the upstream.
+fn worth_waiting_for(r: &Response) -> bool {
+    r.status() == StatusCode::TOO_MANY_REQUESTS || r.status().is_server_error()
+}
+
+/// The answer the client gets when no account served: the last one, except that an account whose
+/// refresh was refused gives way to `passing`, the latest answer before it that is worth waiting
+/// for. Claude Code takes the 401 as its own sign-in having ended and stops, while another
+/// account only waits for its limit. The refusal is still in the log, in the journal's attempts
+/// and in the account's state.
+fn best_answer(
+    last: Option<(FailReason, Response)>,
+    passing: Option<(FailReason, Response)>,
+) -> Option<(FailReason, Response)> {
+    match &last {
+        Some((FailReason::Refresh(_), r)) if !worth_waiting_for(r) => passing.or(last),
+        _ => last,
+    }
+}
+
 /// Serve `req` on one provider, failing over across its accounts.
 pub(super) async fn serve_provider(
     app: &Arc<AppState>,
@@ -531,7 +550,10 @@ pub(super) async fn serve_provider(
         };
     }
     let mut tried: HashSet<AccountId> = HashSet::new();
+    // The last account's answer, and the latest before it that is worth waiting for (a limit, a
+    // 5xx): a refused refresh never hides that one (see `best_answer`).
     let mut last: Option<(FailReason, Response)> = None;
+    let mut passing: Option<(FailReason, Response)> = None;
     let mut total_accounts;
 
     loop {
@@ -673,7 +695,11 @@ pub(super) async fn serve_provider(
                 }
                 tried.insert(acct_id);
                 let api_host_down = matches!(reason, FailReason::Network(_));
-                last = Some((reason, fallback_response));
+                if let Some(before) = last.replace((reason, fallback_response)) {
+                    if worth_waiting_for(&before.1) {
+                        passing = Some(before);
+                    }
+                }
                 if api_host_down {
                     // Every other account of this provider sends to the same API host.
                     break;
@@ -682,6 +708,7 @@ pub(super) async fn serve_provider(
         }
     }
 
+    let last = best_answer(last, passing);
     tracing::warn!(
         request_id = rid,
         provider = %pid,
@@ -690,18 +717,11 @@ pub(super) async fn serve_provider(
         "no account left to serve the request"
     );
     match last {
-        Some((reason, mut resp)) => {
-            // A refresh that failed on the network is a transport failure too (bro).
-            if matches!(reason, FailReason::Refresh(RefreshErrorKind::Network(_))) {
-                resp.headers_mut()
-                    .insert(RETRYABLE_TRANSPORT_HEADER, HeaderValue::from_static("1"));
-            }
-            Served {
-                response: resp,
-                verdict: Verdict::Failed(reason),
-                provider: pid,
-            }
-        }
+        Some((reason, response)) => Served {
+            response,
+            verdict: Verdict::Failed(reason),
+            provider: pid,
+        },
         None => Served {
             response: anthropic_error(
                 503,

@@ -51,7 +51,7 @@ impl Served {
     /// Whether retrying the whole request on the other provider is sensible (bro rule): the
     /// response status is 429/500/503/529 (whole-pool exhaustion, overload, or no account) or it
     /// is flagged `x-pool-retryable-transport: 1`. Never for an upstream per-request refusal
-    /// (`x-pool-upstream-rejected`). The verdict is for logging only.
+    /// (`x-pool-upstream-rejected`).
     pub fn cross_provider_retryable(&self) -> bool {
         let h = self.response.headers();
         if h.contains_key(UPSTREAM_REJECTED_HEADER) {
@@ -80,7 +80,9 @@ fn discard(s: Served) {
 
 /// Serve on `first`; if that fails in a cross-provider-retryable way, retry once on the other
 /// provider. When both fail the **first** response is returned (and both reasons are logged);
-/// the response that is not returned is discarded.
+/// the response that is not returned is discarded. A refused token refresh of the second counts as
+/// failed too: its 401 would make Claude Code ask for a sign-in, while the first answer is one it
+/// waits for or tries again.
 pub async fn serve_with_cross_provider_fallback<F, Fut>(
     first: ProviderId,
     request_id: &str,
@@ -103,7 +105,8 @@ where
         "cross-provider fallback"
     );
     let retry = serve(second).await;
-    if retry.cross_provider_retryable() {
+    let refused = matches!(retry.verdict, Verdict::Failed(FailReason::Refresh(_)));
+    if retry.cross_provider_retryable() || refused {
         tracing::warn!(
             request_id,
             first_provider = %first,

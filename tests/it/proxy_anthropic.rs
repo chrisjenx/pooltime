@@ -2291,6 +2291,35 @@ mod inference {
     }
 
     #[tokio::test]
+    async fn refused_refresh_of_the_other_provider_never_hides_the_first_answer() {
+        // Claude is at its limit; the Codex account a mapped request hops to has lost its
+        // sign-in.
+        let fake = FakeAnthropic::start().await;
+        fake.script(MESSAGES, vec![quota_429()]);
+        let pool = Pool::new();
+        pool.add_account("codex1", ProviderId::OpenAi, 100, "tok-codex");
+        let codex = FakeProvider::new(ProviderId::OpenAi, |_, _| {
+            pooltime::providers::anthropic::refresh_failure_outcome(RefreshErrorKind::InvalidGrant)
+        });
+        let booted = pool
+            .boot(Boot {
+                models: Some(mapped_models()),
+                ..Boot::default()
+                    .provider(anthropic(&pool, &fake))
+                    .provider(codex.clone())
+            })
+            .await;
+        let resp = post(booted.addr, &simple_body()).await;
+        assert_eq!(codex.calls().len(), 1);
+        assert_eq!(resp.status, 429, "{}", resp.text());
+        assert_eq!(resp.header("retry-after"), Some("120"));
+        assert_eq!(resp.header("x-pool-account"), Some("work"));
+        let (reason, chain) = reasons(booted.addr, &resp).await;
+        assert_eq!(reason, "quota");
+        assert_eq!(chain, ["quota", "refresh:invalid_grant"]);
+    }
+
+    #[tokio::test]
     async fn token_host_dns_failure_keeps_a_still_valid_token() {
         // Inside the refresh skew (expires in 60 s, skew 5 min) but not expired.
         let fake = FakeAnthropic::start().await;
