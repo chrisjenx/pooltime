@@ -231,6 +231,9 @@ class PushRegistrar(
         _status.value = PushStatus.Off
     }
 
+    /** Whether the server has this device to push to. */
+    fun isRegistered(): Boolean = registered() != null
+
     private data class Watched(val server: String?, val on: Boolean, val notify: NotificationPrefs, val token: String?)
 
     private fun registered(): Pair<String, String>? =

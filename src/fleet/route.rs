@@ -990,5 +990,31 @@ pub fn transport(e: &anyhow::Error) -> impl Iterator<Item = &reqwest::Error> {
     })
 }
 
+/// What `e` of a request or a stream ([`crate::fleet::tunnel::client::Dialer`]) to the fleet
+/// server means to whoever made it: what the server said, or in plain words why there is no answer.
+pub fn in_words(e: &anyhow::Error) -> String {
+    if let Some(r) = crate::fleet::retry::refused(e) {
+        return r.message.clone();
+    }
+    let text = format!("{e:#}");
+    let any = |is: fn(&reqwest::Error) -> bool| transport(e).any(is);
+    let dialed = |step: &str| e.chain().any(|c| c.to_string() == step);
+    let sent = any(|_| true);
+    if (sent || dialed("TLS handshake")) && text.contains("certificate") {
+        "the fleet server's certificate isn't one that this machine trusts".into()
+    } else if any(|e| e.is_connect() || e.is_builder())
+        || dialed("connect to the fleet server")
+        || dialed("connecting to the fleet server timed out")
+    {
+        "the fleet server can't be reached".into()
+    } else if any(reqwest::Error::is_timeout) || dialed("TLS handshake timed out") {
+        "the fleet server didn't answer in time".into()
+    } else if sent || dialed("TLS handshake") {
+        "the connection to the fleet server broke off".into()
+    } else {
+        text
+    }
+}
+
 #[cfg(test)]
 mod tests;
