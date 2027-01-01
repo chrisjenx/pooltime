@@ -76,6 +76,11 @@ fn ready(page: Value) -> Value {
     list(json!({"state": "ready", "started_at": NOW - 5 * MINUTE, "page": page}))
 }
 
+/// The list of an assistant whose page waits.
+pub(in crate::fleet::view) fn open_list() -> Value {
+    ready(page())
+}
+
 fn open(size: (u16, u16)) -> Page_ {
     Page_::open(&ready(page()), size)
 }
@@ -425,7 +430,7 @@ fn a_stage_says_what_its_name_may_not() {
 #[test]
 fn the_first_page_comes_while_they_look_on() {
     let mut p = Page_::open(&list(json!({"state": "reading"})), (80, 24));
-    p.has("It reads the project, and changes nothing.");
+    p.has("It reads the repository, and changes nothing.");
     next(&mut p, json!({"state": "ready", "page": page()}));
     p.has("1. Approve and start");
     p.hasnt("read it again");

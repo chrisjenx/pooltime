@@ -295,11 +295,12 @@ fn group(a: &App, name: &str) -> String {
         a.mode,
         &Default::default(),
         &Default::default(),
+        |_| false,
     ) {
         match e {
             Entry::Header(h) => title = h.title,
             Entry::Session(i) if a.snap.sessions[i].info.session_id == id => return title,
-            Entry::Session(_) => {}
+            Entry::Session(_) | Entry::SetUp => {}
         }
     }
     panic!("{name} is not listed");

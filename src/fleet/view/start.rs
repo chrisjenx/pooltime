@@ -1,0 +1,884 @@
+//! The way to an assistant (#658): its row on top of the session list, and the screens that a first-time
+//! user goes through before it reads: what it is and where it runs, another repository or machine, and
+//! whether to stop it. What is missing for it is looked up before anything is pressed, and said there.
+//!
+//! Nothing starts, is trusted, made or dropped but by an `enter` on a choice that says so, and none counts
+//! right after the screen changed.
+
+mod draw;
+mod io;
+#[cfg(test)]
+mod tests;
+
+use std::cell::Cell;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+use serde_json::{json, Value};
+
+use super::app::{edit_op, within, Action, App};
+use super::input::Input;
+use super::model::{created, plain};
+use super::page::Head;
+use crate::fleet::list::Running;
+use crate::fleet::proto::{server_capability, valid_github_project, FleetSession};
+
+pub(super) use draw::{layout, paint, row, Layout};
+pub(super) use io::{ask, here, Came, Do, Here};
+
+/// An `enter` this soon after the screen changed was meant for what was there before.
+const TOO_SOON: Duration = Duration::from_millis(1500);
+/// How often it is looked again whether a machine is there by now.
+const AGAIN: Duration = Duration::from_secs(5);
+/// How long a start whose answer was lost may still show up in the lists.
+const LOST_FOR: Duration = Duration::from_secs(6 * 60);
+const SAID_FOR: Duration = Duration::from_secs(4);
+
+/// Something that is missing, in the fleet server's words.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Missing {
+    what: String,
+    stops: bool,
+    says: String,
+    todo: Option<String>,
+}
+
+/// What a start would do, as the fleet server looked it up.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Checked {
+    profile: Option<String>,
+    machine: Option<String>,
+    says: String,
+    missing: Vec<Missing>,
+    /// What a start does first on the machine: it goes with the yes just as it came.
+    prepare: Option<Value>,
+    machines: Vec<(String, String)>,
+    /// How much is open on the list of an assistant that was turned off.
+    before: Option<u64>,
+}
+
+impl Checked {
+    fn of(v: &Value) -> Checked {
+        let text = |v: &Value| v.as_str().map(plain);
+        let each = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+        let missing = |m: &Value| Missing {
+            what: text(&m["what"]).unwrap_or_default(),
+            // What this version can't tell stops too.
+            stops: m["stops"].as_bool().unwrap_or(true),
+            says: text(&m["says"]).unwrap_or_default(),
+            todo: text(&m["todo"]),
+        };
+        let machine = |m: &Value| Some((text(&m["name"])?, text(&m["says"]).unwrap_or_default()));
+        Checked {
+            profile: text(&v["profile"]),
+            machine: text(&v["machine"]),
+            says: text(&v["says"]).unwrap_or_default(),
+            missing: each("missing").iter().map(missing).collect(),
+            prepare: v.get("prepare").filter(|p| p.is_object()).cloned(),
+            machines: each("machines").iter().filter_map(machine).collect(),
+            before: v["before"]["open"].as_u64(),
+        }
+    }
+
+    fn has(&self, what: &str) -> Option<&Missing> {
+        self.missing.iter().find(|m| m.what == what)
+    }
+
+    fn stop(&self) -> Option<&Missing> {
+        self.missing.iter().find(|m| m.stops)
+    }
+
+    /// A machine may come while they look on.
+    fn may_come(&self) -> bool {
+        self.machine.is_none()
+    }
+}
+
+/// What can be chosen on a screen.
+#[derive(Clone, Debug, PartialEq)]
+enum Choice {
+    /// Start; for one that was turned off, whether its list is kept.
+    Begin(Option<bool>),
+    Look,
+    Publish,
+    OtherRepo,
+    OtherMachine,
+    Repo(String),
+    Machine(String),
+    Keep,
+    Stop,
+}
+
+/// A row that can be chosen: what it says, and more in grey.
+#[derive(Clone, Debug, PartialEq)]
+struct Row {
+    choice: Choice,
+    says: String,
+    note: String,
+    /// When they last worked there.
+    at: Option<u64>,
+}
+
+fn row_of(choice: Choice, says: impl Into<String>, note: impl Into<String>) -> Row {
+    let (says, note) = (says.into(), note.into());
+    Row {
+        choice,
+        says,
+        note,
+        at: None,
+    }
+}
+
+/// An assistant that is being set up, which they are asked whether to stop.
+#[derive(Clone, Debug)]
+struct Stopping {
+    list: String,
+    title: String,
+    reads: bool,
+}
+
+#[derive(Debug)]
+enum Show {
+    /// What it is, and where it would run.
+    About(Here),
+    /// Which repository.
+    Repos,
+    Machines,
+    Stop(Stopping),
+}
+
+/// The screen that is open.
+#[derive(Debug)]
+struct Screen {
+    show: Show,
+    at: usize,
+    came_up: Instant,
+    /// What is typed to find a repository.
+    find: Input,
+    /// The machine that they chose.
+    machine: Option<String>,
+    checked: Option<Checked>,
+    /// Why that isn't known, or why it didn't start.
+    trouble: Option<String>,
+    /// That `trouble` is of a start, or of something else they pressed.
+    failed: bool,
+    /// When it was last looked up; none: now.
+    looked: Option<Instant>,
+    /// The number of the look that is on its way.
+    flying: Option<u64>,
+    /// What they pressed that is on its way, and since when.
+    going: Option<Instant>,
+    note: Option<(String, Instant)>,
+    /// Their yes covers something that had no room on the screen.
+    cut: Cell<bool>,
+    /// The screen before this one.
+    back: Option<Box<Screen>>,
+}
+
+/// A start on its way.
+#[derive(Clone, Debug)]
+struct Begun {
+    project: String,
+    machine: String,
+    since: Instant,
+    gets: bool,
+    /// Its answer was lost: the lists say whether it is there.
+    lost: Option<Instant>,
+}
+
+/// The screens, and what is on its way.
+#[derive(Default)]
+pub(super) struct Start {
+    /// The folder that the view was started in.
+    pub here: Here,
+    /// The row isn't wanted on the list.
+    pub hidden: bool,
+    /// `pooltime assistant`: open it once the lists are known.
+    pub open_first: bool,
+    screen: Option<Screen>,
+    begun: Option<Begun>,
+    out: Vec<Do>,
+    next: u64,
+}
+
+impl Screen {
+    fn new(show: Show, now: Instant) -> Screen {
+        Screen {
+            show,
+            at: 0,
+            came_up: now,
+            find: Input::default(),
+            machine: None,
+            checked: None,
+            trouble: None,
+            failed: false,
+            looked: None,
+            flying: None,
+            going: None,
+            note: None,
+            cut: Cell::new(false),
+            back: None,
+        }
+    }
+
+    fn project(&self) -> Option<&str> {
+        match &self.show {
+            Show::About(Here::Repo(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Something else stands there: nothing that was on its way to the one before counts.
+    fn anew(&mut self, now: Instant) {
+        (self.at, self.came_up, self.note) = (0, now, None);
+    }
+
+    fn look_again(&mut self) {
+        (self.looked, self.trouble, self.failed) = (None, None, false);
+    }
+}
+
+/// The name of `owner/repo`.
+fn short(project: &str) -> &str {
+    project.rsplit('/').next().unwrap_or(project)
+}
+
+/// What was typed or pasted, as `owner/repo` on GitHub.
+fn typed_project(text: &str) -> Option<String> {
+    let text = text.trim();
+    let of_link = crate::fleet::claude::prs::parse_remote(text);
+    let p = of_link.unwrap_or_else(|| text.to_ascii_lowercase());
+    valid_github_project(&p).then_some(p)
+}
+
+impl App {
+    pub(super) fn on_start(&self) -> bool {
+        self.start.screen.is_some()
+    }
+
+    /// Nothing of it is open or on its way.
+    pub(super) fn start_settled(&self) -> bool {
+        let s = &self.start;
+        s.screen.is_none() && s.begun.is_none() && s.out.is_empty() && !s.open_first
+    }
+
+    fn can_check(&self) -> bool {
+        let can = |c: &String| c == server_capability::ASSISTANT_CHECK;
+        self.snap.server_capabilities.iter().any(can)
+    }
+
+    /// Whether the list has the row that sets one up.
+    pub(super) fn offers_set_up(&self) -> bool {
+        let shown = !self.start.hidden && self.filter().is_empty();
+        shown && self.can_check() && self.lists_known()
+    }
+
+    /// The list of `project`'s assistant, but for one that was turned off.
+    fn has_one(&self, project: &str) -> Option<&Head> {
+        let of = self.profile.id();
+        let its = |h: &&Head| {
+            h.project.eq_ignore_ascii_case(project)
+                && h.running != Running::Off
+                && of.is_none_or(|p| p == h.profile)
+        };
+        self.heads().iter().find(its)
+    }
+
+    /// The folder's repository, if it has no assistant yet.
+    fn wants_one(&self) -> Option<&Here> {
+        match &self.start.here {
+            Here::None => None,
+            Here::Repo(p) if self.has_one(p).is_some() => None,
+            here => Some(here),
+        }
+    }
+
+    /// `enter` on the row.
+    pub(super) fn open_start(&mut self, now: Instant) {
+        if let Some(b) = &self.start.begun {
+            let show = Show::About(Here::Repo(b.project.clone()));
+            self.show(Screen::new(show, now));
+            return;
+        }
+        let show = match self.wants_one() {
+            Some(here) => Show::About(here.clone()),
+            None => Show::Repos,
+        };
+        self.show(Screen::new(show, now));
+    }
+
+    /// `pooltime assistant`: the page of the folder's assistant, or the way to one.
+    pub(super) fn start_first(&mut self, now: Instant) {
+        let known = self.lists_known() || (self.connected && !self.can_check());
+        if !self.start.open_first || !known || self.on_page() {
+            return;
+        }
+        self.start.open_first = false;
+        let its = match &self.start.here {
+            Here::Repo(p) => self.has_one(p).map(|h| h.id.clone()),
+            _ => None,
+        };
+        match its {
+            Some(id) => self.open_list(id),
+            None => self.open_start(now),
+        }
+    }
+
+    fn show(&mut self, screen: Screen) {
+        (self.peek, self.help) = (false, false);
+        self.start.screen = Some(screen);
+        self.ask_sync();
+    }
+
+    /// `screen` over the one that is open.
+    fn show_over(&mut self, mut screen: Screen) {
+        screen.back = self.start.screen.take().map(Box::new);
+        self.show(screen);
+    }
+
+    /// Back to the screen before, or off.
+    fn close_start(&mut self, now: Instant) {
+        let back = self.start.screen.take().and_then(|s| s.back);
+        self.start.screen = back.map(|b| *b);
+        if let Some(s) = &mut self.start.screen {
+            s.came_up = now;
+        }
+    }
+
+    pub(super) fn hide_set_up(&mut self, now: Instant) {
+        self.start.hidden = true;
+        self.fix_selection();
+        let text = "Hidden. To set up an assistant, run pooltime assistant in its folder.";
+        self.set_status(text, false, now);
+    }
+
+    /// ctrl+x on an assistant that isn't approved: whether it asks.
+    pub(super) fn ask_to_stop(&mut self, s: &FleetSession, now: Instant) -> bool {
+        let id = self.list_of(s).map(|h| h.id.clone());
+        id.is_some_and(|id| self.ask_to_stop_list(&id, now))
+    }
+
+    pub(super) fn ask_to_stop_list(&mut self, list: &str, now: Instant) -> bool {
+        let head = self.heads().iter().find(|h| h.id == list);
+        let Some(h) = head.filter(|h| h.running == Running::SettingUp) else {
+            return false;
+        };
+        let stopping = Stopping {
+            list: h.id.clone(),
+            title: h.title.clone(),
+            reads: h.setup.as_ref().is_none_or(|s| s.is == "reading"),
+        };
+        self.show(Screen::new(Show::Stop(stopping), now));
+        true
+    }
+
+    /// The repositories they worked in, the latest first, then the others that a machine has.
+    fn repos(&self) -> Vec<Row> {
+        let mut all: Vec<(String, Option<u64>)> = Vec::new();
+        let here = match &self.start.here {
+            Here::Repo(p) => Some((p.to_ascii_lowercase(), None)),
+            _ => None,
+        };
+        let sessions = self.snap.sessions.iter();
+        let of_session = sessions.filter(|s| !s.info.project.is_empty()).map(|s| {
+            let active = s.info.activity.as_ref().and_then(|a| a.since);
+            let at = active.max(s.info.finished_at).max(created(&s.info));
+            (s.info.project.to_ascii_lowercase(), at)
+        });
+        let machines = self.snap.machines.iter().flat_map(|m| &m.repos);
+        let of_machine = machines.filter_map(|r| Some((r.project.as_ref()?.to_lowercase(), None)));
+        for (p, at) in of_session.chain(of_machine).chain(here) {
+            if !valid_github_project(&p) {
+                continue;
+            }
+            match all.iter_mut().find(|(is, _)| *is == p) {
+                Some((_, was)) => *was = at.max(*was),
+                None => all.push((p, at)),
+            }
+        }
+        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        // Those that have one come last: there is nothing to set up.
+        all.sort_by_key(|(p, _)| self.has_one(p).is_some());
+        let row = |(p, at): (String, Option<u64>)| {
+            let has = self.has_one(&p).is_some();
+            let note = if has { "has one" } else { "" };
+            Row {
+                at: at.filter(|_| !has),
+                ..row_of(Choice::Repo(p.clone()), p, note)
+            }
+        };
+        all.into_iter().map(row).collect()
+    }
+
+    /// What can be chosen on the screen that is open.
+    fn choices(&self, s: &Screen) -> Vec<Row> {
+        match &s.show {
+            Show::Repos => {
+                let find = s.find.text.trim().to_lowercase();
+                let mut all = self.repos();
+                let typed = typed_project(&find);
+                let find = typed.as_ref().unwrap_or(&find);
+                all.retain(|r| r.says.contains(find));
+                if let Some(p) = typed.filter(|p| !all.iter().any(|r| r.says == *p)) {
+                    all.push(row_of(Choice::Repo(p.clone()), p, "from GitHub"));
+                }
+                all
+            }
+            Show::Machines => {
+                let its = s.back.as_ref().and_then(|b| b.checked.as_ref());
+                let all = its.map(|c| c.machines.clone()).unwrap_or_default();
+                let row = |(name, says): (String, String)| {
+                    row_of(Choice::Machine(name.clone()), name, says)
+                };
+                all.into_iter().map(row).collect()
+            }
+            Show::Stop(what) => {
+                let (keep, stop) = match what.reads {
+                    true => ("Keep reading", "Stop reading"),
+                    false => ("Keep it", "Stop setting it up"),
+                };
+                vec![
+                    row_of(Choice::Keep, keep, ""),
+                    row_of(Choice::Stop, stop, ""),
+                ]
+            }
+            Show::About(_) if s.going.is_some() => Vec::new(),
+            Show::About(here) => self.about_choices(s, here),
+        }
+    }
+
+    fn about_choices(&self, s: &Screen, here: &Here) -> Vec<Row> {
+        let other = || row_of(Choice::OtherRepo, "Another repository…", "");
+        let again = || row_of(Choice::Look, "Look again", "");
+        match here {
+            Here::Repo(_) if !self.can_check() => return vec![again()],
+            Here::Repo(_) => {}
+            Here::None => return vec![other()],
+            Here::Elsewhere { .. } => return vec![other()],
+            Here::Only { login: None, .. } | Here::Only { commits: false, .. } => {
+                return vec![again(), other()]
+            }
+            Here::Only {
+                name,
+                login: Some(login),
+                ..
+            } => {
+                let make = format!("Make a private repository on GitHub: {login}/{name}");
+                let note = "it looks again and goes on";
+                return vec![
+                    row_of(Choice::Publish, make, ""),
+                    row_of(Choice::Look, "I'll add one myself", note),
+                    other(),
+                ];
+            }
+        }
+        if s.trouble.is_some() && !s.failed {
+            return vec![again(), other()];
+        }
+        let Some(c) = &s.checked else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if c.stop().is_some() {
+            out.push(again());
+        } else {
+            if c.has("github").is_some() {
+                out.push(again());
+            }
+            let says = |what: &str| match (c.has("trust"), c.has("github"), s.failed) {
+                (Some(_), Some(_), _) => "Trust the folder, and start without GitHub".to_owned(),
+                (None, Some(_), _) => "Start without GitHub".to_owned(),
+                (Some(_), None, _) => format!("Trust the folder and {what}"),
+                (None, None, true) => "Try again".to_owned(),
+                (None, None, false) => {
+                    let mut c = what.chars();
+                    let first = c.next().into_iter().flat_map(char::to_uppercase);
+                    first.chain(c).collect()
+                }
+            };
+            match c.before {
+                None => out.push(row_of(Choice::Begin(None), says("start reading"), "")),
+                Some(_) => {
+                    let keep = Choice::Begin(Some(true));
+                    out.push(row_of(keep, says("go on with that list"), ""));
+                    let fresh = Choice::Begin(Some(false));
+                    out.push(row_of(fresh, "Start with an empty list", "that one goes"));
+                }
+            }
+        }
+        out.push(other());
+        if c.machines.len() > 1 {
+            out.push(row_of(Choice::OtherMachine, "Another machine…", ""));
+        }
+        out
+    }
+
+    fn start_choose(&mut self, now: Instant) -> Option<()> {
+        let s = self.start.screen.as_ref()?;
+        let row = self.choices(s).into_iter().nth(s.at)?;
+        let soon = within(Some(s.came_up), now, TOO_SOON);
+        let (cut, checked, project) = (s.cut.get(), s.checked.clone(), s.project());
+        let project = project.map(str::to_owned);
+        let counts = match row.choice {
+            Choice::Begin(_) => Some("not started"),
+            Choice::Publish => Some("nothing was made"),
+            Choice::Stop => Some("not stopped"),
+            _ => None,
+        };
+        let has = match &row.choice {
+            Choice::Repo(p) => self.has_one(p).map(|h| h.id.clone()),
+            _ => None,
+        };
+        let s = self.start.screen.as_mut()?;
+        if let Some(not) = counts {
+            let why = match (soon, cut) {
+                (true, _) => "enter again",
+                (_, true) => "it takes a larger window to read all of it",
+                _ => "",
+            };
+            if !why.is_empty() {
+                s.note = Some((format!("{not}: {why}"), now));
+                return None;
+            }
+        }
+        match row.choice {
+            Choice::Look => {
+                s.look_again();
+                s.anew(now);
+            }
+            Choice::OtherRepo => self.show_over(Screen::new(Show::Repos, now)),
+            Choice::OtherMachine => self.show_over(Screen::new(Show::Machines, now)),
+            Choice::Keep => self.close_start(now),
+            Choice::Repo(p) => {
+                let show = Show::About(Here::Repo(p));
+                match has {
+                    Some(id) => {
+                        self.start.screen = None;
+                        self.open_list(id);
+                    }
+                    // `esc` goes back to the repositories.
+                    None => {
+                        s.back = None;
+                        self.show_over(Screen::new(show, now));
+                    }
+                }
+            }
+            Choice::Machine(m) => {
+                self.close_start(now);
+                let s = self.start.screen.as_mut()?;
+                s.machine = Some(m);
+                s.checked = None;
+                s.look_again();
+                s.anew(now);
+            }
+            Choice::Publish => {
+                let Show::About(Here::Only { dir, name, .. }) = &s.show else {
+                    return None;
+                };
+                s.going = Some(now);
+                s.trouble = None;
+                let (dir, name) = (dir.clone(), name.clone());
+                self.start.out.push(Do::Publish { dir, name });
+            }
+            Choice::Stop => {
+                let Show::Stop(what) = &s.show else {
+                    return None;
+                };
+                let list = what.list.clone();
+                s.going = Some(now);
+                s.trouble = None;
+                self.start.out.push(Do::Stop { list });
+            }
+            Choice::Begin(keep) => {
+                let (c, project) = (checked?, project?);
+                let mut body = json!({
+                    "profile": c.profile?, "project": project, "machine": c.machine.clone()?,
+                });
+                if let Some(p) = c.prepare {
+                    body["prepare"] = p;
+                }
+                if let Some(keep) = keep {
+                    body["keep"] = json!(keep);
+                }
+                (s.going, s.trouble, s.failed) = (Some(now), None, false);
+                self.start.begun = Some(Begun {
+                    project: project.clone(),
+                    machine: c.machine?,
+                    since: now,
+                    gets: c.says.contains("first"),
+                    lost: None,
+                });
+                self.start.out.push(Do::Begin { project, body });
+            }
+        }
+        None
+    }
+
+    pub(super) fn start_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let plain = !ctrl && !key.modifiers.contains(KeyModifiers::ALT);
+        if key.code == KeyCode::Char('c') && ctrl {
+            return self.interrupt(now);
+        }
+        let Some(s) = &self.start.screen else {
+            return Action::None;
+        };
+        let n = self.choices(s).len();
+        let finds = matches!(s.show, Show::Repos);
+        let s = self.start.screen.as_mut().expect("it is open");
+        s.note = None;
+        match key.code {
+            KeyCode::Esc if finds && !s.find.is_empty() => {
+                s.find.clear();
+                s.at = 0;
+            }
+            KeyCode::Esc => self.close_start(now),
+            _ if s.going.is_some() => {}
+            KeyCode::Up => s.at = s.at.saturating_sub(1),
+            KeyCode::Down => s.at = (s.at + 1).min(n.saturating_sub(1)),
+            KeyCode::Enter => {
+                self.start_choose(now);
+            }
+            KeyCode::Char(c) if finds && plain => {
+                s.find.insert(c);
+                s.at = 0;
+            }
+            _ if finds => {
+                if let Some(op) = edit_op(key) {
+                    op(&mut s.find);
+                    s.at = 0;
+                }
+            }
+            KeyCode::Char(c) if plain => {
+                let to = c.to_digit(10).and_then(|d| (d as usize).checked_sub(1));
+                s.at = to.filter(|to| *to < n).unwrap_or(s.at);
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    pub(super) fn start_paste(&mut self, text: &str) {
+        if let Some(s) = &mut self.start.screen {
+            if matches!(s.show, Show::Repos) {
+                s.find.paste(text, true);
+                s.at = 0;
+            }
+        }
+    }
+
+    /// A click chooses nothing by itself: it is soon done.
+    pub(super) fn start_mouse(&mut self, kind: MouseEventKind, at: Option<usize>) {
+        let Some(s) = &self.start.screen else {
+            return;
+        };
+        let n = self.choices(s).len();
+        let s = self.start.screen.as_mut().expect("it is open");
+        match kind {
+            MouseEventKind::ScrollDown => s.at = (s.at + 1).min(n.saturating_sub(1)),
+            MouseEventKind::ScrollUp => s.at = s.at.saturating_sub(1),
+            MouseEventKind::Down(MouseButton::Left) => s.at = at.unwrap_or(s.at),
+            _ => {}
+        }
+    }
+
+    /// What is to be done now: what they pressed, and looking.
+    pub(super) fn start_wanted(&mut self, now: Instant) -> Option<Do> {
+        self.start_first(now);
+        self.start_lost(now);
+        if !self.start.out.is_empty() {
+            return Some(self.start.out.remove(0));
+        }
+        let (can, profile) = (self.can_check(), self.profile.id().map(str::to_owned));
+        let n = self.start.next;
+        let s = self.start.screen.as_mut()?;
+        if s.flying.is_some() || s.going.is_some() {
+            return None;
+        }
+        let want = match &s.show {
+            Show::About(Here::Repo(p)) if can => {
+                let comes = s.checked.as_ref().is_some_and(Checked::may_come);
+                if s.looked.is_some() && !(comes && !within(s.looked, now, AGAIN)) {
+                    return None;
+                }
+                Do::Check {
+                    n,
+                    project: p.clone(),
+                    profile,
+                    machine: s.machine.clone(),
+                }
+            }
+            Show::About(here) if s.looked.is_none() => Do::Look {
+                n,
+                dir: here.dir()?,
+            },
+            _ => return None,
+        };
+        (s.looked, s.flying) = (Some(now), Some(n));
+        self.start.next += 1;
+        Some(want)
+    }
+
+    /// A start whose answer was lost: the lists say whether it is there.
+    fn start_lost(&mut self, now: Instant) {
+        let Some(b) = self.start.begun.clone().filter(|b| b.lost.is_some()) else {
+            return;
+        };
+        if let Some(id) = self.has_one(&b.project).map(|h| h.id.clone()) {
+            return self.start_is(&b, id, now);
+        }
+        if !within(b.lost, now, LOST_FOR) {
+            let why = "the fleet server didn't say whether it did. Look again in a while";
+            self.start_failed_to(&b.project, why.into(), now);
+        }
+    }
+
+    /// Whether the lists are to be asked for often: something on the way changes them.
+    pub(super) fn start_watches(&self) -> bool {
+        self.start.begun.is_some()
+    }
+
+    /// It was started, as list `id`.
+    fn start_is(&mut self, b: &Begun, id: String, now: Instant) {
+        self.start.begun = None;
+        self.lists_changed();
+        let looks = |s: &Screen| s.going.is_some() && s.project() == Some(&b.project);
+        if self.start.screen.as_ref().is_some_and(looks) {
+            self.start.screen = None;
+            self.open_list(id);
+        } else {
+            let text = format!("The assistant for {} is reading.", short(&b.project));
+            self.set_status(text, false, now);
+        }
+    }
+
+    fn start_failed_to(&mut self, project: &str, why: String, now: Instant) {
+        self.start.begun = None;
+        let why = why.trim_end_matches('.').to_owned();
+        match &mut self.start.screen {
+            Some(s) if s.going.is_some() && s.project() == Some(project) => {
+                s.going = None;
+                // What is missing may have changed: it is looked up before the next try.
+                s.look_again();
+                (s.trouble, s.failed) = (Some(format!("It didn't start: {why}.")), true);
+                s.anew(now);
+            }
+            _ => {
+                let text = format!("The assistant for {} didn't start: {why}", short(project));
+                self.set_status(text, true, now);
+            }
+        }
+    }
+
+    pub(super) fn start_came(&mut self, came: Came, now: Instant) {
+        match came {
+            Came::Begun { project, got } => {
+                let Some(b) = self.start.begun.clone().filter(|b| b.project == project) else {
+                    return;
+                };
+                match got {
+                    Ok(id) => self.start_is(&b, id, now),
+                    Err(Some(why)) => self.start_failed_to(&project, why, now),
+                    Err(None) => {
+                        if let Some(b) = &mut self.start.begun {
+                            b.lost = Some(now);
+                        }
+                        self.lists_changed();
+                    }
+                }
+            }
+            Came::Stopped { list, why } => {
+                let its = |s: &&mut Screen| matches!(&s.show, Show::Stop(w) if w.list == list);
+                let open = self.start.screen.as_mut().filter(its);
+                match (why, open) {
+                    (Some(why), Some(s)) => {
+                        s.going = None;
+                        s.trouble = Some(format!("Not stopped: {why}."));
+                        s.anew(now);
+                    }
+                    (Some(why), None) => self.set_status(format!("Not stopped: {why}"), true, now),
+                    (None, open) => {
+                        if open.is_some() {
+                            self.start.screen = None;
+                        }
+                        self.list_is_gone(&list, now);
+                        self.set_status("Stopped: nothing is left of it.", false, now);
+                    }
+                }
+            }
+            Came::Published { dir, why } => {
+                let its = |s: &&mut Screen| match &s.show {
+                    Show::About(h) => h.dir().as_ref() == Some(&dir),
+                    _ => false,
+                };
+                let Some(s) = self.start.screen.as_mut().filter(its) else {
+                    if let Some(why) = why {
+                        self.set_status(format!("No repository was made: {why}"), true, now);
+                    }
+                    return;
+                };
+                s.going = None;
+                s.look_again();
+                s.trouble = why.map(|w| format!("No repository was made: {w}."));
+                s.failed = s.trouble.is_some();
+                s.anew(now);
+            }
+            Came::Looked { n, got } => {
+                let was = self.start.here.dir();
+                if was.is_some() && was == got.dir() || matches!(got, Here::Repo(_)) {
+                    self.start.here = got.clone();
+                }
+                let Some(s) = self.looked(n) else {
+                    return;
+                };
+                let was = std::mem::replace(&mut s.show, Show::About(got));
+                let same = match (&was, &s.show) {
+                    (Show::About(a), Show::About(b)) => a == b,
+                    _ => false,
+                };
+                if !same {
+                    if s.project().is_some() {
+                        s.look_again();
+                    }
+                    s.anew(now);
+                }
+            }
+            Came::Checked { n, got } => {
+                let Some(s) = self.looked(n) else {
+                    return;
+                };
+                let is = match got {
+                    Ok(v) => Checked::of(&v),
+                    Err(why) => {
+                        // What was known before may not be so any more.
+                        s.checked = None;
+                        s.trouble = Some(format!("{}.", why.trim_end_matches('.')));
+                        s.failed = false;
+                        s.anew(now);
+                        return;
+                    }
+                };
+                if is.machine.is_none() {
+                    // Any other will do.
+                    s.machine = None;
+                }
+                if s.checked.as_ref() != Some(&is) {
+                    s.checked = Some(is);
+                    s.anew(now);
+                }
+            }
+        }
+    }
+
+    /// The screen that look `n` was for, wherever it stands by now.
+    fn looked(&mut self, n: u64) -> Option<&mut Screen> {
+        let mut s = self.start.screen.as_mut()?;
+        loop {
+            if s.flying == Some(n) {
+                s.flying = None;
+                return Some(s);
+            }
+            s = s.back.as_deref_mut()?;
+        }
+    }
+}

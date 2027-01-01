@@ -6,7 +6,8 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::super::super::model::{plain, wrap};
-use super::super::super::ui::{grey, AMBER};
+use super::super::super::news;
+use super::super::super::ui::{grey, AMBER, GREEN};
 use super::super::setup::{said_of, How, Pick, Proposed};
 use super::super::{Fold, Spot};
 use super::decides::{fill, level, AREA, LEVEL};
@@ -21,6 +22,9 @@ const TEXT: usize = 2 + AREA + LEVEL;
 const WIDE: usize = TEXT + 52;
 /// The most columns of the frame around an area's levels.
 const FRAME: usize = 104;
+
+/// From then on it is said that reading takes longer than usual, in milliseconds.
+const LONG: u64 = 10 * 60 * 1000;
 
 /// What has to have been in view before a yes counts: the row it is in, and what it says.
 type Facts = Vec<(usize, String)>;
@@ -527,18 +531,66 @@ impl Builder<'_> {
         self.out
     }
 
+    /// The parts of the page that it reads for, each with what was there when it looked.
+    fn looks(&mut self) {
+        let count = |n: u64, one: &str| match n {
+            1 => format!("1 {one}"),
+            n => format!("{n} {one}s"),
+        };
+        let l = self.read.looked.as_ref();
+        let github = match l {
+            None => ("◦", String::new()),
+            Some(l) if !l.github => ("!", "GitHub can't be read: it goes on without".into()),
+            Some(l) => {
+                let (issues, pulls) = (count(l.issues, "issue"), count(l.pulls, "pull request"));
+                ("✓", format!("{issues} and {pulls} open"))
+            }
+        };
+        let sessions = match l {
+            None => ("◦", String::new()),
+            Some(l) => ("✓", count(l.sessions, "session")),
+        };
+        let how = ("✻", "reading its files".to_owned());
+        for (name, (sign, says)) in [
+            ("How work gets done here", how),
+            ("Issues and pull requests", github),
+            ("Your sessions here", sessions),
+        ] {
+            let style = match sign {
+                "✓" => Style::new().fg(GREEN),
+                "!" => Style::new().fg(AMBER),
+                "◦" => grey(),
+                _ => Style::new(),
+            };
+            let line = Line::from(vec![
+                Span::styled(format!("  {sign} "), style),
+                Span::styled(format!("{name:<27}"), Style::new()),
+                Span::styled(news::cut(&says, self.width.saturating_sub(31)), grey()),
+            ]);
+            self.out.push(Row::plain(line));
+        }
+    }
+
     /// While there is no page to approve.
     pub(in super::super) fn setup_reads(mut self, how: &How) -> Vec<Row> {
         let amber = Style::new().fg(AMBER);
         let said = said_of(self.read).map(plain);
-        let stays = "You can leave: it goes on, and the page is here when you come back.";
+        let stays =
+            "You can leave: it goes on, and its row on top of your session list says when the \
+                     page is ready.";
+        let since = self.read.reads_since.filter(|_| said.is_none());
+        let long = since.is_some_and(|s| self.at.saturating_sub(s) > LONG);
         match how {
             How::Reading(why) => {
                 let text = match said {
                     Some(_) => {
                         "It corrects the page from what you wrote. That takes a few minutes."
                     }
-                    None => "It reads the project, and changes nothing. That takes a few minutes.",
+                    None if long => {
+                        "It reads the repository, and changes nothing. This takes longer than usual: at 15 \
+                         minutes it ends by itself, and you can start it again."
+                    }
+                    None => "It reads the repository, and changes nothing. That takes a few minutes.",
                 };
                 self.text(text, 0, Style::new(), None);
                 if let Some(s) = said {
@@ -546,6 +598,10 @@ impl Builder<'_> {
                 }
                 if let Some(why) = why {
                     self.text(&format!("It waits: {}.", plain(why)), 0, amber, None);
+                }
+                if said_of(self.read).is_none() {
+                    self.gap();
+                    self.looks();
                 }
                 self.gap();
                 self.text(stays, 0, grey(), None);

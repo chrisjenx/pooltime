@@ -4,6 +4,7 @@
 
 pub mod accounts;
 pub mod agent;
+pub mod assistant;
 pub mod client;
 pub mod connect;
 pub mod dialog_hook;
@@ -151,6 +152,9 @@ pub enum Command {
     Agent(agent::AgentCmd),
     /// Fleet view: every machine's Claude Code sessions in one terminal screen.
     View(view::ViewArgs),
+    /// Set up an assistant for this folder's repository, or open its page: you say what you want, it
+    /// runs the sessions.
+    Assistant(assistant::AssistantArgs),
     /// Manage the fleet from a joined admin view: onboard a machine over SSH in one command.
     #[command(subcommand)]
     Fleet(fleet::FleetCmd),
@@ -349,6 +353,7 @@ pub fn run(args: Vec<OsString>) -> anyhow::Result<i32> {
             Command::Server(cmd) => server::run(&paths, cmd).await,
             Command::Agent(cmd) => agent::run(&paths, cmd).await,
             Command::View(args) => view::run(&paths, args).await,
+            Command::Assistant(args) => assistant::run(&paths, args).await,
             Command::Fleet(cmd) => fleet::run(&paths, cmd).await,
             Command::Update(args) => update::run(&paths, args).await,
             Command::Plugin(cmd) => plugin::run(&paths, cmd).await,

@@ -991,6 +991,30 @@ impl Client {
         }
     }
 
+    /// `POST /assistants/check`: what starting an assistant would do, and what is missing for it.
+    pub async fn assistant_check(&self, body: Value) -> anyhow::Result<Value> {
+        let post = reqwest::Method::POST;
+        self.write(post, "/assistants/check", Some(body)).await
+    }
+
+    /// `POST /assistants`: start one. Its machine may have to get the repository first. Never sent twice
+    /// by itself.
+    pub async fn assistant_start(&self, body: Value) -> anyhow::Result<Value> {
+        let wait = crate::fleet::server::routes::CLONE_WAIT + COMMAND_TIMEOUT;
+        let req = self.request(reqwest::Method::POST, "/assistants");
+        let req = req.header("content-type", "application/json");
+        let resp = req.timeout(wait).body(body.to_string()).send().await;
+        Self::decode(resp.context("reach the fleet server")?).await
+    }
+
+    /// Put the assistant of list `id` `to` `on`, `paused` or `off`.
+    pub async fn list_running(&self, id: &str, to: &str) -> anyhow::Result<()> {
+        let path = format!("/lists/{}", crate::cli::client::seg(id));
+        let body = json!({ "running": to });
+        let got = self.write::<Value>(reqwest::Method::POST, &path, Some(body));
+        got.await.map(drop)
+    }
+
     /// Drop request `n` of list `id`.
     pub async fn list_drop(&self, id: &str, n: u64) -> anyhow::Result<u64> {
         let body = json!({ "why": "dropped on the list's page" });

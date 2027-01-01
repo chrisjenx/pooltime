@@ -1319,7 +1319,7 @@ acme/shop
 | `Ctrl+O` | choose where new sessions start: `@remote`, `@local` or a machine (the fleet's default is marked); remembered for the next run ([Where new sessions start](#where-new-sessions-start)) |
 | `p` on an empty prompt | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
 | `Ctrl+G` | move the session to another machine: `@remote`, `@local` or a machine; on a moving session, abort the move ([Moving a session](#moving-a-session)) |
-| `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
+| `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group. An [assistant](#setting-up-an-assistant) that you haven't approved: asks whether to stop it |
 | `Ctrl+R` | rename |
 | `Ctrl+T` | pin or unpin |
 | `Alt+A` | mark the session automated, or yours again |
@@ -3436,10 +3436,34 @@ read keeps them off until that is mended and it is restarted.
 
 ### Setting up an assistant
 
+**In `pooltime view`** the group *Assistants* is on top of your sessions. Its last row, `+ Set up an assistant for shop`, is for
+the repository of the folder you started the view in; elsewhere, or once that has one, it lets you pick another. `Enter` shows what
+an assistant is, the repository and the machine it would run on, and what is missing. `1. Start reading` starts it. Then its row says how
+far it is, and `Enter` on that opens the page once it is ready. Nothing has to be typed. `Ctrl+X` on the `+` row hides it, for all folders.
+
+`pooltime assistant` opens the view right there: on the page of the folder's assistant, or on the way to one (also with the row hidden).
+
+| Missing | What the screen does |
+|---|---|
+| a second Mac that is on, isn't set as `local` and has a pooltime new enough | says which of these it is; it looks again every 5 seconds and goes on by itself |
+| a public https address of the fleet server ([how](remote-access.md)) | doesn't start |
+| `gh` isn't signed in on that Mac, or its account can't see the repository | offers to start without, if the Mac has a clone; the assistant then can't see issues, pull requests or merges |
+| Claude Code there doesn't trust the folder | names the folder. `1. Trust the folder and start reading` trusts just that one, in that profile on that Mac; it stays trusted also if the start fails, and isn't passed on to your other machines |
+| the pooltime plugin there | says so, and adds it in the background once the assistant has started |
+| the repository is only on this Mac | offers to make a private one on GitHub with your `gh` and push the current branch; only when you choose that |
+| it is elsewhere than on GitHub | says that it isn't possible yet |
+
+As long as you haven't approved its page, `Ctrl+X` on its row or while it reads asks whether to stop it: then its session and what it
+read are gone. An `Enter` within 1.5 seconds after a screen came up starts, trusts and stops nothing, and a click only moves the cursor.
+
+`POST /fleet/v1/assistants/check` (`project`, and `profile` and `machine` if you want) is what these screens ask: the `machine` and `profile` it would
+take, what is `missing` in words to show (`stops` says whether it can't start like that), and `prepare`, what a start does first there.
+It changes nothing. Send `prepare` back with the start just as it was shown: the machine refuses if its folder is another by then.
+
 `POST /fleet/v1/assistants` starts a session for a project on GitHub (`owner/repo`, or a folder in it) on a remote Mac: an assistant is told
 its news as sessions are told each other's messages, which works [on macOS](#messages) only. It never starts on your own
 machine, and it needs a fleet server at a public https URL (Claude Code doesn't take a pinned certificate) and a folder that Claude Code trusts
-already, or a fresh clone. When something keeps it from starting, no list stays behind.
+already, a fresh clone, or your yes to trust it (`prepare`). When something keeps it from starting, no list stays behind.
 
 **Until you say yes it only reads**, and two things hold it to that, each by itself:
 

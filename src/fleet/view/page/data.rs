@@ -13,8 +13,9 @@ use super::super::model::{needs_owner, plain, row_age, summary};
 use super::{Key, Row};
 use crate::fleet::list::closing::Closing;
 use crate::fleet::list::levels::{Area, Decision, Level};
+use crate::fleet::list::setup::Looked;
 use crate::fleet::list::work::number;
-use crate::fleet::list::{About, Group, Request, Source, Whole};
+use crate::fleet::list::{About, Group, Request, Running, Source, Whole};
 use crate::fleet::proto::{FleetSession, SessionState};
 
 /// A list, without what is on it.
@@ -24,6 +25,29 @@ pub struct Head {
     pub profile: String,
     pub rev: u64,
     pub assistant: Option<String>,
+    /// `owner/repo`, with a folder in it where the list is for that.
+    pub project: String,
+    pub title: String,
+    pub running: Running,
+    /// How far its set-up is, for one that was set up.
+    pub setup: Option<Short>,
+}
+
+impl Head {
+    /// Its page waits for their yes.
+    pub fn is_ready(&self) -> bool {
+        let ready = self.setup.as_ref().is_some_and(|s| s.is == "ready");
+        ready && self.running == Running::SettingUp
+    }
+}
+
+/// A set-up in short.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Short {
+    /// As the server says it: `reading`, `ready`, `failed` or `approved`.
+    pub is: String,
+    pub started_at: Option<u64>,
+    pub why: Option<String>,
 }
 
 /// A list as it was read.
@@ -46,6 +70,9 @@ pub struct Read {
     pub notes: BTreeMap<Area, String>,
     /// How far its set-up is, for one that was set up.
     pub setup: Option<super::setup::How>,
+    /// Since when it reads, and what it looked at so far.
+    pub reads_since: Option<u64>,
+    pub looked: Option<Looked>,
 }
 
 /// A level as the server offers it.
@@ -58,12 +85,23 @@ pub struct Offered {
 
 /// The answer of `GET /lists`. One that this version can't read hides no other.
 pub fn heads(v: &Value) -> Vec<Head> {
+    let short = |v: &Value| {
+        Some(Short {
+            is: v["state"].as_str()?.into(),
+            started_at: v["started_at"].as_u64(),
+            why: v["why"].as_str().map(plain),
+        })
+    };
     let one = |v: &Value| {
         Some(Head {
             id: v["id"].as_str()?.into(),
             profile: v["profile"].as_str()?.into(),
             rev: v["rev"].as_u64()?,
             assistant: v["about"]["assistant"].as_str().map(str::to_owned),
+            project: v["project"].as_str().unwrap_or_default().into(),
+            title: plain(v["about"]["title"].as_str().unwrap_or_default()),
+            running: Running::deserialize(&v["about"]["running"]).unwrap_or_default(),
+            setup: short(&v["setup"]),
         })
     };
     let all = v["lists"].as_array();
@@ -122,6 +160,8 @@ impl Read {
             offered: offered(&v["areas"]).ok_or_else(newer)?,
             notes: notes(&v["areas"]),
             setup: super::setup::How::of(&v["setup"]),
+            reads_since: v["setup"]["started_at"].as_u64(),
+            looked: Looked::deserialize(&v["setup"]["looked"]).ok(),
         })
     }
 

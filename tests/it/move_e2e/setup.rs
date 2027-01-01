@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{json, Value};
 
 use super::gate;
-use super::rig::{answer, read, tool_call, write, Rig, Setup, PROFILE, SESSION_WAIT};
+use super::rig::{answer, git, read, tool_call, write, Rig, Setup, PROFILE, SESSION_WAIT};
 use crate::support::fake_anthropic::Recorded;
 use crate::view_ends::View;
 
@@ -166,18 +166,61 @@ fn only_reads(rig: &Rig, step: &str) {
     assert!(fleet.iter().all(|t| its.contains(t)), "{step}: {fleet:?}");
 }
 
-/// Its owner opens the page in a view of 80x24, has something corrected, lets it release by itself and
-/// approves.
-async fn in_the_view(rig: &Rig) {
+/// A view of 80x24, begun in the folder of a clone of the shop.
+fn the_view(rig: &Rig) -> View {
     let home = tempfile::tempdir().unwrap();
     let config = json!({"server": rig.view.base, "token": rig.view.token, "name": "laptop",
         "cert": rig.laptop.cfg.cert});
     let lines = config.as_object().unwrap().iter();
     let lines: Vec<String> = lines.map(|(k, v)| format!("{k} = {v}\n")).collect();
     write(&home.path().join("fleet/view.toml"), &lines.concat());
+    let shop = home.path().join("git/shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    git(&shop, &["init", "-q"]);
+    let origin = "https://github.com/acme/shop.git";
+    git(&shop, &["remote", "add", "origin", origin]);
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
-    cmd.env("NO_PROXY", "127.0.0.1,localhost");
-    let mut v = View::start_sized(cmd, home, "", (80, 24));
+    cmd.env("NO_PROXY", "127.0.0.1,localhost")
+        .current_dir(&shop);
+    View::start_sized(cmd, home, "", (80, 24))
+}
+
+/// Its owner goes from the session list to an assistant that reads, without typing anything: its machine
+/// doesn't trust the folder yet, and GitHub isn't signed in there.
+async fn from_the_list(rig: &Rig) {
+    let mut v = the_view(rig);
+    v.shows("+ Set up an assistant for shop").await;
+    seen(&mut v, "list");
+    v.keys(b"\r");
+    // The mini reports its checkout a moment after it is up: this goes on by itself then.
+    v.shows("2. Trust the folder, and start without GitHub")
+        .await;
+    seen(&mut v, "start");
+    v.shows("GitHub isn't signed in on mini-1").await;
+    assert!(!trusts(rig), "it is trusted before they said so");
+    // Nothing that is pressed right after it came up counts.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    v.keys(b"\x1b[B\r");
+    v.shows("It reads the repository, and changes nothing.")
+        .await;
+    v.shows("reading for").await;
+    seen(&mut v, "reading");
+    assert!(trusts(rig));
+    v.keys(b"\x1b");
+    v.shows("+ Set up another assistant").await;
+}
+
+/// Whether the mini's Claude Code trusts the shop's folder.
+fn trusts(rig: &Rig) -> bool {
+    let v: Value = serde_json::from_str(&read(&rig.mini.config.join(".claude.json"))).unwrap();
+    let repo = rig.mini.repo().canonicalize().unwrap();
+    v["projects"][repo.to_str().unwrap()]["hasTrustDialogAccepted"] == true
+}
+
+/// Its owner opens the page in a view of 80x24, has something corrected, lets it release by itself and
+/// approves.
+async fn in_the_view(rig: &Rig) {
+    let mut v = the_view(rig);
     let wait = std::time::Duration::from_secs(2);
     v.shows("Assistant for shop").await;
     seen(&mut v, "list");
@@ -250,23 +293,27 @@ async fn e2e_an_assistant_works_only_between_its_owners_yes_and_their_pause() {
     write(&dir.parent().unwrap().join("other.pem"), KEY);
     let made = |step: &str| ["ran", "wrote"].map(|k| dir.join(format!("{step}.{k}")).exists());
 
-    let body = json!({"profile": &PROFILE[1..], "project": "acme/shop"});
-    let started = rig
-        .wait("the assistant to start", SESSION_WAIT, async |r| {
-            let (code, v) = ask(r, "POST", "/assistants", body.clone()).await;
-            // The mini reports its checkout a moment after it is up.
-            match code {
-                200 => Some(v),
-                _ => {
-                    eprintln!("not started yet: {code} {v}");
-                    None
-                }
-            }
-        })
-        .await;
-    let text = |k: &str| started[k].as_str().unwrap().to_owned();
-    let (list, sid) = (format!("/lists/{}", text("id")), text("session"));
-    assert_eq!(started["machine"], "mini-1");
+    // Nobody is signed in to GitHub there, whoever runs this.
+    std::env::set_var("GH_CONFIG_DIR", dir.join("gh"));
+    std::env::remove_var("GH_TOKEN");
+    std::env::remove_var("GITHUB_TOKEN");
+    let file = rig.mini.config.join(".claude.json");
+    let mut v: Value = serde_json::from_str(&read(&file)).unwrap();
+    v["projects"] = json!({});
+    write(&file, &v.to_string());
+    // Else the start would get the plugin from GitHub.
+    let plugins = json!({"version": 2, "plugins": {"pooltime@pooltime": [{"scope": "user"}]}});
+    write(
+        &rig.mini.config.join("plugins/installed_plugins.json"),
+        &plugins.to_string(),
+    );
+    from_the_list(&rig).await;
+    let (_, all) = ask(&rig, "GET", "/lists", json!({})).await;
+    let started = &all["lists"][0];
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    let list = format!("/lists/{}", text(&started["id"]));
+    let sid = text(&started["about"]["assistant"]);
+    assert_eq!(started["profile"], PROFILE[1..]);
     let set_up = async |r: &Rig, is: &str| {
         let (_, v) = ask(r, "GET", &list, json!({})).await;
         (v["setup"]["state"] == is).then_some(v)

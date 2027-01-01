@@ -438,7 +438,11 @@ impl Page {
         let all = |t: &[&str]| t.iter().map(|t| (*t).to_owned()).collect();
         let Some(ready) = self.ready() else {
             return match self.setting_up() {
-                Some(How::Failed(_)) => all(&["enter to start it again · esc to go back"]),
+                Some(How::Failed(_)) => all(&[
+                    "enter to start it again · ctrl+x to drop it · esc to go back",
+                    "enter to start it again · esc to go back",
+                ]),
+                Some(How::Reading(_)) => all(&["esc to go back · ctrl+x to stop reading"]),
                 _ => all(&["esc to go back"]),
             };
         };
@@ -671,6 +675,11 @@ impl App {
             return Action::None;
         }
         if !ready {
+            if key.code == KeyCode::Char('x') && ctrl {
+                let list = p.list.clone();
+                self.ask_to_stop_list(&list, now);
+                return Action::None;
+            }
             let failed = matches!(p.setting_up(), Some(How::Failed(_)));
             return match &p.read {
                 Some(r) if failed && key.code == KeyCode::Enter => {
@@ -804,7 +813,7 @@ pub(super) fn layout(
     if rows.len() < room {
         all.push(blank());
     }
-    all.push(Row::plain(head(read, how, inner)));
+    all.push(Row::plain(head(app, read, how, inner, at)));
     let trouble = match app.connected {
         true => page.trouble.as_deref(),
         false => Some("The fleet server doesn't answer."),
@@ -864,12 +873,19 @@ fn amber() -> Style {
     Style::new().fg(AMBER)
 }
 
-fn head(read: &Read, how: &How, width: usize) -> Line<'static> {
+fn head(app: &App, read: &Read, how: &How, width: usize, at: u64) -> Line<'static> {
     let title = read.title();
     let title = match title.to_lowercase().contains("assistant") {
         true => title,
         false => format!("Assistant for {title}"),
     };
+    if let (How::Reading(None), Some(since)) = (how, read.reads_since) {
+        let on = super::data::assistant(app, read).map(|s| format!("{} · ", s.machine));
+        let age = super::super::model::age(at, Some(since));
+        let says = format!("{}reading for {age}", on.unwrap_or_default());
+        let title = vec![Span::styled(title, super::rows::bold())];
+        return ends(title, vec![Span::styled(says, grey())], width);
+    }
     let says = match how {
         How::Newer | How::Failed(_) => "",
         _ if width < 54 => "not approved yet",

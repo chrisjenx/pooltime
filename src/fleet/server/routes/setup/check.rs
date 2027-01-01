@@ -145,7 +145,7 @@ fn from(found: &SetupFound, m: &str, has: bool) -> Vec<Missing> {
             "address",
             "pooltime's server has no public https address. An assistant is a Claude Code session, and \
              Claude Code calls the server only at such an address.",
-            "How to give it one: docs/remote-access.md",
+            "How to give it one: https://github.com/chrisjenx/pooltime/blob/main/docs/remote-access.md",
         ));
     }
     let github = match found.github {

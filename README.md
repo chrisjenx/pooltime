@@ -100,6 +100,7 @@ pooltime unlock                       # one-time code to unlock an open dashboar
 pooltime doctor                       # what is wrong and how to fix it
 pooltime logs --request <id>          # why did this request fail
 pooltime view                         # the fleet's sessions (after `pooltime view join`)
+pooltime assistant                    # an assistant for this folder's repository: you say what you want, it runs the sessions
 pooltime plugin list                  # plugins and their state
 pooltime update                       # latest release, service moved onto it without a dropped request
 ```

@@ -9,8 +9,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventK
 use super::input::Input;
 use super::model::{
     command_suggestions, entries, file_suggestions, mention_suggestions, move_landed, move_phase,
-    move_under_way, pick_repo, session_repo, step_words, word_at, Entry, Filter, GroupKey, Head,
-    MovePhase, NewSession, ProfileFilter, RowId, Suggestion, Targets, ViewMode,
+    move_under_way, pick_repo, session_repo, step_words, word_at, Entry, Filter, Group, GroupKey,
+    Head, MovePhase, NewSession, ProfileFilter, RowId, Suggestion, Targets, ViewMode,
 };
 use super::relay::End;
 use crate::fleet::proto::{
@@ -202,6 +202,8 @@ pub enum Pointer {
     Ask(super::allow::Choice),
     /// A row of an assistant's list.
     Page(super::page::Spot),
+    /// A choice on the way to an assistant's start, from 0.
+    Start(usize),
     Nothing,
 }
 
@@ -534,6 +536,8 @@ pub struct App {
     pub(super) pending: Pending,
     /// The assistants' lists, and the page of the one that is open ([`super::page`]).
     pub(super) lists: super::page::Lists,
+    /// The way to an assistant's start ([`super::start`]).
+    pub(super) start: super::start::Start,
     /// The flags the owner dismissed, until the fleet lists them no more ([`super::flags`]).
     pub(super) dismissals: Vec<super::flags::Dismissal>,
     /// The dismissals the server has not answered, or refused.
@@ -643,6 +647,7 @@ impl App {
             selected_job: None,
             pending: Pending::default(),
             lists: Default::default(),
+            start: Default::default(),
             dismissals: Vec::new(),
             dismissing: Vec::new(),
             agent_machine,
@@ -697,6 +702,7 @@ impl App {
             && self.pending.settled(now)
             && self.flags_settled(now)
             && self.page_settled()
+            && self.start_settled()
     }
 
     /// What [`Self::restore`] takes.
@@ -902,14 +908,35 @@ impl App {
     }
 
     pub fn entries(&self) -> Vec<Entry> {
+        self.entries_with(&self.collapsed)
+    }
+
+    fn entries_with(&self, collapsed: &HashSet<GroupKey>) -> Vec<Entry> {
         let hidden: HashSet<String> = self.pending.removed.keys().cloned().collect();
-        entries(
-            &self.snap,
-            &self.filter(),
-            self.mode,
-            &self.collapsed,
-            &hidden,
-        )
+        let assists = |s: &FleetSession| self.list_of(s).is_some();
+        let (filter, mode) = (self.filter(), self.mode);
+        let mut all = entries(&self.snap, &filter, mode, collapsed, &hidden, assists);
+        if !self.offers_set_up() {
+            return all;
+        }
+        let key = GroupKey::State(Group::Assistants);
+        let its = |e: &Entry| matches!(e, Entry::Header(h) if h.key == key);
+        if !all.first().is_some_and(its) {
+            let head = Head {
+                collapsed: collapsed.contains(&key),
+                title: Group::Assistants.title().into(),
+                key,
+                count: 0,
+                inside: String::new(),
+                removable: false,
+            };
+            all.insert(0, Entry::Header(head));
+        }
+        if matches!(&all[0], Entry::Header(h) if !h.collapsed) {
+            let rest = all[1..].iter().position(|e| matches!(e, Entry::Header(_)));
+            all.insert(rest.map_or(all.len(), |i| i + 1), Entry::SetUp);
+        }
+        all
     }
 
     /// Every list row the cursor can rest on (headers too), with the section it belongs to.
@@ -927,6 +954,7 @@ impl App {
                     RowId::session(&self.snap.sessions[i].info.session_id),
                     section.clone()?,
                 )),
+                Entry::SetUp => Some((RowId::SetUp, section.clone()?)),
             })
             .collect()
     }
@@ -936,7 +964,7 @@ impl App {
             .into_iter()
             .filter_map(|(id, _)| match id {
                 RowId::Session(id) => Some(id),
-                RowId::Header(_) => None,
+                RowId::Header(_) | RowId::SetUp => None,
             })
             .collect()
     }
@@ -1072,7 +1100,7 @@ impl App {
             }
         }
         let found = self.cursor_pos(&items);
-        let was_session = self.selected.as_ref().is_some_and(|id| !id.is_header());
+        let was_session = self.selected.as_ref().is_some_and(RowId::is_session);
         let before = self.selected.clone();
         let idx = match (found, self.selected.is_some()) {
             (Some(i), _) => Some(i),
@@ -1080,7 +1108,7 @@ impl App {
             (None, true) => {
                 // A gone session's place goes to the nearest session, not a group header.
                 let at = self.sel_index.min(items.len() - 1);
-                let is_session = |i: &usize| !items[*i].0.is_header();
+                let is_session = |i: &usize| items[*i].0.is_session();
                 let near = (at..items.len())
                     .find(is_session)
                     .or_else(|| (0..at).rev().find(is_session));
@@ -1088,7 +1116,8 @@ impl App {
             }
             (None, false) => items
                 .iter()
-                .position(|(id, _)| !id.is_header())
+                .position(|(id, _)| id.is_session())
+                .or_else(|| items.iter().position(|(id, _)| !id.is_header()))
                 .or((!items.is_empty()).then_some(0)),
         };
         match idx {
@@ -1688,8 +1717,8 @@ impl App {
             .clamp(0, items.len() as isize - 1) as usize;
         // With the peek open, moving goes session to session over the group headers, as in
         // Claude Code; at either end it stays put.
-        if self.peek && items[next].0.is_header() {
-            let sessions = |i: &usize| !items[*i].0.is_header();
+        if self.peek && !items[next].0.is_session() {
+            let sessions = |i: &usize| items[*i].0.is_session();
             let found = if delta > 0 {
                 (next..items.len()).find(sessions)
             } else {
@@ -1731,6 +1760,10 @@ impl App {
     /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
+        if self.on_start() {
+            self.start_paste(text);
+            return Action::None;
+        }
         if self.on_page() {
             self.page_paste(text, now);
             return Action::None;
@@ -1917,6 +1950,14 @@ impl App {
     /// The mouse: hovering marks a row, the wheel moves the cursor, a click on a row opens it (or
     /// folds its group).
     pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
+        if self.on_start() {
+            let at = match at {
+                Pointer::Start(i) => Some(i),
+                _ => None,
+            };
+            self.start_mouse(kind, at);
+            return Action::None;
+        }
         if self.on_page() {
             let at = match at {
                 Pointer::Page(spot) => Some(spot),
@@ -1981,12 +2022,13 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
-        if self.on_page() {
+        if self.on_page() || self.on_start() {
             let quit =
                 key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL);
             return match self.swallowing(&key, now) {
                 true => Action::None,
                 false if quit => Action::Quit,
+                false if self.on_start() => self.start_key(key, now),
                 false => self.page_key(key, now),
             };
         }
@@ -2629,6 +2671,10 @@ impl App {
             self.set_status("opening it once it has started…", false, now);
             return Action::None;
         }
+        if self.selected == Some(RowId::SetUp) {
+            self.open_start(now);
+            return Action::None;
+        }
         match self.selected_session().cloned() {
             // An assistant's list; the session itself is behind Tab there.
             Some(s) if self.open_page(&s) => Action::None,
@@ -2691,9 +2737,16 @@ impl App {
             self.armed = Some((ids, now));
             return Action::None;
         }
+        if self.selected == Some(RowId::SetUp) {
+            self.hide_set_up(now);
+            return Action::None;
+        }
         let Some(s) = self.selected_session().cloned() else {
             return Action::None;
         };
+        if self.ask_to_stop(&s, now) {
+            return Action::None;
+        }
         self.armed = Some((vec![s.info.session_id.clone()], now));
         // Nothing to stop where nobody can be reached.
         let away = s.offline_since.is_some() && self.can_remove_away();
@@ -2708,16 +2761,15 @@ impl App {
     fn collapsed_members(&self, key: &GroupKey) -> Vec<String> {
         let mut open = self.collapsed.clone();
         open.remove(key);
-        let hidden: HashSet<String> = self.pending.removed.keys().cloned().collect();
         let mut in_group = false;
         let mut ids = Vec::new();
-        for e in entries(&self.snap, &self.filter(), self.mode, &open, &hidden) {
+        for e in self.entries_with(&open) {
             match e {
                 Entry::Header(h) => in_group = h.key == *key,
                 Entry::Session(i) if in_group => {
                     ids.push(self.snap.sessions[i].info.session_id.clone())
                 }
-                Entry::Session(_) => {}
+                Entry::Session(_) | Entry::SetUp => {}
             }
         }
         ids
@@ -3957,7 +4009,7 @@ mod tests {
                 .iter()
                 .filter_map(|e| match e {
                     Entry::Session(i) => Some(&a.snap.sessions[*i]),
-                    Entry::Header(_) => None,
+                    _ => None,
                 })
                 .filter(|s| s.offline_since.is_some())
                 .map(|s| s.info.pinned)

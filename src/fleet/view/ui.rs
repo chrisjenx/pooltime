@@ -303,7 +303,7 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     let unseen = told.as_ref().is_some_and(|(_, _, seen)| !seen);
     let name = match st.renaming {
         Some(text) => tail(text, cols.name),
-        None => truncate(&s.info.name, cols.name),
+        None => truncate(row_name(app, s), cols.name),
     };
     let name_style = if st.renaming.is_some() {
         Style::new().fg(LAVENDER)
@@ -324,6 +324,8 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     } else if let Some(note) = super::model::offline_note(s, &app.snap, app.local_machine(), now_ms)
     {
         (note, Style::new().fg(AMBER))
+    } else if let Some(said) = set_up_text(app, s) {
+        said
     } else if let Some(m) = &s.info.moving {
         let (text, tone) = super::model::move_note(m);
         let style = match tone {
@@ -382,14 +384,27 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     };
     let second =
         (!below.is_empty()).then(|| Line::raw(format!("{}{below}", " ".repeat(4 + cols.name + 2))));
+    // Its session may be done: the page waits.
+    let ready = app.list_of(s).is_some_and(|h| h.is_ready());
     let mut spans = vec![
         Span::styled(
             if st.cursor { "❯ " } else { "  " },
             Style::new().fg(LAVENDER),
         ),
         Span::styled(
-            format!("{} ", glyph(&s.info, app.tick)),
-            glyph_style(&s.info),
+            format!(
+                "{} ",
+                if ready {
+                    '✻'
+                } else {
+                    glyph(&s.info, app.tick)
+                }
+            ),
+            if ready {
+                Style::new().fg(AMBER)
+            } else {
+                glyph_style(&s.info)
+            },
         ),
         Span::styled(name.clone(), name_style),
         Span::raw(" ".repeat(cols.name.saturating_sub(name.chars().count()) + 2)),
@@ -413,6 +428,34 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
         second,
         whole,
     }
+}
+
+/// What a row calls `s`: an assistant by what it is for, unless its owner named it otherwise.
+fn row_name<'a>(app: &'a App, s: &'a FleetSession) -> &'a str {
+    match app.list_of(s) {
+        Some(h) if s.info.name == format!("Assistant for {}", h.title) => &h.title,
+        _ => &s.info.name,
+    }
+}
+
+/// How far an assistant is that isn't approved yet.
+fn set_up_text(app: &App, s: &FleetSession) -> Option<(String, Style)> {
+    let h = app.list_of(s)?;
+    let short = h.setup.as_ref()?;
+    if h.running != crate::fleet::list::Running::SettingUp {
+        return None;
+    }
+    let amber = Style::new().fg(AMBER);
+    Some(match (short.is.as_str(), &short.why) {
+        ("reading", None) => ("reading, then one page to approve".into(), grey()),
+        ("reading", Some(why)) => (format!("waits: {why}"), amber),
+        ("ready", _) => ("ready: one page for you to approve".into(), amber),
+        ("failed", why) => {
+            let why = why.as_deref().unwrap_or("it ended too early");
+            (format!("no page: {why}"), amber)
+        }
+        _ => return None,
+    })
 }
 
 /// A row's machine cell: with every profile shown and more than one in the fleet, the
@@ -461,7 +504,7 @@ fn columns(app: &App, entries: &[Entry], width: usize) -> Cols {
         })
         .collect();
     let widest = |cell: &dyn Fn(&FleetSession) -> usize| sessions.iter().map(|s| cell(s)).max();
-    let name = widest(&|s| s.info.name.chars().count())
+    let name = widest(&|s| row_name(app, s).chars().count())
         .unwrap_or(0)
         .min(NAME_MAX)
         .min(width / 2);
@@ -595,7 +638,9 @@ fn header_line(h: &Head, selected: bool, cursor: bool) -> Line<'static> {
         Span::styled(h.title.clone(), title),
     ];
     if h.collapsed {
-        spans.push(Span::styled(format!(" {}", h.count), bold.fg(GREY)));
+        if h.count > 0 {
+            spans.push(Span::styled(format!(" {}", h.count), bold.fg(GREY)));
+        }
         if !h.inside.is_empty() {
             spans.push(Span::styled(format!(" · {}", h.inside), grey()));
         }
@@ -666,6 +711,19 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
                 }
                 view.push(line, Some(id));
             }
+            Entry::SetUp => {
+                let id = RowId::SetUp;
+                let selected = app.selected.as_ref() == Some(&id);
+                if selected {
+                    view.selected_line = view.lines.len();
+                    view.selected_last = view.lines.len();
+                }
+                let mut line = super::start::row(app, width, selected, selected && focus, now);
+                if !selected && app.hover.as_ref() == Some(&id) {
+                    line.style = Style::new().bg(HOVER);
+                }
+                view.push(line, Some(id));
+            }
             Entry::Session(i) => {
                 let s = &app.snap.sessions[*i];
                 let id = &s.info.session_id;
@@ -724,7 +782,19 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
             }
         }
     }
-    if entries.is_empty() {
+    if !entries.iter().any(|e| {
+        matches!(
+            e,
+            Entry::Session(_)
+                | Entry::Header(Head {
+                    collapsed: true,
+                    ..
+                })
+        )
+    }) {
+        if !entries.is_empty() {
+            view.push(Line::raw(""), None);
+        }
         let text = if !app.connected {
             "  connecting to the fleet server…"
         } else if app.filter().is_empty() {
@@ -811,6 +881,9 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
             ""
         };
         return format!("{scroll}ctrl+s to switch views · esc to go back · ? for shortcuts");
+    }
+    if app.selected == Some(RowId::SetUp) {
+        return "enter to open · ctrl+x to hide · ? for shortcuts".into();
     }
     if let Some(h) = head {
         let fold = if h.collapsed {
@@ -1489,9 +1562,18 @@ pub struct Hit {
     pub machines_overflow: usize,
     /// What each row of an assistant's list is, while its page is open.
     page: Option<Vec<Option<super::page::Spot>>>,
+    /// The same on the way to an assistant's start.
+    start: Option<Vec<Option<usize>>>,
 }
 
 impl Hit {
+    fn of_start(l: &super::start::Layout) -> Hit {
+        Hit {
+            start: Some(l.spots.clone()),
+            ..Hit::default()
+        }
+    }
+
     fn of_page(l: &super::page::Layout) -> Hit {
         Hit {
             page: Some(l.spots.clone()),
@@ -1501,6 +1583,10 @@ impl Hit {
 
     /// What is at column `x`, row `y`: a PR number, a list row, or nothing.
     pub fn at(&self, x: u16, y: u16) -> Pointer {
+        if let Some(rows) = &self.start {
+            let spot = rows.get(usize::from(y)).copied().flatten();
+            return spot.map_or(Pointer::Nothing, Pointer::Start);
+        }
         if let Some(rows) = &self.page {
             let spot = rows.get(usize::from(y)).cloned().flatten();
             return spot.map_or(Pointer::Nothing, Pointer::Page);
@@ -1734,6 +1820,9 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
 /// What a frame of `area` would show where, without drawing it (for mouse events after a key
 /// changed the screen within one frame).
 pub fn hit(app: &App, area: Rect, now: Instant, now_ms: u64) -> Hit {
+    if let Some(l) = super::start::layout(app, area, now, now_ms) {
+        return Hit::of_start(&l);
+    }
     if let Some(l) = super::page::layout(app, area, now, now_ms) {
         return Hit::of_page(&l);
     }
@@ -1751,6 +1840,11 @@ fn typed_at(frame: &mut Frame, at: Option<(usize, usize)>, area: Rect) {
 /// Draw the screen; returns where things went, for links, the mouse and page keys.
 pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     let area = frame.area();
+    if let Some(l) = super::start::layout(app, area, now, now_ms) {
+        let hit = Hit::of_start(&l);
+        super::start::paint(frame, l);
+        return hit;
+    }
     if let Some(l) = super::page::layout(app, area, now, now_ms) {
         let hit = Hit::of_page(&l);
         super::page::paint(frame, app, l);

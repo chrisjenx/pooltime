@@ -17,7 +17,7 @@ mod pictures;
 mod rows;
 mod setup;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -30,6 +30,7 @@ use super::app::{within, Action, App};
 use super::input::Input;
 use super::model::RowId;
 use crate::fleet::list::levels::{Area, Level};
+use crate::fleet::list::Running;
 use crate::fleet::proto::{server_capability, FleetSession};
 use crate::fleet::retry;
 
@@ -43,6 +44,8 @@ pub use setup::Ask as SetupAsk;
 /// How often the lists are asked for while one is open, and while none is.
 const EVERY: Duration = Duration::from_millis(1500);
 const SELDOM: Duration = Duration::from_secs(30);
+/// And while one is being set up, whose row says how far that is.
+const WATCHED: Duration = Duration::from_secs(5);
 /// How long an answer to a question takes at the most before another may be asked for.
 const GIVE_UP: Duration = Duration::from_secs(40);
 /// How long an answer is held, in which it can be changed; and one that can't be undone.
@@ -291,6 +294,8 @@ pub struct Left {
 #[derive(Default)]
 pub struct Lists {
     heads: Vec<Head>,
+    /// They were read once.
+    known: bool,
     /// When something was last asked for, and whether the answer is still to come.
     asked: Option<Instant>,
     flying: bool,
@@ -576,11 +581,20 @@ impl App {
     }
 
     /// The list whose assistant `s` is.
-    fn list_of(&self, s: &FleetSession) -> Option<&Head> {
+    pub(super) fn list_of(&self, s: &FleetSession) -> Option<&Head> {
         self.lists.heads.iter().find(|h| {
             let its = h.assistant.as_deref().is_some_and(|a| s.info.is(a));
             its && s.info.profile.as_deref() == Some(h.profile.as_str())
         })
+    }
+
+    pub(super) fn heads(&self) -> &[Head] {
+        &self.lists.heads
+    }
+
+    /// Whether it is known which lists there are.
+    pub(super) fn lists_known(&self) -> bool {
+        self.lists.known
     }
 
     /// Open the page of `s`'s list, if it is an assistant with one. Whether it did.
@@ -588,6 +602,29 @@ impl App {
         let Some(id) = self.list_of(s).map(|h| h.id.clone()) else {
             return false;
         };
+        self.open_list(id);
+        true
+    }
+
+    /// List `id` was given up: its session's row goes, and its page if that is open.
+    pub(super) fn list_is_gone(&mut self, id: &str, now: Instant) {
+        if self.lists.page.as_ref().is_some_and(|p| p.list == id) {
+            self.leave_page();
+            self.lists.left = None;
+        }
+        self.lists.words.remove(id);
+        let its = |s: &&FleetSession| self.list_of(s).is_some_and(|h| h.id == id);
+        let row = self.snap.sessions.iter().find(its);
+        if let Some(row) = row.map(|s| s.info.session_id.clone()) {
+            self.pending.removed.insert(row, now);
+        }
+        self.lists.heads.retain(|h| h.id != id);
+        self.lists_changed();
+        self.fix_selection();
+    }
+
+    /// Open the page of list `id`.
+    pub(super) fn open_list(&mut self, id: String) {
         let mut page = Page::new(id);
         page.words = self.lists.words.remove(&page.list).unwrap_or_default();
         self.lists.page = Some(page);
@@ -596,7 +633,6 @@ impl App {
         self.peek = false;
         self.help = false;
         self.ask_sync();
-        true
     }
 
     /// Leave the page for the session list, with the cursor on the assistant.
@@ -647,8 +683,14 @@ impl App {
         if within(self.lists.again, now, EVERY) {
             return None;
         }
+        let watches = self.start_watches();
         let l = &mut self.lists;
-        let every = if l.page.is_some() { EVERY } else { SELDOM };
+        let set_up = |h: &Head| h.running == Running::SettingUp;
+        let every = match l.page {
+            Some(_) => EVERY,
+            None if watches || l.heads.iter().any(set_up) => WATCHED,
+            None => SELDOM,
+        };
         let want = match &l.page {
             Some(p) => {
                 let known = l.heads.iter().find(|h| h.id == p.list);
@@ -672,7 +714,7 @@ impl App {
     }
 
     /// Ask again at once: something was sent.
-    fn lists_changed(&mut self) {
+    pub(super) fn lists_changed(&mut self) {
         self.lists.asked = None;
     }
 
@@ -680,7 +722,11 @@ impl App {
         self.lists.flying = false;
         match got {
             Ok(heads) => {
-                self.lists.heads = heads;
+                let first = !std::mem::replace(&mut self.lists.known, true);
+                if first || self.lists.heads != heads {
+                    self.lists.heads = heads;
+                    self.fix_selection();
+                }
                 if let Some(p) = &mut self.lists.page {
                     match self.lists.heads.iter().find(|h| h.id == p.list) {
                         None => p.trouble = Some("This list is not there any more.".into()),

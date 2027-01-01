@@ -46,9 +46,19 @@ pub(super) fn open(list: &Value, fleet: Snapshot, size: (u16, u16)) -> Page_ {
 }
 
 pub(super) fn html(p: &mut Page_) -> String {
-    let mut term = Terminal::new(TestBackend::new(p.size.0, p.size.1)).unwrap();
+    screen_html(&p.app, p.now, NOW, p.size)
+}
+
+/// What `app` shows, as HTML.
+pub(in crate::fleet::view) fn screen_html(
+    app: &App,
+    now: Instant,
+    now_ms: u64,
+    size: (u16, u16),
+) -> String {
+    let mut term = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
     term.draw(|f| {
-        render(f, &p.app, p.now, NOW);
+        render(f, app, now, now_ms);
     })
     .unwrap();
     let at = term.get_cursor_position().unwrap();
@@ -59,8 +69,8 @@ pub(super) fn html(p: &mut Page_) -> String {
         _ => other.to_owned(),
     };
     let mut out = String::new();
-    for y in 0..p.size.1 {
-        for x in 0..p.size.0 {
+    for y in 0..size.1 {
+        for x in 0..size.0 {
             let c = &buf[(x, y)];
             let mut fg = colour(c.fg, "#d8d8d8");
             let mut bg = colour(c.bg, "transparent");

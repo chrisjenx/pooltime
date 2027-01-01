@@ -396,6 +396,26 @@ async fn setup_noninteractive_full_path() {
         );
         assert_eq!(fs::read(other.join("settings.json")).unwrap(), other_before);
         assert!(!again.contains("status line"), "{again}");
+        let next = "Next: in a repository, run pooltime assistant.\n\
+                    You say what you want, it runs the sessions.";
+        assert!(again.trim_end().ends_with(next), "{again}");
+
+        // Which needs more than the pool, and says so.
+        let (ok, out) = m.run(&["assistant"]);
+        assert!(!ok, "{out}");
+        assert!(
+            out.contains("pooltime's session list, and that is off"),
+            "{out}"
+        );
+        assert!(
+            out.contains("It also needs a second Mac that stays on"),
+            "{out}"
+        );
+        let view = m.paths().fleet_dir().join("view.toml");
+        fs::create_dir_all(view.parent().unwrap()).unwrap();
+        fs::write(&view, "").unwrap();
+        let (ok, out) = m.run(&["assistant"]);
+        assert!(!ok && out.contains("this isn't a terminal"), "{out}");
     });
 }
 

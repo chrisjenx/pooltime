@@ -52,6 +52,8 @@ const SPINNER: [char; 6] = ['✻', '✽', '✶', '✳', '✢', '·'];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Group {
+    /// The assistants, whatever they are doing, and the way to set one up.
+    Assistants,
     Pinned,
     NeedsInput,
     Working,
@@ -68,7 +70,8 @@ pub enum Group {
 }
 
 /// State groups in list order.
-pub const GROUP_ORDER: [Group; 8] = [
+pub const GROUP_ORDER: [Group; 9] = [
+    Group::Assistants,
     Group::Pinned,
     Group::NeedsInput,
     Group::Working,
@@ -82,6 +85,7 @@ pub const GROUP_ORDER: [Group; 8] = [
 impl Group {
     pub fn title(self) -> &'static str {
         match self {
+            Group::Assistants => "Assistants",
             Group::Pinned => "Pinned",
             Group::NeedsInput => "Needs input",
             Group::Working => "Working",
@@ -426,6 +430,8 @@ pub enum RowId {
     Header(GroupKey),
     /// A session, by its session id.
     Session(String),
+    /// Set up an assistant.
+    SetUp,
 }
 
 impl RowId {
@@ -437,7 +443,7 @@ impl RowId {
     pub fn session_id(&self) -> Option<&str> {
         match self {
             RowId::Session(id) => Some(id),
-            RowId::Header(_) => None,
+            RowId::Header(_) | RowId::SetUp => None,
         }
     }
 
@@ -445,8 +451,12 @@ impl RowId {
     pub fn group(&self) -> Option<&GroupKey> {
         match self {
             RowId::Header(k) => Some(k),
-            RowId::Session(_) => None,
+            RowId::Session(_) | RowId::SetUp => None,
         }
+    }
+
+    pub fn is_session(&self) -> bool {
+        matches!(self, RowId::Session(_))
     }
 
     pub fn is_header(&self) -> bool {
@@ -474,6 +484,8 @@ pub enum Entry {
     Header(Head),
     /// Index into `Snapshot::sessions`.
     Session(usize),
+    /// Set up an assistant: the last row of their group.
+    SetUp,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -514,7 +526,7 @@ pub fn counts_for(snap: &Snapshot, profile: &ProfileFilter) -> Counts {
             Group::Completed => c.completed += 1,
             Group::Scheduled => c.scheduled += 1,
             // Never a state.
-            Group::Automated | Group::Offline => {}
+            Group::Assistants | Group::Automated | Group::Offline => {}
         }
     }
     c
@@ -919,13 +931,15 @@ pub fn tilde(path: &str) -> String {
 }
 
 /// The list: group headers and the sessions under them, in display order (see `list_order`).
-/// Sessions in `hidden` are left out; a collapsed group keeps only its header.
+/// Sessions in `hidden` are left out; a collapsed group keeps only its header. Those that `assists` are
+/// the assistants.
 pub fn entries(
     snap: &Snapshot,
     filter: &Filter,
     mode: ViewMode,
     collapsed: &HashSet<GroupKey>,
     hidden: &HashSet<String>,
+    assists: impl Fn(&FleetSession) -> bool,
 ) -> Vec<Entry> {
     let mut sections: Vec<(GroupKey, String, bool, Vec<usize>)> = Vec::new();
     let mut at: HashMap<GroupKey, usize> = HashMap::new();
@@ -935,17 +949,25 @@ pub fn entries(
         .enumerate()
         .filter(|(_, s)| filter.matches(s) && !hidden.contains(&s.info.session_id));
     for (i, s) in shown {
-        let (key, title, removable) = section_of(s, mode);
+        let (key, title, removable) = match assists(s) {
+            true => {
+                let g = Group::Assistants;
+                (GroupKey::State(g), g.title().to_owned(), false)
+            }
+            false => section_of(s, mode),
+        };
         let n = *at.entry(key.clone()).or_insert_with(|| {
             sections.push((key, title, removable, Vec::new()));
             sections.len() - 1
         });
         sections[n].3.push(i);
     }
+    let assistants_key = GroupKey::State(Group::Assistants);
     let pinned_key = GroupKey::State(Group::Pinned);
     let automated_key = GroupKey::State(Group::Automated);
     for sec in &mut sections {
-        let order = if mode == ViewMode::Folder && sec.0 != pinned_key && sec.0 != automated_key {
+        let apart = [&assistants_key, &pinned_key, &automated_key].contains(&&sec.0);
+        let order = if mode == ViewMode::Folder && !apart {
             folder_order
         } else {
             list_order
@@ -960,12 +982,13 @@ pub fn entries(
         ViewMode::State | ViewMode::Machines => sections
             .sort_by_key(|(key, ..)| GROUP_ORDER.iter().position(|g| GroupKey::State(*g) == *key)),
         ViewMode::Folder => {
-            // Pinned first, then folders by path, then automated ones.
+            // The assistants, pinned ones, then folders by path, then automated ones.
             sections.sort_by(|a, b| {
                 let rank = |k: &GroupKey| match k {
-                    k if *k == pinned_key => 0,
-                    k if *k == automated_key => 2,
-                    _ => 1,
+                    k if *k == assistants_key => 0,
+                    k if *k == pinned_key => 1,
+                    k if *k == automated_key => 3,
+                    _ => 2,
                 };
                 rank(&a.0)
                     .cmp(&rank(&b.0))
@@ -1911,6 +1934,7 @@ mod tests {
                 Entry::Header(h) if h.collapsed => format!("# {} {}", h.title, h.count),
                 Entry::Header(h) => format!("# {}", h.title),
                 Entry::Session(i) => s.sessions[*i].info.name.clone(),
+                Entry::SetUp => "+".into(),
             })
             .collect()
     }
@@ -1923,7 +1947,14 @@ mod tests {
 
     fn listed(s: &Snapshot, find: &str, mode: ViewMode, fold: &[GroupKey]) -> Vec<String> {
         let fold = fold.iter().cloned().collect();
-        let e = entries(s, &Filter::parse(find), mode, &fold, &HashSet::new());
+        let e = entries(
+            s,
+            &Filter::parse(find),
+            mode,
+            &fold,
+            &HashSet::new(),
+            |_| false,
+        );
         names(s, &e)
     }
 
@@ -1995,6 +2026,7 @@ mod tests {
             ViewMode::State,
             &fold,
             &HashSet::new(),
+            |_| false,
         );
         let [Entry::Header(h)] = &e[..] else {
             panic!("{e:?}")
@@ -2008,6 +2040,7 @@ mod tests {
             ViewMode::State,
             &fold,
             &HashSet::new(),
+            |_| false,
         );
         assert!(matches!(&e[0], Entry::Header(h) if h.inside.is_empty() && h.removable));
     }
@@ -2107,6 +2140,7 @@ mod tests {
             ViewMode::State,
             &HashSet::new(),
             &HashSet::new(),
+            |_| false,
         )
     }
 
@@ -2123,7 +2157,14 @@ mod tests {
         assert_eq!(n[3], "c7");
         let folded = HashSet::from([GroupKey::State(Group::Completed)]);
         let hidden = HashSet::from(["c7".to_owned()]);
-        let e = entries(&s, &Filter::default(), ViewMode::State, &folded, &hidden);
+        let e = entries(
+            &s,
+            &Filter::default(),
+            ViewMode::State,
+            &folded,
+            &hidden,
+            |_| false,
+        );
         assert_eq!(names(&s, &e), ["# Working", "w", "# Completed 7"]);
     }
 
@@ -2145,6 +2186,7 @@ mod tests {
             ViewMode::Folder,
             &HashSet::new(),
             &HashSet::new(),
+            |_| false,
         );
         assert_eq!(
             names(&s, &e),
@@ -2194,6 +2236,7 @@ mod tests {
             ViewMode::Folder,
             &HashSet::new(),
             &HashSet::new(),
+            |_| false,
         );
         assert_eq!(
             names(&s, &e),
@@ -2429,6 +2472,7 @@ mod tests {
             ViewMode::Folder,
             &HashSet::new(),
             &HashSet::new(),
+            |_| false,
         );
         assert_eq!(names(&s, &e), ["# Pinned", "p", "# ", "q"]);
     }
